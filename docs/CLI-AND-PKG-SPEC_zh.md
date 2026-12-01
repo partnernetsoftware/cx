@@ -1,0 +1,77 @@
+# `cx` CLI 与库包管理规范（`v0.2.0` 目标规格）
+
+[English](CLI-AND-PKG-SPEC.md) | [架构蓝图](BLUEPRINT_zh.md) | [v0.2.0 迁移交接清单](CUTOVER-CHECKLIST_zh.md)
+
+> **文档定位：** 定义 `cx.com v0.2.0` 面向用户与 AI Agent 的命令行交互界面、单文件脚本直跑机制以及对接 `partnernetsoftware/cx-pkgs`（`std/` + `pkgs/`）的 `cx.toml` / `cx.lock` 包管理协议。
+
+---
+
+## 1. 四项核心设计目标
+
+1. **彻底消除 `--` 参数陷阱：** 在 `unisacc v0.1.x` 中，`sh ./unisacc.com tool.cx -o out.txt` 若漏写 `--`，不仅会把 `-o` 误判为编译器输出开关覆盖文件，还会导致每次业务参数变化都使 7 ms 热缓存失效（退化为数秒全量重编）。`cx v0.2.0` 用显式子命令天然隔离编译器选项与业务参数。
+2. **彻底告别手工软链与手写 `cxroot.tsv`：** 用户与 Agent 在任意目录写代码不再需要手工 `ln -sfn` 建软链或手写 `CXROOT1` 映射表。`cx` 自动管理全局内容寻址缓存 `~/.cache/cx/pkgs`，并在内存/缓存层自动合成模块根映射表。
+3. **保留离线锁死与高安全内网模式：** 针对编译器自举与 FinTech 生产环境，内置 `cx pkg vendor` 与 `cx pkg verify --offline`，沿用 `ext-package-pin.cx` 已验证的双重 SHA-256 证据模型。
+4. **对外收敛为极简三层心智：** 隐藏内部研发的五套编号（`L0–L4`、`cx-L0..L3`、`T1–T5`、四环 `K/S/X/A`、车道 `A/B/C`），对外统一只讲三层：**`std`（内置标准层） → `pkgs`（官方/垂直扩展包） → `app`（用户应用）**。
+
+---
+
+## 2. 统一子命令规范（`cx`）
+
+```text
+cx <子命令> [编译选项] <目标文件或目录> [业务参数...]
+```
+
+| 子命令 | 调用示例 | 行为约定 |
+|---|---|---|
+| **`cx run`** | `cx run [选项] <file.cx> [args...]` | 内存编译直跑（命中 `run-cache` 热启动约 7 ms）。`<file.cx>` 之后的**一切参数**原样传给程序 `main(argc, argv)`，绝不计入编译缓存键，也绝不会被当成编译器选项。 |
+| **`cx build`** | `cx build <file.cx> -o <bin> [--target <os/arch>] [--cx-safe]` | 免外部链接器，直出 `{lnx, osx, win} × {x86_64, arm64}` 六目标零依赖原生可执行文件（ELF / Mach-O / PE）。 |
+| **`cx check`** | `cx check [file.cx \| dir]` | 快速校验 `#pragma cx` 无环模块图、符号可见性、`dock` 层向门禁与 `CXIF` 接口契约，不生成机器码。 |
+| **`cx test`** | `cx test [paths...] [-j N]` | 自动发现并并发运行 `check-*.cx` 离线验证套件，默认带 60 秒有界超时与结构化回执输出。 |
+| **`cx pkg`** | `cx pkg <init\|add\|remove\|lock\|verify\|vendor>` | 对接 `partnernetsoftware/cx-pkgs`（及可选私有 L2 源），管理 `cx.toml` 与确定性锁文件 `cx.lock`。 |
+| **`cx self-update`** | `cx self-update [--version vX.Y.Z]` | 从 `partnernetsoftware/cx` 官方 Release 拉取 `cx.com` 与 `SHA256SUMS`，完成哈希核验后原子替换升级。 |
+
+### 向后兼容过渡期约定
+
+当检测到传统调用形态（如 `cx -c`、`cx -S`、`cx -cx-plan` 或 `sh ./cx.com file.cx -- args`）时，`cx.com` 在 `v0.2.x` 周期内完整保留原 `unisacc` 驱动解析逻辑，确保现有 Agent 舰队脚本零修改平滑过渡。
+
+---
+
+## 3. 声明式工作区与确定性包锁定（`cx.toml` + `cx.lock`）
+
+### 3.1 `cx.toml`（项目清单）
+
+```toml
+[package]
+name = "market-feed-auditor"
+version = "0.1.0"
+min_cx = "0.2.0"
+
+[registries]
+default = "https://github.com/partnernetsoftware/cx-pkgs"
+# 可选挂载公司私有 L2 源（承载 FinTech 专有连接器与内部舰队组件）：
+# pn = "https://github.com/partnernetsoftware/pn-cx-pkgs"
+
+[dependencies]
+"http.httpc" = "0.1.0"
+"net.ws" = "0.1.0"
+"tsvx.table" = "0.1.0"
+"sqlite.db" = "0.1.0"
+```
+
+### 3.2 `cx.lock`（内容寻址确定性锁文件）
+
+由 `cx pkg add` / `cx pkg lock` 读取 `cx-pkgs/index.tsv` 自动解析传递依赖并生成，采用与生态一致的严格排序 TSV 格式（零解析膨胀、微秒级核验）：
+
+```tsv
+CXLOCK1
+pkg	ver	registry	commit	path	sha256	deps
+crypto.aes	0.1.0	default	a854215000000000000000000000000000000000	pkgs/crypto/aes.cx	ecd789c8112156d8178f929539ce09452e29ac35bb7526f1c9c11013497354ce	-
+http.httpc	0.1.0	default	a854215000000000000000000000000000000000	pkgs/http/httpc.cx	24580fde4095cf71cb0a4be2ef5f3b0784ab1d1d853c0fa9423fd16932b56b45	http.httperr,http.httpurl,http.x509chain,http.tlsconn
+```
+
+### 3.3 模块解析与 `.tlib` 预编译缓存联动流程
+
+1. **`std.*` 内置标准层：** 直接从 `cx.com` 内嵌的 `std` 镜像解析（版本与哈希在发版时锁定于 `std.lock.tsv`），零网络、零外部文件依赖。
+2. **工程模式（存在 `cx.toml`）：** `cx` 按 `cx.lock` 校验 `~/.cache/cx/pkgs/<sha256>/` 中的源码字节，底层自动生成内存态 `CXROOT1` 路由表，并优先链接匹配 `(cx_sha, target, pkg_sha)` 的 `.tlib` 预编译磁带库，实现大型 TLS/HTTP/SQLite 依赖的亚秒级冷启动链接。
+3. **任意目录单文件脚本模式（无 `cx.toml`）：** 放在临时目录的单个 `.cx` 脚本可直接 `use` 全部 `std.*` 模块；若文件头声明行内依赖注释（如 `// cx:dep http.httpc@0.1.0`），`cx run` 自动从全局缓存解析并锁定，体验比 Python 单脚本更轻便。
+4. **内网离线固化模式（`cx pkg vendor`）：** 将锁定包源码与清单一键物化至项目 `./vendor/` 目录，支持 `cx pkg verify --offline` 无网双重哈希核验，满足实盘生产服务器隔离要求。
