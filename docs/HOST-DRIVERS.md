@@ -68,6 +68,8 @@ On Linux, `-b TARGET`, `--target TARGET`, and `--target=TARGET` select the outpu
 
 From Linux, `-b win/x86_64` and `--target win/x86_64` build 64-bit Windows PE output. GCC requires `x86_64-w64-mingw32-gcc` on `PATH`; Clang targets MinGW and needs its headers, CRT, runtime libraries, and linker. For a toolchain outside the default search locations, pass `--sysroot`, `-B`, `-L`, and, for Clang, `--ld-path=FILE` as needed. The Linux driver does not execute PE programs.
 
+The Windows x86_64 slices also accept `-b win/x86_64` and both `--target` spellings. They use the native MinGW toolchain on `PATH` and build without running. Other explicit targets are rejected on Windows.
+
 ## Build and compatibility scope
 
 - The [build commands](../compiler/README.md#gcc-and-clang-host-drivers) produce both `.com` files at the checkout root. Each APE has five slices. Linux x86_64 was tested natively. Linux ARM64 outputs and driver inspection commands were tested under QEMU; Windows x86_64 PE outputs and driver inspection commands were tested under Wine. Neither is native execution. Both macOS slices were built only; there is no Windows ARM64 slice.

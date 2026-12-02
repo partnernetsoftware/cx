@@ -68,6 +68,8 @@ sh "$CX_ROOT/gcc_cx.com" -cx-interface answer.cx
 
 在 Linux 上，`-b win/x86_64` 和 `--target win/x86_64` 可构建 64 位 Windows PE。GCC 需要 `PATH` 中的 `x86_64-w64-mingw32-gcc`；Clang 以 MinGW 为目标，需要配套头文件、CRT、运行库及链接器。工具链不在默认位置时，按需指定 `--sysroot`、`-B`、`-L`，Clang 还可指定 `--ld-path=FILE`。Linux 驱动不会执行 PE 程序。
 
+Windows x86_64 切片也接受 `-b win/x86_64` 和两种 `--target` 拼写，使用 `PATH` 中的本机 MinGW 工具链，只构建不运行。Windows 上的其他显式目标会被拒绝。
+
 ## 构造与兼容范围
 
 - [构造命令](../compiler/README.md#gcc-and-clang-host-drivers)从 CX 仓根生成两个 `.com`，每个 APE 有五个切片。Linux x86_64 已原生实跑。Linux ARM64 产物和驱动查询经 QEMU 验证；Windows x86_64 PE 产物和驱动查询经 Wine 验证，两者都不算原生实跑。两个 macOS 切片仅构造；没有 Windows ARM64 切片。
