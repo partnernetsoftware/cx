@@ -47,8 +47,6 @@ sh "$CX_ROOT/clang_cx.com" -run main.cx -- demo
 
 ## Build and compatibility scope
 
-On Linux, the Clang driver can print a temporary-directory cleanup warning even when the program succeeds. Use `-o` and run the output explicitly if you want to manage the output path yourself.
-
 - The [build commands](../compiler/README.md#gcc-and-clang-host-drivers) produce both `.com` files at the checkout root. The binaries are not tracked by Git. Each APE is about 2 MB with five slices: Linux x86_64 and ARM64, macOS x86_64 and ARM64, and Windows x86_64. There is no native Windows ARM64 slice. Migration smoke tests ran on Linux x86_64 only; other slices were built, not run.
 - Module planning and process launching are built in. The host compiler, `include/cx.h` and its companion headers, and library sources remain external. Map `cx-pkgs` in the project's `cxroot.tsv`; the driver does not install it.
 - These drivers use the host C compiler's ABI, not the product-side checks provided by `cx.com`. Passing a small module example is not a package compatibility guarantee. For example, `jq-lite` previously exposed a host filesystem ABI mismatch in its `std/sys/fs.cx` dependency.

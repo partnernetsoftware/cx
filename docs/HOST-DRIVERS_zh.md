@@ -47,8 +47,6 @@ sh "$CX_ROOT/clang_cx.com" -run main.cx -- demo
 
 ## 构造与兼容范围
 
-Linux 上，Clang 驱动可能在程序成功后仍报告临时目录清理警告。若要自行管理产物位置，改用 `-o` 并手动运行产物。
-
 - [构造命令](../compiler/README.md#gcc-and-clang-host-drivers)从 CX 仓根生成两个 `.com`，二进制不入 Git。每个 APE 含 Linux x86_64、Linux ARM64、macOS x86_64、macOS ARM64 和 Windows x86_64 五个切片，体积约 2 MB；没有原生 Windows ARM64 切片。当前迁移实跑只覆盖 Linux x86_64，其他切片只完成构造。
 - 驱动内置模块规划器和进程执行层；宿主编译器、`include/cx.h` 及配套头、应用依赖的库源码均外置。`cx-pkgs` 通过项目自己的 `cxroot.tsv` 映射，不随 `.com` 自动安装。
 - 这条路径使用宿主 C 编译器的 ABI，不提供 `cx.com` 的产品侧检查保证，也不意味着所有 `cx-pkgs` 包已兼容。例如，`jq-lite` 的依赖闭包曾在 `std/sys/fs.cx` 暴露宿主文件系统 ABI 差异；不把构造成功或基础模块用例通过当作全库验证。
