@@ -40,6 +40,8 @@ To link `.cx` and `.c` in one invocation, list both kinds of source. Options suc
 
 With only `.c` sources, the driver passes the invocation to the host compiler without loading a CX prelude or requiring `CX_ROOT`.
 
+`--help` prints the driver's usage without a source file or host compiler. `--version` (also `-version`) reports the selected host compiler's version from `PATH`, not the bootstrap compiler's version.
+
 Quoted includes in a `.cx` source search its own directory before explicit search directories, including when the driver rewrites the unit. Units that can consult that directory are recompiled so a newly added sibling header cannot be hidden by a cached object. Units with only literal angle includes still use the object cache.
 
 ## Inspect the module plan or compile and run
