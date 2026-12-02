@@ -66,9 +66,11 @@ On Linux, `-b TARGET`, `--target TARGET`, and `--target=TARGET` select the outpu
 
 `-t TARGET` selects the same toolchain and defaults to native assembly on stdout (or `-o FILE`). If `-E` or `-c` is present, that mode is kept. The assembly is for the host assembler, not `unisacc.com`'s virtual tape format.
 
+From Linux, `-b win/x86_64` and `--target win/x86_64` build 64-bit Windows PE output. GCC requires `x86_64-w64-mingw32-gcc` on `PATH`; Clang targets MinGW and needs its headers, CRT, runtime libraries, and linker. For a toolchain outside the default search locations, pass `--sysroot`, `-B`, `-L`, and, for Clang, `--ld-path=FILE` as needed. The Linux driver does not execute PE programs.
+
 ## Build and compatibility scope
 
-- The [build commands](../compiler/README.md#gcc-and-clang-host-drivers) produce both `.com` files at the checkout root. The binaries are not tracked by Git. Each APE is about 2 MB with five slices: Linux x86_64 and ARM64, macOS x86_64 and ARM64, and Windows x86_64. There is no native Windows ARM64 slice. Migration smoke tests ran on Linux x86_64 only; other slices were built, not run.
+- The [build commands](../compiler/README.md#gcc-and-clang-host-drivers) produce both `.com` files at the checkout root. Each APE has five slices. Linux x86_64 was tested natively. Linux ARM64 outputs and driver inspection commands were tested under QEMU; Windows x86_64 PE outputs and driver inspection commands were tested under Wine. Neither is native execution. Both macOS slices were built only; there is no Windows ARM64 slice.
 - Module planning and process launching are built in. The host compiler, `include/cx.h` and its companion headers, and library sources remain external. Map `cx-pkgs` in the project's `cxroot.tsv`; the driver does not install it.
 - These drivers use the host C compiler's ABI, not the product-side checks provided by `cx.com`. Passing a small module example is not a package compatibility guarantee. For example, `jq-lite` previously exposed a host filesystem ABI mismatch in its `std/sys/fs.cx` dependency.
 

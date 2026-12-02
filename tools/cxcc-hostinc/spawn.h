@@ -30,6 +30,21 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <windows.h>
+
+/* The carried prelude's Windows cx_read path queries file attributes.
+   Keep that call typed when compiling it against MinGW rather than the
+   product's low-level calling convention. */
+typedef uintptr_t __u_word;
+typedef BOOL (WINAPI *cxcc_file_attributes_ex)(LPCSTR, GET_FILEEX_INFO_LEVELS, LPVOID);
+typedef DWORD (WINAPI *cxcc_final_path)(HANDLE, LPSTR, DWORD, DWORD);
+
+static FARPROC cxcc_kernel_proc(const char *name) {
+    return GetProcAddress(GetModuleHandleA("kernel32.dll"), name);
+}
+
+#define _ux_load(dst, name) ((dst) = (__u_word)cxcc_kernel_proc(name))
+#define _ux_go(dst, proc, path, level, data, unused) \
+    ((void)(unused), (dst) = (__u_word)((cxcc_file_attributes_ex)(proc))((path), (level), (data)))
 #ifndef PATH_MAX
 #define PATH_MAX 260
 #endif
@@ -317,7 +332,8 @@ static char *cxcc_realpath(const char *p, char *out) {
     n = 0;
     h = CreateFileA(p, 0x80000000u, 7, 0, 3, 0x02000000u, 0);
     if (h != INVALID_HANDLE_VALUE) {
-        n = GetFinalPathNameByHandleA(h, tmp, PATH_MAX, 0);
+        cxcc_final_path resolve = (cxcc_final_path)cxcc_kernel_proc("GetFinalPathNameByHandleA");
+        if (resolve) n = resolve(h, tmp, PATH_MAX, 0);
         CloseHandle(h);
         if (n == 0 || n >= PATH_MAX) n = 0;
     }

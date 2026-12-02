@@ -66,9 +66,11 @@ sh "$CX_ROOT/gcc_cx.com" -cx-interface answer.cx
 
 `-t TARGET` 选择同一工具链，默认将原生汇编写到 stdout，也可用 `-o FILE` 写文件。指定 `-E` 或 `-c` 时保留该模式。输出供宿主汇编器使用，不是 `unisacc.com` 的虚拟 tape 格式。
 
+在 Linux 上，`-b win/x86_64` 和 `--target win/x86_64` 可构建 64 位 Windows PE。GCC 需要 `PATH` 中的 `x86_64-w64-mingw32-gcc`；Clang 以 MinGW 为目标，需要配套头文件、CRT、运行库及链接器。工具链不在默认位置时，按需指定 `--sysroot`、`-B`、`-L`，Clang 还可指定 `--ld-path=FILE`。Linux 驱动不会执行 PE 程序。
+
 ## 构造与兼容范围
 
-- [构造命令](../compiler/README.md#gcc-and-clang-host-drivers)从 CX 仓根生成两个 `.com`，二进制不入 Git。每个 APE 含 Linux x86_64、Linux ARM64、macOS x86_64、macOS ARM64 和 Windows x86_64 五个切片，体积约 2 MB；没有原生 Windows ARM64 切片。当前迁移实跑只覆盖 Linux x86_64，其他切片只完成构造。
+- [构造命令](../compiler/README.md#gcc-and-clang-host-drivers)从 CX 仓根生成两个 `.com`，每个 APE 有五个切片。Linux x86_64 已原生实跑。Linux ARM64 产物和驱动查询经 QEMU 验证；Windows x86_64 PE 产物和驱动查询经 Wine 验证，两者都不算原生实跑。两个 macOS 切片仅构造；没有 Windows ARM64 切片。
 - 驱动内置模块规划器和进程执行层；宿主编译器、`include/cx.h` 及配套头、应用依赖的库源码均外置。`cx-pkgs` 通过项目自己的 `cxroot.tsv` 映射，不随 `.com` 自动安装。
 - 这条路径使用宿主 C 编译器的 ABI，不提供 `cx.com` 的产品侧检查保证，也不意味着所有 `cx-pkgs` 包已兼容。例如，`jq-lite` 的依赖闭包曾在 `std/sys/fs.cx` 暴露宿主文件系统 ABI 差异；不把构造成功或基础模块用例通过当作全库验证。
 
