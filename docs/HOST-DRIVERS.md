@@ -38,6 +38,8 @@ Each program prints `42`. You can omit `CX_ROOT` when running from the CX checko
 
 To link `.cx` and `.c` in one invocation, list both kinds of source. Options such as `-D` and `-include` apply to both; ordinary `.c` files do not get the implicit CX prelude. A mixed-source invocation with `-c` is rejected; compile the inputs separately if you need objects.
 
+Quoted includes in a `.cx` source search its own directory before explicit search directories, including when the driver rewrites the unit. Units that can consult that directory are recompiled so a newly added sibling header cannot be hidden by a cached object. Units with only literal angle includes still use the object cache.
+
 ## Inspect the module plan or compile and run
 
 ```sh

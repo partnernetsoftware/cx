@@ -14,6 +14,6 @@ Run from the CX checkout root after building both APEs:
 cx tests/conform/check-host-drivers.cx --
 ```
 
-The suite uses `gcc_cx.com` and `clang_cx.com` independently. Each builds and runs the `HOST_RUN` and `HOST_MIXED` checks, finds a quoted header passed through `-iquote DIR`, then builds its own native driver in one invocation and uses it to compile the same probe. The probe must exit with status 23. Both drivers must pass; a failed stage prints the driver, stage, and exit status.
+The suite uses `gcc_cx.com` and `clang_cx.com` independently. Each builds and runs the `HOST_RUN` and `HOST_MIXED` checks and verifies both `-iquote DIR` and implicit sibling headers. A newly added sibling must immediately shadow a previously used `-I` header. Each APE then builds its own native driver, which must compile the same probe without an explicit search path. A failed stage prints the driver, stage, and exit status.
 
 To test artifacts outside the checkout, pass both absolute paths after `--`. The existing checks remain available for running one case at a time.

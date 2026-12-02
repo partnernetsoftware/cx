@@ -52,8 +52,11 @@ static int is_repo(const char *dir) {
 
 static void dirname_inplace(char *p) {
     char *sl = strrchr(p, '/');
+#ifdef _WIN32
     char *bs = strrchr(p, '\\');
     if (bs && (!sl || bs > sl)) sl = bs;
+    if (sl == p + 2 && p[1] == ':') { sl[1] = 0; return; }
+#endif
     if (!sl) {
         p[0] = '.';
         p[1] = 0;
@@ -169,15 +172,26 @@ static int cxcc_temp_template(char *dst, size_t cap) {
 #endif
 #endif
 
-static int write_temp(const unsigned char *s, size_t n, char *path, size_t path_cap) {
+static int cxcc_workdir(char *dir, size_t cap) {
+#ifdef _WIN32
+    if (cxcc_temp_template(dir, cap)) return -1;
+    int fd = mkstemp(dir);
+    if (fd < 0) return -1;
+    int rc = close(fd);
+    if (unlink(dir) || rc) return -1;
+    return mkdir(dir, 0700);
+#else
+    if (copy_str(dir, cap, "/tmp/cxcc-workXXXXXX")) return -1;
+    return mkdtemp(dir) ? 0 : -1;
+#endif
+}
+
+static int write_temp(const unsigned char *s, size_t n, const char *dir, char *path, size_t path_cap) {
     char tmpl[CXCC_PATH];
     int fd;
     FILE *f;
-#ifdef _WIN32
-    if (cxcc_temp_template(tmpl, sizeof tmpl)) return -1;
-#else
-    if (copy_str(tmpl, sizeof tmpl, "/tmp/cxccXXXXXX")) return -1;
-#endif
+    int k = snprintf(tmpl, sizeof tmpl, "%s/unitXXXXXX", dir);
+    if (k < 0 || (size_t)k >= sizeof tmpl) return -1;
     fd = mkstemp(tmpl);
     if (fd < 0) return -1;
     if (close(fd) != 0) { unlink(tmpl); return -1; }
@@ -742,6 +756,7 @@ int cxm_say(int fd, char *s, int n) {
 
 int cxm_plan(char **paths, int n);
 int cxm_planprint(char **opt, int nopt);
+extern char *cxm_arg[];
 
 /* Windows adds -I <repo>/tools/cxcc-hostinc before -include cx.h.
    -I, not -idirafter: <spawn.h> and <sys/wait.h> must not resolve to the
@@ -828,24 +843,36 @@ static int cxcc_uses_toolkit(const unsigned char *buf, size_t n) {
     return 0;
 }
 
-/* Carried headers trim their own wrappers under the same macro. A source that
-   includes anything may name one of those, so keep the full prelude there. */
-static int cxcc_has_include(const unsigned char *buf, size_t n) {
-    size_t i = 0;
-    while (i < n) {
-        size_t j;
-        if (buf[i++] != '#') continue;
-        while (i < n && (buf[i] == ' ' || buf[i] == '\t')) i++;
-        j = i;
-        if (j + 7 <= n && buf[j] == 'i' && buf[j + 1] == 'n' &&
-            buf[j + 2] == 'c' && buf[j + 3] == 'l' && buf[j + 4] == 'u' &&
-            buf[j + 5] == 'd' && buf[j + 6] == 'e') return 1;
+enum { CXCC_NO_HEADERS, CXCC_ANGLE_HEADERS, CXCC_LOCAL_HEADERS };
+
+/* A language-level include with a literal angle operand cannot consult the
+   source directory. Treat macro operands and ambiguous spellings as local. */
+static int cxcc_header_search(const unsigned char *buf, size_t n) {
+    int kind = CXCC_NO_HEADERS;
+    size_t i;
+    for (i = 0; i < n; i++) {
+        if (i + 1 < n && ((buf[i] == '\\' && (buf[i + 1] == '\n' || buf[i + 1] == '\r')) ||
+                          (buf[i] == '?' && buf[i + 1] == '?'))) return CXCC_LOCAL_HEADERS;
+        if (buf[i] == '_' && n - i >= 13 && !memcmp(buf + i, "__has_include", 13))
+            return CXCC_LOCAL_HEADERS;
+        size_t j = i + 1;
+        if (buf[i] != '#') {
+            if (buf[i] != '%' || j >= n || buf[j++] != ':') continue;
+        }
+        while (j < n && (buf[j] == ' ' || buf[j] == '\t' || buf[j] == '\v' || buf[j] == '\f')) j++;
+        if (j < n && buf[j] == '/') return CXCC_LOCAL_HEADERS; /* intervening comment */
+        if (n - j < 7 || memcmp(buf + j, "include", 7)) continue;
+        j += 7;
+        while (j < n && (buf[j] == ' ' || buf[j] == '\t' || buf[j] == '\v' || buf[j] == '\f')) j++;
+        if (j == n || buf[j] != '<') return CXCC_LOCAL_HEADERS;
+        kind = CXCC_ANGLE_HEADERS;
     }
-    return 0;
+    return kind;
 }
 
-static int cxcc_expand(int argc, char **argv, const char *compiler, const char *cmd,
-                       const char *root, const char *cxh, int *src_at, int nsrc, int has_c) {
+static int cxcc_expand_units(int argc, char **argv, const char *compiler, const char *cmd,
+                             const char *root, const char *cxh, int *src_at, int nsrc, int has_c,
+                             const char *workdir) {
     char *paths[CXCC_SRCS];
     char *cflags[CXCC_PLANARGS];
     char *lflags[CXCC_PLANARGS];
@@ -1007,9 +1034,21 @@ static int cxcc_expand(int argc, char **argv, const char *compiler, const char *
                 size_t ln = 0;
                 char cached[CXCC_PATH];
                 char dep[CXCC_TMP];
-                int cache;
-                int trim;
-                if (cxcc_with_line(fields[1], buf, bn, &lined, &ln)) {
+                char quote_dir[CXCC_PATH];
+                int cache = -1;
+                int headers = cxcc_header_search(buf, bn);
+                int local_headers = headers == CXCC_LOCAL_HEADERS;
+                int trim = headers == CXCC_NO_HEADERS && !cxcc_uses_toolkit(buf, bn);
+                if (local_headers && copy_str(quote_dir, sizeof quote_dir, cxm_arg[nunit])) {
+                    fprintf(stderr, "%s: source directory path too long\n", cmd);
+                    free(buf);
+                    cxcc_unlink_paths(srcs, nunit);
+                    cxcc_unlink_paths(objs, nunit);
+                    free(plan);
+                    return 2;
+                }
+                if (local_headers) dirname_inplace(quote_dir);
+                if (cxcc_with_line(cxm_arg[nunit], buf, bn, &lined, &ln)) {
                     fprintf(stderr, "%s: out of memory\n", cmd);
                     free(buf);
                     cxcc_unlink_paths(srcs, nunit);
@@ -1020,11 +1059,12 @@ static int cxcc_expand(int argc, char **argv, const char *compiler, const char *
                 free(buf);
                 buf = lined;
                 bn = ln;
-                trim = !cxcc_uses_toolkit(buf, bn) && !cxcc_has_include(buf, bn);
-                cache = cxcc_cache_open(root, compiler, cxh, cflags, nc, fields, nf, trim,
-                                        buf, bn, cached, sizeof cached);
+                /* .d lists only headers that were found. A newly created
+                   sibling can shadow an old hit without changing that list. */
+                if (!local_headers) cache = cxcc_cache_open(root, compiler, cxh, cflags, nc, fields, nf, trim,
+                                                           buf, bn, cached, sizeof cached);
                 int reuse = 0;
-                if (write_temp(buf, bn, srcs[nunit], CXCC_TMP)) {
+                if (write_temp(buf, bn, workdir, srcs[nunit], CXCC_TMP)) {
                     fprintf(stderr, "%s: cannot write a temporary copy of %s\n", cmd, fields[1]);
                     free(buf);
                     cxcc_unlink_paths(srcs, nunit);
@@ -1064,6 +1104,10 @@ static int cxcc_expand(int argc, char **argv, const char *compiler, const char *
                             return 2;
                         }
                         av[n++] = "-D__UNISA_FTRIM_LIBC=1";
+                    }
+                    if (local_headers) {
+                        av[n++] = "-iquote";
+                        av[n++] = quote_dir;
                     }
                     for (k = 0; k < nc; k++) {
                         if (n + 8 >= CXCC_PLANARGS) {
@@ -1171,6 +1215,21 @@ static int cxcc_expand(int argc, char **argv, const char *compiler, const char *
     }
     cxcc_unlink_paths(srcs, nunit);
     cxcc_unlink_paths(objs, nunit);
+    return rc;
+}
+
+static int cxcc_expand(int argc, char **argv, const char *compiler, const char *cmd,
+                       const char *root, const char *cxh, int *src_at, int nsrc, int has_c) {
+    char workdir[CXCC_TMP];
+    if (cxcc_workdir(workdir, sizeof workdir)) {
+        fprintf(stderr, "%s: cannot create a private compile directory\n", cmd);
+        return 2;
+    }
+    int rc = cxcc_expand_units(argc, argv, compiler, cmd, root, cxh, src_at, nsrc, has_c, workdir);
+    if (rmdir(workdir) && cx_rmtree(workdir)) {
+        fprintf(stderr, "%s: cannot remove compile directory %s\n", cmd, workdir);
+        if (!rc) rc = 2;
+    }
     return rc;
 }
 
