@@ -55,7 +55,7 @@ sh "$CX_ROOT/clang_cx.com" -run main.cx -- demo
 
 `-E` 将单个 `.cx` 预处理单元输出到 stdout，即使同时指定了 `-o`。模块计划含多个单元时直接拒绝，不输出第一个单元的半截结果。
 
-`-S` 将单个 `.cx` 单元编成宿主汇编。未指定 `-o` 时输出到 stdout，指定 `-o FILE` 时输出到该文件。暂不支持含多个汇编单元的计划。
+`-S` 将 `.cx` 编成宿主汇编，默认输出到 stdout，指定 `-o FILE` 时输出到该文件。在 Linux 上也能合并多个 `.cx` 或混合 `.cx`/`.c` 单元，且保持各单元私有符号隔离：GCC 使用自身 LTO 工具链，Clang 需要 `PATH` 中同主版本的 `llvm-link-<major>`。
 
 Linux 上的 `-b lnx/x86_64` 和 `-b lnx/arm64` 显式选择输出架构。GCC 驱动采用本机 GCC 或 `PATH` 中对应的 GNU 交叉编译器；Clang 驱动选择 Linux GNU 目标，并使用工具链安装提供的目标 sysroot 和链接器。这些开关只构建不运行。其他 `-b` 目标会明确拒绝，不会悄悄产出宿主架构程序。
 
