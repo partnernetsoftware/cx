@@ -16,7 +16,9 @@ tmp=$(mktemp -d)
 for tool in gcc_cx clang_cx; do
     sh "./$tool.com" tests/conform/check-host-run.cx -o "$tmp/$tool-check" || exit
     "$tmp/$tool-check" "$CX_ROOT/$tool.com" || exit
+    sh "./$tool.com" tests/conform/check-host-mixed.cx -o "$tmp/$tool-mixed" || exit
+    "$tmp/$tool-mixed" "$CX_ROOT/$tool.com" || exit
 done
 ```
 
-Both checks print `HOST_RUN pass=2`. They cover `-run` argument separation, child exit status, and removal of the private run directory.
+`HOST_RUN pass=2` covers `-run` argument separation, child exit status, and removal of the private run directory. `HOST_MIXED pass=2` covers shared compile options on `.cx` and `.c` and rejects mixed `-c` without changing the existing output.

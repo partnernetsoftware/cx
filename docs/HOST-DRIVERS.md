@@ -36,6 +36,8 @@ sh "$CX_ROOT/clang_cx.com" main.cx -O2 -o hello-clang
 
 Each program prints `42`. You can omit `CX_ROOT` when running from the CX checkout root. Set it explicitly when launching an APE from elsewhere rather than relying on discovery beside the `.com`. `CX_ROOT` locates the host prelude; it does not replace the project's `cxroot.tsv`.
 
+To link `.cx` and `.c` in one invocation, list both kinds of source. Options such as `-D` and `-include` apply to both; ordinary `.c` files do not get the implicit CX prelude. A mixed-source invocation with `-c` is rejected; compile the inputs separately if you need objects.
+
 ## Inspect the module plan or compile and run
 
 ```sh
