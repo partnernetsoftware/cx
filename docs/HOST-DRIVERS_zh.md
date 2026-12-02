@@ -70,6 +70,17 @@ sh "$CX_ROOT/gcc_cx.com" -cx-interface answer.cx
 
 Windows x86_64 切片也接受 `-b win/x86_64` 和两种 `--target` 拼写，使用 `PATH` 中的本机 MinGW 工具链，只构建不运行。Windows 上的其他显式目标会被拒绝。
 
+Linux 上的 `-b osx/x86_64` 和 `-b osx/arm64` 选择 Darwin 交叉工具链。Clang 需要显式 `-isysroot SDK` 或 `--sysroot=SDK`，无系统头的程序可显式使用 `-nostdinc`，并用 `--ld-path=FILE` 选择 Mach-O 链接器。GCC 路线查找 `x86_64-apple-darwin-gcc` 或 `aarch64-apple-darwin-gcc`，不会自动改用 Clang。
+
+## 从 Linux 交叉构造用户 APE
+
+```sh
+sh "$BOOTSTRAP" "$CX_ROOT/tools/build-cxcc-ape.cx" -- --app \
+  "$BOOTSTRAP" "$APE_PACK" "$CX_ROOT/clang_cx.com" targets.tsv app.com main.c
+```
+
+`BOOTSTRAP`、`APE_PACK` 和驱动路径须为绝对路径；打包器须支持 `--host-pe`。`targets.tsv` 须包含 `win/x86_64`、`lnx/x86_64`、`lnx/arm64`、`osx/x86_64`、`osx/arm64` 各一行。首列为目标，后续各制表符分隔列为一个原生编译器参数；不做 shell 展开。所有输入文件交给同一个所选驱动，五片全部编译且格式正确才写出 `app.com`。引导编译器只运行构造工具和打包器，不编译用户切片。
+
 ## 构造与兼容范围
 
 - [构造命令](../compiler/README.md#gcc-and-clang-host-drivers)从 CX 仓根生成两个 `.com`，每个 APE 有五个切片。Linux x86_64 已原生实跑。Linux ARM64 产物和驱动查询经 QEMU 验证；Windows x86_64 PE 产物和驱动查询经 Wine 验证，两者都不算原生实跑。两个 macOS 切片仅构造；没有 Windows ARM64 切片。

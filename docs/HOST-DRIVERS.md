@@ -70,6 +70,17 @@ From Linux, `-b win/x86_64` and `--target win/x86_64` build 64-bit Windows PE ou
 
 The Windows x86_64 slices also accept `-b win/x86_64` and both `--target` spellings. They use the native MinGW toolchain on `PATH` and build without running. Other explicit targets are rejected on Windows.
 
+On Linux, `-b osx/x86_64` and `-b osx/arm64` select a Darwin cross toolchain. Clang requires an explicit `-isysroot SDK` or `--sysroot=SDK`, or `-nostdinc` for code without system headers. Use `--ld-path=FILE` to select a Mach-O linker. The GCC driver looks for `x86_64-apple-darwin-gcc` or `aarch64-apple-darwin-gcc`; it never falls back to Clang.
+
+## Cross-build an application APE from Linux
+
+```sh
+sh "$BOOTSTRAP" "$CX_ROOT/tools/build-cxcc-ape.cx" -- --app \
+  "$BOOTSTRAP" "$APE_PACK" "$CX_ROOT/clang_cx.com" targets.tsv app.com main.c
+```
+
+`BOOTSTRAP`, `APE_PACK`, and the driver must be absolute paths; the packer must support `--host-pe`. `targets.tsv` must have one row each for `win/x86_64`, `lnx/x86_64`, `lnx/arm64`, `osx/x86_64`, and `osx/arm64`. The first column is the target; each additional tab-separated column is one native compiler argument, without shell expansion. The selected driver builds all sources for all five targets. It writes `app.com` only after all executable formats are checked. The bootstrap runs the orchestration and packer, not the application compiler.
+
 ## Build and compatibility scope
 
 - The [build commands](../compiler/README.md#gcc-and-clang-host-drivers) produce both `.com` files at the checkout root. Each APE has five slices. Linux x86_64 was tested natively. Linux ARM64 outputs and driver inspection commands were tested under QEMU; Windows x86_64 PE outputs and driver inspection commands were tested under Wine. Neither is native execution. Both macOS slices were built only; there is no Windows ARM64 slice.
