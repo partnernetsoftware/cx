@@ -20,4 +20,6 @@ The header probes also cover a macro that expands to a quoted header. A separate
 
 `HOST_RUN` also covers a mixed `.cx` and `.c` invocation with `-save-temps=obj`: the program's exit code is preserved and its private run directory must be gone, including the compiler's side files.
 
+It also runs two explicit `.cx` inputs together, runs and builds two plain `.c` inputs without a CX prelude, and checks argument forwarding in each run.
+
 To test artifacts outside the checkout, pass both absolute paths after `--`. The existing checks remain available for running one case at a time.

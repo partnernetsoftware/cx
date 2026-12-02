@@ -38,6 +38,8 @@ Each program prints `42`. You can omit `CX_ROOT` when running from the CX checko
 
 To link `.cx` and `.c` in one invocation, list both kinds of source. Options such as `-D` and `-include` apply to both; ordinary `.c` files do not get the implicit CX prelude. A mixed-source invocation with `-c` is rejected; compile the inputs separately if you need objects.
 
+With only `.c` sources, the driver passes the invocation to the host compiler without loading a CX prelude or requiring `CX_ROOT`.
+
 Quoted includes in a `.cx` source search its own directory before explicit search directories, including when the driver rewrites the unit. Units that can consult that directory are recompiled so a newly added sibling header cannot be hidden by a cached object. Units with only literal angle includes still use the object cache.
 
 ## Inspect the module plan or compile and run
@@ -47,7 +49,7 @@ sh "$CX_ROOT/gcc_cx.com" -cx-plan main.cx
 sh "$CX_ROOT/clang_cx.com" -run main.cx -- demo
 ```
 
-`-cx-plan` prints the module build plan without emitting a program. `-run` takes one `.cx` main file, builds a temporary executable, and launches it. Arguments after `--` go to the program; this example prints `42` and `demo`. This mode cannot be combined with `-o` and is currently refused on Windows.
+`-cx-plan` prints the module build plan without emitting a program. `-run` accepts one or more `.c` or `.cx` sources, builds a temporary executable, and launches it. Arguments after `--` go to the program; this example prints `42` and `demo`. This mode cannot be combined with `-o` and is currently refused on Windows.
 
 ## Build and compatibility scope
 
