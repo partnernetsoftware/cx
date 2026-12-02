@@ -51,6 +51,8 @@ sh "$CX_ROOT/clang_cx.com" -run main.cx -- demo
 
 `-cx-plan` 只打印模块编译计划，不生成程序。`-run` 接受一个或多个 `.c` 或 `.cx` 源文件，先构造临时程序，再执行它；`--` 之后的参数传给程序，上例输出 `42` 和 `demo`。该模式不接受 `-o`，Windows 入口目前拒绝 `-run`。
 
+没有构建模式选项时默认执行程序；只构建不执行请用 `-o FILE`。默认运行时，源码和编译选项之后的普通位置参数可直接传给程序；像编译选项或源码路径的参数请放在 `--` 后面。
+
 ## 构造与兼容范围
 
 - [构造命令](../compiler/README.md#gcc-and-clang-host-drivers)从 CX 仓根生成两个 `.com`，二进制不入 Git。每个 APE 含 Linux x86_64、Linux ARM64、macOS x86_64、macOS ARM64 和 Windows x86_64 五个切片，体积约 2 MB；没有原生 Windows ARM64 切片。当前迁移实跑只覆盖 Linux x86_64，其他切片只完成构造。

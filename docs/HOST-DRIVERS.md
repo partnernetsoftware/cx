@@ -51,6 +51,8 @@ sh "$CX_ROOT/clang_cx.com" -run main.cx -- demo
 
 `-cx-plan` prints the module build plan without emitting a program. `-run` accepts one or more `.c` or `.cx` sources, builds a temporary executable, and launches it. Arguments after `--` go to the program; this example prints `42` and `demo`. This mode cannot be combined with `-o` and is currently refused on Windows.
 
+With no build-mode flag, the driver runs the program by default. Use `-o FILE` to build without running. In default mode, after the sources and compiler options, a plain positional argument can start the program arguments; use `--` to pass an argument that looks like a compiler option or a source path.
+
 ## Build and compatibility scope
 
 - The [build commands](../compiler/README.md#gcc-and-clang-host-drivers) produce both `.com` files at the checkout root. The binaries are not tracked by Git. Each APE is about 2 MB with five slices: Linux x86_64 and ARM64, macOS x86_64 and ARM64, and Windows x86_64. There is no native Windows ARM64 slice. Migration smoke tests ran on Linux x86_64 only; other slices were built, not run.
