@@ -16,4 +16,6 @@ cx tests/conform/check-host-drivers.cx --
 
 The suite uses `gcc_cx.com` and `clang_cx.com` independently. Each builds and runs the `HOST_RUN` and `HOST_MIXED` checks and verifies both `-iquote DIR` and implicit sibling headers. A newly added sibling must immediately shadow a previously used `-I` header. Each APE then builds its own native driver, which must compile the same probe without an explicit search path. A failed stage prints the driver, stage, and exit status.
 
+`HOST_RUN` also covers a mixed `.cx` and `.c` invocation with `-save-temps=obj`: the program's exit code is preserved and its private run directory must be gone, including the compiler's side files.
+
 To test artifacts outside the checkout, pass both absolute paths after `--`. The existing checks remain available for running one case at a time.
