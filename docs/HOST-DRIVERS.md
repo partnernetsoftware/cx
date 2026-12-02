@@ -55,6 +55,8 @@ With no build-mode flag, the driver runs the program by default. Use `-o FILE` t
 
 `-E` on a single `.cx` preprocessing unit writes its preprocessed text to stdout, even with `-o`. It rejects requests whose module plan contains more than one unit instead of producing partial output.
 
+On Linux, `-b lnx/x86_64` and `-b lnx/arm64` select the output architecture explicitly. The GCC driver uses the native GCC or the corresponding GNU cross compiler on `PATH`; the Clang driver selects the Linux GNU target and uses the installation's target sysroot and linker. These switches build without running. Other `-b` targets are rejected rather than silently producing a host executable.
+
 ## Build and compatibility scope
 
 - The [build commands](../compiler/README.md#gcc-and-clang-host-drivers) produce both `.com` files at the checkout root. The binaries are not tracked by Git. Each APE is about 2 MB with five slices: Linux x86_64 and ARM64, macOS x86_64 and ARM64, and Windows x86_64. There is no native Windows ARM64 slice. Migration smoke tests ran on Linux x86_64 only; other slices were built, not run.

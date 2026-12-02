@@ -55,6 +55,8 @@ sh "$CX_ROOT/clang_cx.com" -run main.cx -- demo
 
 `-E` 将单个 `.cx` 预处理单元输出到 stdout，即使同时指定了 `-o`。模块计划含多个单元时直接拒绝，不输出第一个单元的半截结果。
 
+Linux 上的 `-b lnx/x86_64` 和 `-b lnx/arm64` 显式选择输出架构。GCC 驱动采用本机 GCC 或 `PATH` 中对应的 GNU 交叉编译器；Clang 驱动选择 Linux GNU 目标，并使用工具链安装提供的目标 sysroot 和链接器。这些开关只构建不运行。其他 `-b` 目标会明确拒绝，不会悄悄产出宿主架构程序。
+
 ## 构造与兼容范围
 
 - [构造命令](../compiler/README.md#gcc-and-clang-host-drivers)从 CX 仓根生成两个 `.com`，二进制不入 Git。每个 APE 含 Linux x86_64、Linux ARM64、macOS x86_64、macOS ARM64 和 Windows x86_64 五个切片，体积约 2 MB；没有原生 Windows ARM64 切片。当前迁移实跑只覆盖 Linux x86_64，其他切片只完成构造。
