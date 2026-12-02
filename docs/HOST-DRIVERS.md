@@ -49,9 +49,12 @@ Quoted includes in a `.cx` source search its own directory before explicit searc
 ```sh
 sh "$CX_ROOT/gcc_cx.com" -cx-plan main.cx
 sh "$CX_ROOT/clang_cx.com" -run main.cx -- demo
+sh "$CX_ROOT/gcc_cx.com" -cx-interface answer.cx
 ```
 
 `-cx-plan` prints the module build plan without emitting a program. `-run` accepts one or more `.c` or `.cx` sources, builds a temporary executable, and launches it. Arguments after `--` go to the program; this example prints `42` and `demo`. This mode cannot be combined with `-o` and is currently refused on Windows.
+
+`-cx-interface` prints the first source module's CXIF header, including its public declarations but not private functions or function bodies. Neither inspection mode requires a host compiler.
 
 With no build-mode flag, the driver runs the program by default. Use `-o FILE` to build without running. In default mode, after the sources and compiler options, a plain positional argument can start the program arguments; use `--` to pass an argument that looks like a compiler option or a source path.
 

@@ -49,9 +49,12 @@ sh "$CX_ROOT/clang_cx.com" main.cx -O2 -o hello-clang
 ```sh
 sh "$CX_ROOT/gcc_cx.com" -cx-plan main.cx
 sh "$CX_ROOT/clang_cx.com" -run main.cx -- demo
+sh "$CX_ROOT/gcc_cx.com" -cx-interface answer.cx
 ```
 
 `-cx-plan` 只打印模块编译计划，不生成程序。`-run` 接受一个或多个 `.c` 或 `.cx` 源文件，先构造临时程序，再执行它；`--` 之后的参数传给程序，上例输出 `42` 和 `demo`。该模式不接受 `-o`，Windows 入口目前拒绝 `-run`。
+
+`-cx-interface` 输出第一个源码模块的 CXIF 头，包含公开声明，不含私有函数或函数体。两种查询都不需要宿主编译器。
 
 没有构建模式选项时默认执行程序；只构建不执行请用 `-o FILE`。默认运行时，源码和编译选项之后的普通位置参数可直接传给程序；像编译选项或源码路径的参数请放在 `--` 后面。
 
