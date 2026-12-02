@@ -1,0 +1,54 @@
+# GCC 与 Clang 的 CX 宿主驱动
+
+[English](HOST-DRIVERS.md) | 中文
+
+`gcc_cx.com` 和 `clang_cx.com` 用同一套 CX 模块规划器展开 `.cx` 源码，再分别调用 `PATH` 中的 `gcc` 和 `clang` 进行编译、链接。它们不是 `cx.com`，也不内置 GCC 或 Clang。使用已构造的驱动不需要 `unisacc.com`；构造 APE 本身需要引导编译器和打包器。
+
+## 从外部项目编译
+
+以下命令适用于 Linux shell。先将 `CX_ROOT` 指向包含两个 `.com` 和 `include/cx.h` 的 CX 检出目录。在另一个项目目录中创建两个文件：
+
+`answer.cx`：
+
+```c
+#pragma cx module answer
+int answer_value(void) { return 42; }
+```
+
+`main.cx`：
+
+```c
+#pragma cx use answer
+int main(int argc, char **argv) {
+    printf("%d\n", answer_value());
+    if (argc > 1) puts(argv[1]);
+    return 0;
+}
+```
+
+```sh
+export CX_ROOT="$HOME/repos/cx"
+sh "$CX_ROOT/gcc_cx.com" main.cx -O2 -o hello-gcc
+sh "$CX_ROOT/clang_cx.com" main.cx -O2 -o hello-clang
+./hello-gcc
+./hello-clang
+```
+
+两次运行各打印 `42`。从 CX 仓库根目录调用时可省略 `CX_ROOT`；从外部目录调用 APE 时显式设置它，不要依赖 `.com` 所在目录被自动识别。`CX_ROOT` 用于定位宿主前导头，不替代项目的 `cxroot.tsv`。
+
+## 查看模块计划，或编译后直接运行
+
+```sh
+sh "$CX_ROOT/gcc_cx.com" -cx-plan main.cx
+sh "$CX_ROOT/clang_cx.com" -run main.cx -- demo
+```
+
+`-cx-plan` 只打印模块编译计划，不生成程序。`-run` 接受一个 `.cx` 主文件，先构造临时程序，再执行它；`--` 之后的参数传给程序，上例输出 `42` 和 `demo`。该模式不接受 `-o`，Windows 入口目前拒绝 `-run`。
+
+## 构造与兼容范围
+
+Linux 上，Clang 驱动可能在程序成功后仍报告临时目录清理警告。若要自行管理产物位置，改用 `-o` 并手动运行产物。
+
+- [构造命令](../compiler/README.md#gcc-and-clang-host-drivers)从 CX 仓根生成两个 `.com`，二进制不入 Git。每个 APE 含 Linux x86_64、Linux ARM64、macOS x86_64、macOS ARM64 和 Windows x86_64 五个切片，体积约 2 MB；没有原生 Windows ARM64 切片。当前迁移实跑只覆盖 Linux x86_64，其他切片只完成构造。
+- 驱动内置模块规划器和进程执行层；宿主编译器、`include/cx.h` 及配套头、应用依赖的库源码均外置。`cx-pkgs` 通过项目自己的 `cxroot.tsv` 映射，不随 `.com` 自动安装。
+- 这条路径使用宿主 C 编译器的 ABI，不提供 `cx.com` 的产品侧检查保证，也不意味着所有 `cx-pkgs` 包已兼容。例如，`jq-lite` 的依赖闭包曾在 `std/sys/fs.cx` 暴露宿主文件系统 ABI 差异；不把构造成功或基础模块用例通过当作全库验证。

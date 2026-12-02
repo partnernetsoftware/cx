@@ -38,6 +38,7 @@ maintenance: keep README.md and README_zh.md in lockstep: same section ids in th
 ## Documentation & Handshake Specs
 
 - **Architecture & Brand Blueprint:** [English (`docs/BLUEPRINT.md`)](docs/BLUEPRINT.md) · [中文 (`docs/BLUEPRINT_zh.md`)](docs/BLUEPRINT_zh.md)
+- **GCC and Clang host drivers:** [English (`docs/HOST-DRIVERS.md`)](docs/HOST-DRIVERS.md) · [中文 (`docs/HOST-DRIVERS_zh.md`)](docs/HOST-DRIVERS_zh.md)
 - **`cx` CLI & `cx.toml` / `cx.lock` Spec:** [English (`docs/CLI-AND-PKG-SPEC.md`)](docs/CLI-AND-PKG-SPEC.md) · [中文 (`docs/CLI-AND-PKG-SPEC_zh.md`)](docs/CLI-AND-PKG-SPEC_zh.md)
 - **`v0.2.0` Cutover Handshake Checklist:** [English (`docs/CUTOVER-CHECKLIST.md`)](docs/CUTOVER-CHECKLIST.md) · [中文 (`docs/CUTOVER-CHECKLIST_zh.md`)](docs/CUTOVER-CHECKLIST_zh.md)
 

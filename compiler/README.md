@@ -22,4 +22,4 @@ sh "$BOOTSTRAP" tools/build-cxcc-ape.cx -- "$BOOTSTRAP" "$APE_PACK" clang_cx .cx
 
 Both variables must be absolute paths. The commands may run in parallel with separate staging directories, neither of which may already exist. They write `gcc_cx.com` and `clang_cx.com` at the checkout root. Each has five slices; there is no native Windows ARM64 slice.
 
-The built drivers do not need `unisacc.com`. They do need the matching system `gcc` or `clang` on `PATH` and this checkout's `include/` tree. For calls from another checkout, set `CX_ROOT` to this repository root.
+For prerequisites, usage examples and current limits, see the [host driver guide](../docs/HOST-DRIVERS.md) or its [Chinese edition](../docs/HOST-DRIVERS_zh.md).

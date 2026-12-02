@@ -1,0 +1,54 @@
+# GCC and Clang host drivers for CX
+
+English | [中文](HOST-DRIVERS_zh.md)
+
+`gcc_cx.com` and `clang_cx.com` share a CX module planner that expands `.cx` sources before handing compilation and linking to `gcc` or `clang` on `PATH`. Neither is `cx.com`, and neither bundles its host compiler. Running an existing driver does not require `unisacc.com`; building an APE driver requires a bootstrap compiler and packer.
+
+## Compile from another project
+
+These commands use a Linux shell. Set `CX_ROOT` to the CX checkout containing both `.com` files and `include/cx.h`. Create two files in a separate project directory:
+
+`answer.cx`:
+
+```c
+#pragma cx module answer
+int answer_value(void) { return 42; }
+```
+
+`main.cx`:
+
+```c
+#pragma cx use answer
+int main(int argc, char **argv) {
+    printf("%d\n", answer_value());
+    if (argc > 1) puts(argv[1]);
+    return 0;
+}
+```
+
+```sh
+export CX_ROOT="$HOME/repos/cx"
+sh "$CX_ROOT/gcc_cx.com" main.cx -O2 -o hello-gcc
+sh "$CX_ROOT/clang_cx.com" main.cx -O2 -o hello-clang
+./hello-gcc
+./hello-clang
+```
+
+Each program prints `42`. You can omit `CX_ROOT` when running from the CX checkout root. Set it explicitly when launching an APE from elsewhere rather than relying on discovery beside the `.com`. `CX_ROOT` locates the host prelude; it does not replace the project's `cxroot.tsv`.
+
+## Inspect the module plan or compile and run
+
+```sh
+sh "$CX_ROOT/gcc_cx.com" -cx-plan main.cx
+sh "$CX_ROOT/clang_cx.com" -run main.cx -- demo
+```
+
+`-cx-plan` prints the module build plan without emitting a program. `-run` takes one `.cx` main file, builds a temporary executable, and launches it. Arguments after `--` go to the program; this example prints `42` and `demo`. This mode cannot be combined with `-o` and is currently refused on Windows.
+
+## Build and compatibility scope
+
+On Linux, the Clang driver can print a temporary-directory cleanup warning even when the program succeeds. Use `-o` and run the output explicitly if you want to manage the output path yourself.
+
+- The [build commands](../compiler/README.md#gcc-and-clang-host-drivers) produce both `.com` files at the checkout root. The binaries are not tracked by Git. Each APE is about 2 MB with five slices: Linux x86_64 and ARM64, macOS x86_64 and ARM64, and Windows x86_64. There is no native Windows ARM64 slice. Migration smoke tests ran on Linux x86_64 only; other slices were built, not run.
+- Module planning and process launching are built in. The host compiler, `include/cx.h` and its companion headers, and library sources remain external. Map `cx-pkgs` in the project's `cxroot.tsv`; the driver does not install it.
+- These drivers use the host C compiler's ABI, not the product-side checks provided by `cx.com`. Passing a small module example is not a package compatibility guarantee. For example, `jq-lite` previously exposed a host filesystem ABI mismatch in its `std/sys/fs.cx` dependency.
