@@ -64,6 +64,8 @@ sh "$CX_ROOT/gcc_cx.com" -cx-interface answer.cx
 
 在 Linux 上，`-b TARGET`、`--target TARGET` 和 `--target=TARGET` 均可选择 `lnx/x86_64` 或 `lnx/arm64`。这些选项只构建不运行，并保留 `-E`、`-S`、`-c`。GCC 驱动使用本机 GCC 或 `PATH` 中对应的 GNU 交叉编译器；Clang 驱动使用 Linux GNU 目标和已安装的目标 sysroot、链接器。不支持的产品目标、重复选择目标及与 `-run` 同用都会明确拒绝，不会悄悄产出宿主架构程序。
 
+`-t TARGET` 选择同一工具链，默认将原生汇编写到 stdout，也可用 `-o FILE` 写文件。指定 `-E` 或 `-c` 时保留该模式。输出供宿主汇编器使用，不是 `unisacc.com` 的虚拟 tape 格式。
+
 ## 构造与兼容范围
 
 - [构造命令](../compiler/README.md#gcc-and-clang-host-drivers)从 CX 仓根生成两个 `.com`，二进制不入 Git。每个 APE 含 Linux x86_64、Linux ARM64、macOS x86_64、macOS ARM64 和 Windows x86_64 五个切片，体积约 2 MB；没有原生 Windows ARM64 切片。当前迁移实跑只覆盖 Linux x86_64，其他切片只完成构造。

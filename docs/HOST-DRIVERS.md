@@ -64,6 +64,8 @@ With no build-mode flag, the driver runs the program by default. Use `-o FILE` t
 
 On Linux, `-b TARGET`, `--target TARGET`, and `--target=TARGET` select the output architecture for `lnx/x86_64` or `lnx/arm64`. They build without running and preserve `-E`, `-S`, and `-c`. The GCC driver uses native GCC or the corresponding GNU cross compiler on `PATH`; the Clang driver uses the Linux GNU target and the installation's target sysroot and linker. Unsupported product targets, multiple selectors, and combinations with `-run` are rejected rather than silently producing a host executable.
 
+`-t TARGET` selects the same toolchain and defaults to native assembly on stdout (or `-o FILE`). If `-E` or `-c` is present, that mode is kept. The assembly is for the host assembler, not `unisacc.com`'s virtual tape format.
+
 ## Build and compatibility scope
 
 - The [build commands](../compiler/README.md#gcc-and-clang-host-drivers) produce both `.com` files at the checkout root. The binaries are not tracked by Git. Each APE is about 2 MB with five slices: Linux x86_64 and ARM64, macOS x86_64 and ARM64, and Windows x86_64. There is no native Windows ARM64 slice. Migration smoke tests ran on Linux x86_64 only; other slices were built, not run.
