@@ -62,7 +62,7 @@ With no build-mode flag, the driver runs the program by default. Use `-o FILE` t
 
 `-S` emits native assembler text to stdout, or to a file with `-o FILE`. On Linux it also combines multiple `.cx` or mixed `.cx`/`.c` units while keeping their private symbols separate: GCC uses its LTO toolchain; Clang requires `llvm-link-<major>` on `PATH`, matching the Clang major version.
 
-On Linux, `-b lnx/x86_64` and `-b lnx/arm64` select the output architecture explicitly. The GCC driver uses the native GCC or the corresponding GNU cross compiler on `PATH`; the Clang driver selects the Linux GNU target and uses the installation's target sysroot and linker. These switches build without running. Other `-b` targets are rejected rather than silently producing a host executable.
+On Linux, `-b TARGET`, `--target TARGET`, and `--target=TARGET` select the output architecture for `lnx/x86_64` or `lnx/arm64`. They build without running and preserve `-E`, `-S`, and `-c`. The GCC driver uses native GCC or the corresponding GNU cross compiler on `PATH`; the Clang driver uses the Linux GNU target and the installation's target sysroot and linker. Unsupported product targets, multiple selectors, and combinations with `-run` are rejected rather than silently producing a host executable.
 
 ## Build and compatibility scope
 

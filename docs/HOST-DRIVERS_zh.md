@@ -62,7 +62,7 @@ sh "$CX_ROOT/gcc_cx.com" -cx-interface answer.cx
 
 `-S` 将 `.cx` 编成宿主汇编，默认输出到 stdout，指定 `-o FILE` 时输出到该文件。在 Linux 上也能合并多个 `.cx` 或混合 `.cx`/`.c` 单元，且保持各单元私有符号隔离：GCC 使用自身 LTO 工具链，Clang 需要 `PATH` 中同主版本的 `llvm-link-<major>`。
 
-Linux 上的 `-b lnx/x86_64` 和 `-b lnx/arm64` 显式选择输出架构。GCC 驱动采用本机 GCC 或 `PATH` 中对应的 GNU 交叉编译器；Clang 驱动选择 Linux GNU 目标，并使用工具链安装提供的目标 sysroot 和链接器。这些开关只构建不运行。其他 `-b` 目标会明确拒绝，不会悄悄产出宿主架构程序。
+在 Linux 上，`-b TARGET`、`--target TARGET` 和 `--target=TARGET` 均可选择 `lnx/x86_64` 或 `lnx/arm64`。这些选项只构建不运行，并保留 `-E`、`-S`、`-c`。GCC 驱动使用本机 GCC 或 `PATH` 中对应的 GNU 交叉编译器；Clang 驱动使用 Linux GNU 目标和已安装的目标 sysroot、链接器。不支持的产品目标、重复选择目标及与 `-run` 同用都会明确拒绝，不会悄悄产出宿主架构程序。
 
 ## 构造与兼容范围
 
