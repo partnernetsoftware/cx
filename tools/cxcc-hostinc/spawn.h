@@ -27,6 +27,7 @@
 #include <io.h>
 #include <limits.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <windows.h>
@@ -45,6 +46,45 @@ static FARPROC cxcc_kernel_proc(const char *name) {
 #define _ux_load(dst, name) ((dst) = (__u_word)cxcc_kernel_proc(name))
 #define _ux_go(dst, proc, path, level, data, unused) \
     ((void)(unused), (dst) = (__u_word)((cxcc_file_attributes_ex)(proc))((path), (level), (data)))
+
+static int cxcc_private_mkdir(const char *path) {
+    typedef BOOL (WINAPI *open_token)(HANDLE, DWORD, PHANDLE);
+    typedef BOOL (WINAPI *get_token)(HANDLE, TOKEN_INFORMATION_CLASS, LPVOID, DWORD, PDWORD);
+    typedef BOOL (WINAPI *sid_string)(PSID, LPSTR *);
+    typedef BOOL (WINAPI *sddl_descriptor)(LPCSTR, DWORD, PSECURITY_DESCRIPTOR *, PULONG);
+    typedef BOOL (WINAPI *volume_root)(LPCSTR, LPSTR, DWORD);
+    volume_root root = (volume_root)cxcc_kernel_proc("GetVolumePathNameA");
+    char volume[MAX_PATH];
+    DWORD fs_flags = 0;
+    if (!root || !root(path, volume, sizeof volume) ||
+        !GetVolumeInformationA(volume, 0, 0, 0, 0, &fs_flags, 0, 0) ||
+        !(fs_flags & FILE_PERSISTENT_ACLS)) return -1;
+    HMODULE lib = LoadLibraryA("advapi32.dll");
+    if (!lib) return -1;
+    open_token open = (open_token)GetProcAddress(lib, "OpenProcessToken");
+    get_token get = (get_token)GetProcAddress(lib, "GetTokenInformation");
+    sid_string stringify = (sid_string)GetProcAddress(lib, "ConvertSidToStringSidA");
+    sddl_descriptor convert = (sddl_descriptor)GetProcAddress(lib, "ConvertStringSecurityDescriptorToSecurityDescriptorA");
+    HANDLE token = 0;
+    union { TOKEN_USER user; unsigned char storage[128]; } info;
+    DWORD used = 0;
+    char *sid = 0, sddl[256];
+    PSECURITY_DESCRIPTOR sd = 0;
+    int rc = -1;
+    if (open && get && stringify && convert && open(GetCurrentProcess(), TOKEN_QUERY, &token) &&
+        get(token, TokenUser, &info, sizeof info, &used) && stringify(info.user.User.Sid, &sid)) {
+        int n = snprintf(sddl, sizeof sddl, "D:P(A;OICI;FA;;;%s)(A;OICI;FA;;;SY)", sid);
+        if (n >= 0 && n < (int)sizeof sddl && convert(sddl, 1, &sd, 0)) {
+            SECURITY_ATTRIBUTES sa = {sizeof sa, sd, FALSE};
+            if (CreateDirectoryA(path, &sa)) rc = 0;
+        }
+    }
+    if (token) CloseHandle(token);
+    if (sid) LocalFree(sid);
+    if (sd) LocalFree(sd);
+    FreeLibrary(lib);
+    return rc;
+}
 #ifndef PATH_MAX
 #define PATH_MAX 260
 #endif

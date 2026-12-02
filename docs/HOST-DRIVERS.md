@@ -52,7 +52,7 @@ sh "$CX_ROOT/clang_cx.com" -run main.cx -- demo
 sh "$CX_ROOT/gcc_cx.com" -cx-interface answer.cx
 ```
 
-`-cx-plan` prints the module build plan without emitting a program. `-run` accepts one or more `.c` or `.cx` sources, builds a temporary executable, and launches it. Arguments after `--` go to the program; this example prints `42` and `demo`. This mode cannot be combined with `-o` and is currently refused on Windows.
+`-cx-plan` prints the module build plan without emitting a program. `-run` accepts one or more `.c` or `.cx` sources, builds a temporary executable, and launches it. Arguments after `--` go to the program; this example prints `42` and `demo`. This mode cannot be combined with `-o`. On Windows, the temporary filesystem must support persistent ACLs so the driver can restrict the executable directory to the current user and Local System.
 
 `-cx-interface` prints the first source module's CXIF header, including its public declarations but not private functions or function bodies. Neither inspection mode requires a host compiler.
 
