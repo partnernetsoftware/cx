@@ -56,7 +56,7 @@ sh "$CX_ROOT/gcc_cx.com" -cx-interface answer.cx
 
 `-cx-interface` prints the first source module's CXIF header, including its public declarations but not private functions or function bodies. Neither inspection mode requires a host compiler.
 
-With no build-mode flag, the driver runs the program by default. Use `-o FILE` to build without running. In default mode, after the sources and compiler options, a plain positional argument can start the program arguments; use `--` to pass an argument that looks like a compiler option or a source path.
+With no build-mode flag, the driver runs the program by default. Use `-o FILE` to build without running. In default or explicit `-run` mode, with no `--`, the first plain positional argument after a source that is not another source or an `.o`, `.a`, or `.so` input starts the program arguments. All later tokens are passed unchanged. Prefer `--` when the first argument resembles an option or an input file.
 
 `-E` on a single `.cx` preprocessing unit writes its preprocessed text to stdout, even with `-o`. It rejects requests whose module plan contains more than one unit instead of producing partial output.
 
