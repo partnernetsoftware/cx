@@ -14,6 +14,8 @@ Run from the CX checkout root after building both APEs:
 cx tests/conform/check-host-drivers.cx --
 ```
 
+Some sub-checks `cd` into a temporary directory. When `CX_ROOT` is unset or empty, the suite exports the checkout root as `CX_ROOT` so those child processes can still find `include/cx.h`; setting `CX_ROOT="$PWD"` explicitly also works.
+
 The suite uses `gcc_cx.com` and `clang_cx.com` independently. Each builds and runs the `HOST_RUN` and `HOST_MIXED` checks and verifies both `-iquote DIR` and implicit sibling headers. A newly added sibling must immediately shadow a previously used `-I` header. Each APE then builds its own native driver, which must compile the same probe without an explicit search path. A failed stage prints the driver, stage, and exit status.
 
 The header probes also cover a macro that expands to a quoted header. A separate unit includes both a quoted sibling and an angle-bracket header: the angle-bracket include must use the explicit `-I` directory, not the implicit sibling search used by the quoted include.

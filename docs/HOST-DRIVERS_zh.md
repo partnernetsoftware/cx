@@ -58,6 +58,8 @@ sh "$CX_ROOT/gcc_cx.com" -cx-interface answer.cx
 
 `-cx-interface` 输出第一个源码模块的 CXIF 头，包含公开声明，不含私有函数或函数体。两种查询都不需要宿主编译器。
 
+单个裸 `-` 在纯 C 直通路径上表示标准输入源，可与普通 `.c` 混用。用户未显式给出 `-x` 时，驱动在 `-` 前注入 `-x c`；其后还有输入时再补 `-x none` 复位，因此 `gcc_cx - < main.c` 会把标准输入按 C 编译。`-c`、`-E`、`-S`、`-o` 沿用宿主编译器语义：`-c -` 产出 `./-.o`，`-E -` 输出到 stdout，`-S -o FILE -` 写 `FILE`。该路径之外一律拒绝标准输入：`-` 只能出现一次，不能与任何 `.cx` 输入同现，也不能配 `-cx-plan` 或 `-cx-interface`；每种拒绝都以 2 退出，且发生在创建任何临时目录之前。`-run` 下标准输入被编译期消费，程序启动时标准输入已处于文件末尾，程序看到的 `argv[0]` 为 `-`。
+
 没有构建模式选项时默认执行程序；只构建不执行，请在任何程序参数之前指定 `-o FILE`。没有 `--` 时，源码之后第一个既不是源码也不是 `.s`、`.S`、`.o`、`.a`、`.so` 输入的普通位置参数开启程序尾参；后续参数原样传递，包括 `-o` 和 `--help`。首个程序参数形似选项或输入文件时，请放在 `--` 后。边界之前仍接受编译选项；运行模式下，驱动会在调用编译器前拒绝 `-h`、`--help` 和缺值的选项。
 
 `-E` 将单个 `.cx` 预处理单元输出到 stdout，即使同时指定了 `-o`。模块计划含多个单元时直接拒绝，不输出第一个单元的半截结果。
@@ -97,4 +99,4 @@ sh "$BOOTSTRAP" "$CX_ROOT/tools/build-cxcc-ape.cx" -- --app \
 - 驱动内置模块规划器和进程执行层；宿主编译器、`include/cx.h` 及配套头、应用依赖的库源码均外置。`cx-pkgs` 通过项目自己的 `cxroot.tsv` 映射，不随 `.com` 自动安装。
 - 这条路径使用宿主 C 编译器的 ABI，不提供 `cx.com` 的产品侧检查保证，也不意味着所有 `cx-pkgs` 包已兼容。例如，`jq-lite` 的依赖闭包曾在 `std/sys/fs.cx` 暴露宿主文件系统 ABI 差异；不把构造成功或基础模块用例通过当作全库验证。
 
-在仓根运行 `cx tests/conform/check-host-drivers.cx --` 可执行 [Linux 双宿主套件](../tests/conform/README.md#linux-host-driver-suite)，验证两套 APE 的运行模式、混合编译和本机自编。
+在仓根运行 `cx tests/conform/check-host-drivers.cx --` 可执行 [Linux 双宿主套件](../tests/conform/README.md#linux-host-driver-suite)，验证两套 APE 的运行模式、混合编译和本机自编。部分子检查会进入临时目录；`CX_ROOT` 未设置或为空时，套件会把仓根导出为 `CX_ROOT`，供这些子进程查找 `include/cx.h`。
