@@ -46,6 +46,7 @@ CX_ROOT="$PWD" cx tests/conform/check-host-win-arm64.cx -- \
 ```
 
 The check combines two CX units with same-named private functions into one ARM64 COFF object, checks that a duplicate public definition is rejected without altering the object, and relinks that object with an ordinary C entry point. It verifies the resulting ARM64 PE32+ and its UCRT stdio import. On success the output directory contains only `app.exe` and `SHA256SUMS`; on failure no candidate is retained. It will not overwrite an existing output directory.
+The fixture disables the PE link timestamp so the same driver and toolchain can reconstruct the same bytes independently of build time.
 
 This is a build check, not native execution. On native Windows ARM64, verify `app.exe` against `SHA256SUMS` before running it. Both `a` and `wrong` must print `WIN_ARM64:26` followed by a newline and exit `19` and `7`, respectively. Do not rebuild the program on the Windows runner.
 
