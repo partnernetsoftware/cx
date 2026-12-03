@@ -44,6 +44,8 @@ sh "$CX_ROOT/clang_cx.com" main.cx -O2 -o hello-clang
 
 `--help` 打印驱动用法，不需要源码或宿主编译器。`--version`（也可写成 `-version`）显示 `PATH` 中所用宿主编译器的版本，而不是引导编译器的版本。
 
+没有源文件时，驱动无法识别的选项会报告 `unknown option '-X' (see --help)` 并以 2 退出，不再误报成缺少源码；此时裸 `-h` 走同一路径。完全无参数的调用仍报告 `-run requires at least one .c or .cx source file`。驱动会转发的选项，包括 `-DNAME`、`-x c`、`-std=c99` 这类带值或粘连写法，不会被判为未知。
+
 `.cx` 的引号头先在源文件同目录查找，再查显式搜索目录；驱动改写源单元时也一样。可能查同目录头的单元会重新编译，避免新增的同目录头被旧对象缓存遮蔽；只含字面量角括号头的单元仍可复用对象缓存。
 
 ## 查看模块计划，或编译后直接运行
@@ -68,7 +70,7 @@ sh "$CX_ROOT/gcc_cx.com" -cx-interface answer.cx
 
 对 `.cx` 的对象构建或链接构建，`-MD` 和 `-MMD` 随实际编译收集同类依赖，只在最终构建成功后写规则。规则目标是构建产物：`-c -o out/one.o` 写 `out/one.d`，`-o app` 写 `app.d`，默认链接写 `a.out.d`（Windows 写 `a.exe.d`）。`-MF`、`-MT`、`-MQ`、`-MP` 沿用上述约定。模块解析、编译、对象合并或最终链接失败时，保留已有构建产物和依赖文件。`-MD` 和 `-MMD` 同时出现时最后一个生效；与 `-M` 或 `-MM` 混用时只扫描依赖，未指定 `-MF` 则写到 stdout。
 
-`-S` 将 `.cx` 编成宿主汇编，默认输出到 stdout，指定 `-o FILE` 时输出到该文件。在 Linux 上也能合并多个 `.cx` 或混合 `.cx`/`.c` 单元，且保持各单元私有符号隔离：GCC 使用自身 LTO 工具链，Clang 需要 `PATH` 中同主版本的 `llvm-link-<major>`。
+`-S` 将 `.cx` 编成宿主汇编，默认输出到 stdout，指定 `-o FILE` 时输出到该文件。在 Linux 上也能合并多个 `.cx` 或混合 `.cx`/`.c` 单元，且保持各单元私有符号隔离：GCC 使用自身 LTO 工具链，Clang 需要 `PATH` 中同主版本的 `llvm-link-<major>`。该链接器无法启动或非零退出时，驱动报告 `cannot run llvm-link-<major>`，给出所需主版本与 `PATH` 提示，以非零码退出，且不留下半成品汇编。
 
 在 Linux 上，`-b TARGET`、`--target TARGET` 和 `--target=TARGET` 均可选择 `lnx/x86_64` 或 `lnx/arm64`。这些选项只构建不运行，并保留 `-E`、`-S`、`-c`。GCC 驱动使用本机 GCC 或 `PATH` 中对应的 GNU 交叉编译器；Clang 驱动使用 Linux GNU 目标和已安装的目标 sysroot、链接器。不支持的产品目标、重复选择目标及与 `-run` 同用都会明确拒绝，不会悄悄产出宿主架构程序。
 

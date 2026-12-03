@@ -44,6 +44,8 @@ With only `.c` sources, the driver passes the invocation to the host compiler wi
 
 `--help` prints the driver's usage without a source file or host compiler. `--version` (also `-version`) reports the selected host compiler's version from `PATH`, not the bootstrap compiler's version.
 
+With no source file, an option the driver does not recognize is reported as `unknown option '-X' (see --help)` and exits 2, instead of the misleading missing-source message; a bare `-h` at that point follows the same path. An invocation with no arguments still reports `-run requires at least one .c or .cx source file`. Options the driver forwards, including attached forms such as `-DNAME`, `-x c`, and `-std=c99`, are not mistaken for unknown ones.
+
 Quoted includes in a `.cx` source search its own directory before explicit search directories, including when the driver rewrites the unit. Units that can consult that directory are recompiled so a newly added sibling header cannot be hidden by a cached object. Units with only literal angle includes still use the object cache.
 
 ## Inspect the module plan or compile and run
@@ -68,7 +70,7 @@ For `.cx` inputs, `-M` and `-MM` scan the whole module plan with the selected co
 
 With `.cx` object or link builds, `-MD` and `-MMD` collect the same dependencies during the actual compilation and write the rule only after the final build succeeds. The rule targets the output: `-c -o out/one.o` writes `out/one.d`, `-o app` writes `app.d`, and a default link writes `a.out.d` (`a.exe.d` on Windows). `-MF`, `-MT`, `-MQ` and `-MP` use the same conventions as above. A failed module resolution, compilation, object merge, or final link leaves both an existing output and an existing dependency file unchanged. If both `-MD` and `-MMD` appear, the last one wins. When either is combined with `-M` or `-MM`, only the scan runs and it writes to stdout unless `-MF` is specified.
 
-`-S` emits native assembler text to stdout, or to a file with `-o FILE`. On Linux it also combines multiple `.cx` or mixed `.cx`/`.c` units while keeping their private symbols separate: GCC uses its LTO toolchain; Clang requires `llvm-link-<major>` on `PATH`, matching the Clang major version.
+`-S` emits native assembler text to stdout, or to a file with `-o FILE`. On Linux it also combines multiple `.cx` or mixed `.cx`/`.c` units while keeping their private symbols separate: GCC uses its LTO toolchain; Clang requires `llvm-link-<major>` on `PATH`, matching the Clang major version. If that linker cannot be started or exits nonzero, the driver reports `cannot run llvm-link-<major>` with the required major version and a `PATH` hint, exits nonzero, and leaves no partial assembly output.
 
 On Linux, `-b TARGET`, `--target TARGET`, and `--target=TARGET` select the output architecture for `lnx/x86_64` or `lnx/arm64`. They build without running and preserve `-E`, `-S`, and `-c`. The GCC driver uses native GCC or the corresponding GNU cross compiler on `PATH`; the Clang driver uses the Linux GNU target and the installation's target sysroot and linker. Unsupported product targets, multiple selectors, and combinations with `-run` are rejected rather than silently producing a host executable.
 
