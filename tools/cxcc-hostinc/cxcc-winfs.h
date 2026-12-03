@@ -4,7 +4,7 @@
 #include <errno.h>
 #include <stdint.h>
 #include <string.h>
-#include <windows.h>
+#include "win.h"
 
 typedef uintptr_t __u_word;
 typedef __u_word (*cxcc_win_adapter)(const __u_word *);

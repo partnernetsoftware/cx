@@ -19,9 +19,6 @@
 #define CXCC_HOST_SPAWN_H
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <io.h>
@@ -30,7 +27,7 @@
 #include <stdio.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <windows.h>
+#include "win.h"
 
 #include "cxcc-winfs.h"
 

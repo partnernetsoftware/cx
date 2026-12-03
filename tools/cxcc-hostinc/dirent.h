@@ -9,8 +9,7 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <windows.h>
+#include "win.h"
 #define lstat(p, st) stat((p), (st))
 #ifndef ENOTDIR
 #define ENOTDIR 20
