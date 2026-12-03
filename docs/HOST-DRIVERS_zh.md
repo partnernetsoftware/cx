@@ -68,6 +68,8 @@ sh "$CX_ROOT/gcc_cx.com" -cx-interface answer.cx
 
 在 Linux 上，`-b win/x86_64` 和 `--target win/x86_64` 可构建 64 位 Windows PE。GCC 需要 `PATH` 中的 `x86_64-w64-mingw32-gcc`；Clang 以 MinGW 为目标，需要配套头文件、CRT、运行库及链接器。工具链不在默认位置时，按需指定 `--sysroot`、`-B`、`-L`，Clang 还可指定 `--ld-path=FILE`。Linux 驱动不会执行 PE 程序。
 
+Linux 上的 `clang_cx -b win/arm64` 通过 `PATH` 中的 `aarch64-w64-mingw32-clang`（例如 LLVM-MinGW UCRT）构建独立 ARM64 PE。GCC 驱动拒绝此目标。多单元 `.cx` 的 `-c` 需要 `PATH` 中与目标 Clang 主版本一致的 `llvm-link-<major>`，输出一个原生 COFF 对象。该目标不加入五片 APE。
+
 Windows x86_64 切片也接受 `-b win/x86_64` 和两种 `--target` 拼写，使用 `PATH` 中的本机 MinGW 工具链，只构建不运行。Windows 上的其他显式目标会被拒绝。
 
 Linux 上的 `-b osx/x86_64` 和 `-b osx/arm64` 选择 Darwin 交叉工具链。Clang 需要显式 `-isysroot SDK` 或 `--sysroot=SDK`，无系统头的程序可显式使用 `-nostdinc`，并用 `--ld-path=FILE` 选择 Mach-O 链接器。GCC 路线查找 `x86_64-apple-darwin-gcc` 或 `aarch64-apple-darwin-gcc`，不会自动改用 Clang。
