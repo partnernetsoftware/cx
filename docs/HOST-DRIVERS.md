@@ -36,6 +36,8 @@ sh "$CX_ROOT/clang_cx.com" main.cx -O2 -o hello-clang
 
 Each program prints `42`. You can omit `CX_ROOT` when running from the CX checkout root. Set it explicitly when launching an APE from elsewhere rather than relying on discovery beside the `.com`. `CX_ROOT` locates the host prelude; it does not replace the project's `cxroot.tsv`.
 
+If automatic discovery fails, the driver reports an unreadable `.cx` input before suggesting `CX_ROOT`. An invalid explicit `CX_ROOT` is reported as a configuration error.
+
 To link `.cx` and `.c` in one invocation, list both kinds of source. Options such as `-D` and `-include` apply to both; ordinary `.c` files do not get the implicit CX prelude. With `.cx` inputs, `-c` writes a single relocatable object for the whole module plan and any plain C sources. Without `-o`, the object uses the first source's basename with an `.o` suffix in the working directory.
 
 With only `.c` sources, the driver passes the invocation to the host compiler without loading a CX prelude or requiring `CX_ROOT`.
