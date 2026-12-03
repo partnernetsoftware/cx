@@ -70,6 +70,8 @@ From Linux, `-b win/x86_64` and `--target win/x86_64` build 64-bit Windows PE ou
 
 On Linux, `clang_cx -b win/arm64` builds a standalone ARM64 PE with `aarch64-w64-mingw32-clang` on `PATH` (for example, LLVM-MinGW UCRT). The GCC driver rejects this target. A multi-unit `.cx` object build needs `llvm-link-<major>` on `PATH`, matching the target Clang's major version, to produce one native COFF object. This target is not added to the five-slice APE.
 
+For SHA-256 acceptance, build on Linux with fixed sources and toolchain inputs and pass `-Wl,--no-insert-timestamp` on the final LLVM-MinGW link, as in [`check-host-win-arm64.cx`](../tests/conform/check-host-win-arm64.cx). Setting `SOURCE_DATE_EPOCH=0` alone does not suppress the tested linker’s PE timestamp. Record the SHA-256 of the resulting `.exe` and have the native Windows ARM64 runner verify that hash and run that exact file without rebuilding it.
+
 The Windows x86_64 slices also accept `-b win/x86_64` and both `--target` spellings. They use the native MinGW toolchain on `PATH` and build without running. Other explicit targets are rejected on Windows.
 
 On Linux, `-b osx/x86_64` and `-b osx/arm64` select a Darwin cross toolchain. Clang requires an explicit `-isysroot SDK` or `--sysroot=SDK`, or `-nostdinc` for code without system headers. Use `--ld-path=FILE` to select a Mach-O linker. The GCC driver looks for `x86_64-apple-darwin-gcc` or `aarch64-apple-darwin-gcc`; it never falls back to Clang.
