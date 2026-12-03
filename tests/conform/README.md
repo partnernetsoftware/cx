@@ -35,3 +35,17 @@ CX_ROOT="$PWD" cx tests/conform/check-host-arm64.cx -- \
 ```
 
 Both APEs must emit ARM64 programs from plain C and a two-unit CX module plan. QEMU verifies exit `19` and exact stdout for each output. This exercises the generated programs under emulation, not the APE's own ARM64 slice.
+
+## Windows ARM64 cross-build check
+
+From the CX checkout on Linux, put LLVM-MinGW UCRT's `aarch64-w64-mingw32-clang` and `llvm-readobj`, and a matching-major `llvm-link-<major>`, on `PATH`. Pass a new output directory:
+
+```sh
+CX_ROOT="$PWD" cx tests/conform/check-host-win-arm64.cx -- \
+  "$PWD/clang_cx.com" "$TMPDIR/cx-win-arm64-candidate"
+```
+
+The check combines two CX units with same-named private functions into one ARM64 COFF object, checks that a duplicate public definition is rejected without altering the object, and relinks that object with an ordinary C entry point. It verifies the resulting ARM64 PE32+ and its UCRT stdio import. On success the output directory contains only `app.exe` and `SHA256SUMS`; on failure no candidate is retained. It will not overwrite an existing output directory.
+
+This is a build check, not native execution. On native Windows ARM64, verify `app.exe` against `SHA256SUMS` before running it. Both `a` and `wrong` must print `WIN_ARM64:26` followed by a newline and exit `19` and `7`, respectively. Do not rebuild the program on the Windows runner.
+
