@@ -68,9 +68,14 @@ sh "$CX_ROOT/gcc_cx.com" -cx-interface answer.cx
 
 A successful `-run` publishes the executable into a per-user cache and a later
 identical invocation re-executes it instead of rebuilding. The key covers the
-driver bytes (mtime and size when the file cannot be read), every argument
-before `--` in order, every source file by content, and every unit of the
-`.cx` module plan by content. The depfile from the build records each include
+driver identity, every argument before `--` in order, every source file by
+content, and every unit of the `.cx` module plan by content. A driver below
+64 KiB is folded by content. A larger driver, notably the packed driver APE
+itself, is folded by a stat identity of path, size, mtime seconds and
+nanoseconds, inode, and device, so a hot run does not re-hash several
+megabytes. A replacement that keeps both size and mtime is therefore not
+noticed; a locally rebuilt driver has a fresh mtime and invalidates the entry
+on the next run. The depfile from the build records each include
 header by content in the entry's stamp; a hit re-hashes those headers, so
 editing an included header invalidates the entry even though the source is
 unchanged. The key also folds the sorted names of every source directory and
