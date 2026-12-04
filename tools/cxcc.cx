@@ -90,6 +90,13 @@ static int find_repo(const char *argv0, char *out, size_t cap) {
         if (!is_repo(buf)) return -2;
         return copy_str(out, cap, buf);
     }
+    {
+        const char *ape = getenv("UNISACC_APE_PATH");
+        if (ape && ape[0] && realpath(ape, buf)) {
+            dirname_inplace(buf);
+            if (walk_up(buf) == 0) return copy_str(out, cap, buf);
+        }
+    }
     if (argv0 && argv0[0] && realpath(argv0, buf)) {
         dirname_inplace(buf);
         if (walk_up(buf) == 0) return copy_str(out, cap, buf);
@@ -449,6 +456,14 @@ static int cxcc_fields(char *line, char **f, int cap) {
         }
     }
     return n;
+}
+
+/* A positional input that is already an object, archive, shared object, or
+   assembly file. With no .c/.cx source these make an object-only link. */
+static int cxcc_link_input(const char *a) {
+    return ends_with(a, ".o") || ends_with(a, ".obj") || ends_with(a, ".a") ||
+           ends_with(a, ".lib") || ends_with(a, ".so") || ends_with(a, ".dylib") ||
+           ends_with(a, ".s") || ends_with(a, ".S");
 }
 
 static int cxcc_linkish(const char *a, int *need) {
@@ -1909,7 +1924,7 @@ static int cxcc_expand_units(int argc, char **argv, const char *compiler, const 
                         }
                         av[n] = 0;
                         rc = cxcc_exec(cmd, compiler, av);
-                        if (!rc && assembly && out_path && rename(objs[nunit], out_path)) {
+                        if (!rc && assembly && out_path && cxcc_publish(objs[nunit], out_path)) {
                             fprintf(stderr, "%s: cannot write %s\n", cmd, out_path);
                             rc = 2;
                         }
@@ -2507,8 +2522,9 @@ static int cxcc_run_main(int argc, char **argv, int run_at, int stop, int first_
 
 static int cxcc_inspect(int stop, char **argv, const char *cmd, int want_interface) {
     char *paths[64];
-    int n = 0;
+    int n = 0, output = 0;
     for (int i = 1; i < stop; i++) {
+        if (cxcc_is_output_override(argv[i])) output = 1;
         if (argv[i][0] == '-') {
             if (takes_arg(argv[i])) i++;
         } else {
@@ -2521,6 +2537,19 @@ static int cxcc_inspect(int stop, char **argv, const char *cmd, int want_interfa
         cxcc_say(cmd, want_interface ? "-cx-interface: expected a source file" : "-cx-plan: expected a source file", 0);
         return 1;
     }
+    if (!want_interface) {
+        struct stat st;
+        for (int i = 0; i < n; i++) {
+            if (stat(paths[i], &st)) {
+                fprintf(stderr, "%s: cannot read %s: %s\n", cmd, paths[i], strerror(errno));
+                return 2;
+            }
+        }
+        if (output) {
+            cxcc_say(cmd, "-cx-plan does not write an output; drop -o", 0);
+            return 2;
+        }
+    }
     cxcc_inspect_stdout = 1;
     cxcc_inspect_error = 0;
     int rc = want_interface ? cxm_interface(paths[0]) : cxm_plan(paths, n);
@@ -2529,11 +2558,103 @@ static int cxcc_inspect(int stop, char **argv, const char *cmd, int want_interfa
     return fflush(stdout) || cxcc_inspect_error ? 2 : rc;
 }
 
+/* Compile several pure-C translation units and merge them into one
+   relocatable object with the compiler driver's -r. Each unit and the merged
+   object are private; only a successful merge is published, so a failure
+   leaves an existing output byte for byte. The caller refuses this mode when
+   the selected target has no relocatable linker. */
+static int cxcc_c_multi_merge(int argc, char **argv, const char *compiler, const char *cmd) {
+    int src[CXCC_SRCS], nsrc = 0, i, skip = 0, out_at = -1, attached = 0, rc = 0, b = 0, n, k = 0;
+    char target[CXCC_TMP], workdir[CXCC_TMP], staged[CXCC_TMP];
+    char obj[CXCC_SRCS][CXCC_TMP];
+    char **av;
+    const char *leaf;
+    const char *dot;
+    size_t stem;
+    for (i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (skip) { skip = 0; continue; }
+        if (cxcc_is_output_override(a)) {
+            out_at = i;
+            attached = a[2] != 0;
+            if (!attached) skip = 1;
+            continue;
+        }
+        if (takes_arg(a)) { skip = 1; continue; }
+        if (a[0] != '-' && ends_with(a, ".c")) {
+            if (nsrc >= CXCC_SRCS) { cxcc_too_many(cmd); return 2; }
+            src[nsrc++] = i;
+        }
+    }
+    if (out_at >= 0) {
+        const char *o = attached ? argv[out_at] + 2 : (out_at + 1 < argc ? argv[out_at + 1] : 0);
+        if (!o || !o[0]) { cxcc_say(cmd, "-o requires a value", 0); return 2; }
+        if (copy_str(target, sizeof target, o)) { cxcc_say(cmd, "output path too long", 0); return 2; }
+    } else {
+        leaf = cxcc_leaf(argv[src[0]]);
+        dot = strrchr(leaf, '.');
+        stem = dot && dot != leaf ? (size_t)(dot - leaf) : strlen(leaf);
+        if (stem + sizeof ".o" > sizeof target) { cxcc_say(cmd, "output path too long", 0); return 2; }
+        { void *cx_kept = memcpy(target, leaf, stem); (void)cx_kept; }
+        memcpy(target + stem, ".o", sizeof ".o");
+    }
+    if (cxcc_workdir(workdir, sizeof workdir, target)) {
+        cxcc_say(cmd, "cannot create a private object directory", 0);
+        return 2;
+    }
+    if (cx_fmt(staged, sizeof staged, "%s/%s", workdir, cxcc_leaf(target))) {
+        rmdir(workdir);
+        return 2;
+    }
+    av = (char **)malloc(((size_t)argc + 8) * sizeof *av);
+    if (!av) { rmdir(workdir); cxcc_say(cmd, "out of memory", 0); return 2; }
+    av[b++] = (char *)compiler;
+    for (i = 1; i < argc; i++) {
+        if (i == out_at) { if (!attached) i++; continue; }
+        if (k < nsrc && i == src[k]) { k++; continue; }
+        av[b++] = argv[i];
+    }
+    for (i = 0; i < nsrc; i++) {
+        if (cx_fmt(obj[i], sizeof obj[i], "%s/unit%d.o", workdir, i)) { rc = 2; goto done; }
+        n = b;
+        av[n++] = argv[src[i]];
+        av[n++] = (char *)"-o";
+        av[n++] = obj[i];
+        av[n] = 0;
+        rc = cxcc_exec(cmd, compiler, av);
+        if (rc) goto done;
+    }
+    n = 0;
+    av[n++] = (char *)compiler;
+    av[n++] = (char *)"-r";
+    av[n++] = (char *)"-nostdlib";
+    av[n++] = (char *)"-o";
+    av[n++] = staged;
+    for (i = 0; i < nsrc; i++) av[n++] = obj[i];
+    av[n] = 0;
+    rc = cxcc_exec(cmd, compiler, av);
+    if (!rc && cxcc_publish(staged, target)) {
+        fprintf(stderr, "%s: cannot write %s\n", cmd, target);
+        rc = 2;
+    }
+done:
+    for (i = 0; i < nsrc; i++) unlink(obj[i]);
+    if (rc) unlink(staged);
+    free(av);
+    if (rmdir(workdir) && cx_rmtree(workdir)) {
+        fprintf(stderr, "%s: cannot remove merge directory %s\n", cmd, workdir);
+        if (!rc) rc = 2;
+    }
+    return rc;
+}
+
 static int cxcc_drive_os(int argc, char **argv, const char *compiler, const char *cmd) {
     char root[CXCC_PATH];
     char cxh[CXCC_PATH];
     int src_at[CXCC_SRCS];
-    int nsrc = 0, has_c = 0, asm_stdout = 0;
+    int nsrc = 0, has_c = 0, asm_stdout = 0, has_link_input = 0;
+    int c_compile = 0, c_src_at[CXCC_SRCS], c_nsrc = 0, stdin_out = 0, no_merge = 0;
+    const char *sel_target = 0;
     int i, skip, repo;
 #ifdef _WIN32
     int windows = CXCC_WIN_X64;
@@ -2550,6 +2671,21 @@ static int cxcc_drive_os(int argc, char **argv, const char *compiler, const char
         for (int q = 1; q < argc; q++) {
             if (cxcc_samez(argv[q], "--")) { stop = q; first_arg = q + 1; break; }
             if (takes_arg(argv[q])) q++;
+        }
+        {
+            /* A bare -h without a source is a help query, the same as --help.
+               A source keeps -h in the run region, where it names the --. */
+            int help_at = 0, any_source = 0;
+            for (int q = 1; q < stop; q++) {
+                if (cxcc_samez(argv[q], "-h") || cxcc_samez(argv[q], "--help")) help_at = 1;
+                if (cxcc_is_stdin(argv[q]) ||
+                    (argv[q][0] != '-' && (ends_with(argv[q], ".c") || ends_with(argv[q], ".cx")))) any_source = 1;
+                if (takes_arg(argv[q])) q++;
+            }
+            if (help_at && !any_source) {
+                usage(stdout, cmd, compiler);
+                return fflush(stdout) ? 1 : 0;
+            }
         }
         for (int q = 1; q < stop; q++) {
             /* A bare '-' is a source, so later words are program tails. */
@@ -2572,6 +2708,9 @@ static int cxcc_drive_os(int argc, char **argv, const char *compiler, const char
             if (cxcc_is_stdin(a)) stdin_n++;
             explicit_asm |= cxcc_samez(a, "-S");
             preprocess_or_object |= cxcc_samez(a, "-E") || cxcc_samez(a, "-c");
+            c_compile |= cxcc_samez(a, "-c");
+            no_merge |= cxcc_samez(a, "-E") || cxcc_samez(a, "-S") || cxcc_samez(a, "-M") ||
+                        cxcc_samez(a, "-MM") || cxcc_samez(a, "-fsyntax-only");
             output |= cxcc_is_output_override(a);
             int build = cxcc_samez(a, "-b"), named = cxcc_samez(a, "--target");
             int tape = cxcc_samez(a, "-t");
@@ -2586,6 +2725,7 @@ static int cxcc_drive_os(int argc, char **argv, const char *compiler, const char
                 target_width = width;
                 target_option = build ? "-b" : tape ? "-t" : "--target";
                 target = width == 2 ? argv[q + 1] : a + 9;
+                sel_target = target;
                 compile_mode = 1;
             } else if (attached || cxcc_samez(a, "-target") || cxcc_samez(a, "-m32") ||
                        cxcc_samez(a, "-m64") || cxcc_samez(a, "-mx32")) target_override = 1;
@@ -2663,8 +2803,15 @@ static int cxcc_drive_os(int argc, char **argv, const char *compiler, const char
                 return 2;
             }
             src_at[nsrc++] = i;
-        } else if (cxcc_is_stdin(argv[i]) ||
-                   (argv[i][0] != '-' && ends_with(argv[i], ".c"))) has_c = 1;
+        } else if (cxcc_is_stdin(argv[i])) {
+            has_c = 1;
+            stdin_out = 1;
+        } else if (argv[i][0] != '-' && ends_with(argv[i], ".c")) {
+            has_c = 1;
+            if (c_nsrc < CXCC_SRCS) c_src_at[c_nsrc++] = i;
+        } else if (argv[i][0] != '-' && cxcc_link_input(argv[i])) {
+            has_link_input = 1;
+        }
     }
     if (has_c && !cxcc_has_explicit_lang(argc, argv)) {
         int stdin_at = cxcc_stdin_index(argc, argv);
@@ -2676,8 +2823,37 @@ static int cxcc_drive_os(int argc, char **argv, const char *compiler, const char
             argv = expanded;
         }
     }
+    if (nsrc == 0 && c_compile && c_nsrc >= 2 && !stdin_out && !no_merge) {
+        const char *label = sel_target ? sel_target : "host";
+        const char *why = 0;
+        int ok = 1;
+        if (sel_target) {
+            if (cxcc_samez(sel_target, "win/arm64")) {
+                ok = 0;
+                why = "the Windows arm64 linker (ld.lld) has no -r relocatable mode";
+            } else if (cxcc_startz(sel_target, "osx/")) {
+                ok = 0;
+                why = "no relocatable -r merge is available for Darwin targets";
+            } else if (!cxcc_samez(sel_target, "lnx/x86_64") && !cxcc_samez(sel_target, "lnx/arm64") &&
+                       !cxcc_samez(sel_target, "win/x86_64")) {
+                ok = 0;
+                why = "no relocatable linker is known for this target";
+            }
+        } else {
+#if !(defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))) && \
+    !(defined(_WIN32) && defined(__x86_64__))
+            ok = 0;
+            why = "no relocatable linker is known for this host";
+#endif
+        }
+        if (!ok) {
+            fprintf(stderr, "%s: cannot merge multiple C sources for %s: %s\n", cmd, label, why);
+            return 2;
+        }
+        return cxcc_c_multi_merge(argc, argv, compiler, cmd);
+    }
     if (nsrc == 0) {
-        if (!has_c) { usage(stderr, cmd, compiler); return 2; }
+        if (!has_c && !has_link_input) { usage(stderr, cmd, compiler); return 2; }
         if (asm_stdout) {
             char **av = (char **)malloc(((size_t)argc + 2) * sizeof *av);
             if (!av) { cxcc_say(cmd, "out of memory", 0); return 2; }
