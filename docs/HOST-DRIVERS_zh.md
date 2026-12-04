@@ -44,11 +44,15 @@ sh "$CX_ROOT/clang_cx.com" main.cx -O2 -o hello-clang
 
 没有 `.c`/`.cx` 源、但有 `.o`、`.a`、`.so` 或汇编输入时，驱动按纯 C 链接转发宿主，并走同一暂存发布：成功替换输出，失败保留旧文件。对象也可与源文件混合在同一次调用中。
 
-只有一个 `.c` 源文件时，驱动直接调用宿主编译器，不加载 CX 前导头，也不需要 `CX_ROOT`。有多个 `.c` 源文件且带 `-c` 时，驱动先把每个翻译单元编译成私有对象，再合并为一个可重定位对象，成功后原子发布；编译或合并失败都保留旧产物不变。没有 `-o` 时，合并对象取首个源文件的基名加 `.o`，写在工作目录。本机 `lnx/x86_64` 构建和与宿主一致的目标使用所选编译器的 `-r -nostdlib`。交叉 `lnx/arm64` 构建使用 `aarch64-linux-gnu-ld -r`，缺失时回退 `aarch64-linux-gnu-gcc -r -nostdlib`；交叉 `win/x86_64` 构建使用 `x86_64-w64-mingw32-ld -r`。驱动在编译任何单元之前先探测可重定位链接器，缺失时带驱动前缀明确拒绝，绝不落到宿主 ELF 链接器。`win/arm64`（其 `ld.lld` 没有 `-r` 模式）、Darwin 目标及其它未知目标按同样方式拒绝。`.c`/`.cx` 混合调用与单源编译保持原有路径。
+只有一个 `.c` 源文件时，驱动直接调用宿主编译器，不加载 CX 前导头，也不需要 `CX_ROOT`。有多个 `.c` 源文件且带 `-c` 时，驱动先把每个翻译单元编译成私有对象，再合并为一个可重定位对象，成功后原子发布；编译或合并失败都保留旧产物不变。宿主编译器对多个源文件加 `-c -o` 会拒绝，驱动在这里则合并成单个对象。没有 `-o` 时，合并对象取首个源文件的基名加 `.o`，写在工作目录。本机 `lnx/x86_64` 构建和与宿主一致的目标使用所选编译器的 `-r -nostdlib`。交叉 `lnx/arm64` 构建使用 `aarch64-linux-gnu-ld -r`，缺失时回退 `aarch64-linux-gnu-gcc -r -nostdlib`；交叉 `win/x86_64` 构建使用 `x86_64-w64-mingw32-ld -r`。驱动在编译任何单元之前先探测可重定位链接器，缺失时带驱动前缀明确拒绝，绝不落到宿主 ELF 链接器。`win/arm64`（其 `ld.lld` 没有 `-r` 模式）、Darwin 目标及其它未知目标按同样方式拒绝。`.c`/`.cx` 混合调用与单源编译保持原有路径。
 
 `--help`（无源文件时也可写成 `-h`）打印驱动用法，不需要源码或宿主编译器。`--version`（也可写成 `-version`）显示 `PATH` 中所用宿主编译器的版本，而不是引导编译器的版本。
 
 没有源文件时，驱动无法识别的选项会报告 `unknown option '-X' (see --help)` 并以 2 退出，不再误报成缺少源码。完全无参数的调用仍报告 `-run requires at least one .c or .cx source file`。驱动会转发的选项，包括 `-DNAME`、`-x c`、`-std=c99` 这类带值或粘连写法，不会被判为未知。
+
+只要任一输入是 `.cx` 源文件（单独出现或与 `.c` 混合），`-save-temps` 都会被拒绝。裸选项与 `-save-temps=obj` 这类附着写法都报告 `CMD: -save-temps is not supported for .cx sources; compile the .c units separately or use unisacc.com`，以 2 退出，且发生在创建任何临时目录之前。CX 管线不是 cc1 加汇编器的两段式，转发该选项只会在工作目录留下随机命名的 `unit*.i`/`unit*.s`（Clang），或者什么都不保存（GCC）。纯 `.c` 调用保持宿主行为，包括宿主自己的中间文件命名。
+
+`-x c` 和 `-x none` 不改变 `.cx` 输入的装载方式：驱动仍经 CX 管线编译它，这两个选项只影响 `.c` 单元选用的宿主语言。与 stdin 路径不同，驱动不会在 `.cx` 输入前后注入或复位 `-x`。
 
 仅 unisacc 支持的选项 `-libneed`、`-dump-tokens`、`--warm`、`-ftrim-libc`、`-fno-trim-libc` 会在调用宿主编译器之前被识别并拒绝，报告 `CMD: option '<opt>' is CX-only; use unisacc.com` 并以 2 退出，不再变成无关的 cc1、汇编器或链接器错误。`-ferror-limit=N` 对 Clang 原样转发，对 GCC 改写为 `-fmax-errors=N`；不带数值的裸写法会被拒绝。
 
@@ -84,7 +88,7 @@ sh "$CX_ROOT/gcc_cx.com" -cx-interface answer.cx
 
 对 `.cx` 的对象构建或链接构建，`-MD` 和 `-MMD` 随实际编译收集同类依赖，只在最终构建成功后写规则。规则目标是构建产物：`-c -o out/one.o` 写 `out/one.d`，`-o app` 写 `app.d`，默认链接写 `a.out.d`（Windows 写 `a.exe.d`）。`-MF`、`-MT`、`-MQ`、`-MP` 沿用上述约定。`-MD` 和 `-MMD` 同时出现时最后一个生效；与 `-M` 或 `-MM` 混用时只扫描依赖，未指定 `-MF` 则写到 stdout。仅对象输入的链接只写一条 `<输出>: <链接输入...>` 规则：未指定 `-MF` 时在输出名后追加 `.d`，因此默认链接写 `a.out.d`；`-MD` 与 `-MMD` 的前置集合相同，因为没有编译步骤可补充头文件；规则只在链接成功后写出，链接失败时旧 `.d` 原样保留。
 
-模块解析、编译、对象合并或最终链接失败时，保留已有构建产物和依赖文件，与是否启用依赖输出无关。链接执行前会检查每个显式 `.o` 输入：不可读文件报告 `CMD: cannot read PATH`，ELF、PE 或 Mach-O 机器类型与所选目标不符时报告 `CMD: PATH targets ARCH but this link is TARGET`，两者都在写出任何产物之前以 2 退出。归档、共享对象和汇编输入暂不检查。每次最终链接（包括不含 `.cx` 输入的纯 C 调用）都先写到私有暂存路径，只在宿主编译器退出码为 0 后改名覆盖目标；链接失败时旧文件逐字节不变。`-MD`/`-MMD` 的依赖文件同样先落暂存目录并在成功后发布，命名沿用宿主规则（`-o app` 写 `app.d`，显式 `-MF` 优先，`-MF -` 仍写 stdout）。目标是符号链接或硬链接数大于 1 时保持 inode，按字节写穿而非替换链接。输出目录不存在时不做暂存，交由宿主编译器按原文报错。`-c`、`-E`、`-S`、`-fsyntax-only`、依赖扫描、`-save-temps` 和 `-Wl,-Map` 可能产生多个输出、文本或中间文件，不做暂存。`-o-` 保持宿主编译器的 stdout 形式，不做暂存。
+模块解析、编译、对象合并或最终链接失败时，保留已有构建产物和依赖文件，与是否启用依赖输出无关。链接执行前会检查每个显式 `.o` 输入：不可读文件报告 `CMD: cannot read PATH`，ELF、PE 或 Mach-O 机器类型与所选目标不符时报告 `CMD: PATH targets ARCH but this link is TARGET`，两者都在写出任何产物之前以 2 退出。归档、共享对象和汇编输入暂不检查。每次最终链接（包括不含 `.cx` 输入的纯 C 调用）都先写到私有暂存路径，只在宿主编译器退出码为 0 后改名覆盖目标；链接失败时旧文件逐字节不变。`-MD`/`-MMD` 的依赖文件同样先落暂存目录并在成功后发布，命名沿用宿主规则（`-o app` 写 `app.d`，显式 `-MF` 优先，`-MF -` 仍写 stdout）。目标是符号链接或硬链接数大于 1 时保持 inode，按字节写穿而非替换链接。输出目录不存在时不做暂存，交由宿主编译器按原文报错。驱动无法创建私有编译目录时（例如 `TMPDIR` 指向不存在或不可写的目录），报告 `CMD: cannot create a private compile directory` 并以 2 退出，不会进入编译；`-run` 路径则报告 `CMD: -run failed to start: cannot create a temporary directory`。`-c`、`-E`、`-S`、`-fsyntax-only`、依赖扫描、`-save-temps` 和 `-Wl,-Map` 可能产生多个输出、文本或中间文件，不做暂存。`-o-` 保持宿主编译器的 stdout 形式，不做暂存。
 
 `-S` 将 `.cx` 编成宿主汇编，默认输出到 stdout，指定 `-o FILE` 时输出到该文件。单单元 `-S -o FILE` 与其他输出走同一发布函数，目标在另一文件系统时复制而非因跨设备 rename 失败。在 Linux 上也能合并多个 `.cx` 或混合 `.cx`/`.c` 单元，且保持各单元私有符号隔离：GCC 使用自身 LTO 工具链，Clang 需要 `PATH` 中同主版本的 `llvm-link-<major>`。该链接器无法启动或非零退出时，驱动报告 `cannot run llvm-link-<major>`，给出所需主版本与 `PATH` 提示，以非零码退出，且不留下半成品汇编。
 
