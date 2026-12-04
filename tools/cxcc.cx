@@ -142,6 +142,14 @@ static int cxcc_known_option(const char *a) {
     return 0;
 }
 
+/* Options the unisacc compiler understands but the host compiler drivers
+   must not forward. */
+static int cxcc_cx_only_option(const char *a) {
+    return cxcc_samez(a, "-libneed") || cxcc_samez(a, "-dump-tokens") ||
+           cxcc_samez(a, "--warm") || cxcc_samez(a, "-ftrim-libc") ||
+           cxcc_samez(a, "-fno-trim-libc");
+}
+
 /* First option before the program boundary that the driver does not know. */
 static int cxcc_first_unknown(int stop, char **argv) {
     int skip = 0;
@@ -2251,15 +2259,94 @@ static int cxcc_select_target(const char *target, const char **compiler, char **
 #endif
 }
 
+enum { CXCC_FMT_ELF, CXCC_FMT_PE, CXCC_FMT_MACHO };
+
+static const char *cxcc_host_target(int *family, int *arm) {
+#ifdef _WIN32
+    *family = CXCC_FMT_PE;
+#elif defined(__APPLE__)
+    *family = CXCC_FMT_MACHO;
+#else
+    *family = CXCC_FMT_ELF;
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+    *arm = 1;
+#else
+    *arm = 0;
+#endif
+#ifdef _WIN32
+    return *arm ? "win/arm64" : "win/x86_64";
+#elif defined(__APPLE__)
+    return *arm ? "osx/arm64" : "osx/x86_64";
+#else
+    return *arm ? "lnx/arm64" : "lnx/x86_64";
+#endif
+}
+
+/* Name the object format and architecture a link must use. */
+static const char *cxcc_link_target(const char *sel, int *family, int *arm) {
+    if (!sel) return cxcc_host_target(family, arm);
+    if (cxcc_startz(sel, "lnx/")) *family = CXCC_FMT_ELF;
+    else if (cxcc_startz(sel, "win/")) *family = CXCC_FMT_PE;
+    else if (cxcc_startz(sel, "osx/")) *family = CXCC_FMT_MACHO;
+    else return 0;
+    *arm = ends_with(sel, "arm64");
+    return sel;
+}
+
+/* Identify a link input without external tools. Returns 1 when recognized
+   (family and, when known, architecture are filled), 0 for an unknown
+   format, and -1 when the file cannot be read. */
+static int cxcc_object_format(const char *path, int *family, int *arm) {
+    unsigned char b[1024];
+    FILE *f = fopen(path, "rb");
+    size_t n;
+    if (!f) return -1;
+    n = fread(b, 1, sizeof b, f);
+    fclose(f);
+    if (n >= 20 && !memcmp(b, "\177ELF", 4) && b[4] == 2) {
+        unsigned m = (unsigned)b[18] | ((unsigned)b[19] << 8);
+        *family = CXCC_FMT_ELF;
+        if (m == 62) *arm = 0;
+        else if (m == 183) *arm = 1;
+        else *arm = -1;
+        return 1;
+    }
+    if (n >= 64 && b[0] == 'M' && b[1] == 'Z') {
+        unsigned long off = (unsigned long)b[0x3c] | ((unsigned long)b[0x3d] << 8) |
+                            ((unsigned long)b[0x3e] << 16) | ((unsigned long)b[0x3f] << 24);
+        if (off + 24 <= n && !memcmp(b + off, "PE\0\0", 4)) {
+            unsigned m = (unsigned)b[off + 4] | ((unsigned)b[off + 5] << 8);
+            *family = CXCC_FMT_PE;
+            if (m == 0x8664) *arm = 0;
+            else if (m == 0xaa64) *arm = 1;
+            else *arm = -1;
+            return 1;
+        }
+    }
+    if (n >= 8 && b[0] == 0xcf && b[1] == 0xfa && b[2] == 0xed && b[3] == 0xfe) {
+        unsigned long cpu = (unsigned long)b[4] | ((unsigned long)b[5] << 8) |
+                            ((unsigned long)b[6] << 16) | ((unsigned long)b[7] << 24);
+        *family = CXCC_FMT_MACHO;
+        if (cpu == 0x01000007UL) *arm = 0;
+        else if (cpu == 0x0100000cUL) *arm = 1;
+        else *arm = -1;
+        return 1;
+    }
+    return 0;
+}
+
 /* Pure-C links (no .cx input) get the same staged publish as the module
    planner: the host compiler writes a private path and only an rc0 result is
    renamed over the requested output. Compile-only, preprocess, assembly,
    syntax-only and dependency-scan modes may produce several outputs or text,
    so they keep passing straight through. `-o-` also passes through. */
 static int cxcc_native_link(int argc, char **argv, const char *compiler,
-                            const char *cmd, int windows) {
+                            const char *cmd, int windows, const char *sel_target) {
     int skip = 0, pass = 0, out_at = -1, attached = 0;
-    int mf_at = -1, mf_attached = 0, dep_mode = 0, dep_stage = 0;
+    int mf_at = -1, mf_attached = 0, dep_mode = 0, dep_stage = 0, synthetic = 0;
+    int compile_only = 0, has_source = 0, ninputs = 0;
+    int input_at[CXCC_PLANARGS];
     const char *target;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -2284,14 +2371,43 @@ static int cxcc_native_link(int argc, char **argv, const char *compiler,
         }
         if (cxcc_dependency_mode(a) == 2) dep_mode = 1;
         if (cxcc_samez(a, "-c") || cxcc_samez(a, "-E") || cxcc_samez(a, "-S") ||
+            cxcc_samez(a, "-M") || cxcc_samez(a, "-MM") || cxcc_samez(a, "-fsyntax-only"))
+            compile_only = 1;
+        if (cxcc_samez(a, "-c") || cxcc_samez(a, "-E") || cxcc_samez(a, "-S") ||
             cxcc_samez(a, "-M") || cxcc_samez(a, "-MM") || cxcc_samez(a, "-fsyntax-only") ||
             cxcc_startz(a, "-save-temps") || cxcc_startz(a, "-Wl,-Map"))
             pass = 1;
+        if (a[0] != '-' && a[0] != '@') {
+            if (ends_with(a, ".c") || ends_with(a, ".cx")) has_source = 1;
+            else if (cxcc_link_input(a) && ninputs < CXCC_PLANARGS) input_at[ninputs++] = i;
+        }
         if (takes_arg(a)) skip = 1;
     }
     if (out_at < 0) target = windows ? "a.exe" : "a.out";
     else if (attached) target = argv[out_at] + 2;
     else target = out_at + 1 < argc ? argv[out_at + 1] : "-";
+    synthetic = dep_mode && !compile_only && !has_source && ninputs > 0;
+    /* Explicit objects must be readable and match the selected link target
+       before anything is published; other link input kinds stay unchecked. */
+    if (!compile_only) {
+        int family = 0, arm = 0;
+        const char *label = cxcc_link_target(sel_target, &family, &arm);
+        for (int i = 0; label && i < ninputs; i++) {
+            const char *path = argv[input_at[i]];
+            int ofam = 0, oarm = 0, kind;
+            if (!ends_with(path, ".o")) continue;
+            kind = cxcc_object_format(path, &ofam, &oarm);
+            if (kind < 0) {
+                fprintf(stderr, "%s: cannot read %s\n", cmd, path);
+                return 2;
+            }
+            if (kind > 0 && oarm >= 0 && (ofam != family || oarm != arm)) {
+                fprintf(stderr, "%s: %s targets %s but this link is %s\n", cmd, path,
+                        oarm ? "arm64" : "x86_64", label);
+                return 2;
+            }
+        }
+    }
     {
         char parent[CXCC_PATH], side[CXCC_TMP];
         struct stat ps;
@@ -2303,9 +2419,14 @@ static int cxcc_native_link(int argc, char **argv, const char *compiler,
         }
         if (dep_mode && !pass) {
             if (mf_at >= 0) dep_name = mf_attached ? argv[mf_at] + 3 : argv[mf_at + 1];
-            else if (!cxcc_sidecar_path(target, side, sizeof side)) dep_name = side;
+            else if (synthetic) {
+                if (snprintf(side, sizeof side, "%s.d", target) < (int)sizeof side) dep_name = side;
+            } else if (!cxcc_sidecar_path(target, side, sizeof side)) dep_name = side;
             dep_stage = dep_name && dep_name[0] && strcmp(dep_name, "-") && strcmp(dep_name, target);
         }
+        /* An object-only link has nothing for the host to scan, so the rule is
+           written by the driver after a successful link, not staged by -MF. */
+        if (synthetic) dep_stage = 0;
     }
     if (pass || (target[0] == '-' && !target[1])) {
         char *entry = argv[0];
@@ -2320,9 +2441,12 @@ static int cxcc_native_link(int argc, char **argv, const char *compiler,
         const char *dep_name = 0;
         char **av;
         int n = 0, rc;
-        if (dep_stage) {
+        if (dep_stage || synthetic) {
             if (mf_at >= 0) dep_name = mf_attached ? argv[mf_at] + 3 : argv[mf_at + 1];
-            else { cxcc_sidecar_path(target, dep_target, sizeof dep_target); dep_name = dep_target; }
+            else if (synthetic) {
+                if (snprintf(dep_target, sizeof dep_target, "%s.d", target) < (int)sizeof dep_target)
+                    dep_name = dep_target;
+            } else { cxcc_sidecar_path(target, dep_target, sizeof dep_target); dep_name = dep_target; }
         }
         if (cxcc_workdir(workdir, sizeof workdir, target)) {
             cxcc_say(cmd, "cannot create a private link directory", 0);
@@ -2347,9 +2471,18 @@ static int cxcc_native_link(int argc, char **argv, const char *compiler,
                 if (!attached) i++;
                 continue;
             }
-            if (i == mf_at && dep_stage) {
+            if (i == mf_at && (dep_stage || synthetic)) {
                 if (!mf_attached) i++;
                 continue;
+            }
+            if (synthetic) {
+                const char *a = argv[i];
+                if (cxcc_dependency_mode(a) == 2) continue;
+                if (!strcmp(a, "-MP")) continue;
+                if (cxcc_startz(a, "-MF") || cxcc_startz(a, "-MT") || cxcc_startz(a, "-MQ")) {
+                    if (!a[3]) i++;
+                    continue;
+                }
             }
             av[n++] = argv[i];
         }
@@ -2373,6 +2506,22 @@ static int cxcc_native_link(int argc, char **argv, const char *compiler,
             rc = 2;
         }
         if (!rc && dep_stage) cxcc_dep_rewrite(dep_name, target);
+        if (!rc && synthetic && dep_name && strcmp(dep_name, target)) {
+            /* Object-only links have no compilation step, so the host cannot
+               derive a rule; write the inputs as prerequisites ourselves. */
+            cxcc_deps sd = {0};
+            char word[2 * CXCC_PATH];
+            int k;
+            for (k = 0; k < ninputs; k++) {
+                int len = cxcc_make_word(argv[input_at[k]], word, sizeof word);
+                if (len < 0 || cxcc_dep_add(&sd, word, (size_t)len, 'h')) { rc = 2; break; }
+            }
+            if (!rc) {
+                sd.path = dep_name;
+                rc = cxcc_dep_publish(&sd, cmd, target);
+            }
+            free(sd.list);
+        }
         if (rc) { unlink(staged); if (dep_stage) unlink(dep_staged); }
         if (rmdir(workdir) && cx_rmtree(workdir)) {
             fprintf(stderr, "%s: cannot remove link directory %s\n", cmd, workdir);
@@ -2905,6 +3054,26 @@ static int cxcc_drive_os(int argc, char **argv, const char *compiler, const char
             if (cxcc_non_run_mode(argv[q])) compile_mode = 1;
             if (takes_arg(argv[q])) q++;
         }
+        /* CX-only options must never reach the host compiler, where they turn
+           into unrelated cc1, assembler, or linker errors. */
+        for (int q = 1; q < stop; q++) {
+            const char *a = argv[q];
+            if (cxcc_cx_only_option(a)) {
+                fprintf(stderr, "%s: option '%s' is CX-only; use unisacc.com\n", cmd, a);
+                return 2;
+            }
+            if (cxcc_startz(a, "-ferror-limit=")) {
+                if (!cxcc_is_clang(compiler)) {
+                    char *w = (char *)a;
+                    memcpy(w, "-fmax-errors=", 13);
+                    memmove(w + 13, a + 14, strlen(a + 14) + 1);
+                }
+            } else if (cxcc_samez(a, "-ferror-limit")) {
+                fprintf(stderr, "%s: option '-ferror-limit' needs an attached value, for example -ferror-limit=20\n", cmd);
+                return 2;
+            }
+            if (takes_arg(a)) q++;
+        }
         /* These rejections run before any run/compile temp directory exists. */
         if (stdin_n > 1) {
             cxcc_say(cmd, "standard input '-' may appear only once", 0);
@@ -3038,7 +3207,7 @@ static int cxcc_drive_os(int argc, char **argv, const char *compiler, const char
             free(av);
             return rc;
         }
-        return cxcc_native_link(argc, argv, compiler, cmd, windows);
+        return cxcc_native_link(argc, argv, compiler, cmd, windows, sel_target);
     }
     repo = find_repo(argv[0], root, sizeof root);
     if (repo == -2) {
