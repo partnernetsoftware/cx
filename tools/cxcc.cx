@@ -2716,15 +2716,410 @@ static void cxcc_run_cleanup(const char *cmd, const char *dir, const char *exe) 
     if (rmdir(dir) && cx_rmtree(dir)) cxcc_say(cmd, "-run cleanup could not remove ", dir);
 }
 
+/* ---- -run binary cache ----
+   A hot -run re-executes a previously built program when nothing that went
+   into it changed. The key covers the driver bytes, the compile/run argv
+   before `--`, and every source/plan unit by content. Header dependencies
+   from the build's own depfile are recorded in the stamp and re-hashed on
+   every hit, so editing an included header invalidates the entry. A header
+   set that grows without a source change is the documented residual risk. */
+
+#define RC_MAX_DEP 2048
+#define RC_GC_ENTRIES 4096
+#define RC_MAX_BYTES ((size_t)512 * 1024 * 1024)
+#define RC_MAX_AGE (30L * 24 * 60 * 60)
+
+static int rc_fold_file(unsigned char acc[32], const char *path) {
+    unsigned char *buf = 0;
+    size_t n = 0;
+    int rr = read_cap(path, &buf, &n);
+    if (rr == 0) cxcc_fold(acc, buf, n);
+    free(buf);
+    return rr;
+}
+
+/* Reject a symlink in any existing component, so a planted link cannot
+   redirect the cache outside this user's directory. */
+static int rc_safe_dir(const char *path) {
+    char buf[CXCC_PATH];
+    size_t n = strlen(path), i;
+    struct stat st;
+    if (n == 0 || n >= sizeof buf) return -1;
+    { void *cx_kept = memcpy(buf, path, n + 1); (void)cx_kept; }
+    for (i = 1; i <= n; i++) {
+        if (buf[i] == '/' || buf[i] == 0) {
+            char c = buf[i];
+            buf[i] = 0;
+            if (buf[0] && lstat(buf, &st) == 0 && S_ISLNK(st.st_mode)) return -1;
+            buf[i] = c;
+        }
+    }
+    return 0;
+}
+
+static int rc_ensure_tree(const char *path) {
+    char buf[CXCC_PATH];
+    size_t n = strlen(path), i;
+    if (n == 0 || n >= sizeof buf) return -1;
+    { void *cx_kept = memcpy(buf, path, n + 1); (void)cx_kept; }
+    for (i = 1; i <= n; i++) {
+        if (buf[i] == '/' || buf[i] == 0) {
+            char c = buf[i];
+            buf[i] = 0;
+            if (buf[0] && cxcc_ensure_dir(buf)) return -1;
+            buf[i] = c;
+        }
+    }
+    return 0;
+}
+
+static int rc_cache_dir(char *dst, size_t cap) {
+    const char *x = getenv("CX_RUN_CACHE");
+    int k;
+    if (x && x[0]) return copy_str(dst, cap, x);
+    x = getenv("XDG_CACHE_HOME");
+    if (x && x[0]) k = snprintf(dst, cap, "%s/cx/run", x);
+    else {
+        x = getenv("HOME");
+        if (!x || !x[0]) return -1;
+        k = snprintf(dst, cap, "%s/.cache/cx/run", x);
+    }
+    return (k < 0 || (size_t)k >= cap) ? -1 : 0;
+}
+
+/* Driver identity: bytes of argv[0] when readable, else mtime+size. */
+static int rc_fold_driver(unsigned char acc[32], const char *argv0) {
+    char real[CXCC_PATH];
+    struct stat st;
+    const char *p = argv0;
+    if (realpath(argv0, real)) p = real;
+    if (rc_fold_file(acc, p) == 0) return 0;
+    if (stat(p, &st) != 0) return -1;
+    cxcc_fold_str(acc, p);
+    cxcc_fold(acc, &st.st_mtime, sizeof st.st_mtime);
+    cxcc_fold(acc, &st.st_size, sizeof st.st_size);
+    return 0;
+}
+
+/* Fold the sorted names in a directory. A sibling header that appears after
+   the first build can change which file a quoted include resolves to without
+   touching any recorded dependency, so the directory name set is part of the
+   key. Missing or unreadable directories are skipped. */
+static int rc_fold_names(unsigned char acc[32], const char *dir) {
+    DIR *dp;
+    struct dirent *de;
+    char names[512][256];
+    int n = 0, i, j;
+    if (!dir || !dir[0]) return 0;
+    dp = opendir(dir);
+    if (!dp) return 0;
+    while ((de = readdir(dp)) && n < 512) {
+        size_t l = strlen(de->d_name);
+        if (de->d_name[0] == '.' && (l == 1 || (l == 2 && de->d_name[1] == '.'))) continue;
+        if (l >= sizeof names[0]) continue;
+        { void *cx_kept = memcpy(names[n], de->d_name, l + 1); (void)cx_kept; }
+        n++;
+    }
+    closedir(dp);
+    for (i = 1; i < n; i++) {
+        char tmp[256];
+        { void *cx_kept = memcpy(tmp, names[i], sizeof tmp); (void)cx_kept; }
+        j = i - 1;
+        while (j >= 0 && strcmp(names[j], tmp) > 0) {
+            { void *cx_kept = memcpy(names[j + 1], names[j], sizeof names[0]); (void)cx_kept; }
+            j--;
+        }
+        { void *cx_kept = memcpy(names[j + 1], tmp, sizeof tmp); (void)cx_kept; }
+    }
+    for (i = 0; i < n; i++) cxcc_fold_str(acc, names[i]);
+    return 0;
+}
+
+static int rc_fold_parent(unsigned char acc[32], const char *path) {
+    char buf[CXCC_PATH], *p;
+    if (!path || strlen(path) >= sizeof buf) return 0;
+    { void *cx_kept = memcpy(buf, path, strlen(path) + 1); (void)cx_kept; }
+    p = strrchr(buf, '/');
+    if (!p) return rc_fold_names(acc, ".");
+    if (p == buf) { p[1] = 0; return rc_fold_names(acc, buf); }
+    *p = 0;
+    return rc_fold_names(acc, buf);
+}
+
+static int rc_is_source(const char *a) {
+    return a[0] != '-' && (ends_with(a, ".c") || ends_with(a, ".cx"));
+}
+
+/* Key folds argv before `--`, each source by content, and, for .cx inputs,
+   every unit the module plan pulls in. Returns 0 only when a stable key was
+   fully computed. */
+static int rc_key(int stop, int run_at, char **argv, char hex[65]) {
+    unsigned char acc[32];
+    char *paths[CXCC_SRCS];
+    int nsrc = 0, ncx = 0, i, pr;
+    memset(acc, 0, 32);
+    cxcc_fold_str(acc, "cxcc-run-cache-v1");
+    if (rc_fold_driver(acc, argv[0])) return -1;
+    for (i = 1; i < stop; i++) {
+        if (i == run_at) continue;
+        cxcc_fold_str(acc, argv[i]);
+        if (rc_is_source(argv[i])) {
+            if (nsrc >= CXCC_SRCS) return -1;
+            if (rc_fold_file(acc, argv[i])) return -1;
+            paths[nsrc++] = argv[i];
+            if (ends_with(argv[i], ".cx")) ncx++;
+        }
+    }
+    if (!nsrc) return -1;
+    for (i = 1; i < stop; i++) {
+        const char *a = argv[i];
+        if (rc_is_source(a)) rc_fold_parent(acc, a);
+        if ((!strcmp(a, "-I") || !strcmp(a, "-iquote") || !strcmp(a, "-isystem")) && i + 1 < stop)
+            rc_fold_names(acc, argv[i + 1]);
+        else if (a[0] == '-' && a[1] == 'I' && a[2]) rc_fold_names(acc, a + 2);
+        else if (!strncmp(a, "-iquote", 7) && a[7]) rc_fold_names(acc, a + 7);
+        else if (!strncmp(a, "-isystem", 8) && a[8]) rc_fold_names(acc, a + 8);
+    }
+    if (ncx) {
+        char *plan = (char *)malloc((size_t)1 << 20);
+        if (!plan) return -1;
+        cxcc_planbuf = plan;
+        cxcc_plann = 0;
+        cxcc_plancap = (size_t)1 << 20;
+        cxcc_planover = 0;
+        plan[0] = 0;
+        pr = cxm_plan(paths, nsrc);
+        if (pr == 0) cxm_planprint(0, 0);
+        if (pr == 0 && !cxcc_planover) {
+            char *p = plan, *end = plan + cxcc_plann;
+            while (p < end) {
+                char *line = p, *fields[80];
+                int nf, f;
+                while (p < end && *p != '\n') p++;
+                if (p < end) { *p = 0; p++; }
+                if (!line[0]) continue;
+                nf = cxcc_fields(line, fields, 80);
+                for (f = 1; f < nf; f++) {
+                    if (!fields[f][0] || !strcmp(fields[f], "cx.h")) continue;
+                    if (rc_fold_file(acc, fields[f])) { pr = -2; break; }
+                }
+                if (pr == -2) break;
+            }
+        } else pr = -1;
+        cxcc_planbuf = 0;
+        free(plan);
+        if (pr != 0) return -1;
+    }
+    cxcc_hex32(acc, hex);
+    return 0;
+}
+
+/* Collect the depfile's prerequisite words, skipping cx.h, into a
+   newline-separated path list. */
+static int rc_dep_words(const unsigned char *s, size_t n,
+                        char *out, size_t cap, size_t *outn) {
+    size_t i = 0, o = 0, w = 0;
+    char word[CXCC_PATH];
+    int seen_colon = 0;
+    while (i <= n) {
+        unsigned char c = i < n ? s[i] : (unsigned char)' ';
+        if (i < n && c == '\\' && i + 1 < n &&
+            (s[i + 1] == '\n' || s[i + 1] == '\r')) {
+            i += (s[i + 1] == '\r' && i + 2 < n && s[i + 2] == '\n') ? 3 : 2;
+            continue;
+        }
+        if (i < n && c == '\\' && i + 1 < n) { c = s[++i]; }
+        if (!seen_colon) {
+            if (c == ':') seen_colon = 1;
+            i++;
+            continue;
+        }
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || i >= n) {
+            if (w) {
+                word[w] = 0;
+                w = 0;
+                if (strcmp(word, "cx.h")) {
+                    size_t ln = strlen(word);
+                    if (o + ln + 1 >= cap) return -1;
+                    { void *cx_kept = memcpy(out + o, word, ln); (void)cx_kept; }
+                    out[o + ln] = 0;
+                    o += ln + 1;
+                }
+            }
+        } else if (w + 1 < sizeof word) word[w++] = (char)c;
+        i++;
+    }
+    out[o] = 0;
+    *outn = o;
+    return 0;
+}
+
+static int rc_receipt_ok(const char *bin, const char *stamp) {
+    unsigned char *b = 0, *s = 0;
+    size_t bn = 0, sn = 0, i = 0;
+    unsigned char md[32];
+    char hex[65];
+    int ok = 0, line = 0;
+    if (read_cap(bin, &b, &bn) || bn == 0 || read_cap(stamp, &s, &sn)) goto done;
+    cx_sha256(b, bn, md);
+    cxcc_hex32(md, hex);
+    while (i < sn) {
+        char *start = (char *)s + i;
+        size_t len;
+        while (i < sn && s[i] != '\n') i++;
+        len = (size_t)((char *)s + i - start);
+        if (i < sn) i++;
+        line++;
+        if (line == 1) {
+            if (len != 17 || memcmp(start, "cxcc-run-cache-v1", 17)) goto done;
+        } else if (line == 2) {
+            if (len != 68 || memcmp(start, "bin ", 4) || memcmp(start + 4, hex, 64)) goto done;
+        } else {
+            char path[CXCC_PATH];
+            unsigned char *hb = 0;
+            size_t hn = 0;
+            unsigned char hd[32];
+            char hh[65];
+            if (len < 70 || memcmp(start, "dep ", 4) || start[68] != ' ') goto done;
+            if (len - 69 >= sizeof path) goto done;
+            { void *cx_kept = memcpy(path, start + 69, len - 69); (void)cx_kept; }
+            path[len - 69] = 0;
+            if (read_cap(path, &hb, &hn)) goto done;
+            cx_sha256(hb, hn, hd);
+            free(hb);
+            cxcc_hex32(hd, hh);
+            if (memcmp(hh, start + 4, 64)) goto done;
+        }
+    }
+    if (line >= 2) ok = 1;
+done:
+    free(b);
+    free(s);
+    return ok;
+}
+
+/* Atomic publish: copy the program, rename, then write the stamp that names
+   the binary hash and every depfile prerequisite by content. */
+static void rc_publish(const char *exe, const char *dir, const char *key,
+                       const char *depfile) {
+    char bin[CXCC_PATH], stamp[CXCC_PATH], tmp[CXCC_PATH];
+    unsigned char *b = 0, *d = 0;
+    size_t bn = 0, dn = 0;
+    unsigned char md[32];
+    char hex[65];
+    char *list = 0;
+    size_t ln = 0;
+    int k, pn = 0;
+    if (!dir[0] || !key[0]) return;
+    k = snprintf(bin, sizeof bin, "%s/%s", dir, key);
+    if (k < 0 || k >= (int)sizeof bin) return;
+    k = snprintf(stamp, sizeof stamp, "%s/%s.stamp", dir, key);
+    if (k < 0 || k >= (int)sizeof stamp) return;
+    k = snprintf(tmp, sizeof tmp, "%s/.tmp-%ld", dir, (long)getpid());
+    if (k < 0 || k >= (int)sizeof tmp) return;
+    if (cxcc_copy_file(exe, tmp)) { unlink(tmp); return; }
+    if (chmod(tmp, 0700) != 0 || rename(tmp, bin)) { unlink(tmp); return; }
+    if (read_cap(bin, &b, &bn) || bn == 0) { free(b); return; }
+    cx_sha256(b, bn, md);
+    free(b);
+    cxcc_hex32(md, hex);
+    list = (char *)malloc((size_t)1 << 17);
+    if (!list) return;
+    k = snprintf(list, (size_t)1 << 17, "cxcc-run-cache-v1\nbin %s\n", hex);
+    if (k < 0 || k >= (int)((size_t)1 << 17)) { free(list); return; }
+    ln = (size_t)k;
+    if (depfile && depfile[0] && read_cap(depfile, &d, &dn)) dn = 0;
+    if (dn) {
+        char *words = (char *)malloc((size_t)1 << 16);
+        size_t wn = 0, off = 0;
+        if (words && rc_dep_words(d, dn, words, (size_t)1 << 16, &wn) == 0) {
+            while (off < wn && pn < RC_MAX_DEP) {
+                const char *w = words + off;
+                size_t wl = strlen(w);
+                unsigned char *hb = 0;
+                size_t hn = 0;
+                unsigned char hd[32];
+                char hh[65];
+                off += wl + 1;
+                if (read_cap(w, &hb, &hn)) continue;
+                cx_sha256(hb, hn, hd);
+                free(hb);
+                cxcc_hex32(hd, hh);
+                if (ln + 64 + 1 + wl + 8 < ((size_t)1 << 17)) {
+                    int m = snprintf(list + ln, ((size_t)1 << 17) - ln,
+                                     "dep %s %s\n", hh, w);
+                    if (m > 0) ln += (size_t)m;
+                    pn++;
+                }
+            }
+        }
+        free(words);
+    }
+    free(d);
+    cxcc_write_atomic(stamp, list, ln);
+    free(list);
+}
+
+/* Bounded LRU cleanup: one pass, at most RC_GC_ENTRIES entries, removing
+   stamps older than 30 days, then oldest stamps until total fits 512 MiB. */
+static void rc_gc(const char *dir) {
+    DIR *dp;
+    struct dirent *de;
+    struct rc_ent { char path[CXCC_PATH]; long mt; long size; } *ent;
+    long total = 0, newest = 0;
+    int n = 0, i, j;
+    struct stat st;
+    if (!dir[0]) return;
+    ent = (struct rc_ent *)malloc(sizeof *ent * RC_GC_ENTRIES);
+    if (!ent) return;
+    dp = opendir(dir);
+    if (!dp) { free(ent); return; }
+    while ((de = readdir(dp)) != 0 && n < RC_GC_ENTRIES) {
+        char p[CXCC_PATH];
+        size_t nl = strlen(de->d_name);
+        if (de->d_name[0] == '.' || nl < 7 || strcmp(de->d_name + nl - 6, ".stamp")) continue;
+        if (snprintf(p, sizeof p, "%s/%s", dir, de->d_name) >= (int)sizeof p) continue;
+        if (lstat(p, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        { void *cx_kept = memcpy(ent[n].path, p, strlen(p) + 1); (void)cx_kept; }
+        ent[n].mt = (long)st.st_mtime;
+        ent[n].size = (long)st.st_size;
+        total += (long)st.st_size;
+        if (ent[n].mt > newest) newest = ent[n].mt;
+        n++;
+    }
+    closedir(dp);
+    /* The freestanding APE slices carry no wall clock, so age is measured
+       against the newest entry rather than the host clock. */
+    for (i = 0; i < n; i++) {
+        if (newest - ent[i].mt <= RC_MAX_AGE) continue;
+        unlink(ent[i].path);
+        ent[i].path[0] = '.';
+        total -= ent[i].size;
+    }
+    for (i = 0; i < n && total > (long)RC_MAX_BYTES; i++) {
+        int old = -1;
+        for (j = 0; j < n; j++)
+            if (ent[j].path[0] != '.' && (old < 0 || ent[j].mt < ent[old].mt)) old = j;
+        if (old < 0) break;
+        unlink(ent[old].path);
+        ent[old].path[0] = '.';
+        total -= ent[old].size;
+    }
+    free(ent);
+}
+
 static int cxcc_run_main(int argc, char **argv, int run_at, int stop, int first_arg,
                          const char *compiler, const char *cmd) {
     char dir[CXCC_PATH], exe[CXCC_PATH];
+    char rdir[CXCC_PATH], rkey[65], rdep[CXCC_PATH], rbin[CXCC_PATH];
+    int hit = 0;
     char *cargv[CXCC_ARGS];
     char *pargv[CXCC_ARGS];
     int cargc = 0, pargc = 0, has_source = 0, stdin_src = 0, nruns = 0, skip = 0, i, rc, kind = 0, code = 0, spr;
     int source_any = cxcc_has_source_arg(stop, argv);
     extern int cxproc_run_raw(char **argv, char **envp, int *kind, int *code);
     dir[0] = 0; exe[0] = 0;
+    rdir[0] = 0; rkey[0] = 0; rdep[0] = 0; rbin[0] = 0;
     for (i = 1; i < stop; i++) {
         /* @ and -Wl/-Xlinker are refused anywhere before --, even when they
            would be the value of another option: gcc/clang expand @ before
@@ -2781,10 +3176,42 @@ static int cxcc_run_main(int argc, char **argv, int run_at, int stop, int first_
         cxcc_say(cmd, "-run requires at least one .c or .cx source file", 0);
         return 2;
     }
+    {
+        int user_dep = 0;
+        for (i = 1; i < stop; i++)
+            if (cxcc_dependency_mode(argv[i]) || cxcc_startz(argv[i], "-MF") ||
+                !strcmp(argv[i], "-MP")) user_dep = 1;
+        if (!stdin_src && !user_dep && !rc_cache_dir(rdir, sizeof rdir) &&
+            !rc_key(stop, run_at, argv, rkey)) {
+            char rrec[CXCC_PATH];
+            int k = snprintf(rbin, sizeof rbin, "%s/%s", rdir, rkey);
+            if (k > 0 && k < (int)sizeof rbin &&
+                (k = snprintf(rrec, sizeof rrec, "%s/%s.stamp", rdir, rkey)) > 0 &&
+                k < (int)sizeof rrec && !rc_safe_dir(rdir) && rc_receipt_ok(rbin, rrec)) hit = 1;
+            if (!hit && (rc_safe_dir(rdir) || rc_ensure_tree(rdir) || chmod(rdir, 0700))) {
+                rdir[0] = 0; rkey[0] = 0;
+            }
+        } else if (stdin_src || user_dep) {
+            rdir[0] = 0; rkey[0] = 0;
+        }
+    }
     if (cxcc_run_paths(dir, sizeof dir, exe, sizeof exe)) {
         cxcc_say(cmd, "-run failed to start: cannot create a temporary directory", 0);
         return 2;
     }
+    if (hit) {
+        /* Preserve the contract that argv[0] is this run's private program
+           path and that the directory disappears afterwards: copy the cached
+           bytes into the run directory instead of executing the cache path. */
+        if (cxcc_copy_file(rbin, exe) || chmod(exe, 0700)) hit = 0;
+        if (hit) { rdir[0] = 0; rkey[0] = 0; rdep[0] = 0; }
+    }
+    if (rdir[0]) {
+        int k = snprintf(rdep, sizeof rdep, "%s/rk.d", dir);
+        if (k < 0 || k >= (int)sizeof rdep) rdep[0] = 0;
+        rc_gc(rdir);
+    }
+    if (!hit) {
     cargv[cargc++] = argv[0];
     /* Mark the recursive invocation as a build before any positional input. */
     cargv[cargc++] = "-o";
@@ -2798,6 +3225,11 @@ static int cxcc_run_main(int argc, char **argv, int run_at, int stop, int first_
         }
         cargv[cargc++] = argv[i];
     }
+    if (rdep[0]) {
+        cargv[cargc++] = (char *)"-MD";
+        cargv[cargc++] = (char *)"-MF";
+        cargv[cargc++] = rdep;
+    }
     cargv[cargc] = 0;
     rc = cxcc_drive_os(cargc, cargv, compiler, cmd);
     if (rc != 0) { cxcc_run_cleanup(cmd, dir, exe); return rc; }
@@ -2805,6 +3237,8 @@ static int cxcc_run_main(int argc, char **argv, int run_at, int stop, int first_
         cxcc_say(cmd, "-run failed to start: no executable was produced", 0);
         cxcc_run_cleanup(cmd, dir, exe);
         return 2;
+    }
+    if (rdep[0]) rc_publish(exe, rdir, rkey, rdep);
     }
     pargv[pargc++] = stdin_src ? (char *)"-" : exe;
     for (i = first_arg; i < argc; i++) {

@@ -64,6 +64,34 @@ sh "$CX_ROOT/gcc_cx.com" -cx-interface answer.cx
 
 `-cx-plan` prints the module build plan without emitting a program. Each positional input must exist; a missing one is reported as `cannot read PATH` and exits 2 before any plan is printed. `-cx-plan` writes nothing, so `-o` is refused rather than ignored: the driver reports that `-cx-plan` does not write an output, exits 2, and creates no file. `-run` accepts one or more `.c` or `.cx` sources, builds a temporary executable, and launches it. Arguments after `--` go to the program; this example prints `42` and `demo`. This mode cannot be combined with `-o`. On Windows, the temporary filesystem must support persistent ACLs so the driver can restrict the executable directory to the current user and Local System.
 
+### `-run` binary cache
+
+A successful `-run` publishes the executable into a per-user cache and a later
+identical invocation re-executes it instead of rebuilding. The key covers the
+driver bytes (mtime and size when the file cannot be read), every argument
+before `--` in order, every source file by content, and every unit of the
+`.cx` module plan by content. The depfile from the build records each include
+header by content in the entry's stamp; a hit re-hashes those headers, so
+editing an included header invalidates the entry even though the source is
+unchanged. The key also folds the sorted names of every source directory and
+every `-I`, `-iquote`, and `-isystem` directory, so a newly added sibling
+header changes the key and invalidates the entry. A header that appears in a
+directory not covered by those names (for example a system directory) is the
+residual gap.
+
+The cache directory is `$CX_RUN_CACHE` when set, otherwise
+`$XDG_CACHE_HOME/cx/run`, otherwise `~/.cache/cx/run`, created `0700`. A
+symlink in any existing path component disables the cache for that run. Hits
+require the binary's SHA-256 and every stamped header's SHA-256 to match.
+Publishing is atomic (temporary file plus rename); a failed build publishes
+nothing. Stdin sources (`-run -`) and invocations that already pass `-MD`,
+`-MMD`, `-MF`, or `-MP` bypass the cache. Cleanup scans at most 4096 entries,
+removes stamps more than 30 days older than the newest entry (the freestanding
+APE has no wall clock), then the oldest stamps until the total is under 512 MiB.
+
+`cx tools/check-run-cache.cx --` exercises cold and hot runs, source,
+module, and header edits, failed builds, stdin, and two concurrent cold runs.
+
 `-cx-interface` prints the first source module's CXIF header, including its public declarations but not private functions or function bodies. Neither inspection mode requires a host compiler.
 
 A single bare `-` names the standard input as a pure C source on the direct host path; it may be mixed with ordinary `.c` inputs. With no explicit `-x`, the driver injects `-x c` before `-` and restores `-x none` when more inputs follow, so `gcc_cx - < main.c` compiles stdin as C. `-c`, `-E`, `-S`, and `-o` keep the host compiler's meaning: `-c -` writes `./-.o`, `-E -` prints to stdout, and `-S -o FILE -` writes `FILE`. The stdin source is rejected outside that path: `-` may appear only once, cannot be combined with any `.cx` input, and cannot be used with `-cx-plan` or `-cx-interface`; each rejection exits 2 before any temporary directory is created. Under `-run`, stdin is consumed by the compile step, so the program starts with standard input already at end of file, and the program sees `argv[0]` as `-`.
