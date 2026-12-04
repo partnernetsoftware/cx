@@ -2558,18 +2558,108 @@ static int cxcc_inspect(int stop, char **argv, const char *cmd, int want_interfa
     return fflush(stdout) || cxcc_inspect_error ? 2 : rc;
 }
 
+/* True when NAME is an executable regular file on PATH. */
+static int cxcc_on_path(const char *name) {
+    const char *env = getenv("PATH"), *p;
+    char tryb[CXCC_PATH];
+    struct stat st;
+    char sep = ':';
+#ifdef _WIN32
+    sep = ';';
+#endif
+    if (!env || !name || !name[0]) return 0;
+    p = env;
+    while (*p) {
+        const char *q = p;
+        int n, k;
+        while (*q && *q != sep) q++;
+        n = (int)(q - p);
+        if (n > 0 && n < (int)sizeof tryb - 80)
+            k = snprintf(tryb, sizeof tryb, "%.*s/%s", n, p, name);
+        else if (n == 0)
+            k = snprintf(tryb, sizeof tryb, "./%s", name);
+        else
+            k = -1;
+        if (k > 0 && k < (int)sizeof tryb && access(tryb, X_OK) == 0 &&
+            stat(tryb, &st) == 0 && S_ISREG(st.st_mode)) return 1;
+        if (*q == 0) break;
+        p = q + 1;
+    }
+    return 0;
+}
+
+/* Pick the program that performs the relocatable merge. A host target uses
+   the selected compiler driver's -r. A cross target needs a linker that
+   understands its object format, because the merge step rebuilds its
+   invocation and no longer carries the --target flag used for compilation. */
+static int cxcc_merge_linker(const char *target, const char *compiler, const char *cmd,
+                             const char **prog, int *driver, const char **why) {
+    *prog = compiler;
+    *driver = 1;
+    *why = 0;
+    if (!target) return 0;
+    if (cxcc_samez(target, "lnx/x86_64")) {
+#if defined(__linux__) && defined(__x86_64__)
+        return 0;
+#else
+        if (cxcc_on_path("x86_64-linux-gnu-ld")) {
+            *prog = "x86_64-linux-gnu-ld"; *driver = 0; return 0;
+        }
+        if (cxcc_on_path("x86_64-linux-gnu-gcc")) {
+            *prog = "x86_64-linux-gnu-gcc"; return 0;
+        }
+        return 0; /* Keep the old driver choice; the compiler reports a real error. */
+#endif
+    }
+    if (cxcc_samez(target, "lnx/arm64")) {
+#if defined(__linux__) && defined(__aarch64__)
+        return 0;
+#else
+        if (cxcc_on_path("aarch64-linux-gnu-ld")) {
+            *prog = "aarch64-linux-gnu-ld"; *driver = 0; return 0;
+        }
+        if (cxcc_on_path("aarch64-linux-gnu-gcc")) {
+            *prog = "aarch64-linux-gnu-gcc"; return 0;
+        }
+        *why = "aarch64-linux-gnu-ld or aarch64-linux-gnu-gcc is not on PATH";
+        return 2;
+#endif
+    }
+    if (cxcc_samez(target, "win/x86_64")) {
+#if defined(_WIN32) && defined(__x86_64__)
+        return 0;
+#else
+        if (cxcc_on_path("x86_64-w64-mingw32-ld")) {
+            *prog = "x86_64-w64-mingw32-ld"; *driver = 0; return 0;
+        }
+        *why = "x86_64-w64-mingw32-ld is not on PATH";
+        return 2;
+#endif
+    }
+    (void)cmd;
+    *why = "no relocatable linker is known for this target";
+    return 2;
+}
+
 /* Compile several pure-C translation units and merge them into one
-   relocatable object with the compiler driver's -r. Each unit and the merged
-   object are private; only a successful merge is published, so a failure
-   leaves an existing output byte for byte. The caller refuses this mode when
-   the selected target has no relocatable linker. */
-static int cxcc_c_multi_merge(int argc, char **argv, const char *compiler, const char *cmd) {
+   relocatable object. Each unit, the merged object and any collected
+   dependency file are private; only a successful merge is published, so a
+   failure leaves an existing output and its .d byte for byte. Cross targets
+   use the relocatable linker selected by cxcc_merge_linker. */
+static int cxcc_c_multi_merge(int argc, char **argv, const char *compiler, const char *cmd,
+                              const char *sel_target) {
     int src[CXCC_SRCS], nsrc = 0, i, skip = 0, out_at = -1, attached = 0, rc = 0, b = 0, n, k = 0;
+    int dep_wanted = 0, driver = 1;
     char target[CXCC_TMP], workdir[CXCC_TMP], staged[CXCC_TMP];
     char obj[CXCC_SRCS][CXCC_TMP];
+    char udep[CXCC_SRCS][CXCC_TMP];
+    char dep_default[CXCC_TMP];
     char **av;
     const char *leaf;
     const char *dot;
+    const char *merge_prog, *why = 0;
+    const char *dep_path = 0;
+    cxcc_deps dep = {0};
     size_t stem;
     for (i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -2578,6 +2668,32 @@ static int cxcc_c_multi_merge(int argc, char **argv, const char *compiler, const
             out_at = i;
             attached = a[2] != 0;
             if (!attached) skip = 1;
+            continue;
+        }
+        if (cxcc_dependency_mode(a) == 2) {
+            dep.mode = a;
+            dep_wanted = 1;
+            continue;
+        }
+        if (!strcmp(a, "-MP")) { dep.phony = 1; continue; }
+        if (cxcc_startz(a, "-MF") || cxcc_startz(a, "-MT") || cxcc_startz(a, "-MQ")) {
+            char flag = a[2];
+            const char *value = a[3] ? a + 3 : (i + 1 < argc ? argv[++i] : 0);
+            if (!value || (flag != 'F' && dep.count == CXCC_PLANARGS)) {
+                fprintf(stderr, "%s: invalid dependency option %s\n", cmd, a);
+                return 2;
+            }
+            if (flag == 'F') dep_path = value;
+            else {
+                char quoted[2 * CXCC_PATH];
+                if (strchr(value, '\n') || strchr(value, '\r') ||
+                    (flag == 'Q' && cxcc_make_word(value, quoted, sizeof quoted) < 0)) {
+                    fprintf(stderr, "%s: invalid dependency target %s\n", cmd, value);
+                    return 2;
+                }
+                dep.quote[dep.count] = flag == 'Q';
+                dep.targets[dep.count++] = value;
+            }
             continue;
         }
         if (takes_arg(a)) { skip = 1; continue; }
@@ -2598,6 +2714,24 @@ static int cxcc_c_multi_merge(int argc, char **argv, const char *compiler, const
         { void *cx_kept = memcpy(target, leaf, stem); (void)cx_kept; }
         memcpy(target + stem, ".o", sizeof ".o");
     }
+    if (dep_wanted) {
+        if (dep_path && !strcmp(dep_path, target)) {
+            fprintf(stderr, "%s: dependency file must differ from build output\n", cmd);
+            return 2;
+        }
+        if (!dep_path) {
+            if (cxcc_sidecar_path(target, dep_default, sizeof dep_default)) {
+                cxcc_say(cmd, "output path too long", 0);
+                return 2;
+            }
+            dep_path = dep_default;
+        }
+    }
+    if (cxcc_merge_linker(sel_target, compiler, cmd, &merge_prog, &driver, &why)) {
+        fprintf(stderr, "%s: cannot merge multiple C sources for %s: %s\n",
+                cmd, sel_target ? sel_target : "host", why);
+        return 2;
+    }
     if (cxcc_workdir(workdir, sizeof workdir, target)) {
         cxcc_say(cmd, "cannot create a private object directory", 0);
         return 2;
@@ -2606,40 +2740,79 @@ static int cxcc_c_multi_merge(int argc, char **argv, const char *compiler, const
         rmdir(workdir);
         return 2;
     }
-    av = (char **)malloc(((size_t)argc + 8) * sizeof *av);
+    av = (char **)malloc(((size_t)argc + 5 * (size_t)nsrc + 16) * sizeof *av);
     if (!av) { rmdir(workdir); cxcc_say(cmd, "out of memory", 0); return 2; }
     av[b++] = (char *)compiler;
-    for (i = 1; i < argc; i++) {
-        if (i == out_at) { if (!attached) i++; continue; }
-        if (k < nsrc && i == src[k]) { k++; continue; }
-        av[b++] = argv[i];
+    {
+        int skipv = 0;
+        for (i = 1; i < argc; i++) {
+            const char *a = argv[i];
+            if (skipv) { skipv = 0; continue; }
+            if (i == out_at) { if (!attached) i++; continue; }
+            if (k < nsrc && i == src[k]) { k++; continue; }
+            if (dep_wanted) {
+                if (cxcc_dependency_mode(a) == 2) continue;
+                if (!strcmp(a, "-MP")) continue;
+                if (cxcc_startz(a, "-MF") || cxcc_startz(a, "-MT") || cxcc_startz(a, "-MQ")) {
+                    if (!a[3]) skipv = 1;
+                    continue;
+                }
+            }
+            if (takes_arg(a)) skipv = 1;
+            av[b++] = argv[i];
+        }
     }
     for (i = 0; i < nsrc; i++) {
+        char *depfile = 0;
         if (cx_fmt(obj[i], sizeof obj[i], "%s/unit%d.o", workdir, i)) { rc = 2; goto done; }
+        if (dep_wanted) {
+            if (cx_fmt(udep[i], sizeof udep[i], "%s/unit%d.d", workdir, i)) { rc = 2; goto done; }
+            depfile = udep[i];
+        }
         n = b;
+        if (dep_wanted) {
+            av[n++] = (char *)dep.mode;
+            av[n++] = (char *)"-MT";
+            av[n++] = (char *)"_";
+            av[n++] = (char *)"-MF";
+            av[n++] = depfile;
+        }
         av[n++] = argv[src[i]];
         av[n++] = (char *)"-o";
         av[n++] = obj[i];
         av[n] = 0;
         rc = cxcc_exec(cmd, compiler, av);
+        if (!rc && dep_wanted)
+            rc = cxcc_dep_collect(&dep, cmd, depfile, argv[src[i]], argv[src[i]], 0, 0);
         if (rc) goto done;
     }
     n = 0;
-    av[n++] = (char *)compiler;
+    av[n++] = (char *)merge_prog;
     av[n++] = (char *)"-r";
-    av[n++] = (char *)"-nostdlib";
+    if (driver) av[n++] = (char *)"-nostdlib";
     av[n++] = (char *)"-o";
     av[n++] = staged;
     for (i = 0; i < nsrc; i++) av[n++] = obj[i];
     av[n] = 0;
-    rc = cxcc_exec(cmd, compiler, av);
-    if (!rc && cxcc_publish(staged, target)) {
+    rc = cxcc_exec(cmd, merge_prog, av);
+    if (rc) {
+        fprintf(stderr, "%s: cannot merge multiple C sources for %s: %s exited nonzero\n",
+                cmd, sel_target ? sel_target : "host", merge_prog);
+        goto done;
+    }
+    if (cxcc_publish(staged, target)) {
         fprintf(stderr, "%s: cannot write %s\n", cmd, target);
         rc = 2;
+        goto done;
+    }
+    if (dep_wanted) {
+        dep.path = dep_path;
+        rc = cxcc_dep_publish(&dep, cmd, target);
     }
 done:
     for (i = 0; i < nsrc; i++) unlink(obj[i]);
     if (rc) unlink(staged);
+    free(dep.list);
     free(av);
     if (rmdir(workdir) && cx_rmtree(workdir)) {
         fprintf(stderr, "%s: cannot remove merge directory %s\n", cmd, workdir);
@@ -2850,7 +3023,7 @@ static int cxcc_drive_os(int argc, char **argv, const char *compiler, const char
             fprintf(stderr, "%s: cannot merge multiple C sources for %s: %s\n", cmd, label, why);
             return 2;
         }
-        return cxcc_c_multi_merge(argc, argv, compiler, cmd);
+        return cxcc_c_multi_merge(argc, argv, compiler, cmd, sel_target);
     }
     if (nsrc == 0) {
         if (!has_c && !has_link_input) { usage(stderr, cmd, compiler); return 2; }
