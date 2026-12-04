@@ -2310,3 +2310,177 @@ int cxm_interface(char *path) {
     cxm_warn_summary();
     return rc;
 }
+
+/* ---- host-driver prelude: non-static function prototypes for one unit ----
+   The installed compiler resolves a call to a function defined later in the same
+   unit; the host compiler needs a declaration first.  cxm_prelude scans the unit
+   text SRC[0..N) with the same item scanner, emits `<declarator>;` for every
+   non-static function definition (a static function is not visible to a later
+   caller even under the installed compiler, so it is left alone), and returns the
+   byte offset in SRC of the first such definition in *OFFP.  The caller splices the
+   prototype text there: after the unit's leading type definitions, and with no
+   newline, so later line numbers do not move.  Returns the byte length written to
+   OUT, 0 when the unit has no non-static function, -1 on overflow or scan failure. */
+int cxm_buf(char *src, int n) {
+    int i; int q; char *s;
+    if (n < 0 || n > CXM_SRCMAX) return -1;
+    i = 0; while (i < n) { cxm_src[i] = src[i]; i = i + 1; }
+    cxm_nsrc = n; s = cxm_src; s[n] = 0;
+    i = 0;
+    if (n >= 3 && (s[0] & 255) == 239 && (s[1] & 255) == 187 && (s[2] & 255) == 191) { s[0] = ' '; s[1] = ' '; s[2] = ' '; i = 3; }
+    if (i + 1 < n && s[i] == '#' && s[i + 1] == '!') { while (i < n && s[i] != '\n') { s[i] = ' '; i = i + 1; } }
+    while (i < n) {
+        if (s[i] == '\\' && i + 1 < n && s[i + 1] == '\n') { s[i] = 1; i = i + 2; continue; }
+        if (s[i] == '/' && i + 1 < n && s[i + 1] == '*') {
+            s[i] = ' '; s[i + 1] = ' '; i = i + 2;
+            while (i < n && !(s[i] == '*' && i + 1 < n && s[i + 1] == '/')) { if (s[i] != '\n') s[i] = ' '; i = i + 1; }
+            if (i < n) { s[i] = ' '; s[i + 1] = ' '; i = i + 2; }
+            continue;
+        }
+        if (s[i] == '/' && i + 1 < n && s[i + 1] == '/') { while (i < n && s[i] != '\n') { s[i] = ' '; i = i + 1; } continue; }
+        if (s[i] == '"' || s[i] == 39) {
+            q = s[i]; i = i + 1;
+            while (i < n && s[i] != q && s[i] != '\n') { if (s[i] == '\\' && i + 1 < n) i = i + 1; i = i + 1; }
+            if (i < n && s[i] == q) i = i + 1;
+            continue;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+/* identifier NAME[0..NL) appears as a whole token in S[B..E), ignoring string
+   and character literals (comments were already blanked by cxm_buf). */
+int cxm_hasid(char *s, int b, int e, char *name, int nl) {
+    int i; int st; int q;
+    i = b;
+    while (i < e) {
+        if (s[i] == '"' || s[i] == 39) {
+            q = s[i]; i = i + 1;
+            while (i < e && s[i] != q && s[i] != '\n') { if (s[i] == '\\' && i + 1 < e) i = i + 1; i = i + 1; }
+            if (i < e && s[i] == q) i = i + 1;
+            continue;
+        }
+        if (cxm_idch(s[i] & 255)) {
+            int u; int same;
+            st = i; while (i < e && cxm_idch(s[i] & 255)) i = i + 1;
+            if (i - st == nl) {
+                same = 1; u = 0;
+                while (u < nl) { if (s[st + u] != name[u]) { same = 0; break; } u = u + 1; }
+                if (same) return 1;
+            }
+            continue;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+/* tag name of the first struct/union/enum in S[B..E), if any */
+int cxm_tagname(char *s, int b, int e, int *nb, int *nl) {
+    int i; int j;
+    i = b;
+    while (i < e) {
+        i = cxm_tok(s, i, e); if (cxm_tokl == 0) return 0;
+        if (cxm_eqn(s + cxm_tokb, cxm_tokl, "struct") || cxm_eqn(s + cxm_tokb, cxm_tokl, "union") ||
+            cxm_eqn(s + cxm_tokb, cxm_tokl, "enum")) {
+            j = cxm_tok(s, i, e);
+            if (cxm_tokl > 0 && cxm_idch(s[cxm_tokb] & 255)) { *nb = cxm_tokb; *nl = cxm_tokl; return 1; }
+            return 0;
+        }
+    }
+    return 0;
+}
+/* signature S[SB..SE) names a type that is declared by a file-scope item only
+   after byte P (so inserting the prototype at P would be too early).  Only
+   in-unit declarations are considered: a type that comes from a header is
+   assumed to be visible already. */
+int cxm_typedep_late(char *s, int P, int sb, int se) {
+    int j; int nb; int nl; int isfn;
+    j = 0;
+    while (j < cxm_nitem) {
+        if (cxm_ie[j] <= P || cxm_ibody[j] >= 0) { j = j + 1; continue; }
+        nb = 0; nl = 0;
+        if (cxm_haskw(s, cxm_ib[j], cxm_ie[j], "typedef") &&
+            cxm_dname(s, cxm_ib[j], cxm_ie[j], &nb, &nl, &isfn)) {
+            if (nl > 0 && cxm_hasid(s, sb, se, s + nb, nl)) return 1;
+            nb = 0; nl = 0;
+        }
+        if (cxm_tagname(s, cxm_ib[j], cxm_ie[j], &nb, &nl) && cxm_hasid(s, sb, se, s + nb, nl)) return 1;
+        j = j + 1;
+    }
+    return 0;
+}
+/* Emit one `<declarator>;` prototype for function item k into OUT at *NPOS.
+   Returns 0 on success, 1 on overflow. */
+static int cxm_proto(char *s, int k, char *out, int cap, int *npos) {
+    int old; int len; int m;
+    old = cxm_nift; cxm_nift = 0;
+    if (cxm_emit(cxm_ib[k], cxm_ibody[k]) || cxm_nift >= CXM_IFMAX - 2) { cxm_nift = old; return 1; }
+    cxm_ift[cxm_nift] = ';'; cxm_nift = cxm_nift + 1;
+    len = cxm_nift;
+    if (*npos + len > cap - 1) { cxm_nift = old; return 1; }
+    m = 0; while (m < len) { out[*npos + m] = cxm_ift[m]; m = m + 1; }
+    *npos = *npos + len;
+    cxm_nift = old;
+    return 0;
+}
+
+/* For each non-static function definition that is called from an earlier
+   top-level function, emit a prototype.  A prototype is placed immediately
+   before the first top-level function definition that calls it, never for a
+   function with no earlier call, and skipped when the signature uses a type
+   that is not yet declared at that position (this keeps the original failure
+   instead of introducing a new one).  Functions in #if regions and static
+   functions are left alone.  Returns the number of insertion segments (each
+   OFF/PST/PLEN triple addresses a slice of OUT), or -1 on scan failure. */
+#define CXM_PKMAX 4096
+static int cxm_pk[CXM_ITEMS];
+int cxm_prelude(char *src, int n, int *offs, int *pst, int *pln, char *out, int cap) {
+    int k; int j; int nb; int nl; int isfn; int m; int nseg; int npos; int sbeg;
+    if (cxm_buf(src, n)) return 0 - 1;
+    if (cxm_scan(0, 0)) return 0 - 1;
+    if (cxm_nitem > CXM_ITEMS) return 0 - 1;
+    k = 0;
+    while (k < cxm_nitem) {
+        cxm_pk[k] = 0 - 1;
+        if (cxm_ibody[k] >= 0 && !cxm_icond[k] &&
+            !cxm_haskw(cxm_src, cxm_ib[k], cxm_ibody[k], "typedef") &&
+            !cxm_haskw(cxm_src, cxm_ib[k], cxm_ibody[k], "static") &&
+            cxm_dname(cxm_src, cxm_ib[k], cxm_ibody[k], &nb, &nl, &isfn) && isfn) {
+            j = 0;
+            while (j < k) {
+                if (cxm_ibody[j] >= 0 && cxm_ie[j] <= cxm_ib[k] &&
+                    cxm_hasid(cxm_src, cxm_ibody[j], cxm_ie[j], cxm_src + nb, nl)) {
+                    cxm_pk[k] = cxm_ib[j];
+                    break;
+                }
+                j = j + 1;
+            }
+        }
+        k = k + 1;
+    }
+    nseg = 0; npos = 0;
+    m = 0;
+    while (m < cxm_nitem) {
+        if (cxm_ibody[m] >= 0) {
+            int sstart = npos; int any = 0;
+            if (nseg >= CXM_PKMAX) return 0 - 1;
+            k = 0;
+            while (k < cxm_nitem) {
+                if (cxm_pk[k] == cxm_ib[m] && !cxm_typedep_late(cxm_src, cxm_ib[m], cxm_ib[k], cxm_ibody[k])) {
+                    if (cxm_proto(cxm_src, k, out, cap, &npos)) return 0 - 1;
+                    any = 1;
+                }
+                k = k + 1;
+            }
+            if (any) {
+                offs[nseg] = cxm_ib[m];
+                pst[nseg] = sstart;
+                pln[nseg] = npos - sstart;
+                nseg = nseg + 1;
+            }
+        }
+        m = m + 1;
+    }
+    if (npos < cap) out[npos] = 0;
+    return nseg;
+}
