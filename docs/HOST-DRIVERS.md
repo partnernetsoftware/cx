@@ -94,6 +94,18 @@ The Windows x86_64 slices also accept `-b win/x86_64` and both `--target` spelli
 
 On Linux, `-b osx/x86_64` and `-b osx/arm64` select a Darwin cross toolchain. Clang requires an explicit `-isysroot SDK` or `--sysroot=SDK`, or `-nostdinc` for code without system headers. Use `--ld-path=FILE` to select a Mach-O linker. The GCC driver looks for `x86_64-apple-darwin-gcc` or `aarch64-apple-darwin-gcc`; it never falls back to Clang.
 
+## Option parity with unisacc
+
+The host drivers recognize the option surface that `unisacc.com` documents, but the two are different backends, so behavior diverges outside that surface.
+
+The following options exist only in CX and have no host meaning. The driver rejects each before starting the host compiler, prints `CMD: option '<x>' is CX-only; use unisacc.com`, and exits 2, so they never turn into unrelated cc1, assembler, or linker errors: `-libneed`, `-dump-tokens`, `--warm`, `-ftrim-libc`, `-fno-trim-libc`, `--tapebin`, `-funit`, `--models`, `--nn-dir`, `--no-external-nn`, `--force-origin`, `--emit-host-symbols`, `--strict-resource-flow`, `--resource-ledger`.
+
+`-version` and `--version` are equivalent spellings. The driver handles both itself rather than treating either as a source file, and reports the selected host compiler's version from `PATH`.
+
+Some options that the unisacc documentation describes as accepted and ignored are executed for real by the host driver, because the host compiler is the backend: `-std=`, `-g`, and `-x` reach the host compiler with their native meaning. The same holds for `-L`, `-l`, `-O3`, and `-Os`, which keep the host compiler's search-path and optimization semantics; there is no alias normalization to a unisacc flag.
+
+In the other direction, options that `unisacc.com` still reports as "option not migrated", such as `-shared`, `-pthread`, `-Wl,...`, `-static`, `-B`, `-Wno-*`, and `-m64`, are passed straight through to the host compiler and work there.
+
 ## Cross-build an application APE from Linux
 
 ```sh

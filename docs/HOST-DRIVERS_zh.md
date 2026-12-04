@@ -94,6 +94,18 @@ Windows x86_64 切片也接受 `-b win/x86_64` 和两种 `--target` 拼写，使
 
 Linux 上的 `-b osx/x86_64` 和 `-b osx/arm64` 选择 Darwin 交叉工具链。Clang 需要显式 `-isysroot SDK` 或 `--sysroot=SDK`，无系统头的程序可显式使用 `-nostdinc`，并用 `--ld-path=FILE` 选择 Mach-O 链接器。GCC 路线查找 `x86_64-apple-darwin-gcc` 或 `aarch64-apple-darwin-gcc`，不会自动改用 Clang。
 
+## 与 unisacc 的选项对等
+
+宿主驱动识别 `unisacc.com` 文档给出的选项面，但两者后端不同，在该选项面之外的行为也有分叉。
+
+以下选项只存在于 CX，对宿主没有意义。驱动会在启动宿主编译器之前逐个拒绝，打印 `CMD: option '<x>' is CX-only; use unisacc.com` 并以 2 退出，因此不会退化成无关的 cc1、汇编器或链接器错误：`-libneed`、`-dump-tokens`、`--warm`、`-ftrim-libc`、`-fno-trim-libc`、`--tapebin`、`-funit`、`--models`、`--nn-dir`、`--no-external-nn`、`--force-origin`、`--emit-host-symbols`、`--strict-resource-flow`、`--resource-ledger`。
+
+`-version` 与 `--version` 是等价写法。驱动自身处理这两种拼写，不会把任一当作源文件，输出的是 `PATH` 中所选宿主编译器的版本。
+
+有些选项在 unisacc 文档里被描述为接受并忽略，宿主驱动却会真实执行，因为后端就是宿主编译器：`-std=`、`-g`、`-x` 以原生语义交给宿主编译器；`-L`、`-l`、`-O3`、`-Os` 同样保持宿主编译器的搜索路径与优化语义，不做 unisacc 标志的别名归一。
+
+反方向上，`unisacc.com` 侧仍报告 "option not migrated" 的 `-shared`、`-pthread`、`-Wl,...`、`-static`、`-B`、`-Wno-*`、`-m64` 等，在宿主驱动上直接透传并可用。
+
 ## 从 Linux 交叉构造用户 APE
 
 ```sh
