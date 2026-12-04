@@ -75,10 +75,14 @@ itself, is folded by a stat identity of path, size, mtime seconds and
 nanoseconds, inode, and device, so a hot run does not re-hash several
 megabytes. A replacement that keeps both size and mtime is therefore not
 noticed; a locally rebuilt driver has a fresh mtime and invalidates the entry
-on the next run. The depfile from the build records each include
-header by content in the entry's stamp; a hit re-hashes those headers, so
-editing an included header invalidates the entry even though the source is
-unchanged. The key also folds the sorted names of every source directory and
+on the next run. The depfile from the build records each include header in
+the entry's stamp with its content SHA-256 and a stat identity (size, mtime
+seconds and nanoseconds, inode). A hit checks that identity first: when it
+still matches, the recorded hash is accepted without reading the file; only a
+difference rereads and re-hashes the content. Editing an included header
+therefore invalidates the entry, while a touch-only change or a rewrite with
+the same bytes still hits. Same size, mtime and inode with different bytes is
+not noticed, the same trade as the driver identity. The key also folds the sorted names of every source directory and
 every `-I`, `-iquote`, and `-isystem` directory, so a newly added sibling
 header changes the key and invalidates the entry. A header that appears in a
 directory not covered by those names (for example a system directory) is the
@@ -87,7 +91,8 @@ residual gap.
 The cache directory is `$CX_RUN_CACHE` when set, otherwise
 `$XDG_CACHE_HOME/cx/run`, otherwise `~/.cache/cx/run`, created `0700`. A
 symlink in any existing path component disables the cache for that run. Hits
-require the binary's SHA-256 and every stamped header's SHA-256 to match.
+require the binary's SHA-256 and, for every stamped header, either a matching
+stat identity or a matching SHA-256 to hold.
 Publishing is atomic (temporary file plus rename); a failed build publishes
 nothing. Stdin sources (`-run -`) and invocations that already pass `-MD`,
 `-MMD`, `-MF`, or `-MP` bypass the cache. Cleanup scans at most 4096 entries,
