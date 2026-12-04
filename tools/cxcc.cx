@@ -112,6 +112,7 @@ static int takes_arg(const char *a) {
            !strcmp(a, "-isystem") || !strcmp(a, "-idirafter") ||
            !strcmp(a, "-D") || !strcmp(a, "-U") || !strcmp(a, "-L") || !strcmp(a, "-l") ||
            !strcmp(a, "-x") || !strcmp(a, "-MF") || !strcmp(a, "-MT") || !strcmp(a, "-MQ") ||
+           !strcmp(a, "-ferror-limit") ||
            !strcmp(a, "-b") || !strcmp(a, "--target") || !strcmp(a, "-t") ||
            !strcmp(a, "-B") || !strcmp(a, "--sysroot") || !strcmp(a, "-isysroot");
 }
@@ -2333,22 +2334,21 @@ static const char *cxcc_link_target(const char *sel, int *family, int *arm) {
     return sel;
 }
 
-/* Identify a link input without external tools. Returns 1 when recognized
-   (family and, when known, architecture are filled), 0 for an unknown
-   format, and -1 when the file cannot be read. */
-static int cxcc_object_format(const char *path, int *family, int *arm) {
-    unsigned char b[1024];
-    FILE *f = fopen(path, "rb");
-    size_t n;
-    if (!f) return -1;
-    n = fread(b, 1, sizeof b, f);
-    fclose(f);
+/* Identify an object image from its leading bytes. Returns 1 when recognized
+   (family and, when known, architecture are filled; *arm is -2 for a 32-bit
+   image that cannot join a 64-bit link), 0 for an unknown format. */
+static int cxcc_format_bytes(const unsigned char *b, size_t n, int *family, int *arm) {
     if (n >= 20 && !memcmp(b, "\177ELF", 4) && b[4] == 2) {
         unsigned m = (unsigned)b[18] | ((unsigned)b[19] << 8);
         *family = CXCC_FMT_ELF;
         if (m == 62) *arm = 0;
         else if (m == 183) *arm = 1;
         else *arm = -1;
+        return 1;
+    }
+    if (n >= 20 && !memcmp(b, "\177ELF", 4) && b[4] == 1) {
+        *family = CXCC_FMT_ELF;
+        *arm = -2;
         return 1;
     }
     if (n >= 64 && b[0] == 'M' && b[1] == 'Z') {
@@ -2375,6 +2375,96 @@ static int cxcc_object_format(const char *path, int *family, int *arm) {
     return 0;
 }
 
+/* Identify a link input without external tools. Returns 1 when recognized
+   (family and, when known, architecture are filled), 0 for an unknown
+   format, and -1 when the file cannot be read. */
+static int cxcc_object_format(const char *path, int *family, int *arm) {
+    unsigned char b[1024];
+    FILE *f = fopen(path, "rb");
+    size_t n;
+    if (!f) return -1;
+    n = fread(b, 1, sizeof b, f);
+    fclose(f);
+    return cxcc_format_bytes(b, n, family, arm);
+}
+
+/* Same recognition over bytes already read; used for archive members. */
+static int cxcc_member_format(FILE *f, long off, int *family, int *arm) {
+    unsigned char b[1024];
+    long save = ftell(f);
+    size_t n;
+    if (!f || off < 0 || fseek(f, off, SEEK_SET) != 0) return -1;
+    n = fread(b, 1, sizeof b, f);
+    if (fseek(f, save, SEEK_SET) != 0) { /* reader position is restored best effort */ }
+    return cxcc_format_bytes(b, n, family, arm);
+}
+
+/* Check the object members of an ar archive against the link target. Member
+   names are not needed: any member that parses as ELF/PE/Mach-O is checked,
+   text and symbol-table members are left alone. */
+static int cxcc_check_archive(const char *path, const char *cmd, const char *label,
+                              int family, int arm) {
+    unsigned char magic[8], hdr[60];
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "%s: cannot read %s\n", cmd, path);
+        return 2;
+    }
+    if (fread(magic, 1, 8, f) != 8) {
+        fprintf(stderr, "%s: unsupported object format: %s\n", cmd, path);
+        fclose(f);
+        return 2;
+    }
+    /* Thin archives (GNU `ar rcsT`) keep member headers inline but store only
+       member paths: the object bytes stay in external files, so their sizes
+       cannot drive a scan of this image. The host linker resolves and checks
+       those members; refuse only a header that is not an archive at all. */
+    if (!memcmp(magic, "!<thin>\n", 8)) {
+        fclose(f);
+        return 0;
+    }
+    if (memcmp(magic, "!<arch>\n", 8)) {
+        fprintf(stderr, "%s: unsupported object format: %s\n", cmd, path);
+        fclose(f);
+        return 2;
+    }
+    for (;;) {
+        long off, size = 0;
+        int ofam = 0, oarm = 0, kind, d;
+        if (fread(hdr, 1, 60, f) != 60) break;
+        if (hdr[58] != '`' || hdr[59] != '\n') break;
+        for (d = 48; d < 58 && hdr[d] != ' '; d++) {
+            if (hdr[d] < '0' || hdr[d] > '9') break;
+            size = size * 10 + (hdr[d] - '0');
+        }
+        off = ftell(f);
+        kind = cxcc_member_format(f, off, &ofam, &oarm);
+        if (kind > 0 && oarm == -2) {
+            char name[17];
+            int k = 0;
+            while (k < 16 && hdr[k] != ' ' && hdr[k] != '/') { name[k] = (char)hdr[k]; k++; }
+            name[k] = 0;
+            fprintf(stderr, "%s: %s(%s) is a 32-bit object but this link is %s\n", cmd, path,
+                    k ? name : "member", label);
+            fclose(f);
+            return 2;
+        }
+        if (kind > 0 && oarm >= 0 && (ofam != family || oarm != arm)) {
+            char name[17];
+            int k = 0;
+            while (k < 16 && hdr[k] != ' ' && hdr[k] != '/') { name[k] = (char)hdr[k]; k++; }
+            name[k] = 0;
+            fprintf(stderr, "%s: %s(%s) targets %s but this link is %s\n", cmd, path,
+                    k ? name : "member", oarm ? "arm64" : "x86_64", label);
+            fclose(f);
+            return 2;
+        }
+        if (fseek(f, off + size + (size & 1), SEEK_SET) != 0) break;
+    }
+    fclose(f);
+    return 0;
+}
+
 /* Pure-C links (no .cx input) get the same staged publish as the module
    planner: the host compiler writes a private path and only an rc0 result is
    renamed over the requested output. Compile-only, preprocess, assembly,
@@ -2385,6 +2475,9 @@ static int cxcc_native_link(int argc, char **argv, const char *compiler,
     int skip = 0, pass = 0, out_at = -1, attached = 0;
     int mf_at = -1, mf_attached = 0, dep_mode = 0, dep_stage = 0, synthetic = 0;
     int compile_only = 0, has_source = 0, ninputs = 0;
+    int syntarget_n = 0, synphony = 0;
+    const char *syntarget[CXCC_PLANARGS];
+    unsigned char synquote[CXCC_PLANARGS];
     int input_at[CXCC_PLANARGS];
     const char *target;
     for (int i = 1; i < argc; i++) {
@@ -2408,6 +2501,23 @@ static int cxcc_native_link(int argc, char **argv, const char *compiler,
             }
             continue;
         }
+        if (!strcmp(a, "-MP")) { synphony = 1; continue; }
+        if (cxcc_startz(a, "-MT") || cxcc_startz(a, "-MQ")) {
+            char flag = a[2];
+            const char *value = a[3] ? a + 3 : (i + 1 < argc ? argv[i + 1] : 0);
+            if (!value || syntarget_n == CXCC_PLANARGS) {
+                fprintf(stderr, "%s: invalid dependency option %s\n", cmd, a);
+                return 2;
+            }
+            if (!a[3]) skip = 1;
+            if (flag == 'Q' && (strchr(value, '\n') || strchr(value, '\r'))) {
+                fprintf(stderr, "%s: invalid dependency target %s\n", cmd, value);
+                return 2;
+            }
+            synquote[syntarget_n] = flag == 'Q';
+            syntarget[syntarget_n++] = value;
+            continue;
+        }
         if (cxcc_dependency_mode(a) == 2) dep_mode = 1;
         if (cxcc_samez(a, "-c") || cxcc_samez(a, "-E") || cxcc_samez(a, "-S") ||
             cxcc_samez(a, "-M") || cxcc_samez(a, "-MM") || cxcc_samez(a, "-fsyntax-only"))
@@ -2426,18 +2536,29 @@ static int cxcc_native_link(int argc, char **argv, const char *compiler,
     else if (attached) target = argv[out_at] + 2;
     else target = out_at + 1 < argc ? argv[out_at + 1] : "-";
     synthetic = dep_mode && !compile_only && !has_source && ninputs > 0;
-    /* Explicit objects must be readable and match the selected link target
-       before anything is published; other link input kinds stay unchecked. */
+    /* Explicit objects, archives, and shared objects must be readable and
+       match the selected link target before anything is published. Assembly
+       sources are text for the assembler and carry no object header. */
     if (!compile_only) {
         int family = 0, arm = 0;
         const char *label = cxcc_link_target(sel_target, &family, &arm);
         for (int i = 0; label && i < ninputs; i++) {
             const char *path = argv[input_at[i]];
             int ofam = 0, oarm = 0, kind;
-            if (!ends_with(path, ".o")) continue;
+            if (ends_with(path, ".a") || ends_with(path, ".lib")) {
+                if (cxcc_check_archive(path, cmd, label, family, arm)) return 2;
+                continue;
+            }
+            if (ends_with(path, ".s") || ends_with(path, ".S")) continue;
+            if (!ends_with(path, ".o") && !ends_with(path, ".obj") &&
+                !ends_with(path, ".so") && !ends_with(path, ".dylib")) continue;
             kind = cxcc_object_format(path, &ofam, &oarm);
             if (kind < 0) {
                 fprintf(stderr, "%s: cannot read %s\n", cmd, path);
+                return 2;
+            }
+            if (kind > 0 && oarm == -2) {
+                fprintf(stderr, "%s: %s is a 32-bit object but this link is %s\n", cmd, path, label);
                 return 2;
             }
             if (kind > 0 && oarm >= 0 && (ofam != family || oarm != arm)) {
@@ -2551,6 +2672,12 @@ static int cxcc_native_link(int argc, char **argv, const char *compiler,
             cxcc_deps sd = {0};
             char word[2 * CXCC_PATH];
             int k;
+            sd.phony = synphony;
+            for (k = 0; k < syntarget_n; k++) {
+                sd.targets[k] = syntarget[k];
+                sd.quote[k] = synquote[k];
+            }
+            sd.count = syntarget_n;
             for (k = 0; k < ninputs; k++) {
                 int len = cxcc_make_word(argv[input_at[k]], word, sizeof word);
                 if (len < 0 || cxcc_dep_add(&sd, word, (size_t)len, 'h')) { rc = 2; break; }
@@ -3108,8 +3235,31 @@ static int cxcc_drive_os(int argc, char **argv, const char *compiler, const char
                     memmove(w + 13, a + 14, strlen(a + 14) + 1);
                 }
             } else if (cxcc_samez(a, "-ferror-limit")) {
-                fprintf(stderr, "%s: option '-ferror-limit' needs an attached value, for example -ferror-limit=20\n", cmd);
-                return 2;
+                /* Space-separated form: fold the value into one attached
+                   argument so no host compiler sees a stray input word. */
+                const char *value = q + 1 < stop ? argv[q + 1] : 0;
+                char joined[CXCC_TMP];
+                char *w;
+                int k;
+                if (!value || !value[0] || value[0] == '-') {
+                    fprintf(stderr, "%s: option '-ferror-limit' needs a value, for example -ferror-limit=20\n", cmd);
+                    return 2;
+                }
+                k = cxcc_is_clang(compiler)
+                        ? snprintf(joined, sizeof joined, "-ferror-limit=%s", value)
+                        : snprintf(joined, sizeof joined, "-fmax-errors=%s", value);
+                if (k < 0 || k >= (int)sizeof joined) {
+                    fprintf(stderr, "%s: option '-ferror-limit' and its value are too long\n", cmd);
+                    return 2;
+                }
+                w = (char *)malloc((size_t)k + 1);
+                if (!w) { cxcc_say(cmd, "out of memory", 0); return 2; }
+                memcpy(w, joined, (size_t)k + 1);
+                argv[q] = w;
+                memmove(argv + q + 1, argv + q + 2, (size_t)(argc - q - 1) * sizeof *argv);
+                argc--;
+                stop--;
+                continue;  /* the value is attached now; do not skip the next word */
             }
             if (takes_arg(a)) q++;
         }
