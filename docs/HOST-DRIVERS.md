@@ -4,6 +4,8 @@ English | [中文](HOST-DRIVERS_zh.md)
 
 `gcc_cx.com` and `clang_cx.com` share a CX module planner that expands `.cx` sources before handing compilation and linking to `gcc` or `clang` on `PATH`. Neither is `cx.com`, and neither bundles its host compiler. Running an existing driver does not require `unisacc.com`; building an APE driver requires a bootstrap compiler and packer.
 
+Both drivers are host bootstrap pure-C glue: they orchestrate processes, temporary files and compilation, do not participate in the layering ratchets, and their libc exemption boundary is recorded in `tests/RATCHETS.md`.
+
 ## Compile from another project
 
 These commands use a Linux shell. Set `CX_ROOT` to the CX checkout containing both `.com` files and `include/cx.h`. Create two files in a separate project directory:

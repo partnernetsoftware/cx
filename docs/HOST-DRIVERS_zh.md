@@ -4,6 +4,8 @@
 
 `gcc_cx.com` 和 `clang_cx.com` 用同一套 CX 模块规划器展开 `.cx` 源码，再分别调用 `PATH` 中的 `gcc` 和 `clang` 进行编译、链接。它们不是 `cx.com`，也不内置 GCC 或 Clang。使用已构造的驱动不需要 `unisacc.com`；构造 APE 本身需要引导编译器和打包器。
 
+两个驱动属于宿主引导层纯 C 胶水：只做进程、临时文件与编译编排，不参与分层棘轮，libc 豁免边界记录在 `tests/RATCHETS.md`。
+
 ## 从外部项目编译
 
 以下命令适用于 Linux shell。先将 `CX_ROOT` 指向包含两个 `.com` 和 `include/cx.h` 的 CX 检出目录。在另一个项目目录中创建两个文件：

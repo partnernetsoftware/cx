@@ -24,7 +24,7 @@ step (each refuses to raise or add a row), so it is not part of this entry.
 
 | file | role |
 | --- | --- |
-| `tests/cxraw-layers.tsv` | bottom-layer prefixes exempt from the libc/POSIX call and platform counts: `tools/`, `tools/cxcc-hostinc/`, `tests/`, `include/` |
+| `tests/cxraw-layers.tsv` | bottom-layer prefixes exempt from the libc/POSIX call and platform counts: `tools/`, `tools/cxcc-hostinc/`, `tests/`, `include/`; this file is the exemption boundary itself, not a debt list to burn down |
 | `tests/cxinclude-boundary.tsv` | `#include` boundary: `include/`, `tools/cxcc-hostinc/`, plus the exact entry for `tests/conform/check-host-drivers.cx` |
 | `tests/cxraw-anchors.tsv` | the one `unit-suffix` fact the cxraw scanner needs |
 | `tests/cxraw.tsv`, `tests/cxinclude.tsv`, `tests/cxplatform.tsv` | baselines; all empty (0 debt) today and only allowed to go down |
@@ -44,6 +44,29 @@ The only upper-layer unit scanned is `examples/hello.cx`; `tools/` and `tests/`
 are host-only scripts and are exempt, `include/` and `tools/cxcc-hostinc/`
 carry the shipped C headers.
 
+## Host bootstrap layer
+
+`tools/`, `tests/`, `include/` and `tools/cxcc-hostinc/` form the host
+bootstrap layer: code that runs on the developer's machine to bootstrap and
+test the compiler, not product `.cx` that must cross the six targets.  The
+exemption is deliberate design, and its boundary is exactly the prefixes in
+`tests/cxraw-layers.tsv`; a path outside those prefixes is upper layer and is
+counted even if it happens to be tooling.
+
+`tools/cxcc.cx` is the clearest case: it is a pure C host driver whose job is
+process, temporary-file and compilation orchestration for `gcc_cx.com` and
+`clang_cx.com`.  It is not a product-layer `.cx` module and is not expected to
+route through `sy_*`, `mm_*` or `tx_*`.  Treating it as exempt is a design
+decision, not a ratchet leak.
+
+The driver's four unsafe calls (`strcpy`, `strcat`, `sprintf`, `gets`) are
+tracked as an information baseline, not a hard ratchet: the current count in
+`tools/cxcc.cx` is 0, checked with
+
+    grep -E 'strcpy|strcat|sprintf|gets\(' tools/cxcc.cx
+
+That count is reported, not enforced by a separate gate.
+
 `cxapis` checks its own scanner source (`tests/cxapis.cx` in the unisacc
 checkout) and requires that count to stay 0; that is why the entry exports
 `UNISACC_ROOT` to it.
@@ -52,7 +75,10 @@ checkout) and requires that count to stay 0; that is why the entry exports
 
 - `cxlibc` -- it runs `./tools/bound`, `sh ./unisacc.com tools/symindex.cx` and
   reads `include/cx-flat.h` from the working tree; none of these exist in this
-  checkout.  That is a cross-repo dependency, not debt of this repo.
+  checkout.  That is a cross-repo dependency, not debt of this repo.  The
+  minimal way to enable it is to make those three inputs resolve relative to
+  `UNISACC_ROOT` the way the other four tools already do; until then its value
+  here is zero, so it stays deferred.
 
 ## R4 false positive suppression
 
