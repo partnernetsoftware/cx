@@ -18,6 +18,16 @@
 #define MAX_LOCALS 128
 #define MAX_FIXUPS 512
 #define MAX_STRFIX 512
+#define MAX_LOOPS 32
+#define MAX_BREAKS 128
+
+typedef struct {
+    int break_pos[MAX_BREAKS];
+    int nbreak;
+    int cont_pos[MAX_BREAKS];
+    int ncont;
+    int cont_target; /* >= 0 if known ahead (while), -1 if patched later (for) */
+} LoopCtx;
 
 typedef struct {
     int patch_pos; /* offset of imm64 in code buffer */
@@ -54,6 +64,8 @@ typedef struct {
     int rolen;
     StrFixup strfix[MAX_STRFIX];
     int nstrfix;
+    LoopCtx loops[MAX_LOOPS];
+    int nloops;
     int err;
 } Cg;
 
@@ -167,14 +179,30 @@ static int find_local(Cg *g, const char *name) {
     return 0;
 }
 
-static int add_local(Cg *g, const char *name) {
-    if (g->nlocals >= MAX_LOCALS) { g->err = 1; return -8; }
-    int off = -(g->nlocals + 1) * 8;
+static int add_local_slots(Cg *g, const char *name, int slots) {
+    if (g->nlocals >= MAX_LOCALS || slots < 1) { g->err = 1; return -8; }
+    int total_slots = 0, i;
+    for (i = 0; i < g->nlocals; i++) {
+        int end = -g->locals[i].rbp_off / 8;
+        if (end > total_slots) total_slots = end;
+    }
+    int off = -(total_slots + slots) * 8;
     strncpy(g->locals[g->nlocals].name, name, 63);
     g->locals[g->nlocals].name[63] = 0;
     g->locals[g->nlocals].rbp_off = off;
     g->nlocals++;
     return off;
+}
+static int add_local(Cg *g, const char *name) {
+    return add_local_slots(g, name, 1);
+}
+static int local_frame_bytes(Cg *g) {
+    int max_end = 0, i;
+    for (i = 0; i < g->nlocals; i++) {
+        int end = -g->locals[i].rbp_off;
+        if (end > max_end) max_end = end;
+    }
+    return ((max_end + 15) / 16) * 16;
 }
 
 /* Emit load/store [rbp + off] <-> rax */
@@ -294,6 +322,14 @@ static void parse_primary(Cg *g) {
         }
         int off = find_local(g, name);
         if (off == 0) { g->err = 1; return; }
+        if (eat_ch(g, '[')) {
+            /* arr[idx] -> lea rcx, [rbp+off]; rax = idx; mov rax, [rcx + rax*8] */
+            parse_expr(g);
+            if (!eat_ch(g, ']')) { g->err = 1; return; }
+            eb(g, 0x48); eb(g, 0x8d); eb(g, 0x8d); e32(g, (uint32_t)off); /* lea rcx, [rbp+off] */
+            eb(g, 0x48); eb(g, 0x8b); eb(g, 0x04); eb(g, 0xc1);          /* mov rax, [rcx + rax*8] */
+            return;
+        }
         emit_load_rbp(g, off);
         return;
     }
@@ -312,6 +348,19 @@ static void parse_unary(Cg *g) {
         eb(g, 0x48); eb(g, 0x85); eb(g, 0xc0); /* test rax, rax */
         eb(g, 0x0f); eb(g, 0x94); eb(g, 0xc0); /* sete al */
         eb(g, 0x48); eb(g, 0x0f); eb(g, 0xb6); eb(g, 0xc0); /* movzx rax, al */
+        return;
+    }
+    if (eat_ch(g, '&')) {
+        char name[64];
+        if (!read_ident(g, name)) { g->err = 1; return; }
+        int off = find_local(g, name);
+        if (off == 0) { g->err = 1; return; }
+        eb(g, 0x48); eb(g, 0x8d); eb(g, 0x85); e32(g, (uint32_t)off); /* lea rax, [rbp+off] */
+        return;
+    }
+    if (eat_ch(g, '*')) {
+        parse_unary(g);
+        eb(g, 0x48); eb(g, 0x8b); eb(g, 0x00); /* mov rax, [rax] */
         return;
     }
     parse_primary(g);
@@ -420,6 +469,21 @@ static void parse_lor(Cg *g) {
 static void parse_expr(Cg *g) {
     skip_ws(g);
     const char *save = g->p;
+    /* Dereference assignment: *p = expr */
+    if (*g->p == '*') {
+        g->p++;
+        parse_unary(g);
+        skip_ws(g);
+        if (g->p[0] == '=' && g->p[1] != '=') {
+            g->p++;
+            eb(g, 0x50); /* push addr */
+            parse_expr(g);
+            eb(g, 0x59); /* pop rcx (addr) */
+            eb(g, 0x48); eb(g, 0x89); eb(g, 0x01); /* mov [rcx], rax */
+            return;
+        }
+        g->p = save;
+    }
     /* Prefix ++ / -- */
     if (eat_2(g, '+', '+') || eat_2(g, '-', '-')) {
         int is_inc = (save[0] == '+');
@@ -460,6 +524,26 @@ static void parse_expr(Cg *g) {
             if (op == '+') { eb(g, 0x48); eb(g, 0x01); eb(g, 0xc8); }
             else { eb(g, 0x48); eb(g, 0x29); eb(g, 0xc8); }
             emit_store_rbp(g, off);
+            return;
+        }
+        if (g->p[0] == '[') {
+            g->p++;
+            int off = find_local(g, name);
+            if (off == 0) { g->err = 1; return; }
+            parse_expr(g);
+            if (!eat_ch(g, ']')) { g->err = 1; return; }
+            skip_ws(g);
+            if (g->p[0] == '=' && g->p[1] != '=') {
+                g->p++;
+                eb(g, 0x50); /* push idx */
+                parse_expr(g);
+                eb(g, 0x5a); /* pop rdx (idx) */
+                eb(g, 0x48); eb(g, 0x8d); eb(g, 0x8d); e32(g, (uint32_t)off); /* lea rcx, [rbp+off] */
+                eb(g, 0x48); eb(g, 0x89); eb(g, 0x04); eb(g, 0xd1);          /* mov [rcx + rdx*8], rax */
+                return;
+            }
+            g->p = save;
+            parse_lor(g);
             return;
         }
         if (g->p[0] == '=' && g->p[1] != '=') {
@@ -514,6 +598,29 @@ static void parse_stmt(Cg *g) {
         }
         return;
     }
+    if (eat_kw(g, "break")) {
+        if (!eat_ch(g, ';') || g->nloops <= 0) { g->err = 1; return; }
+        LoopCtx *lc = &g->loops[g->nloops - 1];
+        if (lc->nbreak >= MAX_BREAKS) { g->err = 1; return; }
+        eb(g, 0xe9);
+        lc->break_pos[lc->nbreak++] = g->len;
+        e32(g, 0);
+        return;
+    }
+    if (eat_kw(g, "continue")) {
+        if (!eat_ch(g, ';') || g->nloops <= 0) { g->err = 1; return; }
+        LoopCtx *lc = &g->loops[g->nloops - 1];
+        if (lc->cont_target >= 0) {
+            eb(g, 0xe9);
+            e32(g, (uint32_t)(lc->cont_target - (g->len + 4)));
+        } else {
+            if (lc->ncont >= MAX_BREAKS) { g->err = 1; return; }
+            eb(g, 0xe9);
+            lc->cont_pos[lc->ncont++] = g->len;
+            e32(g, 0);
+        }
+        return;
+    }
     if (eat_kw(g, "for")) {
         if (!eat_ch(g, '(')) { g->err = 1; return; }
         if (!eat_ch(g, ';')) {
@@ -537,7 +644,6 @@ static void parse_stmt(Cg *g) {
             eb(g, 0x0f); eb(g, 0x84);
             jz_pos = g->len; e32(g, 0);
         }
-        /* Jump over step to body, emit step, then body jumps back to step */
         eb(g, 0xe9); int jmp_body = g->len; e32(g, 0);
         int step_pos = g->len;
         if (!eat_ch(g, ')')) {
@@ -546,9 +652,15 @@ static void parse_stmt(Cg *g) {
         }
         eb(g, 0xe9); e32(g, (uint32_t)(cond_pos - (g->len + 4)));
         patch32(g, jmp_body, g->len - (jmp_body + 4));
+        if (g->nloops >= MAX_LOOPS) { g->err = 1; return; }
+        LoopCtx *lc = &g->loops[g->nloops++];
+        lc->nbreak = 0; lc->ncont = 0; lc->cont_target = step_pos;
         parse_stmt(g);
+        g->nloops--;
         eb(g, 0xe9); e32(g, (uint32_t)(step_pos - (g->len + 4)));
-        if (jz_pos >= 0) patch32(g, jz_pos, g->len - (jz_pos + 4));
+        int end_pos = g->len, k;
+        if (jz_pos >= 0) patch32(g, jz_pos, end_pos - (jz_pos + 4));
+        for (k = 0; k < lc->nbreak; k++) patch32(g, lc->break_pos[k], end_pos - (lc->break_pos[k] + 4));
         return;
     }
     if (eat_kw(g, "while")) {
@@ -559,18 +671,33 @@ static void parse_stmt(Cg *g) {
         eb(g, 0x48); eb(g, 0x85); eb(g, 0xc0); /* test rax, rax */
         eb(g, 0x0f); eb(g, 0x84);              /* jz loop_end */
         int jz_pos = g->len; e32(g, 0);
+        if (g->nloops >= MAX_LOOPS) { g->err = 1; return; }
+        LoopCtx *lc = &g->loops[g->nloops++];
+        lc->nbreak = 0; lc->ncont = 0; lc->cont_target = loop_start;
         parse_stmt(g);
+        g->nloops--;
         eb(g, 0xe9); /* jmp loop_start */
         int back = loop_start - (g->len + 4);
         e32(g, (uint32_t)back);
-        patch32(g, jz_pos, g->len - (jz_pos + 4));
+        int end_pos = g->len, k;
+        patch32(g, jz_pos, end_pos - (jz_pos + 4));
+        for (k = 0; k < lc->nbreak; k++) patch32(g, lc->break_pos[k], end_pos - (lc->break_pos[k] + 4));
         return;
     }
     if (eat_kw(g, "int")) {
         for (;;) {
+            eat_ch(g, '*'); /* optional pointer declarator: int *p */
             char name[64];
             if (!read_ident(g, name)) { g->err = 1; return; }
-            int off = add_local(g, name);
+            int slots = 1;
+            if (eat_ch(g, '[')) {
+                skip_ws(g);
+                int n = 0;
+                while (isdigit((unsigned char)*g->p)) { n = n * 10 + (*g->p - '0'); g->p++; }
+                if (n < 1 || !eat_ch(g, ']')) { g->err = 1; return; }
+                slots = n;
+            }
+            int off = add_local_slots(g, name, slots);
             if (eat_ch(g, '=')) {
                 parse_expr(g);
                 emit_store_rbp(g, off);
@@ -647,7 +774,7 @@ static void parse_func(Cg *g) {
     eb(g, 0x5d);
     eb(g, 0xc3);
 
-    int frame = ((g->nlocals * 8 + 15) / 16) * 16;
+    int frame = local_frame_bytes(g);
     patch32(g, sub_pos, frame);
 }
 
