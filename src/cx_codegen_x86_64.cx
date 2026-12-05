@@ -46,6 +46,7 @@ typedef struct {
 typedef struct {
     char name[64];
     int data_off; /* byte offset in rodata/data buffer (8-byte slot) */
+    int elem_size; /* 0=scalar, 1=byte array, 8=qword array */
 } GlobalInfo;
 
 typedef struct {
@@ -267,12 +268,16 @@ static int read_ident(Cg *g, char out[64]) {
     return 1;
 }
 
-static int find_global(Cg *g, const char *name) {
+static int find_global_idx(Cg *g, const char *name) {
     int i;
     for (i = 0; i < g->nglobals; i++) {
-        if (strcmp(g->globals[i].name, name) == 0) return g->globals[i].data_off;
+        if (strcmp(g->globals[i].name, name) == 0) return i;
     }
     return -1;
+}
+static int find_global(Cg *g, const char *name) {
+    int i = find_global_idx(g, name);
+    return i >= 0 ? g->globals[i].data_off : -1;
 }
 static int add_global(Cg *g, const char *name, int64_t init_val) {
     if (g->nglobals >= MAX_GLOBALS) { g->err = 1; return 0; }
@@ -284,6 +289,7 @@ static int add_global(Cg *g, const char *name, int64_t init_val) {
     strncpy(g->globals[g->nglobals].name, name, 63);
     g->globals[g->nglobals].name[63] = 0;
     g->globals[g->nglobals].data_off = off;
+    g->globals[g->nglobals].elem_size = 0;
     g->nglobals++;
     return off;
 }
@@ -1006,9 +1012,21 @@ static void parse_primary(Cg *g) {
                 eb(g, 0x48); eb(g, 0xc7); eb(g, 0xc0); e32(g, (uint32_t)ev);
                 return;
             }
-            int goff = find_global(g, name);
-            if (goff < 0) { g->err = 1; return; }
-            emit_str_addr(g, goff);
+            int gidx = find_global_idx(g, name);
+            if (gidx < 0) { g->err = 1; return; }
+            emit_str_addr(g, g->globals[gidx].data_off);
+            if (g->globals[gidx].elem_size > 0) {
+                if (eat_ch(g, '[')) {
+                    int esz = g->globals[gidx].elem_size;
+                    eb(g, 0x50); /* push base addr */
+                    parse_expr(g);
+                    if (!eat_ch(g, ']')) { g->err = 1; return; }
+                    eb(g, 0x59); /* pop rcx (base addr) */
+                    if (esz == 1) { eb(g, 0x48); eb(g, 0x0f); eb(g, 0xb6); eb(g, 0x04); eb(g, 0x01); }
+                    else { eb(g, 0x48); eb(g, 0x8b); eb(g, 0x04); eb(g, 0xc1); }
+                }
+                return;
+            }
             eb(g, 0x48); eb(g, 0x8b); eb(g, 0x00); /* mov rax, [rax] */
             return;
         }
@@ -1518,7 +1536,11 @@ static void parse_expr(Cg *g) {
         if (g->p[0] == '[') {
             g->p++;
             int lidx = find_local_idx(g, name);
-            if (lidx < 0) { g->err = 1; return; }
+            if (lidx < 0) {
+                g->p = save;
+                parse_ternary(g);
+                return;
+            }
             int off = g->locals[lidx].rbp_off;
             parse_expr(g);
             if (!eat_ch(g, ']')) { g->err = 1; return; }
@@ -1956,10 +1978,68 @@ static void parse_func(Cg *g) {
         return;
     }
     eat_kw(g, "static");
-    if (!eat_base_type(g)) { g->err = 1; return; }
+    int gbt = eat_base_type(g);
+    if (!gbt) { g->err = 1; return; }
     while (eat_ch(g, '*')) {}
     char name[64];
     if (!read_ident(g, name)) { g->err = 1; return; }
+    /* Top-level global array: [static] [const] T name[N] [= { c0, c1, ... }]; */
+    if (eat_ch(g, '[')) {
+        skip_ws(g);
+        int decl_n = 0;
+        while (isdigit((unsigned char)*g->p)) { decl_n = decl_n * 10 + (*g->p - '0'); g->p++; }
+        if (!eat_ch(g, ']')) { g->err = 1; return; }
+        if (g->nglobals >= MAX_GLOBALS) { g->err = 1; return; }
+        int esz = (gbt == 2) ? 1 : 8;
+        while (g->rolen % 8 != 0) { if (g->rolen < MAX_RODATA) g->rodata[g->rolen++] = 0; }
+        int arr_off = g->rolen;
+        strncpy(g->globals[g->nglobals].name, name, 63);
+        g->globals[g->nglobals].name[63] = 0;
+        g->globals[g->nglobals].data_off = arr_off;
+        g->globals[g->nglobals].elem_size = esz;
+        g->nglobals++;
+        int count = 0;
+        if (eat_ch(g, '=')) {
+            if (!eat_ch(g, '{')) { g->err = 1; return; }
+            while (!eat_ch(g, '}')) {
+                skip_ws(g);
+                int64_t val = 0;
+                int neg = eat_ch(g, '-');
+                skip_ws(g);
+                if (*g->p == '\'') {
+                    g->p++;
+                    val = (*g->p == '\\' && g->p[1]) ? (g->p++, *g->p++) : *g->p++;
+                    if (!eat_ch(g, '\'')) { g->err = 1; return; }
+                } else if (g->p[0] == '0' && (g->p[1] == 'x' || g->p[1] == 'X')) {
+                    g->p += 2;
+                    while (isxdigit((unsigned char)*g->p)) {
+                        int d = isdigit((unsigned char)*g->p) ? (*g->p - '0') : (tolower((unsigned char)*g->p) - 'a' + 10);
+                        val = (val << 4) | d;
+                        g->p++;
+                    }
+                } else if (isdigit((unsigned char)*g->p)) {
+                    while (isdigit((unsigned char)*g->p)) { val = val * 10 + (*g->p - '0'); g->p++; }
+                } else {
+                    g->err = 1; return;
+                }
+                while (*g->p == 'u' || *g->p == 'U' || *g->p == 'l' || *g->p == 'L') g->p++;
+                if (neg) val = -val;
+                if (g->rolen + esz > MAX_RODATA) { g->err = 1; return; }
+                if (esz == 1) g->rodata[g->rolen++] = (unsigned char)(val & 0xff);
+                else { memcpy(g->rodata + g->rolen, &val, 8); g->rolen += 8; }
+                count++;
+                eat_ch(g, ',');
+            }
+        }
+        while (count < decl_n) {
+            if (g->rolen + esz > MAX_RODATA) { g->err = 1; return; }
+            if (esz == 1) g->rodata[g->rolen++] = 0;
+            else { memset(g->rodata + g->rolen, 0, 8); g->rolen += 8; }
+            count++;
+        }
+        if (!eat_ch(g, ';')) { g->err = 1; return; }
+        return;
+    }
     /* Top-level global variable(s): [static] int a [= const], b [= const]; */
     if (!eat_ch(g, '(')) {
         for (;;) {
