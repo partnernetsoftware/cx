@@ -1,0 +1,486 @@
+/* Pure-logic C99/.cx subset compiler -> native Linux x86_64 machine code (M1 milestone).
+ * Supports:
+ *   - Multiple int functions with up to 6 SysV ABI arguments (rdi, rsi, rdx, rcx, r8, r9)
+ *   - Local int variables, declarations with optional initializers, assignments
+ *   - Expressions: +, -, *, /, %, ==, !=, <, <=, >, >=, unary -, !, parentheses, function calls
+ *   - Statements: { ... }, if/else, while, return, expression statements
+ *   - Entry stub (_start): calls main(), then invokes Linux SYS_exit(eax)
+ * Zero NN weights, zero external assembler/linker. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <ctype.h>
+
+#define MAX_CODE 65536
+#define MAX_FUNCS 128
+#define MAX_LOCALS 128
+#define MAX_FIXUPS 512
+
+typedef struct {
+    char name[64];
+    int offset; /* byte offset in code buffer */
+    int nparams;
+} FnInfo;
+
+typedef struct {
+    char name[64];
+    int rbp_off; /* negative offset from rbp, e.g. -8, -16 */
+} LocalInfo;
+
+typedef struct {
+    int patch_pos; /* offset of rel32 in code buffer */
+    char target[64];
+} CallFixup;
+
+typedef struct {
+    const char *p;
+    unsigned char code[MAX_CODE];
+    int len;
+    FnInfo funcs[MAX_FUNCS];
+    int nfuncs;
+    LocalInfo locals[MAX_LOCALS];
+    int nlocals;
+    CallFixup fixups[MAX_FIXUPS];
+    int nfixups;
+    int err;
+} Cg;
+
+static void eb(Cg *g, unsigned char b) {
+    if (g->len < MAX_CODE) g->code[g->len++] = b;
+    else g->err = 1;
+}
+static void e32(Cg *g, uint32_t v) {
+    eb(g, (unsigned char)(v & 0xff));
+    eb(g, (unsigned char)((v >> 8) & 0xff));
+    eb(g, (unsigned char)((v >> 16) & 0xff));
+    eb(g, (unsigned char)((v >> 24) & 0xff));
+}
+static void patch32(Cg *g, int pos, int32_t v) {
+    g->code[pos]     = (unsigned char)(v & 0xff);
+    g->code[pos + 1] = (unsigned char)((v >> 8) & 0xff);
+    g->code[pos + 2] = (unsigned char)((v >> 16) & 0xff);
+    g->code[pos + 3] = (unsigned char)((v >> 24) & 0xff);
+}
+
+static void skip_ws(Cg *g) {
+    while (*g->p) {
+        if (isspace((unsigned char)*g->p)) { g->p++; continue; }
+        if (g->p[0] == '/' && g->p[1] == '/') {
+            while (*g->p && *g->p != '\n') g->p++;
+            continue;
+        }
+        if (g->p[0] == '/' && g->p[1] == '*') {
+            g->p += 2;
+            while (*g->p && !(g->p[0] == '*' && g->p[1] == '/')) g->p++;
+            if (*g->p) g->p += 2;
+            continue;
+        }
+        if (g->p[0] == '#') {
+            while (*g->p && *g->p != '\n') g->p++;
+            continue;
+        }
+        break;
+    }
+}
+
+static int peek_kw(Cg *g, const char *kw) {
+    skip_ws(g);
+    size_t n = strlen(kw);
+    if (strncmp(g->p, kw, n) != 0) return 0;
+    char c = g->p[n];
+    return !(isalnum((unsigned char)c) || c == '_');
+}
+
+static int eat_kw(Cg *g, const char *kw) {
+    if (!peek_kw(g, kw)) return 0;
+    g->p += strlen(kw);
+    return 1;
+}
+
+static int eat_ch(Cg *g, char c) {
+    skip_ws(g);
+    if (*g->p == c) { g->p++; return 1; }
+    return 0;
+}
+
+static int eat_2(Cg *g, char a, char b) {
+    skip_ws(g);
+    if (g->p[0] == a && g->p[1] == b) { g->p += 2; return 1; }
+    return 0;
+}
+
+static int read_ident(Cg *g, char out[64]) {
+    skip_ws(g);
+    if (!(isalpha((unsigned char)*g->p) || *g->p == '_')) return 0;
+    int i = 0;
+    while ((isalnum((unsigned char)*g->p) || *g->p == '_') && i < 63) {
+        out[i++] = *g->p++;
+    }
+    out[i] = 0;
+    return 1;
+}
+
+static int find_local(Cg *g, const char *name) {
+    int i;
+    for (i = g->nlocals - 1; i >= 0; i--) {
+        if (strcmp(g->locals[i].name, name) == 0) return g->locals[i].rbp_off;
+    }
+    return 0;
+}
+
+static int add_local(Cg *g, const char *name) {
+    if (g->nlocals >= MAX_LOCALS) { g->err = 1; return -8; }
+    int off = -(g->nlocals + 1) * 8;
+    strncpy(g->locals[g->nlocals].name, name, 63);
+    g->locals[g->nlocals].name[63] = 0;
+    g->locals[g->nlocals].rbp_off = off;
+    g->nlocals++;
+    return off;
+}
+
+/* Emit load/store [rbp + off] <-> rax */
+static void emit_load_rbp(Cg *g, int off) {
+    /* mov rax, [rbp + disp32] -> 48 8b 85 disp32 */
+    eb(g, 0x48); eb(g, 0x8b); eb(g, 0x85); e32(g, (uint32_t)off);
+}
+static void emit_store_rbp(Cg *g, int off) {
+    /* mov [rbp + disp32], rax -> 48 89 85 disp32 */
+    eb(g, 0x48); eb(g, 0x89); eb(g, 0x85); e32(g, (uint32_t)off);
+}
+
+static void parse_expr(Cg *g);
+
+static void parse_primary(Cg *g) {
+    skip_ws(g);
+    if (eat_ch(g, '(')) {
+        parse_expr(g);
+        if (!eat_ch(g, ')')) g->err = 1;
+        return;
+    }
+    if (isdigit((unsigned char)*g->p)) {
+        int64_t v = 0;
+        while (isdigit((unsigned char)*g->p)) { v = v * 10 + (*g->p - '0'); g->p++; }
+        /* mov eax, imm32 (sign-extended if needed, M1 uses 32-bit int) */
+        eb(g, 0x48); eb(g, 0xc7); eb(g, 0xc0); e32(g, (uint32_t)v);
+        return;
+    }
+    char name[64];
+    if (read_ident(g, name)) {
+        if (eat_ch(g, '(')) {
+            /* Function call: evaluate up to 6 args, push each, then pop into SysV regs */
+            int nargs = 0;
+            if (!eat_ch(g, ')')) {
+                for (;;) {
+                    parse_expr(g);
+                    eb(g, 0x50); /* push rax */
+                    nargs++;
+                    if (eat_ch(g, ',')) continue;
+                    if (eat_ch(g, ')')) break;
+                    g->err = 1; return;
+                }
+            }
+            if (nargs > 6) { g->err = 1; return; }
+            /* Pop args in reverse order into rdi, rsi, rdx, rcx, r8, r9 */
+            int i;
+            for (i = nargs - 1; i >= 0; i--) {
+                if (i == 0) eb(g, 0x5f);                 /* pop rdi */
+                else if (i == 1) eb(g, 0x5e);            /* pop rsi */
+                else if (i == 2) eb(g, 0x5a);            /* pop rdx */
+                else if (i == 3) eb(g, 0x59);            /* pop rcx */
+                else if (i == 4) { eb(g, 0x41); eb(g, 0x58); } /* pop r8 */
+                else if (i == 5) { eb(g, 0x41); eb(g, 0x59); } /* pop r9 */
+            }
+            /* call rel32 */
+            eb(g, 0xe8);
+            if (g->nfixups < MAX_FIXUPS) {
+                g->fixups[g->nfixups].patch_pos = g->len;
+                strncpy(g->fixups[g->nfixups].target, name, 63);
+                g->fixups[g->nfixups].target[63] = 0;
+                g->nfixups++;
+            } else g->err = 1;
+            e32(g, 0);
+            return;
+        }
+        int off = find_local(g, name);
+        if (off == 0) { g->err = 1; return; }
+        emit_load_rbp(g, off);
+        return;
+    }
+    g->err = 1;
+}
+
+static void parse_unary(Cg *g) {
+    skip_ws(g);
+    if (eat_ch(g, '-')) {
+        parse_unary(g);
+        eb(g, 0x48); eb(g, 0xf7); eb(g, 0xd8); /* neg rax */
+        return;
+    }
+    if (eat_ch(g, '!')) {
+        parse_unary(g);
+        eb(g, 0x48); eb(g, 0x85); eb(g, 0xc0); /* test rax, rax */
+        eb(g, 0x0f); eb(g, 0x94); eb(g, 0xc0); /* sete al */
+        eb(g, 0x48); eb(g, 0x0f); eb(g, 0xb6); eb(g, 0xc0); /* movzx rax, al */
+        return;
+    }
+    parse_primary(g);
+}
+
+static void parse_mul(Cg *g) {
+    parse_unary(g);
+    for (;;) {
+        skip_ws(g);
+        char op = *g->p;
+        if (op != '*' && op != '/' && op != '%') break;
+        g->p++;
+        eb(g, 0x50); /* push rax */
+        parse_unary(g);
+        eb(g, 0x48); eb(g, 0x89); eb(g, 0xc1); /* mov rcx, rax */
+        eb(g, 0x58); /* pop rax */
+        if (op == '*') {
+            eb(g, 0x48); eb(g, 0x0f); eb(g, 0xaf); eb(g, 0xc1); /* imul rax, rcx */
+        } else {
+            eb(g, 0x48); eb(g, 0x99); /* cqo */
+            eb(g, 0x48); eb(g, 0xf7); eb(g, 0xf9); /* idiv rcx */
+            if (op == '%') { eb(g, 0x48); eb(g, 0x89); eb(g, 0xd0); } /* mov rax, rdx */
+        }
+    }
+}
+
+static void parse_add(Cg *g) {
+    parse_mul(g);
+    for (;;) {
+        skip_ws(g);
+        char op = *g->p;
+        if (op != '+' && op != '-') break;
+        g->p++;
+        eb(g, 0x50); /* push rax */
+        parse_mul(g);
+        eb(g, 0x48); eb(g, 0x89); eb(g, 0xc1); /* mov rcx, rax */
+        eb(g, 0x58); /* pop rax */
+        if (op == '+') { eb(g, 0x48); eb(g, 0x01); eb(g, 0xc8); } /* add rax, rcx */
+        else { eb(g, 0x48); eb(g, 0x29); eb(g, 0xc8); }           /* sub rax, rcx */
+    }
+}
+
+static void parse_cmp(Cg *g) {
+    parse_add(g);
+    for (;;) {
+        unsigned char setcc = 0;
+        if (eat_2(g, '=', '=')) setcc = 0x94;      /* sete */
+        else if (eat_2(g, '!', '=')) setcc = 0x95; /* setne */
+        else if (eat_2(g, '<', '=')) setcc = 0x9e; /* setle */
+        else if (eat_2(g, '>', '=')) setcc = 0x9d; /* setge */
+        else if (eat_ch(g, '<')) setcc = 0x9c;     /* setl */
+        else if (eat_ch(g, '>')) setcc = 0x9f;     /* setg */
+        else break;
+        eb(g, 0x50); /* push rax */
+        parse_add(g);
+        eb(g, 0x48); eb(g, 0x89); eb(g, 0xc1); /* mov rcx, rax */
+        eb(g, 0x58); /* pop rax */
+        eb(g, 0x48); eb(g, 0x39); eb(g, 0xc8); /* cmp rax, rcx */
+        eb(g, 0x0f); eb(g, setcc); eb(g, 0xc0);
+        eb(g, 0x48); eb(g, 0x0f); eb(g, 0xb6); eb(g, 0xc0); /* movzx rax, al */
+    }
+}
+
+static void parse_expr(Cg *g) {
+    skip_ws(g);
+    const char *save = g->p;
+    char name[64];
+    if (read_ident(g, name)) {
+        skip_ws(g);
+        if (g->p[0] == '=' && g->p[1] != '=') {
+            g->p++;
+            int off = find_local(g, name);
+            if (off == 0) { g->err = 1; return; }
+            parse_expr(g);
+            emit_store_rbp(g, off);
+            return;
+        }
+    }
+    g->p = save;
+    parse_cmp(g);
+}
+
+static void parse_stmt(Cg *g) {
+    skip_ws(g);
+    if (eat_ch(g, '{')) {
+        while (!eat_ch(g, '}')) {
+            if (!*g->p || g->err) { g->err = 1; return; }
+            parse_stmt(g);
+        }
+        return;
+    }
+    if (eat_kw(g, "return")) {
+        if (!eat_ch(g, ';')) {
+            parse_expr(g);
+            if (!eat_ch(g, ';')) { g->err = 1; return; }
+        }
+        /* mov rsp, rbp; pop rbp; ret */
+        eb(g, 0x48); eb(g, 0x89); eb(g, 0xec);
+        eb(g, 0x5d);
+        eb(g, 0xc3);
+        return;
+    }
+    if (eat_kw(g, "if")) {
+        if (!eat_ch(g, '(')) { g->err = 1; return; }
+        parse_expr(g);
+        if (!eat_ch(g, ')')) { g->err = 1; return; }
+        eb(g, 0x48); eb(g, 0x85); eb(g, 0xc0); /* test rax, rax */
+        eb(g, 0x0f); eb(g, 0x84);              /* jz else_lbl */
+        int jz_pos = g->len; e32(g, 0);
+        parse_stmt(g);
+        if (eat_kw(g, "else")) {
+            eb(g, 0xe9); /* jmp end_lbl */
+            int jmp_pos = g->len; e32(g, 0);
+            patch32(g, jz_pos, g->len - (jz_pos + 4));
+            parse_stmt(g);
+            patch32(g, jmp_pos, g->len - (jmp_pos + 4));
+        } else {
+            patch32(g, jz_pos, g->len - (jz_pos + 4));
+        }
+        return;
+    }
+    if (eat_kw(g, "while")) {
+        int loop_start = g->len;
+        if (!eat_ch(g, '(')) { g->err = 1; return; }
+        parse_expr(g);
+        if (!eat_ch(g, ')')) { g->err = 1; return; }
+        eb(g, 0x48); eb(g, 0x85); eb(g, 0xc0); /* test rax, rax */
+        eb(g, 0x0f); eb(g, 0x84);              /* jz loop_end */
+        int jz_pos = g->len; e32(g, 0);
+        parse_stmt(g);
+        eb(g, 0xe9); /* jmp loop_start */
+        int back = loop_start - (g->len + 4);
+        e32(g, (uint32_t)back);
+        patch32(g, jz_pos, g->len - (jz_pos + 4));
+        return;
+    }
+    if (eat_kw(g, "int")) {
+        for (;;) {
+            char name[64];
+            if (!read_ident(g, name)) { g->err = 1; return; }
+            int off = add_local(g, name);
+            if (eat_ch(g, '=')) {
+                parse_expr(g);
+                emit_store_rbp(g, off);
+            }
+            if (eat_ch(g, ',')) continue;
+            if (eat_ch(g, ';')) break;
+            g->err = 1; return;
+        }
+        return;
+    }
+    if (eat_ch(g, ';')) return;
+    parse_expr(g);
+    if (!eat_ch(g, ';')) g->err = 1;
+}
+
+static void parse_func(Cg *g) {
+    eat_kw(g, "static");
+    if (!eat_kw(g, "int")) { g->err = 1; return; }
+    char name[64];
+    if (!read_ident(g, name)) { g->err = 1; return; }
+    if (!eat_ch(g, '(')) { g->err = 1; return; }
+
+    g->nlocals = 0;
+    int nparams = 0;
+    if (!eat_ch(g, ')')) {
+        if (eat_kw(g, "void")) {
+            if (!eat_ch(g, ')')) { g->err = 1; return; }
+        } else {
+            for (;;) {
+                if (!eat_kw(g, "int")) { g->err = 1; return; }
+                char pname[64];
+                if (!read_ident(g, pname)) { g->err = 1; return; }
+                add_local(g, pname);
+                nparams++;
+                if (eat_ch(g, ',')) continue;
+                if (eat_ch(g, ')')) break;
+                g->err = 1; return;
+            }
+        }
+    }
+    if (nparams > 6) { g->err = 1; return; }
+    if (eat_ch(g, ';')) return; /* forward declaration */
+
+    if (g->nfuncs >= MAX_FUNCS) { g->err = 1; return; }
+    strncpy(g->funcs[g->nfuncs].name, name, 63);
+    g->funcs[g->nfuncs].name[63] = 0;
+    g->funcs[g->nfuncs].offset = g->len;
+    g->funcs[g->nfuncs].nparams = nparams;
+    g->nfuncs++;
+
+    /* Function prologue: push rbp; mov rbp, rsp; sub rsp, imm32 (patched after body) */
+    eb(g, 0x55);
+    eb(g, 0x48); eb(g, 0x89); eb(g, 0xe5);
+    eb(g, 0x48); eb(g, 0x81); eb(g, 0xec);
+    int sub_pos = g->len; e32(g, 0);
+
+    /* Spill SysV ABI param regs to local slots -8, -16, ... */
+    int i;
+    for (i = 0; i < nparams; i++) {
+        int off = -(i + 1) * 8;
+        if (i == 0) { eb(g, 0x48); eb(g, 0x89); eb(g, 0xbd); e32(g, (uint32_t)off); }      /* mov [rbp+off], rdi */
+        else if (i == 1) { eb(g, 0x48); eb(g, 0x89); eb(g, 0xb5); e32(g, (uint32_t)off); } /* mov [rbp+off], rsi */
+        else if (i == 2) { eb(g, 0x48); eb(g, 0x89); eb(g, 0x95); e32(g, (uint32_t)off); } /* mov [rbp+off], rdx */
+        else if (i == 3) { eb(g, 0x48); eb(g, 0x89); eb(g, 0x8d); e32(g, (uint32_t)off); } /* mov [rbp+off], rcx */
+        else if (i == 4) { eb(g, 0x4c); eb(g, 0x89); eb(g, 0x85); e32(g, (uint32_t)off); } /* mov [rbp+off], r8  */
+        else if (i == 5) { eb(g, 0x4c); eb(g, 0x89); eb(g, 0x8d); e32(g, (uint32_t)off); } /* mov [rbp+off], r9  */
+    }
+
+    parse_stmt(g);
+
+    /* Default epilogue: xor eax, eax; mov rsp, rbp; pop rbp; ret */
+    eb(g, 0x31); eb(g, 0xc0);
+    eb(g, 0x48); eb(g, 0x89); eb(g, 0xec);
+    eb(g, 0x5d);
+    eb(g, 0xc3);
+
+    int frame = ((g->nlocals * 8 + 15) / 16) * 16;
+    patch32(g, sub_pos, frame);
+}
+
+int cx_compile_x86_64(const char *src, unsigned char *out_code, size_t cap, size_t *out_len) {
+    Cg g;
+    memset(&g, 0, sizeof g);
+    g.p = src;
+
+    /* _start stub: call main; mov edi, eax; mov eax, 60; syscall */
+    eb(&g, 0xe8); /* call main */
+    int main_call_pos = g.len; e32(&g, 0);
+    eb(&g, 0x89); eb(&g, 0xc7);             /* mov edi, eax */
+    eb(&g, 0xb8); e32(&g, 60);              /* mov eax, 60 (SYS_exit) */
+    eb(&g, 0x0f); eb(&g, 0x05);             /* syscall */
+
+    while (!g.err) {
+        skip_ws(&g);
+        if (!*g.p) break;
+        parse_func(&g);
+    }
+    if (g.err) return -1;
+
+    /* Resolve main and all function calls */
+    int main_off = -1, i, j;
+    for (i = 0; i < g.nfuncs; i++) {
+        if (strcmp(g.funcs[i].name, "main") == 0) { main_off = g.funcs[i].offset; break; }
+    }
+    if (main_off < 0) return -1;
+    patch32(&g, main_call_pos, main_off - (main_call_pos + 4));
+
+    for (i = 0; i < g.nfixups; i++) {
+        int found = -1;
+        for (j = 0; j < g.nfuncs; j++) {
+            if (strcmp(g.funcs[j].name, g.fixups[i].target) == 0) { found = g.funcs[j].offset; break; }
+        }
+        if (found < 0) return -1;
+        patch32(&g, g.fixups[i].patch_pos, found - (g.fixups[i].patch_pos + 4));
+    }
+
+    if ((size_t)g.len > cap) return -1;
+    memcpy(out_code, g.code, (size_t)g.len);
+    *out_len = (size_t)g.len;
+    return 0;
+}
