@@ -1,9 +1,12 @@
-/* cx.com logic-arm driver entry (M1 milestone).
+/* cx.com logic-arm driver entry (M2 milestone).
  * Pure logic compilation without NN weights or external gcc/clang.
+ * Integrates src/cxmod.c for #pragma cx module / use planning & visibility checks.
  * Supports:
  *   --help / --version
- *   -o OUT FILE.cx     (compile to native Linux x86_64 ELF64)
- *   -run FILE.cx       (compile to temp ELF64 and execute directly)
+ *   -cx-plan FILE.cx...
+ *   -cx-interface FILE.cx
+ *   -o OUT FILE.cx...  (plan modules + compile to native Linux x86_64 ELF64)
+ *   -run FILE.cx...    (plan modules + compile to temp ELF64 and execute)
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,7 +17,54 @@
 int cx_emit_elf64_x86_64(const char *out_path, const unsigned char *code, size_t code_len);
 int cx_compile_x86_64(const char *src, unsigned char *out_code, size_t cap, size_t *out_len);
 
-static char *read_all(const char *path) {
+/* Host callbacks required by src/cxmod.c */
+static char *g_planbuf = 0;
+static size_t g_plann = 0, g_plancap = 0;
+static int g_inspect_stdout = 0;
+
+int cxm_rd(char *path, char *buf, int cap) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    size_t got = fread(buf, 1, (size_t)(cap > 0 ? cap - 1 : 0), f);
+    int err = ferror(f);
+    fclose(f);
+    if (err) return -1;
+    if (cap > 0) buf[got] = 0;
+    return (int)got;
+}
+
+int cxm_wr(char *path, char *buf, int n) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return 1;
+    size_t k = n > 0 ? (size_t)n : 0;
+    int err = (k && fwrite(buf, 1, k, f) != k);
+    if (fclose(f) != 0) err = 1;
+    return err ? 1 : 0;
+}
+
+int cxm_say(int fd, char *s, int n) {
+    if (n < 0) return 1;
+    size_t k = (size_t)n;
+    if (fd == 2) {
+        if (k > 0 && fwrite(s, 1, k, stderr) != k) return 1;
+        return 0;
+    }
+    if (g_inspect_stdout) {
+        if (k > 0 && fwrite(s, 1, k, stdout) != k) return 1;
+        return 0;
+    }
+    if (!g_planbuf || g_plann + k + 1 > g_plancap) return 1;
+    if (k) memcpy(g_planbuf + g_plann, s, k);
+    g_plann += k;
+    g_planbuf[g_plann] = 0;
+    return 0;
+}
+
+int cxm_plan(char **paths, int n);
+int cxm_planprint(char **opt, int nopt);
+int cxm_interface(char *path);
+
+static char *read_all(const char *path, size_t *out_n) {
     FILE *f = fopen(path, "rb");
     if (!f) return 0;
     fseek(f, 0, SEEK_END);
@@ -25,51 +75,123 @@ static char *read_all(const char *path) {
     size_t n = fread(b, 1, (size_t)sz, f);
     b[n] = 0;
     fclose(f);
+    if (out_n) *out_n = n;
     return b;
 }
 
+/* Parse cxm_planprint output ("<idx>\t<path>\t<hdr>\n") and concatenate units in topological order. */
+static char *merge_planned_units(const char *plan_text) {
+    size_t cap = 65536, len = 0;
+    char *merged = (char *)malloc(cap);
+    if (!merged) return 0;
+    merged[0] = 0;
+
+    const char *p = plan_text;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        size_t l = eol ? (size_t)(eol - p) : strlen(p);
+        const char *t1 = (const char *)memchr(p, '\t', l);
+        if (t1) {
+            const char *path_s = t1 + 1;
+            size_t rem = l - (size_t)(path_s - p);
+            const char *t2 = (const char *)memchr(path_s, '\t', rem);
+            size_t plen = t2 ? (size_t)(t2 - path_s) : rem;
+            char upath[4096];
+            if (plen > 0 && plen < sizeof upath) {
+                memcpy(upath, path_s, plen);
+                upath[plen] = 0;
+                size_t un = 0;
+                char *ubuf = read_all(upath, &un);
+                if (!ubuf) { free(merged); return 0; }
+                while (len + un + 2 > cap) {
+                    cap *= 2;
+                    char *q = (char *)realloc(merged, cap);
+                    if (!q) { free(ubuf); free(merged); return 0; }
+                    merged = q;
+                }
+                memcpy(merged + len, ubuf, un);
+                len += un;
+                merged[len++] = '\n';
+                merged[len] = 0;
+                free(ubuf);
+            }
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+    return merged;
+}
+
 int main(int argc, char **argv) {
-    const char *src_path = 0;
+    char *srcs[64];
+    int nsrc = 0;
     const char *out_path = 0;
-    int run_mode = 0;
+    int run_mode = 0, plan_mode = 0, if_mode = 0;
     int i;
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            printf("usage: cx [--version] [-run | -o OUT] FILE.cx\n");
+            printf("usage: cx [--version] [-cx-plan | -cx-interface | -run | -o OUT] FILE.cx...\n");
             return 0;
         }
         if (strcmp(argv[i], "--version") == 0) {
-            printf("cx (logic-arm M1) 0.2.0-dev\n");
+            printf("cx (logic-arm M2) 0.2.0-dev\n");
             return 0;
         }
-        if (strcmp(argv[i], "-run") == 0) {
-            run_mode = 1;
-            continue;
-        }
-        if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
-            out_path = argv[++i];
-            continue;
-        }
+        if (strcmp(argv[i], "-cx-plan") == 0) { plan_mode = 1; continue; }
+        if (strcmp(argv[i], "-cx-interface") == 0) { if_mode = 1; continue; }
+        if (strcmp(argv[i], "-run") == 0) { run_mode = 1; continue; }
+        if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) { out_path = argv[++i]; continue; }
         if (strcmp(argv[i], "--") == 0) break;
-        if (argv[i][0] != '-') src_path = argv[i];
+        if (argv[i][0] != '-' && nsrc < 64) srcs[nsrc++] = argv[i];
     }
-    if (!src_path || (!out_path && !run_mode)) {
+
+    if (if_mode) {
+        if (nsrc != 1) { fprintf(stderr, "cx: -cx-interface requires one file\n"); return 2; }
+        g_inspect_stdout = 1;
+        return cxm_interface(srcs[0]) == 0 ? 0 : 1;
+    }
+    if (plan_mode) {
+        if (nsrc < 1) { fprintf(stderr, "cx: -cx-plan requires at least one file\n"); return 2; }
+        g_inspect_stdout = 1;
+        if (cxm_plan(srcs, nsrc) != 0) return 1;
+        cxm_planprint(0, 0);
+        return 0;
+    }
+
+    if (nsrc < 1 || (!out_path && !run_mode)) {
         fprintf(stderr, "cx: expected FILE.cx with -o OUT or -run\n");
         return 2;
     }
-    char *src = read_all(src_path);
-    if (!src) {
-        fprintf(stderr, "cx: cannot read %s\n", src_path);
-        return 2;
-    }
-    unsigned char code[65536];
-    size_t code_len = 0;
-    if (cx_compile_x86_64(src, code, sizeof code, &code_len) != 0) {
-        fprintf(stderr, "cx: logic compiler rejected %s\n", src_path);
-        free(src);
+
+    /* Run module planner to resolve #pragma cx module / use closure and enforce visibility */
+    g_plancap = 1 << 20;
+    g_planbuf = (char *)malloc(g_plancap);
+    if (!g_planbuf) return 2;
+    g_plann = 0;
+    g_planbuf[0] = 0;
+    g_inspect_stdout = 0;
+    if (cxm_plan(srcs, nsrc) != 0) {
+        free(g_planbuf);
         return 1;
     }
-    free(src);
+    cxm_planprint(0, 0);
+
+    char *merged = merge_planned_units(g_planbuf);
+    free(g_planbuf);
+    g_planbuf = 0;
+    if (!merged) {
+        fprintf(stderr, "cx: failed to read planned units\n");
+        return 2;
+    }
+
+    unsigned char code[65536];
+    size_t code_len = 0;
+    if (cx_compile_x86_64(merged, code, sizeof code, &code_len) != 0) {
+        fprintf(stderr, "cx: logic compiler rejected input\n");
+        free(merged);
+        return 1;
+    }
+    free(merged);
 
     if (run_mode) {
         char tmp[128];
