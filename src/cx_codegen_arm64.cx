@@ -1,0 +1,389 @@
+/* Pure-logic C99/.cx subset compiler -> native Linux ARM64 (aarch64) machine code (M12).
+ * Supports:
+ *   - Multiple int functions with up to 6 AAPCS64 arguments (x0..x5)
+ *   - Local int variables, declarations, assignments
+ *   - Expressions: +, -, *, /, ==, !=, <, <=, >, >=, unary -, parentheses, function calls
+ *   - Statements: { ... }, if/else, while, return, expression statements
+ *   - Entry stub (_start): bl main; mov x8, #93 (SYS_exit); svc #0
+ * Zero NN weights, zero external assembler/linker. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <ctype.h>
+
+#define A64_MAX_INSN 16384
+#define A64_MAX_FUNCS 128
+#define A64_MAX_LOCALS 128
+#define A64_MAX_FIXUPS 512
+
+typedef struct { char name[64]; int insn_idx; } A64Fn;
+typedef struct { char name[64]; int fp_off; } A64Loc;
+typedef struct { int insn_idx; char target[64]; } A64Fix;
+
+typedef struct {
+    const char *p;
+    uint32_t insn[A64_MAX_INSN];
+    int len;
+    A64Fn funcs[A64_MAX_FUNCS];
+    int nfuncs;
+    A64Loc locals[A64_MAX_LOCALS];
+    int nlocals;
+    A64Fix fixups[A64_MAX_FIXUPS];
+    int nfixups;
+    int err;
+} A64;
+
+static void ei(A64 *g, uint32_t w) {
+    if (g->len < A64_MAX_INSN) g->insn[g->len++] = w;
+    else g->err = 1;
+}
+
+static void a64_skip(A64 *g) {
+    while (*g->p) {
+        if (isspace((unsigned char)*g->p)) { g->p++; continue; }
+        if (g->p[0] == '/' && g->p[1] == '/') { while (*g->p && *g->p != '\n') g->p++; continue; }
+        if (g->p[0] == '/' && g->p[1] == '*') {
+            g->p += 2;
+            while (*g->p && !(g->p[0] == '*' && g->p[1] == '/')) g->p++;
+            if (*g->p) g->p += 2;
+            continue;
+        }
+        if (g->p[0] == '#') { while (*g->p && *g->p != '\n') g->p++; continue; }
+        break;
+    }
+}
+
+static int a64_eat_kw(A64 *g, const char *kw) {
+    a64_skip(g);
+    size_t n = strlen(kw);
+    if (strncmp(g->p, kw, n) != 0) return 0;
+    char c = g->p[n];
+    if (isalnum((unsigned char)c) || c == '_') return 0;
+    g->p += n;
+    return 1;
+}
+static int a64_eat_ch(A64 *g, char c) { a64_skip(g); if (*g->p == c) { g->p++; return 1; } return 0; }
+static int a64_eat_2(A64 *g, char a, char b) { a64_skip(g); if (g->p[0] == a && g->p[1] == b) { g->p += 2; return 1; } return 0; }
+static int a64_ident(A64 *g, char out[64]) {
+    a64_skip(g);
+    if (!(isalpha((unsigned char)*g->p) || *g->p == '_')) return 0;
+    int i = 0;
+    while ((isalnum((unsigned char)*g->p) || *g->p == '_') && i < 63) out[i++] = *g->p++;
+    out[i] = 0;
+    return 1;
+}
+
+/* Push/Pop x0 on 16-byte aligned SP: str x0, [sp, #-16]! / ldr x1, [sp], #16 */
+static void a64_push_x0(A64 *g) { ei(g, 0xf81f0fe0u); } /* str x0, [sp, #-16]! */
+static void a64_pop_x(A64 *g, int reg) { ei(g, 0xf84107e0u | (uint32_t)(reg & 31)); } /* ldr xReg, [sp], #16 */
+
+static void a64_mov_imm(A64 *g, int reg, int64_t v) {
+    uint64_t u = (uint64_t)v;
+    ei(g, 0xd2800000u | ((uint32_t)(u & 0xffffu) << 5) | (uint32_t)(reg & 31)); /* movz xReg, #lo16 */
+    if ((u >> 16) & 0xffffu)
+        ei(g, 0xf2a00000u | ((uint32_t)((u >> 16) & 0xffffu) << 5) | (uint32_t)(reg & 31)); /* movk lsl #16 */
+}
+
+static int a64_find_loc(A64 *g, const char *name) {
+    int i;
+    for (i = g->nlocals - 1; i >= 0; i--)
+        if (strcmp(g->locals[i].name, name) == 0) return g->locals[i].fp_off;
+    return 0;
+}
+static int a64_add_loc(A64 *g, const char *name) {
+    if (g->nlocals >= A64_MAX_LOCALS) { g->err = 1; return -8; }
+    int off = -(g->nlocals + 1) * 8;
+    strncpy(g->locals[g->nlocals].name, name, 63);
+    g->locals[g->nlocals].name[63] = 0;
+    g->locals[g->nlocals].fp_off = off;
+    g->nlocals++;
+    return off;
+}
+
+/* ldur x0, [x29, #simm9] / stur x0, [x29, #simm9] */
+static void a64_load_fp(A64 *g, int off) {
+    ei(g, 0xf84003a0u | (((uint32_t)(off & 0x1ff)) << 12));
+}
+static void a64_store_fp(A64 *g, int off) {
+    ei(g, 0xf80003a0u | (((uint32_t)(off & 0x1ff)) << 12));
+}
+
+static void a64_expr(A64 *g);
+
+static void a64_primary(A64 *g) {
+    a64_skip(g);
+    if (a64_eat_ch(g, '(')) { a64_expr(g); if (!a64_eat_ch(g, ')')) g->err = 1; return; }
+    if (isdigit((unsigned char)*g->p)) {
+        int64_t v = 0;
+        while (isdigit((unsigned char)*g->p)) { v = v * 10 + (*g->p - '0'); g->p++; }
+        a64_mov_imm(g, 0, v);
+        return;
+    }
+    char name[64];
+    if (a64_ident(g, name)) {
+        if (a64_eat_ch(g, '(')) {
+            int nargs = 0;
+            if (!a64_eat_ch(g, ')')) {
+                for (;;) {
+                    a64_expr(g);
+                    a64_push_x0(g);
+                    nargs++;
+                    if (a64_eat_ch(g, ',')) continue;
+                    if (a64_eat_ch(g, ')')) break;
+                    g->err = 1; return;
+                }
+            }
+            if (nargs > 6) { g->err = 1; return; }
+            int i;
+            for (i = nargs - 1; i >= 0; i--) a64_pop_x(g, i);
+            if (g->nfixups < A64_MAX_FIXUPS) {
+                g->fixups[g->nfixups].insn_idx = g->len;
+                strncpy(g->fixups[g->nfixups].target, name, 63);
+                g->fixups[g->nfixups].target[63] = 0;
+                g->nfixups++;
+            } else g->err = 1;
+            ei(g, 0x94000000u); /* bl #0 (patched) */
+            return;
+        }
+        int off = a64_find_loc(g, name);
+        if (off == 0) { g->err = 1; return; }
+        a64_load_fp(g, off);
+        return;
+    }
+    g->err = 1;
+}
+
+static void a64_unary(A64 *g) {
+    if (a64_eat_ch(g, '-')) { a64_unary(g); ei(g, 0xcb0003e0u); return; } /* neg x0, x0 */
+    a64_primary(g);
+}
+
+static void a64_mul(A64 *g) {
+    a64_unary(g);
+    for (;;) {
+        a64_skip(g);
+        char op = *g->p;
+        if (op != '*' && op != '/') break;
+        g->p++;
+        a64_push_x0(g);
+        a64_unary(g);
+        ei(g, 0xaa0003e1u); /* mov x1, x0 */
+        a64_pop_x(g, 0);
+        if (op == '*') ei(g, 0x9b017c00u); /* mul x0, x0, x1 */
+        else ei(g, 0x9ac10c00u);           /* sdiv x0, x0, x1 */
+    }
+}
+
+static void a64_add(A64 *g) {
+    a64_mul(g);
+    for (;;) {
+        a64_skip(g);
+        char op = *g->p;
+        if (op != '+' && op != '-') break;
+        g->p++;
+        a64_push_x0(g);
+        a64_mul(g);
+        ei(g, 0xaa0003e1u); /* mov x1, x0 */
+        a64_pop_x(g, 0);
+        if (op == '+') ei(g, 0x8b010000u); /* add x0, x0, x1 */
+        else ei(g, 0xcb010000u);           /* sub x0, x0, x1 */
+    }
+}
+
+static void a64_cmp(A64 *g) {
+    a64_add(g);
+    for (;;) {
+        uint32_t inv_cond = 0; /* cset x0, cond -> csinc x0, xzr, xzr, inv(cond) */
+        if (a64_eat_2(g, '=', '=')) inv_cond = 1;      /* eq -> ne(1) */
+        else if (a64_eat_2(g, '!', '=')) inv_cond = 0; /* ne -> eq(0) */
+        else if (a64_eat_2(g, '<', '=')) inv_cond = 12;/* le -> gt(12) */
+        else if (a64_eat_2(g, '>', '=')) inv_cond = 11;/* ge -> lt(11) */
+        else if (a64_eat_ch(g, '<')) inv_cond = 10;    /* lt -> ge(10) */
+        else if (a64_eat_ch(g, '>')) inv_cond = 13;    /* gt -> le(13) */
+        else break;
+        a64_push_x0(g);
+        a64_add(g);
+        ei(g, 0xaa0003e1u); /* mov x1, x0 */
+        a64_pop_x(g, 0);
+        ei(g, 0xeb01001fu); /* cmp x0, x1 */
+        ei(g, 0x9a9f07e0u | (inv_cond << 12)); /* cset x0, cond */
+    }
+}
+
+static void a64_expr(A64 *g) {
+    a64_skip(g);
+    const char *sv = g->p;
+    char name[64];
+    if (a64_ident(g, name)) {
+        a64_skip(g);
+        if (g->p[0] == '=' && g->p[1] != '=') {
+            g->p++;
+            int off = a64_find_loc(g, name);
+            if (off == 0) { g->err = 1; return; }
+            a64_expr(g);
+            a64_store_fp(g, off);
+            return;
+        }
+    }
+    g->p = sv;
+    a64_cmp(g);
+}
+
+static void a64_stmt(A64 *g) {
+    a64_skip(g);
+    if (a64_eat_ch(g, '{')) {
+        while (!a64_eat_ch(g, '}')) { if (!*g->p || g->err) { g->err = 1; return; } a64_stmt(g); }
+        return;
+    }
+    if (a64_eat_kw(g, "return")) {
+        if (!a64_eat_ch(g, ';')) { a64_expr(g); if (!a64_eat_ch(g, ';')) { g->err = 1; return; } }
+        ei(g, 0x910003bfu); /* mov sp, x29 */
+        ei(g, 0xa8c17bfdu); /* ldp x29, x30, [sp], #16 */
+        ei(g, 0xd65f03c0u); /* ret */
+        return;
+    }
+    if (a64_eat_kw(g, "if")) {
+        if (!a64_eat_ch(g, '(')) { g->err = 1; return; }
+        a64_expr(g);
+        if (!a64_eat_ch(g, ')')) { g->err = 1; return; }
+        int cbz_idx = g->len;
+        ei(g, 0xb4000000u); /* cbz x0, else_lbl */
+        a64_stmt(g);
+        if (a64_eat_kw(g, "else")) {
+            int b_idx = g->len;
+            ei(g, 0x14000000u); /* b end_lbl */
+            g->insn[cbz_idx] = 0xb4000000u | (((uint32_t)((g->len - cbz_idx) & 0x7ffff)) << 5);
+            a64_stmt(g);
+            g->insn[b_idx] = 0x14000000u | ((uint32_t)((g->len - b_idx) & 0x3ffffff));
+        } else {
+            g->insn[cbz_idx] = 0xb4000000u | (((uint32_t)((g->len - cbz_idx) & 0x7ffff)) << 5);
+        }
+        return;
+    }
+    if (a64_eat_kw(g, "while")) {
+        int top = g->len;
+        if (!a64_eat_ch(g, '(')) { g->err = 1; return; }
+        a64_expr(g);
+        if (!a64_eat_ch(g, ')')) { g->err = 1; return; }
+        int cbz_idx = g->len;
+        ei(g, 0xb4000000u);
+        a64_stmt(g);
+        ei(g, 0x14000000u | ((uint32_t)((top - g->len) & 0x3ffffff)));
+        g->insn[cbz_idx] = 0xb4000000u | (((uint32_t)((g->len - cbz_idx) & 0x7ffff)) << 5);
+        return;
+    }
+    if (a64_eat_kw(g, "int")) {
+        for (;;) {
+            char name[64];
+            if (!a64_ident(g, name)) { g->err = 1; return; }
+            int off = a64_add_loc(g, name);
+            if (a64_eat_ch(g, '=')) { a64_expr(g); a64_store_fp(g, off); }
+            if (a64_eat_ch(g, ',')) continue;
+            if (a64_eat_ch(g, ';')) break;
+            g->err = 1; return;
+        }
+        return;
+    }
+    if (a64_eat_ch(g, ';')) return;
+    a64_expr(g);
+    if (!a64_eat_ch(g, ';')) g->err = 1;
+}
+
+static void a64_func(A64 *g) {
+    a64_eat_kw(g, "static");
+    if (!a64_eat_kw(g, "int") && !a64_eat_kw(g, "void")) { g->err = 1; return; }
+    char name[64];
+    if (!a64_ident(g, name) || !a64_eat_ch(g, '(')) { g->err = 1; return; }
+    g->nlocals = 0;
+    int nparams = 0;
+    if (!a64_eat_ch(g, ')')) {
+        if (a64_eat_kw(g, "void")) { if (!a64_eat_ch(g, ')')) { g->err = 1; return; } }
+        else {
+            for (;;) {
+                if (!a64_eat_kw(g, "int")) { g->err = 1; return; }
+                char pn[64];
+                if (!a64_ident(g, pn)) { g->err = 1; return; }
+                a64_add_loc(g, pn);
+                nparams++;
+                if (a64_eat_ch(g, ',')) continue;
+                if (a64_eat_ch(g, ')')) break;
+                g->err = 1; return;
+            }
+        }
+    }
+    if (nparams > 6) { g->err = 1; return; }
+    if (a64_eat_ch(g, ';')) return;
+    if (g->nfuncs >= A64_MAX_FUNCS) { g->err = 1; return; }
+    strncpy(g->funcs[g->nfuncs].name, name, 63);
+    g->funcs[g->nfuncs].name[63] = 0;
+    g->funcs[g->nfuncs].insn_idx = g->len;
+    g->nfuncs++;
+
+    ei(g, 0xa9bf7bfdu); /* stp x29, x30, [sp, #-16]! */
+    ei(g, 0x910003fdu); /* mov x29, sp */
+    int sub_idx = g->len;
+    ei(g, 0xd10003ffu); /* sub sp, sp, #imm12 (patched) */
+
+    int i;
+    for (i = 0; i < nparams; i++) {
+        int off = -(i + 1) * 8;
+        ei(g, 0xf80003a0u | (((uint32_t)(off & 0x1ff)) << 12) | (uint32_t)i); /* stur xI, [x29, #off] */
+    }
+
+    a64_stmt(g);
+
+    ei(g, 0xd2800000u); /* mov x0, #0 */
+    ei(g, 0x910003bfu); /* mov sp, x29 */
+    ei(g, 0xa8c17bfdu); /* ldp x29, x30, [sp], #16 */
+    ei(g, 0xd65f03c0u); /* ret */
+
+    int frame = ((g->nlocals * 8 + 15) / 16) * 16;
+    g->insn[sub_idx] = 0xd10003ffu | (((uint32_t)(frame & 0xfff)) << 10);
+}
+
+int cx_compile_arm64(const char *src, unsigned char *out_code, size_t cap, size_t *out_len) {
+    A64 g;
+    memset(&g, 0, sizeof g);
+    g.p = src;
+
+    /* _start: bl main; movz x8, #93 (SYS_exit); svc #0 */
+    int main_bl = g.len;
+    ei(&g, 0x94000000u); /* bl main */
+    ei(&g, 0xd2800ba8u); /* movz x8, #93 */
+    ei(&g, 0xd4000001u); /* svc #0 */
+
+    while (!g.err) {
+        a64_skip(&g);
+        if (!*g.p) break;
+        a64_func(&g);
+    }
+    if (g.err) return -1;
+
+    int main_idx = -1, i, j;
+    for (i = 0; i < g.nfuncs; i++)
+        if (strcmp(g.funcs[i].name, "main") == 0) { main_idx = g.funcs[i].insn_idx; break; }
+    if (main_idx < 0) return -1;
+    g.insn[main_bl] = 0x94000000u | ((uint32_t)((main_idx - main_bl) & 0x3ffffff));
+
+    for (i = 0; i < g.nfixups; i++) {
+        int tgt = -1;
+        for (j = 0; j < g.nfuncs; j++)
+            if (strcmp(g.funcs[j].name, g.fixups[i].target) == 0) { tgt = g.funcs[j].insn_idx; break; }
+        if (tgt < 0) return -1;
+        int at = g.fixups[i].insn_idx;
+        g.insn[at] = 0x94000000u | ((uint32_t)((tgt - at) & 0x3ffffff));
+    }
+
+    size_t bytes = (size_t)g.len * 4;
+    if (bytes > cap) return -1;
+    for (i = 0; i < g.len; i++) {
+        uint32_t w = g.insn[i];
+        out_code[i * 4 + 0] = (unsigned char)(w & 0xff);
+        out_code[i * 4 + 1] = (unsigned char)((w >> 8) & 0xff);
+        out_code[i * 4 + 2] = (unsigned char)((w >> 16) & 0xff);
+        out_code[i * 4 + 3] = (unsigned char)((w >> 24) & 0xff);
+    }
+    *out_len = bytes;
+    return 0;
+}
