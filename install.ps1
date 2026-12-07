@@ -15,9 +15,9 @@ $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("cx-install-" + [guid]::N
 New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
 
 try {
-    $SumsPath = Join-Path $TmpDir "SHA256SUMS"
+    $SumsPath = Join-Path $TmpDir "SHA256SUMS.txt"
     try {
-        Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS" -OutFile $SumsPath -UseBasicParsing
+        Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath -UseBasicParsing
     } catch {
         Write-Error "[cx] Release v0.2.0+ is not published on $Repo yet. For pre-0.2.0 builds see https://github.com/partnernetsoftware/unisacc/releases"
     }
