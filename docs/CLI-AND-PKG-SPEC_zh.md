@@ -28,7 +28,7 @@ cx <子命令> [编译选项] <目标文件或目录> [业务参数...]
 | **`cx check`** | `cx check [file.cx \| dir]` | 快速校验 `#pragma cx` 无环模块图、符号可见性、`dock` 层向门禁与 `CXIF` 接口契约，不生成机器码。 |
 | **`cx test`** | `cx test [paths...] [-j N]` | 自动发现并并发运行 `check-*.cx` 离线验证套件，默认带 60 秒有界超时与结构化回执输出。 |
 | **`cx pkg`** | `cx pkg <init\|add\|remove\|lock\|verify\|vendor>` | 对接 `partnernetsoftware/cx-pkgs`（及可选私有 L2 源），管理 `cx.toml` 与确定性锁文件 `cx.lock`。 |
-| **`cx self-update`** | `cx self-update [--version vX.Y.Z]` | 从 `partnernetsoftware/cx` 官方 Release 拉取 `cx.com` 与 `SHA256SUMS`，完成哈希核验后原子替换升级。 |
+| **`cx self-update`** | `cx self-update [--version vX.Y.Z]` | 从 `partnernetsoftware/cx` 官方 Release 拉取 `cx.com` 与 `SHA256SUMS.txt`，完成哈希核验后原子替换升级。 |
 
 ### 向后兼容过渡期约定
 

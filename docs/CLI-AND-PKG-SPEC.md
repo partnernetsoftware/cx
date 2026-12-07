@@ -28,7 +28,7 @@ cx <subcommand> [options] [target] [args...]
 | **`cx check`** | `cx check [file.cx \| dir]` | Validates `#pragma cx` module DAG, symbol visibility, layer/dock rules, and interface contracts (`CXIF`) without emitting binaries. |
 | **`cx test`** | `cx test [paths...] [-j N]` | Discovers and runs `check-*.cx` test suites with bounded per-test timeouts (default 60 s) and structured pass/fail receipts. |
 | **`cx pkg`** | `cx pkg <init\|add\|remove\|lock\|verify\|vendor>` | Declarative package and lockfile management backed by `partnernetsoftware/cx-pkgs` (and optional private L2 registries). |
-| **`cx self-update`** | `cx self-update [--version vX.Y.Z]` | Downloads `cx.com` + `SHA256SUMS` from `partnernetsoftware/cx`, verifies cryptographic integrity, and atomically updates the local binary. |
+| **`cx self-update`** | `cx self-update [--version vX.Y.Z]` | Downloads `cx.com` + `SHA256SUMS.txt` from `partnernetsoftware/cx`, verifies cryptographic integrity, and atomically updates the local binary. |
 
 ### Backward Compatibility Mode
 
