@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 # cx installer — PARTNERNET SOFTWARE (https://partnernetsoftware.com/)
 # Installs the single-file cx.com toolchain into ~/.local/bin/cx (or $CX_INSTALL_DIR)
-# after verifying SHA-256 against the official GitHub Release SHA256SUMS.
+# after verifying SHA-256 against the official GitHub Release SHA256SUMS.txt.
 
 set -eu
 
@@ -19,7 +19,7 @@ echo "==> Checking cx release (${REPO} @ ${VERSION})..."
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
 
-if ! curl -fsSL "${BASE_URL}/SHA256SUMS" -o "${TMP_DIR}/SHA256SUMS" 2>/dev/null; then
+if ! curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt" 2>/dev/null; then
     echo "[cx] Release v0.2.0+ is not published on ${REPO} yet (pre-cutover scaffold)." >&2
     echo "[cx] For pre-0.2.0 builds, see https://github.com/partnernetsoftware/unisacc/releases" >&2
     exit 1
@@ -29,9 +29,9 @@ echo "==> Downloading cx.com..."
 curl -fsSL "${BASE_URL}/cx.com" -o "${TMP_DIR}/cx.com"
 
 echo "==> Verifying SHA-256..."
-EXPECTED="$(awk '$2 == "cx.com" || $2 == "*cx.com" { print $1; exit }' "${TMP_DIR}/SHA256SUMS")"
+EXPECTED="$(awk '$2 == "cx.com" || $2 == "*cx.com" { print $1; exit }' "${TMP_DIR}/SHA256SUMS.txt")"
 if [ -z "$EXPECTED" ]; then
-    echo "[cx] Error: cx.com entry missing in SHA256SUMS" >&2
+    echo "[cx] Error: cx.com entry missing in SHA256SUMS.txt" >&2
     exit 1
 fi
 
