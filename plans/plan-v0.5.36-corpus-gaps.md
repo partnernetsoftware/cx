@@ -2,7 +2,13 @@
 
 基线对比: `d504d41` vs `2259852`（`v0.5.36` 分支），语料为 `~/repos/cx-pkgs/ports/*/*.cx`（17 个 port x 2 目标 = 34 项）。
 
-结果摘要:
+截至 `4fb60d3` 的实测进展（14 笔语法/预处理修复已入 `v0.5.36`，均带 conformance 用例且 4/4 棘轮 0 failed）:
+- `comm-bytes.cx` (`lnx/x86_64`): 已编译通过（`rc=0`，提交 `715fa8a`）。
+- `curl.cx`: 已越过 `in.n--`（`715fa8a`），当前阻塞于 `SYN_LINGER l;`。
+- `diff.cx`: 已打通全部 `pkgs/regex/regex.cx`（2007 行）及 `diff.cx` 中 `enum Tag` 字段/局部变量、未定第一维 2D 字符数组、`'\033'` 八进制字符字面量（`f7ec596`..`4fb60d3`），当前阻塞于 `return (struct side_layout){...};`（结构体按值返回复合字面量）。
+- `fd.cx`/`grep.cx`/`rg.cx`: 已越过 `(RxShape){1, 1}` 及 `pkgs/regex/regex.cx`。
+
+原基线结果摘要:
 - 已编译且字节完全一致（0 diffs）: 12 项（`bytecmp` x2、`hex-bytes` x2、`csv-project`/`cx-exe-kind`/`jq-lite`/`patch-exact`/`sha256-manifest`/`strings-ascii`/`ustar-list`/`wc-bytes` 仅 `lnx/x86_64`）。
 - 旧/新 `cx` 均不支持（`rc1=1 rc2=1`）: 22 项，详见下表。
 
