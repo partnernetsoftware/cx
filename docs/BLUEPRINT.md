@@ -6,18 +6,18 @@
 
 ---
 
-## 1. Core Architectural Answer: Wholesale Migration vs. Curated Product Storefront?
+## 1. Core Architectural Answer: Prefix-Allowlist Migration into `partnernetsoftware/cx`
 
-**Verdict: Do NOT migrate the entire `unisacc` repository history, internal ledgers, or R&D harness into `partnernetsoftware/cx`.**
+**Verdict (updated 2026-12-08): Migrate `unisacc` into `partnernetsoftware/cx` via a prefix-allowlist import (NOT a facade snapshot, and NOT a wholesale dump of internal ledgers/archives).**
 
-In `v0.1.17`, `std/` (`sys`, `mem`, `stream`, `text`, `core`, and in-closure packages via `STD-1`..`STD-8`) and `pkgs/` (37+ L1 extension packages) already live in **`partnernetsoftware/cx-pkgs`**. Meanwhile, `unisacc` carries heavy R&D machinery—42 model/transition tables, 1,085+ internal verification batches, `devsvc` multi-agent lane locks, `opt-ledger.tsv` self-optimization records, and historical archives.
+In `v0.1.17+`, `std/` (`sys`, `mem`, `stream`, `text`, `core`, and in-closure packages via `STD-1`..`STD-8`) and `pkgs/` (37+ L1 extension packages) already live in **`partnernetsoftware/cx-pkgs`**. Meanwhile, `unisacc` carries both the core compiler/runtime/facts/tools and heavy internal R&D history (`plans/`, `archive/`, `out/`, multi-agent ledgers).
 
-Dumping `unisacc` wholesale into `partnernetsoftware/cx` would immediately recreate a monolithic R&D tree and confuse external developers. Instead, the `v0.2.0` brand transition establishes a **Three-Pillar Product Architecture**:
+Rather than maintaining `partnernetsoftware/cx` as a read-only facade snapshot, `partnernetsoftware/cx` becomes the live compiler repository populated by an explicit **prefix-allowlist import** from `unisacc` (importing only approved source/fact/tool/test prefixes while excluding internal R&D archives and ledgers). Public visibility and public `cx` releases wait until that migration has started.
 
 | Pillar | Repository | Role Analogy | Core Responsibility |
 |---|---|---|---|
-| **1. Compiler Foundry** | `partnernetsoftware/unisacc` | Private/R&D Lab & Bootstrap Mill | Self-hosting g1/g2/g3 chains, NN/tape transition tables, asm hot-slice loops (`v0.2.x` `opt-ledger`), `devsvc` multi-agent orchestration, and 1,000+ internal regression/mutant batches. |
-| **2. Flagship Product Storefront** | **`partnernetsoftware/cx`** | `rust-lang/rust` + `deno` UX | **Curated snapshot releases** from `v0.2.0+`: signed `cx.com` single-file binary, unified `cx` CLI (`run/build/test/pkg/fmt/check`), clean compiler/driver/runtime source tree, formal `.cx` language spec, bilingual docs, examples, and public conformance tests. |
+| **1. Legacy Foundry (Migrating)** | `partnernetsoftware/unisacc` | Bootstrap Mill & Migration Source | Source of the prefix-allowlist import into `cx`; retains historical R&D archives, internal ledgers, and legacy harness during cutover. |
+| **2. Live Compiler & Product Home** | **`partnernetsoftware/cx`** | `rust-lang/rust` + `deno` UX | **Live prefix-allowlist migrated compiler tree**: `cx.com` single-file binary, unified `cx` CLI (`run/build/test/pkg/fmt/check`), compiler/driver/runtime/fact tables, formal `.cx` language spec, bilingual docs, examples, and public conformance tests. |
 | **3. Unified Library & Package Home** | **`partnernetsoftware/cx-pkgs`** | `std` + Curated `crates.io` | **`std/`** (L0/in-closure core libraries pinned into `cx.com` builds) + **`pkgs/`** (L1 standard extensions & L2 vertical packages), governed by `index.tsv` SHA256 locks, `.tlib` precompiled caches, and offline `check-<pkg>.cx` gates. |
 
 ---
