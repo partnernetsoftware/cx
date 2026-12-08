@@ -11,6 +11,6 @@
 8. `seen[k]->field = expr` 局部结构体指针数组/二级指针元素箭头写入。
 
 ## 验收门
-1. 仓内 5 目标构建 `/home/devali/repos/cx/cx.com`，`--version` 输出 `cx 0.0.58 (logic, 5-target APE)`。
+1. 仓内 5 目标构建 `~/repos/cx/cx.com`，`--version` 输出 `cx 0.0.58 (logic, 5-target APE)`。
 2. `tests/conform/check-cx-logic.cx` 输出 `CX_LOGIC_CHECK pass=340 fail=0`。
 3. `tools/check-selfhost.cx` 输出 `SELFHOST_CHECK PASS (gen1==gen2 byte-identical, ...)`。

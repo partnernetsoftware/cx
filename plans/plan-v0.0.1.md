@@ -3,13 +3,13 @@
 ## 1. 版本定位
 
 - 版本号: `v0.0.1`（`v0.0.xx` 系列首版，目标终点 `v0.1.0` 为功能全面对标对齐 `unisacc.com` NN 臂）
-- 开发仓: `/home/devali/repos/cx`（`main` 分支）
-- 产物路径: `/home/devali/repos/cx/cx.com`（5 目标自包含 APE，零 NN 权重、零外部 gcc/clang）
+- 开发仓: `~/repos/cx`（`main` 分支）
+- 产物路径: `~/repos/cx/cx.com`（5 目标自包含 APE，零 NN 权重、零外部 gcc/clang）
 
 ## 2. 本版目标（v0.0.1 基线冻结与版本号落地）
 
 (1) 建立唯一版本号事实源
-- 新增 `/home/devali/repos/cx/VERSION`，单行内容 `0.0.1`。
+- 新增 `~/repos/cx/VERSION`，单行内容 `0.0.1`。
 - 在 `src/cx_main.cx` 实现 `--version` / `-V`，输出 `cx 0.0.1 (logic, 5-target APE)` 并返回 `rc=0`。
 - `run-cache` 键继续混入 `cx.com` 自身 `st_size` + `st_mtime`，确保每次重建自动失效旧缓存。
 
@@ -26,11 +26,11 @@
 ## 3. 写域与禁区
 
 - 写域:
-  - `/home/devali/repos/cx/VERSION`
-  - `/home/devali/repos/cx/plans/plan-v0.0.1.md`
-  - `/home/devali/repos/cx/src/cx_main.cx`
-  - `/home/devali/repos/cx/src/cx_codegen_x86_64.cx`
-  - `/home/devali/repos/cx/tests/conform/check-cx-logic.cx`
+  - `~/repos/cx/VERSION`
+  - `~/repos/cx/plans/plan-v0.0.1.md`
+  - `~/repos/cx/src/cx_main.cx`
+  - `~/repos/cx/src/cx_codegen_x86_64.cx`
+  - `~/repos/cx/tests/conform/check-cx-logic.cx`
 - 禁区:
   - 不改动工作区计划保留的 `tools/cxcc.cx` 差异。
   - 不删断言、不缩覆盖、不放宽时限；不在 `/tmp/` 建工作目录。
@@ -39,23 +39,23 @@
 
 (1) 5 目标仓内构建:
 ```sh
-rm -rf /home/devali/repos/cx/.cx-cache/stage && cd /home/devali/repos/cx && \
-  /home/devali/repos/unisacc/unisacc.com /home/devali/repos/cx/tools/build-cx-ape.cx -- \
-  /home/devali/repos/unisacc/unisacc.com /home/devali/repos/unisacc/tools/ape-pack.cx \
-  /home/devali/repos/cx/.cx-cache/stage /home/devali/repos/cx/cx.com
+rm -rf ~/repos/cx/.cx-cache/stage && cd ~/repos/cx && \
+  ~/repos/unisacc/unisacc.com ~/repos/cx/tools/build-cx-ape.cx -- \
+  ~/repos/unisacc/unisacc.com ~/repos/unisacc/tools/ape-pack.cx \
+  ~/repos/cx/.cx-cache/stage ~/repos/cx/cx.com
 ```
-预期: `rc=0`，输出 `/home/devali/repos/cx/cx.com`（约 3.6 MiB）。
+预期: `rc=0`，输出 `~/repos/cx/cx.com`（约 3.6 MiB）。
 
 (2) 版本号输出验收:
 ```sh
-sh /home/devali/repos/cx/cx.com --version
+sh ~/repos/cx/cx.com --version
 ```
 预期: `rc=0`，输出 `cx 0.0.1 (logic, 5-target APE)`。
 
 (3) 全量对拍回归:
 ```sh
-/home/devali/repos/unisacc/unisacc.com /home/devali/repos/cx/tests/conform/check-cx-logic.cx -- \
-  /home/devali/repos/cx/cx.com /home/devali/repos/unisacc/unisacc.com
+~/repos/unisacc/unisacc.com ~/repos/cx/tests/conform/check-cx-logic.cx -- \
+  ~/repos/cx/cx.com ~/repos/unisacc/unisacc.com
 ```
 预期: `rc=0`，`CX_LOGIC_CHECK pass=279 fail=0`。
 

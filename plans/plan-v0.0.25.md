@@ -6,6 +6,6 @@
 (2) `--arm=nn` 在纯逻辑臂产物中明确拒绝（`rc=2`），绝不静默回退；未知 `--arm=` 值明确拒绝（`rc=2`）。
 
 ## 验收标准
-(1) 仓内重建 5 目标 `/home/devali/repos/cx/cx.com`，`cx.com --version` 输出 `cx 0.0.25 (logic, 5-target APE)`；
+(1) 仓内重建 5 目标 `~/repos/cx/cx.com`，`cx.com --version` 输出 `cx 0.0.25 (logic, 5-target APE)`；
 (2) `tests/conform/check-cx-logic.cx` 新增第 300 项 `arm-cli-contract` 用例，全量达到 `300/300` 零失败；
 (3) `tools/check-selfhost.cx` 实跑输出 `SELFHOST_CHECK PASS (gen1==gen2 byte-identical)`。
