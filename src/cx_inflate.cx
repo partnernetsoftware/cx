@@ -1,0 +1,247 @@
+/* src/cx_inflate.cx -- Pure-.cx RFC 1951 inflate + gzip container decoder.
+ * Zero-dependency runtime module: zero FILE*, zero strcpy, zero #include, zero libc.
+ * Supports RFC 1951 BTYPE=0 (stored) and BTYPE=1 (fixed Huffman LZ77) blocks,
+ * wrapped in standard RFC 1952 gzip header + CRC32/ISIZE trailer.
+ */
+
+typedef struct {
+    const unsigned char *in;
+    size_t in_len;
+    size_t pos;
+    unsigned int bits;
+    int nbits;
+} CxInfBitR;
+
+static unsigned int cx_inf_rd16le(const unsigned char *p) {
+    return (unsigned int)p[0] | ((unsigned int)p[1] << 8);
+}
+
+static unsigned int cx_inf_rd32le(const unsigned char *p) {
+    return (unsigned int)p[0] |
+           ((unsigned int)p[1] << 8) |
+           ((unsigned int)p[2] << 16) |
+           ((unsigned int)p[3] << 24);
+}
+
+static unsigned int cx_inf_crc32(const unsigned char *p, size_t n) {
+    unsigned int c = 0xffffffffu;
+    size_t i;
+    for (i = 0; i < n; i++) {
+        c ^= (unsigned int)p[i];
+        int j;
+        for (j = 0; j < 8; j++) {
+            c = (c >> 1) ^ (0xedb88320u & (0u - (c & 1u)));
+        }
+    }
+    return c ^ 0xffffffffu;
+}
+
+static int cx_inf_read_bit(CxInfBitR *r, unsigned int *out_bit) {
+    if (r->nbits == 0) {
+        if (r->pos >= r->in_len) return -1;
+        r->bits = (unsigned int)r->in[r->pos++];
+        r->nbits = 8;
+    }
+    *out_bit = r->bits & 1u;
+    r->bits >>= 1;
+    r->nbits--;
+    return 0;
+}
+
+static int cx_inf_read_bits_lsb(CxInfBitR *r, int n, unsigned int *out_val) {
+    unsigned int v = 0;
+    int i;
+    for (i = 0; i < n; i++) {
+        unsigned int b = 0;
+        if (cx_inf_read_bit(r, &b) != 0) return -1;
+        v |= (b << i);
+    }
+    *out_val = v;
+    return 0;
+}
+
+static int cx_inf_read_bits_msb(CxInfBitR *r, int n, unsigned int *out_val) {
+    unsigned int v = 0;
+    int i;
+    for (i = 0; i < n; i++) {
+        unsigned int b = 0;
+        if (cx_inf_read_bit(r, &b) != 0) return -1;
+        v = (v << 1) | b;
+    }
+    *out_val = v;
+    return 0;
+}
+
+static void cx_inf_align_byte(CxInfBitR *r) {
+    r->bits = 0;
+    r->nbits = 0;
+}
+
+static int cx_inf_decode_fixed_litlen(CxInfBitR *r, int *out_sym) {
+    unsigned int code = 0;
+    if (cx_inf_read_bits_msb(r, 7, &code) != 0) return -1;
+    if (code <= 23u) {
+        *out_sym = 256 + (int)code;
+        return 0;
+    }
+    unsigned int b = 0;
+    if (cx_inf_read_bit(r, &b) != 0) return -1;
+    code = (code << 1) | b;
+    if (code >= 48u && code <= 191u) {
+        *out_sym = (int)(code - 48u);
+        return 0;
+    }
+    if (code >= 192u && code <= 199u) {
+        *out_sym = 280 + (int)(code - 192u);
+        return 0;
+    }
+    if (cx_inf_read_bit(r, &b) != 0) return -1;
+    code = (code << 1) | b;
+    if (code >= 400u && code <= 511u) {
+        *out_sym = 144 + (int)(code - 400u);
+        return 0;
+    }
+    return -3;
+}
+
+static int cx_inf_block_stored(CxInfBitR *r, unsigned char *out, size_t out_cap, size_t *out_pos) {
+    cx_inf_align_byte(r);
+    if (r->pos + 4 > r->in_len) return -1;
+    unsigned int len = cx_inf_rd16le(r->in + r->pos);
+    unsigned int nlen = cx_inf_rd16le(r->in + r->pos + 2);
+    r->pos += 4;
+    if (((len ^ 0xffffu) & 0xffffu) != nlen) return -3;
+    if (r->pos + (size_t)len > r->in_len) return -1;
+    if (*out_pos + (size_t)len > out_cap) return -4;
+    size_t i;
+    for (i = 0; i < (size_t)len; i++) {
+        out[*out_pos + i] = r->in[r->pos + i];
+    }
+    r->pos += (size_t)len;
+    *out_pos += (size_t)len;
+    return 0;
+}
+
+static int cx_inf_block_fixed(CxInfBitR *r, unsigned char *out, size_t out_cap, size_t *out_pos) {
+    static const int len_base[29] = {
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+    };
+    static const int len_extra[29] = {
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+    };
+    static const int dist_base[30] = {
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
+    };
+    static const int dist_extra[30] = {
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+    };
+
+    for (;;) {
+        int sym = 0;
+        int rc = cx_inf_decode_fixed_litlen(r, &sym);
+        if (rc != 0) return rc;
+        if (sym < 256) {
+            if (*out_pos >= out_cap) return -4;
+            out[*out_pos] = (unsigned char)sym;
+            (*out_pos)++;
+        } else if (sym == 256) {
+            return 0;
+        } else {
+            int li = sym - 257;
+            if (li < 0 || li >= 29) return -3;
+            unsigned int lex = 0;
+            if (len_extra[li] > 0) {
+                if (cx_inf_read_bits_lsb(r, len_extra[li], &lex) != 0) return -1;
+            }
+            int mlen = len_base[li] + (int)lex;
+
+            unsigned int di = 0;
+            if (cx_inf_read_bits_msb(r, 5, &di) != 0) return -1;
+            if (di >= 30u) return -3;
+            unsigned int dex = 0;
+            if (dist_extra[di] > 0) {
+                if (cx_inf_read_bits_lsb(r, dist_extra[di], &dex) != 0) return -1;
+            }
+            size_t dist = (size_t)dist_base[di] + (size_t)dex;
+            if (dist == 0 || dist > *out_pos) return -3;
+            if (*out_pos + (size_t)mlen > out_cap) return -4;
+
+            int k;
+            for (k = 0; k < mlen; k++) {
+                out[*out_pos] = out[*out_pos - dist];
+                (*out_pos)++;
+            }
+        }
+    }
+}
+
+int cx_gunzip_buf(const unsigned char *in, size_t in_len,
+                  unsigned char *out, size_t out_cap, size_t *out_len) {
+    if (!in || !out || !out_len) return -1;
+    if (in_len < 18) return -2;
+    if (in[0] != 0x1fu || in[1] != 0x8bu || in[2] != 8u) return -2;
+
+    unsigned int flg = (unsigned int)in[3];
+    size_t pos = 10;
+    if (flg & 4u) {
+        if (pos + 2 > in_len) return -2;
+        unsigned int xlen = cx_inf_rd16le(in + pos);
+        pos += 2;
+        if (pos + (size_t)xlen > in_len) return -2;
+        pos += (size_t)xlen;
+    }
+    if (flg & 8u) {
+        while (pos < in_len && in[pos] != 0) pos++;
+        if (pos >= in_len) return -2;
+        pos++;
+    }
+    if (flg & 16u) {
+        while (pos < in_len && in[pos] != 0) pos++;
+        if (pos >= in_len) return -2;
+        pos++;
+    }
+    if (flg & 2u) {
+        if (pos + 2 > in_len) return -2;
+        pos += 2;
+    }
+    if (pos + 8 > in_len) return -2;
+
+    CxInfBitR br;
+    br.in = in;
+    br.in_len = in_len - 8;
+    br.pos = pos;
+    br.bits = 0;
+    br.nbits = 0;
+
+    size_t opos = 0;
+    unsigned int bfinal = 0;
+    do {
+        if (cx_inf_read_bit(&br, &bfinal) != 0) return -1;
+        unsigned int btype = 0;
+        if (cx_inf_read_bits_lsb(&br, 2, &btype) != 0) return -1;
+        int rc = 0;
+        if (btype == 0u) {
+            rc = cx_inf_block_stored(&br, out, out_cap, &opos);
+        } else if (btype == 1u) {
+            rc = cx_inf_block_fixed(&br, out, out_cap, &opos);
+        } else {
+            return -3;
+        }
+        if (rc != 0) return rc;
+    } while (!bfinal);
+
+    cx_inf_align_byte(&br);
+    const unsigned char *tr = in + (in_len - 8);
+    unsigned int want_crc = cx_inf_rd32le(tr);
+    unsigned int want_isize = cx_inf_rd32le(tr + 4);
+    unsigned int got_crc = cx_inf_crc32(out, opos);
+    unsigned int got_isize = (unsigned int)(opos & 0xffffffffu);
+    if (got_crc != want_crc || got_isize != want_isize) return -5;
+
+    *out_len = opos;
+    return 0;
+}
