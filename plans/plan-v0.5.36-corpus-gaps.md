@@ -2,10 +2,12 @@
 
 基线对比: `d504d41` vs `2259852`（`v0.5.36` 分支），语料为 `~/repos/cx-pkgs/ports/*/*.cx`（17 个 port x 2 目标 = 34 项）。
 
-截至 `4fb60d3` 的实测进展（14 笔语法/预处理修复已入 `v0.5.36`，均带 conformance 用例且 4/4 棘轮 0 failed）:
+截至 `b20f103` 的实测进展（4/4 棘轮 0 failed，`cxraw` 584/656，3-gen 自举 `gen1==gen2==gen3` 1,017,706 B PASS）:
+- **8/8 `osx/x86_64` 仅拒绝项全部清零（8/8 PASS）**（提交 `eca608f`，全 6 目标统一可扩容 `cx_compile_growable` 替换 64KB 死缓冲，`csv-project`/`cx-exe-kind`/`jq-lite`/`patch-exact`/`sha256-manifest`/`strings-ascii`/`ustar-list`/`wc-bytes` 全部通过）。
+- **6/6 全目标自编 `cx` 自身全部 PASS**（提交 `f16049e` + `b20f103`：`lnx/x86_64`、`osx/x86_64`、`win/x86_64`、`lnx/arm64`、`osx/arm64`、`win/arm64` 均已能由 `cx` 自身编译全部 10 个源文件产出原生可执行文件，`cx/src/` 零 `FILE *`/零 `fopen`）。
 - `comm-bytes.cx` (`lnx/x86_64`): 已编译通过（`rc=0`，提交 `715fa8a`）。
 - `curl.cx`: 已越过 `in.n--`（`715fa8a`），当前阻塞于 `SYN_LINGER l;`。
-- `diff.cx`: 已打通全部 `pkgs/regex/regex.cx`（2007 行）及 `diff.cx` 中 `enum Tag` 字段/局部变量、未定第一维 2D 字符数组、`'\033'` 八进制字符字面量（`f7ec596`..`4fb60d3`），当前阻塞于 `return (struct side_layout){...};`（结构体按值返回复合字面量）。
+- `diff.cx`: 已打通全部 `pkgs/regex/regex.cx`（2007 行）、`enum Tag` 字段/局部变量、未定第一维 2D 字符数组、`'\033'` 八进制字符字面量、结构体复合字面量主表达式（`f7ec596`..`b9eac0e`）。
 - `fd.cx`/`grep.cx`/`rg.cx`: 已越过 `(RxShape){1, 1}` 及 `pkgs/regex/regex.cx`。
 
 原基线结果摘要:
