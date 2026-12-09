@@ -16,7 +16,7 @@ cx tests/conform/check-host-drivers.cx --
 
 Some sub-checks `cd` into a temporary directory. When `CX_ROOT` is unset or empty, the suite exports the checkout root as `CX_ROOT` so those child processes can still find `include/cx.h`; setting `CX_ROOT="$PWD"` explicitly also works.
 
-The suite uses `gcc_cx.com` and `clang_cx.com` independently. Each builds and runs the `HOST_RUN` and `HOST_MIXED` checks and verifies both `-iquote DIR` and implicit sibling headers. A newly added sibling must immediately shadow a previously used `-I` header. Each APE then builds its own native driver, which must compile the same probe without an explicit search path. A failed stage prints the driver, stage, and exit status.
+The suite uses `cx-gcc.com` and `cx-clang.com` independently. Each builds and runs the `HOST_RUN` and `HOST_MIXED` checks and verifies both `-iquote DIR` and implicit sibling headers. A newly added sibling must immediately shadow a previously used `-I` header. Each APE then builds its own native driver, which must compile the same probe without an explicit search path. A failed stage prints the driver, stage, and exit status.
 
 The header probes also cover a macro that expands to a quoted header. A separate unit includes both a quoted sibling and an angle-bracket header: the angle-bracket include must use the explicit `-I` directory, not the implicit sibling search used by the quoted include.
 
@@ -32,7 +32,7 @@ From the CX checkout on Linux x86_64, install the ARM64 GNU cross compiler and s
 
 ```sh
 CX_ROOT="$PWD" cx tests/conform/check-host-arm64.cx -- \
-  "$PWD/gcc_cx.com" "$PWD/clang_cx.com" \
+  "$PWD/cx-gcc.com" "$PWD/cx-clang.com" \
   "$(command -v qemu-aarch64-static)" /usr/aarch64-linux-gnu
 ```
 
@@ -44,7 +44,7 @@ From the CX checkout on Linux, put LLVM-MinGW UCRT's `aarch64-w64-mingw32-clang`
 
 ```sh
 CX_ROOT="$PWD" cx tests/conform/check-host-win-arm64.cx -- \
-  "$PWD/clang_cx.com" "$TMPDIR/cx-win-arm64-candidate"
+  "$PWD/cx-clang.com" "$TMPDIR/cx-win-arm64-candidate"
 ```
 
 The check combines two CX units with same-named private functions into one ARM64 COFF object, checks that a duplicate public definition is rejected without altering the object, and relinks that object with an ordinary C entry point. It verifies the resulting ARM64 PE32+ and its UCRT stdio import. On success the output directory contains only `app.exe` and `SHA256SUMS`; on failure no candidate is retained. It will not overwrite an existing output directory.

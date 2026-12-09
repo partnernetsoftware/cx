@@ -2,7 +2,7 @@
 
 English | [中文](HOST-DRIVERS_zh.md)
 
-`gcc_cx.com` and `clang_cx.com` share a CX module planner that expands `.cx` sources before handing compilation and linking to `gcc` or `clang` on `PATH`. Neither is `cx.com`, and neither bundles its host compiler. Running an existing driver does not require `unisacc.com`; building an APE driver requires a bootstrap compiler and packer.
+`cx-gcc.com` and `cx-clang.com` share a CX module planner that expands `.cx` sources before handing compilation and linking to `gcc` or `clang` on `PATH`. Neither is `cx.com`, and neither bundles its host compiler. Running an existing driver does not require `unisacc.com`; building an APE driver requires a bootstrap compiler and packer.
 
 Both drivers are host bootstrap pure-C glue: they orchestrate processes, temporary files and compilation, do not participate in the layering ratchets, and their libc exemption boundary is recorded in `tests/RATCHETS.md`.
 
@@ -30,8 +30,8 @@ int main(int argc, char **argv) {
 
 ```sh
 export CX_ROOT="$HOME/repos/cx"
-sh "$CX_ROOT/gcc_cx.com" main.cx -O2 -o hello-gcc
-sh "$CX_ROOT/clang_cx.com" main.cx -O2 -o hello-clang
+sh "$CX_ROOT/cx-gcc.com" main.cx -O2 -o hello-gcc
+sh "$CX_ROOT/cx-clang.com" main.cx -O2 -o hello-clang
 ./hello-gcc
 ./hello-clang
 ```
@@ -61,9 +61,9 @@ Quoted includes in a `.cx` source search its own directory before explicit searc
 ## Inspect the module plan or compile and run
 
 ```sh
-sh "$CX_ROOT/gcc_cx.com" -cx-plan main.cx
-sh "$CX_ROOT/clang_cx.com" -run main.cx -- demo
-sh "$CX_ROOT/gcc_cx.com" -cx-interface answer.cx
+sh "$CX_ROOT/cx-gcc.com" -cx-plan main.cx
+sh "$CX_ROOT/cx-clang.com" -run main.cx -- demo
+sh "$CX_ROOT/cx-gcc.com" -cx-interface answer.cx
 ```
 
 `-cx-plan` prints the module build plan without emitting a program. Each positional input must exist; a missing one is reported as `cannot read PATH` and exits 2 before any plan is printed. `-cx-plan` writes nothing, so `-o` is refused rather than ignored: the driver reports that `-cx-plan` does not write an output, exits 2, and creates no file. `-run` accepts one or more `.c` or `.cx` sources, builds a temporary executable, and launches it. Arguments after `--` go to the program; this example prints `42` and `demo`. This mode cannot be combined with `-o`. On Windows, the temporary filesystem must support persistent ACLs so the driver can restrict the executable directory to the current user and Local System.
@@ -152,7 +152,7 @@ In the other direction, options that `unisacc.com` still reports as "option not 
 
 ```sh
 sh "$BOOTSTRAP" "$CX_ROOT/tools/build-cxcc-ape.cx" -- --app \
-  "$BOOTSTRAP" "$APE_PACK" "$CX_ROOT/clang_cx.com" targets.tsv app.com main.c
+  "$BOOTSTRAP" "$APE_PACK" "$CX_ROOT/cx-clang.com" targets.tsv app.com main.c
 ```
 
 `BOOTSTRAP`, `APE_PACK`, and the driver must be absolute paths; the packer must support `--host-pe`. `targets.tsv` must have one row each for `win/x86_64`, `lnx/x86_64`, `lnx/arm64`, `osx/x86_64`, and `osx/arm64`. The first column is the target; each additional tab-separated column is one native compiler argument, without shell expansion. The selected driver builds all sources for all five targets. It writes `app.com` only after all executable formats are checked. The bootstrap runs the orchestration and packer, not the application compiler.

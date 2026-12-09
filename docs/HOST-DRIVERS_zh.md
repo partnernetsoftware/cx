@@ -2,7 +2,7 @@
 
 [English](HOST-DRIVERS.md) | 中文
 
-`gcc_cx.com` 和 `clang_cx.com` 用同一套 CX 模块规划器展开 `.cx` 源码，再分别调用 `PATH` 中的 `gcc` 和 `clang` 进行编译、链接。它们不是 `cx.com`，也不内置 GCC 或 Clang。使用已构造的驱动不需要 `unisacc.com`；构造 APE 本身需要引导编译器和打包器。
+`cx-gcc.com` 和 `cx-clang.com` 用同一套 CX 模块规划器展开 `.cx` 源码，再分别调用 `PATH` 中的 `gcc` 和 `clang` 进行编译、链接。它们不是 `cx.com`，也不内置 GCC 或 Clang。使用已构造的驱动不需要 `unisacc.com`；构造 APE 本身需要引导编译器和打包器。
 
 两个驱动属于宿主引导层纯 C 胶水：只做进程、临时文件与编译编排，不参与分层棘轮，libc 豁免边界记录在 `tests/RATCHETS.md`。
 
@@ -30,8 +30,8 @@ int main(int argc, char **argv) {
 
 ```sh
 export CX_ROOT="$HOME/repos/cx"
-sh "$CX_ROOT/gcc_cx.com" main.cx -O2 -o hello-gcc
-sh "$CX_ROOT/clang_cx.com" main.cx -O2 -o hello-clang
+sh "$CX_ROOT/cx-gcc.com" main.cx -O2 -o hello-gcc
+sh "$CX_ROOT/cx-clang.com" main.cx -O2 -o hello-clang
 ./hello-gcc
 ./hello-clang
 ```
@@ -61,9 +61,9 @@ sh "$CX_ROOT/clang_cx.com" main.cx -O2 -o hello-clang
 ## 查看模块计划，或编译后直接运行
 
 ```sh
-sh "$CX_ROOT/gcc_cx.com" -cx-plan main.cx
-sh "$CX_ROOT/clang_cx.com" -run main.cx -- demo
-sh "$CX_ROOT/gcc_cx.com" -cx-interface answer.cx
+sh "$CX_ROOT/cx-gcc.com" -cx-plan main.cx
+sh "$CX_ROOT/cx-clang.com" -run main.cx -- demo
+sh "$CX_ROOT/cx-gcc.com" -cx-interface answer.cx
 ```
 
 `-cx-plan` 只打印模块编译计划，不生成程序。每个位置源都必须存在；缺失时报 `cannot read PATH` 并以 2 退出，不打印任何计划。`-cx-plan` 不写文件，因此 `-o` 会被明确拒绝而不是静默忽略：驱动报告 `-cx-plan` 不写输出，退出 2，且不创建任何文件。`-run` 接受一个或多个 `.c` 或 `.cx` 源文件，先构造临时程序，再执行它；`--` 之后的参数传给程序，上例输出 `42` 和 `demo`。该模式不接受 `-o`。在 Windows 上，临时文件系统必须支持持久 ACL，驱动才能把程序目录的访问权限限定为当前用户和本地系统账户。
@@ -122,7 +122,7 @@ Linux 上的 `-b osx/x86_64` 和 `-b osx/arm64` 选择 Darwin 交叉工具链。
 
 ```sh
 sh "$BOOTSTRAP" "$CX_ROOT/tools/build-cxcc-ape.cx" -- --app \
-  "$BOOTSTRAP" "$APE_PACK" "$CX_ROOT/clang_cx.com" targets.tsv app.com main.c
+  "$BOOTSTRAP" "$APE_PACK" "$CX_ROOT/cx-clang.com" targets.tsv app.com main.c
 ```
 
 `BOOTSTRAP`、`APE_PACK` 和驱动路径须为绝对路径；打包器须支持 `--host-pe`。`targets.tsv` 须包含 `win/x86_64`、`lnx/x86_64`、`lnx/arm64`、`osx/x86_64`、`osx/arm64` 各一行。首列为目标，后续各制表符分隔列为一个原生编译器参数；不做 shell 展开。所有输入文件交给同一个所选驱动，五片全部编译且格式正确才写出 `app.com`。引导编译器只运行构造工具和打包器，不编译用户切片。

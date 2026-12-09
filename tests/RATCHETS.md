@@ -54,8 +54,8 @@ exemption is deliberate design, and its boundary is exactly the prefixes in
 counted even if it happens to be tooling.
 
 `tools/cxcc.cx` is the clearest case: it is a pure C host driver whose job is
-process, temporary-file and compilation orchestration for `gcc_cx.com` and
-`clang_cx.com`.  It is not a product-layer `.cx` module and is not expected to
+process, temporary-file and compilation orchestration for `cx-gcc.com` and
+`cx-clang.com`.  It is not a product-layer `.cx` module and is not expected to
 route through `sy_*`, `mm_*` or `tx_*`.  Treating it as exempt is a design
 decision, not a ratchet leak.
 

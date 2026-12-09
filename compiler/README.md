@@ -20,6 +20,6 @@ sh "$BOOTSTRAP" tools/build-cxcc-ape.cx -- "$BOOTSTRAP" "$APE_PACK" gcc_cx .cx-c
 sh "$BOOTSTRAP" tools/build-cxcc-ape.cx -- "$BOOTSTRAP" "$APE_PACK" clang_cx .cx-cache/host-ape-clang
 ```
 
-Both variables must be absolute paths. The commands may run in parallel with separate staging directories, neither of which may already exist. They write `gcc_cx.com` and `clang_cx.com` at the checkout root. Each has five slices; there is no native Windows ARM64 slice.
+Both variables must be absolute paths. The commands may run in parallel with separate staging directories, neither of which may already exist. They write `cx-gcc.com` and `cx-clang.com` at the checkout root. Each has five slices; there is no native Windows ARM64 slice.
 
 For prerequisites, usage examples and current limits, see the [host driver guide](../docs/HOST-DRIVERS.md) or its [Chinese edition](../docs/HOST-DRIVERS_zh.md).
