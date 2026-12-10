@@ -16,7 +16,7 @@ The following are freeze-candidate results on Linux x86_64 (final cross-platform
 
 | Check | Observed result |
 | --- | --- |
-| `DIFF_ORACLE` | 95/95 same; 0 differences, refusals, expected failures, or skips |
+| `DIFF_ORACLE` | 96/96 same; 0 differences, refusals, expected failures, or skips |
 | `SYNTAX_MATRIX` | 70/70 same; 0 refusals, differences, crashes, or reference errors |
 | `REAL_CORPUS` | 28/28 passed |
 | moltbaby compile-only sweep | 56/56 compiled; binaries were not run |

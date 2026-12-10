@@ -19,10 +19,11 @@ static int block(int fd, int wide) {
     return write(fd, header, 44) == 44 && write(fd, body, size + 12) == size + 12;
 }
 
-static int show(const char *label, const char *footer, const long *stamp, int count) {
+static int show(const char *label, const char *footer, const long *stamp, int count, char *out_path) {
     char path[] = "/tmp/cx-tzif-XXXXXX";
     int fd = mkstemp(path);
     if (fd < 0) return 1;
+    strcpy(out_path, path);
     long n = (long)strlen(footer);
     int ok = block(fd, 0) && block(fd, 1) && write(fd, footer, n) == n;
     if (close(fd) != 0) ok = 0;
@@ -41,7 +42,6 @@ static int show(const char *label, const char *footer, const long *stamp, int co
                    local.tm_hour, local.tm_min, local.tm_sec, local.tm_isdst);
         }
     } else ok = 0;
-    if (unlink(path) != 0) ok = 0;
     return !ok;
 }
 
@@ -50,14 +50,19 @@ int main(void) {
     long seasons[2] = {2210241600L, 2224756800L};
     long days[2] = {2214129600L, 2214216000L};
     long extended[4] = {2208985200L, 2209003200L, 2209183199L, 2209186800L};
+    char paths[8][32];
     int rc = 0;
-    rc |= show("north", "\nEST5EDT,M3.2.0,M11.1.0\n", north, 6);
-    rc |= show("south", "\n<+10>-10<+11>,M10.1.0,M4.1.0/3\n", seasons, 2);
-    rc |= show("julian", "\nEST5EDT4,J60/0,J300/0\n", days, 2);
-    rc |= show("ordinal", "\nEST5EDT4,59/0,300/0\n", days, 2);
-    rc |= show("extended", "\nEST5EDT4,J1/-2,J2/26\n", extended, 4);
-    rc |= show("permanent", "\nEST5EDT,0/0,J365/25\n", seasons, 2);
-    rc |= show("fixed", "\nUTC0\n", seasons, 2);
-    rc |= show("empty", "\n\n", seasons, 2);
+    for (int i = 0; i < 8; i++) paths[i][0] = 0;
+    rc |= show("north", "\nEST5EDT,M3.2.0,M11.1.0\n", north, 6, paths[0]);
+    rc |= show("south", "\n<+10>-10<+11>,M10.1.0,M4.1.0/3\n", seasons, 2, paths[1]);
+    rc |= show("julian", "\nEST5EDT4,J60/0,J300/0\n", days, 2, paths[2]);
+    rc |= show("ordinal", "\nEST5EDT4,59/0,300/0\n", days, 2, paths[3]);
+    rc |= show("extended", "\nEST5EDT4,J1/-2,J2/26\n", extended, 4, paths[4]);
+    rc |= show("permanent", "\nEST5EDT,0/0,J365/25\n", seasons, 2, paths[5]);
+    rc |= show("fixed", "\nUTC0\n", seasons, 2, paths[6]);
+    rc |= show("empty", "\n\n", seasons, 2, paths[7]);
+    for (int i = 0; i < 8; i++) {
+        if (paths[i][0] && unlink(paths[i]) != 0) rc |= 1;
+    }
     return rc;
 }
