@@ -1,6 +1,12 @@
 # cx v0.5.99 Release Notes
 
-> **ARM64 status (`cx-behav-gate` run [48631612243](https://github.com/partnernetsoftware/cx/actions/runs/48631612243))**: All 3 x86_64 targets (`linux-x86_64`, `macos-x86_64`, `windows-x86_64`) and `linux-arm64` native behavioural gate are **PASS**. `macos-arm64` ran natively in `48631612243` and passed build + all 6 static gates, stopping only at `CONFORM FAIL: no baseline rows for target macos-arm64`. `windows-arm64` fails at `cx-g1.exe -b win/arm64`.
+> **6-target release matrix status (`cx-ape-matrix` run [48634948651](https://github.com/partnernetsoftware/cx/actions/runs/48634948651))**:
+> - `linux-x86_64`: **PASS** (smoke + strict G1/G2/G3 selfhost)
+> - `macos-x86_64`: **PASS** (smoke + strict G1/G2/G3 selfhost)
+> - `windows-x86_64`: **PASS** (smoke + strict G1/G2/G3 selfhost; fixed 4KB stack probe)
+> - `linux-arm64` (non-blocking): **FAIL** (first error: `gap11_width` `rc=5`; compile/smoke/`std_probe`/`fs_smoke` passed `rc=42`; note: native behavioural gate [48631612243](https://github.com/partnernetsoftware/cx/actions/runs/48631612243) on `a8640ea` passed 48/48 conform)
+> - `windows-arm64` (non-blocking): **FAIL** (first error: `FAIL at gen2 rc=-1073741819` / `0xC0000005` during strict selfhost)
+> - `macos-arm64` (non-blocking): **queued / did not complete** due to GitHub runner capacity (neither pass nor fail; `macos-arm64` conform baseline rows also still missing)
 
 ## Compiler and Language
 
