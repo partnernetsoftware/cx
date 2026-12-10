@@ -9,7 +9,7 @@
 
 **`partnernetsoftware/cx` 是 `cx` 的源码和分发仓库。`cx` 是单文件原生 C99 与 `.cx` 工具链。**
 
-源码版本：[`v0.5.98`](VERSION)。变更和已知问题见[发布说明草案](release/notes-v0.5.98.md)，已公开的下载见 [GitHub Releases](https://github.com/partnernetsoftware/cx/releases)。
+源码版本：[`v0.5.98`](VERSION)。变更和已知问题见[发布说明](release/notes-v0.5.98.md)，已公开的下载见 [GitHub Releases](https://github.com/partnernetsoftware/cx/releases)。
 
 <a id="positioning"></a>
 ## 品牌与三仓解耦定位
