@@ -1,10 +1,21 @@
 # cx v0.5.99 Release Notes
 
+> **ARM64 status (`cx-behav-gate` run [48631612243](https://github.com/partnernetsoftware/cx/actions/runs/48631612243))**: All 3 x86_64 targets (`linux-x86_64`, `macos-x86_64`, `windows-x86_64`) and `linux-arm64` native behavioural gate are **PASS**. `macos-arm64` ran natively in `48631612243` and passed build + all 6 static gates, stopping only at `CONFORM FAIL: no baseline rows for target macos-arm64`. `windows-arm64` fails at `cx-g1.exe -b win/arm64`.
+
 ## Compiler and Language
 
-- The x86_64 and ARM64 back ends now use the promoted left operand to determine the width and signedness of a shift. The previous code could use the shift count's type instead, truncating a 64-bit mask and causing a bootstrapped ARM64 compiler to dereference address `0x1`. The regression suite covers both width directions. The cross-generation ARM64 check compares output bytes from independently built compiler generations; agreement between self-hosted generations alone can miss a miscompilation.
+- **Fixes both v0.5.98 Known issues**:
+  - **Shift-width miscompilation (x86_64 & ARM64)**: The x86_64 and ARM64 back ends now use the promoted left operand to determine the width and signedness of a shift (covering both narrow-left/wide-right and wide-left/narrow-right). The previous code could use the shift count's type instead, truncating a 64-bit mask and causing a bootstrapped ARM64 compiler to dereference address `0x1`.
+  - **Windows source-build `gen-libc-embed.cx` `/tmp` path**: `tools/gen-libc-embed.cx` now uses `TMPDIR`/`TEMP`/`TMP` fallback instead of a hard-coded `/tmp` path, with `.gitattributes` `eol=lf` on generated libc embed inputs.
 - Added or corrected preprocessor conditionals and macro rescanning, aggregate layout and initialization, bitfields, variable-length arrays (scope unwind and reuse), floating-point constant expressions and `long double`, ternary integer promotion, and function pointer typedef initializers and call results.
-- Updated the vendored crypto, stream, textx, path, mem, and sysx packages (`STD_LOCK` 130 rows, including TLS `.bin` fixtures) while preserving cx's libc changes. Runtime fixes include Linux x86_64 stdout buffering, TZif POSIX rule footers, and Darwin `fopen` flags.
+- Updated the vendored crypto, stream, textx, path, mem, and sysx packages (`STD_LOCK` 130 rows, including 15 TLS `.bin` fixtures verified on bare `git archive`) while preserving cx's libc changes. Runtime fixes include Linux x86_64 stdout buffering, TZif POSIX rule footers, and Darwin `fopen` flags (promoting both `macos-x86_64` `libc-file-handles` cases from XFAIL to PASS).
+
+## New Verification Gates in v0.5.99
+
+- **Real-program corpus gate** (`tools/check-real-corpus.cx`): 28/28 real-world programs and checks PASS.
+- **Syntax-form matrix gate** (`tools/check-syntax-matrix.cx`): 70/70 generated C syntax forms PASS (`call-result 9/9`, `fnptr-conditional 6/6`).
+- **Cross-generation ARM64 byte-equality gate** (`tools/check-cross-gen-arm64.cx`): compares `lnx/arm64` compiler binaries emitted by `G1` (built by previous release) vs `G3` (self-hosted fixed-point), catching self-consistent x86_64 miscompilations that bypass `g2 == g3`.
+- **Argument evaluation order gate** (`tools/check-arg-eval-order.cx`): verifies cx's left-to-right function argument evaluation contract.
 
 ## Evaluation Order Note
 
@@ -12,14 +23,13 @@ cx evaluates function arguments left to right; GCC on x86_64 often evaluates rig
 
 ## Verification
 
-The following are freeze-candidate results on Linux x86_64 (final cross-platform release qualification uses the numbered release candidate and its native receipts):
-
 | Check | Observed result |
 | --- | --- |
-| `DIFF_ORACLE` | 96/96 same; 0 differences, refusals, expected failures, or skips |
+| `DIFF_ORACLE` | 96/96 same; 0 differences, refusals, expected failures, or skips (includes CRLF source oracle) |
 | `SYNTAX_MATRIX` | 70/70 same; 0 refusals, differences, crashes, or reference errors |
 | `REAL_CORPUS` | 28/28 passed |
 | moltbaby compile-only sweep | 56/56 compiled; binaries were not run |
+| `STD_LOCK` | 130/130 verified on bare `git archive` |
 | `TCC_ORACLE` | 137 total: 73 same, 47 compile refusals, 1 runtime difference (non-standard `void main` in `137_funcall_struct_args.c`; 0 real silent diffs), and 16 skipped |
 
 The TCC totals include an exit-status-only difference in `137_funcall_struct_args.c`; it is not counted as `SAME`. On Linux x86_64 with GCC 11.4, the unmodified fixture produced byte-identical stdout under GCC and cx. GCC returned 26 in both GNU89 and C11 modes; cx returned 0. The fixture declares `void main(void)` and has no return statement. The C99/C11 implicit return of zero applies to a conforming `int main`, not this declaration. Changing only `void main` to `int main` yields GCC exit status 26 in GNU89 mode and 0 in C11 mode, with the same stdout.
@@ -35,10 +45,10 @@ sh ./cx.com "$case_file" -o /tmp/tcc137-cx
 cmp /tmp/tcc137-cc.stdout /tmp/tcc137-cx.stdout
 ```
 
-The source release-blocker table marks `narrow-trunc`, `narrow-trunc-sizeof`, and `struct-assign` fixed; the local release-gate replay verifies all entries. Final release qualification must use the numbered candidate and its own receipts.
+The source release-blocker table marks `narrow-trunc`, `narrow-trunc-sizeof`, and `struct-assign` fixed; the local release-gate replay verifies all entries (`RELEASE_GATE ok=5 failed=0`).
 
 ## Known issues
 
-- `struct-assign`: tracked in `facts/release-blockers.tsv` and verified by `tools/release-gate.cx`.
 - Linux x86_64's built-in size-class allocator is single-threaded; `malloc` and `free` are not thread-safe.
-- Native ARM64 CI results for Linux, macOS, and Windows are pending on the final release candidate. Local QEMU debugging and cross-generation byte comparison do not establish native runner success.
+- `macos-arm64`: `tests/conform-baseline.tsv` has no native conform baseline rows yet (build + all 6 static gates PASS natively in `48631612243`).
+- `windows-arm64`: fails at `cx-g1.exe -b win/arm64` in native CI `48631612243` (non-blocking under temporary arm64 waiver, `owner=omp-ultra`, `expires=v0.5.100 or 2026-12-20`).
