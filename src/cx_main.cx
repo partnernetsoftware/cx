@@ -257,11 +257,12 @@ typedef struct {
     int is_variadic;
     char body[16384];
     int active;
+    int expanding;
 } CxFnMacro;
 
 static void sb_append(char **buf, size_t *len, size_t *cap, const char *s, size_t n) {
     if (*len + n + 1 > *cap) {
-        size_t nc = *cap ? *cap * 2 : 65536;
+        size_t nc = *cap ? *cap * 2 : 128;
         while (nc < *len + n + 1) nc *= 2;
         char *nb = (char *)realloc(*buf, nc);
         if (!nb) return;
@@ -274,7 +275,7 @@ static void sb_append(char **buf, size_t *len, size_t *cap, const char *s, size_
 
 static int find_fn_macro(CxFnMacro *ms, int nm, const char *name) {
     for (int i = nm - 1; i >= 0; i--) {
-        if (ms[i].active && strcmp(ms[i].name, name) == 0) return i;
+        if (ms[i].active && ms[i].nparams >= -1 && strcmp(ms[i].name, name) == 0) return i;
     }
     return -1;
 }
@@ -297,154 +298,401 @@ static int pp_pfx(const char *p, const char *pfx) {
    the rest, so `defined(__linux__) && defined(__aarch64__)` was true on x86_64 and the module
    picked arm64/fallback numbers (sys.posix syp_* folded to 0, px_run -> -ENOSYS). */
 static int pp_arm64 = 0;
-static int pp_sym(const char *id, int n, int target_os, int *unk) {
+static int pp_error;
+
+static const char *pp_splice(const char *p) {
+    if (p[0] == '\\' && p[1] == '\n') return p + 2;
+    if (p[0] == '\\' && p[1] == '\r' && p[2] == '\n') return p + 3;
+    return p;
+}
+
+static void pp_ws(const char **pp) {
+    const char *p = *pp;
+    for (;;) {
+        const char *next = pp_splice(p);
+        if (next != p) p = next;
+        else if (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\f' || *p == '\v') p++;
+        else if (p[0] == '/' && p[1] == '*') {
+            p += 2;
+            while (*p && !(p[0] == '*' && p[1] == '/')) p++;
+            if (*p) p += 2;
+        } else break;
+    }
+    *pp = p;
+}
+
+static int pp_eol(const char *p) {
+    pp_ws(&p);
+    return *p == 0 || *p == '\n' || (p[0] == '/' && p[1] == '/');
+}
+
+static int pp_refuse_cond(const char *why) {
+    fprintf(stderr, "cx: CXM-pp-conditional %s\n", why);
+    pp_error = 1;
+    return 0;
+}
+static int pp_find_macro(CxFnMacro *ms, int nm, const char *id, int n) {
+    for (int i = nm - 1; i >= 0; i--) {
+        if (ms[i].active && (int)strlen(ms[i].name) == n && strncmp(ms[i].name, id, (size_t)n) == 0) return i;
+    }
+    return -1;
+}
+static int pp_builtin(const char *id, int n, int target_os) {
     if (n == 6 && !strncmp(id, "_WIN32", 6)) return target_os == 2;
     if (n == 9 && !strncmp(id, "__APPLE__", 9)) return target_os == 1;
     if (n == 9 && !strncmp(id, "__linux__", 9)) return target_os == 0;
     if (n == 11 && !strncmp(id, "__aarch64__", 11)) return pp_arm64;
     if (n == 10 && !strncmp(id, "__x86_64__", 10)) return !pp_arm64;
-    if (n == 9 && !strncmp(id, "__UNISA__", 9)) return 1; /* as #ifndef __UNISA__ -> 0 above */
-    if ((n == 8 && !strncmp(id, "__GNUC__", 8)) ||
-        (n == 9 && !strncmp(id, "__clang__", 9)) || (n == 8 && !strncmp(id, "_MSC_VER", 8))) return 0;
-    *unk = 1;
-    return 1;
+    if (n == 9 && !strncmp(id, "__UNISA__", 9)) return 1;
+    if (n == 8 && !strncmp(id, "__LP64__", 8)) return target_os != 2;
+    if (n == 9 && !strncmp(id, "__LLP64__", 9)) return target_os == 2;
+    return 0;
 }
-static int pp_or(const char **pp, int target_os, int *unk);
-static void pp_ws(const char **pp) { const char *p = *pp; while (*p == ' ' || *p == '\t') p++; *pp = p; }
-static int pp_unary(const char **pp, int target_os, int *unk) {
+
+static int pp_num(const char **pp) {
+    char *end = 0;
+    long v = strtol(*pp, &end, 0);
+    while (*end == 'l' || *end == 'L' || *end == 'u' || *end == 'U') end++;
+    *pp = end;
+    return v != 0;
+}
+
+static int pp_sym(const char *id, int n, int target_os, CxFnMacro *ms, int nm, int is_defined, int *unk) {
+    /* Follow single-token object aliases. A bare function-like name is zero. */
+    for (int hops = 0; hops <= nm; hops++) {
+        int mi = pp_find_macro(ms, nm, id, n);
+        if (mi < 0) return pp_builtin(id, n, target_os);
+        if (is_defined) return 1;
+        if (ms[mi].nparams >= 0) return 0;
+        const char *p = ms[mi].body;
+        pp_ws(&p);
+        if ((*p >= '0' && *p <= '9') || (*p == '-' && p[1] >= '0' && p[1] <= '9')) {
+            int v = pp_num(&p);
+            if (!pp_eol(p)) *unk = 1;
+            return v;
+        }
+        id = p;
+        while (pp_idch(*p)) p++;
+        n = (int)(p - id);
+        if (!n || !pp_eol(p)) break;
+    }
+    *unk = 1;
+    return 0;
+}
+static int pp_or(const char **pp, int target_os, CxFnMacro *ms, int nm, int *unk);
+static int pp_unary(const char **pp, int target_os, CxFnMacro *ms, int nm, int *unk) {
     const char *p;
     int v;
     pp_ws(pp);
     p = *pp;
-    if (*p == '!') { *pp = p + 1; return !pp_unary(pp, target_os, unk); }
+    if (*p == '!') { *pp = p + 1; return !pp_unary(pp, target_os, ms, nm, unk); }
     if (*p == '(') {
-        *pp = p + 1; v = pp_or(pp, target_os, unk); pp_ws(pp);
+        *pp = p + 1; v = pp_or(pp, target_os, ms, nm, unk); pp_ws(pp);
         p = *pp; if (*p == ')') { *pp = p + 1; } else *unk = 1;
         return v;
     }
-    if (*p >= '0' && *p <= '9') { v = 0; while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; } *pp = p; return v != 0; }
+    if (*p >= '0' && *p <= '9') return pp_num(pp);
     if (pp_kw(p, "defined")) {
         int paren = 0;
         const char *s;
-        p += 7; while (*p == ' ' || *p == '\t') p++;
-        if (*p == '(') { paren = 1; p++; while (*p == ' ' || *p == '\t') p++; }
+        p += 7; pp_ws(&p);
+        if (*p == '(') { paren = 1; p++; pp_ws(&p); }
         s = p; while (pp_idch(*p)) p++;
-        v = pp_sym(s, (int)(p - s), target_os, unk);
-        while (*p == ' ' || *p == '\t') p++;
+        if (p == s || (*s >= '0' && *s <= '9')) *unk = 1;
+        v = pp_sym(s, (int)(p - s), target_os, ms, nm, 1, unk);
+        pp_ws(&p);
         if (paren) { if (*p == ')') p++; else *unk = 1; }
         *pp = p;
         return v;
     }
-    if (pp_idch(*p)) { const char *s = p; while (pp_idch(*p)) p++; *pp = p; return pp_sym(s, (int)(p - s), target_os, unk); }
+    if (pp_idch(*p)) { const char *s = p; while (pp_idch(*p)) p++; *pp = p; return pp_sym(s, (int)(p - s), target_os, ms, nm, 0, unk); }
     *unk = 1;
     return 1;
 }
-static int pp_and(const char **pp, int target_os, int *unk) {
-    int v = pp_unary(pp, target_os, unk);
+static int pp_and(const char **pp, int target_os, CxFnMacro *ms, int nm, int *unk) {
+    int v = pp_unary(pp, target_os, ms, nm, unk);
     for (;;) {
         const char *p;
         pp_ws(pp);
         p = *pp;
-        if (p[0] == '&' && p[1] == '&') { *pp = p + 2; v = pp_unary(pp, target_os, unk) && v; continue; }
+        if (p[0] == '&' && p[1] == '&') { *pp = p + 2; v = pp_unary(pp, target_os, ms, nm, unk) && v; continue; }
         return v;
     }
 }
-static int pp_or(const char **pp, int target_os, int *unk) {
-    int v = pp_and(pp, target_os, unk);
+static int pp_or(const char **pp, int target_os, CxFnMacro *ms, int nm, int *unk) {
+    int v = pp_and(pp, target_os, ms, nm, unk);
     for (;;) {
         const char *p;
         pp_ws(pp);
         p = *pp;
-        if (p[0] == '|' && p[1] == '|') { *pp = p + 2; v = pp_and(pp, target_os, unk) || v; continue; }
+        if (p[0] == '|' && p[1] == '|') { *pp = p + 2; v = pp_and(pp, target_os, ms, nm, unk) || v; continue; }
         return v;
     }
 }
 
-static int eval_pp_cond(const char *q, int target_os) {
-    /* target_os: 0=linux, 1=macos, 2=windows */
-    while (*q == ' ' || *q == '\t') q++;
-    if (pp_kw(q, "ifdef")) {
-        q += 5; while (*q == ' ' || *q == '\t') q++;
-        if (pp_kw(q, "_WIN32")) return target_os == 2;
-        if (pp_kw(q, "_MSC_VER") || pp_kw(q, "__GNUC__") || pp_kw(q, "__clang__")) return 0;
-        if (pp_kw(q, "__APPLE__")) return target_os == 1;
-        if (pp_kw(q, "__linux__")) return target_os == 0;
-        return 1;
+static int eval_pp_cond(const char *q, int target_os, CxFnMacro *ms, int nm) {
+    int direct = pp_kw(q, "ifdef");
+    int invert = pp_kw(q, "ifndef");
+    int unk = 0;
+    if (direct || invert) {
+        q += direct ? 5 : 6;
+        pp_ws(&q);
+        const char *s = q; while (pp_idch(*q)) q++;
+        if (q == s || (*s >= '0' && *s <= '9') || !pp_eol(q)) return pp_refuse_cond("identifier");
+        int v = pp_sym(s, (int)(q - s), target_os, ms, nm, 1, &unk);
+        return invert ? !v : v;
     }
-    if (pp_kw(q, "ifndef")) {
-        q += 6; while (*q == ' ' || *q == '\t') q++;
-        if (pp_kw(q, "_WIN32")) return target_os != 2;
-        if (pp_kw(q, "__APPLE__")) return target_os != 1;
-        if (pp_kw(q, "__linux__")) return target_os != 0;
-        if (pp_kw(q, "__UNISA__")) return 0;
-        return 1;
+    q += 2;
+    int v = pp_or(&q, target_os, ms, nm, &unk);
+    if (unk || !pp_eol(q)) return pp_refuse_cond("expression");
+    return v;
+}
+
+typedef struct {
+    const char *start;
+    const char *end;
+    char *expanded;
+    size_t len;
+    int ready;
+} CxPpArg;
+
+typedef struct CxPpTail {
+    const char **pos;
+    struct CxPpTail *next;
+    CxFnMacro *owner;
+} CxPpTail;
+
+static const char *pp_quote_end(const char *p) {
+    char quote = *p++;
+    while (*p && *p != quote) { if (*p == '\\' && p[1]) p += 2; else p++; }
+    return *p ? p + 1 : p;
+}
+
+static const char *pp_line_comment_end(const char *p) {
+    while (*p && *p != '\n') {
+        const char *next = pp_splice(p);
+        p = next != p ? next : p + 1;
     }
-    if (pp_kw(q, "if")) {
-        q += 2; while (*q == ' ' || *q == '\t') q++;
-        if (q[0] == '0' && !pp_idch(q[1])) return 0;
-        {
-            const char *e = q;
-            int unk = 0, v = pp_or(&e, target_os, &unk);
-            pp_ws(&e);
-            if (!unk && (*e == '\n' || *e == '\r' || *e == 0 || (e[0] == '/' && (e[1] == '/' || e[1] == '*')))) return v;
+    return p;
+}
+
+static const char *pp_discard_line(const char *p, char **out, size_t *len, size_t *cap) {
+    while (*p && *p != '\n') {
+        const char *end = p;
+        pp_ws(&end);
+        if (end == p) {
+            if (p[0] == '/' && p[1] == '/') end = pp_line_comment_end(p);
+            else if (*p == '"' || *p == '\'') end = pp_quote_end(p);
+            else end = p + 1;
         }
-        if (pp_pfx(q, "defined(_WIN32)")) return target_os == 2;
-        if (pp_pfx(q, "!defined(_WIN32)")) return target_os != 2;
-        if (pp_pfx(q, "defined(__APPLE__)")) return target_os == 1;
-        if (pp_pfx(q, "!defined(__APPLE__)")) return target_os != 1;
-        if (pp_pfx(q, "defined(__linux__)")) return target_os == 0;
-        if (pp_pfx(q, "defined(__GNUC__)") || pp_pfx(q, "defined(__clang__)") || pp_pfx(q, "!defined(__UNISA__)")) return 0;
-        return 1;
+        while (p < end) if (*p++ == '\n') sb_append(out, len, cap, "\n", 1);
     }
-    return 1;
+    return p;
 }
 
-static void expand_text_rec(const char *src, CxFnMacro *ms, int *nm, int depth, int target_os, char **out, size_t *olen, size_t *ocap) {
+static const char *pp_number_end(const char *p) {
+    if (!isdigit((unsigned char)*p) && !(*p == '.' && isdigit((unsigned char)p[1]))) return p;
+    p++;
+    while (*p) {
+        char c = p[-1];
+        if (pp_idch(*p) || *p == '.' ||
+            ((*p == '+' || *p == '-') && (c == 'e' || c == 'E' || c == 'p' || c == 'P'))) p++;
+        else break;
+    }
+    return p;
+}
+
+static const char *pp_comment_end(const char *p) {
+    if (p[0] == '/' && p[1] == '/') {
+        while (*p && *p != '\n') p++;
+    } else if (p[0] == '/' && p[1] == '*') {
+        p += 2;
+        while (*p && !(p[0] == '*' && p[1] == '/')) p++;
+        if (*p) p += 2;
+    }
+    return p;
+}
+
+static const char *pp_skip_space(const char *p) {
+    for (;;) {
+        while (isspace((unsigned char)*p)) p++;
+        const char *next = pp_comment_end(p);
+        if (next == p) return p;
+        p = next;
+    }
+}
+
+/* Each top-level comma denotes a slot, even immediately before ')'. */
+static int pp_read_args(const char **pos, CxPpArg *args, int nparams) {
+    const char *p = *pos + 1;
+    const char *first = pp_skip_space(p);
+    if (*first == ')' && nparams == 0) { *pos = first + 1; return 0; }
+    int na = 0;
+    for (;;) {
+        if (na == 8) return -1;
+        p = pp_skip_space(p);
+        args[na].start = p;
+        const char *end = p;
+        int par = 0;
+        while (*p && (par || (*p != ',' && *p != ')'))) {
+            const char *comment_end = pp_comment_end(p);
+            if (comment_end != p) { p = comment_end; continue; }
+            if (*p == '"' || *p == '\'') {
+                p = pp_quote_end(p);
+                end = p;
+                continue;
+            }
+            if (*p == '(') par++;
+            else if (*p == ')') par--;
+            if (!isspace((unsigned char)*p)) end = p + 1;
+            p++;
+        }
+        args[na].end = end;
+        na++;
+        if (*p == ')') { *pos = p + 1; return na; }
+        if (*p != ',') return -1;
+        p++;
+    }
+}
+
+static void expand_text_rec(const char *src, CxFnMacro *ms, int *nm, int depth,
+                            int target_os, char **out, size_t *olen, size_t *ocap, CxPpTail *tail);
+
+static void pp_expand_arg(CxPpArg *arg, CxFnMacro *ms, int *nm, int depth, int target_os) {
+    if (arg->ready) return;
+    arg->ready = 1;
+    size_t n = (size_t)(arg->end - arg->start);
+    if (!n) return;
+    char *text = (char *)malloc(n + 1);
+    if (!text) { pp_error = 1; return; }
+    memcpy(text, arg->start, n);
+    text[n] = 0;
+    size_t cap = 0;
+    expand_text_rec(text, ms, nm, depth + 1, target_os, &arg->expanded, &arg->len, &cap, 0);
+    free(text);
+}
+
+static void pp_stringify(CxPpArg *args, int first, int last, char **out, size_t *len, size_t *cap) {
+    sb_append(out, len, cap, "\"", 1);
+    for (int i = first; i < last; i++) {
+        if (i > first) sb_append(out, len, cap, ", ", 2);
+        const char *p = args[i].start;
+        const char *end = args[i].end;
+        while (p < end) {
+            const char *next = pp_skip_space(p);
+            if (next != p) {
+                if (next < end) sb_append(out, len, cap, " ", 1);
+                p = next;
+                continue;
+            }
+            next = (*p == '"' || *p == '\'') ? pp_quote_end(p) : p + 1;
+            while (p < next) {
+                if (*p == '"' || *p == '\\') sb_append(out, len, cap, "\\", 1);
+                sb_append(out, len, cap, p++, 1);
+            }
+        }
+    }
+    sb_append(out, len, cap, "\"", 1);
+}
+
+static int pp_param(CxFnMacro *m, const char *start, const char *end) {
+    size_t n = (size_t)(end - start);
+    for (int k = 0; k < m->nparams; k++)
+        if (strlen(m->params[k]) == n && strncmp(m->params[k], start, n) == 0) return k;
+    if (m->is_variadic && n == 11 && strncmp(start, "__VA_ARGS__", 11) == 0) return m->nparams;
+    return -1;
+}
+
+static void expand_text_rec(const char *src, CxFnMacro *ms, int *nm, int depth,
+                            int target_os, char **out, size_t *olen, size_t *ocap, CxPpTail *tail) {
     const char *p = src;
     int at_bol = 1;
     int cstack[64];
+    int ctaken[64];
+    int celse[64];
     int csp = 0;
-    while (*p) {
+    CxFnMacro pm_stk[32];
+    int pm_had[32];
+    char pm_name[32][64];
+    int pm_sp = 0;
+    while (*p && !pp_error) {
+        int active = csp == 0 || cstack[csp - 1];
         if (*p == '\n') { sb_append(out, olen, ocap, p, 1); p++; at_bol = 1; continue; }
-        if (at_bol && (*p == ' ' || *p == '\t')) { sb_append(out, olen, ocap, p, 1); p++; continue; }
+        if (at_bol && (*p == ' ' || *p == '\t')) {
+            if (active) sb_append(out, olen, ocap, p, 1);
+            p++; continue;
+        }
         if (at_bol && *p == '#' && depth == 0) {
             const char *ls = p;
             const char *q = p + 1;
-            while (*q == ' ' || *q == '\t') q++;
+            pp_ws(&q);
             if (pp_kw(q, "ifdef") || pp_kw(q, "ifndef") || pp_kw(q, "if")) {
-                int act = eval_pp_cond(q, target_os);
-                if (csp < 64) cstack[csp++] = act;
-                while (*p && *p != '\n') p++;
-                sb_append(out, olen, ocap, ls, (size_t)(p - ls));
-                at_bol = 0; continue;
+                if (csp == 64) { pp_refuse_cond("nesting"); return; }
+                int act = active && eval_pp_cond(q, target_os, ms, *nm);
+                cstack[csp] = act; ctaken[csp] = act; celse[csp++] = 0;
+                p = pp_discard_line(p, out, olen, ocap);
+                continue;
             }
-            if (pp_kw(q, "else")) {
-                if (csp > 0) cstack[csp - 1] = !cstack[csp - 1];
-                while (*p && *p != '\n') p++;
-                sb_append(out, olen, ocap, ls, (size_t)(p - ls));
-                at_bol = 0; continue;
-            }
-            if (pp_kw(q, "elif")) {
-                if (csp > 0) {
-                    if (cstack[csp - 1]) cstack[csp - 1] = 0;
-                    else cstack[csp - 1] = eval_pp_cond(q + 2, target_os);
-                }
-                while (*p && *p != '\n') p++;
-                sb_append(out, olen, ocap, ls, (size_t)(p - ls));
-                at_bol = 0; continue;
+            int is_else = pp_kw(q, "else");
+            if (is_else || pp_kw(q, "elif")) {
+                if (!csp || celse[csp - 1]) { pp_refuse_cond("branch-order"); return; }
+                if (is_else && !pp_eol(q + 4)) { pp_refuse_cond("else-trailing"); return; }
+                int parent = csp == 1 || cstack[csp - 2];
+                celse[csp - 1] = is_else;
+                int act = parent && !ctaken[csp - 1] && (is_else || eval_pp_cond(q + 2, target_os, ms, *nm));
+                cstack[csp - 1] = act;
+                if (act) ctaken[csp - 1] = 1;
+                p = pp_discard_line(p, out, olen, ocap);
+                continue;
             }
             if (pp_kw(q, "endif")) {
-                if (csp > 0) csp--;
-                while (*p && *p != '\n') p++;
-                sb_append(out, olen, ocap, ls, (size_t)(p - ls));
-                at_bol = 0; continue;
+                if (!csp || !pp_eol(q + 5)) { pp_refuse_cond("endif"); return; }
+                csp--;
+                p = pp_discard_line(p, out, olen, ocap);
+                continue;
             }
-            int in_inactive = 0;
-            for (int ci = 0; ci < csp; ci++) if (!cstack[ci]) { in_inactive = 1; break; }
-            if (in_inactive) {
-                while (*p && *p != '\n') p++;
-                sb_append(out, olen, ocap, ls, (size_t)(p - ls));
-                at_bol = 0; continue;
+            if (!active) {
+                p = pp_discard_line(p, out, olen, ocap);
+                continue;
+            }
+            if (pp_kw(q, "error")) { pp_refuse_cond("error-directive"); return; }
+            if (pp_kw(q, "pragma")) {
+                q += 6; while (*q == ' ' || *q == '\t') q++;
+                int is_push = pp_kw(q, "push_macro");
+                int is_pop = !is_push && pp_kw(q, "pop_macro");
+                if (is_push || is_pop) {
+                    q += is_push ? 10 : 9;
+                    while (*q == ' ' || *q == '\t' || *q == '(') q++;
+                    if (*q == '"') {
+                        q++;
+                        char pn[64]; int pi = 0;
+                        while (*q && *q != '"' && pi < 63) pn[pi++] = *q++;
+                        pn[pi] = 0;
+                        if (is_push && pm_sp < 32) {
+                            strcpy(pm_name[pm_sp], pn);
+                            int mi = pp_find_macro(ms, *nm, pn, pi);
+                            pm_had[pm_sp] = (mi >= 0);
+                            if (mi >= 0) pm_stk[pm_sp] = ms[mi];
+                            pm_sp++;
+                        } else if (is_pop) {
+                            for (int si = pm_sp - 1; si >= 0; si--) {
+                                if (strcmp(pm_name[si], pn) == 0) {
+                                    for (int i = 0; i < *nm; i++) if (strcmp(ms[i].name, pn) == 0) ms[i].active = 0;
+                                    if (pm_had[si] && *nm < 512) ms[(*nm)++] = pm_stk[si];
+                                    for (int sj = si; sj < pm_sp - 1; sj++) {
+                                        pm_stk[sj] = pm_stk[sj + 1];
+                                        pm_had[sj] = pm_had[sj + 1];
+                                        strcpy(pm_name[sj], pm_name[sj + 1]);
+                                    }
+                                    pm_sp--;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    while (*p && *p != '\n') p++;
+                    at_bol = 0; continue;
+                }
             }
             if (strncmp(q, "undef", 5) == 0 && (q[5] == ' ' || q[5] == '\t')) {
                 q += 5; while (*q == ' ' || *q == '\t') q++;
@@ -461,7 +709,8 @@ static void expand_text_rec(const char *src, CxFnMacro *ms, int *nm, int depth, 
                 char mn[64]; int mi = 0;
                 while ((isalnum((unsigned char)*q) || *q == '_') && mi < 63) mn[mi++] = *q++;
                 mn[mi] = 0;
-                if (mi > 0 && *q == '(' && *nm < 512) {
+                if (mi > 0 && *nm == 512) { pp_refuse_cond("macro-capacity"); return; }
+                if (mi > 0 && *q == '(') {
                     q++;
                     CxFnMacro *m = &ms[*nm];
                     strcpy(m->name, mn); m->nparams = 0; m->is_variadic = 0; m->active = 1;
@@ -504,7 +753,7 @@ static void expand_text_rec(const char *src, CxFnMacro *ms, int *nm, int depth, 
                         sb_append(out, olen, ocap, ls, (size_t)(p - ls));
                         at_bol = 0; continue;
                     }
-                } else if (mi > 0 && (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r' || *q == 0) && *nm < 512) {
+                } else if (mi > 0 && (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r' || *q == 0)) {
                     while (*q == ' ' || *q == '\t' || (q[0] == '\\' && (q[1] == '\n' || (q[1] == '\r' && q[2] == '\n')))) {
                         if (*q == '\\') q += (q[1] == '\r' ? 3 : 2); else q++;
                     }
@@ -520,16 +769,19 @@ static void expand_text_rec(const char *src, CxFnMacro *ms, int *nm, int depth, 
                                  (fi == 2 && first_id[0] == 'd' && first_id[1] == 'o') ||
                                  (fi == 3 && first_id[0] == 'f' && first_id[1] == 'o' && first_id[2] == 'r') ||
                                  (fi == 5 && first_id[0] == 'w' && first_id[1] == 'h' && first_id[2] == 'i' && first_id[3] == 'l' && first_id[4] == 'e') ||
-                                 (fi == 6 && first_id[0] == 'r' && first_id[1] == 'e' && first_id[2] == 't' && first_id[3] == 'u' && first_id[4] == 'r' && first_id[5] == 'n')) is_str_obj = 1;
+                                 (fi == 6 && first_id[0] == 'r' && first_id[1] == 'e' && first_id[2] == 't' && first_id[3] == 'u' && first_id[4] == 'r' && first_id[5] == 'n') ||
+                                 (fi == 6 && strcmp(first_id, "struct") == 0) ||
+                                 (fi == 5 && strcmp(first_id, "union") == 0)) is_str_obj = 1;
                         else {
                             const char *q3 = q2;
                             while (*q3 == ' ' || *q3 == '\t') q3++;
-                            if (*q3 == '"' || (first_id[0] >= 'A' && first_id[0] <= 'Z' && *q3 >= 'A' && *q3 <= 'Z')) is_str_obj = 1;
+                            if (*q3 == '"' || (first_id[0] >= 'A' && first_id[0] <= 'Z' && *q3 >= 'A' && *q3 <= 'Z') ||
+                                ((*q3 == '\n' || *q3 == '\r' || *q3 == 0) && strcmp(mn, first_id) != 0)) is_str_obj = 1;
                         }
                     }
-                    if (is_str_obj) {
+                    {
                         CxFnMacro *m = &ms[*nm];
-                        strcpy(m->name, mn); m->nparams = -1; m->active = 1;
+                        strcpy(m->name, mn); m->nparams = is_str_obj ? -1 : -2; m->active = 1;
                         int bi = 0;
                         while (*q) {
                             if (q[0] == '\\' && q[1] == '\n') { q += 2; if (bi < 16382) m->body[bi++] = ' '; continue; }
@@ -555,25 +807,39 @@ static void expand_text_rec(const char *src, CxFnMacro *ms, int *nm, int depth, 
             sb_append(out, olen, ocap, ls, (size_t)(p - ls));
             at_bol = 0; continue;
         }
-        at_bol = 0;
         if (p[0] == '/' && p[1] == '/') {
             const char *s = p;
-            while (*p && *p != '\n') p++;
-            sb_append(out, olen, ocap, s, (size_t)(p - s));
+            p = pp_line_comment_end(p);
+            if (active) sb_append(out, olen, ocap, s, (size_t)(p - s));
+            else while (s < p) { if (*s++ == '\n') sb_append(out, olen, ocap, "\n", 1); }
             continue;
         }
         if (p[0] == '/' && p[1] == '*') {
             const char *s = p; p += 2;
-            while (*p && !(p[0] == '*' && p[1] == '/')) p++;
+            while (*p && !(p[0] == '*' && p[1] == '/')) {
+                if (*p == '\n') {
+                    at_bol = 1;
+                    if (!active) sb_append(out, olen, ocap, p, 1);
+                }
+                p++;
+            }
             if (*p) p += 2;
-            sb_append(out, olen, ocap, s, (size_t)(p - s));
+            if (active) sb_append(out, olen, ocap, s, (size_t)(p - s));
             continue;
         }
+        at_bol = 0;
         if (*p == '"' || *p == '\'') {
-            char qch = *p; const char *s = p++;
-            while (*p && *p != qch) { if (*p == '\\' && p[1]) p += 2; else p++; }
-            if (*p == qch) p++;
-            sb_append(out, olen, ocap, s, (size_t)(p - s));
+            const char *s = p;
+            p = pp_quote_end(p);
+            if (active) sb_append(out, olen, ocap, s, (size_t)(p - s));
+            else while (s < p) { if (*s++ == '\n') sb_append(out, olen, ocap, "\n", 1); }
+            continue;
+        }
+        if (!active) { p++; continue; }
+        const char *num_end = pp_number_end(p);
+        if (num_end != p) {
+            sb_append(out, olen, ocap, p, (size_t)(num_end - p));
+            p = num_end;
             continue;
         }
         if (isalpha((unsigned char)*p) || *p == '_') {
@@ -581,128 +847,131 @@ static void expand_text_rec(const char *src, CxFnMacro *ms, int *nm, int depth, 
             char id[64]; int ii = 0;
             while ((isalnum((unsigned char)*p) || *p == '_') && ii < 63) id[ii++] = *p++;
             id[ii] = 0;
-            int midx = (depth < 4) ? find_fn_macro(ms, *nm, id) : -1;
-            if (midx >= 0 && ms[midx].nparams == -1) {
-                ms[midx].active = 0;
-                expand_text_rec(ms[midx].body, ms, nm, depth + 1, target_os, out, olen, ocap);
-                ms[midx].active = 1;
-                at_bol = 0;
-                continue;
-            }
-            const char *sp = p;
-            while (*sp == ' ' || *sp == '\t') sp++;
-            if (midx >= 0 && ms[midx].nparams >= 0 && *sp == '(') {
-                p = sp + 1;
-                char args[8][256]; int na = 0;
-                int par = 0;
-                while (*p && !(par == 0 && *p == ')')) {
-                    while (*p == ' ' || *p == '\t' || *p == '\n') p++;
-                    if (par == 0 && *p == ')') break;
-                    int ai = 0;
-                    while (*p && !(par == 0 && (*p == ',' || *p == ')'))) {
-                        if (*p == '"' || *p == '\'') {
-                            char qc = *p; if (ai < 254) args[na][ai++] = *p++;
-                            while (*p && *p != qc) {
-                                if (*p == '\\' && p[1]) { if (ai < 254) args[na][ai++] = *p++; if (ai < 254) args[na][ai++] = *p++; }
-                                else { if (ai < 254) args[na][ai++] = *p++; }
-                            }
-                            if (*p == qc) { if (ai < 254) args[na][ai++] = *p++; }
-                            continue;
-                        }
-                        if (*p == '(') par++;
-                        else if (*p == ')') par--;
-                        if (ai < 254) args[na][ai++] = *p;
-                        p++;
-                    }
-                    while (ai > 0 && (args[na][ai - 1] == ' ' || args[na][ai - 1] == '\t')) ai--;
-                    args[na][ai] = 0;
-                    if (na < 7) na++;
-                    if (*p == ',') p++;
-                }
-                if (*p == ')') p++;
+            while (pp_idch(*p)) p++;
+            int midx = (size_t)(p - s) < sizeof id ? find_fn_macro(ms, *nm, id) : -1;
+            if (midx >= 0 && !ms[midx].expanding) {
                 CxFnMacro *m = &ms[midx];
-                char va_buf[1024]; int va_len = 0; va_buf[0] = 0;
-                if (m->is_variadic && na > m->nparams) {
-                    for (int vk = m->nparams; vk < na; vk++) {
-                        if (vk > m->nparams && va_len + 2 < 1023) { va_buf[va_len++] = ','; va_buf[va_len++] = ' '; }
-                        const char *vs = args[vk];
-                        while (*vs && va_len < 1023) va_buf[va_len++] = *vs++;
+                CxPpTail here;
+                here.pos = &p;
+                here.next = tail;
+                here.owner = m;
+                CxPpTail *call = &here;
+                const char *open = pp_skip_space(p);
+                if (m->nparams >= 0) {
+                    while (!*open && call->next) {
+                        call = call->next;
+                        open = pp_skip_space(*call->pos);
                     }
-                    va_buf[va_len] = 0;
                 }
-                char *sub = 0; size_t slen = 0, scap = 0;
-                const char *bp = m->body;
-                while (*bp) {
-                    if (bp[0] == '#' && bp[1] == '#') {
-                        while (slen > 0 && (sub[slen - 1] == ' ' || sub[slen - 1] == '\t')) slen--;
-                        if (sub) sub[slen] = 0;
-                        bp += 2;
-                        while (*bp == ' ' || *bp == '\t') bp++;
+                if (m->nparams < 0 || *open == '(') {
+                    if (depth >= 16) { fprintf(stderr, "cx: CXM-pp-macro-depth %s\n", id); pp_error = 1; return; }
+                    if (m->nparams < 0) {
+                        m->expanding = 1;
+                        sb_append(out, olen, ocap, " ", 1);
+                        expand_text_rec(m->body, ms, nm, depth + 1, target_os, out, olen, ocap, &here);
+                        sb_append(out, olen, ocap, " ", 1);
+                        m->expanding = 0;
                         continue;
                     }
-                    if (*bp == '#') {
-                        const char *sp2 = bp + 1;
-                        while (*sp2 == ' ' || *sp2 == '\t') sp2++;
-                        char tid[64]; int ti = 0;
-                        while ((isalnum((unsigned char)*sp2) || *sp2 == '_') && ti < 63) tid[ti++] = *sp2++;
-                        tid[ti] = 0;
-                        int matched = -1;
-                        for (int k = 0; k < m->nparams && k < na; k++) {
-                            if (strcmp(m->params[k], tid) == 0) { matched = k; break; }
-                        }
-                        if (matched >= 0) {
-                            sb_append(&sub, &slen, &scap, "\"", 1);
-                            const char *ap = args[matched];
-                            while (*ap) {
-                                if (*ap == '"' || *ap == '\\') sb_append(&sub, &slen, &scap, "\\", 1);
-                                sb_append(&sub, &slen, &scap, ap, 1);
-                                ap++;
-                            }
-                            sb_append(&sub, &slen, &scap, "\"", 1);
-                            bp = sp2;
+                    CxPpArg args[8];
+                    memset(args, 0, sizeof args);
+                    const char *after = open;
+                    int na = pp_read_args(&after, args, m->nparams);
+                    if (na < m->nparams || (!m->is_variadic && na != m->nparams)) {
+                        fprintf(stderr, "cx: CXM-pp-macro-arguments %s\n", id); pp_error = 1; return;
+                    }
+                    *call->pos = after;
+                    /* A call ending in the caller's input is outside the
+                     * replacement lists crossed to reach that input. */
+                    CxPpTail *boundary = &here;
+                    while (boundary != call) {
+                        boundary = boundary->next;
+                        boundary->owner->expanding = 0;
+                    }
+                    char *sub = 0; size_t slen = 0, scap = 0;
+                    const char *bp = m->body;
+                    int paste = 0;
+                    while (*bp && !pp_error) {
+                        if (bp[0] == '#' && bp[1] == '#') {
+                            while (slen > 0 && isspace((unsigned char)sub[slen - 1])) slen--;
+                            if (sub) sub[slen] = 0;
+                            bp = pp_skip_space(bp + 2);
+                            paste = 1;
                             continue;
                         }
-                    }
-                    if (*bp == '"' || *bp == '\'') {
-                        char qc = *bp; const char *bs = bp++;
-                        while (*bp && *bp != qc) { if (*bp == '\\' && bp[1]) bp += 2; else bp++; }
-                        if (*bp == qc) bp++;
-                        sb_append(&sub, &slen, &scap, bs, (size_t)(bp - bs));
-                        continue;
-                    }
-                    if (isalpha((unsigned char)*bp) || *bp == '_') {
-                        const char *bs = bp;
-                        char tid[64]; int ti = 0;
-                        while ((isalnum((unsigned char)*bp) || *bp == '_') && ti < 63) tid[ti++] = *bp++;
-                        tid[ti] = 0;
-                        int matched = -1;
-                        for (int k = 0; k < m->nparams && k < na; k++) {
-                            if (strcmp(m->params[k], tid) == 0) { matched = k; break; }
+                        if (*bp == '#') {
+                            const char *param = pp_skip_space(bp + 1);
+                            const char *end = param;
+                            while (pp_idch(*end)) end++;
+                            int k = pp_param(m, param, end);
+                            if (k >= 0) {
+                                pp_stringify(args, k, k == m->nparams ? na : k + 1, &sub, &slen, &scap);
+                                bp = end;
+                                paste = 0;
+                                continue;
+                            }
                         }
-                        if (m->is_variadic && pp_kw(tid, "__VA_ARGS__")) {
-                            sb_append(&sub, &slen, &scap, va_buf, (size_t)va_len);
-                        } else if (matched >= 0) {
-                            sb_append(&sub, &slen, &scap, args[matched], strlen(args[matched]));
-                        } else {
-                            sb_append(&sub, &slen, &scap, bs, (size_t)(bp - bs));
+                        const char *end = pp_comment_end(bp);
+                        if (end != bp) {
+                            sb_append(&sub, &slen, &scap, " ", 1);
+                            bp = end;
+                            continue;
                         }
-                        continue;
+                        if (*bp == '"' || *bp == '\'') {
+                            end = pp_quote_end(bp);
+                        } else if ((end = pp_number_end(bp)) != bp) {
+                            /* A parameter name cannot start inside a pp-number. */
+                        } else if (isalpha((unsigned char)*bp) || *bp == '_') {
+                            end = bp + 1;
+                            while (pp_idch(*end)) end++;
+                            int k = pp_param(m, bp, end);
+                            if (k >= 0) {
+                                const char *next = pp_skip_space(end);
+                                int paste_right = next[0] == '#' && next[1] == '#';
+                                if (!paste) sb_append(&sub, &slen, &scap, " ", 1);
+                                int last = k == m->nparams ? na : k + 1;
+                                for (int i = k; i < last; i++) {
+                                    if (i > k) sb_append(&sub, &slen, &scap, ", ", 2);
+                                    if (paste || paste_right) {
+                                        sb_append(&sub, &slen, &scap, args[i].start, (size_t)(args[i].end - args[i].start));
+                                    } else {
+                                        pp_expand_arg(&args[i], ms, nm, depth, target_os);
+                                        if (args[i].len) sb_append(&sub, &slen, &scap, args[i].expanded, args[i].len);
+                                    }
+                                }
+                                if (!paste_right) sb_append(&sub, &slen, &scap, " ", 1);
+                                bp = end;
+                                paste = 0;
+                                continue;
+                            }
+                        } else end = bp + 1;
+                        sb_append(&sub, &slen, &scap, bp, (size_t)(end - bp));
+                        bp = end;
+                        paste = 0;
                     }
-                    sb_append(&sub, &slen, &scap, bp, 1); bp++;
+                    for (int i = 0; i < na; i++) free(args[i].expanded);
+                    if (sub) {
+                        m->expanding = 1;
+                        sb_append(out, olen, ocap, " ", 1);
+                        expand_text_rec(sub, ms, nm, depth + 1, target_os, out, olen, ocap, &here);
+                        sb_append(out, olen, ocap, " ", 1);
+                        m->expanding = 0;
+                        free(sub);
+                    }
+                    boundary = &here;
+                    while (boundary != call) {
+                        boundary = boundary->next;
+                        boundary->owner->expanding = 1;
+                    }
+                    continue;
                 }
-                if (sub) {
-                    ms[midx].active = 0;
-                    expand_text_rec(sub, ms, nm, depth + 1, target_os, out, olen, ocap);
-                    ms[midx].active = 1;
-                    free(sub);
-                }
-                continue;
             }
             sb_append(out, olen, ocap, s, (size_t)(p - s));
             continue;
         }
         sb_append(out, olen, ocap, p, 1); p++;
     }
+    if (csp && !pp_error) pp_refuse_cond("unclosed");
 }
 
 static char *expand_fn_macros(const char *src, const char *target) {
@@ -714,8 +983,11 @@ static char *expand_fn_macros(const char *src, const char *target) {
     else if (target && pp_pfx(target, "win/")) target_os = 2;
     pp_arm64 = target && strstr(target, "arm64") != 0;
     char *out = 0; size_t olen = 0, ocap = 0;
-    expand_text_rec(src, ms, &nm, 0, target_os, &out, &olen, &ocap);
+    pp_error = 0;
+    expand_text_rec(src, ms, &nm, 0, target_os, &out, &olen, &ocap, 0);
     free(ms);
+    if (pp_error) { free(out); return 0; }
+    if (!out) sb_append(&out, &olen, &ocap, "", 0);
     return out;
 }
 
@@ -820,7 +1092,7 @@ int main(int argc, char **argv) {
             continue;
         }
         if (strcmp(argv[i], "--version") == 0 || strcmp(argv[i], "-V") == 0) {
-            printf("cx 0.5.98 (logic, 6 emit targets, APE)\n");
+            printf("cx 0.5.99 (logic, 6 emit targets, APE)\n");
             return 0;
         }
         if (strncmp(argv[i], "--arm=", 6) == 0 || strncmp(argv[i], "--engine=", 9) == 0 ||
@@ -928,6 +1200,7 @@ int main(int argc, char **argv) {
 
     {
         char *ex = expand_fn_macros(merged, target);
+        if (pp_error) { free(merged); return 1; }
         if (ex) { free(merged); merged = ex; }
     }
 
