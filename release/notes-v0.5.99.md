@@ -6,6 +6,7 @@
 
 - **Fixes both v0.5.98 Known issues**:
   - **Shift-width miscompilation (x86_64 & ARM64)**: The x86_64 and ARM64 back ends now use the promoted left operand to determine the width and signedness of a shift (covering both narrow-left/wide-right and wide-left/narrow-right). The previous code could use the shift count's type instead, truncating a 64-bit mask and causing a bootstrapped ARM64 compiler to dereference address `0x1`.
+  - **Windows x86_64 4KB stack probe**: Prologue emits 4KB guard-page stack probing for frames >= 4096 bytes (`tests/oracle/pR_stack_probe.c` covering 8/64/512 KiB frames; zero byte change on all 5 non-win/x64 targets).
   - **Windows source-build `gen-libc-embed.cx` `/tmp` path**: `tools/gen-libc-embed.cx` now uses `TMPDIR`/`TEMP`/`TMP` fallback instead of a hard-coded `/tmp` path, with `.gitattributes` `eol=lf` on generated libc embed inputs.
 - Added or corrected preprocessor conditionals and macro rescanning, aggregate layout and initialization, bitfields, variable-length arrays (scope unwind and reuse), floating-point constant expressions and `long double`, ternary integer promotion, and function pointer typedef initializers and call results.
 - Updated the vendored crypto, stream, textx, path, mem, and sysx packages (`STD_LOCK` 130 rows, including 15 TLS `.bin` fixtures verified on bare `git archive`) while preserving cx's libc changes. Runtime fixes include Linux x86_64 stdout buffering, TZif POSIX rule footers, and Darwin `fopen` flags (promoting both `macos-x86_64` `libc-file-handles` cases from XFAIL to PASS).
@@ -25,7 +26,7 @@ cx evaluates function arguments left to right; GCC on x86_64 often evaluates rig
 
 | Check | Observed result |
 | --- | --- |
-| `DIFF_ORACLE` | 96/96 same; 0 differences, refusals, expected failures, or skips (includes CRLF source oracle) |
+| `DIFF_ORACLE` | 97/97 same; 0 differences, refusals, expected failures, or skips (includes CRLF source & Windows stack-probe oracles) |
 | `SYNTAX_MATRIX` | 70/70 same; 0 refusals, differences, crashes, or reference errors |
 | `REAL_CORPUS` | 28/28 passed |
 | moltbaby compile-only sweep | 56/56 compiled; binaries were not run |
@@ -49,6 +50,7 @@ The source release-blocker table marks `narrow-trunc`, `narrow-trunc-sizeof`, an
 
 ## Known issues
 
+- Dynamic VLAs whose runtime size exceeds 4 KiB can crash on Windows x86_64 (e.g. `void f(int n){ char a[n]; a[0]=1; a[n-1]=2; }` with `n >= 4096`; fixed local frames >= 4 KiB are page-probed in v0.5.99); tracked for v0.5.100.
 - Linux x86_64's built-in size-class allocator is single-threaded; `malloc` and `free` are not thread-safe.
 - `macos-arm64`: `tests/conform-baseline.tsv` has no native conform baseline rows yet (build + all 6 static gates PASS natively in `48631612243`).
 - `windows-arm64`: fails at `cx-g1.exe -b win/arm64` in native CI `48631612243` (non-blocking under temporary arm64 waiver, `owner=omp-ultra`, `expires=v0.5.100 or 2026-12-20`).
