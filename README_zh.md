@@ -7,9 +7,9 @@ maintenance: keep README.md and README_zh.md in lockstep: same section ids in th
 <a id="what"></a>
 # cx
 
-**`partnernetsoftware/cx` 是 `cx` 工具链（`cx.com`）自 `v0.2.0` 基线起的对外产品门面仓、分发中心与精选源码快照仓。**
+**`partnernetsoftware/cx` 是 `cx` 的源码和分发仓库。`cx` 是单文件原生 C99 与 `.cx` 工具链。**
 
-> **当前状态（Pre-v0.2.0 产品雏形已就绪）：** 编译器内核孵化（`v0.1.16` / `v0.1.17`）与标准库剥离（`STD-1`..`STD-8` 迁入 `cx-pkgs/std/`）当前正在 [partnernetsoftware/unisacc](https://github.com/partnernetsoftware/unisacc) 与 `partnernetsoftware/cx-pkgs` 推进。本仓已搭好完整的目录骨架、CLI/包管理契约与迁仓核对单；待上游 `check-v01x-exit` 全绿并达到 **`v0.2.0`** 基线后，将通过自动化快照导出正式落仓并切换品牌为 `cx.com`。
+源码版本：[`v0.5.98`](VERSION)。变更和已知问题见[发布说明草案](release/notes-v0.5.98.md)，已公开的下载见 [GitHub Releases](https://github.com/partnernetsoftware/cx/releases)。
 
 <a id="positioning"></a>
 ## 品牌与三仓解耦定位

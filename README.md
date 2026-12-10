@@ -7,9 +7,9 @@ maintenance: keep README.md and README_zh.md in lockstep: same section ids in th
 <a id="what"></a>
 # cx
 
-**`partnernetsoftware/cx` is the public product storefront, distribution hub, and curated source release home for the `cx` toolchain (`cx.com`), launching at the `v0.2.0` baseline.**
+**`partnernetsoftware/cx` is the source and distribution repository for `cx`, the single-file native C99 and `.cx` toolchain.**
 
-> **Status (Pre-v0.2.0 Product Scaffold):** Active compiler/kernel incubation (`v0.1.16` / `v0.1.17`) and standard-library extraction (`STD-1`..`STD-8` into `cx-pkgs/std/`) are currently underway in [partnernetsoftware/unisacc](https://github.com/partnernetsoftware/unisacc) and `partnernetsoftware/cx-pkgs`. Once `check-v01x-exit` passes and **`v0.2.0`** is qualified, `cx.com` will ship here via automated clean snapshot releases—without importing internal R&D ledgers, multi-agent worktree locks, or historical archives.
+Source version: [`v0.5.98`](VERSION). See the [release notes draft](release/notes-v0.5.98.md) for changes and known issues, and [GitHub Releases](https://github.com/partnernetsoftware/cx/releases) for published downloads.
 
 <a id="positioning"></a>
 ## Brand Positioning: Why `cx` (Not a Raw `unisacc` Dump)
