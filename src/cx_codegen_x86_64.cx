@@ -68,6 +68,8 @@ typedef struct {
     int field_bit_width[MAX_FIELDS];
     int field_bit_shift[MAX_FIELDS];
     long bit_end;
+    int bit_unit_bytes;
+    int ms_layout;
     int align;
     int is_union;
     int incomplete;
@@ -172,6 +174,14 @@ typedef struct {
 } CallFixup;
 
 typedef struct {
+    int enum_prescan;
+    int count;
+    const char *end;
+    const char *pos[128];
+    int value[128];
+} X64Layout;
+
+typedef struct {
     const char *p;
     unsigned char code[MAX_CODE];
     int len;
@@ -197,7 +207,7 @@ typedef struct {
     int nextern_array_bounds;
     EnumInfo enums[MAX_ENUMS];
     int nenums;
-    int enum_prescan;
+    X64Layout layout;
     StructInfo structs[MAX_STRUCTS];
     int nstructs;
     ScopedTypeName scoped_types[MAX_STRUCTS];
@@ -355,6 +365,60 @@ static int x64_ident_start(char c) {
 
 static int x64_ident_char(char c) {
     return x64_ident_start(c) || (c >= '0' && c <= '9');
+}
+
+static int cg_refuse(Cg *g, const char *code, const char *name);
+
+/* Build a position map once: lookahead/backtracking must never change packing. */
+static void x64_scan_pack(Cg *g, const char *s) {
+    int bol = 1;
+    while (*s) {
+        if (*s == '\n') { bol = 1; s++; continue; }
+        if (*s == ' ' || *s == '\t' || *s == '\r') { s++; continue; }
+        if (s[0] == '/' && s[1] == '*') {
+            s += 2;
+            while (*s && !(s[0] == '*' && s[1] == '/')) {
+                if (*s == '\n') bol = 1;
+                s++;
+            }
+            if (*s) s += 2;
+            continue;
+        }
+        if ((s[0] == '/' && s[1] == '/') || (bol && *s == '#')) {
+            if (bol && strncmp(s, "#pragma cx_pack_state ", 22) == 0) {
+                int n = g->layout.count;
+                int value = atoi(s + 22);
+                if (n == 128 || (value != 0 && value != 1 && value != 2 &&
+                    value != 4 && value != 8 && value != 16)) {
+                    cg_refuse(g, "pragma-pack", "state-capacity-or-value"); return;
+                }
+                g->layout.pos[n] = s;
+                g->layout.value[n] = value;
+                g->layout.count = n + 1;
+            }
+            while (*s && *s != '\n') s++;
+            continue;
+        }
+        bol = 0;
+        if (*s == '"' || *s == '\'') {
+            char quote = *s++;
+            while (*s && *s != quote) { if (*s == '\\' && s[1]) s++; s++; }
+            if (*s) s++;
+        } else s++;
+    }
+    g->layout.end = s;
+}
+
+static int x64_pack_at(Cg *g) {
+    int hi = g->layout.count;
+    if (!hi || (uint64_t)g->p < (uint64_t)g->layout.pos[0] ||
+        (uint64_t)g->p >= (uint64_t)g->layout.end) return 0;
+    int lo = 0;
+    while (lo + 1 < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (g->p < g->layout.pos[mid]) hi = mid; else lo = mid;
+    }
+    return g->layout.value[lo];
 }
 
 static void skip_ws(Cg *g) {
@@ -948,11 +1012,11 @@ static int parse_const_expr(Cg *g, int min_prec, int64_t *out, int *fp_kind, uns
             if (!parse_const_expr(g, 0, &rhs, fp_kind, wide)) return 0;
             g->p = end;
         } else if (eat_kw(g, "sizeof")) {
-            if (g->enum_prescan || !parse_const_sizeof(g, &rhs)) return 0;
+            if (g->layout.enum_prescan || !parse_const_sizeof(g, &rhs)) return 0;
         } else if (eat_kw(g, "_Alignof")) {
-            if (g->enum_prescan || !parse_alignof(g, 1, &rhs)) return 0;
+            if (g->layout.enum_prescan || !parse_alignof(g, 1, &rhs)) return 0;
         } else if (eat_kw(g, "__alignof__") || eat_kw(g, "__alignof")) {
-            if (g->enum_prescan || !parse_alignof(g, 0, &rhs)) return 0;
+            if (g->layout.enum_prescan || !parse_alignof(g, 0, &rhs)) return 0;
         } else if (eat_ch(g, '(')) {
             const char *csv = g->p;
             char cname[64];
@@ -1801,7 +1865,7 @@ static int x64_read_field_name(Cg *g, char *name) {
 
 /* SysV bit-fields may share an aligned unit of their declared type. */
 static void x64_layout_bitfield(Cg *g, StructInfo *s, int *off, int *align,
-                                const char *name, uint32_t ty, int bytes, int array) {
+                                const char *name, uint32_t ty, int bytes, int array, int pack, int attr) {
     int64_t n = 0;
     int base = cx_ty_base(ty);
     int unit = bytes * 8;
@@ -1810,8 +1874,30 @@ static void x64_layout_bitfield(Cg *g, StructInfo *s, int *off, int *align,
         cg_refuse(g, "addr-path", "bitfield-declaration"); return;
     }
     long start = s->bit_end ? s->bit_end : (long)*off * 8;
-    long end_unit = (start / unit + 1) * unit;
-    if (n == 0 || start + n > end_unit) start = (start + unit - 1) / unit * unit;
+    int field_align = bytes > attr ? bytes : attr;
+    if (pack && field_align > pack) field_align = pack;
+    if (s->ms_layout) {
+        if (!n && !s->bit_unit_bytes) return;
+        if (!n || attr || s->bit_unit_bytes != bytes || start + n > (long)*off * 8) {
+            long aligned = ((long)*off + field_align - 1) & ~(field_align - 1);
+            if (aligned + (n ? bytes : 0) > 2147483647L) {
+                cg_refuse(g, "addr-path", "bitfield-layout"); return;
+            }
+            start = aligned * 8;
+            *off = (int)(aligned + (n ? bytes : 0));
+        }
+        s->bit_unit_bytes = n ? bytes : 0;
+        if (field_align > *align) *align = field_align;
+    } else if (n == 0) {
+        start = (start + unit - 1) / unit * unit;
+    } else {
+        if (attr) {
+            int boundary = attr * 8;
+            start = (start + boundary - 1) / boundary * boundary;
+        }
+        if (!pack && start + n > (start / unit + 1) * unit)
+            start = (start + unit - 1) / unit * unit;
+    }
     long end = start + n;
     if ((end + 7) / 8 > 2147483647L) { cg_refuse(g, "addr-path", "bitfield-layout"); return; }
     if (*name) {
@@ -1827,15 +1913,15 @@ static void x64_layout_bitfield(Cg *g, StructInfo *s, int *off, int *align,
         s->field_elem_size[i] = span;
         s->field_ty[i] = ty;
         s->field_sid[i] = -1;
-        if (bytes > *align) *align = bytes;
+        if (field_align > *align) *align = field_align;
     }
     s->bit_end = end;
-    *off = (int)((end + 7) / 8);
+    if (!s->ms_layout) *off = (int)((end + 7) / 8);
 }
 
 static void cx_struct_layout_add(Cg *g, StructInfo *st, int *cur_off, int *max_align,
                                  const char *fn, int fbt, int fptr, int fsid,
-                                 const int *dims, const char *fsv, int requested) {
+                                 const int *dims, const char *fsv, int requested, int pack) {
     int arr_n = dims[0], arr_dim2 = dims[1], arr_dim3 = dims[2];
     if (fsid >= 0) fptr += g->structs[fsid].td_ptr_depth;
     if (fptr > 7) { cg_refuse(g, "pointer-depth", "field"); return; }
@@ -1845,12 +1931,15 @@ static void cx_struct_layout_add(Cg *g, StructInfo *st, int *cur_off, int *max_a
             : cx_ty_make(6, 0, fptr, 0, fsid))
         : x64_decl_ty(g, fsv, fptr);
     if (eat_ch(g, ':')) {
-        if (requested) { cg_refuse(g, "alignas", "bit-field"); return; }
+        if (requested > 0) { cg_refuse(g, "alignas", "bit-field"); return; }
         if (x64_is_ld_ty(fty)) { cg_refuse(g, "aggregate-layout", "long-double-bitfield"); return; }
-        x64_layout_bitfield(g, st, cur_off, max_align, fn, fty, cx_ty_size(fty), arr_n);
+        int attr = -requested;
+        if (pack && attr > pack) attr = pack;
+        x64_layout_bitfield(g, st, cur_off, max_align, fn, fty, cx_ty_size(fty), arr_n, pack, attr);
         return;
     }
     st->bit_end = 0;
+    st->bit_unit_bytes = 0;
     int esz = 8, ealign = 8;
     if (!fptr) {
         if (fsid >= 0 && cx_ty_base(fty) == 6) {
@@ -1861,8 +1950,10 @@ static void cx_struct_layout_add(Cg *g, StructInfo *st, int *cur_off, int *max_a
             if (width > 0) { esz = width; ealign = width; }
         }
     }
-    if (requested && requested < ealign) { cg_refuse(g, "alignas", "weak-alignment"); return; }
-    if (requested > ealign) ealign = requested;
+    if (requested > 0 && requested < ealign) { cg_refuse(g, "alignas", "weak-alignment"); return; }
+    int requested_align = requested < 0 ? -requested : requested;
+    if (requested_align > ealign) ealign = requested_align;
+    if (pack && ealign > pack) ealign = pack;
     int d2 = arr_dim2 ? arr_dim2 : 1;
     int d3 = arr_dim3 ? arr_dim3 : 1;
     int is_flex = arr_n < 0;
@@ -2276,6 +2367,13 @@ static void x64_bitfield_extract(Cg *g, int shift, int width, int uns) {
 static void x64_load_member(Cg *g, X64Address *a, int object_width) {
     if (!a->bit_width) { x64_load_address(g, a->ty, object_width); return; }
     int span = x64_bitfield_span(a->bit_shift, a->bit_width);
+    if (span == 9) {
+        eb(g, 0x44); eb(g, 0x0f); eb(g, 0xb6); eb(g, 0x48); eb(g, 8); /* movzx r9d,[rax+8] */
+        eb(g, 0x48); eb(g, 0x8b); eb(g, 0x00);                         /* mov rax,[rax] */
+        eb(g, 0x4c); eb(g, 0x0f); eb(g, 0xac); eb(g, 0xc8); eb(g, (unsigned char)a->bit_shift);
+        x64_bitfield_extract(g, 0, a->bit_width, cx_ty_uns(a->ty));
+        return;
+    }
     if (span == 1 || span == 2 || span == 4 || span == 8) {
         x64_load_address(g, x64_scalar_ty(span, 1, 0, 0), span);
     } else {
@@ -2304,6 +2402,10 @@ static void x64_store_bitfield(Cg *g, int shift, int width, int uns) {
     if (shift) { eb(g, 0x49); eb(g, 0xc1); eb(g, 0xe1); eb(g, (unsigned char)shift); }
     int span = x64_bitfield_span(shift, width);
     for (int i = 0; i < span; i++) {
+        if (i == 8) {
+            eb(g, 0x49); eb(g, 0x89); eb(g, 0xc1); /* mov r9, rax */
+            eb(g, 0x49); eb(g, 0xc1); eb(g, 0xe9); eb(g, (unsigned char)(64 - shift));
+        }
         int mask = x64_bitfield_mask(shift, width, i);
         if (mask == 255) {
             eb(g, 0x44); eb(g, 0x88); eb(g, 0x49); eb(g, (unsigned char)i); /* mov [rcx+i], r9b */
@@ -2656,6 +2758,30 @@ static int x64_aligned_attribute(Cg *g) {
     return x64_alignment_value(g, value);
 }
 
+/* Aggregate attributes may appear as consecutive GNU groups. */
+static int x64_aggregate_attributes(Cg *g, int *ms) {
+    int align = 0;
+    for (;;) {
+        const char *start = g->p;
+        int n = x64_aligned_attribute(g);
+        if (g->err) return 0;
+        if (g->p != start) {
+            if (n > align) align = n;
+            continue;
+        }
+        if (eat_kw(g, "__attribute__") && eat_ch(g, '(') && eat_ch(g, '(')) {
+            int mode = eat_kw(g, "ms_struct") ? 1 : eat_kw(g, "gcc_struct") ? 2 : 0;
+            if (mode) {
+                if (!eat_ch(g, ')') || !eat_ch(g, ')')) return cg_refuse(g, "aggregate-layout", "mode-close");
+                *ms = mode == 1;
+                continue;
+            }
+        }
+        g->p = start;
+        return align;
+    }
+}
+
 static int x64_align_type_name(Cg *g) {
     const char *start = g->p;
     int width = 0, uns = 0, flt = 0, depth = 0;
@@ -2995,17 +3121,20 @@ static int x64_eat_aggregate(Cg *g) {
 
 static int x64_define_aggregate(Cg *g, int kind, const char *tag, int sid);
 
-static void x64_promote_fields(Cg *g, int sid, int child_id, int *size, int *align) {
+static void x64_promote_fields(Cg *g, int sid, int child_id, int *size, int *align, int pack) {
     StructInfo *st = &g->structs[sid];
     StructInfo *child = &g->structs[child_id];
     if (child->nfields > MAX_FIELDS - st->nfields) {
         cg_refuse(g, "aggregate-layout", "field-capacity"); return;
     }
-    int off = st->is_union ? 0 : (*size + child->align - 1) & ~(child->align - 1);
+    int child_align = child->align;
+    if (pack && child_align > pack) child_align = pack;
+    int off = st->is_union ? 0 : (*size + child_align - 1) & ~(child_align - 1);
     if (off + child->byte_size > *size) *size = off + child->byte_size;
     st->bit_end = 0;
+    st->bit_unit_bytes = 0;
     st->has_promoted_fields = 1;
-    if (child->align > *align) *align = child->align;
+    if (child_align > *align) *align = child_align;
     for (int i = 0; i < child->nfields; i++) {
         int j = st->nfields;
         if (find_field_idx(g, sid, child->fields[i]) >= 0) {
@@ -3030,7 +3159,7 @@ static void x64_promote_fields(Cg *g, int sid, int child_id, int *size, int *ali
 }
 
 /* Opening brace consumed. Reserve the type ID before parsing nested fields. */
-static int x64_define_aligned_aggregate(Cg *g, int kind, const char *tag, int sid, int requested) {
+static int x64_define_aligned_aggregate(Cg *g, int kind, const char *tag, int sid, int requested, int ms) {
     if (sid < 0 && tag && tag[0]) {
         int ex = -1;
         if (g->function_enums_p1) {
@@ -3057,9 +3186,12 @@ static int x64_define_aligned_aggregate(Cg *g, int kind, const char *tag, int si
     }
     st->is_union = kind == 2;
     st->incomplete = 0;
+    st->ms_layout = ms;
     int size = 0, align = requested > 0 ? requested : 1;
+    int pack = x64_pack_at(g);
     while (!eat_ch(g, '}')) {
         int field_align = x64_alignas(g);
+        int attr = x64_aligned_attribute(g);
         const char *start = g->p;
         int fbt;
         if (x64_eat_ld_type(g)) {
@@ -3067,6 +3199,8 @@ static int x64_define_aligned_aggregate(Cg *g, int kind, const char *tag, int si
             fbt = 1;
         } else fbt = eat_base_type(g);
         int after_type = x64_alignas(g);
+        int type_attr = x64_aligned_attribute(g);
+        if (type_attr > attr) attr = type_attr;
         if (after_type > field_align) field_align = after_type;
         if (g->err) return -1;
         int fsid = -1;
@@ -3077,7 +3211,8 @@ static int x64_define_aligned_aggregate(Cg *g, int kind, const char *tag, int si
                 fsid = x64_define_aggregate(g, fk, 0, -1);
                 if (g->err) return -1;
                 if (eat_ch(g, ';')) {
-                    x64_promote_fields(g, sid, fsid, &size, &align);
+                    if (field_align || attr) return cg_refuse(g, "alignas", "anonymous-member");
+                    x64_promote_fields(g, sid, fsid, &size, &align, pack);
                     if (g->err) return -1;
                     continue;
                 }
@@ -3103,17 +3238,23 @@ static int x64_define_aligned_aggregate(Cg *g, int kind, const char *tag, int si
             int n = eat_ch(g, '[') ? x64_field_extent(g) : 0;
             int d2 = n && eat_ch(g, '[') ? x64_field_extent(g) : 0;
             int d3 = d2 && eat_ch(g, '[') ? x64_field_extent(g) : 0;
+            int tail_attr = x64_aligned_attribute(g);
+            if (attr > tail_attr) tail_attr = attr;
+            if (field_align && tail_attr) return cg_refuse(g, "alignas", "mixed-field-alignment");
             if (g->err) return -1;
             if (st->nfields >= MAX_FIELDS) return cg_refuse(g, "aggregate-layout", "field-capacity");
             int dims[3];
             dims[0] = n; dims[1] = d2; dims[2] = d3;
-            cx_struct_layout_add(g, st, &size, &align, name, fbt, fptr, fsid, dims, start, field_align);
+            cx_struct_layout_add(g, st, &size, &align, name, fbt, fptr, fsid, dims, start,
+                                 field_align ? field_align : -tail_attr, pack);
             if (g->err) return -1;
             if (eat_ch(g, ';')) break;
             if (!eat_ch(g, ',')) return cg_refuse(g, "aggregate-layout", "field-separator");
         }
     }
-    int trailing_align = x64_aligned_attribute(g);
+    int resulting_ms = ms;
+    int trailing_align = x64_aggregate_attributes(g, &resulting_ms);
+    if (resulting_ms != ms) return cg_refuse(g, "aggregate-layout", "trailing-mode");
     if (g->err) return -1;
     if (trailing_align > align) align = trailing_align;
     cx_struct_layout_finish(st, size, align);
@@ -3121,7 +3262,7 @@ static int x64_define_aligned_aggregate(Cg *g, int kind, const char *tag, int si
 }
 
 static int x64_define_aggregate(Cg *g, int kind, const char *tag, int sid) {
-    return x64_define_aligned_aggregate(g, kind, tag, sid, 0);
+    return x64_define_aligned_aggregate(g, kind, tag, sid, 0, 0);
 }
 
 /* Scan syntax only; bracket expressions are emitted by x64_walk_address. */
@@ -3368,11 +3509,12 @@ static void x64_zero_local_bytes(Cg *g, int off, int bytes) {
 }
 
 static void x64_init_data_bits(unsigned char *dest, int shift, int width, uint64_t value) {
-    value <<= shift;
+    uint64_t low = value << shift;
     int span = x64_bitfield_span(shift, width);
     for (int i = 0; i < span; i++) {
         int mask = x64_bitfield_mask(shift, width, i);
-        dest[i] = (unsigned char)((dest[i] & ~mask) | ((value >> (i * 8)) & mask));
+        uint64_t bits = i == 8 ? value >> (64 - shift) : low >> (i * 8);
+        dest[i] = (unsigned char)((dest[i] & ~mask) | (bits & mask));
     }
 }
 
@@ -9999,15 +10141,16 @@ static void parse_stmt(Cg *g) {
         int requested = x64_alignas(g);
         if (g->err) return;
         int kind = x64_eat_aggregate(g);
-        int aggregate_align = kind ? x64_aligned_attribute(g) : 0;
+        int ms = 0;
+        int aggregate_align = kind ? x64_aggregate_attributes(g, &ms) : 0;
         int sid = -1;
         if (kind && eat_ch(g, '{')) {
-            sid = x64_define_aligned_aggregate(g, kind, 0, -1, aggregate_align);
+            sid = x64_define_aligned_aggregate(g, kind, 0, -1, aggregate_align, ms);
         } else {
             char tname[64];
             if (read_ident(g, tname) && find_local_idx(g, tname) < 0) {
                 if (kind && eat_ch(g, '{')) {
-                    sid = x64_define_aligned_aggregate(g, kind, tname, -1, aggregate_align);
+                    sid = x64_define_aligned_aggregate(g, kind, tname, -1, aggregate_align, ms);
                     if (!g->err && eat_ch(g, ';')) return;
                 } else {
                     skip_ws(g);
@@ -10497,7 +10640,8 @@ static void parse_func(Cg *g) {
         if (!kind) {
             g->p = st_sv;
         } else {
-        int aggregate_align = x64_aligned_attribute(g);
+        int ms = 0;
+        int aggregate_align = x64_aggregate_attributes(g, &ms);
         char tag[64];
         skip_ws(g);
         if (*g->p == '{') {
@@ -10509,7 +10653,7 @@ static void parse_func(Cg *g) {
             if (*g->p != '{') { g->p = st_sv; goto not_struct_def; }
         }
         if (!eat_ch(g, '{')) { return; }
-        int sid = x64_define_aligned_aggregate(g, kind, tag, -1, aggregate_align);
+        int sid = x64_define_aligned_aggregate(g, kind, tag, -1, aggregate_align, ms);
         if (g->err) return;
         StructInfo *st = &g->structs[sid];
         if (eat_ch(g, ';')) return;
@@ -10674,7 +10818,8 @@ static void parse_func(Cg *g) {
             return;
         }
         char tag[64];
-        int aggregate_align = x64_aligned_attribute(g);
+        int ms = 0;
+        int aggregate_align = x64_aggregate_attributes(g, &ms);
         tag[0] = 0;
         if (!eat_ch(g, '{')) {
             if (!read_ident(g, tag)) { g->err = 1; return; }
@@ -10695,7 +10840,7 @@ static void parse_func(Cg *g) {
                 return;
             }
         }
-        int sid = x64_define_aligned_aggregate(g, kind, tag[0] ? tag : 0, -1, aggregate_align);
+        int sid = x64_define_aligned_aggregate(g, kind, tag[0] ? tag : 0, -1, aggregate_align, ms);
         if (g->err) return;
         while (eat_kw(g, "__attribute__")) {
             if (eat_ch(g, '(')) {
@@ -11927,6 +12072,8 @@ int cx_compile_x86_64(const char *src, unsigned char *out_code, size_t cap, size
     g->p = src;
     g->last_push_rax_end = -1;
     g->os_kind = os_kind;
+    x64_scan_pack(g, src);
+    if (g->err) { free(g); return -1; }
     int need_exec_hlp = (strstr(src, "execvp") != 0 || strstr(src, "execlp") != 0 || strstr(src, "execv(") != 0 || strstr(src, "cx_runv_timeout") != 0);
     int need_fmt = cx_libc_need_snprintf(src) || need_exec_hlp;
     int need_file_core = cx_libc_need_file_core(src);
@@ -13113,7 +13260,7 @@ int cx_compile_x86_64(const char *src, unsigned char *out_code, size_t cap, size
 
     /* Pass 0: pre-scan top-level enum declarations so cross-module forward enum refs resolve */
     {
-        g->enum_prescan = 1;
+        g->layout.enum_prescan = 1;
         const char *sc = src;
         int bd = 0;
         while (*sc) {
@@ -13180,7 +13327,7 @@ int cx_compile_x86_64(const char *src, unsigned char *out_code, size_t cap, size
         }
         g->p = src;
         g->err = 0;
-        g->enum_prescan = 0;
+        g->layout.enum_prescan = 0;
     }
 
     while (!g->err) {
