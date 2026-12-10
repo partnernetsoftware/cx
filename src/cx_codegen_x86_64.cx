@@ -148,7 +148,21 @@ typedef struct {
 
 typedef struct {
     char name[64];
+    int priority[2]; /* constructor/destructor, with -1 for absent */
+    int offset;     /* definition, or -1 for declaration only */
+} FnLifecycle;
+
+typedef struct {
+    FnLifecycle entries[MAX_FUNCS];
+    int count;
+    int exit_trampoline;
+    int stdout_buffered;
+} FnLifecycleState;
+
+typedef struct {
+    char name[64];
     int param_mask;
+    int single_mask;
     int returns_f64;
     uint32_t ret_ty;
 } F64Sig;
@@ -194,6 +208,7 @@ typedef struct {
     int len;
     FnInfo funcs[MAX_FUNCS];
     int nfuncs;
+    FnLifecycleState lifecycle;
     F64Sig f64_sigs[MAX_FUNCS];
     int nf64_sigs;
     LocalInfo locals[MAX_LOCALS];
@@ -238,7 +253,7 @@ typedef struct {
     int has_computed_goto;
     LoopCtx loops[MAX_LOOPS];
     int nloops;
-    int last_is_dbl; /* 1 if last evaluated expression in rax is IEEE 754 double */
+    int last_is_dbl; /* Widened floating word in rax: 1=double, 2=float. */
     int last_is_uns; /* 1 if last evaluated expression in rax is unsigned integer */
     uint32_t last_ty; /* Unit B step (a): shared 32-bit CxTy result slot (write-only in step a) */
     int last_push_rax_end; /* code offset right after push rax (0x50), or -1 */
@@ -250,7 +265,6 @@ typedef struct {
     int nbounds;
     int in_unsafe;
     int stmt_stops; /* last statement has no fall-through */
-    int stdout_buffered;
     int err;
     int refuse_printed;
 } Cg;
@@ -281,6 +295,18 @@ const char *cx_libc_src_snprintf(void);
 int cx_libc_need_perror(const char *src);
 const char *cx_libc_src_perror_linux(void);
 const char *cx_libc_src_f64_runtime(void);
+const char *cx_libc_src_trig(void);
+const char *cx_libc_src_math(void);
+static const char *x64_math_names[] = {
+    "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh",
+    "exp", "fabs", "log", "log10", "pow", "sqrt", "round", "ceil", "floor"
+};
+
+static int x64_math_index(const char *name) {
+    for (int i = 0; i < 18; i++)
+        if (strcmp(name, x64_math_names[i]) == 0) return i;
+    return -1;
+}
 const char *cx_libc_src_snprintf_f64(void);
 int cx_libc_need_strtol(const char *src);
 int cx_libc_need_decimal(const char *src);
@@ -1800,7 +1826,8 @@ static int x64_eat_scalar_decl(Cg *g, int *width, int *uns, int *flt, int *depth
     char name[64];
     int sid = read_ident(g, name) ? find_struct(g, name) : -1;
     if (sid >= 0 && !g->structs[sid].td_target_sid_p1 && (g->structs[sid].td_ptr_depth ||
-        (g->structs[sid].td_is_flt && x64_scoped_type(g, name, 0) == sid))) {
+        (g->structs[sid].td_is_flt && (g->structs[sid].td_elem_sz == 8 ||
+            x64_scoped_type(g, name, 0) == sid)))) {
         StructInfo *alias = &g->structs[sid];
         *width = alias->td_elem_sz;
         *uns = alias->td_is_uns;
@@ -1824,7 +1851,12 @@ uint32_t cx_ty_addr(uint32_t t);
 
 static uint32_t x64_scalar_ty(int width, int uns, int flt, int ptr) {
     int base = width == 1 ? 1 : width == 2 ? 2 : width == 4 ? 3 : width == 8 ? (flt ? 5 : 4) : 0;
-    return cx_ty_make(base, uns, ptr, 0, 0);
+    return cx_ty_make(base, uns, ptr, 0, base == 5 && flt == 2 ? 2 : 0);
+}
+
+static int x64_fp_kind(uint32_t ty) {
+    if (cx_ty_ptr(ty) || cx_ty_base(ty) != 5) return 0;
+    return cx_ty_sid(ty) == 2 ? 2 : 1;
 }
 
 static uint32_t x64_decl_ty(Cg *g, const char *start, int ptr) {
@@ -2107,7 +2139,7 @@ static void x64_narrow_value(Cg *g, uint32_t ty, int width) {
 
 static void x64_set_value(Cg *g, uint32_t ty) {
     g->last_ty = ty;
-    g->last_is_dbl = !cx_ty_ptr(ty) && cx_ty_base(ty) == 5;
+    g->last_is_dbl = x64_fp_kind(ty);
 }
 
 /* Extended values travel as addresses of binary80 objects in rax.
@@ -2216,13 +2248,54 @@ static void x64_ld_to_integer(Cg *g, int unsigned64) {
     if (unsigned64) { eb(g, 0x48); eb(g, 0x09); eb(g, 0xc8); }
 }
 
-/* Aggregate float and double fields use the backend's binary64 object format. */
+/* Load rax/rcx into xmm0/xmm1. Object storage remains widened binary64. */
+static void x64_fp_operand(Cg *g, int kind, int single, int right) {
+    int modrm = right ? 0xc9 : 0xc0;
+    if (kind < 0) {
+        if (right) { eb(g, 0x48); eb(g, 0x89); eb(g, 0xc8); }
+        x64_ld_load(g, 1);
+        eb(g, 0x50);
+        eb(g, single ? 0xd9 : 0xdd); eb(g, 0x1c); eb(g, 0x24);
+        eb(g, single ? 0xf3 : 0xf2); eb(g, 0x0f); eb(g, 0x10);
+        eb(g, right ? 0x0c : 0x04); eb(g, 0x24); /* movss/movsd xmm,[rsp] */
+        eb(g, 0x58);
+    } else if (kind) {
+        eb(g, 0x66); eb(g, 0x48); eb(g, 0x0f); eb(g, 0x6e); eb(g, modrm);
+        if (single) { eb(g, 0xf2); eb(g, 0x0f); eb(g, 0x5a); eb(g, modrm); } /* cvtsd2ss */
+    } else {
+        eb(g, single ? 0xf3 : 0xf2); eb(g, 0x48); eb(g, 0x0f); eb(g, 0x2a); eb(g, modrm);
+    }
+}
+
+static int x64_fp_input(int fp, int uns, uint32_t ty) {
+    return fp ? fp : uns && cx_ty_size(ty) >= 8 ? -1 : 0;
+}
+
+static void x64_fp_result(Cg *g, int kind) {
+    if (kind == 2) { eb(g, 0xf3); eb(g, 0x0f); eb(g, 0x5a); eb(g, 0xc0); } /* cvtss2sd */
+    eb(g, 0x66); eb(g, 0x48); eb(g, 0x0f); eb(g, 0x7e); eb(g, 0xc0);
+    x64_set_value(g, x64_scalar_ty(8, 0, kind, 0));
+    g->last_is_uns = 0;
+}
+
 static void x64_convert_float_store(Cg *g, uint32_t ty) {
-    /* Untyped indirect calls already use the legacy bit-preserving store
-     * convention. Convert only when the source isn't that opaque result. */
-    if (!cx_ty_ptr(ty) && cx_ty_base(ty) == 5 && !g->last_is_dbl &&
-        cx_ty_base(g->last_ty) != 7)
-        x64_ld_to_double(g);
+    int kind = x64_fp_kind(ty);
+    if (!kind || cx_ty_base(g->last_ty) == 7) return; /* opaque indirect result */
+    int from = g->last_is_dbl;
+    if (x64_ld_value(g)) {
+        if (kind == 1) x64_ld_to_double(g);
+        else {
+            x64_ld_load(g, 3);
+            eb(g, 0x50); eb(g, 0xd9); eb(g, 0x1c); eb(g, 0x24);
+            eb(g, 0xf3); eb(g, 0x0f); eb(g, 0x10); eb(g, 0x04); eb(g, 0x24);
+            eb(g, 0x58);
+            x64_fp_result(g, 2);
+        }
+    } else if (!from || (kind == 2 && from != 2)) {
+        x64_fp_operand(g, x64_fp_input(from, g->last_is_uns, g->last_ty), kind == 2, 0);
+        x64_fp_result(g, kind);
+    }
+    x64_set_value(g, ty);
 }
 
 static void x64_ld_literal_bits(Cg *g, unsigned long m, unsigned long se) {
@@ -3612,22 +3685,21 @@ static char x64_path_assign_op(Cg *g) {
     return op;
 }
 
-/* Binary64 words in RAX and RCX, or signed integral operands to promote. */
+/* Round in the expression's precision before widening its representation. */
 static void x64_f64_arith(Cg *g, char op, int ld, int rd) {
-    if (ld) { eb(g, 0x66); eb(g, 0x48); eb(g, 0x0f); eb(g, 0x6e); eb(g, 0xc0); } /* movq xmm0, rax */
-    else { eb(g, 0xf2); eb(g, 0x48); eb(g, 0x0f); eb(g, 0x2a); eb(g, 0xc0); }    /* cvtsi2sd xmm0, rax */
-    if (rd) { eb(g, 0x66); eb(g, 0x48); eb(g, 0x0f); eb(g, 0x6e); eb(g, 0xc9); } /* movq xmm1, rcx */
-    else { eb(g, 0xf2); eb(g, 0x48); eb(g, 0x0f); eb(g, 0x2a); eb(g, 0xc9); }    /* cvtsi2sd xmm1, rcx */
-    eb(g, 0xf2); eb(g, 0x0f);
+    int single = ld != 1 && rd != 1;
+    x64_fp_operand(g, ld, single, 0);
+    x64_fp_operand(g, rd, single, 1);
+    eb(g, single ? 0xf3 : 0xf2); eb(g, 0x0f);
     eb(g, op == '+' ? 0x58 : op == '-' ? 0x5c : op == '*' ? 0x59 : 0x5e);
-    eb(g, 0xc1);                                                   /* xmm0 op xmm1 */
-    eb(g, 0x66); eb(g, 0x48); eb(g, 0x0f); eb(g, 0x7e); eb(g, 0xc0); /* movq rax, xmm0 */
+    eb(g, 0xc1);
+    x64_fp_result(g, single ? 2 : 1);
 }
 
 static void x64_store_address(Cg *g, X64Address *a, char op) {
     int width = x64_object_width(g, a->ty);
     int aggregate = !cx_ty_ptr(a->ty) && cx_ty_base(a->ty) == 6;
-    int f64 = !cx_ty_ptr(a->ty) && cx_ty_base(a->ty) == 5;
+    int f64 = x64_fp_kind(a->ty);
     if (f64 && op != '=' && op != '+' && op != '-' && op != '*' && op != '/') {
         cg_refuse(g, "E204", "float-compound-operator"); return;
     }
@@ -3658,7 +3730,8 @@ static void x64_store_address(Cg *g, X64Address *a, char op) {
     }
     g->p += op == '=' ? 1 : (op == '<' || op == '>' ? 3 : 2);
     eb(g, 0x50); /* save destination */
-    parse_expr(g);
+    if (f64 && op == '=') parse_expr_raw(g);
+    else parse_expr(g);
     if (g->err) return;
     if (a->bit_width && g->last_is_dbl) { cg_refuse(g, "addr-path", "bitfield-float-write"); return; }
     if (op != '=') {
@@ -3672,8 +3745,7 @@ static void x64_store_address(Cg *g, X64Address *a, char op) {
         eb(g, 0x4c); eb(g, 0x89); eb(g, 0xc0); /* rax = r8 */
         x64_load_member(g, a, width);
         if (f64) {
-            x64_f64_arith(g, op, 1, g->last_is_dbl);
-            g->last_is_uns = 0;
+            x64_f64_arith(g, op, f64, x64_fp_input(g->last_is_dbl, g->last_is_uns, g->last_ty));
         } else if (op == '+') { eb(g, 0x48); eb(g, 0x01); eb(g, 0xc8); }
         else if (op == '-') { eb(g, 0x48); eb(g, 0x29); eb(g, 0xc8); }
         else if (op == '*') { eb(g, 0x48); eb(g, 0x0f); eb(g, 0xaf); eb(g, 0xc1); }
@@ -3707,7 +3779,7 @@ static void x64_store_address(Cg *g, X64Address *a, char op) {
         x64_copy_object(g, width);
     } else {
         if (!cx_ty_ptr(g->last_ty) && cx_ty_base(g->last_ty) == 6) { g->err = 1; return; }
-        if (op == '=') x64_convert_float_store(g, a->ty);
+        if (f64) x64_convert_float_store(g, a->ty);
         x64_store_member(g, a, width);
         if (!a->bit_width) x64_narrow_value(g, a->ty, width);
     }
@@ -4109,10 +4181,11 @@ static void parse_primary(Cg *g) {
                 g->p = end + 1;
                 return;
             }
+            int kind = (*end == 'f' || *end == 'F') ? 2 : 1;
+            if (kind == 2) v = x64_widen_f32(v);
             g->p = end;
-            if (*end == 'f' || *end == 'F') v = x64_widen_f32(v);
-            x64_set_value(g, cx_ty_make(5, 0, 0, 0, 0));
-            if (g->in_unevaluated_expr && (*end == 'f' || *end == 'F'))
+            x64_set_value(g, x64_scalar_ty(8, 0, kind, 0));
+            if (g->in_unevaluated_expr && kind == 2)
                 g->last_ty = cx_ty_make(CX_X64_UNEVALUATED_F32, 0, 0, 0, 0);
             skip_float_suffix(g);
         } else if (g->p[0] == '0' && (g->p[1] == 'x' || g->p[1] == 'X')) {
@@ -4471,6 +4544,7 @@ static void parse_primary(Cg *g) {
                 }
                 g->p = fsv;
             }
+            int arg_f32 = 0;
             /* Function call: evaluate up to 12 args (SysV ABI: 0..5 in regs, 6..11 on stack) */
             if (strcmp(name, "printf") == 0 || strcmp(name, "sy_printf") == 0 ||
                 strcmp(name, "sy_eprintf") == 0 || strcmp(name, "fprintf") == 0 ||
@@ -4508,6 +4582,11 @@ static void parse_primary(Cg *g) {
                 }
             }
             int arg_f64 = 0, ret_f64 = 0;
+            int math = g->os_kind == 0 ? x64_math_index(name) : -1;
+            if (math >= 0 && find_local_idx(g, name) < 0) {
+                arg_f64 = strcmp(name, "pow") == 0 ? 3 : 1;
+                ret_f64 = 1;
+            }
             if (g->nf64_sigs && find_local_idx(g, name) < 0) {
                 const char *callee = name;
                 for (int i = 0; i < g->naliases; i++) {
@@ -4516,6 +4595,7 @@ static void parse_primary(Cg *g) {
                 for (int i = 0; i < g->nf64_sigs; i++) {
                     if (strcmp(g->f64_sigs[i].name, callee) == 0) {
                         arg_f64 = g->f64_sigs[i].param_mask;
+                        arg_f32 = g->f64_sigs[i].single_mask;
                         ret_f64 = g->f64_sigs[i].returns_f64;
                         break;
                     }
@@ -4544,11 +4624,9 @@ static void parse_primary(Cg *g) {
                     g->p = arg;
                     parse_expr_raw(g);
                     if (g->err) return;
-                    if (x64_ld_value(g) && nargs < 24) wide_args |= 1u << nargs;
-                    if (nargs < 24 && ((arg_f64 >> nargs) & 1) && !g->last_is_dbl && !x64_ld_value(g)) {
-                        eb(g, 0xf2); eb(g, 0x48); eb(g, 0x0f); eb(g, 0x2a); eb(g, 0xc0); /* cvtsi2sd xmm0, rax */
-                        eb(g, 0x66); eb(g, 0x48); eb(g, 0x0f); eb(g, 0x7e); eb(g, 0xc0); /* movq rax, xmm0 */
-                    }
+                    if (nargs < 24 && ((arg_f64 >> nargs) & 1))
+                        x64_convert_float_store(g, x64_scalar_ty(8, 0, ((arg_f32 >> nargs) & 1) ? 2 : 1, 0));
+                    else if (x64_ld_value(g) && nargs < 24) wide_args |= 1u << nargs;
                     else if (nargs < 24 && !((arg_f64 >> nargs) & 1) && g->last_is_dbl && cx_ty_base(g->last_ty) != 1) {
                         int is_known_fn = 0;
                         if (strcmp(name, "printf") != 0 && strcmp(name, "snprintf") != 0 &&
@@ -4630,16 +4708,27 @@ static void parse_primary(Cg *g) {
                     eb(g, 0x50);
                 }
             }
-            /* Builtin exit(code) -> SYS_exit (lnx=60, osx=0x2000001) */
-            if (g->os_kind != 2 && strcmp(name, "exit") == 0 && nargs == 1) {
-                if (g->stdout_buffered) {
+            /* ELF return from main and explicit exit share one finalizer. */
+            if (g->os_kind == 0 && nargs == 1) {
+                if (strcmp(name, "exit") == 0) {
+                    eb(g, 0xe9); e32(g, (uint32_t)(g->lifecycle.exit_trampoline - (g->len + 4)));
+                    return;
+                }
+                if (strcmp(name, "_Exit") == 0 || strcmp(name, "_exit") == 0) {
+                    eb(g, 0xb8); e32(g, 60);
+                    eb(g, 0x0f); eb(g, 0x05);
+                    return;
+                }
+            }
+            if (g->os_kind == 1 && strcmp(name, "exit") == 0 && nargs == 1) {
+                if (g->lifecycle.stdout_buffered) {
                     eb(g, 0x57);                        /* push rdi */
                     eb(g, 0x48); eb(g, 0x83); eb(g, 0xec); eb(g, 8); /* align stack */
                     eb(g, 0xe8); x64_add_fix(g, "__cx_stdout_flush"); e32(g, 0);
                     eb(g, 0x48); eb(g, 0x83); eb(g, 0xc4); eb(g, 8);
                     eb(g, 0x5f);                        /* pop rdi */
                 }
-                eb(g, 0x48); eb(g, 0xc7); eb(g, 0xc0); e32(g, g->os_kind == 1 ? 0x2000001u : 60u);
+                eb(g, 0x48); eb(g, 0xc7); eb(g, 0xc0); e32(g, 0x2000001u);
                 eb(g, 0x0f); eb(g, 0x05);                          /* syscall */
                 return;
             }
@@ -4777,7 +4866,7 @@ static void parse_primary(Cg *g) {
                 return;
             }
             /* Builtin putchar(c) -> write 1 byte from stack via SYS_write(1, rsp, 1) */
-            if (g->os_kind != 2 && !g->stdout_buffered && strcmp(name, "putchar") == 0 && nargs == 1) {
+            if (g->os_kind != 2 && !g->lifecycle.stdout_buffered && strcmp(name, "putchar") == 0 && nargs == 1) {
                 eb(g, 0x57);                           /* push rdi (low byte is c) */
                 eb(g, 0x48); eb(g, 0x89); eb(g, 0xe6); /* mov rsi, rsp */
                 eb(g, 0x48); eb(g, 0xc7); eb(g, 0xc2); e32(g, 1); /* mov rdx, 1 */
@@ -5309,7 +5398,7 @@ static void parse_primary(Cg *g) {
                 return;
             }
             /* Builtin puts(s) -> strlen(rdi) + SYS_write(1, s, len) + newline */
-            if (g->os_kind != 2 && !g->stdout_buffered && strcmp(name, "puts") == 0 && nargs == 1) {
+            if (g->os_kind != 2 && !g->lifecycle.stdout_buffered && strcmp(name, "puts") == 0 && nargs == 1) {
                 /* rsi = rdi (buf); rdx = 0; loop: cmp byte [rsi+rdx], 0; jz done; inc rdx; jmp loop */
                 eb(g, 0x48); eb(g, 0x89); eb(g, 0xfe);             /* mov rsi, rdi */
                 eb(g, 0x48); eb(g, 0x31); eb(g, 0xd2);             /* xor rdx, rdx */
@@ -6274,8 +6363,8 @@ static void parse_unary(Cg *g) {
                 int is_dbl = !ptrs && cx_ty_base(ty) == 5;
                 parse_unary(g);
                 if (x64_ld_value(g)) {
-                    if (is_dbl && flt != 2) x64_ld_to_double(g);
-                    else if (!ptrs && bt != 3 && !is_dbl) {
+                    if (is_dbl) x64_convert_float_store(g, ty);
+                    else if (!ptrs && bt != 3) {
                         x64_ld_to_integer(g, uns && width == 8);
                         x64_narrow_value(g, ty, width);
                         x64_set_value(g, ty);
@@ -6306,13 +6395,7 @@ static void parse_unary(Cg *g) {
                     g->last_is_dbl = 0;
                 }
                 if (!ptrs && bt != 3 && !is_dbl) x64_narrow_value(g, ty, width);
-                if (is_dbl) {
-                    if (!g->last_is_dbl) {
-                        /* cvtsi2sd xmm0, rax; movq rax, xmm0 (exact IEEE 754 double bit-pattern in rax) */
-                        eb(g, 0xf2); eb(g, 0x48); eb(g, 0x0f); eb(g, 0x2a); eb(g, 0xc0);
-                        eb(g, 0x66); eb(g, 0x48); eb(g, 0x0f); eb(g, 0x7e); eb(g, 0xc0);
-                    }
-                }
+                if (is_dbl) x64_convert_float_store(g, ty);
                 x64_set_value(g, ty);
                 g->last_is_uns = !ptrs && !is_dbl && uns;
                 return;
@@ -6826,9 +6909,7 @@ static void parse_mul(Cg *g) {
             continue;
         }
         if ((ld || rd) && op != '%') {
-            x64_f64_arith(g, op, ld, rd);
-            x64_set_value(g, cx_ty_make(5, 0, 0, 0, 0));
-            g->last_is_uns = 0;
+            x64_f64_arith(g, op, x64_fp_input(ld, lu, lhs), x64_fp_input(rd, ru, g->last_ty));
             continue;
         }
         int uns = ty ? cx_ty_uns(ty) : (lu || ru);
@@ -6872,6 +6953,7 @@ static void parse_add(Cg *g) {
         g->p++;
         int ld = g->last_is_dbl;
         uint32_t lty = g->last_ty;
+        int lu = g->last_is_uns;
         int lk = x64_ld_kind(g);
         x64_push_rax(g); /* push rax */
         g->last_is_dbl = 0;
@@ -6884,10 +6966,7 @@ static void parse_add(Cg *g) {
         x64_pop_r(g, 0x58); /* pop rax */
         if (lk == 3 || rk == 3) { x64_ld_arith(g, op, lk, rk); continue; }
         if (ld || rd) {
-            x64_f64_arith(g, op, ld, rd);
-            g->last_is_dbl = 1;
-            g->last_ty = cx_ty_make(5, 0, 0, 0, 0);
-            g->last_is_uns = 0;
+            x64_f64_arith(g, op, x64_fp_input(ld, lu, lty), x64_fp_input(rd, g->last_is_uns, rty));
         } else if (op == '+') {
             int lp = (cx_ty_ptr(lty) > 0);
             int rp = (cx_ty_ptr(rty) > 0);
@@ -6980,6 +7059,7 @@ static void parse_cmp(Cg *g) {
         else if (eat_ch(g, '>')) { setcc = 0x9f; fsetcc = 0x97; }     /* setg / seta */
         else break;
         int ld = g->last_is_dbl;
+        uint32_t lhs = g->last_ty;
         int lu = g->last_is_uns;
         int lk = x64_ld_kind(g);
         x64_push_rax(g); /* push rax */
@@ -6998,11 +7078,11 @@ static void parse_cmp(Cg *g) {
                 eb(g, 0xdf); eb(g, 0xe9); /* fucomip st, st(1) */
                 eb(g, 0xdd); eb(g, 0xd8); /* drop st(0), preserving flags */
             } else {
-            if (ld) { eb(g, 0x66); eb(g, 0x48); eb(g, 0x0f); eb(g, 0x6e); eb(g, 0xc0); }
-            else { eb(g, 0xf2); eb(g, 0x48); eb(g, 0x0f); eb(g, 0x2a); eb(g, 0xc0); }
-            if (rd) { eb(g, 0x66); eb(g, 0x48); eb(g, 0x0f); eb(g, 0x6e); eb(g, 0xc9); }
-            else { eb(g, 0xf2); eb(g, 0x48); eb(g, 0x0f); eb(g, 0x2a); eb(g, 0xc9); }
-            eb(g, 0x66); eb(g, 0x0f); eb(g, 0x2e); eb(g, 0xc1); /* ucomisd xmm0, xmm1 */
+                int single = ld != 1 && rd != 1;
+                x64_fp_operand(g, x64_fp_input(ld, lu, lhs), single, 0);
+                x64_fp_operand(g, x64_fp_input(rd, ru, g->last_ty), single, 1);
+                if (!single) eb(g, 0x66);
+                eb(g, 0x0f); eb(g, 0x2e); eb(g, 0xc1);
             }
             eb(g, 0x0f); eb(g, fsetcc); eb(g, 0xc0);
             /* UCOMISD sets PF on unordered. EQ/LT/LE must exclude it; NE includes it. */
@@ -7152,6 +7232,29 @@ static void parse_ternary(Cg *g) {
                 x64_ld_spill(g);
             }
             x64_set_value(g, cx_ty_make(8, 0, 0, 0, 0));
+        } else if (true_is_dbl || g->last_is_dbl) {
+            int false_fp = g->last_is_dbl;
+            int common = true_is_dbl == 1 || false_fp == 1 ? 1 : 2;
+            uint32_t ty = x64_scalar_ty(8, 0, common, 0);
+            if (!true_is_dbl) {
+                if (cx_ty_ptr(true_ty) || cx_ty_base(true_ty) >= 6) {
+                    cg_refuse(g, "float-conditional", "nonarithmetic operand"); return;
+                }
+                eb(g, 0xe9); int jmp_false_end = g->len; e32(g, 0);
+                patch32(g, jmp_end, g->len - (jmp_end + 4));
+                g->last_ty = true_ty;
+                g->last_is_dbl = 0;
+                g->last_is_uns = true_kind == 1;
+                x64_convert_float_store(g, ty);
+                jmp_end = jmp_false_end;
+            } else if (!false_fp) {
+                if (cx_ty_ptr(g->last_ty) || cx_ty_base(g->last_ty) >= 6) {
+                    cg_refuse(g, "float-conditional", "nonarithmetic operand"); return;
+                }
+                x64_convert_float_store(g, ty);
+            }
+            x64_set_value(g, ty);
+            g->last_is_uns = 0;
         } else if (!true_is_dbl && !g->last_is_dbl && !cx_ty_ptr(true_ty) && !cx_ty_ptr(g->last_ty)) {
             int tb = cx_ty_base(true_ty), fb = cx_ty_base(g->last_ty);
             if (tb >= 1 && tb <= 4 && fb >= 1 && fb <= 4) {
@@ -9102,8 +9205,12 @@ static void x64_init_local_array(Cg *g, int off, uint32_t ty, int width, int cou
             parse_expr_raw(g);
             if (!g->err) { x64_ld_load(g, x64_ld_kind(g)); x64_ld_store(g, pos); }
         } else {
-            parse_expr(g);
-            if (!g->err) emit_store_rbp_w(g, pos, width);
+            if (x64_fp_kind(ty)) parse_expr_raw(g);
+            else parse_expr(g);
+            if (!g->err) {
+                x64_convert_float_store(g, ty);
+                emit_store_rbp_w(g, pos, width);
+            }
         }
         if (g->err || !x64_local_init_next(g, braced, i + 1 < count)) return;
     }
@@ -9595,9 +9702,10 @@ static void parse_stmt(Cg *g) {
             g->p = rsv;
             uint32_t rty = g->nfuncs > 0 ? g->funcs[g->nfuncs - 1].ret_ty : 0;
             int ret_ld = cx_ty_base(rty) == 8 && !cx_ty_ptr(rty);
-            if (ret_ld) parse_expr_raw(g);
+            if (ret_ld || x64_fp_kind(rty)) parse_expr_raw(g);
             else parse_expr(g);
             if (g->err) return;
+            if (!ret_ld) x64_convert_float_store(g, rty);
             if (g->nfuncs > 0) {
                 if (!cx_ty_ptr(rty) && cx_ty_base(rty) == 1) {
                     if (cx_ty_uns(rty)) { eb(g, 0x48); eb(g, 0x0f); eb(g, 0xb6); eb(g, 0xc0); } /* movzx rax, al */
@@ -10306,7 +10414,7 @@ static void parse_stmt(Cg *g) {
                 if (is_u32_decl && is_ptr <= 1) g->locals[g->nlocals - 1].is_u32 = 1;
                 else if (is_i32_decl && is_ptr == 0 && !is_arr) g->locals[g->nlocals - 1].is_u32 = 2;
                 if (decl_uns && is_ptr == 0) g->locals[g->nlocals - 1].is_uns = 1;
-                if (is_dbl_decl && is_ptr == 0 && !is_arr) g->locals[g->nlocals - 1].is_dbl = 1;
+                if (is_dbl_decl && is_ptr == 0 && !is_arr) g->locals[g->nlocals - 1].is_dbl = decl_flt;
                 g->locals[g->nlocals - 1].f32_decl = decl_flt == 2;
                 if (is_ptr == 0 && !is_arr && !is_unsized_cstr && !is_dbl_decl) {
                     if (decl_sz == 1) g->locals[g->nlocals - 1].narrow_kind = decl_uns ? 1 : 2;
@@ -10314,7 +10422,7 @@ static void parse_stmt(Cg *g) {
                     else if (decl_sz == 4) g->locals[g->nlocals - 1].narrow_kind = decl_uns ? 5 : 6;
                 }
                 g->locals[g->nlocals - 1].access_ty = x64_scalar_ty(
-                    bt == 3 ? 0 : decl_sz, decl_uns, is_dbl_decl, is_unsized_cstr ? 1 : is_ptr);
+                    bt == 3 ? 0 : decl_sz, decl_uns, is_dbl_decl ? decl_flt : 0, is_unsized_cstr ? 1 : is_ptr);
                 g->locals[g->nlocals - 1].generic_qual =
                     x64_generic_decl_qual(g, tsave, base_end, ptr_start, name_start, alias_ptr) | typeof_qual;
                 if (eat_ch(g, '=')) {
@@ -10324,16 +10432,22 @@ static void parse_stmt(Cg *g) {
                         while (!eat_ch(g, '}')) {
                             if (eat_ch(g, '{')) {
                                 while (!eat_ch(g, '}')) {
-                                    parse_expr(g);
-                                    if (k < arr_elems)
+                                    if (is_dbl_decl && !is_ptr) parse_expr_raw(g);
+                                    else parse_expr(g);
+                                    if (k < arr_elems && !g->err) {
+                                        x64_convert_float_store(g, g->locals[g->nlocals - 1].access_ty);
                                         emit_store_rbp_w(g, off + k * elem_width, elem_width);
+                                    }
                                     k++;
                                     eat_ch(g, ',');
                                 }
                             } else {
-                                parse_expr(g);
-                                if (k < arr_elems)
+                                if (is_dbl_decl && !is_ptr) parse_expr_raw(g);
+                                else parse_expr(g);
+                                if (k < arr_elems && !g->err) {
+                                    x64_convert_float_store(g, g->locals[g->nlocals - 1].access_ty);
                                     emit_store_rbp_w(g, off + k * elem_width, elem_width);
+                                }
                                 k++;
                             }
                             eat_ch(g, ',');
@@ -10440,15 +10554,11 @@ static void parse_stmt(Cg *g) {
                         if (is_static_local) parse_expr(g);
                         else parse_expr_raw(g);
                         if (g->err) return;
-                        if (x64_ld_value(g)) {
-                            if (!is_dbl_decl || is_ptr || decl_flt == 2) { cg_refuse(g, "long-double-context", "initializer"); return; }
-                            x64_ld_to_double(g);
-                        }
-                        if (is_dbl_decl && is_ptr == 0 && !g->last_is_dbl && cx_ty_base(g->last_ty) != 7) {
-                            eb(g, 0xf2); eb(g, 0x48); eb(g, 0x0f); eb(g, 0x2a); eb(g, 0xc0); /* cvtsi2sd xmm0, rax */
-                            eb(g, 0x66); eb(g, 0x48); eb(g, 0x0f); eb(g, 0x7e); eb(g, 0xc0); /* movq rax, xmm0 */
-                            g->last_is_dbl = 1;
-                        } else if (!is_dbl_decl && is_ptr == 0 && g->last_is_dbl && cx_ty_base(g->last_ty) != 1) {
+                        if (is_dbl_decl && !is_ptr) {
+                            x64_convert_float_store(g, g->locals[g->nlocals - 1].access_ty);
+                        } else if (x64_ld_value(g)) {
+                            cg_refuse(g, "long-double-context", "initializer"); return;
+                        } else if (is_ptr == 0 && g->last_is_dbl && cx_ty_base(g->last_ty) != 1) {
                             eb(g, 0x66); eb(g, 0x48); eb(g, 0x0f); eb(g, 0x6e); eb(g, 0xc0); /* movq xmm0, rax */
                             eb(g, 0xf2); eb(g, 0x48); eb(g, 0x0f); eb(g, 0x2c); eb(g, 0xc0); /* cvttsd2si rax, xmm0 */
                             g->last_is_dbl = 0;
@@ -10941,18 +11051,76 @@ static int x64_typedef_shape(Cg *g, StructInfo *st, const StructInfo *base) {
     return 1;
 }
 
-static void parse_func(Cg *g) {
-    while (eat_kw(g, "__attribute__")) {
-        if (eat_ch(g, '(')) {
-            int pd = 1;
-            while (*g->p && pd > 0) { if (*g->p == '(') pd++; else if (*g->p == ')') pd--; g->p++; }
+static int x64_function_attributes(Cg *g, int *priority) {
+    while (eat_kw(g, "__attribute__") || eat_kw(g, "__attribute")) {
+        if (!eat_ch(g, '(') || !eat_ch(g, '('))
+            return cg_refuse(g, "function-attribute", "expected ((attribute))");
+        while (!eat_ch(g, ')')) {
+            if (eat_ch(g, ',')) continue;
+            char attr[64];
+            if (!read_ident(g, attr)) return cg_refuse(g, "function-attribute", "expected name");
+            int ctor = !strcmp(attr, "constructor") || !strcmp(attr, "__constructor__");
+            int dtor = !strcmp(attr, "destructor") || !strcmp(attr, "__destructor__");
+            if (ctor || dtor) {
+                int64_t value = 65535;
+                if (g->os_kind != 0) return cg_refuse(g, "function-lifecycle-target", attr);
+                if (eat_ch(g, '(') &&
+                    (!parse_const_int(g, &value) || !eat_ch(g, ')') || value < 0 || value > 65535))
+                    return cg_refuse(g, "function-lifecycle-priority", attr);
+                if (priority[dtor] >= 0 && priority[dtor] != value)
+                    return cg_refuse(g, "function-lifecycle-priority-conflict", attr);
+                priority[dtor] = (int)value;
+            } else if (eat_ch(g, '(')) {
+                int depth = 1;
+                while (*g->p && depth) {
+                    char c = *g->p++;
+                    if (c == '(') depth++;
+                    else if (c == ')') depth--;
+                }
+            }
         }
+        if (!eat_ch(g, ')')) return cg_refuse(g, "function-attribute", "expected closing )");
     }
+    return 1;
+}
+
+static int x64_record_lifecycle(Cg *g, const char *name, const int *priority, int declaration, int callable) {
+    int i;
+    for (i = 0; i < g->lifecycle.count; i++)
+        if (!strcmp(g->lifecycle.entries[i].name, name)) break;
+    if (i == g->lifecycle.count) {
+        if (priority[0] < 0 && priority[1] < 0) return 1;
+        if (i == MAX_FUNCS) return cg_refuse(g, "function-lifecycle-capacity", name);
+        strncpy(g->lifecycle.entries[i].name, name, 63);
+        g->lifecycle.entries[i].priority[0] = -1;
+        g->lifecycle.entries[i].priority[1] = -1;
+        g->lifecycle.entries[i].offset = -1;
+        g->lifecycle.count++;
+    }
+    if (!callable || !strcmp(name, "main")) return cg_refuse(g, "function-lifecycle-signature", name);
+    for (int kind = 0; kind <= 1; kind++) {
+        if (priority[kind] < 0) continue;
+        int prev = g->lifecycle.entries[i].priority[kind];
+        if (prev >= 0 && prev != priority[kind]) return cg_refuse(g, "function-lifecycle-priority-conflict", name);
+        g->lifecycle.entries[i].priority[kind] = priority[kind];
+    }
+    if (!declaration) g->lifecycle.entries[i].offset = g->len;
+    return 1;
+}
+
+static void parse_func(Cg *g) {
+    int lifecycle[2] = {-1, -1};
+    if (!x64_function_attributes(g, lifecycle)) return;
     /* Top-level enum { A [= N], B, ... }; */
     if (eat_kw(g, "extern")) {
+        if (!x64_function_attributes(g, lifecycle)) return;
         const char *esv = g->p;
-        while (*esv && *esv != ';' && *esv != '{') esv++;
-        if (*esv == ';') {
+        int attr = lifecycle[0] >= 0 || lifecycle[1] >= 0;
+        while (*esv && *esv != ';' && *esv != '{') {
+            if (*esv == '_' && !strncmp(esv, "__attribute", 11)) attr = 1;
+            esv++;
+        }
+        if (*esv == ';' && !attr) {
             x64_note_extern_array_bounds(g);
             g->p = esv + 1;
             return;
@@ -11221,6 +11389,7 @@ static void parse_func(Cg *g) {
         return;
     }
     eat_kw(g, "static");
+    if (!x64_function_attributes(g, lifecycle)) return;
     const char *gsv = g->p;
     {
         while (eat_kw(g, "const") || eat_kw(g, "volatile")) {}
@@ -11619,6 +11788,11 @@ static void parse_func(Cg *g) {
     int natural = gptr ? 8 : g_is_flt == 2 ? 4 : g_elem_sz;
     int object_align = x64_object_alignment(g, requested, natural);
     if (g->err) return;
+    if (!x64_function_attributes(g, lifecycle)) return;
+    if ((lifecycle[0] >= 0 || lifecycle[1] >= 0) && *g->p == '(') {
+        cg_refuse(g, "function-lifecycle-signature", "function pointer");
+        return;
+    }
     char name[64];
     if (ret_ld && (gptr || *g->p == '(')) {
         cg_refuse(g, "long-double-context", "non-function-declarator"); return;
@@ -11680,6 +11854,10 @@ static void parse_func(Cg *g) {
     if (!read_ident(g, name)) { g->err = 1; return; }
     uint32_t generic_qual = x64_generic_decl_qual(g, type_start, base_end, ptr_start,
                                                 g->p - strlen(name), alias_ptr);
+    if (lifecycle[0] >= 0 || lifecycle[1] >= 0) {
+        skip_ws(g);
+        if (*g->p != '(') { cg_refuse(g, "function-lifecycle-signature", name); return; }
+    }
     if (ret_ld) {
         skip_ws(g);
         if (*g->p != '(') {
@@ -11729,10 +11907,10 @@ static void parse_func(Cg *g) {
         g->globals[gidx_new].name[63] = 0;
         g->globals[gidx_new].data_off = arr_off;
         g->globals[gidx_new].elem_size = esz;
-        g->globals[gidx_new].access_ty = x64_scalar_ty(gbt == 3 ? 0 : g_elem_sz, g_is_uns, gbt != 2 && g_is_flt, gptr);
+        g->globals[gidx_new].access_ty = x64_scalar_ty(gbt == 3 ? 0 : g_elem_sz, g_is_uns, gbt != 2 ? g_is_flt : 0, gptr);
         g->globals[gidx_new].dim2 = dim2;
         g->globals[gidx_new].dim3 = dim3;
-        g->globals[gidx_new].value_is_f64 = g_is_flt && !gptr;
+        g->globals[gidx_new].value_is_f64 = gptr ? 0 : g_is_flt;
         g->globals[gidx_new].f32_decl = g_is_flt == 2;
         g->globals[gidx_new].object_align = object_align;
         int count = 0;
@@ -11923,7 +12101,7 @@ static void parse_func(Cg *g) {
             g->globals[g->nglobals].data_off = aoff;
             g->globals[g->nglobals].elem_size = has_br ? decl_width : 0;
             if (has_br || decl_ptr)
-                g->globals[g->nglobals].access_ty = x64_scalar_ty(gbt == 3 ? 0 : g_elem_sz, g_is_uns, gbt != 2 && g_is_flt, decl_ptr);
+                g->globals[g->nglobals].access_ty = x64_scalar_ty(gbt == 3 ? 0 : g_elem_sz, g_is_uns, gbt != 2 ? g_is_flt : 0, decl_ptr);
             g->globals[g->nglobals].byte_size = tot;
             g->globals[g->nglobals].dim2 = d2;
             g->globals[g->nglobals].struct_id_p1 = 0;
@@ -11969,7 +12147,7 @@ static void parse_func(Cg *g) {
                 g->globals[g->nglobals].name[63] = 0;
                 g->globals[g->nglobals].data_off = aoff;
                 g->globals[g->nglobals].elem_size = esz;
-                g->globals[g->nglobals].access_ty = x64_scalar_ty(gbt == 3 ? 0 : g_elem_sz, g_is_uns, gbt != 2 && g_is_flt, gptr);
+                g->globals[g->nglobals].access_ty = x64_scalar_ty(gbt == 3 ? 0 : g_elem_sz, g_is_uns, gbt != 2 ? g_is_flt : 0, gptr);
                 g->globals[g->nglobals].byte_size = tot;
                 g->globals[g->nglobals].dim2 = d2;
                 g->globals[g->nglobals].struct_id_p1 = 0;
@@ -12040,9 +12218,9 @@ static void parse_func(Cg *g) {
                     g->globals[g->nglobals - 1].ptr_elem_size = pesz;
                     g->globals[g->nglobals - 1].ptr_is_uns = (gptr == 1) ? g_is_uns : 0;
                     g->globals[g->nglobals - 1].ptr_is_flt = (gptr == 1) ? g_is_flt : 0;
-                    g->globals[g->nglobals - 1].value_is_f64 = g_is_flt && !gptr;
+                    g->globals[g->nglobals - 1].value_is_f64 = gptr ? 0 : g_is_flt;
                     g->globals[g->nglobals - 1].f32_decl = g_is_flt == 2;
-                    g->globals[g->nglobals - 1].access_ty = x64_scalar_ty(gbt == 3 ? 0 : g_elem_sz, g_is_uns, gbt != 2 && g_is_flt, gptr);
+                    g->globals[g->nglobals - 1].access_ty = x64_scalar_ty(gbt == 3 ? 0 : g_elem_sz, g_is_uns, gbt != 2 ? g_is_flt : 0, gptr);
                     g->globals[g->nglobals - 1].generic_qual = generic_qual;
                 }
             }
@@ -12067,6 +12245,7 @@ static void parse_func(Cg *g) {
     g->has_computed_goto = 0;
     int nparams = 0;
     int param_f64 = 0;
+    int param_f32 = 0;
     int is_va_fn = 0;
     int is_va_list_fn = 0;
     const char *params = g->p;
@@ -12187,7 +12366,8 @@ static void parse_func(Cg *g) {
                 add_local_slots_ex(g, pname, 1, psid);
                 g->locals[g->nlocals - 1].f32_decl = p_flt == 2;
                 if (p_flt && !p_ptr && nparams < 24) {
-                    g->locals[g->nlocals - 1].is_dbl = 1;
+                    g->locals[g->nlocals - 1].is_dbl = p_flt;
+                    if (p_flt == 2) param_f32 |= 1 << nparams;
                     param_f64 |= 1 << nparams;
                 }
                 g->locals[g->nlocals - 1].dim2 = pdim2;
@@ -12224,11 +12404,11 @@ static void parse_func(Cg *g) {
         }
     }
     if (nparams > 24) { g->err = 1; return; }
-    int ret_f64 = g_is_flt && gptr == 0;
+    int ret_f64 = gptr ? 0 : g_is_flt;
     uint32_t fn_ret_ty = ret_ld ? cx_ty_make(8, 0, 0, 0, 0)
         : fn_ret_sid >= 0 && g->structs[fn_ret_sid].byte_size > 0
             ? cx_ty_make(6, 0, gptr, 0, fn_ret_sid)
-            : x64_scalar_ty(gbt == 3 ? 0 : g_elem_sz, g_is_uns, gbt != 2 && g_is_flt, gptr);
+            : x64_scalar_ty(gbt == 3 ? 0 : g_elem_sz, g_is_uns, gbt != 2 ? g_is_flt : 0, gptr);
     if (ret_f64 || ret_ld || param_f64 || cx_ty_ptr(fn_ret_ty)) {
         int i;
         for (i = 0; i < g->nf64_sigs; i++) if (strcmp(g->f64_sigs[i].name, name) == 0) break;
@@ -12239,10 +12419,15 @@ static void parse_func(Cg *g) {
             g->nf64_sigs++;
         }
         g->f64_sigs[i].param_mask = param_f64;
+        g->f64_sigs[i].single_mask = param_f32;
         g->f64_sigs[i].returns_f64 = ret_f64;
         g->f64_sigs[i].ret_ty = fn_ret_ty;
     }
-    if (eat_ch(g, ';')) return; /* forward declaration */
+    if (!x64_function_attributes(g, lifecycle)) return;
+    int declaration = eat_ch(g, ';');
+    if (!x64_record_lifecycle(g, name, lifecycle, declaration,
+                             gbt == 3 && !gptr && !ret_ld && nparams == 0 && !is_va_fn)) return;
+    if (declaration) return;
 
     if (g->nfuncs >= MAX_FUNCS) { g->err = 1; return; }
     strncpy(g->funcs[g->nfuncs].name, name, 63);
@@ -12482,6 +12667,65 @@ static int x64_emit_fprintf_indirect(Cg *g) {
     return !g->err;
 }
 
+static void x64_call_offset(Cg *g, int offset) {
+    eb(g, 0xe8); e32(g, (uint32_t)(offset - (g->len + 4)));
+}
+
+static int x64_lifecycle_count(Cg *g, int kind) {
+    int n = 0;
+    for (int i = 0; i < g->lifecycle.count; i++)
+        if (g->lifecycle.entries[i].offset >= 0 && g->lifecycle.entries[i].priority[kind] >= 0) n++;
+    return n;
+}
+
+/* Constructors ascend by priority and definition order; destructors reverse both. */
+static void x64_emit_lifecycle(Cg *g, int kind, int count) {
+    long prev = -1;
+    for (int n = 0; n < count; n++) {
+        long next = 0x7fffffffffffffffL;
+        int off = 0;
+        for (int i = 0; i < g->lifecycle.count; i++) {
+            int priority = g->lifecycle.entries[i].priority[kind], pos = g->lifecycle.entries[i].offset;
+            if (priority < 0 || pos < 0) continue;
+            long key = ((long)priority << 32) | pos;
+            if (kind) key = 0x1000000000000L - key;
+            if (key > prev && key < next) { next = key; off = pos; }
+        }
+        x64_call_offset(g, off);
+        prev = next;
+    }
+}
+
+static void x64_emit_elf_exit(Cg *g) {
+    int count = x64_lifecycle_count(g, 1);
+    int jump = g->lifecycle.exit_trampoline;
+    patch32(g, jump + 1, g->len - (jump + 5));
+    if (count || g->lifecycle.stdout_buffered) {
+        eb(g, 0x48); eb(g, 0x83); eb(g, 0xe4); eb(g, 0xf0); /* align stack */
+        eb(g, 0x57); /* save exit status */
+        eb(g, 0x48); eb(g, 0x83); eb(g, 0xec); eb(g, 8);
+        x64_emit_lifecycle(g, 1, count);
+        if (g->lifecycle.stdout_buffered) {
+            eb(g, 0xe8); x64_add_fix(g, "__cx_stdout_flush"); e32(g, 0);
+        }
+        eb(g, 0x48); eb(g, 0x83); eb(g, 0xc4); eb(g, 8);
+        eb(g, 0x5f);
+    }
+    eb(g, 0xb8); e32(g, 60);
+    eb(g, 0x0f); eb(g, 0x05);
+}
+
+static int x64_emit_elf_init(Cg *g, int main_off) {
+    int count = x64_lifecycle_count(g, 0);
+    if (!count) return main_off;
+    int off = g->len;
+    eb(g, 0x57); eb(g, 0x56); eb(g, 0x52); /* save argc, argv and envp, align stack */
+    x64_emit_lifecycle(g, 0, count);
+    eb(g, 0x5a); eb(g, 0x5e); eb(g, 0x5f);
+    eb(g, 0xe9); e32(g, (uint32_t)(main_off - (g->len + 4)));
+    return off;
+}
+
 int cx_compile_x86_64(const char *src, unsigned char *out_code, size_t cap, size_t *out_len, int os_kind) {
     Cg *g = (Cg *)calloc(1, sizeof(Cg));
     if (!g) return -1;
@@ -12493,7 +12737,7 @@ int cx_compile_x86_64(const char *src, unsigned char *out_code, size_t cap, size
     int need_exec_hlp = (strstr(src, "execvp") != 0 || strstr(src, "execlp") != 0 || strstr(src, "execv(") != 0 || strstr(src, "cx_runv_timeout") != 0);
     int need_fmt = cx_libc_need_snprintf(src) || need_exec_hlp;
     int need_file_core = cx_libc_need_file_core(src);
-    g->stdout_buffered = os_kind == 0 && (need_fmt || need_file_core || cx_libc_need_stdout(src));
+    g->lifecycle.stdout_buffered = os_kind == 0 && (need_fmt || need_file_core || cx_libc_need_stdout(src));
     g->fmt_slots = os_kind == 0 && need_fmt;
     if (os_kind == 2) cx_pe64_set_imports(0, 0, 0, 0);
 
@@ -12829,16 +13073,9 @@ int cx_compile_x86_64(const char *src, unsigned char *out_code, size_t cap, size
         eb(g, 0x48); eb(g, 0x83); eb(g, 0xe4); eb(g, 0xf0); /* and rsp, -16 */
         eb(g, 0xe8); /* call main */
         main_call_pos = g->len; e32(g, 0);
-        if (g->stdout_buffered) {
-            eb(g, 0x50);                    /* preserve main's return value */
-            eb(g, 0x48); eb(g, 0x83); eb(g, 0xec); eb(g, 8); /* align stack */
-            eb(g, 0xe8); x64_add_fix(g, "__cx_stdout_flush"); e32(g, 0);
-            eb(g, 0x48); eb(g, 0x83); eb(g, 0xc4); eb(g, 8);
-            eb(g, 0x58);
-        }
         eb(g, 0x89); eb(g, 0xc7);             /* mov edi, eax */
-        eb(g, 0xb8); e32(g, 60);              /* mov eax, 60 (SYS_exit) */
-        eb(g, 0x0f); eb(g, 0x05);             /* syscall */
+        g->lifecycle.exit_trampoline = g->len;
+        eb(g, 0xe9); e32(g, 0);
     }
 
     if (g->os_kind == 0) {
@@ -13004,13 +13241,13 @@ int cx_compile_x86_64(const char *src, unsigned char *out_code, size_t cap, size
         while (!g->err) { skip_ws(g); if (!*g->p) break; parse_func(g); }
         g->p = src;
     }
-    if (g->stdout_buffered) {
+    if (g->lifecycle.stdout_buffered) {
         g->p = cx_libc_src_stdout_linux();
         while (!g->err) { skip_ws(g); if (!*g->p) break; parse_func(g); }
         g->p = src;
     }
     if (need_file_core) {
-        g->p = g->stdout_buffered ? cx_libc_src_file_core_buffered() : cx_libc_src_file_core();
+        g->p = g->lifecycle.stdout_buffered ? cx_libc_src_file_core_buffered() : cx_libc_src_file_core();
         while (!g->err) { skip_ws(g); if (!*g->p) break; parse_func(g); }
         g->p = src;
     }
@@ -13229,7 +13466,7 @@ int cx_compile_x86_64(const char *src, unsigned char *out_code, size_t cap, size
 
     int need_fflush = strstr(src, "fflush") != 0;
     if (need_fflush || strstr(src, "atol") != 0) {
-        if (!g->stdout_buffered && need_fflush) {
+        if (!g->lifecycle.stdout_buffered && need_fflush) {
             g->p = "static int fflush(void *f) { (void)f; return 0; }\n";
             parse_func(g);
         }
@@ -13326,7 +13563,7 @@ int cx_compile_x86_64(const char *src, unsigned char *out_code, size_t cap, size
             if (!*g->p) break;
             parse_func(g);
         }
-        if (!g->stdout_buffered) {
+        if (!g->lifecycle.stdout_buffered) {
             g->p = "static long __cx_stdio_write(int fd, const void *p, size_t n) { write(fd, p, n); return (long)n; }\n";
             parse_func(g);
         }
@@ -13751,6 +13988,50 @@ int cx_compile_x86_64(const char *src, unsigned char *out_code, size_t cap, size
         if (!*g->p) break;
         parse_func(g);
     }
+    if (!g->err && g->os_kind == 0) {
+        unsigned need = 0;
+        for (int k = 0; k < g->nfixups; k++) {
+            const char *sym = g->fixups[k].target;
+            int index = x64_math_index(sym);
+            if (index < 0) continue;
+            unsigned flag = 1u << index;
+            if (need & flag) continue;
+            int defined = 0;
+            for (int f = 0; f < g->nfuncs; f++) {
+                if (!strcmp(sym, g->funcs[f].name)) { defined = 1; break; }
+            }
+            if (!defined) need |= flag;
+        }
+        if (need) {
+            g->p = cx_libc_src_trig();
+            while (!g->err) {
+                skip_ws(g);
+                if (!*g->p) break;
+                parse_func(g);
+            }
+            if (need & ~3u) {
+                g->p = cx_libc_src_math();
+                while (!g->err) {
+                    skip_ws(g);
+                    if (!*g->p) break;
+                    parse_func(g);
+                }
+            }
+            for (int i = 0; i < 18 && !g->err; i++) {
+                if (!(need & (1u << i))) continue;
+                const char *name = x64_math_names[i];
+                char def[128];
+                if (i < 2)
+                    snprintf(def, sizeof def, "double %s(double x) { return cx_trig_eval(x, %d); }", name, i);
+                else if (strcmp(name, "pow") == 0)
+                    snprintf(def, sizeof def, "double pow(double x, double y) { return cxm_pow(x, y); }");
+                else
+                    snprintf(def, sizeof def, "double %s(double x) { return cxm_%s(x); }", name, name);
+                g->p = def;
+                parse_func(g);
+            }
+        }
+    }
     if (g->err) {
         char ctx[96]; int ci = 0;
         const char *st = g->p;
@@ -13902,8 +14183,6 @@ int cx_compile_x86_64(const char *src, unsigned char *out_code, size_t cap, size
             }
         }
     }
-    if (g->os_kind != 2) x64_align_data_base(g);
-
     /* Resolve main and all function calls */
     int main_off = -1;
     for (i = 0; i < g->nfuncs; i++) {
@@ -13914,6 +14193,11 @@ int cx_compile_x86_64(const char *src, unsigned char *out_code, size_t cap, size
                 g->nfuncs, g->nfixups, g->nglobals, g->nstructs);
         return -1;
     }
+    if (g->os_kind == 0) {
+        main_off = x64_emit_elf_init(g, main_off);
+        x64_emit_elf_exit(g);
+    }
+    if (g->os_kind != 2) x64_align_data_base(g);
     patch32(g, main_call_pos, main_off - (main_call_pos + 4));
 
     int unresolved = 0;
