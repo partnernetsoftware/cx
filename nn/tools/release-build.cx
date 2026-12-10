@@ -1,0 +1,2195 @@
+/* Release chain for one slice at a time.
+   sh ./unisacc.com tools/release-build.cx -- [--rev REV] p3 ROOT SRC_PKG OUT_PKG
+   sh ./unisacc.com tools/release-build.cx -- [--rev REV] slice ROOT PKG OUT [--target TARGET]
+   sh ./unisacc.com tools/release-build.cx -- release-models BOOTSTRAP_PKG OUTPUT
+
+   In a P4 model row, M stored_bytes raw_bytes codec crc32, codec 0 stores
+   the binary network verbatim and requires equal positive lengths. Codec 1
+   is DEFLATE. Both paths validate the raw CRC before decoding the network.
+   release-models runs after bootstrap so earlier readers can build the slices.
+
+   p3 writes P 4 by default (every \0hdr/ header deflated, 2.04MB -> 1.44MB,
+   46.33s vs 46.98s); --no-compress-resources writes the input's version
+   unchanged (P3, raw F rows) for the fixed-P3 consumers in tests/batches.tsv.
+   --no-compress-flat keeps cx-flat.h raw while the rest still compresses.
+   Resumable p3: add --phase PHASE --run ABS_RUN. Invoke each phase under
+   tools/bound 55: guard-init once, guard-0 through guard-39 (all observation
+   keys of each model), opguard-prep, opguard-x86_64, opguard-arm64, models,
+   resources, assemble. Each opguard-<ISA> phase runs the kernel base check for
+   that one ISA and seals its verdict (need_base, the ISA and the digest of the
+   packaged kernel base it compared) under the binding; models refuses unless
+   both seals exist and equal what it recomputes from the same nets and package.
+   opguard-prep seals nothing: it checks that the route refuses an existing
+   output and thereby has the constructor translate the route tool ahead of the
+   per-ISA phases. Keep all other arguments identical. ROOT/nets are canonical absolute read-only inputs. OUT must be a
+   regular file directly in RUN; checker, proofs and opguard outputs stay there.
+   Original context records are never rewritten after copying material.
+   Every phase rechecks current source SID and SHA256 of the actual tool,
+   checker, source package, routes, all tables/nets and headers. Proofs bind
+   artifact bytes, canonical RUN and an exclusive epoch: changed source/tools
+   require a new run, never an old PASS. A failed shard can be retried. Assemble
+   retains ordinary full decoding and exact cx-flat.h assertions. These flags
+   are p3-only; slice option semantics are unchanged.
+
+   REV defaults to HEAD. Sources and include/ come from `git archive` of that
+   commit (out/release-snap-<sha10>/, reused when the marker matches), not from
+   the shared worktree. The installed ROOT/unisacc.com is copied in as the
+   generation-1 constructor. The receipt records the full rev.
+
+   p3 keeps the model bytes of SRC_PKG and replaces every \0hdr/ resource with
+   the files under the snapshot's include/ (seed/pack.c mount order). The
+   resource \0hdr/cx-flat.h must then match that include/cx-flat.h byte for
+   byte. Models are not rebuilt and package-refresh is not called.
+
+   slice has two routes. whole-o (osx, win) runs one child under an internal
+   60s watchdog; Mac/Win native phasing lives in tools/whole-front.cx since
+   0.0.49 (the old --whole-phase A|B route was removed in 0.0.50 D).
+   objects (lnx) retains the entry-build route and receipt.
+   This does not install and does not wrap. */
+#pragma unisa use runtime.package_decode
+#pragma unisa use cxlib.chainfacts
+#pragma unisa use runtime.package_lifetime
+#pragma unisa use cxlib.packagefooter
+#pragma unisa use runtime.model_number
+#pragma unisa use compiler.bindstage
+#pragma unisa use compiler.streamname
+#pragma unisa use mem.heap
+#pragma unisa use mem.bytes
+#pragma unisa use sys.fs
+#pragma unisa use sys.posix
+#pragma unisa use sys.proc
+#pragma unisa use sys.env
+#pragma unisa use sys.io
+#pragma unisa use sys.sig
+#pragma unisa use sys.time
+#pragma unisa use sysx.poll
+#pragma unisa use text.text
+#pragma unisa use text.deflate
+#pragma unisa use runtime.codec
+#pragma unisa use cxlib.netwire
+#pragma unisa use cxlib.productpkg
+#pragma unisa use cxlib.procrun
+#pragma unisa use cxlib.limits
+#pragma unisa use cxlib.chainroot
+#pragma cx use cxlib.chainsnaplock
+#pragma unisa use cxlib.envcompat
+
+#define RB_FILES 128
+#define RB_REL 192
+#define RB_FULL 512
+/* objects route whole-run hang ceiling (ms). entry-build already bounds each
+   child (compile 55, link 45, plan 50); this is only the outer "the whole
+   entry-build never finishes" guard, not a per-job limit. */
+#define RB_OBJ_DEADLINE_MS rb_lim_ms("rb.objects")
+/* Complete 45-root whole-o job: at most 60s, including child output capture.
+   The dispatcher owns this watchdog and kills/reaps the child's process group
+   before removing a partial image. Test overrides can only shorten the cap. */
+#define RB_WHOLE_DEADLINE_MS rb_lim_ms("rb.whole")
+/* Every time bound comes from build/limits.tsv via cxlib.limits; an unknown id refuses. */
+static long rb_lim_ms(const char *id) {
+    double v = lm_get(id, 0);
+    if (v < 0) { sy_eprintf("release-build: unknown limit id %s\n", id); sy_exit(2); }
+    return (long)(v * 1000.0);
+}
+static const char *rb_child_s(void) {
+    static char b[16];
+    if (!b[0]) cx_fmt(b, sizeof b, "%ld", rb_lim_ms("rb.child") / 1000);
+    return b;
+}
+
+/* The whole-o ceiling is overridable only so a test can shrink it and watch the
+   timeout path actually fire; a production run never sets it. */
+static long rb_whole_deadline(void) {
+    const char *v = sy_env("UNISACC_RB_WHOLE_MS");
+    long ms = 0;
+    const char *p;
+    if (!v || !v[0]) return RB_WHOLE_DEADLINE_MS;
+    for (p = v; *p >= '0' && *p <= '9'; p++) ms = ms * 10 + (*p - '0');
+    if (*p || ms < 1 || ms > RB_WHOLE_DEADLINE_MS) return RB_WHOLE_DEADLINE_MS;
+    return ms;
+}
+
+typedef struct { unsigned char *p; long n, cap; } RbBuf;
+typedef struct { char rel[RB_REL]; char full[RB_FULL]; } RbFile;
+
+static RbFile rb_files[RB_FILES];
+static int rb_nfiles;
+
+static void rb_die(const char *s) {
+    sy_eprintf("release-build: %s\n", s);
+    sy_exit(1);
+}
+
+static void *rb_alloc(void *p, size_t n) { return mm_grow(p, (long)n); }
+static void rb_drop(void *p) { mm_free(p); }
+
+static void rb_put(RbBuf *b, const void *s, long n) {
+    long c;
+    unsigned char *g;
+    if (n < 0 || (n > 0 && !s)) rb_die("put");
+    if (n == 0) return;
+    if (b->n > 2147483647L - n) rb_die("put");
+    c = b->cap;
+    while (c < b->n + n) {
+        if (c > 1073741823L) rb_die("put");
+        c = c ? c * 2 : 4096;
+    }
+    if (c != b->cap) {
+        g = (unsigned char *)mm_grow(b->p, c);
+        if (!g) rb_die("out of memory");
+        b->p = g;
+        b->cap = c;
+    }
+    if (mm_copy(b->p + b->n, b->cap - b->n, s, n)) rb_die("put");
+    b->n += n;
+}
+
+static long long rb_span(const sy_ts_t *a, const sy_ts_t *b) {
+    return (long long)(b->sec - a->sec) * 1000000000LL + (long long)(b->nsec - a->nsec);
+}
+
+static void rb_cat(char *dst, int cap, const char *a, int slash, const char *b) {
+    int i = 0, j = 0;
+    if (!a || !b) rb_die("path");
+    while (a[i]) {
+        if (i + 1 >= cap) rb_die("path");
+        dst[i] = a[i];
+        i++;
+    }
+    if (slash) {
+        if (i + 1 >= cap) rb_die("path");
+        dst[i++] = '/';
+    }
+    while (b[j]) {
+        if (i + 1 >= cap) rb_die("path");
+        dst[i++] = b[j++];
+    }
+    dst[i] = 0;
+}
+
+static int rb_cmp(const char *a, const char *b) {
+    for (;;) {
+        int ea = !*a || *a == '/';
+        int eb = !*b || *b == '/';
+        unsigned char ca, cb;
+        if (ea && eb) {
+            if (!*a && !*b) return 0;
+            if (!*a) return -1;
+            if (!*b) return 1;
+            a++;
+            b++;
+            continue;
+        }
+        if (ea) return -1;
+        if (eb) return 1;
+        ca = (unsigned char)*a;
+        cb = (unsigned char)*b;
+        if (ca != cb) return ca < cb ? -1 : 1;
+        a++;
+        b++;
+    }
+}
+
+static void rb_sort(void) {
+    int i, j;
+    for (i = 1; i < rb_nfiles; i++) {
+        RbFile key = rb_files[i];
+        j = i;
+        while (j > 0 && rb_cmp(rb_files[j - 1].rel, key.rel) > 0) {
+            rb_files[j] = rb_files[j - 1];
+            j--;
+        }
+        rb_files[j] = key;
+    }
+}
+
+static void rb_add(const char *full, const char *rel) {
+    long n;
+    if (rb_nfiles == RB_FILES) rb_die("include tree");
+    n = tx_len(rel, RB_REL);
+    if (n < 0) rb_die("include name");
+    rb_cat(rb_files[rb_nfiles].rel, RB_REL, rel, 0, "");
+    rb_cat(rb_files[rb_nfiles].full, RB_FULL, full, 0, "");
+    rb_nfiles++;
+}
+
+static void rb_walk(const char *full, const char *rel, int depth) {
+    char names[8192];
+    char child_full[RB_FULL], child_rel[RB_REL];
+    int fd, count, i, at;
+    sy_stat_t st;
+    if (depth > 8) rb_die("include depth");
+    fd = sy_open(full, O_RDONLY, 0);
+    if (fd < 0) rb_die("include open");
+    count = sy_dir_names(fd, names, (int)sizeof names);
+    if (sy_close(fd)) rb_die("include close");
+    if (count < 0) rb_die("include names");
+    at = 0;
+    for (i = 0; i < count; i++) {
+        long n = tx_len(names + at, 256);
+        if (n < 0) rb_die("include name");
+        rb_cat(child_full, RB_FULL, full, 1, names + at);
+        rb_cat(child_rel, RB_REL, rel, rel[0] ? 1 : 0, names + at);
+        if (sy_lstat(child_full, &st)) rb_die("include stat");
+        if (st.kind == 'd') rb_walk(child_full, child_rel, depth + 1);
+        else if (st.kind == 'f') rb_add(child_full, child_rel);
+        at += (int)n + 1;
+    }
+}
+
+static int rb_hdr(const unsigned char *name, int n) {
+    static const unsigned char p[5] = {0, 'h', 'd', 'r', '/'};
+    return n >= 5 && mm_same(name, p, 5);
+}
+
+static int rb_flat_key(const unsigned char *name, int n) {
+    static const unsigned char k[14] = {
+        0, 'h', 'd', 'r', '/', 'c', 'x', '-', 'f', 'l', 'a', 't', '.', 'h'
+    };
+    return n == 14 && mm_same(name, k, 14);
+}
+
+static long rb_res_at(const unsigned char *b, const CxPackage *p) {
+    int name, i;
+    if (p->nr <= 0) return p->n;
+    name = p->res[0].name;
+    if (name < 2 || b[name - 1] != 10) return -1;
+    i = name - 2;
+    while (i >= 0 && b[i] >= '0' && b[i] <= '9') i--;
+    if (i < 0 || b[i] != ' ') return -1;
+    i--;
+    while (i >= 0 && b[i] >= '0' && b[i] <= '9') i--;
+    if (i < 0 || b[i] != ' ') return -1;
+    i--;
+    if (i < 0 || b[i] != 'F') return -1;
+    return i;
+}
+
+/* 3-word F row (raw): copy an existing resource verbatim. */
+static void rb_emit_raw(RbBuf *o, const unsigned char *name, long nlen, const unsigned char *data, long dlen) {
+    char line[64];
+    long n;
+    if (cx_fmt(line, sizeof line, "F %ld %ld\n", nlen, dlen)) rb_die("resource line");
+    n = tx_len(line, 64);
+    if (n < 0) rb_die("resource line");
+    rb_put(o, line, n);
+    rb_put(o, name, nlen);
+    if (dlen) rb_put(o, data, dlen);
+}
+
+/* 5-word F row verbatim: carry an existing resource's rawlen/codec/crc unchanged. */
+static void rb_emit_verbatim(RbBuf *o, const unsigned char *name, long nlen, const unsigned char *data, long dlen, long rawlen, int codec, unsigned crc) {
+    char line[96];
+    long n;
+    if (cx_fmt(line, sizeof line, "F %ld %ld %ld %d %u\n", nlen, dlen, rawlen, codec, crc)) rb_die("resource line");
+    n = tx_len(line, sizeof line);
+    if (n < 0) rb_die("resource line");
+    rb_put(o, line, n);
+    rb_put(o, name, nlen);
+    if (dlen) rb_put(o, data, dlen);
+}
+
+/* 5-word F row (raw or deflated). pack==1 deflates DATA via dz_deflate and writes
+   codec=1 with the CRC32; otherwise writes codec=0, rawlen=dlen, crc=0. When
+   deflate does not shrink (fixed overhead), it falls back to raw. */
+static void rb_emit_packed(RbBuf *o, const unsigned char *name, long nlen, const unsigned char *data, long dlen, int pack) {
+    char line[96];
+    unsigned char *comp = 0;
+    long cap, cn = -1, n;
+    unsigned long crc = 0;
+    if (pack && dlen > 0) {
+        cap = dz_bound(dlen);
+        comp = mm_alloc(cap);
+        if (!comp) rb_die("deflate alloc");
+        cn = dz_deflate(data, dlen, comp, cap);
+        if (cn < 0) { mm_free(comp); rb_die("deflate"); }
+        if (cn <= 0 || cn >= dlen) { mm_free(comp); comp = 0; cn = -1; }
+        else crc = dz_crc32(0, data, dlen);
+    }
+    if (cn > 0) { if (cx_fmt(line, sizeof line, "F %ld %ld %ld 1 %lu\n", nlen, cn, dlen, crc)) rb_die("resource line"); }
+    else        { if (cx_fmt(line, sizeof line, "F %ld %ld %ld 0 0\n", nlen, dlen, dlen)) rb_die("resource line"); }
+    n = tx_len(line, sizeof line);
+    if (n < 0) rb_die("resource line");
+    rb_put(o, line, n);
+    rb_put(o, name, nlen);
+    rb_put(o, cn > 0 ? comp : data, cn > 0 ? cn : dlen);
+    if (comp) mm_free(comp);
+}
+
+/* G2 M1 bootstrap embed: inject tape/lnx-x86_64/* and portable targets
+   (lnx-arm64, osx-x86_64, osx-arm64, win-x86_64, win-arm64) non-cache F records (codec=0,
+   real IEEE CRC32) inside p3 resources/assemble so Root produces the single sealed P4 package.
+   lnx/x86_64 carries {manifest.tsv, tapemode.so, <units>.tapeslice};
+   portable targets carry {manifest.tsv, <units>.tapeslice} (portable tape_run_cx, no tapemode.so). */
+enum { RB_M1_MAX = 128, RB_PORTABLE_N = 5 };
+static const char *const rb_portable_targets[RB_PORTABLE_N] = {
+    "lnx/arm64", "osx/x86_64", "osx/arm64", "win/x86_64", "win/arm64"
+};
+static const char *const rb_portable_slugs[RB_PORTABLE_N] = {
+    "lnx-arm64", "osx-x86_64", "osx-arm64", "win-x86_64", "win-arm64"
+};
+typedef struct {
+    int x64_n;
+    int p_mf[RB_PORTABLE_N];
+    int p_count[RB_PORTABLE_N];
+    int p_units[RB_PORTABLE_N][RB_M1_MAX];
+} RbTapeLayout;
+typedef struct {
+    int active;
+    int n;
+    char keys[RB_M1_MAX][128];
+    char leaves[RB_M1_MAX][96];
+    char *data[RB_M1_MAX];
+    size_t len[RB_M1_MAX];
+    unsigned crc[RB_M1_MAX];
+} RbEmbedTape;
+
+static const char *const rb_m1_keys[3] = {
+    "tape/lnx-x86_64/manifest.tsv",
+    "tape/lnx-x86_64/tapemode.so",
+    "tape/common/m53.tapeslice"
+};
+static const char *const rb_m1_leaves[3] = {
+    "manifest.tsv", "tapemode.so", "m53.tapeslice"
+};
+static const size_t rb_m1_caps[3] = { 65536UL, 1048576UL, 4194304UL };
+
+static int rb_is_m1_tape_key(const unsigned char *name, int n) {
+    return (n > 12 && tx_prefix((const char *)name, (long)n, "tape/common/", 12)) ||
+           (n > 16 && tx_prefix((const char *)name, (long)n, "tape/lnx-x86_64/", 16)) ||
+           (n > 15 && tx_prefix((const char *)name, (long)n, "tape/lnx-arm64/", 15)) ||
+           (n > 16 && tx_prefix((const char *)name, (long)n, "tape/osx-x86_64/", 16)) ||
+           (n > 15 && tx_prefix((const char *)name, (long)n, "tape/osx-arm64/", 15)) ||
+           (n > 16 && tx_prefix((const char *)name, (long)n, "tape/win-x86_64/", 16)) ||
+           (n > 15 && tx_prefix((const char *)name, (long)n, "tape/win-arm64/", 15));
+}
+
+/* Build authoritative expected tape set: lnx/x86_64 manifest + tapemode.so + deduplicated
+   tape/common/<unit>.tapeslice + per-portable-target manifest.tsv. */
+static int rb_expected_m1_set_layout(char keys[RB_M1_MAX][128], char leaves[RB_M1_MAX][96], RbTapeLayout *lay) {
+    int n = 3;
+    if (lay) {
+        lay->x64_n = 0;
+        for (int pi = 0; pi < RB_PORTABLE_N; pi++) { lay->p_mf[pi] = -1; lay->p_count[pi] = 0; }
+    }
+    for (int k = 0; k < 3; k++) {
+        if (cx_fmt(keys[k], 128, "%s", rb_m1_keys[k]) ||
+            cx_fmt(leaves[k], 96, "%s", rb_m1_leaves[k])) return -1;
+    }
+    for (int ti = 0; ti < cf_tu_count(); ti++) {
+        const char *t = cf_tu_target(ti), *u = cf_tu_unit(ti);
+        char lf[96];
+        if (!t || !u) return -1;
+        if (!tx_eqz(t, "lnx/x86_64")) continue;
+        if (cx_fmt(lf, sizeof lf, "%s.tapeslice", u)) return -1;
+        int dup = 0;
+        for (int j = 1; j < n; j++) if (tx_eqz(leaves[j], lf)) { dup = 1; break; }
+        if (dup) continue;
+        if (n >= RB_M1_MAX) return -1;
+        if (cx_fmt(leaves[n], 96, "%s", lf) ||
+            cx_fmt(keys[n], 128, "tape/common/%s", lf)) return -1;
+        n++;
+    }
+    if (lay) lay->x64_n = n;
+    for (int pi = 0; pi < RB_PORTABLE_N; pi++) {
+        int pmf = -1, pc = 0;
+        int punits[RB_M1_MAX];
+        for (int ti = 0; ti < cf_tu_count(); ti++) {
+            const char *t = cf_tu_target(ti), *u = cf_tu_unit(ti);
+            char lf[96], ckey[128];
+            if (!t || !u) return -1;
+            if (!tx_eqz(t, rb_portable_targets[pi])) continue;
+            if (pmf < 0) {
+                if (n >= RB_M1_MAX) return -1;
+                pmf = n;
+                if (cx_fmt(keys[n], 128, "tape/%s/manifest.tsv", rb_portable_slugs[pi]) ||
+                    cx_fmt(leaves[n], 96, "manifest.tsv")) return -1;
+                n++;
+            }
+            if (cx_fmt(lf, sizeof lf, "%s.tapeslice", u) ||
+                cx_fmt(ckey, sizeof ckey, "tape/common/%s", lf)) return -1;
+            int u_idx = -1;
+            for (int j = 2; j < n; j++) {
+                if (tx_eqz(keys[j], ckey)) { u_idx = j; break; }
+            }
+            if (u_idx < 0) {
+                if (n >= RB_M1_MAX) return -1;
+                u_idx = n;
+                if (cx_fmt(leaves[n], 96, "%s", lf) ||
+                    cx_fmt(keys[n], 128, "%s", ckey)) return -1;
+                n++;
+            }
+            int dup = 0;
+            for (int j = 0; j < pc; j++) if (punits[j] == u_idx) { dup = 1; break; }
+            if (dup) continue;
+            if (pc >= RB_M1_MAX) return -1;
+            punits[pc++] = u_idx;
+        }
+        if (lay && pmf >= 0) {
+            lay->p_mf[pi] = pmf;
+            lay->p_count[pi] = pc;
+            for (int j = 0; j < pc; j++) lay->p_units[pi][j] = punits[j];
+        }
+    }
+    return n;
+}
+static int rb_expected_m1_set(char keys[RB_M1_MAX][128], char leaves[RB_M1_MAX][96]) {
+    return rb_expected_m1_set_layout(keys, leaves, 0);
+}
+static int rb_expected_m1_count(void) {
+    char keys[RB_M1_MAX][128], leaves[RB_M1_MAX][96];
+    int n = rb_expected_m1_set(keys, leaves);
+    if (n < 3) rb_die("expected m1 tape set invalid");
+    return n;
+}
+
+/* Strict 1:1 check: every non-comment manifest row must have exactly 3 columns and belong to leaves[1..n-1]. */
+static int rb_verify_m1_manifest_exact_set(const char *mb, long mn, char leaves[RB_M1_MAX][96], int n) {
+    long at = 0;
+    int rows = 0, seen[RB_M1_MAX];
+    for (int k = 0; k < RB_M1_MAX; k++) seen[k] = 0;
+    while (at < mn) {
+        long e = at, ln, off = 0, flen = 0, o1 = 0, l1 = 0, o2 = 0, l2 = 0, o3 = 0, l3 = 0;
+        while (e < mn && mb[e] != '\n') e++;
+        ln = e - at;
+        if (ln > 0 && mb[at + ln - 1] == '\r') ln--;
+        if (ln > 0 && mb[at] != '#') {
+            if (tx_field(mb + at, ln, '\t', 0, &off, &flen) != 0 ||
+                tx_field(mb + at, ln, '\t', 1, &o1, &l1) != 0 ||
+                tx_field(mb + at, ln, '\t', 2, &o2, &l2) != 0 ||
+                tx_field(mb + at, ln, '\t', 3, &o3, &l3) == 0) return -1;
+            int hit = -1;
+            for (int k = 1; k < n; k++) {
+                if (flen == tx_len(leaves[k], 96) && tx_same(mb + at + off, flen, leaves[k], flen)) { hit = k; break; }
+            }
+            if (hit < 0 || seen[hit]) return -1;
+            seen[hit] = 1;
+            rows++;
+        }
+        at = e + 1;
+    }
+    return rows == (n - 1) ? 0 : -1;
+}
+
+static int rb_verify_m1_manifest_entry(const char *mb, long mn, const char *leaf, const char sha[65], size_t bytes) {
+    long at = 0, off = 0, len = 0, ll = tx_len(leaf, 64);
+    int found = 0;
+    while (at < mn) {
+        long e = at, ln, q;
+        size_t v = 0;
+        while (e < mn && mb[e] != '\n') e++;
+        ln = e - at;
+        if (ln > 0 && mb[at + ln - 1] == '\r') ln--;
+        if (ln > 0 && mb[at] != '#') {
+            if (tx_field(mb + at, ln, '\t', 0, &off, &len) != 0) return -1;
+            if (len == ll && tx_same(mb + at + off, len, leaf, ll)) {
+                if (found) return -1;
+                if (tx_field(mb + at, ln, '\t', 3, &off, &len) == 0) return -1;
+                if (tx_field(mb + at, ln, '\t', 1, &off, &len) != 0 || len != 64 || !tx_same(mb + at + off, 64, sha, 64)) return -1;
+                if (tx_field(mb + at, ln, '\t', 2, &off, &len) != 0 || len < 1 || len > 18) return -1;
+                for (q = 0; q < len; q++) {
+                    char c = mb[at + off + q];
+                    if (c < '0' || c > '9') return -1;
+                    v = v * 10UL + (size_t)(c - '0');
+                }
+                if (v != bytes) return -1;
+                found = 1;
+            }
+        }
+        at = e + 1;
+    }
+    return found ? 0 : -1;
+}
+
+static void rb_free_embed_tape(RbEmbedTape *et) {
+    int k;
+    for (k = 0; k < RB_M1_MAX; k++) {
+        if (et->data[k]) { mm_free(et->data[k]); et->data[k] = 0; }
+        et->len[k] = 0; et->crc[k] = 0;
+    }
+    et->n = 0;
+    et->active = 0;
+}
+
+static int rb_root_requires_tape(const char *root) {
+    int st = cf_snap_tape_state(root);
+    if (st < 0) rb_die("REFUSE snapshot chain-facts tape_unit mismatch");
+    return st > 0 ? 1 : 0;
+}
+
+static int rb_verify_pkg_m1_tape(const unsigned char *buf, const CxPackage *c) {
+    char keys[RB_M1_MAX][128], leaves[RB_M1_MAX][96];
+    RbTapeLayout lay;
+    int n = rb_expected_m1_set_layout(keys, leaves, &lay);
+    int k, i, seen[RB_M1_MAX], idx[RB_M1_MAX], any_tape = 0;
+    if (n < 3 || lay.x64_n < 3) return -1;
+    for (k = 0; k < n; k++) { seen[k] = 0; idx[k] = -1; }
+    for (i = 0; i < c->nr; i++) {
+        const CxPackageResource *r = &c->res[i];
+        if (!rb_is_m1_tape_key(buf + r->name, r->n)) continue;
+        any_tape++;
+        int matched = -1;
+        for (k = 0; k < n; k++) {
+            long kl = tx_len(keys[k], 128);
+            if (r->n == (int)kl && tx_same((const char *)(buf + r->name), r->n, keys[k], kl)) { matched = k; break; }
+        }
+        if (matched < 0) return -1;
+        if (r->codec != 0 || r->len <= 0 || r->rawlen != r->len) return -1;
+        if ((unsigned)dz_crc32(0, buf + r->data, r->len) != r->crc) return -1;
+        seen[matched]++;
+        idx[matched] = i;
+    }
+    if (any_tape == 0) return 0;
+    for (k = 0; k < n; k++) if (seen[k] != 1) return -1;
+    {
+        const CxPackageResource *rm = &c->res[idx[0]];
+        if (rb_verify_m1_manifest_exact_set((const char *)(buf + rm->data), (long)rm->len, leaves, lay.x64_n) != 0) return -1;
+        for (k = 1; k < lay.x64_n; k++) {
+            char sha[65];
+            const CxPackageResource *rk = &c->res[idx[k]];
+            cx_sha256_hex((const char *)(buf + rk->data), (size_t)rk->len, sha);
+            if (rb_verify_m1_manifest_entry((const char *)(buf + rm->data), (long)rm->len,
+                                            leaves[k], sha, (size_t)rk->len) != 0) return -1;
+        }
+    }
+    for (int pi = 0; pi < RB_PORTABLE_N; pi++) {
+        int pmf = lay.p_mf[pi], pc = lay.p_count[pi];
+        char pleaves[RB_M1_MAX][96];
+        if (pmf < 0 || pc < 1) continue;
+        const CxPackageResource *rm = &c->res[idx[pmf]];
+        if (cx_fmt(pleaves[0], 96, "manifest.tsv")) return -1;
+        for (int j = 0; j < pc; j++) {
+            if (cx_fmt(pleaves[1 + j], 96, "%s", leaves[lay.p_units[pi][j]])) return -1;
+        }
+        if (rb_verify_m1_manifest_exact_set((const char *)(buf + rm->data), (long)rm->len,
+                                            pleaves, 1 + pc) != 0) return -1;
+        for (int j = 0; j < pc; j++) {
+            char sha[65];
+            int uk = lay.p_units[pi][j];
+            const CxPackageResource *rk = &c->res[idx[uk]];
+            if (rk->len < 8 || !tx_prefix((const char *)(buf + rk->data), (long)rk->len, "UTAPEBIN", 8)) return -1;
+            cx_sha256_hex((const char *)(buf + rk->data), (size_t)rk->len, sha);
+            if (rb_verify_m1_manifest_entry((const char *)(buf + rm->data), (long)rm->len,
+                                            leaves[uk], sha, (size_t)rk->len) != 0) return -1;
+        }
+    }
+    return n;
+}
+
+static void rb_load_embed_tape(const char *root, const char *explicit_dir, const char *run_dir, RbEmbedTape *et) {
+    char dir[RB_FULL], pdir[RB_FULL], p[RB_FULL], sha[65];
+    sy_stat_t st;
+    RbTapeLayout lay;
+    int r = -ENOENT, k;
+    mm_fill(et, (long)sizeof *et, 0, (long)sizeof *et);
+    if (explicit_dir) {
+        if (cx_fmt(dir, sizeof dir, "%s", explicit_dir)) rb_die("embed-tape path");
+        r = sy_lstat(dir, &st);
+    } else {
+        if (run_dir && run_dir[0] && !cx_fmt(dir, sizeof dir, "%s/tape/lnx-x86_64", run_dir)) {
+            r = sy_lstat(dir, &st);
+        }
+        if (r == -ENOENT) {
+            if (cx_fmt(dir, sizeof dir, "%s/tape/lnx-x86_64", root)) rb_die("embed-tape path");
+            r = sy_lstat(dir, &st);
+        }
+    }
+    if (r == -ENOENT && !explicit_dir) {
+        if (rb_root_requires_tape(root)) rb_die("embed-tape required by snapshot chain-facts tape_unit");
+        return;
+    }
+    if (cf_snap_tape_state(root) <= 0) rb_die("REFUSE snapshot chain-facts missing, mismatched, or zero tape_unit");
+    if (r != 0 || st.kind != 'd') rb_die("embed-tape dir missing or not dir");
+    et->n = rb_expected_m1_set_layout(et->keys, et->leaves, &lay);
+    if (et->n < 3 || lay.x64_n < 3) rb_die("embed-tape expected set invalid");
+    for (k = 0; k < lay.x64_n; k++) {
+        size_t cap = k < 3 ? rb_m1_caps[k] : 4194304UL;
+        if (cx_fmt(p, sizeof p, "%s/%s", dir, et->leaves[k])) rb_die("embed-tape file path");
+        if (sy_lstat(p, &st) != 0 || st.kind != 'f') { rb_free_embed_tape(et); rb_die("embed-tape missing or non-regular file"); }
+        et->data[k] = cx_read(p, &et->len[k]);
+        if (!et->data[k] || et->len[k] == 0 || et->len[k] > cap) {
+            rb_free_embed_tape(et); rb_die("embed-tape empty or oversize file");
+        }
+        et->crc[k] = (unsigned)dz_crc32(0, (const unsigned char *)et->data[k], (long)et->len[k]);
+    }
+    if (rb_verify_m1_manifest_exact_set(et->data[0], (long)et->len[0], et->leaves, lay.x64_n) != 0) {
+        rb_free_embed_tape(et); rb_die("embed-tape manifest set mismatch (extra or missing slice)");
+    }
+    for (k = 1; k < lay.x64_n; k++) {
+        cx_sha256_hex(et->data[k], et->len[k], sha);
+        if (rb_verify_m1_manifest_entry(et->data[0], (long)et->len[0], et->leaves[k], sha, et->len[k]) != 0) {
+            rb_free_embed_tape(et); rb_die("embed-tape manifest sha/size mismatch");
+        }
+    }
+    for (int pi = 0; pi < RB_PORTABLE_N; pi++) {
+        int pmf = lay.p_mf[pi], pc = lay.p_count[pi], has_pdir = 0;
+        if (pmf < 0 || pc < 1) continue;
+        /* Check sibling <slug> dir if present; otherwise reuse arch-neutral UTAPEBIN slices from dir. */
+        if (cx_fmt(pdir, sizeof pdir, "%s/../%s", dir, rb_portable_slugs[pi]) == 0 &&
+            cx_fmt(p, sizeof p, "%s/manifest.tsv", pdir) == 0 &&
+            sy_lstat(p, &st) == 0 && st.kind == 'f') {
+            has_pdir = 1;
+        }
+        for (int j = 0; j < pc; j++) {
+            int uk = lay.p_units[pi][j];
+            if (!et->data[uk]) {
+                if (has_pdir && cx_fmt(p, sizeof p, "%s/%s", pdir, et->leaves[uk]) == 0 &&
+                    sy_lstat(p, &st) == 0 && st.kind == 'f') {
+                    et->data[uk] = cx_read(p, &et->len[uk]);
+                } else {
+                    if (cx_fmt(p, sizeof p, "%s/%s", dir, et->leaves[uk])) rb_die("embed-tape portable fallback path");
+                    if (sy_lstat(p, &st) != 0 || st.kind != 'f') { rb_free_embed_tape(et); rb_die("embed-tape portable missing file"); }
+                    et->data[uk] = cx_read(p, &et->len[uk]);
+                }
+                if (!et->data[uk] || et->len[uk] == 0 || et->len[uk] > 4194304UL) {
+                    rb_free_embed_tape(et); rb_die("embed-tape portable empty or oversize file");
+                }
+                if (et->len[uk] < 8 || !tx_prefix(et->data[uk], (long)et->len[uk], "UTAPEBIN", 8)) {
+                    rb_free_embed_tape(et); rb_die("embed-tape portable slice invalid UTAPEBIN");
+                }
+                et->crc[uk] = (unsigned)dz_crc32(0, (const unsigned char *)et->data[uk], (long)et->len[uk]);
+            } else if (has_pdir && cx_fmt(p, sizeof p, "%s/%s", pdir, et->leaves[uk]) == 0 &&
+                       sy_lstat(p, &st) == 0 && st.kind == 'f') {
+                size_t pl = 0;
+                char *pb = cx_read(p, &pl);
+                if (!pb || pl != et->len[uk] || !mm_same(pb, et->data[uk], pl)) {
+                    if (pb) mm_free(pb);
+                    rb_free_embed_tape(et); rb_die("embed-tape portable slice byte mismatch vs x86_64");
+                }
+                mm_free(pb);
+            }
+        }
+        if (has_pdir) {
+            char pleaves[RB_M1_MAX][96];
+            if (cx_fmt(p, sizeof p, "%s/manifest.tsv", pdir)) rb_die("embed-tape portable manifest path");
+            et->data[pmf] = cx_read(p, &et->len[pmf]);
+            if (!et->data[pmf] || et->len[pmf] == 0 || et->len[pmf] > 65536UL) {
+                rb_free_embed_tape(et); rb_die("embed-tape portable manifest empty or oversize");
+            }
+            et->crc[pmf] = (unsigned)dz_crc32(0, (const unsigned char *)et->data[pmf], (long)et->len[pmf]);
+            if (cx_fmt(pleaves[0], 96, "manifest.tsv")) rb_die("embed-tape portable manifest leaf");
+            for (int j = 0; j < pc; j++) {
+                if (cx_fmt(pleaves[1 + j], 96, "%s", et->leaves[lay.p_units[pi][j]])) rb_die("embed-tape portable leaf");
+            }
+            if (rb_verify_m1_manifest_exact_set(et->data[pmf], (long)et->len[pmf], pleaves, 1 + pc) != 0) {
+                rb_free_embed_tape(et); rb_die("embed-tape portable manifest set mismatch");
+            }
+            for (int j = 0; j < pc; j++) {
+                int uk = lay.p_units[pi][j];
+                cx_sha256_hex(et->data[uk], et->len[uk], sha);
+                if (rb_verify_m1_manifest_entry(et->data[pmf], (long)et->len[pmf],
+                                                et->leaves[uk], sha, et->len[uk]) != 0) {
+                    rb_free_embed_tape(et); rb_die("embed-tape portable manifest sha/size mismatch");
+                }
+            }
+        } else {
+            char mf_buf[8192];
+            size_t mf_pos = 0;
+            for (int j = 0; j < pc; j++) {
+                char row[256];
+                int uk = lay.p_units[pi][j];
+                cx_sha256_hex(et->data[uk], et->len[uk], sha);
+                if (cx_fmt(row, sizeof row, "%s\t%s\t%lu\n", et->leaves[uk], sha, (unsigned long)et->len[uk])) {
+                    rb_free_embed_tape(et); rb_die("embed-tape portable manifest fmt");
+                }
+                size_t rl = (size_t)tx_len(row, sizeof row);
+                if (mf_pos + rl >= sizeof mf_buf) { rb_free_embed_tape(et); rb_die("embed-tape portable manifest overflow"); }
+                mm_copy(mf_buf + mf_pos, (long)(sizeof mf_buf - mf_pos), row, (long)rl);
+                mf_pos += rl;
+            }
+            et->data[pmf] = (char *)mm_alloc((long)(mf_pos + 1));
+            if (!et->data[pmf]) { rb_free_embed_tape(et); rb_die("embed-tape portable manifest oom"); }
+            mm_copy(et->data[pmf], (long)(mf_pos + 1), mf_buf, (long)mf_pos);
+            et->data[pmf][mf_pos] = 0;
+            et->len[pmf] = mf_pos;
+            et->crc[pmf] = (unsigned)dz_crc32(0, (const unsigned char *)et->data[pmf], (long)mf_pos);
+        }
+    }
+    et->active = 1;
+}
+
+static void rb_say(const char *kind, const char *sha, long bytes, long long ns) {
+    char line[160];
+    if (cx_fmt(line, sizeof line, "release-build\t%s\tsha=%s\tbytes=%ld\tns=%lld\n", kind, sha, bytes, ns))
+        rb_die("report");
+    sy_printf("%s", line);
+}
+/* P3-OPGUARD: a net that uses an action the packaged kernel base predates (index >= RB_BASE_OPS,
+   SBLOAD first) only enters the package when every \0kernel/<isa> resource equals what
+   tools/kernel-route.cx assembles from this snapshot's exec/c/asm.  Arities come from the
+   snapshot's exec/facts/core-ops.tsv (op index arity), the one source; nothing is copied here. */
+#define RB_BASE_OPS 56
+static int rb_ar[128], rb_nar;
+static void rb_arity_load(const char *root) {
+    char p[RB_FULL], *t; size_t n, i = 0; long f[3]; int nf;
+    if (cx_fmt(p, sizeof p, "%s/exec/facts/core-ops.tsv", root)) rb_die("core-ops.tsv");
+    if (!(t = cx_read(p, &n))) { if (sy_exists(p)) rb_die("core-ops.tsv"); return; }   /* older snapshot: executor has only the base ops */
+    while (i < n) {
+        if (t[i] == '#') { while (i < n && t[i] != '\n') i++; i++; continue; }
+        while (i < n && t[i] != '\t' && t[i] != '\n') i++;            /* name */
+        for (nf = 0; nf < 2 && i < n && t[i] == '\t'; nf++) { f[nf] = 0; i++; while (i < n && t[i] >= '0' && t[i] <= '9') f[nf] = f[nf] * 10 + (t[i++] - '0'); }
+        if (nf == 2) { if (f[0] != rb_nar || rb_nar >= 128) rb_die("core-ops.tsv order"); rb_ar[rb_nar++] = (int)f[1]; }
+        while (i < n && t[i] != '\n') i++; i++;
+    }
+    mm_free(t);
+    if (rb_nar <= RB_BASE_OPS) rb_die("core-ops.tsv short");
+}
+static int rb_ops_known(void) { return rb_nar > 0; }
+static long rb_num(const char *t, size_t n, size_t *i) {
+    long v = 0; int neg = 0;
+    while (*i < n && t[*i] == ' ') (*i)++;
+    if (*i < n && t[*i] == '-') { neg = 1; (*i)++; }
+    while (*i < n && t[*i] >= '0' && t[*i] <= '9') v = v * 10 + (t[(*i)++] - '0');
+    return neg ? -v : v;
+}
+/* 1 when some Q action's opcode is >= RB_BASE_OPS. */
+static int rb_net_new_op(const char *t, size_t n) {
+    size_t i = 0;
+    while (i < n) {
+        if (i + 2 < n && t[i] == 'Q' && t[i + 1] == ' ' && t[i + 2] != 'C') {
+            long c, a, op, k; i += 2; c = rb_num(t, n, &i); if (c < 0) c = -c;
+            for (a = 0; a < c; a++) {
+                op = rb_num(t, n, &i);
+                if (op < 0 || op >= rb_nar) rb_die("net opcode outside core-ops.tsv");
+                if (op >= RB_BASE_OPS) return 1;
+                for (k = 0; k < rb_ar[op]; k++) (void)rb_num(t, n, &i);
+            }
+        }
+        while (i < n && t[i] != '\n') i++; i++;
+    }
+    return 0;
+}
+static int rb_need_base;
+static const char *rb_root;
+static const char *rb_phase, *rb_run;
+static const char *rb_isa[2] = {"x86_64", "arm64"};
+/* The ISA named by an opguard-<ISA> phase, else 0. */
+static const char *rb_opguard_isa(void) {
+    int j;
+    if (!rb_phase || strncmp(rb_phase, "opguard-", 8)) return 0;
+    for (j = 0; j < 2; j++) if (tx_eqz(rb_phase + 8, rb_isa[j])) return rb_isa[j];
+    return 0;
+}
+static void rb_ctor(char ctor[RB_FULL]) {
+    const char *ctor_env = sy_env("UNISACC_CTOR");
+    if (!ctor_env || !ctor_env[0] || sy_realpath(ctor_env, ctor, RB_FULL) < 0)
+        rb_die("opguard needs explicit UNISACC_CTOR (D-0.0.50: no implicit ROOT constructor)");
+}
+/* Every \0kernel/<isa> resource of PKG must equal tools/kernel-route.cx's output from ROOT.
+   ONLY is 0 for both ISAs in one route call (the unsplit path), or names the one ISA a
+   split phase assembles and compares. */
+static int rb_pipe(const char *label, char **argv, const char *cwd, char *out, int cap);
+/* The launcher of ROOT, resolved once: the same file rb_freeze_product copies into snapshots. */
+static int rb_root_launcher(const char *root, char *out, int cap) {
+    return cx_fmt(out, cap, "%s/%s", root, "unisacc.com");
+}
+static long rb_pipe_deadline(void);
+static void rb_base_check(const char *root, const unsigned char *body, const CxPackage *pkg, const char *only) {
+    const char **isa = rb_isa;
+    char out[RB_FULL], bnd[RB_FULL], kf[RB_FULL]; int j, i; long nk;
+    if (rb_phase) {
+        if (!only || cx_fmt(out, sizeof out, "%s/p3-opguard-%s-%d", rb_run, only, sy_pid())) rb_die("opguard path");
+    } else {
+        if (only) rb_die("opguard path");
+        if (cx_fmt(out, sizeof out, "%s/p3-opguard-%d", sy_tmpdir(), sy_pid())) rb_die("opguard path");
+    }
+    if (cx_fmt(bnd, sizeof bnd, "%s/tools/bound", root)) rb_die("opguard path");
+    { char ctor[RB_FULL];
+      char *d[18];
+      int m = 0;
+      rb_ctor(ctor);
+      d[m++] = "sh"; d[m++] = bnd; d[m++] = (char *)rb_child_s(); d[m++] = "sh"; d[m++] = ctor;
+      d[m++] = "tools/kernel-route.cx"; d[m++] = "--"; d[m++] = (char *)root; d[m++] = out;
+      d[m++] = "--constructor"; d[m++] = ctor;
+      for (j = 0; j < 2; j++) if (!only || tx_eqz(only, isa[j])) { d[m++] = "--isa"; d[m++] = (char *)isa[j]; }
+      d[m] = 0;
+      if (rb_pipe("opguard kernel-route", d, root, 0, 0)) rb_die("opguard kernel-route"); }
+    for (j = 0; j < 2; j++) {
+        size_t kn; char *kb; int hit = 0;
+        if (only && !tx_eqz(only, isa[j])) continue;
+        if (cx_fmt(kf, sizeof kf, "%s/%s.kernel", out, isa[j]) || !(kb = cx_read(kf, &kn))) rb_die("opguard kernel read");
+        nk = 8 + (long)strlen(isa[j]);
+        for (i = 0; i < pkg->nr; i++) {
+            const unsigned char *nm = body + pkg->res[i].name;
+            if (pkg->res[i].n != nk || nm[0] || !mm_same(nm + 1, "kernel/", 7) || !mm_same(nm + 8, isa[j], nk - 8)) continue;
+            hit = 1;
+            if (pkg->res[i].codec || pkg->res[i].len != (long)kn || !mm_same(body + pkg->res[i].data, kb, (long)kn))
+                rb_die("a net uses an action newer than the packaged kernel base; rebuild kernel/ (kernel-build) first");
+        }
+        mm_free(kb);
+        if (!hit) rb_die("opguard: package has no kernel base");
+    }
+}
+
+/* --nets 来源校验: <nets> 是 <ctx>/jobs; ctx 的 context.tsv 记 source SID,
+   现测(bound 6 <ctx>/identity-helper <快照>)必须相同, 否则网来自已漂移的作业链。 */
+static char rb_t1[RB_FULL];
+static char rb_binding[65];
+static void rb_phase_path(char *p, const char *name) {
+    rb_cat(p, RB_FULL, rb_run, 1, name);
+}
+static void rb_phase_write(const char *name, const void *p, long n) {
+    char path[RB_FULL]; int fd;
+    rb_phase_path(path, name);
+    fd = sy_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0 || sy_write_all(fd, p, n) || sy_close(fd)) rb_die("phase write");
+}
+static void rb_phase_hash(RbBuf *b, const char *path) {
+    size_t n; char *p, sha[65];
+    p = cx_read(path, &n);
+    if (!p) rb_die(path);
+    cx_sha256_hex(p, n, sha); mm_free(p);
+    rb_put(b, path, (long)strlen(path)); rb_put(b, "\n", 1);
+    rb_put(b, sha, 64); rb_put(b, "\n", 1);
+}
+static void rb_phase_seal(const char *name, const void *p, long n) {
+    char rec[131], sha[65], key[128];
+    cx_sha256_hex(p, (size_t)n, sha);
+    if (cx_fmt(rec, sizeof rec, "%s\n%s\n", rb_binding, sha) ||
+        cx_fmt(key, sizeof key, "%s.proof", name)) rb_die("phase proof");
+    rb_phase_write(name, p, n);
+    rb_phase_write(key, rec, (long)strlen(rec));
+}
+static char *rb_phase_read(const char *name, size_t *n) {
+    char path[RB_FULL], key[128], sha[65], *p, *proof; size_t pn;
+    rb_phase_path(path, name); p = cx_read(path, n);
+    if (!p || cx_fmt(key, sizeof key, "%s.proof", name)) rb_die("phase artifact missing");
+    rb_phase_path(path, key); proof = cx_read(path, &pn);
+    cx_sha256_hex(p, *n, sha);
+    if (!proof || pn != 130 || memcmp(proof, rb_binding, 64) || proof[64] != '\n' ||
+        memcmp(proof + 65, sha, 64) || proof[129] != '\n') rb_die("phase proof mismatch");
+    mm_free(proof); return p;
+}
+/* One ISA's verdict bytes. With NEED it names the digest of every packaged \0kernel/<ISA>
+   base (the bytes the opguard phase compared with the route output), so a seal cannot stand
+   in for the other ISA or for a package carrying a different base. */
+static void rb_opguard_verdict(char *rec, int cap, int need, const char *isa,
+                               const unsigned char *body, const CxPackage *pkg) {
+    RbBuf k = {0}; char sha[65]; int i, hit = 0; long nk = 8 + (long)strlen(isa);
+    if (!need) { if (cx_fmt(rec, cap, "need_base=0\tisa=%s\n", isa)) rb_die("opguard verdict"); return; }
+    for (i = 0; i < pkg->nr; i++) {
+        const unsigned char *nm = body + pkg->res[i].name;
+        if (pkg->res[i].n != nk || nm[0] || !mm_same(nm + 1, "kernel/", 7) || !mm_same(nm + 8, isa, nk - 8)) continue;
+        if (pkg->res[i].codec) rb_die("opguard: packaged kernel base is not raw");
+        rb_put(&k, body + pkg->res[i].data, pkg->res[i].len); hit = 1;
+    }
+    if (!hit) rb_die("opguard: package has no kernel base");
+    cx_sha256_hex(k.p, (size_t)k.n, sha); mm_free(k.p);
+    if (cx_fmt(rec, cap, "need_base=1\tisa=%s\tkernel=%s\n", isa, sha)) rb_die("opguard verdict");
+}
+/* The models phase accepts only same-binding opguard seals, one per ISA, each equal to the
+   verdict recomputed now from NEED and this package. */
+static void rb_opguard_require(int need, const unsigned char *body, const CxPackage *pkg) {
+    char want[160], key[40]; size_t n; char *got; int j;
+    for (j = 0; j < 2; j++) {
+        rb_opguard_verdict(want, (int)sizeof want, need, rb_isa[j], body, pkg);
+        if (cx_fmt(key, sizeof key, "opguard-%s", rb_isa[j])) rb_die("opguard key");
+        got = rb_phase_read(key, &n);
+        if (n != strlen(want) || memcmp(got, want, n)) rb_die("opguard seal disagrees with nets or package; rerun the opguard phases");
+        mm_free(got);
+    }
+}
+/* opguard-prep: the route must refuse an output directory that already exists (RUN itself).
+   The call also makes the explicit constructor translate the route tool once, so that cost
+   is not paid inside a per-ISA phase. Nothing is sealed and no verdict depends on it. */
+static void rb_route_prepare(const char *root) {
+    char bnd[RB_FULL], ctor[RB_FULL]; char *d[12]; int m = 0, t; pr_result r;
+    if (cx_fmt(bnd, sizeof bnd, "%s/tools/bound", root)) rb_die("opguard path");
+    rb_ctor(ctor);
+    d[m++] = "sh"; d[m++] = bnd; d[m++] = (char *)rb_child_s(); d[m++] = "sh"; d[m++] = ctor;
+    d[m++] = "tools/kernel-route.cx"; d[m++] = "--"; d[m++] = (char *)root; d[m++] = (char *)rb_run;
+    d[m++] = "--constructor"; d[m++] = ctor; d[m] = 0;
+    t = pr_run("opguard-prep kernel-route", d, root, 0, (int)(rb_pipe_deadline() / 1000), &r);
+    if (t) { sy_eprintf("release-build: opguard-prep: %s\n", r.why); pr_free(&r); rb_die("opguard-prep kernel-route"); }
+    if (!r.rc) { pr_free(&r); rb_die("opguard-prep: kernel-route accepted an existing output directory"); }
+    pr_free(&r);
+}
+static void rb_nets_guard(const char *nets, const char *root) {
+    char ctx[RB_FULL], conf[RB_FULL], helper[RB_FULL], bnd[RB_FULL], got[80] = {0}, want[80] = {0};
+    char *text, *v[6];
+    size_t tn;
+    long i, j;
+    for (i = (long)strlen(nets); i > 1 && nets[i - 1] != '/'; i--) ;
+    if (i <= 1 || i >= RB_FULL) rb_die("--nets path");
+    if (mm_copy(ctx, RB_FULL, nets, i - 1)) rb_die("--nets path");
+    ctx[i - 1] = 0;
+    if (cx_fmt(conf, sizeof conf, "%s/context.tsv", ctx) || !(text = cx_read(conf, &tn))) rb_die("--nets context.tsv");
+    for (i = 0; i + 7 < (long)tn; i++) {
+        if ((i && text[i - 1] != '\n') || memcmp(text + i, "source\t", 7)) continue;
+        for (j = 0, i += 7; i < (long)tn && text[i] != '\n' && j < 64; i++) want[j++] = text[i];
+        want[j] = 0;
+        break;
+    }
+    mm_free(text);
+    if (tx_len(want, 80) != 64) rb_die("--nets context source");
+    if (ctx[0] != '/') { long z = 0; char abs[RB_FULL]; if (sy_realpath(ctx, abs, RB_FULL) < 0) rb_die("--nets ctx"); while (abs[z] && z + 1 < RB_FULL) { ctx[z] = abs[z]; z++; } ctx[z] = 0; }
+    if (cx_fmt(helper, sizeof helper, "%s/identity-helper", ctx)) rb_die("--nets path");
+    if (cx_fmt(bnd, sizeof bnd, "%s/tools/bound", root)) rb_die("--nets path");
+    v[0] = "sh"; v[1] = bnd; v[2] = "6"; v[3] = helper; v[4] = (char *)root; v[5] = 0;
+    if (rb_pipe("--nets sid probe", v, root, got, 80)) rb_die("--nets sid probe");
+    if (tx_len(got, 80) < 64 || memcmp(got, want, 64)) rb_die("--nets SID mismatch");
+    /* T1: every net that enters the package is checked key by key against its own table. */
+    if (rb_phase) rb_phase_path(rb_t1, "t1-net-check");
+    else if (cx_fmt(rb_t1, sizeof rb_t1, "%s.t1-net-check", ctx)) rb_die("--nets path");
+    { char *c[9] = {"sh", bnd, (char *)rb_child_s(), "sh", "unisacc.com", "tools/lab-loader/net-check.cx", "-o", rb_t1, 0};
+      if (rb_pipe("--nets T1 checker build", c, root, 0, 0)) rb_die("--nets T1 checker build"); }
+}
+
+/* 从包内 D 段与 routes 表推出 model 索引 -> net 名。D 行是
+   "D <route> <stage> <in> <out> <model>", routes.tsv 的 (route, stage) 指向网文件。
+   两者同源, 故不另存静态表(静态表与 routes 漂移就是新的陈旧源)。 */
+static int rb_route_names(const char *routes, const unsigned char *body, long ds, long de,
+                          int m, char names[64][64]) {
+    char *t, *q;
+    size_t tn;
+    long k, a;
+    t = cx_read(routes, &tn);
+    if (!t) return -1;
+    {   long s0 = 0;
+        while (s0 < (long)tn) { if (t[s0] == 10) t[s0] = 0; s0++; }
+        t[tn] = 0;
+    }
+    for (k = ds; k < de; k = a + 1) {
+        char d[512], rt[192], st[64], i1[64], i2[64];
+        long mi = -1;
+        for (a = k; a < de && body[a] != 10; a++) ;
+        if (a - k >= (long)sizeof d) { mm_free(t); return -1; }
+        if (mm_copy(d, (long)sizeof d, body + k, a - k)) { mm_free(t); return -1; }
+        d[a - k] = 0;
+        if (d[0] != 'D' || sscanf(d, "D %191s %63s %63s %63s %ld", rt, st, i1, i2, &mi) != 5) continue;
+        if (mi < 0 || mi >= m) continue;
+        for (q = t; q < t + tn; ) {
+            char *f[5], *z = q;
+            int nf = 0;
+            while (*z && nf < 5) {
+                f[nf++] = z;
+                while (*z && *z != '\t') z++;
+                if (*z) *z++ = 0;
+            }
+            if (nf == 5 && !strcmp(f[0], rt) && !strcmp(f[1], st)) {
+                char *b2 = strrchr(f[4], '/');
+                long n2 = 0;
+                b2 = b2 ? b2 + 1 : f[4];
+                while (b2[n2] && b2[n2] != '.' && n2 < 63) n2++;
+                if (mm_copy(names[mi], 64, b2, n2)) { mm_free(t); return -1; }
+                names[mi][n2] = 0;
+                break;
+            }
+            while (q < t + tn && *q) q++;
+            q++;
+        }
+        if (q >= t + tn) { mm_free(t); return -1; }
+    }
+    mm_free(t);
+    return 0;
+}
+
+/* Every invocation rebinds the current source, all keys and tools. An epoch
+   belongs to one canonical RUN; guard-init cannot reuse an earlier session. */
+static void rb_phase_bind(const char *root, const char *source, const char *nets,
+                          const char *routes, const unsigned char *body,
+                          long ds, long ms, const CxPackage *pkg, int compress, int flat,
+                          const RbEmbedTape *et) {
+    RbBuf b = {0}; char names[64][64] = {{0}};
+    char run[RB_FULL], path[RB_FULL], ctx[RB_FULL], helper[RB_FULL], got[80], conf[RB_FULL];
+    char epoch[128], flags[32], *e, *t; size_t en, tn; int i, fd; long z; sy_ts_t now;
+    if (!rb_run || !nets || !routes || pkg->m != cf_p3_guard_count() ||
+        sy_realpath(rb_run, run, RB_FULL) < 0 || strcmp(run, rb_run)) rb_die("phase needs canonical --run, --nets and --routes");
+    z = (long)strlen(run);
+    if (sy_realpath(nets, path, RB_FULL) < 0 || strcmp(path, nets)) rb_die("phase nets must be canonical");
+    if (sy_realpath(root, path, RB_FULL) < 0 || strcmp(path, root)) rb_die("phase root must be canonical");
+    if (rb_route_names(routes, body, ds, ms, pkg->m, names)) rb_die("phase routes");
+    for (i = 0; i < cf_p3_guard_count(); i++) if (!names[i][0]) rb_die("--nets unbound model");
+    rb_phase_path(path, "epoch");
+    if (tx_eqz(rb_phase, "guard-init") && sy_exists(path)) rb_die("phase already initialized; use a new run");
+    if (tx_eqz(rb_phase, "guard-init")) {
+        rb_nets_guard(nets, root);
+        if (sy_mono(&now) || cx_fmt(epoch, sizeof epoch, "%d:%lld:%ld\n", sy_pid(), (long long)now.sec, (long)now.nsec)) rb_die("phase epoch");
+        fd = sy_open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+        if (fd < 0 || sy_write_all(fd, epoch, (long)strlen(epoch)) || sy_close(fd)) rb_die("phase already initialized; use a new run");
+    }
+    e = cx_read(path, &en); if (!e || !en) rb_die("phase needs guard-init");
+    rb_put(&b, run, z); rb_put(&b, e, (long)en); mm_free(e);
+    if (cx_fmt(flags, sizeof flags, "%d:%d\n", compress, flat)) rb_die("phase flags");
+    rb_put(&b, flags, (long)strlen(flags));
+    rb_phase_hash(&b, source); rb_phase_hash(&b, routes);
+    rb_phase_hash(&b, __FILE__);
+    rb_cat(ctx, RB_FULL, nets, 0, "");
+    { char *slash = strrchr(ctx, '/'); if (!slash) rb_die("phase context"); *slash = 0; }
+    rb_cat(helper, RB_FULL, ctx, 1, "identity-helper");
+    rb_cat(conf, RB_FULL, ctx, 1, "context.tsv");
+    rb_phase_path(rb_t1, "t1-net-check");
+    rb_phase_hash(&b, helper); rb_phase_hash(&b, conf); rb_phase_hash(&b, rb_t1);
+    { char *v[3] = {helper, (char *)root, 0};
+      if (rb_pipe("phase current SID", v, root, got, sizeof got) || strlen(got) != 64) rb_die("phase SID"); }
+    t = cx_read(conf, &tn); if (!t) rb_die("phase context");
+    { int found = 0; size_t at;
+      for (at = 0; at + 71 <= tn; at++) if ((!at || t[at - 1] == '\n') && !memcmp(t + at, "source\t", 7) &&
+          !memcmp(t + at + 7, got, 64) && (at + 71 == tn || t[at + 71] == '\n')) found = 1;
+      if (!found) rb_die("phase SID mismatch"); }
+    mm_free(t); rb_put(&b, got, 64);
+    for (i = 0; i < rb_nfiles; i++) rb_phase_hash(&b, rb_files[i].full);
+    for (i = 0; i < cf_p3_guard_count(); i++) {
+        if (cx_fmt(path, sizeof path, "%s/tbl-%s/result.tbl", nets, names[i])) rb_die("phase table");
+        rb_phase_hash(&b, path);
+        if (cx_fmt(path, sizeof path, "%s/net-%s/result.net", nets, names[i])) rb_die("phase net");
+        rb_phase_hash(&b, path);
+    }
+    if (et && et->active) {
+        int ek;
+        rb_put(&b, "tape=1\n", 7);
+        for (ek = 0; ek < 3; ek++) {
+            char ts[65];
+            cx_sha256_hex(et->data[ek], et->len[ek], ts);
+            rb_put(&b, ts, 64);
+        }
+    } else {
+        rb_put(&b, "tape=0\n", 7);
+    }
+    cx_sha256_hex(b.p, (size_t)b.n, rb_binding); mm_free(b.p);
+    if (tx_eqz(rb_phase, "guard-init")) rb_phase_seal("binding", rb_binding, 64);
+    else { e = rb_phase_read("binding", &en); if (en != 64 || memcmp(e, rb_binding, 64)) rb_die("phase binding changed"); mm_free(e); }
+    if (!strncmp(rb_phase, "guard-", 6) && !tx_eqz(rb_phase, "guard-init")) {
+        char *end; long index = strtol(rb_phase + 6, &end, 10); char tp[RB_FULL], np[RB_FULL], key[32];
+        if (*end || index < 0 || index >= cf_p3_guard_count()) rb_die("phase guard index out of range");
+        if (cx_fmt(tp, sizeof tp, "%s/tbl-%s/result.tbl", nets, names[index]) ||
+            cx_fmt(np, sizeof np, "%s/net-%s/result.net", nets, names[index]) ||
+            cx_fmt(key, sizeof key, "guard-%ld", index)) rb_die("phase guard path");
+        { char *v[4] = {rb_t1, tp, np, 0}; if (rb_pipe("phase all-key T1 shard", v, root, 0, 0)) rb_die("phase T1 failed"); }
+        rb_phase_seal(key, rb_binding, 64);
+    } else if (!tx_eqz(rb_phase, "guard-init")) {
+        if (!tx_eqz(rb_phase, "opguard-prep") && !rb_opguard_isa() && !tx_eqz(rb_phase, "models") && !tx_eqz(rb_phase, "resources") && !tx_eqz(rb_phase, "assemble")) rb_die("unknown p3 phase");
+        for (i = 0; i < cf_p3_guard_count(); i++) {
+            char key[32]; if (cx_fmt(key, sizeof key, "guard-%d", i)) rb_die("phase guard key");
+            e = rb_phase_read(key, &en); if (en != 64 || memcmp(e, rb_binding, 64)) rb_die("phase guard incomplete"); mm_free(e);
+        }
+    }
+}
+
+static void rb_emit_models(RbBuf *out, const unsigned char *body, const CxPackage *pkg,
+                           long d_start, long m_start, const char *nets, const char *routes) {
+    static char names[64][64];
+    long at = m_start, i, k = d_start;
+    if (pkg->m != cf_p3_guard_count() || pkg->m > 64) rb_die("--nets model record count");
+    /* model 索引 -> net 名取自包内 D 段 + routes 表(两处同源), 不另存静态表。 */
+    if (rb_route_names(routes, body, d_start, m_start, pkg->m, names)) rb_die("--nets routes");
+    for (i = 0; i < pkg->m; i++) if (!names[i][0]) rb_die("--nets unbound model");
+    for (i = 0; i < pkg->m; i++) {
+        char path[RB_FULL], why[200], head[96];
+        size_t tn, bn = 0;
+        long cap, cn, rawlen, hs;
+        unsigned long crc, stored = 0;
+        char *text, *bin;
+        unsigned char *comp;
+        if (!rb_phase) {
+            char tp[RB_FULL], np[RB_FULL], *c[4];
+            if (cx_fmt(tp, sizeof tp, "%s/tbl-%s/result.tbl", nets, names[i]) || cx_fmt(np, sizeof np, "%s/net-%s/result.net", nets, names[i])) rb_die("nets path");
+            c[0] = rb_t1; c[1] = tp; c[2] = np; c[3] = 0;
+            if (rb_pipe("--nets T1 check", c, ".", 0, 0)) rb_die(np);
+        }
+        if (cx_fmt(path, sizeof path, "%s/net-%s/result.net", nets, names[i])) rb_die("nets path");
+        text = cx_read(path, &tn);
+        if (!text) rb_die(path);
+        if (rb_ops_known() && rb_net_new_op(text, tn)) rb_need_base = 1;
+        bin = nw_binary_net(text, tn, &bn, why, sizeof why);
+        mm_free(text);
+        if (!bin) rb_die(why[0] ? why : "net encode");
+        rawlen = (long)bn;
+        comp = mm_alloc(dz_bound(rawlen));
+        if (!comp) rb_die("deflate alloc");
+        cn = dz_deflate((const unsigned char *)bin, rawlen, comp, cap = dz_bound(rawlen));
+        crc = dz_crc32(0, (const unsigned char *)bin, rawlen);
+        mm_free(bin);
+        if (cn <= 0) rb_die("deflate");
+        if (cx_fmt(head, sizeof head, "M %ld %ld 1 %lu\n", cn, rawlen, crc)) rb_die("model line");
+        rb_put(out, head, (long)strlen(head));
+        rb_put(out, comp, cn);
+        mm_free(comp);
+        {   long k;
+            for (hs = at; hs < pkg->n && body[hs] != 10; hs++) ;
+            for (k = at; k < hs && k - at + 1 < (long)sizeof head; k++) head[k - at] = (char)body[k];
+            head[k - at] = 0;
+            if (hs >= pkg->n || sscanf(head, "M %lu", &stored) != 1 || stored <= 0) rb_die("model head");
+            at = hs + 1 + (long)stored;
+        }
+    }
+    /* Phased runs never assemble the kernel base here: the opguard-<ISA> phases did it under
+       this binding and sealed their verdicts. Both seals must exist, carry this binding and
+       state the need_base value recomputed just now from the same nets. */
+    if (rb_phase) rb_opguard_require(rb_need_base, body, pkg);
+    else if (rb_need_base) rb_base_check(rb_root, body, pkg, 0);
+}
+
+/* opguard phases: recompute need_base from the bound nets. ISA 0 is opguard-prep; otherwise
+   run the base check for that ISA when needed, then seal its verdict (proof = binding +
+   digest of the verdict bytes). */
+static void rb_opguard_phase(const char *isa, const unsigned char *body, const CxPackage *pkg,
+                             long d_start, long m_start, const char *nets, const char *routes) {
+    static char names[64][64];
+    char path[RB_FULL], rec[160], key[40]; long i; int need = 0;
+    if (pkg->m != cf_p3_guard_count() || pkg->m > 64) rb_die("--nets model record count");
+    if (rb_route_names(routes, body, d_start, m_start, pkg->m, names)) rb_die("--nets routes");
+    for (i = 0; i < pkg->m; i++) {
+        size_t tn; char *text;
+        if (!names[i][0]) rb_die("--nets unbound model");
+        if (cx_fmt(path, sizeof path, "%s/net-%s/result.net", nets, names[i])) rb_die("nets path");
+        text = cx_read(path, &tn);
+        if (!text) rb_die(path);
+        if (rb_ops_known() && rb_net_new_op(text, tn)) need = 1;
+        mm_free(text);
+    }
+    if (!isa) { if (need) rb_route_prepare(rb_root); return; }
+    if (need) rb_base_check(rb_root, body, pkg, isa);
+    rb_opguard_verdict(rec, (int)sizeof rec, need, isa, body, pkg);
+    if (cx_fmt(key, sizeof key, "opguard-%s", isa)) rb_die("opguard key");
+    rb_phase_seal(key, rec, (long)strlen(rec));
+}
+
+static int rb_p3(int argc, char **argv) {
+    size_t zn, fn;
+    char *file, *flat, *inc;
+    unsigned char *src;
+    PackageFooter foot;
+    CxPackageDecode dec, chk;
+    CxPackage *pkg;
+    RbBuf out;
+    sy_ts_t t0, t1;
+    char line[64], sha[65], incdir[RB_FULL];
+    const unsigned char *body;
+    long line_end, res_at, kept, i, pack_n;
+    int fd, nr, compress, compress_flat, out_ver;
+    const char *nets = 0, *routes = 0, *embed_tape_dir = 0;
+    RbEmbedTape et;
+    unsigned char tail[16];
+    compress = 1;
+    /* Default packs every @hdr header including cx-flat.h (P4 is smaller and
+       reads faster: 46.33s vs 46.98s wall, 2.04MB -> 1.44MB);
+       --no-compress-resources falls back to P3, --no-compress-flat to
+       non-flat only. */
+    compress_flat = 1;
+    {
+        int ai;
+        for (ai = 5; ai < argc; ai++) {
+            if (tx_eqz(argv[ai], "--no-compress-resources")) { compress = 0; continue; }
+            /* Accepted for scripts written before the default changed; a no-op now. */
+            if (tx_eqz(argv[ai], "--compress-resources")) { compress = 1; continue; }
+            if (tx_eqz(argv[ai], "--compress-flat")) { compress_flat = 1; continue; }
+            if (tx_eqz(argv[ai], "--no-compress-flat")) { compress_flat = 0; continue; }
+            if (tx_eqz(argv[ai], "--nets") && ai + 1 < argc) { nets = argv[++ai]; continue; }
+            if (tx_eqz(argv[ai], "--routes") && ai + 1 < argc) { routes = argv[++ai]; continue; }
+            if (tx_eqz(argv[ai], "--phase") && ai + 1 < argc) { rb_phase = argv[++ai]; continue; }
+            if (tx_eqz(argv[ai], "--run") && ai + 1 < argc) { rb_run = argv[++ai]; continue; }
+            if (tx_eqz(argv[ai], "--embed-tape") && ai + 1 < argc) { embed_tape_dir = argv[++ai]; continue; }
+            rb_die("usage: p3 ROOT SRC_PKG OUT_PKG [--nets CTX_JOBS_DIR] [--embed-tape DIR] [--no-compress-resources] [--no-compress-flat]");
+        }
+    }
+    if (argc < 5) rb_die("usage: p3 ROOT SRC_PKG OUT_PKG [--no-compress-resources] [--no-compress-flat]");
+    if (sy_mono(&t0)) rb_die("clock");
+    file = cx_read(argv[3], &zn);
+    if (!file || zn > 2147483647UL) rb_die("read package");
+    src = (unsigned char *)file;
+    if (!packagefooter_locate_bytes(src, (long)zn, &foot)) {
+        /* Bare package: starts "P 3 " / "P 4 " with no UNIPKG1 footer. The
+           whole file is the package; the output still gets a footer below. */
+        if (zn < 4 || src[0] != 'P' || src[1] != ' ' ||
+            !((src[2] == '3' || src[2] == '4') && src[3] == ' ')) rb_die("package footer");
+        foot.file_size = (long)zn;
+        foot.footer_offset = (long)zn;
+        foot.package_offset = 0;
+        foot.package_length = (long)zn;
+        foot.certificate_offset = 0;
+        foot.certificate_length = 0;
+        foot.padding = 0;
+    }
+    if (foot.package_offset < 0 || foot.package_length <= 0) rb_die("package span");
+    if (src[foot.package_offset] != 'P') rb_die("package mark");
+    dec.bytes = 0;
+    dec.length = 0;
+    dec.at = 0;
+    dec.allocate = rb_alloc;
+    dec.release = rb_drop;
+    dec.why = 0;
+    mm_fill(&dec.package, (long)sizeof dec.package, 0, (long)sizeof dec.package);
+    if (cxpk_decode(&dec, src + foot.package_offset, foot.package_length)) rb_die(dec.why ? dec.why : "decode");
+    pkg = &dec.package;
+    body = src + foot.package_offset;
+    line_end = 0;
+    while (line_end < pkg->n && body[line_end] != 10) line_end++;
+    if (line_end >= pkg->n || line_end < 2 || body[0] != 'P') rb_die("package head");
+    line_end++;
+    res_at = rb_res_at(body, pkg);
+    if (res_at < line_end || body[line_end] != 'D') rb_die("package body");
+    rb_cat(incdir, RB_FULL, argv[2], 1, "include");
+    rb_nfiles = 0;
+    rb_walk(incdir, "", 0);
+    if (!rb_nfiles) rb_die("empty include");
+    rb_sort();
+    rb_load_embed_tape(argv[2], embed_tape_dir, rb_run, &et);
+    if (rb_phase) {
+        long ms = line_end;
+        while (ms < res_at && !(body[ms] == 'M' && ms + 1 < res_at && body[ms + 1] == ' ')) ms++;
+        if (ms >= res_at) rb_die("--nets M section");
+        rb_phase_bind(argv[2], argv[3], nets, routes, body, line_end, ms, pkg, compress, compress_flat, &et);
+        if (!strncmp(rb_phase, "guard-", 6)) {
+            rb_free_embed_tape(&et);
+            cxpl_release(pkg, rb_drop); mm_free(file);
+            sy_printf("release-build\tp3-phase\t%s\tbinding=%s\n", rb_phase, rb_binding); return 0;
+        }
+        if (tx_eqz(rb_phase, "opguard-prep") || rb_opguard_isa()) {
+            rb_root = argv[2]; rb_arity_load(argv[2]);
+            rb_opguard_phase(rb_opguard_isa(), body, pkg, line_end, ms, nets, routes);
+            rb_free_embed_tape(&et);
+            cxpl_release(pkg, rb_drop); mm_free(file);
+            sy_printf("release-build\tp3-phase\t%s\tbinding=%s\n", rb_phase, rb_binding); return 0;
+        }
+        if (tx_eqz(rb_phase, "models")) {
+            RbBuf models = {0}; rb_root = argv[2]; rb_arity_load(argv[2]);
+            rb_emit_models(&models, body, pkg, line_end, ms, nets, routes);
+            rb_phase_seal("models", models.p, models.n); mm_free(models.p);
+            rb_free_embed_tape(&et);
+            cxpl_release(pkg, rb_drop); mm_free(file);
+            sy_printf("release-build\tp3-phase\tmodels\tbinding=%s\n", rb_binding); return 0;
+        }
+    } else if (rb_run) rb_die("--run requires --phase");
+    int et_required = et.active || rb_root_requires_tape(argv[2]);
+    kept = 0;
+    for (i = 0; i < pkg->nr; i++)
+        if (!rb_hdr(body + pkg->res[i].name, pkg->res[i].n) &&
+            (!et.active || !rb_is_m1_tape_key(body + pkg->res[i].name, pkg->res[i].n))) kept++;
+    nr = (int)kept + rb_nfiles + (et.active ? et.n : 0);
+    out_ver = compress ? 4 : pkg->ver;
+    if (et.active && out_ver < 4) { rb_free_embed_tape(&et); rb_die("embed-tape requires P4"); }
+    /* P4 means "supports the codec field", not "every row is compressed":
+       the include/ headers below are deflated, but resources already in the
+       package are carried verbatim (see the emit loop), so a P4 file can hold
+       codec=0 rows. Default writes P4; --no-compress-resources keeps the
+       input version for the fixed-P3 consumers in tests/batches.tsv. */
+    if (cx_fmt(line, sizeof line, "P %d %d %d %d\n", out_ver, pkg->m, pkg->s, nr)) rb_die("package head");
+    out.p = 0;
+    out.n = 0;
+    out.cap = 0;
+    {
+        long hn = tx_len(line, 64);
+        if (hn < 0) rb_die("package head");
+        rb_put(&out, line, hn);
+    }
+    if (nets) {
+        if (!routes) rb_die("--nets needs --routes");
+        /* D 段原样拷贝到 M 段起点, M 段由 rb_emit_models 重建. */
+        long m_at = line_end;
+        while (m_at < res_at && m_at < pkg->n && !(body[m_at] == 'M' && m_at + 1 < pkg->n && body[m_at + 1] == ' ')) m_at++;
+        if (m_at >= res_at || body[m_at] != 'M') rb_die("--nets M section");
+        rb_put(&out, body + line_end, m_at - line_end);
+        if (rb_phase && tx_eqz(rb_phase, "assemble")) {
+            size_t mn; char *models = rb_phase_read("models", &mn);
+            rb_put(&out, models, (long)mn); mm_free(models);
+        } else if (rb_phase && tx_eqz(rb_phase, "resources")) {
+            rb_put(&out, body + m_at, res_at - m_at);
+        } else {
+            rb_nets_guard(nets, argv[2]);
+            rb_root = argv[2];
+            rb_arity_load(argv[2]);
+            rb_emit_models(&out, body, pkg, line_end, m_at, nets, routes);
+        }
+    } else rb_put(&out, body + line_end, res_at - line_end);
+    if (rb_phase && tx_eqz(rb_phase, "assemble")) {
+        size_t rn; char *resources = rb_phase_read("resources", &rn);
+        rb_put(&out, resources, (long)rn); mm_free(resources);
+    } else {
+    long resource_start = out.n;
+    for (i = 0; i < pkg->nr; i++) {
+        if (rb_hdr(body + pkg->res[i].name, pkg->res[i].n)) continue;
+        if (et.active && rb_is_m1_tape_key(body + pkg->res[i].name, pkg->res[i].n)) continue;
+        /* Resources already in the package are carried as they are. P3->P4 only
+           deflates the include/ headers this tool rewrites; an existing F row
+           keeps codec 0 here, so a P4 package is not "every row compressed". */
+        if (pkg->ver >= 4)
+            rb_emit_verbatim(&out, body + pkg->res[i].name, pkg->res[i].n, body + pkg->res[i].data, pkg->res[i].len,
+                             pkg->res[i].rawlen, pkg->res[i].codec, pkg->res[i].crc);
+        else if (out_ver >= 4)
+            rb_emit_packed(&out, body + pkg->res[i].name, pkg->res[i].n, body + pkg->res[i].data, pkg->res[i].len, 0);
+        else
+            rb_emit_raw(&out, body + pkg->res[i].name, pkg->res[i].n, body + pkg->res[i].data, pkg->res[i].len);
+    }
+    for (i = 0; i < rb_nfiles; i++) {
+        unsigned char key[5 + RB_REL];
+        char *bytes;
+        long reln = tx_len(rb_files[i].rel, RB_REL);
+        static const unsigned char pre[5] = {0, 'h', 'd', 'r', '/'};
+        if (reln < 0 || 5 + reln > (long)sizeof key) rb_die("include name");
+        if (mm_copy(key, (long)sizeof key, pre, 5)) rb_die("include name");
+        if (reln && mm_copy(key + 5, (long)sizeof key - 5, rb_files[i].rel, reln)) rb_die("include name");
+        bytes = cx_read(rb_files[i].full, &fn);
+        if (!bytes) rb_die("include read");
+        /* --no-compress-resources writes P3, whose F rows have no codec field:
+           emit the header raw then. Otherwise pack (or fall back to raw when
+           deflate does not shrink). */
+        if (!compress)
+            rb_emit_raw(&out, key, 5 + reln, (const unsigned char *)bytes, (long)fn);
+        else
+            rb_emit_packed(&out, key, 5 + reln, (const unsigned char *)bytes, (long)fn, fn > 0 && (compress_flat || !rb_flat_key(key, 5 + reln)));
+        mm_free(bytes);
+    }
+    if (et.active) {
+        int ek;
+        for (ek = 0; ek < et.n; ek++) {
+            long kl = tx_len(et.keys[ek], 128);
+            rb_emit_verbatim(&out, (const unsigned char *)et.keys[ek], kl,
+                             (const unsigned char *)et.data[ek], (long)et.len[ek], (long)et.len[ek], 0, et.crc[ek]);
+        }
+    }
+    rb_free_embed_tape(&et);
+    if (rb_phase && tx_eqz(rb_phase, "resources")) rb_phase_seal("resources", out.p + resource_start, out.n - resource_start);
+    }
+    cxpl_release(pkg, rb_drop);
+    chk.bytes = 0;
+    chk.length = 0;
+    chk.at = 0;
+    chk.allocate = rb_alloc;
+    chk.release = rb_drop;
+    chk.why = 0;
+    mm_fill(&chk.package, (long)sizeof chk.package, 0, (long)sizeof chk.package);
+    if (cxpk_decode(&chk, out.p, out.n)) rb_die(chk.why ? chk.why : "redecode");
+    rb_cat(incdir, RB_FULL, argv[2], 1, "include/cx-flat.h");
+    flat = cx_read(incdir, &fn);
+    if (!flat) rb_die("cx-flat.h");
+    {
+        int found = 0;
+        CxPackage *c = &chk.package;
+        for (i = 0; i < c->nr; i++) {
+            if (!rb_flat_key(out.p + c->res[i].name, c->res[i].n)) continue;
+            found = 1;
+            if (c->res[i].codec == 1) {
+                unsigned char *rb_raw;
+                if (c->res[i].rawlen != (int)fn) rb_die("cx-flat.h mismatch");
+                rb_raw = mm_alloc((long)fn);
+                if (!rb_raw) rb_die("cx-flat.h alloc");
+                if (cxcodec_inflate(rb_raw, (unsigned long)fn, out.p + c->res[i].data, (unsigned long)c->res[i].len)) {
+                    mm_free(rb_raw);
+                    rb_die("cx-flat.h inflate");
+                }
+                if (!mm_same(rb_raw, flat, (long)fn)) {
+                    mm_free(rb_raw);
+                    rb_die("cx-flat.h mismatch");
+                }
+                mm_free(rb_raw);
+            } else {
+                if ((long)fn != c->res[i].len || !mm_same(out.p + c->res[i].data, flat, (long)fn))
+                    rb_die("cx-flat.h mismatch");
+            }
+        }
+        if (!found) rb_die("cx-flat.h missing");
+        if (et_required && rb_verify_pkg_m1_tape(out.p, c) != rb_expected_m1_count())
+            rb_die("p3 output missing required tape/lnx-x86_64/* F records");
+    }
+    mm_free(flat);
+    cxpl_release(&chk.package, rb_drop);
+    pack_n = out.n;
+    tail[0] = 'U'; tail[1] = 'N'; tail[2] = 'I'; tail[3] = 'P';
+    tail[4] = 'K'; tail[5] = 'G'; tail[6] = '1'; tail[7] = 10;
+    for (i = 0; i < 8; i++) tail[8 + i] = (unsigned char)((pack_n >> (8 * i)) & 255);
+    rb_put(&out, tail, 16);
+    if (rb_phase) {
+        char parent[RB_FULL], real[RB_FULL], *slash; sy_stat_t st;
+        rb_cat(parent, RB_FULL, argv[4], 0, ""); slash = strrchr(parent, '/');
+        if (!slash || slash == parent) rb_die("phase output path");
+        *slash = 0;
+        if (sy_realpath(parent, real, RB_FULL) < 0 || strcmp(parent, real) || strcmp(real, rb_run) ||
+            (!sy_lstat(argv[4], &st) && st.kind != 'f')) rb_die("phase output must be a regular file directly in run");
+    }
+    fd = sy_open(argv[4], O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) rb_die("write package");
+    if (sy_write_all(fd, out.p, out.n) || sy_close(fd)) rb_die("write package");
+    cx_sha256_hex(out.p, (size_t)out.n, sha);
+    mm_free(out.p);
+    mm_free(file);
+    if (sy_mono(&t1)) rb_die("clock");
+    rb_say("p3", sha, out.n, rb_span(&t0, &t1));
+    return 0;
+}
+
+static char rb_rev_full[48];
+static char rb_snap[RB_FULL];
+static char rb_out_abs[RB_FULL];
+static char rb_pkg_abs[RB_FULL];
+static char rb_physical_root[RB_FULL];
+
+/* The pipe ceiling is overridable only so a test can shrink it and watch the timeout
+   path fire with a sleeping child; it can only shorten the 55s bound.  pr_run bounds in
+   whole seconds, so a value that is not a multiple of 1000 keeps the default. */
+static long rb_pipe_deadline(void) {
+    const char *v = sy_env("UNISACC_RB_PIPE_MS");
+    long ms = 0;
+    const char *p;
+    long cap = rb_lim_ms("rb.pipe");
+    if (!v || !v[0]) return cap;
+    for (p = v; *p >= '0' && *p <= '9'; p++) ms = ms * 10 + (*p - '0');
+    if (*p || ms < 1 || ms > cap) return cap;
+    if (ms % 1000) return cap;
+    return ms;
+}
+
+/* LABEL names the phase. A thin call of cxlib.procrun pr_run (process group killed at the
+   bound, stdout captured, stderr passed through). A child that outlives the ceiling makes the
+   run die here with "LABEL timeout after N ms": a timeout is not an ordinary failure and must
+   not reach the caller's generic message. A child that exits nonzero is reported with its rc
+   and returns -1 so the caller still dies with its own phase text. */
+static int rb_pipe(const char *label, char **argv, const char *cwd, char *out, int cap) {
+    pr_result r;
+    long m;
+    long pipe_timeout_ms = rb_pipe_deadline(); /* bound: 55s ceiling (cx-lint R2-timeout) */
+    int t = pr_run(label, argv, cwd, 0, (int)(pipe_timeout_ms / 1000), &r);
+    if (out && cap > 0) out[0] = 0;
+    if (r.err && r.errn) (void)sy_write_all(2, r.err, (long)r.errn);
+    if (t && r.timed_out) {
+        pr_free(&r);
+        sy_eprintf("release-build: %s timeout after %ld ms (child killed)\n", label, pipe_timeout_ms);
+        sy_exit(1);
+    }
+    if (t) { sy_eprintf("release-build: %s\n", r.why); pr_free(&r); return -1; }
+    if (r.rc) { sy_eprintf("release-build: %s child exited rc=%d\n", label, r.rc); pr_free(&r); return -1; }
+    if (out && cap > 0) {
+        m = (long)r.outn; if (m > cap - 1) m = cap - 1;
+        if (m > 0 && mm_copy(out, cap, r.out, m)) { pr_free(&r); return -1; }
+        /* Keep the 0.0.49 contract: callers read a trimmed line. The D5R rewrite copied every
+           captured byte, so rb_freeze saw 41 ("<40 hex>\n") instead of 40 and died on "rev";
+           with rb_die not exiting at the time the failure was silent (0.0.50 lesson). */
+        while (m > 0 && (out[m - 1] == '\n' || out[m - 1] == '\r')) m--;
+        if (m >= 0) out[m] = 0;
+    }
+    pr_free(&r);
+    return 0;
+}
+
+
+/* Replace *ROOT with the absolute snapshot of REV. Sources are that commit. */
+/* Two files equal by content (both must exist). */
+static int rb_same_file(const char *a, const char *b) {
+    size_t na = 0, nb = 0;
+    char *x = cx_read(a, &na), *y = cx_read(b, &nb);
+    int same = x && y && na == nb && mm_same(x, y, (long)na);
+    if (x) mm_free(x);
+    if (y) mm_free(y);
+    return same;
+}
+
+/* Put ROOT's product into the snapshot DIR. The run cache keys the compiler
+   identity on mtime/ctime, so rewriting an identical launcher in place makes
+   every later release-build call under DIR compile cold (~22 s). An APE
+   product already in DIR with the same launcher and build record is left
+   untouched (mtime/inode kept). A differing product is staged in a sibling
+   directory and renamed over (per-file atomic, safe against concurrent
+   freezes). A split product (unisacc.com.dev) keeps the plain full copy. */
+/* Copy optional paired ROOT/tape/{tapemode.so,manifest.tsv} into snapshot DIR/tape/.
+   Refuses symlinks, unpaired files, or manifest/so sha mismatch. Clears stale DIR/tape when ROOT has no tape/. */
+static int rb_verify_tape_manifest(const char *so_p, const char *mf_p) {
+    size_t sn = 0, mn = 0; char *sb, *mb; char so_sha[65]; long at = 0, off = 0, len = 0; int found = 0;
+    sb = cx_read(so_p, &sn);
+    if (!sb || sn == 0) { if (sb) mm_free(sb); return -1; }
+    cx_sha256_hex(sb, sn, so_sha);
+    mm_free(sb);
+    mb = cx_read(mf_p, &mn);
+    if (!mb || mn == 0) { if (mb) mm_free(mb); return -1; }
+    while (at < (long)mn) {
+        long e = at, ln, v = 0, q;
+        while (e < (long)mn && mb[e] != '\n') e++;
+        ln = e - at;
+        if (ln > 0 && mb[at + ln - 1] == '\r') ln--;
+        if (ln > 0 && mb[at] != '#') {
+            if (tx_field(mb + at, ln, '\t', 0, &off, &len) != 0) { mm_free(mb); return -1; }
+            if (len == 11 && tx_same(mb + at + off, 11, "tapemode.so", 11)) {
+                if (found) { mm_free(mb); return -1; }
+                if (tx_field(mb + at, ln, '\t', 1, &off, &len) != 0 || len != 64 || !tx_same(mb + at + off, 64, so_sha, 64)) { mm_free(mb); return -1; }
+                if (tx_field(mb + at, ln, '\t', 2, &off, &len) != 0 || len < 1 || len > 18) { mm_free(mb); return -1; }
+                for (q = 0; q < len; q++) { char c = mb[at + off + q]; if (c < '0' || c > '9') { mm_free(mb); return -1; } v = v * 10 + (c - '0'); }
+                if ((size_t)v != sn) { mm_free(mb); return -1; }
+                found = 1;
+            }
+        }
+        at = e + 1;
+    }
+    mm_free(mb);
+    return found ? 0 : -1;
+}
+
+/* Before any snapshot stage exists: a dry run of the snapshot's std materialization in a small TMPDIR
+   tree (the rev's pin table and manifests, plus one empty directory per cx/ entry the rev tracks, so a
+   still-tracked mirror is kept), so a missing cx-pkgs checkout refuses here and no .partial is left. */
+static void rb_std_precheck(const char *root, const char *rev) {
+    char tmp[RB_FULL], tar[RB_FULL], names[8192], launcher[RB_FULL];
+    char *has[] = {"git", "ls-tree", "--name-only", (char *)rev, "--", "build/ext-package-pins.tsv", 0};
+    if (rb_pipe("std precheck pin table", has, root, names, sizeof names)) rb_die("std precheck: ls-tree");
+    if (!names[0]) return;   /* rev has no pin table: nothing is pinned */
+    if (sy_mkdtemp(sy_tmpdir(), "rb-stdpre-", tmp, sizeof tmp) || cx_fmt(tar, sizeof tar, "%s.tar", tmp) ||
+        rb_root_launcher(root, launcher, sizeof launcher)) rb_die("std precheck: tmp");
+    char *pack[] = {"git", "archive", "--format=tar", "-o", tar, (char *)rev, "--", "build/ext-package-pins.tsv", "build/ext-package-files", 0};
+    char *unpack[] = {"tar", "-xf", tar, "-C", tmp, 0};
+    char *cxls[] = {"git", "ls-tree", "--name-only", (char *)rev, "--", "cx/", 0};
+    int bad = rb_pipe("std precheck archive", pack, root, 0, 0) || rb_pipe("std precheck extract", unpack, root, 0, 0) ||
+              rb_pipe("std precheck cx entries", cxls, root, names, sizeof names);
+    (void)sy_unlink(tar);
+    for (long i = 0, s = 0; !bad && i < (long)sizeof names; i++) {
+        char c = names[i];
+        if (c != '\n' && c != 0) continue;
+        char d[RB_FULL];
+        if (i > s && (cx_fmt(d, sizeof d, "%s/%.*s", tmp, (int)(i - s), names + s) || sy_mkdir_all(d, 0700))) bad = 1;
+        s = i + 1;
+        if (!c) break;
+    }
+    char *mat[] = {"sh", launcher, "tools/std-materialize.cx", "--", "materialize", "--root", tmp, "--copy", 0};
+    if (!bad && rb_pipe("std precheck materialize", mat, root, 0, 0)) bad = 2;
+    int rm = cx_rmtree(tmp);
+    if (bad == 2) rb_die("snapshot std precheck: std-materialize refused (set UNISACC_CXPKGS to a cx-pkgs checkout); no stage was built");
+    if (bad) rb_die("snapshot std precheck failed; no stage was built");
+    if (rm) rb_die("snapshot std precheck: tmp cleanup refused");
+}
+
+static void rb_freeze_tape(const char *root, const char *dir) {
+    static const char *names[2] = {"tape/tapemode.so", "tape/manifest.tsv"};
+    char std[RB_FULL], dtd[RB_FULL], s0[RB_FULL], s1[RB_FULL], s[RB_FULL], d[RB_FULL], t[RB_FULL];
+    sy_stat_t st_sd, st_dd, st0, st1;
+    int r_sd, r_dd, r0, r1, i;
+    if (cx_fmt(std, sizeof std, "%s/tape", root) || cx_fmt(dtd, sizeof dtd, "%s/tape", dir) ||
+        cx_fmt(s0, sizeof s0, "%s/%s", root, names[0]) || cx_fmt(s1, sizeof s1, "%s/%s", root, names[1])) rb_die("path");
+    r_sd = sy_lstat(std, &st_sd);
+    if (r_sd == 0 && st_sd.kind != 'd') rb_die("copy tape: source tape not dir");
+    if (r_sd != 0 && r_sd != -ENOENT) rb_die("copy tape: stat source tape");
+    r0 = (r_sd == 0) ? sy_lstat(s0, &st0) : -ENOENT;
+    r1 = (r_sd == 0) ? sy_lstat(s1, &st1) : -ENOENT;
+    if (r0 == -ENOENT && r1 == -ENOENT) {
+        r_dd = sy_lstat(dtd, &st_dd);
+        if (r_dd == -ENOENT) return;
+        if (r_dd != 0 || st_dd.kind != 'd') rb_die("copy tape: snapshot tape not dir");
+        for (i = 0; i < 2; i++) {
+            if (cx_fmt(d, sizeof d, "%s/%s", dir, names[i])) rb_die("path");
+            if (sy_lstat(d, &st0) == 0) { if (st0.kind != 'f' || sy_unlink(d)) rb_die("copy tape: clear stale"); }
+        }
+        if (sy_rmdir(dtd)) rb_die("copy tape: rmdir stale");
+        return;
+    }
+    if (r0 != 0 || r1 != 0 || st0.kind != 'f' || st1.kind != 'f') rb_die("copy tape: incomplete or non-regular sidecar");
+    if (rb_verify_tape_manifest(s0, s1) != 0) rb_die("copy tape: manifest sha mismatch");
+    r_dd = sy_lstat(dtd, &st_dd);
+    if (r_dd == 0 && st_dd.kind != 'd') rb_die("copy tape: snapshot tape not dir");
+    if (r_dd == -ENOENT && sy_mkdir(dtd, 0755)) rb_die("copy tape: mkdir");
+    for (i = 0; i < 2; i++) {
+        if (cx_fmt(s, sizeof s, "%s/%s", root, names[i]) || cx_fmt(d, sizeof d, "%s/%s", dir, names[i])) rb_die("path");
+        if (sy_lstat(d, &st0) == 0) {
+            if (st0.kind != 'f') rb_die("copy tape: snapshot target not regular");
+            if (rb_same_file(s, d)) continue;
+        }
+        if (cx_fmt(t, sizeof t, "%s/.fz-%d-%d", dtd, i, (int)getpid())) rb_die("path");
+        if (sy_copy(s, t, i == 0 ? 0755 : 0644)) { (void)sy_unlink(t); rb_die("copy tape: copy"); }
+        if (sy_rename(t, d)) { (void)sy_unlink(t); rb_die("copy tape: rename"); }
+    }
+}
+
+static void rb_freeze_product(const char *root, const char *dir) {
+    char sdev[RB_FULL], a[RB_FULL], b[RB_FULL], tmp[RB_FULL], cmd[2048];
+    char *sh[4];
+    if (cx_fmt(sdev, sizeof sdev, "%s/unisacc.com.dev", root)) rb_die("path");
+    if (sy_exists(sdev) == 1) {
+        if (pp_copy_product(root, dir)) rb_die("copy compiler");
+        if (cx_fmt(cmd, sizeof cmd, "cp %s/unisacc.com.build.json %s/unisacc.com.build.json", root, dir)) rb_die("path");
+        sh[0] = "sh"; sh[1] = "-c"; sh[2] = cmd; sh[3] = 0;
+        if (rb_pipe("copy compiler", sh, root, 0, 0)) rb_die("copy compiler");
+        rb_freeze_tape(root, dir);
+        return;
+    }
+    {
+        int same = 0;
+        if (cx_fmt(a, sizeof a, "%s/unisacc.com", root) || cx_fmt(b, sizeof b, "%s/unisacc.com", dir)) rb_die("path");
+        same = rb_same_file(a, b);
+        if (same) {
+            if (cx_fmt(a, sizeof a, "%s/unisacc.com.build.json", root) || cx_fmt(b, sizeof b, "%s/unisacc.com.build.json", dir)) rb_die("path");
+            same = rb_same_file(a, b);
+        }
+        if (same) {
+            rb_freeze_tape(root, dir);
+            sy_printf("release-build\tfreeze-product\tunchanged\n");
+            return;
+        }
+    }
+    if (cx_fmt(tmp, sizeof tmp, "%s/.fz-%d", dir, (int)getpid())) rb_die("path");
+    if (sy_exists(tmp) == 1 && cx_rmtree(tmp)) rb_die("copy compiler: stage-rm");
+    if (pp_copy_product(root, tmp)) rb_die("copy compiler: stage-copy");
+    if (cx_fmt(a, sizeof a, "%s/unisacc.com.build.json", root) || cx_fmt(b, sizeof b, "%s/unisacc.com.build.json", tmp)) rb_die("path");
+    if (cx_fmt(cmd, sizeof cmd, "cp %s %s", a, b)) rb_die("path");
+    sh[0] = "sh"; sh[1] = "-c"; sh[2] = cmd; sh[3] = 0;
+    if (rb_pipe("copy compiler", sh, root, 0, 0)) rb_die("copy compiler: stage-cp");
+    /* build record first, launcher last: a reader never sees a new launcher with an old record */
+    if (cx_fmt(a, sizeof a, "%s/unisacc.com.build.json", dir) || sy_rename(b, a)) rb_die("copy compiler: rename-record");
+    if (cx_fmt(a, sizeof a, "%s/unisacc.com", tmp) || cx_fmt(b, sizeof b, "%s/unisacc.com", dir) || sy_rename(a, b)) rb_die("copy compiler: rename-launcher");
+    /* both product files were renamed out, so the stage dir is normally empty: drop it with a plain rmdir. The
+       guarded cx_rmtree is only the fallback; a bootstrap-built release-build embeds a guard that predates the
+       HOME/.cache/unisacc/chains whitelist and would refuse the stage dir under the chains root. */
+    if (sy_rmdir(tmp) && cx_rmtree(tmp)) rb_die("copy compiler: stage-cleanup");
+    rb_freeze_tape(root, dir);
+    sy_printf("release-build\tfreeze-product\trewritten\n");
+}
+
+/* A chain-run child normally reuses an immutable, reader-locked snapshot.
+   A standalone freeze can populate a missing snapshot under the same writer inode. */
+static int rb_snapshot_tape_matches(const char *root, const char *snap) {
+    static const char *names[] = {"tape/tapemode.so", "tape/manifest.tsv"};
+    char src[2][RB_FULL], dst[2][RB_FULL];
+    sy_stat_t a, b;
+    int present = 0;
+    for (int i = 0; i < 2; i++) {
+        if (cx_fmt(src[i], sizeof src[i], "%s/%s", root, names[i]) ||
+            cx_fmt(dst[i], sizeof dst[i], "%s/%s", snap, names[i])) return 0;
+        int sr = sy_lstat(src[i], &a), dr = sy_lstat(dst[i], &b);
+        if (sr == -ENOENT && dr == -ENOENT) continue;
+        if (sr || dr || a.kind != 'f' || b.kind != 'f' || !rb_same_file(src[i], dst[i])) return 0;
+        present++;
+    }
+    return present == 0 || (present == 2 && rb_verify_tape_manifest(src[0], src[1]) == 0);
+}
+
+static int rb_snapshot_product_matches(const char *root, const char *snap) {
+    int layout = pp_layout(root);
+    if (layout < 0 || layout != pp_layout(snap)) return 0;
+    if (layout == 0 /* PP_APE: #define in productpkg.cx, not exported */) return 1; /* csl_status checked build record and launcher. */
+    char a[65], b[65];
+    return !pp_product_digest(root, a) && !pp_product_digest(snap, b) && tx_eqz(a, b);
+}
+
+static int rb_snapshot_ready(const char *root, const char *dir, const char *identity) {
+    return csl_status(dir, root, rb_rev_full, identity) == 1 &&
+           rb_snapshot_product_matches(root, dir) && rb_snapshot_tape_matches(root, dir);
+}
+
+static void rb_freeze(const char *rev, char **root_slot) {
+    char root[RB_FULL], spec[96], dir[RB_FULL], mark[RB_FULL], record[RB_FULL];
+    char cmd[2048], got[80], brief[11], identity[9000];
+    char *vp[5];
+    int i, n;
+    if (!rev || !rev[0] || !root_slot || !*root_slot) rb_die("rev");
+    if (sy_realpath(*root_slot, root, RB_FULL) < 0) rb_die("root");
+    rb_cat(rb_physical_root, RB_FULL, root, 0, "");
+    if (cx_fmt(spec, sizeof spec, "%s^{commit}", rev)) rb_die("rev");
+    vp[0] = "git";
+    vp[1] = "rev-parse";
+    vp[2] = "--verify";
+    vp[3] = spec;
+    vp[4] = 0;
+    if (rb_pipe("rev", vp, root, got, 80)) rb_die("rev");
+    n = 0;
+    while (got[n]) n++;
+    if (n != 40) rb_die("rev");
+    for (i = 0; i < 40; i++) {
+        char c = got[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) rb_die("rev");
+        rb_rev_full[i] = c;
+    }
+    rb_rev_full[40] = 0;
+    for (i = 0; i < 10; i++) brief[i] = rb_rev_full[i];
+    brief[10] = 0;
+    if (cr_snap(root, brief, 1, dir, sizeof dir)) rb_die("path");
+    if (csl_identity(root, rb_rev_full, identity, sizeof identity) ||
+        cx_fmt(mark, sizeof mark, "%s/.release-rev", dir) ||
+        cx_fmt(record, sizeof record, "%s/.chain-snap", dir)) rb_die("snapshot identity");
+    long until = sy_now_ms() + 2000;
+    int fd = csl_take(dir, rb_rev_full, 1, until);
+    if (fd < 0) rb_die("snapshot reader lock refused");
+    if (!rb_snapshot_ready(root, dir, identity)) {
+        sy_close(fd);
+        fd = csl_take(dir, rb_rev_full, 2, until);
+        if (fd < 0) rb_die("snapshot mutation needs exclusive lock");
+        if (!rb_snapshot_ready(root, dir, identity)) {
+            sy_stat_t st;
+            int present = sy_lstat(dir, &st);
+            if (present == -ENOENT) {
+                char stage[RB_FULL], archive[RB_FULL], owner[RB_FULL], src_receipt[RB_FULL], dst_receipt[RB_FULL];
+                rb_std_precheck(root, rb_rev_full);   /* refuses before any .partial exists */
+                if (cx_fmt(stage, sizeof stage, "%s.partial", dir) ||
+                    cx_fmt(owner, sizeof owner, "%s.owner", stage) ||
+                    cx_fmt(archive, sizeof archive, "%s.archive", stage) ||
+                    sy_lstat(stage, &st) != -ENOENT || sy_lstat(owner, &st) != -ENOENT ||
+                    sy_lstat(archive, &st) != -ENOENT || sy_mkdir(stage, 0700) ||
+                    cx_write(owner, identity, strlen(identity))) rb_die("snapshot partial requires recovery");
+                char *pack[] = {"git", "archive", "--format=tar", "-o", archive, rb_rev_full, 0};
+                char *unpack[] = {"tar", "-xf", archive, "-C", stage, 0};
+                /* std packages may be materialized (untracked): copy the pinned, re-hashed cache into the
+                   snapshot as real files (seed/ident.c does not follow symlinked directories) */
+                char launcher[RB_FULL];
+                if (rb_root_launcher(root, launcher, sizeof launcher)) rb_die("snapshot launcher path");
+                char *stdmat[] = {"sh", launcher, "tools/std-materialize.cx", "--", "materialize", "--root", stage, "--copy", 0};
+                if (rb_pipe("git archive", pack, root, 0, 0) || rb_pipe("extract", unpack, root, 0, 0) || sy_unlink(archive))
+                    rb_die("snapshot archive");
+                /* rb_std_precheck already ran this materialization before the stage existed */
+                if (rb_pipe("std-materialize", stdmat, root, 0, 0)) rb_die("snapshot std-materialize failed after a passing precheck");
+                if (cx_fmt(mark, sizeof mark, "%s/.release-rev", stage) ||
+                    cx_fmt(record, sizeof record, "%s/.chain-snap", stage) ||
+                    cx_fmt(src_receipt, sizeof src_receipt, "%s/ape-receipt.txt", root) ||
+                    cx_fmt(dst_receipt, sizeof dst_receipt, "%s/ape-receipt.txt", stage))
+                    rb_die("snapshot archive");
+                int sr = sy_lstat(src_receipt, &st);
+                if (sr != -ENOENT && (sr || st.kind != 'f' || sy_copy(src_receipt, dst_receipt, 0644)))
+                    rb_die("snapshot product receipt");
+                rb_freeze_product(root, stage);
+                if (cx_write(mark, rb_rev_full, 40) || cx_write(record, identity, strlen(identity)) ||
+                    !rb_snapshot_ready(root, stage, identity) || sy_rename(stage, dir) || sy_unlink(owner))
+                    rb_die("snapshot publication identity mismatch");
+            } else {
+                size_t mn = 0;
+                if (present || st.kind != 'd' || sy_lstat(mark, &st) || st.kind != 'f')
+                    rb_die("snapshot exists without a matching rev marker");
+                char *marker = cx_read(mark, &mn);
+                int ok = marker && mn == 40 && mm_same(marker, rb_rev_full, 40);
+                if (marker) mm_free(marker);
+                if (!ok) rb_die("snapshot exists without a matching rev marker");
+                rb_freeze_product(root, dir);
+                if (cx_write(record, identity, strlen(identity)) || !rb_snapshot_ready(root, dir, identity))
+                    rb_die("snapshot refresh identity mismatch");
+            }
+        }
+        sy_close(fd);
+        fd = csl_take(dir, rb_rev_full, 1, sy_now_ms() + 2000);
+        if (fd < 0 || !rb_snapshot_ready(root, dir, identity)) rb_die("snapshot changed after publication");
+    }
+    /* The reader fd closes at process exit, after p3 or slice has finished. */
+    n = 0;
+    while (dir[n]) {
+        if (n + 1 >= RB_FULL) rb_die("path");
+        rb_snap[n] = dir[n];
+        n++;
+    }
+    rb_snap[n] = 0;
+    *root_slot = rb_snap;
+    if (cx_fmt(cmd, sizeof cmd, "release-build\trev\t%s\tsnap=%s\n", rb_rev_full, rb_snap)) rb_die("report");
+    sy_printf("%s", cmd);
+}
+
+/* Root objects and whole-o share the ordered construction fact table. */
+#define RB_WHOLE_SRC cf_root_count()
+
+static int rb_is_whole(const char *t) {
+    return tx_eqz(t, "osx/x86_64") || tx_eqz(t, "osx/arm64") || tx_eqz(t, "win/x86_64") || tx_eqz(t, "win/arm64");
+}
+
+/* lnx slices use the entry-build object route (67 objects, entry-build caps at 160 link inputs).
+   osx/win stay whole-o; UNITOK2 cap is now 128 (9c8c45f366). */
+static int rb_is_objects(const char *t) {
+    return tx_eqz(t, "lnx/x86_64") || tx_eqz(t, "lnx/arm64");
+}
+
+static const char *rb_whole_slug(const char *t) {
+    if (tx_eqz(t, "osx/x86_64")) return "slice-osx-x86_64";
+    if (tx_eqz(t, "osx/arm64")) return "slice-osx-arm64";
+    if (tx_eqz(t, "win/x86_64")) return "slice-win-x86_64";
+    if (tx_eqz(t, "win/arm64")) return "slice-win-arm64";
+    if (tx_eqz(t, "lnx/x86_64")) return "slice-lnx-x86_64";
+    if (tx_eqz(t, "lnx/arm64")) return "slice-lnx-arm64";
+    return 0;
+}
+
+/* --target value, or lnx/x86_64 when the flag is absent. */
+static const char *rb_slice_target(int argc, char **argv) {
+    const char *t = "lnx/x86_64";
+    int i, seen = 0;
+    for (i = 5; i < argc; i++) {
+        if (!tx_eqz(argv[i], "--target")) continue;
+        if (seen || i + 1 >= argc) rb_die("slice target");
+        t = argv[i + 1];
+        seen = 1;
+    }
+    return t;
+}
+
+static void rb_whole_flags(int argc, char **argv) {
+    int i;
+    for (i = 5; i < argc; i++) {
+        if (tx_eqz(argv[i], "--target") || tx_eqz(argv[i], "--whole-phase")) {
+            if (i + 1 >= argc) rb_die("slice target");
+            i++;
+            continue;
+        }
+        rb_die("slice target");
+    }
+}
+
+static void rb_wline(int fd, const char *s) {
+    long n = tx_len(s, 240);
+    if (n < 0 || sy_write_all(fd, s, n)) rb_die("receipt");
+}
+
+/* Three receipt lines into DST[240] (at most 179 bytes) that name the tool behind a receipt:
+     tool_sha<TAB>HEX|UNREADABLE       sha256 of ROOT/tools/release-build.cx.  ROOT here is what the routes
+                                       are handed: the frozen snapshot of the rev, so this is the TRACKED
+                                       copy at that rev.  An uncommitted or untracked tool source is not
+                                       in the snapshot (a rev that does not track the file: UNREADABLE).
+     tool_run_sha<TAB>HEX|UNREADABLE   sha256 of the source this very program was started or compiled
+                                       from (__FILE__, as the path was given then: readable only while
+                                       the working directory and the file are still the same).
+     tool_src<TAB>MATCH|TOOL_SRC_MISMATCH|UNCOMPARED
+                                       whether the two agree; UNCOMPARED when either is UNREADABLE.
+   A receipt written by a defective tool revision (rb_die without its exit, 01ac82b13c..3d6589c0d7)
+   can be voided by tool_sha; TOOL_SRC_MISMATCH says the run was not made by the snapshot's tool
+   (edited working tree, another checkout).  None of the three is a new way for a finished build to
+   fail: they only record. */
+static void rb_tool_lines(const char *root, char *dst) {
+    char p[RB_FULL], hex[65], run[65];
+    char *src;
+    size_t n;
+    rb_cat(p, RB_FULL, root, 1, "tools/release-build.cx");
+    src = cx_read(p, &n);
+    hex[0] = 0;
+    if (src) cx_sha256_hex(src, n, hex);
+    mm_free(src);
+    src = cx_read(__FILE__, &n);
+    run[0] = 0;
+    if (src) cx_sha256_hex(src, n, run);
+    mm_free(src);
+    if (cx_fmt(dst, 240, "tool_sha\t%s\ntool_run_sha\t%s\ntool_src\t%s\n", hex[0] ? hex : "UNREADABLE", run[0] ? run : "UNREADABLE",
+               !hex[0] || !run[0] ? "UNCOMPARED" : tx_eqz(hex, run) ? "MATCH" : "TOOL_SRC_MISMATCH")) rb_die("tool lines");
+}
+
+/* Read a child's stdout until it exits or the wall clock expires. Both routes
+   that spawn a bounded child (whole-o and the objects route) use this one loop:
+   poll, drain, reaped-check, deadline. On expiry the child's whole process group
+   dies (sy_kill kills -pid then pid) and *timed_out is set; the caller decides
+   what to unlink and what to print. Returns 0 on a clean exit, 1 on timeout. */
+static int rb_wait_child(int pid, int fd, RbBuf *cap, long deadline_ms,
+                         int *exited, int *code) {
+    long long t0_ms = sy_now_ms();
+    for (;;) {
+        sy_pollfd_t pfd;
+        long k;
+        pfd.fd = fd;
+        pfd.events = 1;   /* readable */
+        pfd.revents = 0;
+        if (sy_poll(&pfd, 1, 200) < 0) rb_die("poll");
+        if (pfd.revents & 1) {
+            char tmp[4096];
+            k = sy_read(fd, tmp, 4096);
+            if (k > 0) rb_put(cap, tmp, k);
+            /* k==0 (EOF) or EAGAIN/EINTR: fall through to the reaped check */
+        }
+        *exited = 0;
+        if (sy_wait_status(pid, 1, exited, code, 0) < 0) rb_die("wait");
+        if (*exited) return 0;
+        if (sy_now_ms() - t0_ms > deadline_ms) {
+            sy_kill(pid);
+            return 1;
+        }
+    }
+}
+
+/* One complete whole -o with the internal 60s watchdog. No P3 splicing. */
+static int rb_whole(int argc, char **argv, const char *target) {
+    char *v[2 + 2 + 4 + 128 + 1];
+    char bound[RB_FULL], image[RB_FULL], rec[RB_FULL], line[240];
+    char srcs[128][RB_FULL];
+    char sha[65];
+    const char *slug;
+    RbBuf cap;
+    sy_ts_t t0, t1;
+    int n, i, fd, pid, exited, code, rfd;
+    long bytes;
+    size_t zn;
+    char *img;
+    slug = rb_whole_slug(target);
+    if (!slug) rb_die("slice target");
+    if (!argv[3] || !argv[3][0] || !sy_exists(argv[3])) rb_die("pkg");
+    rb_whole_flags(argc, argv);
+    /* whole-o compiles with the package this run just built, not the snapshot's
+       launcher: without this the child resolves models from the frozen
+       unisacc.com.dev package and e3 rejects on the first real source. */
+    {   char wcont[RB_FULL];
+        if (sy_realpath(argv[3], wcont, RB_FULL) < 0) rb_die("pkg");
+        if (ec_setenv("UNISA_CONTAINER", wcont, 1)) rb_die("env");
+    }
+    sy_mkdir(argv[4], 0755);
+    if (sy_realpath(argv[4], rb_out_abs, RB_FULL) < 0) rb_die("out");
+    argv[4] = rb_out_abs;
+    rb_cat(image, RB_FULL, argv[4], 1, slug);
+    rb_cat(bound, RB_FULL, argv[2], 1, "tools/bound");
+    if (sy_mono(&t0)) rb_die("clock");
+    n = 0;
+    /* The internal watchdog bounds the whole child and drains its output;
+       timeout cleanup removes any partial image before reporting refusal. */
+    /* osx/win whole-o must be able to compile with a generation candidate, not
+     * only the installed root product: UNISACC_CTOR (the same variable the lnx
+     * object route uses) names the compiler binary; unset keeps the historical
+     * `sh unisacc.com` behaviour. */
+    {
+        const char *ctor = sy_env("UNISACC_CTOR");
+        if (ctor && ctor[0]) {
+            v[n++] = (char *)ctor;
+        } else {
+            v[n++] = "/bin/sh";
+            v[n++] = "unisacc.com";
+        }
+    }
+    v[n++] = "-b";
+    v[n++] = (char *)target;
+    v[n++] = "-o";
+    v[n++] = image;
+    for (i = 0; i < RB_WHOLE_SRC; i++) {
+        rb_cat(srcs[i], RB_FULL, argv[2], 1, cf_root_source_for(i, target));
+        v[n++] = srcs[i];
+    }
+    v[n] = 0;
+    pid = sy_spawn_pipe(v, argv[2], SY_SPAWN_NO_PATH, &fd, 0);
+    if (pid < 0) rb_die("spawn");
+    if (sy_fd_nonblock(fd, 1)) rb_die("nonblock");
+    cap.p = 0;
+    cap.n = 0;
+    cap.cap = 0;
+    if (rb_wait_child(pid, fd, &cap, rb_whole_deadline(), &exited, &code)) {
+        /* The child's whole group is dead. Say what happened first, then drop
+           whatever half image it left behind (ENOENT is the normal case: the
+           child was killed before it wrote the image). */
+        int urc;
+        sy_close(fd);
+        if (cx_fmt(line, sizeof line, "release-build\twhole-o\ttarget=%s\ttimeout after %ldms\trc=1\n",
+                   target, rb_whole_deadline()))
+            rb_die("report");
+        sy_printf("%s", line);
+        urc = sy_unlink(image);
+        if (urc && urc != -ENOENT) rb_die("timeout unlink");
+        rb_die("whole-o timeout");
+    }
+    if (sy_close(fd)) rb_die("close child");
+    rb_put(&cap, "", 1);
+    sy_printf("%s", (char *)cap.p);
+    mm_free(cap.p);
+    if (sy_mono(&t1)) rb_die("clock");
+    if (!exited || code) rb_die("whole-o");
+    img = cx_read(image, &zn);
+    if (!img || zn > 2147483647UL) rb_die("image");
+    cx_sha256_hex(img, zn, sha);
+    bytes = (long)zn;
+    mm_free(img);
+    rb_cat(rec, RB_FULL, argv[4], 1, "receipt.txt");
+    rfd = sy_open(rec, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (rfd < 0) rb_die("receipt");
+    if (cx_fmt(line, sizeof line, "route\twhole-o\n")) rb_die("receipt");
+    rb_wline(rfd, line);
+    if (cx_fmt(line, sizeof line, "target\t%s\n", target)) rb_die("receipt");
+    rb_wline(rfd, line);
+    if (cx_fmt(line, sizeof line, "rev\t%s\n", rb_rev_full)) rb_die("receipt");
+    rb_wline(rfd, line);
+    if (cx_fmt(line, sizeof line, "image\t%s\n", slug)) rb_die("receipt");
+    rb_wline(rfd, line);
+    if (cx_fmt(line, sizeof line, "sha\t%s\n", sha)) rb_die("receipt");
+    rb_wline(rfd, line);
+    if (cx_fmt(line, sizeof line, "bytes\t%ld\n", bytes)) rb_die("receipt");
+    rb_wline(rfd, line);
+    if (cx_fmt(line, sizeof line, "ns\t%lld\n", rb_span(&t0, &t1))) rb_die("receipt");
+    rb_wline(rfd, line);
+    rb_tool_lines(argv[2], line);
+    rb_wline(rfd, line);
+    if (cx_fmt(line, sizeof line, "rc\t0\n")) rb_die("receipt");
+    rb_wline(rfd, line);
+    if (sy_close(rfd)) rb_die("receipt");
+    if (cx_fmt(line, sizeof line, "release-build\twhole-o\ttarget=%s\tsha=%s\tbytes=%ld\tns=%lld\trc=0\n",
+               target, sha, bytes, rb_span(&t0, &t1)))
+        rb_die("report");
+    sy_printf("%s", line);
+    return 0;
+}
+
+
+
+static int rb_slice(int argc, char **argv) {
+    char *v[80];
+    char bound[RB_FULL], tool[RB_FULL];
+    RbBuf cap;
+    sy_ts_t t0, t1;
+    int n, i, fd, pid, exited, code, is_elf = 0;
+    char sha_line[160];
+    const char *target;
+    if (argc < 5) rb_die("usage: slice ROOT PKG OUT [--target TARGET]");
+    if (argc - 5 > 66) rb_die("argv");
+    target = rb_slice_target(argc, argv);
+    if (rb_is_whole(target)) return rb_whole(argc, argv, target);
+    for (i = 5; i < argc; i++) if (tx_eqz(argv[i], "--whole-phase")) rb_die("whole-phase removed (0.0.50 D): Mac/Win phases are tools/whole-front.cx");
+    if (!rb_is_objects(target)) rb_die("slice target");
+    if (sy_realpath(argv[3], rb_pkg_abs, RB_FULL) < 0) rb_die("pkg");
+    argv[3] = rb_pkg_abs;
+    sy_mkdir(argv[4], 0755);
+    if (sy_realpath(argv[4], rb_out_abs, RB_FULL) < 0) rb_die("out");
+    argv[4] = rb_out_abs;
+    if (sy_mono(&t0)) rb_die("clock");
+    rb_cat(tool, RB_FULL, argv[2], 1, "tools/entry-build.cx");
+    {
+        const char *ctor = sy_env("UNISACC_CTOR");
+        unsigned char hdr[4];
+        int cfd;
+        if (!ctor || !ctor[0]) rb_die("UNISACC_CTOR (a constructor that links 96 inputs, e.g. the M4 candidate) is required for the lnx object route");
+        cfd = sy_open(ctor, O_RDONLY, 0);
+        if (cfd < 0) rb_die("UNISACC_CTOR open");
+        if (sy_read_full(cfd, hdr, 4) || sy_close(cfd)) rb_die("UNISACC_CTOR read");
+        is_elf = hdr[0] == 0x7f && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F';
+        n = 0;
+        if (!is_elf) v[n++] = "sh";
+        v[n++] = (char *)ctor;
+    }
+    v[n++] = tool;
+    v[n++] = "--";
+    v[n++] = argv[2];
+    v[n++] = argv[3];
+    v[n++] = argv[4];
+    /* pass the same constructor as entry-build's explicit constructor (its 4th
+       positional arg) so the link itself runs under the 96-cap product, not
+       the frozen 83343ec1 copy. */
+    v[n++] = (char *)sy_env("UNISACC_CTOR");
+    for (i = 5; i < argc; i++) v[n++] = argv[i];
+    v[n] = 0;
+    /* A bare-ELF constructor has no embedded package, so it finds one through UNISA_CONTAINER.
+       entry-build's own children must use the package this run is building, not the installed
+       one: set it here or the grandchild reports "package no package at <entry.elf>". */
+    if (ec_setenv("UNISA_CONTAINER", argv[3], 1)) rb_die("env");
+    /* APE constructors invoke sh through PATH; only direct ELF execution forbids lookup. */
+    pid = sy_spawn_pipe(v, argv[2], is_elf ? SY_SPAWN_NO_PATH : 0, &fd, 0);
+    if (pid < 0) rb_die("spawn");
+    if (sy_fd_nonblock(fd, 1)) rb_die("nonblock");
+    cap.p = 0;
+    cap.n = 0;
+    cap.cap = 0;
+    if (rb_wait_child(pid, fd, &cap, RB_OBJ_DEADLINE_MS, &exited, &code)) {
+        sy_close(fd);
+        rb_die("objects route: entry-build deadline exceeded (hang)");
+    }
+    if (sy_close(fd)) rb_die("close child");
+    /* the loop already reaped pid (nohang) and set exited/code on break */
+    rb_put(&cap, "", 1);
+    sy_printf("%s", (char *)cap.p);
+    mm_free(cap.p);
+    if (sy_mono(&t1)) rb_die("clock");
+    if (!exited || code) rb_die("entry-build");
+    if (cx_fmt(sha_line, sizeof sha_line, "release-build\tslice\tns=%lld\trc=0\n", rb_span(&t0, &t1)))
+        rb_die("report");
+    sy_printf("%s", sha_line);
+    {
+        char rec[RB_FULL], line[80];
+        int rfd;
+        long ln, ln2;
+        char tsl[240];
+        rb_cat(rec, RB_FULL, argv[4], 1, "receipt.txt");
+        if (cx_fmt(line, sizeof line, "rev\t%s\n", rb_rev_full)) rb_die("report");
+        ln = tx_len(line, 80);
+        if (ln < 0) rb_die("report");
+        rb_tool_lines(argv[2], tsl);
+        ln2 = tx_len(tsl, 240);
+        rfd = sy_open(rec, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (rfd < 0 || sy_write_all(rfd, line, ln) || ln2 < 0 || sy_write_all(rfd, tsl, ln2) || sy_close(rfd)) rb_die("receipt rev");
+    }
+    return 0;
+}
+
+/* Build the distributable package only after the bootstrap generations finish.
+   Resolve hot members through the package directory; physical indices may move. */
+static int rb_release_models(const char *input, const char *output, int require_m1_tape) {
+    int selected[7];
+    size_t n;
+    unsigned char *file = (unsigned char *)cx_read(input, &n);
+    PackageFooter foot;
+    CxPackageDecode dec = {0};
+    RbBuf out = {0};
+    dec.allocate = rb_alloc;
+    dec.release = rb_drop;
+    if (!file || n > 2147483647UL || !packagefooter_locate_bytes(file,(long)n,&foot) ||
+        foot.package_offset || foot.package_length + 16 != (long)n ||
+        cxpk_decode(&dec,file,foot.package_length)) rb_die("release models: invalid package");
+    CxPackage *p = &dec.package;
+    if (p->ver != 4) rb_die("release models: P4 required");
+    int tape_want = rb_expected_m1_count();
+    int tape_in = rb_verify_pkg_m1_tape(file, p);
+    if (tape_in < 0 || (tape_in > 0 && tape_in != tape_want))
+        rb_die("release models: incomplete or corrupt tape/lnx-x86_64/* F records");
+    if (require_m1_tape && tape_in != tape_want)
+        rb_die("release models: missing required tape/lnx-x86_64/* F records");
+    if (sn_count() != 7) rb_die("release models: changed image stage inventory");
+    for (int h = 0; h < 7; h++) {
+        const char *official, *stage;
+        if (sn_at(h, &official, &stage)) rb_die("release models: image stage inventory");
+        selected[h] = -1;
+        for (int s = 0; s < p->s; s++) {
+            CxPackageStage *d = &p->stages[s];
+            if (tx_eqz(d->route,"lnx/x86_64/image/O1") && tx_eqz(d->name,stage)) {
+                if (selected[h] >= 0) rb_die("release models: ambiguous stage");
+                selected[h] = d->model;
+            }
+        }
+        if (selected[h] < 0) rb_die("release models: missing stage");
+        for (int j = 0; j < h; j++)
+            if (selected[h] == selected[j]) rb_die("release models: aliased hot stages");
+    }
+    long last = 0;
+    for (int i = 0; i < p->m; i++) {
+        int wanted = 0;
+        for (int h = 0; h < 7; h++) if (selected[h] == i) wanted = 1;
+        if (!wanted) continue;
+        long start = p->off[i] - 2;
+        while (start >= last && file[start] != 'M') start--;
+        if (start < last || file[start+1] != ' ') rb_die("release models: header boundary");
+        int rawlen = p->raw[i];
+        if (rawlen < 9 || rawlen > 1073741824 || p->model_codec[i] != 1) rb_die("release models: invalid input extent");
+        unsigned char *raw = mm_alloc(rawlen);
+        if (!raw || cxcodec_inflate(raw,rawlen,file+p->off[i],p->len[i]) ||
+            dz_crc32(0,raw,rawlen) != p->crc[i] || !mm_same(raw,"UNINETB1N",9))
+            rb_die("release models: input CRC or binary network");
+        rb_put(&out,file+last,start-last);
+        char row[96];
+        if (cx_fmt(row,sizeof row,"M %d %d 0 %u\n",rawlen,rawlen,p->crc[i])) rb_die("release models: header");
+        rb_put(&out,row,strlen(row));
+        rb_put(&out,raw,rawlen);
+        mm_free(raw);
+        last = p->off[i] + p->len[i];
+    }
+    rb_put(&out,file+last,p->n-last);
+    if (tape_in == tape_want) {
+        CxPackageDecode out_chk = {0};
+        out_chk.allocate = rb_alloc;
+        out_chk.release = rb_drop;
+        if (cxpk_decode(&out_chk, out.p, out.n) || rb_verify_pkg_m1_tape(out.p, &out_chk.package) != tape_want)
+            rb_die("release models: lost tape/lnx-x86_64/* F records in output");
+        cxpl_release(&out_chk.package, rb_drop);
+    }
+    unsigned char footer[16] = "UNIPKG1\n";
+    unsigned long long bytes = out.n;
+    for (int k = 0; k < 8; k++) { footer[8+k] = (unsigned char)bytes; bytes >>= 8; }
+    rb_put(&out,footer,16);
+    if (sy_write_atomic(output,out.p,out.n,0644)) rb_die("release models: publish");
+    sy_printf("RELEASE_MODELS\traw=7\tmembers=%d\tbytes=%ld\n",p->m,out.n);
+    cxpl_release(p,rb_drop); mm_free(file); mm_free(out.p);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 4 && tx_eqz(argv[1], "release-models")) return rb_release_models(argv[2], argv[3], 0);
+    if (argc == 5 && tx_eqz(argv[1], "release-models") && tx_eqz(argv[4], "--require-m1-tape")) return rb_release_models(argv[2], argv[3], 1);
+    const char *rev = "HEAD";
+    int i;
+    if (argc >= 3 && tx_eqz(argv[1], "--rev")) {
+        rev = argv[2];
+        for (i = 1; i + 2 < argc; i++) argv[i] = argv[i + 2];
+        argc -= 2;
+        argv[argc] = 0;
+    }
+    if (argc >= 2 && (tx_eqz(argv[1], "p3") || tx_eqz(argv[1], "slice"))) {
+        /* ROOT is either a git work tree (frozen here into ROOT/out/release-snap-<rev>, as every
+           caller since 0.0.44 expects) or an already-frozen snapshot (no .git; must carry
+           include/cx-flat.h, the p3 header source).  candidate-chain passes the snapshot: freezing
+           it ran `git archive` outside a repository, and while rb_die did not exit (0.0.50 D) the
+           failure was silent, argv[2] pointed at an empty snapshot and p3 built a 1534381-byte
+           package with no \0hdr/ resources (chain g1 then failed "no such file cx.h"). */
+        char gitdir[4400], flat[4400];
+        if (argc < 3) rb_die("root");
+        if (cx_fmt(gitdir, sizeof gitdir, "%s/.git", argv[2]) || cx_fmt(flat, sizeof flat, "%s/include/cx-flat.h", argv[2])) rb_die("root path");
+        if (sy_exists(gitdir) == 1) rb_freeze(rev, &argv[2]);
+        else if (sy_exists(flat) == 1) {
+            if (!tx_eqz(rev, "HEAD")) rb_die("--rev needs a git work tree root, got a snapshot");
+            sy_printf("release-build\tsnapshot\t%s\n", argv[2]);
+        }
+        else rb_die("root is neither a git work tree (.git) nor a frozen snapshot (include/cx-flat.h)");
+    }
+    if (argc >= 2 && tx_eqz(argv[1], "p3")) return rb_p3(argc, argv);
+    if (argc >= 2 && tx_eqz(argv[1], "slice")) return rb_slice(argc, argv);
+    if (argc >= 3 && tx_eqz(argv[1], "freeze")) { rb_freeze(rev, &argv[2]); return 0; }
+    sy_eprintf("usage: [--rev REV] p3 ROOT SRC_PKG OUT_PKG | slice ROOT PKG OUT [entry-build flags] | freeze ROOT\n");
+    return 2;
+}
