@@ -1,7 +1,7 @@
-[English](README.md) | 中文
+[英文](README.md) | 中文
 
 <!--
-maintenance: keep README.md and README_zh.md in lockstep: same section ids in the same order, same link targets, same table rows; edit both in the same commit.
+维护：README.md 与 README_zh.md 保持相同的章节 ID、顺序、链接目标和表格行；在同一提交中更新。
 -->
 
 <a id="what"></a>
@@ -26,7 +26,7 @@ maintenance: keep README.md and README_zh.md in lockstep: same section ids in th
 <a id="layout"></a>
 ## 仓库雏形目录结构
 
-| 路径 | 职责说明 | Pre-v0.2.0 当前就绪状态 |
+| 路径 | 职责说明 | v0.2.0 发布前状态 |
 |---|---|---|
 | [`install.sh`](install.sh) / [`install.ps1`](install.ps1) | 跨平台单行安装脚本（强制核验 `SHA256SUMS`） | 已就绪（`v0.2.0` 发布前友好提示并指向过渡源） |
 | [`std.lock.tsv`](std.lock.tsv) | `cx.com` 内嵌绑定的 `cx-pkgs/std/` 提交 OID 与逐模块 SHA-256 锁表 | 表头契约已就绪，供 `v0.2.0` 导出器自动填充 |
