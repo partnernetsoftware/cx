@@ -1,5 +1,10 @@
 # cx v0.5.98 发布说明草案
 
+> **ARM64 notice**: The v0.5.98 ARM64 slices (Apple Silicon macOS, Linux ARM64, Windows ARM64) are **not usable** in this release (all 3 x86_64 targets — Linux x86_64, Intel macOS, Windows x86_64 — are verified PASS):
+> - `linux-arm64`: smoke `gap11_width` fails with `rc=5` (expected `42`).
+> - `windows-arm64`: strict selfhost `gen2` crashes with `0xC0000005` (`-1073741819`).
+> - `macos-arm64`: strict selfhost rejected by arm64 backend at `merged:118` (`cxm_name` 2D array).
+
 ## 编译器与运行库
 
 - r9c-final：修复多维数组成员下标的 `sizeof`、结构体复制和成员寻址、成员函数指针调用，以及无符号整数宽度和 Linux x86_64 `pollfd` 的数组步长。加入二进制浮点格式化、正确舍入的十进制解析，以及浮点复合赋值和返回值比较修复。
