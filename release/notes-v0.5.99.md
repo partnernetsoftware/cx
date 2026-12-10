@@ -56,6 +56,7 @@ The source release-blocker table marks `narrow-trunc`, `narrow-trunc-sizeof`, an
 
 ## Known issues
 
+- Octal integer literals in compile-time constant expressions (such as global/struct initializers, enum values, case labels, and array dimensions, e.g. `int gi = 022;`) are parsed as decimal (22 instead of 18); runtime expressions (e.g. `int li = 022;`, `sy_mkdir(d, 0700)`) are not affected. Fixed in v0.5.100.
 - Dynamic VLAs whose runtime size exceeds 4 KiB can crash on Windows x86_64 (e.g. `void f(int n){ char a[n]; a[0]=1; a[n-1]=2; }` with `n >= 4096`; fixed local frames >= 4 KiB are page-probed in v0.5.99); tracked for v0.5.100.
 - Linux x86_64's built-in size-class allocator is single-threaded; `malloc` and `free` are not thread-safe.
 - `macos-arm64`: `tests/conform-baseline.tsv` has no native conform baseline rows yet (build + all 6 static gates PASS natively in `48631612243`).
