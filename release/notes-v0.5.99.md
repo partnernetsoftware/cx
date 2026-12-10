@@ -56,6 +56,7 @@ The source release-blocker table marks `narrow-trunc`, `narrow-trunc-sizeof`, an
 
 ## Known issues
 
+- Linux x86_64 built-in `printf`/`snprintf` formatting and truncation: `%p` prints empty output, `%.0d` with value `0` prints `"0"` instead of empty, and `printf` output longer than 4095 bytes is silently truncated at 4095 bytes; fixed in v0.5.101.
 - Linux x86_64 built-in `read`, `write`, `open`, `close`, `fcntl`, and `waitpid` return raw negative `-errno` without setting `errno` (`errno=0`; network syscalls `connect`/`recv`/`send` are unaffected). Retry loops checking `errno == EINTR` (such as `waitpid` interrupted by `SIGALRM`/`SIGCHLD` or blocking `read` interrupted by a signal) can exit prematurely or misreport 0/EOF and corrupt child exit status; fixed in v0.5.101.
 - Octal integer literals in compile-time constant expressions (such as global/struct initializers, enum values, case labels, and array dimensions, e.g. `int gi = 022;`) are parsed as decimal (22 instead of 18); runtime expressions (e.g. `int li = 022;`, `sy_mkdir(d, 0700)`) are not affected. Fixed in v0.5.100.
 - Dynamic VLAs whose runtime size exceeds 4 KiB can crash on Windows x86_64 (e.g. `void f(int n){ char a[n]; a[0]=1; a[n-1]=2; }` with `n >= 4096`; fixed local frames >= 4 KiB are page-probed in v0.5.99); tracked for v0.5.100.
