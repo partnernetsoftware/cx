@@ -1756,14 +1756,28 @@ int cxm_bodyname(char *out, int p) {
     out[p] = '.'; out[p + 1] = 'c'; out[p + 2] = 'x'; out[p + 3] = 0;
     return 0;
 }
-/* write cxm_out to $TMPDIR/ua-cxif-<sha16>.h unless that file already holds these bytes */
+/* write cxm_out to $TMPDIR/ua-cxif-<user>-<sha16>.h unless that file already holds these bytes */
 int cxm_put(char *path) {
-    char hex[65]; char *td; int p; int k; int n;
+    char hex[65]; char *td; char *usr; int p; int k; int n; char ch;
     cxm_outsha(hex);
     td = getenv("TMPDIR"); if (td == 0 || td[0] == 0) td = getenv("TEMP");   /* TEMP: Windows, as the forwarding unit */
     if (td == 0 || td[0] == 0) td = "/tmp";
-    p = cxm_cpy(path, td, CXM_PATHW - 40);
+    usr = getenv("USER");
+    if (usr == 0 || usr[0] == 0) usr = getenv("LOGNAME");
+    if (usr == 0 || usr[0] == 0) usr = getenv("USERNAME");
+    if (usr == 0 || usr[0] == 0) usr = "u0";
+    p = cxm_cpy(path, td, CXM_PATHW - 60);
     k = cxm_cpy(path + p, "/ua-cxif-", 12); p = p + k;
+    k = 0;
+    while (usr[k] != 0 && k < 16) {
+        ch = usr[k];
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+            (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') {
+            path[p] = ch; p = p + 1;
+        }
+        k = k + 1;
+    }
+    path[p] = '-'; p = p + 1;
     k = 0; while (k < 16) { path[p] = hex[k]; p = p + 1; k = k + 1; }
     path[p] = '.'; path[p + 1] = 'h'; path[p + 2] = 0;
     n = cxm_rd(path, cxm_cmp, CXM_IFMAX);
