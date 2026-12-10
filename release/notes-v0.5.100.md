@@ -41,7 +41,7 @@
 
 - **Data model**: `cx` uses the LP64 data model on all targets, including Windows (`long` is 64-bit, unlike MSVC).
 - **Linux x86_64 built-in size-class allocator**: single-threaded only; `malloc` and `free` are not thread-safe (carried over from v0.5.98/v0.5.99).
-- **`macos-arm64` native conform baseline**: `tests/conform-baseline.tsv` has no native `macos-arm64` rows yet (observe-mode collection hook `#93` is wired in v0.5.100; pending native runner completion).
+- **`macos-arm64` native conform baseline**: `tests/conform-baseline.tsv` has no native `macos-arm64` rows yet (conform baseline missing, LP64 probe not reached; observe-mode collection hook `#93` is wired in v0.5.100).
 - **`137_funcall_struct_args.c`**: stdout is byte-identical to `cc`; `cx` exits `0` per C99/C11 `main()` implicit `return 0` (system `cc` in C89 mode returns `26`).
 - **Remaining `TCC_ORACLE COMPILE_REFUSE` cases**: include GNU `__attribute__((__cleanup__))`, inline assembly, atomics, TLS, POSIX `setjmp`/`signal`, and K&R old-style functions.
 - **Windows `libc-file-handles.fopen-append`**: tracked under `KNOWN_BREAK(expires=2026-12-16)` in `tests/conform-baseline.tsv` (enforced by UTC expiry gate).
@@ -59,6 +59,6 @@
 | `macos-x86_64` `fgets-no-nl` & `fopen-append` XFAILs (v0.5.98) | **Fixed in v0.5.99** (`48/48 PASS`) |
 | `linux-arm64` APE matrix `gap11_width` rc=5 (v0.5.98) | **Fixed in v0.5.100** (`#64` in `cx-ape-matrix.yml`) |
 | Dynamic VLAs > 4 KiB on Windows x86_64 (v0.5.99) | **Fixed in v0.5.100** (`#98`, `WIN_VLA_STACK_PROBE PASS`) |
-| `windows-arm64` `0xC0000005` / LLP64 `long` truncation (v0.5.98, v0.5.99) | **Fixed in v0.5.100** (`#131` + `#135` unified LP64; pending final native CI) |
+| `windows-arm64` `0xC0000005` / LLP64 `long` truncation (v0.5.98, v0.5.99) | **Fixed in v0.5.100** (`#131` + `#135` unified LP64; verified on native CI run `48655267704`) |
 | Linux x86_64 allocator single-threaded (v0.5.98, v0.5.99) | **Still open** (listed above) |
-| `macos-arm64` native conform baseline rows (v0.5.98, v0.5.99) | **Still open** (listed above; observe hook `#93` active) |
+| `macos-arm64` native conform baseline rows (v0.5.98, v0.5.99) | **Still open** (conform baseline missing, LP64 probe not reached; observe hook `#93` active) |
