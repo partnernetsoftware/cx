@@ -39,6 +39,7 @@
 
 ## Known issues
 
+- Linux x86_64 built-in `read`, `write`, `open`, `close`, `fcntl`, and `waitpid` return raw negative `-errno` without setting `errno` (`errno=0`; network syscalls `connect`/`recv`/`send` are unaffected). Retry loops checking `errno == EINTR` (such as `waitpid` interrupted by `SIGALRM`/`SIGCHLD` or blocking `read` interrupted by a signal) can exit prematurely or misreport 0/EOF and corrupt child exit status; fixed in v0.5.101.
 - **Data model**: `cx` uses the LP64 data model on all targets, including Windows (`long` is 64-bit, unlike MSVC).
 - **Linux x86_64 built-in size-class allocator**: single-threaded only; `malloc` and `free` are not thread-safe (carried over from v0.5.98/v0.5.99).
 - **`macos-arm64` native conform baseline**: `tests/conform-baseline.tsv` has no native `macos-arm64` rows yet (conform baseline missing, LP64 probe not reached; observe-mode collection hook `#93` is wired in v0.5.100).
