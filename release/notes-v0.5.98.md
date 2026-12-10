@@ -21,6 +21,7 @@
 
 ## Known issues
 
+- Linux x86_64 built-in `read`, `write`, `open`, `close`, `fcntl`, and `waitpid` return raw negative `-errno` without setting `errno` (`errno=0`; network syscalls `connect`/`recv`/`send` are unaffected). Retry loops checking `errno == EINTR` (such as `waitpid` interrupted by `SIGALRM`/`SIGCHLD` or blocking `read` interrupted by a signal) can exit prematurely or misreport 0/EOF and corrupt child exit status; fixed in v0.5.101.
 - Functions with large stack frames crossing an uncommitted 4 KiB guard page (e.g. >1 MiB locals exceeding PE `SizeOfStackCommit`) crash with `0xC0000005` on Windows x86_64 due to missing stack probing; fixed in v0.5.99.
 - Octal integer literals in compile-time constant expressions (such as global/struct initializers, enum values, case labels, and array dimensions, e.g. `int gi = 022;`) are parsed as decimal (22 instead of 18); runtime expressions (e.g. `int li = 022;`, `sy_mkdir(d, 0700)`) are not affected. Fixed in v0.5.100.
 - Building from source on Windows fails in `tools/gen-libc-embed.cx` (hard-coded `/tmp` path); the released `cx.com` is not affected; fixed in v0.5.99.
