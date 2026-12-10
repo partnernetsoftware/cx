@@ -199,6 +199,7 @@ typedef struct {
     int last_is_uns; /* 1 if last evaluated expression in rax is unsigned integer */
     uint32_t last_ty; /* Unit B step (a): shared 32-bit CxTy result slot (write-only in step a) */
     int last_push_rax_end; /* code offset right after push rax (0x50), or -1 */
+    int in_sizeof_bitfield;
     int os_kind; /* 0=lnx/osx, 2=win/x86_64 */
     int fmt_slots;
     char bound_var[8][64];
@@ -2035,7 +2036,6 @@ static int x64_walk_address(Cg *g, X64Address *a, int from_value, int writing) {
             a->count = s->field_count[fi]; a->dim2 = s->field_dim2[fi]; a->dim3 = s->field_dim3[fi];
             a->bit_width = s->field_bit_width[fi];
             a->bit_shift = s->field_bit_shift[fi];
-            if (unevaluated && a->bit_width) { cg_refuse(g, "addr-path", "bitfield-sizeof"); return 0; }
         } else if (eat_ch(g, '[')) {
             if (!a->count) {
                 if (!cx_ty_ptr(a->ty)) { cg_refuse(g, "addr-path", "deref-nonptr"); return 0; }
@@ -2148,7 +2148,57 @@ static void x64_member_result(Cg *g, X64Address *a) {
     } else x64_set_value(g, a->ty);
 }
 
-/* Resolve a constant sizeof without invoking expression code generation. */
+/* Type the expression with the ordinary conversions, then discard its
+ * provisional output. Statement expressions can mutate declarations and
+ * control-flow state, so they are outside this unevaluated path. */
+static int x64_sizeof_bitfield_expr(Cg *g, const char *operand, int paren) {
+    if (!paren || *g->p == ')') {
+        cg_refuse(g, "addr-path", "bitfield-sizeof");
+        return 0;
+    }
+    int len = g->len, rolen = g->rolen, bss = g->bss_len;
+    int fixups = g->nfixups, strfix = g->nstrfix, gotos = g->ngotos;
+    int push_end = g->last_push_rax_end;
+    int64_t count_bytes = g_cnt_bytes;
+    unsigned char freed[MAX_LOCALS];
+    for (int i = 0; i < g->nlocals; i++) freed[i] = (unsigned char)g->locals[i].is_freed;
+    g->p = operand;
+    g->last_push_rax_end = -1;
+    g->in_sizeof_bitfield++;
+    parse_expr_raw(g);
+    g->in_sizeof_bitfield--;
+    int size = x64_object_width(g, g->last_ty);
+    x64_set_value(g, cx_ty_make(4, 1, 0, 0, 0));
+    g->last_is_uns = 1;
+    for (int i = 0; i < g->nlocals; i++) g->locals[i].is_freed = freed[i];
+    g->len = len; g->rolen = rolen; g->bss_len = bss;
+    g->nfixups = fixups; g->nstrfix = strfix; g->ngotos = gotos;
+    g->last_push_rax_end = push_end;
+    g_cnt_bytes = count_bytes;
+    if (!g->err && size <= 0) cg_refuse(g, "addr-path", "bitfield-sizeof-type");
+    return g->err ? 0 : size;
+}
+
+/* Look through parentheses around the leading field, without treating the
+ * field itself as an rvalue in sizeof(((p->field))). */
+static int x64_grouped_bitfield_size(Cg *g, const char *start) {
+    int groups = 0;
+    while (eat_ch(g, '(')) groups++;
+    char name[64];
+    if (read_ident(g, name) && x64_postfix_start(g)) {
+        int li = find_local_idx(g, name);
+        int gi = li < 0 ? find_global_idx(g, name) : -1;
+        X64Address a;
+        if (x64_named_type(g, li, gi, &a) && x64_walk_address(g, &a, 0, -1) && a.bit_width) {
+            while (groups && eat_ch(g, ')')) groups--;
+            return x64_sizeof_bitfield_expr(g, start, 1);
+        }
+    }
+    g->p = start;
+    return 0;
+}
+
+/* Resolve a constant sizeof, using expression type only when necessary. */
 static int parse_const_sizeof(Cg *g, int64_t *out) {
     int paren = eat_ch(g, '(');
     if (paren) {
@@ -2180,14 +2230,25 @@ static int parse_const_sizeof(Cg *g, int64_t *out) {
         g->p = start;
     }
 
+    const char *operand = g->p;
+    skip_ws(g);
+    if (paren && *g->p == '(') {
+        int size = x64_grouped_bitfield_size(g, operand);
+        if (g->err) return 0;
+        if (size > 0) {
+            if (!eat_ch(g, ')')) return 0;
+            *out = size;
+            return 1;
+        }
+    }
     char name[64];
     if (!read_ident(g, name)) return 0;
     int li = find_local_idx(g, name);
     int gi = li < 0 ? find_global_idx(g, name) : -1;
     X64Address addr;
     if (!x64_named_type(g, li, gi, &addr) || !x64_walk_address(g, &addr, 0, -1)) return 0;
+    int64_t bytes = addr.bit_width ? x64_sizeof_bitfield_expr(g, operand, paren) : x64_object_width(g, addr.ty);
     if (paren && !eat_ch(g, ')')) return 0;
-    int64_t bytes = x64_object_width(g, addr.ty);
     if (bytes <= 0) return 0;
     if (addr.count) bytes *= addr.count;
     if (addr.dim2) bytes *= addr.dim2;
@@ -2824,6 +2885,7 @@ static void parse_primary(Cg *g) {
     }
     if (eat_ch(g, '(')) {
         if (eat_ch(g, '{')) {
+            if (g->in_sizeof_bitfield) { cg_refuse(g, "addr-path", "bitfield-sizeof-stmt-expr"); return; }
             int state = g->vla_state;
             while (!eat_ch(g, '}')) {
                 if (!*g->p || g->err) { cg_refuse(g, "stmt-expr", ""); return; }
@@ -3037,6 +3099,7 @@ static void parse_primary(Cg *g) {
     }
     if (eat_kw(g, "sizeof")) {
         int has_paren = eat_ch(g, '(');
+        const char *operand = g->p;
         int sz = 8;
         int matched_type = 0;
         if (has_paren) {
@@ -3065,7 +3128,10 @@ static void parse_primary(Cg *g) {
         if (matched_type) {}
         else {
             skip_ws(g);
-            if (*g->p == '"') {
+            if (has_paren && *g->p == '(' && (sz = x64_grouped_bitfield_size(g, operand)) > 0) {
+                /* The expression parser left the closing parenthesis. */
+            } else if (g->err) return;
+            else if (*g->p == '"') {
                 int sl = 0;
                 for (;;) {
                     g->p++;
@@ -3129,7 +3195,7 @@ static void parse_primary(Cg *g) {
                 if (!is_deref && x64_named_type(g, lidx, gidx, &a) &&
                     (postfix || (cx_ty_base(a.ty) == 6 && !cx_ty_ptr(a.ty)))) {
                     if (postfix && !x64_walk_address(g, &a, 0, -1)) return;
-                    sz = x64_object_width(g, a.ty);
+                    sz = a.bit_width ? x64_sizeof_bitfield_expr(g, operand, has_paren) : x64_object_width(g, a.ty);
                     if (sz <= 0) { g->err = 1; return; }
                     if (a.count) sz *= a.count;
                     if (a.dim2) sz *= a.dim2;
