@@ -102,8 +102,8 @@ typedef struct {
     int nbreak;
     int cont_pos[MAX_BREAKS];
     int ncont;
-    int cont_target; /* >= 0 if known ahead (while), -1 if patched later (for) */
-    int vla_rsp_off;
+    int cont_target; /* >=0: direct; -1: deferred do condition; -2: switch */
+    int vla_state;
 } LoopCtx;
 
 typedef struct {
@@ -182,10 +182,17 @@ typedef struct {
     int naliases;
     char label_names[32][64];
     int label_offs[32];
+    int label_vla[32];
     int nlabels;
     char goto_names[64][64];
     int goto_patches[64];
+    int goto_vla[64]; /* -1 for a label address, not a jump */
     int ngotos;
+    int vla_parent[MAX_LOCALS];
+    int vla_saved_rsp[MAX_LOCALS];
+    int nvla;
+    int vla_state;
+    int has_computed_goto;
     LoopCtx loops[MAX_LOOPS];
     int nloops;
     int last_is_dbl; /* 1 if last evaluated expression in rax is IEEE 754 double */
@@ -1144,6 +1151,38 @@ static void emit_load_rbp(Cg *g, int off) {
     }
     /* mov rax, [rbp + disp32] -> 48 8b 85 disp32 */
     eb(g, 0x48); eb(g, 0x8b); eb(g, 0x85); e32(g, (uint32_t)off);
+}
+
+/* Return the checkpoint for the first VLA being left, or 1 if the
+ * destination requires a VLA that is not live on the source edge. */
+static int x64_vla_exit_off(Cg *g, int from, int to) {
+    int off = 0;
+    while (from != to) {
+        if (!from) return 1;
+        off = g->vla_saved_rsp[from - 1];
+        from = g->vla_parent[from - 1];
+    }
+    return off;
+}
+
+static void x64_vla_restore(Cg *g, int off) {
+    if (!off) return;
+    eb(g, 0x48); eb(g, 0x8b); eb(g, 0xa5); e32(g, (uint32_t)off); /* mov rsp, [rbp+off] */
+}
+
+static void x64_vla_end_scope(Cg *g, int state) {
+    x64_vla_restore(g, x64_vla_exit_off(g, g->vla_state, state));
+    g->vla_state = state;
+}
+
+static void x64_vla_checkpoint(Cg *g) {
+    if (g->has_computed_goto) { cg_refuse(g, "vla-computed-goto", ""); return; }
+    int off = add_local_slots(g, "", 1);
+    if (g->err) return;
+    eb(g, 0x48); eb(g, 0x89); eb(g, 0xa5); e32(g, (uint32_t)off); /* mov [rbp+off], rsp */
+    g->vla_saved_rsp[g->nvla] = off;
+    g->vla_parent[g->nvla] = g->vla_state;
+    g->vla_state = ++g->nvla;
 }
 static void emit_store_rbp(Cg *g, int off) {
     if (off >= -128 && off <= 127) {
@@ -2597,11 +2636,13 @@ static void parse_primary(Cg *g) {
     }
     if (eat_ch(g, '(')) {
         if (eat_ch(g, '{')) {
+            int state = g->vla_state;
             while (!eat_ch(g, '}')) {
                 if (!*g->p || g->err) { cg_refuse(g, "stmt-expr", ""); return; }
                 parse_stmt(g);
             }
             if (!eat_ch(g, ')')) { cg_refuse(g, "stmt-expr", ""); return; }
+            x64_vla_end_scope(g, state);
             return;
         }
         const char *inner = g->p;
@@ -5030,6 +5071,7 @@ static void parse_unary(Cg *g) {
             strncpy(g->goto_names[g->ngotos], lname, 63);
             g->goto_names[g->ngotos][63] = 0;
             g->goto_patches[g->ngotos] = g->len;
+            g->goto_vla[g->ngotos] = -1;
             g->ngotos++;
         }
         e32(g, 0);
@@ -7791,6 +7833,8 @@ static void parse_stmt(Cg *g) {
     }
     if (eat_kw(g, "goto")) {
         if (eat_ch(g, '*')) {
+            if (g->nvla) { cg_refuse(g, "vla-computed-goto", ""); return; }
+            g->has_computed_goto = 1;
             parse_expr(g);
             if (!eat_ch(g, ';')) { cg_refuse(g, "computed-goto", ""); return; }
             eb(g, 0xff); eb(g, 0xe0); /* jmp rax */
@@ -7804,6 +7848,7 @@ static void parse_stmt(Cg *g) {
             strncpy(g->goto_names[g->ngotos], lname, 63);
             g->goto_names[g->ngotos][63] = 0;
             g->goto_patches[g->ngotos] = g->len;
+            g->goto_vla[g->ngotos] = g->vla_state;
             g->ngotos++;
         }
         e32(g, 0);
@@ -7821,6 +7866,7 @@ static void parse_stmt(Cg *g) {
                     strncpy(g->label_names[g->nlabels], lname, 63);
                     g->label_names[g->nlabels][63] = 0;
                     g->label_offs[g->nlabels] = g->len;
+                    g->label_vla[g->nlabels] = g->vla_state;
                     g->last_push_rax_end = -1;
                     g->nlabels++;
                 }
@@ -7857,16 +7903,19 @@ static void parse_stmt(Cg *g) {
     }
     if (eat_kw(g, "unsafe")) {
         if (!eat_ch(g, '{')) { g->err = 1; return; }
+        int state = g->vla_state;
         g->in_unsafe++;
         while (!eat_ch(g, '}')) {
             if (!*g->p || g->err) { g->err = 1; return; }
             parse_stmt(g);
         }
+        x64_vla_end_scope(g, state);
         g->in_unsafe--;
         clear_freed_flags(g);
         return;
     }
     if (eat_ch(g, '{')) {
+        int state = g->vla_state;
         int stops = 0;
         while (!eat_ch(g, '}')) {
             if (!*g->p || g->err) { g->err = 1; return; }
@@ -7876,19 +7925,8 @@ static void parse_stmt(Cg *g) {
             if (g->nlabels != labels) stops = 0;
             if (g->stmt_stops) stops = 1;
         }
+        x64_vla_end_scope(g, state);
         g->stmt_stops = stops;
-        return;
-    }
-    if (eat_kw(g, "do")) {
-        int lp = g->len;
-        parse_stmt(g);
-        if (!eat_kw(g, "while") || !eat_ch(g, '(')) { g->err = 1; return; }
-        parse_expr(g);
-        if (!eat_ch(g, ')') || !eat_ch(g, ';')) { g->err = 1; return; }
-        eb(g, 0x48); eb(g, 0x85); eb(g, 0xc0); /* test rax, rax */
-        eb(g, 0x0f); eb(g, 0x85); e32(g, (uint32_t)(lp - (g->len + 4))); /* jnz lp */
-        clear_freed_flags(g);
-        g->stmt_stops = 0;
         return;
     }
     if (eat_kw(g, "return")) {
@@ -7990,13 +8028,14 @@ static void parse_stmt(Cg *g) {
         emit_store_rbp(g, sw_off);
         if (g->nloops >= MAX_LOOPS) { g->err = 1; return; }
         LoopCtx *lc = &g->loops[g->nloops++];
-        lc->nbreak = 0; lc->ncont = 0; lc->cont_target = -1; lc->vla_rsp_off = 0;
+        lc->nbreak = 0; lc->ncont = 0; lc->cont_target = -2; lc->vla_state = g->vla_state;
         eb(g, 0xe9); /* enter the case tests, not the first body */
         int next_test_jmp = g->len; e32(g, 0);
         int default_pos = -1;
         while (!eat_ch(g, '}')) {
             if (!*g->p || g->err) { g->err = 1; return; }
             if (eat_kw(g, "case")) {
+                if (g->vla_state != lc->vla_state) { cg_refuse(g, "vla-switch-entry", "case"); return; }
                 clear_freed_flags(g);
                 int64_t cv = 0;
                 if (!parse_const_int(g, &cv)) { g->err = 1; return; }
@@ -8036,6 +8075,7 @@ static void parse_stmt(Cg *g) {
                 }
                 patch32(g, fallthrough_jmp, g->len - (fallthrough_jmp + 4));
             } else if (eat_kw(g, "default")) {
+                if (g->vla_state != lc->vla_state) { cg_refuse(g, "vla-switch-entry", "default"); return; }
                 clear_freed_flags(g);
                 if (!eat_ch(g, ':')) { g->err = 1; return; }
                 if (default_pos >= 0) { cg_refuse(g, "switch-duplicate-default", "default"); return; }
@@ -8044,6 +8084,7 @@ static void parse_stmt(Cg *g) {
                 parse_stmt(g);
             }
         }
+        x64_vla_end_scope(g, lc->vla_state);
         g->nloops--;
         int end_pos = g->len, k;
         /* Only a dispatch miss jumps to default; textual fallthrough is unchanged. */
@@ -8098,6 +8139,7 @@ static void parse_stmt(Cg *g) {
         if (!eat_ch(g, ';') || g->nloops <= 0) { g->err = 1; return; }
         LoopCtx *lc = &g->loops[g->nloops - 1];
         if (lc->nbreak >= MAX_BREAKS) { g->err = 1; return; }
+        x64_vla_restore(g, x64_vla_exit_off(g, g->vla_state, lc->vla_state));
         eb(g, 0xe9);
         lc->break_pos[lc->nbreak++] = g->len;
         e32(g, 0);
@@ -8106,11 +8148,11 @@ static void parse_stmt(Cg *g) {
     }
     if (eat_kw(g, "continue")) {
         if (!eat_ch(g, ';') || g->nloops <= 0) { g->err = 1; return; }
-        LoopCtx *lc = &g->loops[g->nloops - 1];
-        if (lc->vla_rsp_off != 0) {
-            emit_load_rbp(g, lc->vla_rsp_off);
-            eb(g, 0x48); eb(g, 0x89); eb(g, 0xc4); /* mov rsp, rax */
-        }
+        int loop = g->nloops - 1;
+        while (loop >= 0 && g->loops[loop].cont_target == -2) loop--;
+        if (loop < 0) { cg_refuse(g, "continue-outside-loop", ""); return; }
+        LoopCtx *lc = &g->loops[loop];
+        x64_vla_restore(g, x64_vla_exit_off(g, g->vla_state, lc->vla_state));
         if (lc->cont_target >= 0) {
             eb(g, 0xe9);
             e32(g, (uint32_t)(lc->cont_target - (g->len + 4)));
@@ -8214,7 +8256,7 @@ static void parse_stmt(Cg *g) {
         patch32(g, jmp_body, g->len - (jmp_body + 4));
         if (g->nloops >= MAX_LOOPS) { g->err = 1; return; }
         LoopCtx *lc = &g->loops[g->nloops++];
-        lc->nbreak = 0; lc->ncont = 0; lc->cont_target = step_pos; lc->vla_rsp_off = 0;
+        lc->nbreak = 0; lc->ncont = 0; lc->cont_target = step_pos; lc->vla_state = g->vla_state;
         int pushed_bound = 0;
         if (loop_init_zero && loop_bmax > 0 && g->nbounds < 8) {
             strncpy(g->bound_var[g->nbounds], loop_ivar, 63);
@@ -8224,6 +8266,7 @@ static void parse_stmt(Cg *g) {
             pushed_bound = 1;
         }
         parse_stmt(g);
+        x64_vla_end_scope(g, lc->vla_state);
         if (pushed_bound) g->nbounds--;
         g->nloops--;
         eb(g, 0xe9); e32(g, (uint32_t)(step_pos - (g->len + 4)));
@@ -8238,8 +8281,9 @@ static void parse_stmt(Cg *g) {
         int body_pos = g->len;
         if (g->nloops >= MAX_LOOPS) { g->err = 1; return; }
         LoopCtx *lc = &g->loops[g->nloops++];
-        lc->nbreak = 0; lc->ncont = 0; lc->cont_target = -1; lc->vla_rsp_off = 0;
+        lc->nbreak = 0; lc->ncont = 0; lc->cont_target = -1; lc->vla_state = g->vla_state;
         parse_stmt(g);
+        x64_vla_end_scope(g, lc->vla_state);
         g->nloops--;
         int cond_pos = g->len, k;
         for (k = 0; k < lc->ncont; k++) patch32(g, lc->cont_pos[k], cond_pos - (lc->cont_pos[k] + 4));
@@ -8265,8 +8309,9 @@ static void parse_stmt(Cg *g) {
         int jz_pos = g->len; e32(g, 0);
         if (g->nloops >= MAX_LOOPS) { g->err = 1; return; }
         LoopCtx *lc = &g->loops[g->nloops++];
-        lc->nbreak = 0; lc->ncont = 0; lc->cont_target = loop_start; lc->vla_rsp_off = 0;
+        lc->nbreak = 0; lc->ncont = 0; lc->cont_target = loop_start; lc->vla_state = g->vla_state;
         parse_stmt(g);
+        x64_vla_end_scope(g, lc->vla_state);
         g->nloops--;
         eb(g, 0xe9); /* jmp loop_start */
         int back = loop_start - (g->len + 4);
@@ -8349,12 +8394,8 @@ static void parse_stmt(Cg *g) {
                         if (!parse_const_int(g, &ev)) {
                             /* C99 VLA: T name[runtime_expr]; */
                             g->p = vsv;
-                            if (g->nloops > 0 && g->loops[g->nloops - 1].vla_rsp_off == 0) {
-                                int soff = add_local_slots(g, "__vla_rsp", 1);
-                                g->loops[g->nloops - 1].vla_rsp_off = soff;
-                                eb(g, 0x48); eb(g, 0x89); eb(g, 0xe0); /* mov rax, rsp */
-                                emit_store_rbp(g, soff);
-                            }
+                            x64_vla_checkpoint(g);
+                            if (g->err) return;
                             parse_expr(g);
                             if (g->err || !eat_ch(g, ']')) { g->err = 1; return; }
                             if (elem_width > 1) {
@@ -9974,6 +10015,9 @@ static void parse_func(Cg *g) {
     g->nlocals = 0;
     g->nlabels = 0;
     g->ngotos = 0;
+    g->nvla = 0;
+    g->vla_state = 0;
+    g->has_computed_goto = 0;
     int nparams = 0;
     int param_f64 = 0;
     int is_va_fn = 0;
@@ -10234,6 +10278,12 @@ static void parse_func(Cg *g) {
     }
 
     parse_stmt(g);
+    if (g->err) return;
+
+    /* End fallthrough before emitting any goto cleanup trampolines. */
+    eb(g, 0x31); eb(g, 0xc0);
+    eb(g, 0xc9);
+    eb(g, 0xc3);
 
     /* Patch intra-function goto jumps */
     for (i = 0; i < g->ngotos; i++) {
@@ -10242,13 +10292,20 @@ static void parse_func(Cg *g) {
             if (strcmp(g->label_names[j], g->goto_names[i]) == 0) { toff = g->label_offs[j]; break; }
         }
         if (toff < 0) { g->err = 1; return; }
+        if (g->goto_vla[i] >= 0) {
+            int off = x64_vla_exit_off(g, g->goto_vla[i], g->label_vla[j]);
+            if (off == 1) { cg_refuse(g, "vla-goto-entry", g->goto_names[i]); return; }
+            if (off) {
+                int thunk = g->len;
+                x64_vla_restore(g, off);
+                eb(g, 0xe9);
+                e32(g, (uint32_t)(toff - (g->len + 4)));
+                toff = thunk;
+            }
+        }
         patch32(g, g->goto_patches[i], toff - (g->goto_patches[i] + 4));
     }
 
-    /* Default epilogue: xor eax, eax; leave; ret */
-    eb(g, 0x31); eb(g, 0xc0);
-    eb(g, 0xc9);
-    eb(g, 0xc3);
 
     int frame = local_frame_bytes(g);
     patch32(g, sub_pos, frame);
