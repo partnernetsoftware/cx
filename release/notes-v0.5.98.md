@@ -21,6 +21,7 @@
 
 ## Known issues
 
+- Shift expressions wrongly take the result type from the right operand when it is wider (e.g. `1U << 31ULL` or `1U << n` with `n` of type `long`/`size_t`); fixed in v0.5.99; workaround: cast the right operand to `int`.
 - `struct-assign`: the release gate still tracks `tests/oracle/pB_assign.c` as open; landed struct copy fixes do not mark this case closed.
 - The built-in Linux x86_64 size-class allocator is single-threaded only. `malloc` and `free` operate on shared free lists without thread-safety guarantees.
 - `localtime_r` and `mktime` use the explicit transition table in TZif files and do not parse the trailing POSIX TZ rule footer. Transitions after the last explicit entry reuse the last selected offset, so future DST switches may be inaccurate.
