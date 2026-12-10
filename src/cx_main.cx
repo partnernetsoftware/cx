@@ -101,7 +101,8 @@ static char *read_all(const char *path, size_t *out_n) {
             b = nb;
         }
         ssize_t r = read(fd, b + n, cap - n - 1);
-        if (r <= 0) break;
+        if (r < 0) { free(b); close(fd); return 0; }
+        if (r == 0) break;
         n += (size_t)r;
     }
     close(fd);
@@ -110,70 +111,8 @@ static char *read_all(const char *path, size_t *out_n) {
     return b;
 }
 
-static void append_bytes(char **buf, size_t *len, size_t *cap, const char *s, size_t n) {
-    if (*len + n + 2 > *cap) {
-        size_t nc = *cap ? *cap * 2 : 65536;
-        while (nc < *len + n + 2) nc *= 2;
-        char *q = (char *)realloc(*buf, nc);
-        if (!q) return;
-        *buf = q; *cap = nc;
-    }
-    if (n > 0) memcpy(*buf + *len, s, n);
-    *len += n;
-    (*buf)[*len] = 0;
-}
-
-static void append_with_local_includes(const char *src, const char *file_path, int depth, char **merged, size_t *len, size_t *cap) {
-    const char *p = src;
-    while (*p) {
-        const char *eol = strchr(p, '\n');
-        size_t lsz = eol ? (size_t)(eol - p + 1) : strlen(p);
-        const char *q = p;
-        while (q < p + lsz && (*q == ' ' || *q == '\t')) q++;
-        int expanded = 0;
-        if (depth < 16 && q < p + lsz && *q == '#') {
-            q++;
-            while (q < p + lsz && (*q == ' ' || *q == '\t')) q++;
-            if ((size_t)(p + lsz - q) > 8 && strncmp(q, "include", 7) == 0 && (q[7] == ' ' || q[7] == '\t' || q[7] == '"')) {
-                q += 7;
-                while (q < p + lsz && (*q == ' ' || *q == '\t')) q++;
-                if (q < p + lsz && *q == '"') {
-                    q++;
-                    const char *qs = q;
-                    while (q < p + lsz && *q != '"' && *q != '\n' && *q != '\r') q++;
-                    if (q < p + lsz && *q == '"' && q > qs && (size_t)(q - qs) < 512) {
-                        char rel[512], inc_path[1024];
-                        size_t rn = (size_t)(q - qs);
-                        memcpy(rel, qs, rn); rel[rn] = 0;
-                        if (rel[0] == '/') {
-                            snprintf(inc_path, sizeof inc_path, "%s", rel);
-                        } else {
-                            const char *slash = file_path ? strrchr(file_path, '/') : 0;
-                            if (slash && (size_t)(slash - file_path) < 500) {
-                                size_t dn = (size_t)(slash - file_path);
-                                memcpy(inc_path, file_path, dn);
-                                inc_path[dn] = '/';
-                                snprintf(inc_path + dn + 1, sizeof inc_path - dn - 1, "%s", rel);
-                            } else {
-                                snprintf(inc_path, sizeof inc_path, "%s", rel);
-                            }
-                        }
-                        size_t in = 0;
-                        char *ibuf = read_all(inc_path, &in);
-                        if (ibuf) {
-                            append_with_local_includes(ibuf, inc_path, depth + 1, merged, len, cap);
-                            append_bytes(merged, len, cap, "\n", 1);
-                            free(ibuf);
-                            expanded = 1;
-                        }
-                    }
-                }
-            }
-        }
-        if (!expanded) append_bytes(merged, len, cap, p, lsz);
-        p += lsz;
-    }
-}
+static void pp_unit(const char *src, const char *path, char **out, size_t *len, size_t *cap);
+static void sb_append(char **buf, size_t *len, size_t *cap, const char *s, size_t n);
 
 /* Parse cxm_planprint output ("<idx>\t<path>\t<hdr>\n") and concatenate units
  * with dependencies first (reverse order of planprint) so typedefs/enums precede callers. */
@@ -241,8 +180,8 @@ static char *merge_planned_units(const char *plan_text) {
             free(merged);
             return 0;
         }
-        append_with_local_includes(ubuf, paths[i], 0, &merged, &len, &cap);
-        append_bytes(&merged, &len, &cap, "\n", 1);
+        pp_unit(ubuf, paths[i], &merged, &len, &cap);
+        sb_append(&merged, &len, &cap, "\n", 1);
         free(paths[i]);
         paths[i] = 0;
         free(ubuf);
@@ -260,6 +199,54 @@ typedef struct {
     int expanding;
 } CxFnMacro;
 
+static CxFnMacro *pp_macros;
+static int pp_nmacros, pp_target_os, pp_counter;
+static const char *pp_path;
+static int pp_include_depth, pp_include_operand;
+static char pp_once[64][512];
+static char *pp_once_body[64];
+static long pp_once_mtime[64];
+static const char *pp_cur_src;
+static int pp_nonce;
+
+static void pp_norm_path(const char *in, char *out, size_t cap) {
+    const char *segs[64];
+    size_t slen[64];
+    int n = 0, abs_p = (in[0] == '/');
+    const char *p = in;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *s = p;
+        while (*p && *p != '/') p++;
+        size_t l = (size_t)(p - s);
+        if (l == 1 && s[0] == '.') continue;
+        if (l == 2 && s[0] == '.' && s[1] == '.') {
+            if (n > 0 && !(slen[n - 1] == 2 && segs[n - 1][0] == '.' && segs[n - 1][1] == '.')) { n--; continue; }
+            if (abs_p) continue;
+        }
+        if (n < 64) { segs[n] = s; slen[n] = l; n++; }
+    }
+    size_t o = 0;
+    if (abs_p && o + 1 < cap) out[o++] = '/';
+    for (int i = 0; i < n; i++) {
+        if (i > 0 && o + 1 < cap) out[o++] = '/';
+        size_t c = slen[i];
+        if (o + c >= cap) c = cap - 1 - o;
+        memcpy(out + o, segs[i], c);
+        o += c;
+    }
+    out[o] = 0;
+}
+
+static int pp_cond_line;
+static const char *pp_include_dirs[64];
+static int pp_ninclude_dirs;
+static CxFnMacro pm_stk[32];
+static int pm_had[32];
+static char pm_name[32][64];
+static int pm_sp;
+
 static void sb_append(char **buf, size_t *len, size_t *cap, const char *s, size_t n) {
     if (*len + n + 1 > *cap) {
         size_t nc = *cap ? *cap * 2 : 128;
@@ -273,15 +260,15 @@ static void sb_append(char **buf, size_t *len, size_t *cap, const char *s, size_
     (*buf)[*len] = 0;
 }
 
-static int find_fn_macro(CxFnMacro *ms, int nm, const char *name) {
+static int find_active_macro(CxFnMacro *ms, int nm, const char *name) {
     for (int i = nm - 1; i >= 0; i--) {
-        if (ms[i].active && ms[i].nparams >= -1 && strcmp(ms[i].name, name) == 0) return i;
+        if (ms[i].active && strcmp(ms[i].name, name) == 0) return i;
     }
     return -1;
 }
 
 static int pp_idch(char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$';
 }
 
 static int pp_kw(const char *p, const char *kw) {
@@ -299,6 +286,7 @@ static int pp_pfx(const char *p, const char *pfx) {
    picked arm64/fallback numbers (sys.posix syp_* folded to 0, px_run -> -ENOSYS). */
 static int pp_arm64 = 0;
 static int pp_error;
+static int pp_pack_value, pp_pack_depth, pp_pack_saved[32];
 
 static const char *pp_splice(const char *p) {
     if (p[0] == '\\' && p[1] == '\n') return p + 2;
@@ -331,46 +319,176 @@ static int pp_refuse_cond(const char *why) {
     pp_error = 1;
     return 0;
 }
+
+static int pp_pack_number(const char **p) {
+    pp_ws(p);
+    const char *s = *p;
+    if (*s < '0' || *s > '9') return -1;
+    int n = *s++ - '0';
+    if (n == 1 && *s == '6') { n = 16; s++; }
+    if (pp_idch(*s) || (n != 0 && n != 1 && n != 2 && n != 4 && n != 8 && n != 16)) return -1;
+    pp_ws(&s);
+    *p = s;
+    return n;
+}
+
+static int pp_pack_directive(const char *p) {
+    pp_ws(&p);
+    if (*p++ != '(') goto bad;
+    pp_ws(&p);
+    int action = 0, n = 0;
+    if (pp_kw(p, "push")) { action = 1; p += 4; }
+    else if (pp_kw(p, "pop")) { action = 2; p += 3; }
+    if (action) {
+        pp_ws(&p);
+        n = -1;
+        if (*p == ',') { p++; n = pp_pack_number(&p); if (n < 0) goto bad; }
+    } else if (*p != ')') {
+        n = pp_pack_number(&p);
+        if (n < 0) goto bad;
+    }
+    if (*p != ')' || !pp_eol(p + 1) || pp_arm64) goto bad;
+    if (action == 1) {
+        if (pp_pack_depth == 32) goto bad;
+        pp_pack_saved[pp_pack_depth++] = pp_pack_value;
+    } else if (action == 2) {
+        if (!pp_pack_depth) goto bad;
+        pp_pack_value = pp_pack_saved[--pp_pack_depth];
+    }
+    if (n >= 0) pp_pack_value = n;
+    return 1;
+bad:
+    fprintf(stderr, "cx: CXM-pragma-pack unsupported-directive-or-target\n");
+    pp_error = 1;
+    return 0;
+}
+
+static void pp_emit_pack(char **out, size_t *len, size_t *cap, int value) {
+    char line[40];
+    int n = snprintf(line, sizeof line, "#pragma cx_pack_state %d", value);
+    sb_append(out, len, cap, line, (size_t)n);
+}
 static int pp_find_macro(CxFnMacro *ms, int nm, const char *id, int n) {
     for (int i = nm - 1; i >= 0; i--) {
         if (ms[i].active && (int)strlen(ms[i].name) == n && strncmp(ms[i].name, id, (size_t)n) == 0) return i;
     }
     return -1;
 }
+static int pp_check_has_include(const char *as, const char *ae, CxFnMacro *ms, int nm) {
+    while (as < ae && (*as == ' ' || *as == '\t')) as++;
+    while (ae > as && (ae[-1] == ' ' || ae[-1] == '\t')) ae--;
+    const char *arg = as;
+    size_t alen = (size_t)(ae - as);
+    if (alen > 0 && *arg != '"' && *arg != '<') {
+        int mi = pp_find_macro(ms, nm, arg, (int)alen);
+        if (mi < 0 || ms[mi].nparams >= 0) return 0;
+        arg = ms[mi].body;
+        pp_ws(&arg);
+        alen = strlen(arg);
+        while (alen > 0 && (arg[alen - 1] == ' ' || arg[alen - 1] == '\t' || arg[alen - 1] == '\r' || arg[alen - 1] == '\n')) alen--;
+    }
+    if (alen < 3) return 0;
+    int quote = (arg[0] == '"' && arg[alen - 1] == '"');
+    int angle = (arg[0] == '<' && arg[alen - 1] == '>');
+    if (!quote && !angle) return 0;
+    char rel[512], path[4096];
+    size_t n = alen - 2;
+    if (n >= sizeof(rel)) return 0;
+    memcpy(rel, arg + 1, n);
+    rel[n] = 0;
+    if (rel[0] == '/') {
+        FILE *f = fopen(rel, "rb");
+        if (f) { fclose(f); return 1; }
+        return 0;
+    }
+    if (quote) {
+        const char *slash = strrchr(pp_path, '/');
+        int prefix = slash ? (int)(slash - pp_path + 1) : 0;
+        if ((size_t)prefix + n < sizeof(path)) {
+            memcpy(path, pp_path, (size_t)prefix);
+            strcpy(path + prefix, rel);
+            FILE *f = fopen(path, "rb");
+            if (f) { fclose(f); return 1; }
+        }
+    }
+    for (int i = 0; i < pp_ninclude_dirs; i++) {
+        int cnt = snprintf(path, sizeof(path), "%s/%s", pp_include_dirs[i], rel);
+        if (cnt > 0 && (size_t)cnt < sizeof(path)) {
+            FILE *f = fopen(path, "rb");
+            if (f) { fclose(f); return 1; }
+        }
+    }
+    return 0;
+}
 static int pp_builtin(const char *id, int n, int target_os) {
+    if ((n == 8 && !strncmp(id, "__LINE__", 8)) ||
+        (n == 8 && !strncmp(id, "__FILE__", 8))) return 1;
     if (n == 6 && !strncmp(id, "_WIN32", 6)) return target_os == 2;
     if (n == 9 && !strncmp(id, "__APPLE__", 9)) return target_os == 1;
     if (n == 9 && !strncmp(id, "__linux__", 9)) return target_os == 0;
     if (n == 11 && !strncmp(id, "__aarch64__", 11)) return pp_arm64;
     if (n == 10 && !strncmp(id, "__x86_64__", 10)) return !pp_arm64;
+    /* Advertise the baseline GNU declaration dialect on the backend that implements it. */
+    if (n == 8 && !strncmp(id, "__GNUC__", 8)) return !pp_arm64 && target_os == 0;
     if (n == 9 && !strncmp(id, "__UNISA__", 9)) return 1;
-    if (n == 8 && !strncmp(id, "__LP64__", 8)) return target_os != 2;
-    if (n == 9 && !strncmp(id, "__LLP64__", 9)) return target_os == 2;
+    if (n == 8 && !strncmp(id, "__LP64__", 8)) return 1;
+    if (n == 9 && !strncmp(id, "__LLP64__", 9)) return 0;
+    if (n == 13 && !strncmp(id, "__has_include", 13)) return 1;
+    if (n == 18 && !strncmp(id, "__has_include_next", 18)) return 1;
     return 0;
 }
 
-static int pp_num(const char **pp) {
-    char *end = 0;
-    long v = strtol(*pp, &end, 0);
-    while (*end == 'l' || *end == 'L' || *end == 'u' || *end == 'U') end++;
-    *pp = end;
-    return v != 0;
+static uint64_t pp_num(const char **pp, int *unk) {
+    const char *p = *pp;
+    unsigned base = *p == '0' ? 8 : 10;
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) { base = 16; p += 2; }
+    else if (p[0] == '0' && (p[1] == 'b' || p[1] == 'B')) { base = 2; p += 2; }
+    const char *digits = p;
+    uint64_t v = 0;
+    for (;;) {
+        unsigned d;
+        if (*p >= '0' && *p <= '9') d = (unsigned)(*p - '0');
+        else if (*p >= 'a' && *p <= 'f') d = (unsigned)(*p - 'a' + 10);
+        else if (*p >= 'A' && *p <= 'F') d = (unsigned)(*p - 'A' + 10);
+        else break;
+        if (d >= base) break;
+        if (v > (0xffffffffffffffffULL - d) / base) *unk = 1;
+        v = v * base + d;
+        p++;
+    }
+    if (p == digits) *unk = 1;
+    int u = *p == 'u' || *p == 'U';
+    if (u) p++;
+    if (*p == 'l' || *p == 'L') {
+        char l = *p++;
+        if (*p == l) p++;
+    }
+    if (!u && (*p == 'u' || *p == 'U')) p++;
+    *pp = p;
+    return v;
 }
-
-static int pp_sym(const char *id, int n, int target_os, CxFnMacro *ms, int nm, int is_defined, int *unk) {
+static uint64_t pp_sym(const char *id, int n, int target_os, CxFnMacro *ms, int nm, int is_defined, int *unk) {
     /* Follow single-token object aliases. A bare function-like name is zero. */
     for (int hops = 0; hops <= nm; hops++) {
         int mi = pp_find_macro(ms, nm, id, n);
-        if (mi < 0) return pp_builtin(id, n, target_os);
+        if (mi < 0) {
+            if (!is_defined && n == 8 && !strncmp(id, "__LINE__", 8)) return (uint64_t)pp_cond_line;
+            if (!is_defined && n == 8 && !strncmp(id, "__FILE__", 8)) { *unk = 1; return 0; }
+            return pp_builtin(id, n, target_os);
+        }
         if (is_defined) return 1;
         if (ms[mi].nparams >= 0) return 0;
         const char *p = ms[mi].body;
         pp_ws(&p);
-        if ((*p >= '0' && *p <= '9') || (*p == '-' && p[1] >= '0' && p[1] <= '9')) {
-            int v = pp_num(&p);
+        int sign = *p == '-' || *p == '+';
+        int negative = *p == '-';
+        if (sign) { p++; pp_ws(&p); }
+        if (*p >= '0' && *p <= '9') {
+            uint64_t v = pp_num(&p, unk);
             if (!pp_eol(p)) *unk = 1;
-            return v;
+            return negative ? 0 - v : v;
         }
+        if (sign) { *unk = 1; return 0; }
         id = p;
         while (pp_idch(*p)) p++;
         n = (int)(p - id);
@@ -379,19 +497,28 @@ static int pp_sym(const char *id, int n, int target_os, CxFnMacro *ms, int nm, i
     *unk = 1;
     return 0;
 }
-static int pp_or(const char **pp, int target_os, CxFnMacro *ms, int nm, int *unk);
-static int pp_unary(const char **pp, int target_os, CxFnMacro *ms, int nm, int *unk) {
+static uint64_t pp_expr(const char **pp, int target_os, CxFnMacro *ms, int nm,
+                        int *unk, int min_prec, int depth);
+
+static uint64_t pp_unary(const char **pp, int target_os, CxFnMacro *ms, int nm,
+                         int *unk, int depth) {
+    if (depth >= 64) { *unk = 1; return 0; }
     const char *p;
-    int v;
+    uint64_t v;
     pp_ws(pp);
     p = *pp;
-    if (*p == '!') { *pp = p + 1; return !pp_unary(pp, target_os, ms, nm, unk); }
+    if (*p == '!' || *p == '+' || *p == '-' || *p == '~') {
+        if ((*p == '+' || *p == '-') && p[1] == *p) { *unk = 1; return 0; }
+        *pp = p + 1;
+        v = pp_unary(pp, target_os, ms, nm, unk, depth + 1);
+        return *p == '!' ? !v : *p == '-' ? 0 - v : *p == '~' ? ~v : v;
+    }
     if (*p == '(') {
-        *pp = p + 1; v = pp_or(pp, target_os, ms, nm, unk); pp_ws(pp);
+        *pp = p + 1; v = pp_expr(pp, target_os, ms, nm, unk, 1, depth + 1); pp_ws(pp);
         p = *pp; if (*p == ')') { *pp = p + 1; } else *unk = 1;
         return v;
     }
-    if (*p >= '0' && *p <= '9') return pp_num(pp);
+    if (*p >= '0' && *p <= '9') return pp_num(pp, unk);
     if (pp_kw(p, "defined")) {
         int paren = 0;
         const char *s;
@@ -405,32 +532,58 @@ static int pp_unary(const char **pp, int target_os, CxFnMacro *ms, int nm, int *
         *pp = p;
         return v;
     }
+    if (pp_kw(p, "__has_include") || pp_kw(p, "__has_include_next")) {
+        p += pp_kw(p, "__has_include_next") ? 18 : 13;
+        pp_ws(&p);
+        if (*p != '(') { *unk = 1; return 0; }
+        p++;
+        const char *as = p;
+        while (*p && *p != ')' && *p != '\n' && *p != '\r') p++;
+        if (*p != ')') { *unk = 1; return 0; }
+        const char *ae = p++;
+        *pp = p;
+        return (uint64_t)pp_check_has_include(as, ae, ms, nm);
+    }
     if (pp_idch(*p)) { const char *s = p; while (pp_idch(*p)) p++; *pp = p; return pp_sym(s, (int)(p - s), target_os, ms, nm, 0, unk); }
     *unk = 1;
     return 1;
 }
-static int pp_and(const char **pp, int target_os, CxFnMacro *ms, int nm, int *unk) {
-    int v = pp_unary(pp, target_os, ms, nm, unk);
-    for (;;) {
-        const char *p;
+/* Equality compares full intmax_t/uintmax_t representations. These operators
+ * have no value-dependent errors, so both branches are parsed and checked. */
+static uint64_t pp_expr(const char **pp, int target_os, CxFnMacro *ms, int nm,
+                        int *unk, int min_prec, int depth) {
+    uint64_t v = pp_unary(pp, target_os, ms, nm, unk, depth);
+    while (!*unk) {
         pp_ws(pp);
-        p = *pp;
-        if (p[0] == '&' && p[1] == '&') { *pp = p + 2; v = pp_unary(pp, target_os, ms, nm, unk) && v; continue; }
-        return v;
+        const char *p = *pp;
+        int prec = 0;
+        if (*p == '?') prec = 1;
+        else if (p[0] == '|' && p[1] == '|') prec = 2;
+        else if (p[0] == '&' && p[1] == '&') prec = 3;
+        else if ((p[0] == '=' || p[0] == '!') && p[1] == '=') prec = 4;
+        if (prec < min_prec) break;
+        if (prec == 1) {
+            *pp = p + 1;
+            uint64_t yes = pp_expr(pp, target_os, ms, nm, unk, 1, depth + 1);
+            pp_ws(pp);
+            if (**pp != ':') { *unk = 1; return 0; }
+            *pp = *pp + 1;
+            uint64_t no = pp_expr(pp, target_os, ms, nm, unk, 1, depth + 1);
+            v = v ? yes : no;
+        } else {
+            *pp = p + 2;
+            uint64_t rhs = pp_expr(pp, target_os, ms, nm, unk, prec + 1, depth + 1);
+            if (*p == '|') v = v || rhs;
+            else if (*p == '&') v = v && rhs;
+            else if (*p == '=') v = v == rhs;
+            else v = v != rhs;
+        }
     }
-}
-static int pp_or(const char **pp, int target_os, CxFnMacro *ms, int nm, int *unk) {
-    int v = pp_and(pp, target_os, ms, nm, unk);
-    for (;;) {
-        const char *p;
-        pp_ws(pp);
-        p = *pp;
-        if (p[0] == '|' && p[1] == '|') { *pp = p + 2; v = pp_and(pp, target_os, ms, nm, unk) || v; continue; }
-        return v;
-    }
+    return v;
 }
 
-static int eval_pp_cond(const char *q, int target_os, CxFnMacro *ms, int nm) {
+static int eval_pp_cond(const char *q, int target_os, CxFnMacro *ms, int nm, int line) {
+    pp_cond_line = line;
     int direct = pp_kw(q, "ifdef");
     int invert = pp_kw(q, "ifndef");
     int unk = 0;
@@ -443,9 +596,9 @@ static int eval_pp_cond(const char *q, int target_os, CxFnMacro *ms, int nm) {
         return invert ? !v : v;
     }
     q += 2;
-    int v = pp_or(&q, target_os, ms, nm, &unk);
+    uint64_t v = pp_expr(&q, target_os, ms, nm, &unk, 1, 0);
     if (unk || !pp_eol(q)) return pp_refuse_cond("expression");
-    return v;
+    return v != 0;
 }
 
 typedef struct {
@@ -474,6 +627,46 @@ static const char *pp_line_comment_end(const char *p) {
         p = next != p ? next : p + 1;
     }
     return p;
+}
+
+/* Comments are whitespace in replacement lists, not tokens to re-emit at
+ * the call site. A line comment there could swallow the rest of the call. */
+static const char *pp_capture_body(const char *p, char *body) {
+    int n = 0;
+    char quote = 0;
+    while (*p && *p != '\n') {
+        const char *next = pp_splice(p);
+        if (next != p) {
+            p = next;
+            if (n < 16382) body[n++] = ' ';
+        } else if (!quote && p[0] == '/' && p[1] == '/') {
+            p = pp_line_comment_end(p);
+            break;
+        } else if (!quote && p[0] == '/' && p[1] == '*') {
+            pp_ws(&p);
+            if (n < 16382) body[n++] = ' ';
+        } else {
+            char ch = *p++;
+            if (n < 16382) body[n++] = ch;
+            if (quote && ch == '\\' && *p) {
+                if (n < 16382) body[n++] = *p;
+                p++;
+            } else if (ch == quote) quote = 0;
+            else if (!quote && (ch == '"' || ch == '\'')) quote = ch;
+        }
+    }
+    body[n] = 0;
+    return p;
+}
+
+static void pp_emit_define(const char *line, const char *head, const char *end, const char *body,
+                           char **out, size_t *len, size_t *cap) {
+    sb_append(out, len, cap, line, (size_t)(head - line));
+    sb_append(out, len, cap, " ", 1);
+    sb_append(out, len, cap, body, strlen(body));
+    for (const char *p = head; p < end; p++) {
+        if (*p == '\n') sb_append(out, len, cap, "\n", 1);
+    }
 }
 
 static const char *pp_discard_line(const char *p, char **out, size_t *len, size_t *cap) {
@@ -556,9 +749,9 @@ static int pp_read_args(const char **pos, CxPpArg *args, int nparams) {
 }
 
 static void expand_text_rec(const char *src, CxFnMacro *ms, int *nm, int depth,
-                            int target_os, char **out, size_t *olen, size_t *ocap, CxPpTail *tail);
+                            int target_os, char **out, size_t *olen, size_t *ocap, CxPpTail *tail, int line);
 
-static void pp_expand_arg(CxPpArg *arg, CxFnMacro *ms, int *nm, int depth, int target_os) {
+static void pp_expand_arg(CxPpArg *arg, CxFnMacro *ms, int *nm, int depth, int target_os, int line) {
     if (arg->ready) return;
     arg->ready = 1;
     size_t n = (size_t)(arg->end - arg->start);
@@ -568,7 +761,7 @@ static void pp_expand_arg(CxPpArg *arg, CxFnMacro *ms, int *nm, int depth, int t
     memcpy(text, arg->start, n);
     text[n] = 0;
     size_t cap = 0;
-    expand_text_rec(text, ms, nm, depth + 1, target_os, &arg->expanded, &arg->len, &cap, 0);
+    expand_text_rec(text, ms, nm, depth + 1, target_os, &arg->expanded, &arg->len, &cap, 0, line);
     free(text);
 }
 
@@ -603,19 +796,129 @@ static int pp_param(CxFnMacro *m, const char *start, const char *end) {
     return -1;
 }
 
+static int pp_embedded_header(const char *name) {
+    static const char *headers[] = {
+        "assert.h", "ctype.h", "dirent.h", "errno.h", "fcntl.h", "float.h",
+        "inttypes.h", "io.h", "limits.h", "math.h", "poll.h", "setjmp.h",
+        "signal.h", "stdalign.h", "stdarg.h", "stdbool.h", "stddef.h",
+        "stdint.h", "stdio.h", "stdlib.h", "string.h", "sys/stat.h",
+        "sys/time.h", "sys/types.h", "sys/wait.h", "time.h", "unistd.h", "windows.h", 0
+    };
+    for (int i = 0; headers[i]; i++) if (strcmp(name, headers[i]) == 0) return 1;
+    return 0;
+}
+
+static void pp_include(const char *arg, const char *end, CxFnMacro *ms, int *nm,
+                       int target_os, char **out, size_t *len, size_t *cap, int line) {
+    pp_ws(&arg);
+    int literal = *arg == '"' || *arg == '<';
+    char *expanded = 0;
+    if (!literal) {
+        char *operand = 0;
+        size_t n = 0, c = 0, size = 0, capacity = 0;
+        while (arg < end) {
+            if (arg[0] == '\\' && arg[1] == '\n') { arg += 2; continue; }
+            if (arg[0] == '\\' && arg[1] == '\r' && arg[2] == '\n') { arg += 3; continue; }
+            sb_append(&operand, &n, &c, arg++, 1);
+        }
+        pp_include_operand = 1;
+        if (operand) expand_text_rec(operand, ms, nm, 1, target_os, &expanded, &size, &capacity, 0, line);
+        pp_include_operand = 0;
+        free(operand);
+        if (pp_error) { free(expanded); return; }
+        arg = expanded ? expanded : "";
+        pp_ws(&arg);
+    }
+    int quote = *arg == '"';
+    char closer = quote ? '"' : '>';
+    const char *name = arg + 1;
+    const char *last = name;
+    if (quote || *arg == '<') {
+        while (*last && *last != closer && *last != '\n' && *last != '\r') last++;
+    }
+    if ((!quote && *arg != '<') || *last != closer || !pp_eol(last + 1)) {
+        free(expanded);
+        pp_refuse_cond("include-operand");
+        return;
+    }
+    if (!quote && !literal) {
+        while (name < last && (*name == ' ' || *name == '\t')) name++;
+        while (last > name && (last[-1] == ' ' || last[-1] == '\t')) last--;
+    }
+    char rel[512], path[4096];
+    size_t n = (size_t)(last - name);
+    if (!n || n >= sizeof rel) { free(expanded); pp_refuse_cond("include-path"); return; }
+    memcpy(rel, name, n);
+    rel[n] = 0;
+    free(expanded);
+    char *header = 0;
+    if (rel[0] == '/') {
+        strcpy(path, rel);
+        header = read_all(path, 0);
+    } else {
+        if (quote) {
+            const char *slash = strrchr(pp_path, '/');
+            int prefix = slash ? (int)(slash - pp_path + 1) : 0;
+            if ((size_t)prefix + n >= sizeof path) { pp_refuse_cond("include-path"); return; }
+            memcpy(path, pp_path, (size_t)prefix);
+            strcpy(path + prefix, rel);
+            header = read_all(path, 0);
+        }
+        for (int i = 0; !header && i < pp_ninclude_dirs; i++) {
+            int count = snprintf(path, sizeof path, "%s/%s", pp_include_dirs[i], rel);
+            if (count < 0 || (size_t)count >= sizeof path) { pp_refuse_cond("include-path"); return; }
+            header = read_all(path, 0);
+        }
+    }
+    if (header) {
+        char norm[512];
+        pp_norm_path(path, norm, sizeof(norm));
+        struct stat hst;
+        long hmtime = (stat(path, &hst) == 0) ? (long)hst.st_mtime : 0;
+        for (int oi = 0; oi < pp_nonce; oi++) {
+            if (strcmp(pp_once[oi], norm) == 0 || (pp_once_body[oi] && pp_once_mtime[oi] == hmtime && strcmp(pp_once_body[oi], header) == 0)) { free(header); return; }
+        }
+    }
+    if (!header) {
+        /* Preserve the backend's existing implicit system-header convention. */
+        if (!quote && rel[0] != '/' && (literal || pp_embedded_header(rel))) {
+            sb_append(out, len, cap, "#include <", 10);
+            sb_append(out, len, cap, rel, n);
+            sb_append(out, len, cap, ">", 1);
+        } else {
+            fprintf(stderr, "cx: CXM-pp-include missing %s\n", rel);
+            pp_error = 1;
+        }
+        return;
+    }
+    if (pp_include_depth == 16) {
+        free(header);
+        pp_refuse_cond("include-depth");
+        return;
+    }
+    const char *parent = pp_path;
+    const char *parent_src = pp_cur_src;
+    pp_path = path;
+    pp_cur_src = header;
+    pp_include_depth++;
+    expand_text_rec(header, ms, nm, 0, target_os, out, len, cap, 0, 1);
+    pp_include_depth--;
+    pp_cur_src = parent_src;
+    pp_path = parent;
+    free(header);
+}
+
 static void expand_text_rec(const char *src, CxFnMacro *ms, int *nm, int depth,
-                            int target_os, char **out, size_t *olen, size_t *ocap, CxPpTail *tail) {
+                            int target_os, char **out, size_t *olen, size_t *ocap, CxPpTail *tail, int line) {
     const char *p = src;
+    const char *line_cursor = src;
     int at_bol = 1;
     int cstack[64];
     int ctaken[64];
     int celse[64];
     int csp = 0;
-    CxFnMacro pm_stk[32];
-    int pm_had[32];
-    char pm_name[32][64];
-    int pm_sp = 0;
     while (*p && !pp_error) {
+        if (!depth) while (line_cursor < p) if (*line_cursor++ == '\n') line++;
         int active = csp == 0 || cstack[csp - 1];
         if (*p == '\n') { sb_append(out, olen, ocap, p, 1); p++; at_bol = 1; continue; }
         if (at_bol && (*p == ' ' || *p == '\t')) {
@@ -628,7 +931,7 @@ static void expand_text_rec(const char *src, CxFnMacro *ms, int *nm, int depth,
             pp_ws(&q);
             if (pp_kw(q, "ifdef") || pp_kw(q, "ifndef") || pp_kw(q, "if")) {
                 if (csp == 64) { pp_refuse_cond("nesting"); return; }
-                int act = active && eval_pp_cond(q, target_os, ms, *nm);
+                int act = active && eval_pp_cond(q, target_os, ms, *nm, line);
                 cstack[csp] = act; ctaken[csp] = act; celse[csp++] = 0;
                 p = pp_discard_line(p, out, olen, ocap);
                 continue;
@@ -639,7 +942,7 @@ static void expand_text_rec(const char *src, CxFnMacro *ms, int *nm, int depth,
                 if (is_else && !pp_eol(q + 4)) { pp_refuse_cond("else-trailing"); return; }
                 int parent = csp == 1 || cstack[csp - 2];
                 celse[csp - 1] = is_else;
-                int act = parent && !ctaken[csp - 1] && (is_else || eval_pp_cond(q + 2, target_os, ms, *nm));
+                int act = parent && !ctaken[csp - 1] && (is_else || eval_pp_cond(q + 2, target_os, ms, *nm, line));
                 cstack[csp - 1] = act;
                 if (act) ctaken[csp - 1] = 1;
                 p = pp_discard_line(p, out, olen, ocap);
@@ -656,8 +959,36 @@ static void expand_text_rec(const char *src, CxFnMacro *ms, int *nm, int depth,
                 continue;
             }
             if (pp_kw(q, "error")) { pp_refuse_cond("error-directive"); return; }
+            if (pp_kw(q, "include")) {
+                const char *end = pp_discard_line(p, out, olen, ocap);
+                pp_include(q + 7, end, ms, nm, target_os, out, olen, ocap, line);
+                p = end;
+                continue;
+            }
             if (pp_kw(q, "pragma")) {
                 q += 6; while (*q == ' ' || *q == '\t') q++;
+                if (pp_kw(q, "once")) {
+                    char norm[512];
+                    pp_norm_path(pp_path, norm, sizeof(norm));
+                    int dup = 0;
+                    for (int oi = 0; oi < pp_nonce; oi++) if (strcmp(pp_once[oi], norm) == 0) { dup = 1; break; }
+                    if (!dup && pp_nonce < 64) {
+                        strcpy(pp_once[pp_nonce], norm);
+                        pp_once_body[pp_nonce] = pp_cur_src ? strdup(pp_cur_src) : 0;
+                        struct stat ost;
+                        pp_once_mtime[pp_nonce] = (pp_path && stat(pp_path, &ost) == 0) ? (long)ost.st_mtime : 0;
+                        pp_nonce++;
+                    }
+                    while (*p && *p != '\n') p++;
+                    at_bol = 0; continue;
+                }
+                if (pp_kw(q, "pack")) {
+                    if (!pp_pack_directive(q + 4)) return;
+                    pp_emit_pack(out, olen, ocap, pp_pack_value);
+                    p = pp_discard_line(p, out, olen, ocap);
+                    at_bol = 0;
+                    continue;
+                }
                 int is_push = pp_kw(q, "push_macro");
                 int is_pop = !is_push && pp_kw(q, "pop_macro");
                 if (is_push || is_pop) {
@@ -697,7 +1028,7 @@ static void expand_text_rec(const char *src, CxFnMacro *ms, int *nm, int depth,
             if (strncmp(q, "undef", 5) == 0 && (q[5] == ' ' || q[5] == '\t')) {
                 q += 5; while (*q == ' ' || *q == '\t') q++;
                 char un[64]; int ui = 0;
-                while ((isalnum((unsigned char)*q) || *q == '_') && ui < 63) un[ui++] = *q++;
+                while (pp_idch(*q) && ui < 63) un[ui++] = *q++;
                 un[ui] = 0;
                 for (int i = 0; i < *nm; i++) if (strcmp(ms[i].name, un) == 0) ms[i].active = 0;
                 while (*p && *p != '\n') p++;
@@ -707,7 +1038,7 @@ static void expand_text_rec(const char *src, CxFnMacro *ms, int *nm, int depth,
             if (strncmp(q, "define", 6) == 0 && (q[6] == ' ' || q[6] == '\t')) {
                 q += 6; while (*q == ' ' || *q == '\t') q++;
                 char mn[64]; int mi = 0;
-                while ((isalnum((unsigned char)*q) || *q == '_') && mi < 63) mn[mi++] = *q++;
+                while (pp_idch(*q) && mi < 63) mn[mi++] = *q++;
                 mn[mi] = 0;
                 if (mi > 0 && *nm == 512) { pp_refuse_cond("macro-capacity"); return; }
                 if (mi > 0 && *q == '(') {
@@ -724,7 +1055,7 @@ static void expand_text_rec(const char *src, CxFnMacro *ms, int *nm, int depth,
                             q += 3;
                         } else {
                             char pn[32]; int pi = 0;
-                            while ((isalnum((unsigned char)*q) || *q == '_') && pi < 31) pn[pi++] = *q++;
+                            while (pp_idch(*q) && pi < 31) pn[pi++] = *q++;
                             pn[pi] = 0;
                             if (pi > 0 && m->nparams < 8) strcpy(m->params[m->nparams++], pn);
                         }
@@ -735,65 +1066,25 @@ static void expand_text_rec(const char *src, CxFnMacro *ms, int *nm, int depth,
                         else if (*q && *q != ')' && *q != '\n') q++;
                     }
                     if (*q == ')') {
-                        q++;
-                        while (*q == ' ' || *q == '\t' || (q[0] == '\\' && (q[1] == '\n' || (q[1] == '\r' && q[2] == '\n')))) {
-                        if (*q == '\\') q += (q[1] == '\r' ? 3 : 2); else q++;
-                    }
-                        int bi = 0;
-                        while (*q) {
-                            if (q[0] == '\\' && q[1] == '\n') { q += 2; if (bi < 16382) m->body[bi++] = ' '; continue; }
-                            if (q[0] == '\\' && q[1] == '\r' && q[2] == '\n') { q += 3; if (bi < 16382) m->body[bi++] = ' '; continue; }
-                            if (*q == '\n') break;
-                            if (bi < 16382) m->body[bi++] = *q;
-                            q++;
-                        }
-                        m->body[bi] = 0;
+                        const char *head = ++q;
+                        pp_ws(&q);
+                        q = pp_capture_body(q, m->body);
                         (*nm)++;
                         p = q;
-                        sb_append(out, olen, ocap, ls, (size_t)(p - ls));
+                        pp_emit_define(ls, head, p, m->body, out, olen, ocap);
                         at_bol = 0; continue;
                     }
-                } else if (mi > 0 && (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r' || *q == 0)) {
-                    while (*q == ' ' || *q == '\t' || (q[0] == '\\' && (q[1] == '\n' || (q[1] == '\r' && q[2] == '\n')))) {
-                        if (*q == '\\') q += (q[1] == '\r' ? 3 : 2); else q++;
-                    }
-                    int is_str_obj = (*q == '"' || *q == '(' || *q == '\n' || *q == '\r' || *q == 0);
-                    if (!is_str_obj && (isalpha((unsigned char)*q) || *q == '_')) {
-                        char first_id[64]; int fi = 0;
-                        const char *q2 = q;
-                        while ((isalnum((unsigned char)*q2) || *q2 == '_') && fi < 63) first_id[fi++] = *q2++;
-                        first_id[fi] = 0;
-                        int fidx = find_fn_macro(ms, *nm, first_id);
-                        if (fidx >= 0 && ms[fidx].nparams == -1) is_str_obj = 1;
-                        else if ((fi == 2 && first_id[0] == 'i' && first_id[1] == 'f') ||
-                                 (fi == 2 && first_id[0] == 'd' && first_id[1] == 'o') ||
-                                 (fi == 3 && first_id[0] == 'f' && first_id[1] == 'o' && first_id[2] == 'r') ||
-                                 (fi == 5 && first_id[0] == 'w' && first_id[1] == 'h' && first_id[2] == 'i' && first_id[3] == 'l' && first_id[4] == 'e') ||
-                                 (fi == 6 && first_id[0] == 'r' && first_id[1] == 'e' && first_id[2] == 't' && first_id[3] == 'u' && first_id[4] == 'r' && first_id[5] == 'n') ||
-                                 (fi == 6 && strcmp(first_id, "struct") == 0) ||
-                                 (fi == 5 && strcmp(first_id, "union") == 0)) is_str_obj = 1;
-                        else {
-                            const char *q3 = q2;
-                            while (*q3 == ' ' || *q3 == '\t') q3++;
-                            if (*q3 == '"' || (first_id[0] >= 'A' && first_id[0] <= 'Z' && *q3 >= 'A' && *q3 <= 'Z') ||
-                                ((*q3 == '\n' || *q3 == '\r' || *q3 == 0) && strcmp(mn, first_id) != 0)) is_str_obj = 1;
-                        }
-                    }
+                } else if (mi > 0 && (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r' || *q == 0 ||
+                                      (*q == '/' && (q[1] == '/' || q[1] == '*')))) {
+                    const char *head = q;
+                    pp_ws(&q);
                     {
                         CxFnMacro *m = &ms[*nm];
-                        strcpy(m->name, mn); m->nparams = is_str_obj ? -1 : -2; m->active = 1;
-                        int bi = 0;
-                        while (*q) {
-                            if (q[0] == '\\' && q[1] == '\n') { q += 2; if (bi < 16382) m->body[bi++] = ' '; continue; }
-                            if (q[0] == '\\' && q[1] == '\r' && q[2] == '\n') { q += 3; if (bi < 16382) m->body[bi++] = ' '; continue; }
-                            if (*q == '\n') break;
-                            if (bi < 16382) m->body[bi++] = *q;
-                            q++;
-                        }
-                        m->body[bi] = 0;
+                        strcpy(m->name, mn); m->nparams = -1; m->active = 1;
+                        q = pp_capture_body(q, m->body);
                         (*nm)++;
                         p = q;
-                        sb_append(out, olen, ocap, ls, (size_t)(p - ls));
+                        pp_emit_define(ls, head, p, m->body, out, olen, ocap);
                         at_bol = 0; continue;
                     }
                 }
@@ -842,13 +1133,40 @@ static void expand_text_rec(const char *src, CxFnMacro *ms, int *nm, int depth,
             p = num_end;
             continue;
         }
-        if (isalpha((unsigned char)*p) || *p == '_') {
+        if (isalpha((unsigned char)*p) || *p == '_' || *p == '$') {
             const char *s = p;
             char id[64]; int ii = 0;
-            while ((isalnum((unsigned char)*p) || *p == '_') && ii < 63) id[ii++] = *p++;
+            while ((isalnum((unsigned char)*p) || *p == '_' || *p == '$') && ii < 63) id[ii++] = *p++;
             id[ii] = 0;
             while (pp_idch(*p)) p++;
-            int midx = (size_t)(p - s) < sizeof id ? find_fn_macro(ms, *nm, id) : -1;
+            if (strcmp(id, "__COUNTER__") == 0) {
+                char cbuf[32];
+                int cn = snprintf(cbuf, sizeof(cbuf), "%d", pp_counter++);
+                sb_append(out, olen, ocap, cbuf, (size_t)cn);
+                continue;
+            }
+            int midx = (size_t)(p - s) < sizeof id ? find_active_macro(ms, *nm, id) : -1;
+            if (pp_include_operand) midx = pp_find_macro(ms, *nm, s, (int)(p - s));
+            if (midx < 0 && p - s == 8 && strcmp(id, "__GNUC__") == 0 && pp_builtin(id, 8, target_os)) {
+                sb_append(out, olen, ocap, "1", 1);
+                continue;
+            }
+            if (midx < 0 && p - s == 8 && strcmp(id, "__LINE__") == 0) {
+                char decimal[16];
+                int n = snprintf(decimal, sizeof decimal, "%d", line);
+                sb_append(out, olen, ocap, decimal, (size_t)n);
+                continue;
+            }
+            if (midx < 0 && p - s == 8 && strcmp(id, "__FILE__") == 0) {
+                const char *file = pp_path;
+                sb_append(out, olen, ocap, "\"", 1);
+                while (*file) {
+                    if (*file == '\\' || *file == '"') sb_append(out, olen, ocap, "\\", 1);
+                    sb_append(out, olen, ocap, file++, 1);
+                }
+                sb_append(out, olen, ocap, "\"", 1);
+                continue;
+            }
             if (midx >= 0 && !ms[midx].expanding) {
                 CxFnMacro *m = &ms[midx];
                 CxPpTail here;
@@ -867,9 +1185,9 @@ static void expand_text_rec(const char *src, CxFnMacro *ms, int *nm, int depth,
                     if (depth >= 16) { fprintf(stderr, "cx: CXM-pp-macro-depth %s\n", id); pp_error = 1; return; }
                     if (m->nparams < 0) {
                         m->expanding = 1;
-                        sb_append(out, olen, ocap, " ", 1);
-                        expand_text_rec(m->body, ms, nm, depth + 1, target_os, out, olen, ocap, &here);
-                        sb_append(out, olen, ocap, " ", 1);
+                        if (!pp_include_operand) sb_append(out, olen, ocap, " ", 1);
+                        expand_text_rec(m->body, ms, nm, depth + 1, target_os, out, olen, ocap, &here, line);
+                        if (!pp_include_operand) sb_append(out, olen, ocap, " ", 1);
                         m->expanding = 0;
                         continue;
                     }
@@ -921,25 +1239,30 @@ static void expand_text_rec(const char *src, CxFnMacro *ms, int *nm, int depth,
                             end = pp_quote_end(bp);
                         } else if ((end = pp_number_end(bp)) != bp) {
                             /* A parameter name cannot start inside a pp-number. */
-                        } else if (isalpha((unsigned char)*bp) || *bp == '_') {
+                        } else if (isalpha((unsigned char)*bp) || *bp == '_' || *bp == '$') {
                             end = bp + 1;
                             while (pp_idch(*end)) end++;
                             int k = pp_param(m, bp, end);
                             if (k >= 0) {
                                 const char *next = pp_skip_space(end);
                                 int paste_right = next[0] == '#' && next[1] == '#';
-                                if (!paste) sb_append(&sub, &slen, &scap, " ", 1);
+                                if (!paste && !pp_include_operand) sb_append(&sub, &slen, &scap, " ", 1);
                                 int last = k == m->nparams ? na : k + 1;
                                 for (int i = k; i < last; i++) {
                                     if (i > k) sb_append(&sub, &slen, &scap, ", ", 2);
                                     if (paste || paste_right) {
                                         sb_append(&sub, &slen, &scap, args[i].start, (size_t)(args[i].end - args[i].start));
                                     } else {
-                                        pp_expand_arg(&args[i], ms, nm, depth, target_os);
+                                        int arg_line = line;
+                                        if (!depth) {
+                                            const char *q = s;
+                                            while (q < args[i].start) if (*q++ == '\n') arg_line++;
+                                        }
+                                        pp_expand_arg(&args[i], ms, nm, depth, target_os, arg_line);
                                         if (args[i].len) sb_append(&sub, &slen, &scap, args[i].expanded, args[i].len);
                                     }
                                 }
-                                if (!paste_right) sb_append(&sub, &slen, &scap, " ", 1);
+                                if (!paste_right && !pp_include_operand) sb_append(&sub, &slen, &scap, " ", 1);
                                 bp = end;
                                 paste = 0;
                                 continue;
@@ -952,9 +1275,9 @@ static void expand_text_rec(const char *src, CxFnMacro *ms, int *nm, int depth,
                     for (int i = 0; i < na; i++) free(args[i].expanded);
                     if (sub) {
                         m->expanding = 1;
-                        sb_append(out, olen, ocap, " ", 1);
-                        expand_text_rec(sub, ms, nm, depth + 1, target_os, out, olen, ocap, &here);
-                        sb_append(out, olen, ocap, " ", 1);
+                        if (!pp_include_operand) sb_append(out, olen, ocap, " ", 1);
+                        expand_text_rec(sub, ms, nm, depth + 1, target_os, out, olen, ocap, &here, line);
+                        if (!pp_include_operand) sb_append(out, olen, ocap, " ", 1);
                         m->expanding = 0;
                         free(sub);
                     }
@@ -974,21 +1297,16 @@ static void expand_text_rec(const char *src, CxFnMacro *ms, int *nm, int depth,
     if (csp && !pp_error) pp_refuse_cond("unclosed");
 }
 
-static char *expand_fn_macros(const char *src, const char *target) {
-    CxFnMacro *ms = (CxFnMacro *)calloc(512, sizeof(CxFnMacro));
-    if (!ms) return 0;
-    int nm = 0;
-    int target_os = 0;
-    if (target && pp_pfx(target, "osx/")) target_os = 1;
-    else if (target && pp_pfx(target, "win/")) target_os = 2;
-    pp_arm64 = target && strstr(target, "arm64") != 0;
-    char *out = 0; size_t olen = 0, ocap = 0;
-    pp_error = 0;
-    expand_text_rec(src, ms, &nm, 0, target_os, &out, &olen, &ocap, 0);
-    free(ms);
-    if (pp_error) { free(out); return 0; }
-    if (!out) sb_append(&out, &olen, &ocap, "", 0);
-    return out;
+static void pp_unit(const char *src, const char *path, char **out, size_t *len, size_t *cap) {
+    pp_pack_value = 0;
+    pp_pack_depth = 0;
+    pp_path = path;
+    expand_text_rec(src, pp_macros, &pp_nmacros, 0, pp_target_os, out, len, cap, 0, 1);
+    if (pp_pack_value && !pp_error) {
+        sb_append(out, len, cap, "\n", 1);
+        pp_emit_pack(out, len, cap, 0);
+        sb_append(out, len, cap, "\n", 1);
+    }
 }
 
 int cx_write_file_parts(const char *path, const unsigned char *p1, size_t n1,
@@ -1092,7 +1410,7 @@ int main(int argc, char **argv) {
             continue;
         }
         if (strcmp(argv[i], "--version") == 0 || strcmp(argv[i], "-V") == 0) {
-            printf("cx 0.5.99 (logic, 6 emit targets, APE)\n");
+            printf("cx 0.5.100 (logic, 6 emit targets, APE)\n");
             return 0;
         }
         if (strncmp(argv[i], "--arm=", 6) == 0 || strncmp(argv[i], "--engine=", 9) == 0 ||
@@ -1126,6 +1444,16 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "-cx-interface") == 0) { if_mode = 1; continue; }
         if (strcmp(argv[i], "-run") == 0) { run_mode = 1; continue; }
         if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) { out_path = argv[++i]; continue; }
+        if (strncmp(argv[i], "-I", 2) == 0) {
+            const char *dir = argv[i] + 2;
+            if (!*dir && i + 1 < argc) dir = argv[++i];
+            if (!*dir || pp_ninclude_dirs == 64) {
+                fprintf(stderr, "cx: CXM-pp-include expected search directory\n");
+                return 2;
+            }
+            pp_include_dirs[pp_ninclude_dirs++] = dir;
+            continue;
+        }
         if (strcmp(argv[i], "--") == 0) { run_arg_start = i + 1; break; }
         if (argv[i][0] != '-' && nsrc < 64) srcs[nsrc++] = argv[i];
     }
@@ -1161,16 +1489,23 @@ int main(int argc, char **argv) {
         return 1;
     }
     cxm_planprint(0, 0);
+    pp_macros = (CxFnMacro *)calloc(512, sizeof(CxFnMacro));
+    if (!pp_macros) { free(g_planbuf); return 2; }
+    if (pp_pfx(target, "osx/")) pp_target_os = 1;
+    else if (pp_pfx(target, "win/")) pp_target_os = 2;
+    pp_arm64 = strstr(target, "arm64") != 0;
 
     char *merged = merge_planned_units(g_planbuf);
     free(g_planbuf);
     g_planbuf = 0;
+    free(pp_macros);
+    if (pp_error) { free(merged); return 1; }
     if (!merged) {
         fprintf(stderr, "cx: failed to read planned units\n");
         return 2;
     }
 
-    /* Run-cache fast path: hash merged source content -> reuse cached ELF64 */
+    /* Hash the preprocessed bytes, including the headers actually consumed. */
     char cache_exe[512];
     cache_exe[0] = 0;
     if (run_mode) {
@@ -1196,12 +1531,6 @@ int main(int argc, char **argv) {
             execve(av[0], av, (char **)environ);
             return 127;
         }
-    }
-
-    {
-        char *ex = expand_fn_macros(merged, target);
-        if (pp_error) { free(merged); return 1; }
-        if (ex) { free(merged); merged = ex; }
     }
 
     if (preproc_mode) {

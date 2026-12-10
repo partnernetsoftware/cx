@@ -11,6 +11,10 @@ on:
         description: 'Optional git ref/SHA to checkout (defaults to triggering ref)'
         required: false
         default: ''
+      probe_v0598_stack:
+        description: 'Audit public v0.5.98 cx.com on 8/64/512KiB stack probe (windows-x86_64 only)'
+        required: false
+        default: 'false'
 
 jobs:
   behav-gate:
@@ -108,11 +112,16 @@ jobs:
               exit 1
             fi
             echo "SELFHOST_FIXED_POINT_PASS $PAIR"
-            /tmp/cx-g3.bin tools/check-cross-gen-arm64.cx -- /tmp/cx-fresh.bin /tmp/cx-g3.bin lnx/arm64
+            sh /tmp/unisacc.com tools/check-cross-gen-6target.cx -- /tmp/cx-fresh.bin /tmp/cx-g3.bin
             sh /tmp/unisacc.com tools/check-arg-eval-order.cx -- /tmp/cx-g3.bin
             sh /tmp/unisacc.com tools/check-syntax-matrix.cx -- /tmp/cx-g3.bin
+            sh /tmp/unisacc.com tools/check-gen-platform-notes.cx -- /tmp/cx-g3.bin .
           fi
           sh /tmp/unisacc.com tools/check-conform.cx vendor/pkgs/crypto/sha256.cx -- /tmp/cx-fresh.bin _cx_pkgs ${{ matrix.name }}
+          /tmp/cx-fresh.bin tests/oracle/pR_data_model_lp64.c -o /tmp/cx-lp64-probe.bin
+          if [ "$(uname -s)" = "Darwin" ]; then codesign -f -s - /tmp/cx-lp64-probe.bin || true; fi
+          /tmp/cx-lp64-probe.bin
+          echo "LP64_DATA_MODEL_PROBE PASS target=${{ matrix.target }}"
 
       - name: Check vendored path, stream, and text (linux-x86_64)
         if: matrix.name == 'linux-x86_64'
@@ -156,6 +165,28 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          function Assert-ConformKnownBreakExpiry {
+            param([string]$Path, [string]$Target, [datetime]$TodayUtc = [datetime]::UtcNow.Date)
+
+            $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            foreach ($line in (Get-Content -LiteralPath $Path -ErrorAction Stop)) {
+              $cols = $line.Split([char]9)
+              if ($cols.Length -lt 4 -or $cols[0] -cne $Target -or !$cols[3].StartsWith('KNOWN_BREAK', [StringComparison]::Ordinal)) { continue }
+              $match = [regex]::Match($cols[3], '\AKNOWN_BREAK\(expires=([0-9]{4}-[0-9]{2}-[0-9]{2}):FAIL ([^\s()]+)\)\z')
+              if ($cols.Length -ne 4 -or !$match.Success -or $match.Groups[2].Value -cne $cols[2] -or !$seen.Add($cols[2])) {
+                throw "WINDOWS_CONFORM_POLICY REFUSE target=$Target case=$($cols[2]) reason=invalid-or-duplicate-known-break"
+              }
+              $expires = [datetime]::MinValue
+              if (![datetime]::TryParseExact($match.Groups[1].Value, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$expires)) {
+                throw "WINDOWS_CONFORM_POLICY REFUSE target=$Target case=$($cols[2]) reason=invalid-expiry"
+              }
+              if ($expires -lt $TodayUtc.Date) {
+                throw "WINDOWS_CONFORM_POLICY REFUSE target=$Target case=$($cols[2]) expires=$($match.Groups[1].Value) reason=expired-known-break"
+              }
+            }
+            Write-Host "WINDOWS_CONFORM_POLICY PASS target=$Target known_breaks=$($seen.Count)"
+          }
+          Assert-ConformKnownBreakExpiry tests/conform-baseline.tsv "${{ matrix.name }}"
           Invoke-WebRequest -Uri "https://github.com/partnernetsoftware/unisacc/releases/download/v0.2.16/unisacc.com" -OutFile "unisacc.exe"
           $got = (Get-FileHash -Algorithm SHA256 .\unisacc.exe).Hash.ToLower()
           if ($got -ne "1173ad640ca9c6038ae1993bcc061b2c492efd9122702ada7289ca973dd7ae76") {
@@ -180,19 +211,97 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "cx bootstrap download failed: rc=$LASTEXITCODE" }
           $gotCx = (Get-FileHash cx-boot.exe -Algorithm SHA256).Hash.ToLower()
           if ($gotCx -ne $cxSha) { Write-Error "cx-boot.exe sha256 mismatch: got=$gotCx expected=$cxSha"; exit 1 }
-          if ($tgt -eq "win/arm64") {
-            & .\cx-boot.exe -b win/x86_64 @srcs -o cx-g1.exe
-            if ($LASTEXITCODE -ne 0) { Write-Error "Failed to build cx-g1.exe (win/x86_64)"; exit 1 }
-            & .\cx-g1.exe -b win/arm64 @srcs -o cx-fresh.exe
-          } else {
-            & .\cx-boot.exe -b $tgt @srcs -o cx-fresh.exe
+          function Invoke-CxCompile {
+            param([string]$Stage, [string]$Compiler, [string[]]$CompilerArgs)
+            # Capture native failures before PowerShell can raise or a later command replaces the rc.
+            $PSNativeCommandUseErrorActionPreference = $false
+            $stderrPath = [IO.Path]::GetTempFileName()
+            try {
+              $stdout = & $Compiler @CompilerArgs 2> $stderrPath
+              $rc = $LASTEXITCODE
+              $hex = '{0:X8}' -f [uint32](([int64]$rc) -band 4294967295L)
+              $kind = if ($rc -eq 0) { "success" }
+                      elseif ($hex -eq "C0000005") { "windows-access-violation" }
+                      elseif ($hex -eq "C00000FD") { "windows-stack-overflow" }
+                      elseif ($hex.StartsWith("C0")) { "windows-ntstatus-like" }
+                      else { "compiler-nonzero" }
+              Write-Host "CX_COMPILE stage=$Stage exe=$Compiler rc=$rc hex=0x$hex kind=$kind"
+              foreach ($line in $stdout) { Write-Host "CX_COMPILE_STDOUT stage=$Stage $line" }
+              foreach ($line in (Get-Content -LiteralPath $stderrPath)) { Write-Host "CX_COMPILE_STDERR stage=$Stage $line" }
+              return $rc
+            } finally {
+              [IO.File]::Delete($stderrPath)
+            }
           }
-          if ($LASTEXITCODE -ne 0) { Write-Error "Failed to build cx-fresh.exe ($tgt)"; exit 1 }
+          if ($tgt -eq "win/arm64") {
+            $rc = Invoke-CxCompile "bootstrap-x64" ".\cx-boot.exe" (@("-b", "win/x86_64") + $srcs + @("-o", "cx-g1.exe"))
+            if ($rc -ne 0) { throw "Failed to build cx-g1.exe (win/x86_64)" }
+            $rc = Invoke-CxCompile "build-fresh" ".\cx-g1.exe" (@("-b", $tgt) + $srcs + @("-o", "cx-fresh.exe"))
+          } else {
+            $rc = Invoke-CxCompile "build-fresh" ".\cx-boot.exe" (@("-b", $tgt) + $srcs + @("-o", "cx-fresh.exe"))
+          }
+          if ($rc -ne 0) { throw "Failed to build cx-fresh.exe ($tgt)" }
           & .\cx-fresh.exe -b $tgt tests/oracle/pR_stack_probe.c -o cx-stack-probe.exe
           if ($LASTEXITCODE -ne 0) { throw "Stack frame probe build failed ($tgt): rc=$LASTEXITCODE" }
           & .\cx-stack-probe.exe
           if ($LASTEXITCODE -ne 0) { throw "Stack frame probe failed ($tgt): rc=$LASTEXITCODE" }
           Write-Host "WIN_STACK_PROBE PASS target=$tgt frames=8192,65536,524288"
+          & .\cx-fresh.exe -b $tgt tests/oracle/pR_data_model_lp64.c -o cx-lp64-probe.exe
+          if ($LASTEXITCODE -ne 0) { throw "LP64 data-model probe build failed ($tgt): rc=$LASTEXITCODE" }
+          & .\cx-lp64-probe.exe
+          if ($LASTEXITCODE -ne 0) { throw "LP64 data-model probe failed ($tgt): rc=$LASTEXITCODE" }
+          Write-Host "LP64_DATA_MODEL_PROBE PASS target=$tgt"
+          if ($tgt -eq "win/x86_64") {
+            & .\cx-fresh.exe -b $tgt tests/oracle/pR_vla_stack_probe.c -o cx-vla-stack-probe.exe
+            if ($LASTEXITCODE -ne 0) { throw "VLA probe build failed ($tgt): rc=$LASTEXITCODE" }
+            & .\cx-vla-stack-probe.exe
+            if ($LASTEXITCODE -ne 0) { throw "VLA probe failed ($tgt): rc=$LASTEXITCODE" }
+            Write-Host "WIN_VLA_STACK_PROBE PASS target=$tgt sizes=1,4096,4097,8192,65536,524288"
+            if ("${{ inputs.probe_v0598_stack }}" -eq "true") {
+              # (a) Unfixed 1c64de434675 (pre-dc4cb46b commit on origin/main) red-first proof
+              try {
+                git fetch --depth 1 origin 1c64de434675cd599df68988ac51682e84698e23
+                $unfixedDir = Join-Path $env:TEMP "cx-unfixed-1c64de43"
+                if (Test-Path $unfixedDir) { Remove-Item -Recurse -Force $unfixedDir }
+                New-Item -ItemType Directory -Path $unfixedDir | Out-Null
+                git archive 1c64de434675cd599df68988ac51682e84698e23 src | tar -x -C $unfixedDir
+                $uSrcs = (Get-Content (Join-Path $unfixedDir "src/selfhost-sources.txt") | Where-Object { $_.Trim() -ne "" } | ForEach-Object { Join-Path $unfixedDir $_.Trim() })
+                & .\cx-boot.exe -b win/x86_64 @uSrcs -o cx-1c64de43.exe
+                $uBuildRc = $LASTEXITCODE
+                Write-Host "V1C64_COMPILER_BUILD rc=$uBuildRc"
+                if ($uBuildRc -eq 0) {
+                  & .\cx-1c64de43.exe -b win/x86_64 tests/oracle/pR_stack_probe.c -o probe-1c64de43.exe
+                  $uProbeBuildRc = $LASTEXITCODE
+                  Write-Host "V1C64_STACK_PROBE_BUILD rc=$uProbeBuildRc"
+                  if ($uProbeBuildRc -eq 0) {
+                    & .\probe-1c64de43.exe
+                    $urc = $LASTEXITCODE
+                    $uhex = ("{0:X8}" -f ([uint32]([BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$urc), 0))))
+                    Write-Host "V1C64_STACK_PROBE_RUN rc=$urc hex=0x$uhex"
+                  }
+                }
+              } catch {
+                Write-Host "V1C64_AUDIT_ERR $_"
+              }
+              # (b) Public v0.5.98 (c3d9eb6b) — always runs independently
+              try {
+                Invoke-WebRequest -Uri "https://github.com/partnernetsoftware/cx/releases/download/v0.5.98/cx.com" -OutFile "cx-v0598.exe"
+                $h98 = (Get-FileHash "cx-v0598.exe" -Algorithm SHA256).Hash.ToLower()
+                if ($h98 -ne "c3d9eb6b68e72d33c49080abacdf92982f97d8d51bed7d6235d524a1dea44e89") { throw "v0.5.98 sha mismatch: $h98" }
+                & .\cx-v0598.exe -b win/x86_64 tests/oracle/pR_stack_probe.c -o probe-v0598.exe
+                $brc = $LASTEXITCODE
+                Write-Host "V0598_STACK_PROBE_BUILD sha=$h98 rc=$brc"
+                if ($brc -eq 0) {
+                  & .\probe-v0598.exe
+                  $rrc = $LASTEXITCODE
+                  $rhex = ("{0:X8}" -f ([uint32]([BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$rrc), 0))))
+                  Write-Host "V0598_STACK_PROBE_RUN rc=$rrc hex=0x$rhex"
+                }
+              } catch {
+                Write-Host "V0598_AUDIT_ERR $_"
+              }
+            }
+          }
           $cases = @(
             @{ name = "libc-string-strtol"; path = "_cx_pkgs/tests/conform/libc/check-string-strtol.c"; required = $true },
             @{ name = "c99-sha-bc"; path = "_cx_pkgs/tests/conform/c99/sha-bc.c"; required = $true },
@@ -203,9 +312,9 @@ jobs:
           $pass = 0; $total = $cases.Count; $reqFail = 0
           foreach ($c in $cases) {
             $exe = "win_conf_" + $c.name + ".exe"
-            & .\cx-fresh.exe -b $tgt $c.path -o $exe
-            if ($LASTEXITCODE -ne 0) {
-              Write-Host "WIN_CONFORM $($c.name): COMPILE_FAIL rc=$LASTEXITCODE"
+            $rc = Invoke-CxCompile "conform-$($c.name)" ".\cx-fresh.exe" @("-b", $tgt, $c.path, "-o", $exe)
+            if ($rc -ne 0) {
+              Write-Host "WIN_CONFORM $($c.name): COMPILE_FAIL rc=$rc"
               if ($c.required) { $reqFail++ }
               else { $global:LASTEXITCODE = 0 }
               continue
