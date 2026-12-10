@@ -21,6 +21,8 @@
 
 ## Known issues
 
+- Functions with large stack frames crossing an uncommitted 4 KiB guard page (e.g. >1 MiB locals exceeding PE `SizeOfStackCommit`) crash with `0xC0000005` on Windows x86_64 due to missing stack probing; fixed in v0.5.99.
+- Octal integer literals in compile-time constant expressions (such as global/struct initializers, enum values, case labels, and array dimensions, e.g. `int gi = 022;`) are parsed as decimal (22 instead of 18); runtime expressions (e.g. `int li = 022;`, `sy_mkdir(d, 0700)`) are not affected. Fixed in v0.5.100.
 - Building from source on Windows fails in `tools/gen-libc-embed.cx` (hard-coded `/tmp` path); the released `cx.com` is not affected; fixed in v0.5.99.
 - Shift expressions wrongly take the result type from the right operand when it is wider (e.g. `1U << 31ULL` or `1U << n` with `n` of type `long`/`size_t`); fixed in v0.5.99; workaround: cast the right operand to `int`.
 - `struct-assign`: the release gate still tracks `tests/oracle/pB_assign.c` as open; landed struct copy fixes do not mark this case closed.
