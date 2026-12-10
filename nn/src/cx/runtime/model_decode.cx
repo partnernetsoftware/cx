@@ -1,0 +1,691 @@
+#pragma unisa module model_decode
+#pragma unisa use model_lifetime
+#pragma unisa use runtime.modelcache
+/* TEMP-UNTIL-INSTALL: mem.bytes is already in packmodel.o. Calls declare mm_*
+   locally so this module does not export a second copy. After install
+   (module dedupe), restore `#pragma unisa use mem.bytes` and delete the
+   local prototypes. */
+/* Borrowed model span in, caller-owned CxModel out. Allocation uses the
+ * injected pair and turns a zero byte count into one byte. Failure releases
+ * the local model before returning; loadbytes globals are not touched. */
+static const unsigned char ARITY[57] = {
+    0,1,1,2,2,4,4,2,2,1,3,3,1,1,0,0,1,1,2,0,0,1,2,2,3,0,1,1,1,1,0,3,3,1,1,2,
+    0,0,1,2,1,1,1,1,2,1,1,1,0,0,1,4,4,2,2,1,2
+};
+typedef struct CxDecode {
+    CxModel model;
+    void *(*allocate)(void *, size_t);
+    void (*release)(void *);
+    const char *why;
+} CxDecode;
+typedef struct In {
+    CxDecode *d;
+    const unsigned char *data;
+    long length, at;
+    int binary, err;
+} In;
+static int seterr(In *in, int code, const char *why) {
+    if (in->err) return in->err;
+    in->err = code;
+    in->d->why = why;
+    cxml_release(&in->d->model, in->d->release);
+    return code;
+}
+static void *raw_alloc(In *in, size_t n, int zero) {
+    int mm_fill(void *dst, long dcap, int byte, long n);
+    size_t want;
+    void *p;
+    if (in->err) return 0;
+    want = n ? n : 1;
+    p = in->d->allocate(0, want);
+    if (!p) { seterr(in, 8, "out of memory"); return 0; }
+    if (zero) mm_fill(p, want, 0, want);
+    return p;
+}
+static int grow_qa(In *in, int cap) {
+    size_t bytes;
+    void *p;
+    if (in->err) return in->err;
+    bytes = sizeof(int64_t) * (size_t)cap;
+    if (!bytes) bytes = 1;
+    p = in->d->allocate(in->d->model.qa, bytes);
+    if (!p) return seterr(in, 8, "out of memory");
+    in->d->model.qa = p;
+    return 0;
+}
+static int num(In *in, long long *o) {
+    int rc;
+    int cxmn_number(const unsigned char *, long, long *, int, long long *);
+    const char *why;
+    if (in->err) return in->err;
+    /* MODEL-APPLY-SPEED A: the common binary case -- one zigzag varint of 1..9 bytes that ends before the
+       buffer does -- is decoded here without the cross-module call; every other case (text, a 10th byte,
+       truncation, a noncanonical zero) goes to cxmn_number, which owns the diagnostics. */
+    if (in->binary) {
+        const unsigned char *q = in->data + in->at;
+        long left = in->length - in->at;
+        unsigned long long v = 0;
+        int k, shift = 0;
+        for (k = 0; k < 9 && k < left; k++, shift += 7) {
+            int c = q[k];
+            v |= (unsigned long long)(c & 127) << shift;
+            if (c < 128) {
+                if (k && !c) break;
+                in->at += k + 1;
+                *o = (long long)((v >> 1) ^ (0ULL - (v & 1)));
+                return 0;
+            }
+        }
+    }
+    rc = cxmn_number(in->data, in->length, &in->at, in->binary, o);
+    if (!rc) return 0;
+    why = "invalid model number input";
+    if (rc == 1) why = "truncated binary model number";
+    else if (rc == 2) why = "binary model number overflow";
+    else if (rc == 3) why = "noncanonical binary model number";
+    else if (rc == 4) why = "long binary model number";
+    else if (rc == 5) why = "bad model number";
+    else if (rc == 6) why = "model number overflow";
+    else if (rc == 7) why = "missing model number";
+    return seterr(in, 3, why);
+}
+static int lint(In *in, int *o) {
+    long long v;
+    if (num(in, &v)) return in->err;
+    if (v < -2147483647LL - 1 || v > 2147483647LL) return seterr(in, 3, "model index overflow");
+    *o = (int)v;
+    return 0;
+}
+static void skip(In *in) {
+    if (in->binary || in->err) return;
+    while (in->at < in->length && in->data[in->at] <= 32) in->at++;
+}
+static int lchar(In *in, int *c) {
+    if (in->err) return in->err;
+    if (in->binary) {
+        if (in->at == in->length) return seterr(in, 2, "truncated binary model tag");
+        *c = in->data[in->at++];
+        return 0;
+    }
+    skip(in);
+    if (in->at == in->length) return seterr(in, 2, "truncated model");
+    *c = in->data[in->at++];
+    if (in->at < in->length && in->data[in->at] > 32) return seterr(in, 2, "bad model tag");
+    return 0;
+}
+static int ltag(In *in, int expect) {
+    int c = 0;
+    if (lchar(in, &c)) return in->err;
+    if (c != expect) return seterr(in, 2, "bad model tag");
+    return 0;
+}
+static int hexv(In *in, int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    seterr(in, 4, "bad hex string");
+    return 0;
+}
+static int strings(In *in) {
+    int mm_copy(void *dst, long dcap, const void *src, long n);
+    CxModel *m = &in->d->model;
+    int k, nstr = m->nstr;
+    void *p = raw_alloc(in, (size_t)(nstr + 1) * sizeof(char *), 1);
+    if (in->err) return in->err;
+    m->str = p;
+    p = raw_alloc(in, (size_t)(nstr + 1) * sizeof(int), 1);
+    if (in->err) return in->err;
+    m->strl = p;
+    for (k = 0; k < nstr; k++) {
+        int n = 0;
+        char *s;
+        if (ltag(in, 'S')) return in->err;
+        if (in->binary) {
+            if (lint(in, &n)) return in->err;
+            if (n < 0 || (long)n > in->length - in->at || n == 2147483647)
+                return seterr(in, 4, "bad binary model string");
+            p = raw_alloc(in, (size_t)n + 1, 0);
+            if (in->err) return in->err;
+            m->str[k] = p;
+            m->strl[k] = n;
+            if (mm_copy(m->str[k], (long)n + 1, in->data + in->at, (long)n))
+                return seterr(in, 4, "bad binary model string");
+            m->str[k][n] = 0;
+            in->at += n;
+            continue;
+        }
+        skip(in);
+        {
+            long begin = in->at;
+            int size, j;
+            while (in->at < in->length && in->data[in->at] > 32) in->at++;
+            size = (int)(in->at - begin);
+            if (size == 0 || ((size & 1) && !(size == 1 && in->data[begin] == '-')))
+                return seterr(in, 4, "bad string");
+            n = size == 1 && in->data[begin] == '-' ? 0 : size / 2;
+            p = raw_alloc(in, (size_t)n + 1, 0);
+            if (in->err) return in->err;
+            m->str[k] = p;
+            m->strl[k] = n;
+            s = m->str[k];
+            for (j = 0; j < n; j++) {
+                int hi = hexv(in, in->data[begin + 2 * j]);
+                int lo = hexv(in, in->data[begin + 2 * j + 1]);
+                if (in->err) return in->err;
+                s[j] = (char)(hi * 16 + lo);
+            }
+            s[n] = 0;
+        }
+    }
+    return 0;
+}
+static int sequences(In *in) {
+    CxModel *m = &in->d->model;
+    int cap = 1 << 16, nqa = 0, k, nq = m->nq;
+    void *p = raw_alloc(in, (size_t)nq * sizeof(int), 0);
+    if (in->err) return in->err;
+    m->qoff = p;
+    p = raw_alloc(in, (size_t)nq * sizeof(int), 0);
+    if (in->err) return in->err;
+    m->qlen = p;
+    p = raw_alloc(in, sizeof(int64_t) * (size_t)cap, 0);
+    if (in->err) return in->err;
+    m->qa = p;
+    for (k = 0; k < nq; k++) {
+        int tag = 0, prefix = 0, copied = 0, from = 0, n = 0, a;
+        int64_t *qa;
+        if (lchar(in, &tag)) return in->err;
+        if (tag == 'C') {
+            int ref = 0;
+            long long end;
+            if (lint(in, &ref) || lint(in, &prefix) || lint(in, &n)) return in->err;
+            if (ref < 0 || ref >= k || prefix <= 0 || prefix > m->qlen[ref] ||
+                n < 0 || n > 2147483647 - prefix)
+                return seterr(in, 5, "bad sequence prefix");
+            from = m->qoff[ref];
+            end = from;
+            for (a = 0; a < prefix; a++) end += 1 + ARITY[(int)m->qa[end]];
+            copied = (int)(end - from);
+        } else {
+            if (tag != 'Q') return seterr(in, 5, "bad sequence tag");
+            if (lint(in, &n)) return in->err;
+            if (n < 0) return seterr(in, 5, "bad sequence");
+        }
+        m->qoff[k] = nqa;
+        m->qlen[k] = prefix + n;
+        if (nqa > 2147483647 - copied) return seterr(in, 5, "sequence extent overflow");
+        while (nqa + copied > cap) {
+            if (cap > 2147483647 / 2) return seterr(in, 5, "sequence capacity exceeded");
+            cap *= 2;
+            if (grow_qa(in, cap)) return in->err;
+        }
+        qa = m->qa;
+        for (a = 0; a < copied; a++) qa[nqa++] = qa[from + a];
+        for (a = 0; a < n; a++) {
+            int op = 0, j;
+            if (lint(in, &op)) return in->err;
+            if (op < 0 || op >= 57) return seterr(in, 5, "bad opcode");
+            if (nqa > 2147483647 - 6) return seterr(in, 5, "sequence extent overflow");
+            if (nqa + 6 > cap) {
+                if (cap > 2147483647 / 2) return seterr(in, 5, "sequence capacity exceeded");
+                cap *= 2;
+                if (grow_qa(in, cap)) return in->err;
+                qa = m->qa;
+            }
+            qa[nqa++] = op;
+            for (j = 0; j < ARITY[op]; j++) {
+                long long operand;
+                if (num(in, &operand)) return in->err;
+                qa[nqa++] = operand;
+            }
+        }
+    }
+    m->nqa = nqa;
+    return 0;
+}
+static int states(In *in) {
+    CxModel *m = &in->d->model;
+    int ns = m->ns, s;
+    void *p;
+    p = raw_alloc(in, (size_t)ns * sizeof(int), 1); if (in->err) return in->err; m->smode = p;
+    p = raw_alloc(in, (size_t)ns * sizeof(int), 1); if (in->err) return in->err; m->rowc = p;
+    p = raw_alloc(in, (size_t)ns * sizeof(int *), 1); if (in->err) return in->err; m->rowk = p;
+    p = raw_alloc(in, (size_t)ns * sizeof(int *), 1); if (in->err) return in->err; m->rown = p;
+    p = raw_alloc(in, (size_t)ns * sizeof(int *), 1); if (in->err) return in->err; m->rowq = p;
+    p = raw_alloc(in, (size_t)ns * sizeof(int), 1); if (in->err) return in->err; m->nlo = p;
+    p = raw_alloc(in, (size_t)ns * sizeof(int), 1); if (in->err) return in->err; m->nhi = p;
+    p = raw_alloc(in, (size_t)ns * sizeof(int), 1); if (in->err) return in->err; m->bn = p;
+    p = raw_alloc(in, (size_t)ns * sizeof(int), 1); if (in->err) return in->err; m->bq = p;
+    p = raw_alloc(in, (size_t)ns * sizeof(int), 1); if (in->err) return in->err; m->rets = p;
+    p = raw_alloc(in, (size_t)ns * sizeof(unsigned char *), 1); if (in->err) return in->err; m->retok = p;
+    for (s = 0; s < ns; s++) m->rets[s] = -1;
+    for (s = 0; s < ns; s++) {
+        if (m->isnet) {
+            int mode = 0, lo = 0, hi = 0, n = 0, bn = 0, bq = 0, j;
+            if (ltag(in, 'H')) return in->err;
+            if (lint(in, &mode) || lint(in, &lo) || lint(in, &hi) || lint(in, &n) ||
+                lint(in, &bn) || lint(in, &bq)) return in->err;
+            if (mode == 3) {
+                int rs = 0, rn = 0, prev = -1;
+                if (lint(in, &rs) || lint(in, &rn)) return in->err;
+                if (rs < 0 || rs >= m->nq || rn < 1 || rn > ns)
+                    return seterr(in, 6, "bad return declaration");
+                m->rets[s] = rs;
+                p = raw_alloc(in, (size_t)ns, 1);
+                if (in->err) return in->err;
+                m->retok[s] = p;
+                for (j = 0; j < rn; j++) {
+                    int key = 0;
+                    if (lint(in, &key)) return in->err;
+                    if (key <= prev || key >= ns) return seterr(in, 6, "bad return declaration");
+                    m->retok[s][key] = 1;
+                    prev = key;
+                }
+                mode = 1;
+            }
+            if (mode < 0 || mode > 2 || lo != (mode == 1 ? -1 : 0) ||
+                hi != (mode == 1 ? m->topmax : 256) || n < 0 ||
+                (long long)n > (long long)hi - lo)
+                return seterr(in, 6, "bad network bank");
+            m->smode[s] = mode;
+            m->nlo[s] = lo;
+            m->nhi[s] = hi;
+            m->rowc[s] = n;
+            m->bn[s] = bn;
+            m->bq[s] = bq;
+            p = raw_alloc(in, sizeof(int) * (size_t)n, 0); if (in->err) return in->err; m->rowk[s] = p;
+            p = raw_alloc(in, sizeof(int) * (size_t)n, 0); if (in->err) return in->err; m->rown[s] = p;
+            p = raw_alloc(in, sizeof(int) * (size_t)n, 0); if (in->err) return in->err; m->rowq[s] = p;
+            {
+                int prev = lo;
+                for (j = 0; j < n; j++) {
+                    if (lint(in, &m->rowk[s][j]) || lint(in, &m->rown[s][j]) || lint(in, &m->rowq[s][j]))
+                        return in->err;
+                    if (m->rowk[s][j] <= prev || m->rowk[s][j] > hi)
+                        return seterr(in, 6, "bad network unit");
+                    prev = m->rowk[s][j];
+                }
+            }
+            continue;
+        }
+        {
+            int mode = 0, n = 0, dn = 0, dq = 0, j;
+            if (ltag(in, 'R')) return in->err;
+            if (lint(in, &mode) || lint(in, &n) || lint(in, &dn) || lint(in, &dq)) return in->err;
+            if (mode < 0 || mode > 2 || n < 0) return seterr(in, 6, "bad state");
+            m->smode[s] = mode;
+            m->rowc[s] = n;
+            if (mode == 1) {
+                p = raw_alloc(in, sizeof(int) * (size_t)n, 0); if (in->err) return in->err; m->rowk[s] = p;
+                p = raw_alloc(in, sizeof(int) * (size_t)n, 0); if (in->err) return in->err; m->rown[s] = p;
+                p = raw_alloc(in, sizeof(int) * (size_t)n, 0); if (in->err) return in->err; m->rowq[s] = p;
+                for (j = 0; j < n; j++)
+                    if (lint(in, &m->rowk[s][j]) || lint(in, &m->rown[s][j]) || lint(in, &m->rowq[s][j]))
+                        return in->err;
+            } else {
+                p = raw_alloc(in, sizeof(int) * 257, 0); if (in->err) return in->err; m->rown[s] = p;
+                p = raw_alloc(in, sizeof(int) * 257, 0); if (in->err) return in->err; m->rowq[s] = p;
+                m->rowk[s] = 0;
+                for (j = 0; j < 257; j++) { m->rown[s][j] = dn; m->rowq[s][j] = dq; }
+                for (j = 0; j < n; j++) {
+                    int key = 0, nx = 0, seq = 0;
+                    if (lint(in, &key) || lint(in, &nx) || lint(in, &seq)) return in->err;
+                    if (key < 0 || key > 256 || nx < -1 || nx >= ns) return seterr(in, 6, "bad row");
+                    m->rown[s][key] = nx;
+                    m->rowq[s][key] = seq;
+                }
+            }
+        }
+    }
+    return 0;
+}
+static int build_packed(In *in) {
+    typedef struct MdPackedState {
+        int mode, count, lo, hi;
+        int base_next, base_seq;
+        int ret_seq, _pad;
+        unsigned char *ret_ok;
+        int *keys, *next, *seq;
+    } MdPackedState;
+    typedef char md_packed_state_size_check[(sizeof(MdPackedState) == 64) ? 1 : -1];
+    CxModel *m = &in->d->model;
+    int ns = m->ns, s;
+    MdPackedState *ps;
+    (void)(sizeof(md_packed_state_size_check));
+    if (ns <= 0) return 0;
+    ps = raw_alloc(in, (size_t)ns * sizeof(MdPackedState), 1);
+    if (in->err) return in->err;
+    for (s = 0; s < ns; s++) {
+        ps[s].mode = m->smode[s];
+        ps[s].count = m->rowc[s];
+        ps[s].lo = m->nlo[s];
+        ps[s].hi = m->nhi[s];
+        ps[s].base_next = m->bn[s];
+        ps[s].base_seq = m->bq[s];
+        ps[s].ret_seq = m->rets[s];
+        ps[s]._pad = 0;
+        ps[s].ret_ok = m->retok[s];
+        ps[s].keys = m->rowk[s];
+        ps[s].next = m->rown[s];
+        ps[s].seq = m->rowq[s];
+    }
+    m->packed = ps;
+    return 0;
+}
+static void raise_top(CxModel *m) {
+    int s, i;
+    for (s = 0; s < m->ns; s++) if (m->smode[s] == 1)
+        for (i = 0; i < m->rowc[s]; i++)
+            if (m->rowk[s][i] > m->topmax) m->topmax = m->rowk[s][i];
+    for (i = 0; i < m->nqa; ) {
+        int op = (int)m->qa[i];
+        if (op == 29 && m->qa[i + 1] > m->topmax) m->topmax = (int)m->qa[i + 1];
+        i += 1 + ARITY[op];
+    }
+}
+static int md_parse(CxDecode *d, const unsigned char *data, long length) {
+    int mm_same(const void *a, const void *b, long n);
+    In in;
+    CxModel *m;
+    int kind = 0, ns = 0, nq = 0, nrg = 0, nstr = 0, start = 0, top = 0;
+    if (!d || !d->allocate || !d->release || length < 0 || length > 2147483647L || (length > 0 && !data)) {
+        if (d && d->release) cxml_release(&d->model, d->release);
+        if (d) d->why = "invalid model input";
+        return 1;
+    }
+    cxml_release(&d->model, d->release);
+    d->why = 0;
+    in.d = d;
+    in.data = data;
+    in.length = length;
+    in.at = 0;
+    in.binary = length >= 8 && mm_same(data, "UNINETB1", 8);
+    in.err = 0;
+    if (in.binary) in.at = 8;
+    m = &d->model;
+    if (lchar(&in, &kind) || lint(&in, &ns) || lint(&in, &nq) || lint(&in, &nrg) ||
+        lint(&in, &nstr) || lint(&in, &start)) return in.err;
+    if ((kind != 'T' && kind != 'N') || ns <= 0 || nq <= 0 || nrg < 0 || nstr < 0 ||
+        start < 0 || start >= ns)
+        return seterr(&in, 2, "bad header");
+    if ((long)ns > length || (long)nq > length || (long)nstr > length || nstr == 2147483647)
+        return seterr(&in, 2, "bad model count extent");
+    m->ns = ns;
+    m->nq = nq;
+    m->nrg = nrg;
+    m->nstr = nstr;
+    m->start = start;
+    m->isnet = kind == 'N';
+    m->topmax = ns - 1;
+    if (m->isnet) {
+        if (lint(&in, &top)) return in.err;
+        if (top < ns - 1 || top == 2147483647) return seterr(&in, 2, "bad network domain");
+        m->topmax = top;
+    }
+    if (strings(&in) || sequences(&in) || states(&in) || build_packed(&in)) return in.err;
+    skip(&in);
+    if (in.at != in.length) return seterr(&in, 7, "trailing model data");
+    if (!m->isnet) raise_top(m);
+    m->loaded = 1;
+    return 0;
+}
+
+/* Layout image (nn arm N2). One relocatable block: header, then 8-aligned arrays; every pointer
+   slot holds a byte offset into the block (0 means null). Loading relocates in place, rebuilds
+   packed at the new address and marks the model borrowed (loaded == 2), so cxml_release frees
+   the one block instead of each array. Built only on a miss, after a full parse. */
+typedef unsigned long long md_off; /* image words and offset slots are 64-bit on every target */
+typedef struct MdImgHead { char magic[8]; md_off total, model_size, tabsum; CxModel m; } MdImgHead;
+/* Read-time guard (the full payload sha is checked only when the image is written; publication is
+   an atomic rename). FNV-1a 64 over the header (tabsum zeroed) and every table the relocation reads
+   to size or place arrays: str, strl, rowc, smode, rowk, rown, rowq, retok. A flipped byte in the
+   array payload itself is NOT detected at read time. */
+static unsigned long md_fnv(unsigned long h, const unsigned char *p, unsigned long n) {
+    unsigned long i;
+    for (i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211UL; }
+    return h;
+}
+static int md_tabsum(const unsigned char *b, unsigned long len, unsigned long *out) {
+    int mm_copy(void *dst, long dcap, const void *src, long n);
+    MdImgHead h;
+    unsigned long ns, nstr, s, k, off[8], sz[8];
+    if (len < sizeof h) return 1;
+    mm_copy(&h, sizeof h, b, sizeof h);
+    h.tabsum = 0;
+    if (h.m.ns <= 0 || h.m.nstr < 0) return 1;
+    ns = (unsigned long)(md_off)(size_t)h.m.ns; nstr = (unsigned long)(md_off)(size_t)h.m.nstr;
+    off[0] = (unsigned long)(md_off)(size_t)h.m.str;   sz[0] = (nstr + 1) * 8;
+    off[1] = (unsigned long)(md_off)(size_t)h.m.strl;  sz[1] = (nstr + 1) * 4;
+    off[2] = (unsigned long)(md_off)(size_t)h.m.rowc;  sz[2] = ns * 4;
+    off[3] = (unsigned long)(md_off)(size_t)h.m.smode; sz[3] = ns * 4;
+    off[4] = (unsigned long)(md_off)(size_t)h.m.rowk;  sz[4] = ns * 8;
+    off[5] = (unsigned long)(md_off)(size_t)h.m.rown;  sz[5] = ns * 8;
+    off[6] = (unsigned long)(md_off)(size_t)h.m.rowq;  sz[6] = ns * 8;
+    off[7] = (unsigned long)(md_off)(size_t)h.m.retok; sz[7] = ns * 8;
+    s = md_fnv(14695981039346656037UL, (const unsigned char *)&h, sizeof h);
+    for (k = 0; k < 8; k++) {
+        if (!off[k] || off[k] > len || sz[k] > len - off[k]) return 1;
+        s = md_fnv(s, b + off[k], sz[k]);
+    }
+    *out = s;
+    return 0;
+}
+typedef char md_img_ptr_check[(sizeof(void *) == 8 && sizeof(md_off) == 8) ? 1 : -1];
+typedef struct MdIb { unsigned char *b; unsigned long at; } MdIb;
+static unsigned long ib_put(MdIb *ib, const void *src, unsigned long n) {
+    int mm_copy(void *dst, long dcap, const void *src, long n);
+    int mm_fill(void *dst, long dcap, int byte, long n);
+    unsigned long o;
+    if (!src) return 0;
+    o = (ib->at + 7) & ~7UL;
+    if (ib->b) {
+        if (o > ib->at) mm_fill(ib->b + ib->at, (long)(o - ib->at), 0, (long)(o - ib->at));
+        if (n) mm_copy(ib->b + o, (long)n, src, (long)n);
+    }
+    ib->at = o + n;
+    return o;
+}
+static unsigned long ib_res(MdIb *ib, unsigned long n) {
+    int mm_fill(void *dst, long dcap, int byte, long n);
+    unsigned long o = (ib->at + 7) & ~7UL;
+    if (ib->b) mm_fill(ib->b + ib->at, (long)(o + n - ib->at), 0, (long)(o + n - ib->at));
+    ib->at = o + n;
+    return o;
+}
+static unsigned long md_rowlen(const CxModel *m, int s, int which) {
+    if (which == 0) return m->rowk[s] ? (unsigned long)m->rowc[s] : 0;
+    return (!m->isnet && !m->rowk[s]) ? 257UL : (unsigned long)m->rowc[s];
+}
+static void ib_slot(MdIb *ib, unsigned long tab, int i, unsigned long off) {
+    if (ib->b) ((md_off *)(ib->b + tab))[i] = off;
+}
+static void md_img_walk(const CxModel *m, MdIb *ib) {
+    int mm_fill(void *dst, long dcap, int byte, long n);
+    int mm_copy(void *dst, long dcap, const void *src, long n);
+    MdImgHead h;
+    unsigned long ns = (unsigned long)m->ns, t, k;
+    unsigned long *slot[16];
+    int i;
+    mm_fill(&h, sizeof h, 0, sizeof h);
+    mm_copy(h.magic, 8, "UNIMI1\0\0", 8);
+    h.model_size = sizeof(CxModel);
+    h.m.loaded = 1;
+    h.m.ns = m->ns; h.m.nq = m->nq; h.m.nrg = m->nrg; h.m.nstr = m->nstr;
+    h.m.start = m->start; h.m.isnet = m->isnet; h.m.topmax = m->topmax; h.m.nqa = m->nqa;
+    ib->at = sizeof h;
+    t = ib_res(ib, ((unsigned long)m->nstr + 1) * 8); h.m.str = (char **)(size_t)t;
+    for (k = 0; k < (unsigned long)m->nstr; k++)
+        ib_slot(ib, t, (int)k, ib_put(ib, m->str[k], (unsigned long)m->strl[k] + 1));
+    h.m.strl = (int *)(size_t)ib_put(ib, m->strl, ((unsigned long)m->nstr + 1) * 4);
+    h.m.qoff = (int *)(size_t)ib_put(ib, m->qoff, (unsigned long)m->nq * 4);
+    h.m.qlen = (int *)(size_t)ib_put(ib, m->qlen, (unsigned long)m->nq * 4);
+    h.m.qa = (int64_t *)(size_t)ib_put(ib, m->qa, (unsigned long)m->nqa * 8);
+    h.m.smode = (int *)(size_t)ib_put(ib, m->smode, ns * 4);
+    h.m.rowc = (int *)(size_t)ib_put(ib, m->rowc, ns * 4);
+    h.m.nlo = (int *)(size_t)ib_put(ib, m->nlo, ns * 4);
+    h.m.nhi = (int *)(size_t)ib_put(ib, m->nhi, ns * 4);
+    h.m.bn = (int *)(size_t)ib_put(ib, m->bn, ns * 4);
+    h.m.bq = (int *)(size_t)ib_put(ib, m->bq, ns * 4);
+    h.m.rets = (int *)(size_t)ib_put(ib, m->rets, ns * 4);
+    t = ib_res(ib, ns * 8); h.m.rowk = (int **)(size_t)t;
+    for (k = 0; k < ns; k++) ib_slot(ib, t, (int)k, ib_put(ib, m->rowk[k], md_rowlen(m, (int)k, 0) * 4));
+    t = ib_res(ib, ns * 8); h.m.rown = (int **)(size_t)t;
+    for (k = 0; k < ns; k++) ib_slot(ib, t, (int)k, ib_put(ib, m->rown[k], md_rowlen(m, (int)k, 1) * 4));
+    t = ib_res(ib, ns * 8); h.m.rowq = (int **)(size_t)t;
+    for (k = 0; k < ns; k++) ib_slot(ib, t, (int)k, ib_put(ib, m->rowq[k], md_rowlen(m, (int)k, 1) * 4));
+    t = ib_res(ib, ns * 8); h.m.retok = (unsigned char **)(size_t)t;
+    for (k = 0; k < ns; k++) ib_slot(ib, t, (int)k, ib_put(ib, m->retok[k], ns));
+    h.m.packed = m->packed ? (void *)(size_t)ib_res(ib, ns * 64) : 0;
+    h.total = ib->at;
+    (void)slot; (void)i;
+    if (ib->b) {
+        unsigned long sum = 0;
+        mm_copy(ib->b, sizeof h, &h, sizeof h);
+        if (!md_tabsum(ib->b, ib->at, &sum)) ((MdImgHead *)ib->b)->tabsum = sum;
+    }
+}
+/* Image bytes for a decoded (owned or borrowed) model; 0 ok. */
+int cxmd_image(const CxModel *m, void *(*allocate)(void *, size_t), unsigned char **out, unsigned long *n) {
+    MdIb ib;
+    *out = 0; *n = 0;
+    if (!m || !m->loaded || !allocate) return 1;
+    ib.b = 0; md_img_walk(m, &ib);
+    ib.b = allocate(0, ib.at ? ib.at : 1);
+    if (!ib.b) return 1;
+    *n = ib.at;
+    md_img_walk(m, &ib);
+    *out = ib.b;
+    return 0;
+}
+static void *md_fix(unsigned char *b, unsigned long len, unsigned long off, unsigned long need, int *bad) {
+    if (!off) return 0;
+    if ((off & 7) || off < sizeof(MdImgHead) || off > len || need > len - off) { *bad = 1; return 0; }
+    return b + off;
+}
+static void md_fill_packed(CxModel *m, void *dst);
+/* Adopt IMG (allocated by d->allocate) as d->model; 0 ok, else IMG is still the caller's. */
+/* MAPPED: IMG lies mc_image_pad() bytes into a private file mapping (loaded 3, release unmaps);
+   otherwise IMG is one d->allocate block (loaded 2, release frees it). */
+int cxmd_from_image(CxDecode *d, unsigned char *img, unsigned long len, int mapped) {
+    int sy_unmap(void *p, long n);
+    int mm_same(const void *a, const void *b, long n);
+    int mm_fill(void *dst, long dcap, int byte, long n);
+    MdImgHead *h = (MdImgHead *)img;
+    CxModel m;
+    unsigned long ns, k; md_off *tab;
+    int bad = 0;
+    if (!d || !img || len < sizeof(MdImgHead) || !mm_same(h->magic, "UNIMI1\0\0", 8) ||
+        h->total != len || h->model_size != sizeof(CxModel)) return 1;
+    {   unsigned long sum = 0;
+        if (md_tabsum(img, len, &sum) || sum != h->tabsum) return 1;
+    }
+    m = h->m;
+    if (m.ns <= 0 || m.nq <= 0 || m.nstr < 0 || m.nqa < 0 || m.start < 0 || m.start >= m.ns) return 1;
+    ns = (unsigned long)(md_off)(size_t)m.ns;
+    m.str = md_fix(img, len, (unsigned long)(md_off)(size_t)m.str, ((unsigned long)(md_off)(size_t)m.nstr + 1) * 8, &bad);
+    m.strl = md_fix(img, len, (unsigned long)(md_off)(size_t)m.strl, ((unsigned long)(md_off)(size_t)m.nstr + 1) * 4, &bad);
+    m.qoff = md_fix(img, len, (unsigned long)(md_off)(size_t)m.qoff, (unsigned long)(md_off)(size_t)m.nq * 4, &bad);
+    m.qlen = md_fix(img, len, (unsigned long)(md_off)(size_t)m.qlen, (unsigned long)(md_off)(size_t)m.nq * 4, &bad);
+    m.qa = md_fix(img, len, (unsigned long)(md_off)(size_t)m.qa, (unsigned long)(md_off)(size_t)m.nqa * 8, &bad);
+    m.smode = md_fix(img, len, (unsigned long)(md_off)(size_t)m.smode, ns * 4, &bad);
+    m.rowc = md_fix(img, len, (unsigned long)(md_off)(size_t)m.rowc, ns * 4, &bad);
+    m.nlo = md_fix(img, len, (unsigned long)(md_off)(size_t)m.nlo, ns * 4, &bad);
+    m.nhi = md_fix(img, len, (unsigned long)(md_off)(size_t)m.nhi, ns * 4, &bad);
+    m.bn = md_fix(img, len, (unsigned long)(md_off)(size_t)m.bn, ns * 4, &bad);
+    m.bq = md_fix(img, len, (unsigned long)(md_off)(size_t)m.bq, ns * 4, &bad);
+    m.rets = md_fix(img, len, (unsigned long)(md_off)(size_t)m.rets, ns * 4, &bad);
+    m.rowk = md_fix(img, len, (unsigned long)(md_off)(size_t)m.rowk, ns * 8, &bad);
+    m.rown = md_fix(img, len, (unsigned long)(md_off)(size_t)m.rown, ns * 8, &bad);
+    m.rowq = md_fix(img, len, (unsigned long)(md_off)(size_t)m.rowq, ns * 8, &bad);
+    m.retok = md_fix(img, len, (unsigned long)(md_off)(size_t)m.retok, ns * 8, &bad);
+    m.packed = md_fix(img, len, (unsigned long)(md_off)(size_t)m.packed, ns * 64, &bad);
+    if (bad || !m.str || !m.strl || !m.qoff || !m.qlen || !m.smode || !m.rowc || !m.rowk ||
+        !m.rown || !m.rowq || !m.retok || !m.rets) return 1;
+    tab = (md_off *)m.str;
+    for (k = 0; k < (unsigned long)(md_off)(size_t)m.nstr && !bad; k++) {
+        if (m.strl[k] < 0) return 1;
+        m.str[k] = md_fix(img, len, tab[k], (unsigned long)(md_off)(size_t)m.strl[k] + 1, &bad);
+        if (!m.str[k]) bad = 1;
+    }
+    for (k = 0; k < ns && !bad; k++) {
+        if (m.rowc[k] < 0) return 1;
+        m.rowk[k] = md_fix(img, len, ((md_off *)m.rowk)[k], (unsigned long)(md_off)(size_t)m.rowc[k] * 4, &bad);
+    }
+    for (k = 0; k < ns && !bad; k++) {
+        unsigned long rl = md_rowlen(&m, (int)k, 1) * 4;
+        m.rown[k] = md_fix(img, len, ((md_off *)m.rown)[k], rl, &bad);
+        m.rowq[k] = md_fix(img, len, ((md_off *)m.rowq)[k], rl, &bad);
+        m.retok[k] = md_fix(img, len, ((md_off *)m.retok)[k], ns, &bad);
+    }
+    if (bad) return 1;
+    if (m.packed) md_fill_packed(&m, m.packed);
+    if ((unsigned long)((unsigned char *)m.str - img) != cxml_image_head()) return 1;
+    if (mapped) cxml_set_unmap(sy_unmap);
+    m.loaded = 2 + (mapped != 0);
+    cxml_release(&d->model, d->release);
+    d->model = m;
+    d->why = 0;
+    (void)mm_fill;
+    return 0;
+}
+static void md_fill_packed(CxModel *m, void *dst) {
+    typedef struct MdPackedState2 {
+        int mode, count, lo, hi;
+        int base_next, base_seq;
+        int ret_seq, _pad;
+        unsigned char *ret_ok;
+        int *keys, *next, *seq;
+    } MdPackedState2;
+    typedef char md_packed_state2_size_check[(sizeof(MdPackedState2) == 64) ? 1 : -1];
+    MdPackedState2 *ps = dst;
+    int s;
+    (void)(sizeof(md_packed_state2_size_check));
+    for (s = 0; s < m->ns; s++) {
+        ps[s].mode = m->smode[s]; ps[s].count = m->rowc[s];
+        ps[s].lo = m->nlo[s]; ps[s].hi = m->nhi[s];
+        ps[s].base_next = m->bn[s]; ps[s].base_seq = m->bq[s];
+        ps[s].ret_seq = m->rets[s]; ps[s]._pad = 0;
+        ps[s].ret_ok = m->retok[s];
+        ps[s].keys = m->rowk[s]; ps[s].next = m->rown[s]; ps[s].seq = m->rowq[s];
+    }
+}
+/* Cached decode: key = sha256(raw). Hit adopts the verified image; any unusable image falls
+   back to the full parse, which then republishes a fresh image. */
+int cxmd_decode(CxDecode *d, const unsigned char *data, long length) {
+    int sy_unmap(void *p, long n);
+    long long layout_begin = mc_phase_begin();
+    char key[65];
+    int keyed = 0, rc;
+    if (d && d->allocate && d->release && data && length > 0 && length <= 2147483647L &&
+        mc_enabled() && (unsigned long)length >= mc_image_min() && (mc_member_key(data, length, key) == 0 || mc_key_hex(data, (unsigned long)length, key) == 0)) {
+        unsigned char *img = 0;
+        unsigned long n = 0;
+        keyed = 1;
+        if (mc_image_map(key, &img, &n) == 1) {
+            if (cxmd_from_image(d, img, n, 1) == 0) {
+                mc_image_note((unsigned long)length, n, 1);
+                mc_phase_end("layout", layout_begin, 0);
+                return 0;
+            }
+            sy_unmap(img - mc_image_pad(), (long)(n + mc_image_pad()));
+        }
+    }
+    rc = md_parse(d, data, length);
+    if (rc) return rc;
+    if (keyed) {
+        unsigned char *img = 0;
+        unsigned long n = 0;
+        if (cxmd_image(&d->model, d->allocate, &img, &n) == 0) {
+            mc_image_put(key, img, n);
+            mc_image_note((unsigned long)length, n, 0);
+            d->release(img);
+        }
+    }
+    mc_phase_end("layout", layout_begin, 0);
+    return 0;
+}
+void cxmd_take(CxDecode *d, CxModel *out) {
+    int mm_fill(void *dst, long dcap, int byte, long n);
+    if (!d || !out) return;
+    *out = d->model;
+    mm_fill(&d->model, sizeof d->model, 0, sizeof d->model);
+}
