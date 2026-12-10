@@ -21,7 +21,7 @@
 
 ## Known issues
 
-- `static` local variables are not persistent across calls (re-initialized or stack-allocated); fixed in v0.5.101.
+- `static` locals are not persistent (all forms); fixed in v0.5.101.
 - ARM64 built-in `printf`/`fprintf`/`snprintf` only saved up to 4 value arguments (args 5+ silently dropped/corrupted on `linux-arm64`, `macos-arm64`, `windows-arm64`); fixed in v0.5.101 (up to 12 args).
 - ARM64 `extern` global arrays/structs read `0` and `static` local scalars re-initialized on each call (`arr_global_extern`, `qual_global_extern_const`, `qual_local_static_scalar`); fixed in v0.5.101.
 - Linux x86_64 built-in `printf`/`snprintf` formatting and truncation: `%p` prints empty output, `%.0d` with value `0` prints `"0"` instead of empty, and `printf` output longer than 4095 bytes is silently truncated at 4095 bytes; fixed in v0.5.101.
