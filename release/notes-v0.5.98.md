@@ -23,3 +23,10 @@
 - Intel Mac：`libc-file-handles.fopen-append` 失败，追加后未按预期读出末尾 `Z`。两项已在 v0.5.97 参考 APE 的原生采集 [48598887067](https://github.com/partnernetsoftware/cx/actions/runs/48598887067) 实测；在 v0.5.98 登记为预期失败，到期日为 2026-12-16，负责人 `ompcdx2`。待 v0.5.99 定因，不记为通过。
 - `windows-arm64`：自举交叉编译在 `merged:112` 失败（arm64 `A64_EXTENT` 20 位上限 / `cxm_src[CXM_SRCMAX+1]` 常量表达式数组维度；负责人 `omp-ultra`，修复已封存待 v0.5.99）。
 - `macos-arm64`：`tests/conform-baseline.tsv` 尚无原生 conform 基线行（负责人 `ompcdx2`，待原生 macos-arm64 采集）。
+- Per-target CI verification on `62ad0d65` ([run 48606246909](https://github.com/partnernetsoftware/cx/actions/runs/48606246909)):
+  - `linux-x86_64`: PASS (full conform 48/48 + differential oracle 59/0/8 + selfhost `g2==g3` + win/x86_64 cross-compile).
+  - `linux-arm64`: PASS (native conform 48/48 + lock/parity/ratchet checks).
+  - `macos-x86_64`: PASS (native conform 38 PASS + 2 documented XFAILs expiring 2026-12-16, owner `ompcdx2`).
+  - `windows-x86_64`: PASS (native minimal Windows conform subset + lock/parity checks).
+  - `macos-arm64`: FAIL (no native conform baseline rows in `tests/conform-baseline.tsv` yet; owner `ompcdx2`).
+  - `windows-arm64`: FAIL (selfhost cross-compile rejected at `merged:112`, arm64 `A64_EXTENT` 20-bit cap; owner `omp-ultra`, fix queued for v0.5.99).
