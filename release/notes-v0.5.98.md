@@ -19,3 +19,5 @@
 - `localtime_r` 和 `mktime` 使用 TZif 文件中的显式转换表，不解析文件末尾的 POSIX 时区规则。超过最后一个显式转换后仍沿用最后选定的偏移，未来夏令时切换可能不正确。
 - ARM64：本草案未将类型转换、结构体成员寻址或数组衰减列为原生差分已验证。当前差分 oracle 的 CI 步骤仅跑 Linux x86_64；ARM64 交叉编译结果不计作原生通过。各 ARM64 平台须依据同一候选的原生运行收据单独确认。
 - L3 可能把一条已退出分支中的释放操作带到后续路径，误报 `use-after-free`。本草案不把该项列为已修复，待独立补丁合入并验证后更新。
+- Intel Mac：`libc-file-handles.fgets-no-nl` 失败，无尾随换行的最后一行未按预期读出。
+- Intel Mac：`libc-file-handles.fopen-append` 失败，追加后未按预期读出末尾 `Z`。两项已在 v0.5.97 参考 APE 的原生采集 [48598887067](https://github.com/partnernetsoftware/cx/actions/runs/48598887067) 实测；在 v0.5.98 登记为预期失败，到期日为 2026-12-16，负责人 `ompcdx2`。待 v0.5.99 定因，不记为通过。
