@@ -61,6 +61,8 @@ int main(void) {
     rc |= show("permanent", "\nEST5EDT,0/0,J365/25\n", seasons, 2, paths[5]);
     rc |= show("fixed", "\nUTC0\n", seasons, 2, paths[6]);
     rc |= show("empty", "\n\n", seasons, 2, paths[7]);
+    /* Keep all 8 temp files alive until all show() calls finish to avoid glibc __tzfile_read
+       (st_dev, st_ino, second-resolution st_mtime) cache collisions on same-second inode reuse. */
     for (int i = 0; i < 8; i++) {
         if (paths[i][0] && unlink(paths[i]) != 0) rc |= 1;
     }
