@@ -11,6 +11,16 @@ maintenance: keep README.md and README_zh.md in lockstep: same section ids in th
 
 > **当前状态（Pre-v0.2.0 产品雏形已就绪）：** 编译器内核孵化（`v0.1.16` / `v0.1.17`）与标准库剥离（`STD-1`..`STD-8` 迁入 `cx-pkgs/std/`）当前正在 [partnernetsoftware/unisacc](https://github.com/partnernetsoftware/unisacc) 与 `partnernetsoftware/cx-pkgs` 推进。本仓已搭好完整的目录骨架、CLI/包管理契约与迁仓核对单；待上游 `check-v01x-exit` 全绿并达到 **`v0.2.0`** 基线后，将通过自动化快照导出正式落仓并切换品牌为 `cx.com`。
 
+<a id="products"></a>
+## 双产品形态：`cx-lgc.com` 与 `cx-nn.com`
+
+自 `v0.5.95` 迁移线起，本仓并列托管两个单文件 APE 编译器产品：
+
+| 产品 | 分支臂 | 构造入口 | 源码目录 | 说明 |
+|---|---|---|---|---|
+| `cx-lgc.com` | 逻辑臂 | [`tools/build-cx-ape.cx`](tools/build-cx-ape.cx) | `src/`、`compiler/` | 五目标自举 C99/`.cx` 编译器（`gen2 == gen3` 不动点）；为原 `cx.com` 的字节等价改名 |
+| `cx-nn.com` | NN 臂 | `tools/build-cx-nn.cx` | `nn/` | 自 `unisacc` 冻结点 `00a32678` 迁入的神经网络/表驱动编译器臂；首期通过 [`cx-nn.yml`](.github/workflows/cx-nn.yml) 在 `lnx/x86_64` 上构造并验证 |
+
 <a id="positioning"></a>
 ## 品牌与三仓解耦定位
 

@@ -11,6 +11,16 @@ maintenance: keep README.md and README_zh.md in lockstep: same section ids in th
 
 > **Status (Pre-v0.2.0 Product Scaffold):** Active compiler/kernel incubation (`v0.1.16` / `v0.1.17`) and standard-library extraction (`STD-1`..`STD-8` into `cx-pkgs/std/`) are currently underway in [partnernetsoftware/unisacc](https://github.com/partnernetsoftware/unisacc) and `partnernetsoftware/cx-pkgs`. Once `check-v01x-exit` passes and **`v0.2.0`** is qualified, `cx.com` will ship here via automated clean snapshot releases—without importing internal R&D ledgers, multi-agent worktree locks, or historical archives.
 
+<a id="products"></a>
+## Two Products: `cx-lgc.com` and `cx-nn.com`
+
+Starting on the `v0.5.95` migration line, this repository hosts two self-contained APE compiler products side by side:
+
+| Product | Arm | Entry Builder | Sources | Notes |
+|---|---|---|---|---|
+| `cx-lgc.com` | Logic arm | [`tools/build-cx-ape.cx`](tools/build-cx-ape.cx) | `src/`, `compiler/` | Self-hosting 5-target C99/`.cx` compiler (`gen2 == gen3` fixed point); byte-identical rename of the previous `cx.com` |
+| `cx-nn.com` | NN arm | `tools/build-cx-nn.cx` | `nn/` | Neural/table-driven compiler arm migrated from `unisacc` freeze point `00a32678`; built and verified on `lnx/x86_64` first via [`cx-nn.yml`](.github/workflows/cx-nn.yml) |
+
 <a id="positioning"></a>
 ## Brand Positioning: Why `cx` (Not a Raw `unisacc` Dump)
 
