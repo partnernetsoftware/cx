@@ -1,3 +1,9 @@
+static int frame_1536k_low_only(void) {
+    volatile unsigned char bytes[1572864];
+    bytes[0] = 0x5A;
+    return bytes[0];
+}
+
 static int frame_8k_low_only(void) {
     volatile unsigned char bytes[8192];
     bytes[0] = 0x5A;
@@ -38,6 +44,7 @@ static int frame_512k(void) {
 }
 
 int main(void) {
+    if (frame_1536k_low_only() != 0x5A) return 10;
     if (frame_512k_low_only() != 0x5A) return 11;
     if (frame_64k_low_only() != 0x5A) return 12;
     if (frame_8k_low_only() != 0x5A) return 13;
