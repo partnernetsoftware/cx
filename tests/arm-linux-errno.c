@@ -90,5 +90,8 @@ int main(void) {
     m[0] = 'z';
     if (realloc(m, huge) != 0 || errno != ENOMEM || m[0] != 'z') return 31;
     free(m);
-    return try_wait();
+    int rc = try_wait();
+    if (rc != 0) return rc;
+    printf("STD_IO_ERRNO PASS target=linux-arm64 waitpid_eintr=1 exit=37\n");
+    return 0;
 }
