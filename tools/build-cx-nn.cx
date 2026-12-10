@@ -1,0 +1,281 @@
+/* Linux slice only, not a full APE. Run from the cx checkout root:
+ *   cx tools/build-cx-nn.cx -- ABS_BOOT ABS_OUT
+ *   cx tools/build-cx-nn.cx -- rebuild --from ABS_MANIFEST ABS_BOOT ABS_OUT
+ *   cx tools/build-cx-nn.cx -- prepare ABS_BOOT NEW_ABS_ROOT
+ * CX_NN_MATERIALS is an absolute PREPARED directory with constructor, build.pkg
+ * and run.pkg whose digests match R-lnx. The native ELF and its package are separate.
+ */
+#pragma cx use cxlib.provenance
+
+#define PATH_CAP 4096
+#define F_SID "742af6f6f7508ca6d79898f1205420c2511da0fc1d773465e3b34bbbd189f902"
+static char source_root[PATH_CAP], stage[PATH_CAP], repo[PATH_CAP];
+static const char constructor_sha[] = "3694bc392132cde56bb66d5a06bfdc55942bd0d385c2e6b3d309a21f2beeee67";
+static const char build_pkg_sha[] = "eb250e481bc4aa70a1ac5b21c6135be54460dd9fa936b8083b7d49a5f7d0417a";
+static const char run_pkg_sha[] = "830c046aed657b8bdc02051eff16a1c219025c8187fafa2ac3745f9806bba7f2";
+static char boot[PATH_CAP], build_pkg[PATH_CAP], run_pkg[PATH_CAP], constructor[PATH_CAP];
+static char source_sha[65], boot_sha[65], commit[65], start_commit[65];
+static const char build_path[] = "PATH=/usr/bin:/bin";
+static const char build_locale[] = "LC_ALL=C";
+static char build_home[PATH_CAP + 6];
+static int dirty;
+static int replaying;
+
+static int refusal(const char *why, const char *arg) {
+    fprintf(stderr, "CXNN REFUSE reason=%s detail=%s\n", why, arg ? arg : "-");
+    return 2;
+}
+
+static int join(char *out, const char *dir, const char *leaf) {
+    return cx_fmt(out, PATH_CAP, "%s/%s", dir, leaf);
+}
+
+static int execute(const char *phase, char **av, int seconds, char **capture, size_t *bytes) {
+    char *out = 0;
+    size_t n = 0;
+    struct timespec a, b;
+    if (clock_gettime(CLOCK_MONOTONIC, &a)) return refusal("clock", phase);
+    int rc = cx_runv_timeout(av, seconds, &out, &n);
+    if (clock_gettime(CLOCK_MONOTONIC, &b)) return refusal("clock", phase);
+    long ms = (b.tv_sec-a.tv_sec)*1000 + (b.tv_nsec-a.tv_nsec)/1000000;
+    fprintf(stderr, "CXNN_PHASE\t%s\trc=%d\tms=%ld\tbound_s=%d\n", phase, rc, ms, seconds);
+    if (!capture) {
+        if (n) fwrite(out, 1, n, rc ? stderr : stdout);
+        free(out);
+    } else {
+        *capture = out;
+        *bytes = n;
+    }
+    return rc;
+}
+
+static int git_state(char result[65], int *changed) {
+    char *head[] = {"env","-i",(char *)build_path,(char *)build_locale,build_home,
+        "git","-C",repo,"rev-parse","--verify","HEAD",0};
+    char *status[] = {"env","-i",(char *)build_path,(char *)build_locale,build_home,
+        "git","-C",repo,"status","--porcelain=v1","--untracked-files=all",0};
+    char *out = 0;
+    size_t n;
+    if (execute("git-head", head, 10, &out, &n)) { free(out); return refusal("git-head",repo); }
+    if (n != 41 || out[40] != '\n') { free(out); return refusal("git-head", repo); }
+    memcpy(result, out, 40); result[40] = 0; free(out);
+    if (execute("git-status", status, 10, &out, &n)) { free(out); return refusal("git-status",repo); }
+    *changed = n != 0;
+    free(out);
+    return 0;
+}
+
+static int copy_file(const char *source, const char *dest) {
+    char *av[] = {"cp", "-p", "--", (char *)source, (char *)dest, 0};
+    return execute("copy", av, 20, 0, 0);
+}
+
+static int source_identity(const char *tree, char *mode, char **out, size_t *n) {
+    char tool[PATH_CAP];
+    if (join(tool, tree, ".cxnn-ident")) return 2;
+    char *av[] = {tool, (char *)tree, mode, 0};
+    return execute(mode ? mode : "source-identity", av, 20, out, n);
+}
+
+static int check_pins(char **argv) {
+    char *text = 0;
+    size_t n = 0;
+    int rc = execute("pinned-std",argv,40,&text,&n);
+    const char prefix[] = "STD_MAT\tREFUSE\treason=copy-conflict\tpackage=";
+    if (rc && replaying && text) {
+        for (char *line = text; line && *line;) {
+            if (!strncmp(line,prefix,sizeof prefix-1)) {
+                char *name = line+sizeof prefix-1;
+                char *end = strchr(name,'\t');
+                if (end && end > name && !memchr(name,'\n',end-name)) {
+                    *end = 0;
+                    printf("DIFF\tpackage\t%s\n",name);
+                    free(text);
+                    return 1;
+                }
+            }
+            char *e = strchr(line,'\n');
+            line = e ? e+1 : 0;
+        }
+    }
+    if (n) fwrite(text,1,n,rc?stderr:stdout);
+    free(text);
+    return rc ? 2 : 0;
+}
+
+/* std-materialize itself needs modules from these two fixed commits.
+ * Use a separate compiler root; a changed destination mirror must never be
+ * used to compile its own verifier. The verifier installs all package pins. */
+static int std_bootstrap(const char *tree, const char *pkgs, char tool[PATH_CAP]) {
+    char root[PATH_CAP], lib[PATH_CAP], roots[PATH_CAP], leaf[PATH_CAP], archive[PATH_CAP];
+    char src[PATH_CAP], pins[PATH_CAP], digest[65], source[PATH_CAP];
+    if (join(pins,tree,"build/ext-package-pins.tsv") || pv_sha(pins,digest) ||
+        strcmp(digest,"656ee006156de535147bb4c8174113960d6e3d9757753c8018fdec315008aa32"))
+        return refusal("frozen-pin-table",tree);
+    if (join(root,tree,".cxnn-boot") || join(lib,root,"cx") || join(roots,root,"cxroot.tsv") ||
+        join(src,tree,"tools") || join(leaf,tree,"cxroot.tsv") || join(archive,root,"pins.tar") ||
+        join(source,root,"tools/std-materialize.cx") || join(tool,root,"std-materialize") ||
+        mkdir(root,0700) || mkdir(lib,0700)) return refusal("bootstrap-root",tree);
+    char *copy_tools[] = {"cp","-a","--",src,root,0};
+    char *save_std[] = {"git","-C",(char *)pkgs,"archive","--output",archive,
+        "4ab6631ae5ccec7ab59d6b6f91e8e42b42916e28","std/core","std/mem","std/stream","std/text",0};
+    char *save_sys[] = {"git","-C",(char *)pkgs,"archive","--output",archive,
+        "49e367a524d53c0a6af413eb4af361d5e4f93471","std/sys",0};
+    char *extract[] = {"tar","-xf",archive,"-C",lib,"--strip-components=1",0};
+    char *compile[] = {"sh",boot,"-o",tool,source,0};
+    if (copy_file(leaf,roots) || execute("pin-bootstrap-tools",copy_tools,20,0,0) ||
+        execute("pin-bootstrap-std",save_std,15,0,0) || execute("pin-bootstrap-extract",extract,10,0,0) ||
+        execute("pin-bootstrap-sys",save_sys,15,0,0) || execute("pin-bootstrap-extract",extract,10,0,0) ||
+        execute("pin-bootstrap-compiler",compile,20,0,0)) return 2;
+    return 0;
+}
+
+static int prepare(const char *tree) {
+    char nn[PATH_CAP], nested[PATH_CAP], c[PATH_CAP], cx[PATH_CAP], dest[PATH_CAP], destcx[PATH_CAP], launcher[PATH_CAP];
+    char tool[PATH_CAP], got[65], *out = 0;
+    size_t n;
+    char ident_src[PATH_CAP], ident_bin[PATH_CAP];
+    if (join(ident_src,tree,"seed/ident.c") || join(ident_bin,tree,".cxnn-ident")) return 2;
+    if (join(nn, repo, "nn/.") || join(nested, tree, "src") || join(c, nested, "c") ||
+        join(cx, nested, "cx") || join(dest, tree, "src.c-stage") || join(destcx, tree, "cx") ||
+        join(launcher, tree, "unisacc.com")) return 2;
+    if (mkdir(tree, 0700)) return refusal("new-source-root", tree);
+    char *cp[] = {"cp", "-a", "--", nn, (char *)tree, 0};
+    if (execute("source-projection", cp, 30, 0, 0) || rename(c, dest) || rename(cx, destcx) ||
+        rmdir(nested) || rename(dest, nested) || copy_file(boot, launcher)) return refusal("source-layout", tree);
+    const char *pkgs = getenv("CX_NN_CXPKGS");
+    if (!pkgs || pkgs[0]!='/') return refusal("absolute-package-root-required","CX_NN_CXPKGS");
+    if (std_bootstrap(tree,pkgs,tool)) return 2;
+    char *std[] = {tool, "materialize", "--root", (char *)tree, "--copy", "--cxpkgs", (char *)pkgs, 0};
+    char *make_ident[] = {"sh", boot, "-o", ident_bin, ident_src, 0};
+    int pins = check_pins(std);
+    if (pins) return pins;
+    if (execute("build-ident",make_ident,20,0,0) || source_identity(tree,0,&out,&n)) return 2;
+    if (n != 65 || out[64] != '\n') { free(out); return refusal("source-identity-shape", tree); }
+    memcpy(got, out, 64); got[64] = 0; free(out);
+    if (strcmp(got, F_SID)) return refusal("source-identity-mismatch", got);
+    memcpy(source_sha, got, 65);
+    printf("CXNN_SOURCE\tsid=%s\troot=%s\n", got, tree);
+    return 0;
+}
+
+static int model_material(void) {
+    const char *dir = getenv("CX_NN_MATERIALS");
+    if (!dir || dir[0] != '/') return refusal("prepared-materials-required", "CX_NN_MATERIALS");
+    char got[65];
+    if (join(constructor,dir,"constructor") || join(build_pkg,dir,"build.pkg") ||
+        join(run_pkg,dir,"run.pkg")) return 2;
+    if (pv_sha(constructor,got) || strcmp(got,constructor_sha)) return refusal("model-material-identity","constructor");
+    if (pv_sha(build_pkg,got) || strcmp(got,build_pkg_sha)) return refusal("model-material-identity","build.pkg");
+    if (pv_sha(run_pkg,got) || strcmp(got,run_pkg_sha)) return refusal("model-material-identity","run.pkg");
+    printf("CXNN_MATERIALS\tconstructor=%s\tbuild_pkg=%s\trun_pkg=%s\n",constructor_sha,build_pkg_sha,run_pkg_sha);
+    return 0;
+}
+
+static int build_slice(const char *entry) {
+    char root_tool[PATH_CAP], build_dir[PATH_CAP], elf[PATH_CAP];
+    if (join(root_tool,source_root,"tools/entry-build.cx") || join(build_dir,stage,"entry") ||
+        join(elf,build_dir,"entry.elf")) return 2;
+    char *av[] = {"env", "-i", (char *)build_path, (char *)build_locale, build_home, "sh", boot,
+        root_tool, "--", source_root, build_pkg, build_dir, constructor, "--target", "lnx/x86_64", 0};
+    if (chdir(source_root)) return refusal("chdir",source_root);
+    if (execute("entry-lnx-x86_64",av,55,0,0)) return 2;
+    return copy_file(elf,entry);
+}
+
+static int row_sha(FILE *f, const char *kind, const char *key, const char *path) {
+    char sha[65];
+    return pv_sha(path,sha) || pv_row(f,kind,key,sha);
+}
+
+static int file_inputs(FILE *f) {
+    char *input = 0;
+    size_t n;
+    if (source_identity(source_root,"package-inputs",&input,&n)) return 2;
+    int rc = 0;
+    for (char *p = input; p && *p;) {
+        char *end = strchr(p,'\n'), *a = strchr(p,'\t'), *b = a ? strchr(a+1,'\t') : 0, *c = b ? strchr(b+1,'\t') : 0;
+        if (!end || !c || c >= end || end-c != 65) { rc = 2; break; }
+        *end = *c = 0;
+        if (pv_row(f,"file",b+1,c+1)) { rc = 2; break; }
+        p = end+1;
+    }
+    free(input);
+    return rc;
+}
+
+static int package_rows(FILE *f) {
+    char path[PATH_CAP], row[4096];
+    if (join(path,source_root,"build/ext-package-pins.tsv")) return 2;
+    FILE *pins = fopen(path,"r");
+    if (!pins) return 2;
+    int rc = !fgets(row,sizeof row,pins);
+    while (!rc && fgets(row,sizeof row,pins)) {
+        char *fields[7], leaf[512], sha[65], value[144];
+        fields[0] = row;
+        for (int i=1;i<7;++i) {
+            char *tab=strchr(fields[i-1],'\t');
+            if (!tab) { rc=2; break; }
+            *tab=0; fields[i]=tab+1;
+        }
+        if (rc) break;
+        if (strpbrk(fields[0],"./\\") || strlen(fields[2])!=40 ||
+            cx_fmt(leaf,sizeof leaf,"build/ext-package-files/%s.tsv",fields[0]) ||
+            join(path,source_root,leaf) || pv_sha(path,sha) || strcmp(sha,fields[5]) ||
+            cx_fmt(value,sizeof value,"%s %s",fields[2],sha) || pv_row(f,"package",fields[0],value)) rc=2;
+    }
+    if (ferror(pins)) rc=2;
+    if (fclose(pins)) rc=2;
+    return rc;
+}
+
+static int receipt(const char *product, const char *runtime, const char *closure, const char *result) {
+    char scratch[PATH_CAP];
+    if (cx_fmt(scratch,sizeof scratch,"%s.tmp",result)) return 2;
+    FILE *f = fopen(scratch,"wx");
+    if (!f) return 2;
+    int bad = fputs("CXNN_PROVENANCE1\n",f)==EOF || pv_row(f,"source","commit",commit) ||
+        pv_row(f,"source","clean",dirty?"no":"yes") || pv_row(f,"source","sha256",source_sha) ||
+        pv_row(f,"build","target","lnx/x86_64") || pv_row(f,"build","bootstrap-sha256",boot_sha) ||
+        row_sha(f,"build","closure-sha256",closure) || pv_row(f,"env","PATH",build_path+5) ||
+        pv_row(f,"env","LC_ALL",build_locale+7) || pv_row(f,"env","HOME",build_home+5) ||
+        row_sha(f,"material","constructor",constructor) ||
+        row_sha(f,"material","build.pkg",build_pkg) || row_sha(f,"material","run.pkg",runtime) ||
+        package_rows(f) || file_inputs(f) || row_sha(f,"product","sha256",product);
+    return pv_publish(f,scratch,result,bad);
+}
+
+int main(int argc, char **argv) {
+    int prep = argc==4 && !strcmp(argv[1],"prepare");
+    replaying = argc==6 && !strcmp(argv[1],"rebuild") && !strcmp(argv[2],"--from");
+    int replay = replaying;
+    const char *in = prep?argv[2]:replay?argv[4]:argc==3?argv[1]:0;
+    const char *out = in?argv[argc-1]:0;
+    if (!in || in[0]!='/' || !out || out[0]!='/' || (replay && argv[3][0]!='/') ||
+        !realpath(in,boot) || !getcwd(repo,sizeof repo) || pv_sha(boot,boot_sha)) return refusal("usage",0);
+    if (prep) return prepare(out);
+    const char *home = getenv("HOME");
+    if (!home || home[0]!='/' || cx_fmt(build_home,sizeof build_home,"HOME=%s",home))
+        return refusal("absolute-home-required",0);
+    if (git_state(start_commit,&dirty)) return 2;
+    if (dirty && getenv("CX_NN_RELEASE")) return refusal("dirty-release-tree",repo);
+    if (model_material()) return 2;
+    char *dir = 0;
+    size_t n;
+    char *tmp[] = {"mktemp", "-d", "/tmp/cx-nn-build.XXXXXXXX", 0};
+    if (execute("scratch",tmp,10,&dir,&n) || !dir || n<2 || n>=sizeof stage || dir[n-1]!='\n') return 2;
+    memcpy(stage,dir,n-1); stage[n-1]=0; free(dir);
+    char pkg[PATH_CAP], manifest[PATH_CAP], closure[PATH_CAP];
+    if (join(source_root,stage,"root") || join(closure,repo,"nn/tools/frozen-tools.tsv") ||
+        cx_fmt(pkg,sizeof pkg,"%s.pkg",out) || cx_fmt(manifest,sizeof manifest,"%s.provenance.tsv",out)) return 2;
+    int final_dirty;
+    struct stat existing;
+    if (!lstat(out,&existing) || errno!=ENOENT || !lstat(pkg,&existing) || errno!=ENOENT ||
+        !lstat(manifest,&existing) || errno!=ENOENT) return refusal("new-output-required",out);
+    int prep_rc = prepare(source_root);
+    if (prep_rc) return prep_rc;
+    if (build_slice(out) || copy_file(run_pkg,pkg) || git_state(commit,&final_dirty) ||
+        strcmp(start_commit,commit) || final_dirty!=dirty || receipt(out,pkg,closure,manifest)) return refusal("build-or-receipt",stage);
+    printf("CXNN_SLICE\ttarget=lnx/x86_64\tfile=%s\tprovenance=%s\n",out,manifest);
+    return replay?pv_compare(argv[3],manifest):0;
+}
