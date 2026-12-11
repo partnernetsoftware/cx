@@ -6,6 +6,17 @@
 #endif
 
 int main(void) {
+    uint8_t bytes[3] = {9, 0, 7};
+    uint16_t halves[3] = {5, 0, 3};
+    int32_t read32 = 0;
+    uint64_t read64 = 0;
+    intmax_t readmax = 0;
+    int scanned = sscanf("255 65535 -170001 123456789abcdef0 -4294967297",
+                         "%" SCNu8 " %" SCNu16 " %" SCNd32 " %" SCNx64 " %" SCNdMAX,
+                         &bytes[1], &halves[1], &read32, &read64, &readmax);
+    if (scanned != 5 || bytes[0] != 9 || bytes[1] != 255 || bytes[2] != 7 ||
+        halves[0] != 5 || halves[1] != 65535 || halves[2] != 3 || read32 != -170001 ||
+        read64 != UINT64_C(0x123456789abcdef0) || readmax != -INT64_C(4294967297)) return 1;
     int8_t small = -17;
     int16_t medium = -17001;
     int32_t large = -170001;
