@@ -15,7 +15,7 @@ Last updated: 2026-12-11 (v0.5.115 in flight; post-v0.5.114 release).
 | **P8 CXC Container** | Design frozen (`plans/p8-cxc-container.md`) | S1 container MVP (parallel with Q1/Q2) | S2 + R6 reuse | Production container runtime |
 | **Quality Q1-Q7 (`plans/quality-next.md`)** | Design frozen | Q1/Q2 (parallel with P8 S1), Q4 scoreboard, Q5 ongoing | Q5 ongoing | Q3/Q7/Q6 after P5 T3 |
 | **Reuse R1-R7 (`plans/reuse-design.md`)** | Design frozen + R1 interim rule effective immediately | R1 metrics & R3 | R2 & R4 | R5 w/ P5 T4, R6 w/ P8 S2, R7 w/ Q7 |
-| **P9 libc Bridge (`plans/p9-libc-bridge.md`)** | Design frozen | S1 macOS `libSystem` | S2 Windows + `-run` `dlsym` | S3 Linux option + retire `cx_libc_gen` |
+| **P9 libc Bridge (`plans/p9-libc-bridge.md`)** | Design frozen | S1 Linux + macOS system libc bridge (`--libc=static` reserved) | S2 Windows + `-run` `dlsym` | S3 retire `cx_libc_gen` |
 
 ## 2. Per-Release Key Slices
 
