@@ -34,3 +34,6 @@ Bootstrap compiler: `cx v0.5.101` (`cx.com` SHA256 `3a0843124e43f3c313252c4d5325
 - **`137_funcall_struct_args.c`**: stdout is byte-identical to `cc`; `cx` exits `0` per C99/C11 `main()` implicit `return 0` (system `cc` in C89 mode returns `26`).
 - **Syntax matrix**: `ret_f80_direct_return` (80-bit `long double` return) remains `COMPILE_REFUSE` on non-`lnx/x86_64` targets (5 rows total across all 6 targets).
 - **x86_64 `++`/`--` on `float`/`double`**: prefix/postfix `++`/`--` on `float`/`double` variables falls through to integer add/sub (fixed in v0.5.103 #278; zero `bbt-zgrid` impact).
+
+## Known Issue
+- **x86_64 16-bit element pointer `++`/`--`/`+=` stride miscalculation**: `x86_64` codegen miscalculates the element stride on 16-bit element pointers (`short *` / `unsigned short *` / `uint16_t *` `++`, `--`, and `+=`), which can cause potential out-of-bounds reads or writes (`v0.5.115` fixed `+=` while `++`/`--` remained affected; fixed in `v0.5.116`).

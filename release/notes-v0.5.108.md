@@ -25,3 +25,6 @@ Commit: `c4ae95082571cba0e033dc6a41372469e48cd6df` (Wave 6 FINAL FREEZE CANDIDAT
 - Building from the C seed with gcc/clang fails at link (`unisa_sha256_hex`); use the released APE (fixed in v0.5.109).
 - On x86_64, negative floating-point zero (`-0.0f` / `-0.0`) evaluates as truthy in logical negation (`!`, `!!`) and boolean conditions (`if`); arm64 is unaffected (fixed in v0.5.109).
 - On arm64, converting a negative floating-point value to `_Bool` (e.g. `(_Bool)(-1.0f)` / `(_Bool)(-1.0)`) evaluates to `0` instead of `1`; x86_64 is unaffected (fixed in v0.5.109).
+
+## Known Issue
+- **x86_64 16-bit element pointer `++`/`--`/`+=` stride miscalculation**: `x86_64` codegen miscalculates the element stride on 16-bit element pointers (`short *` / `unsigned short *` / `uint16_t *` `++`, `--`, and `+=`), which can cause potential out-of-bounds reads or writes (`v0.5.115` fixed `+=` while `++`/`--` remained affected; fixed in `v0.5.116`).

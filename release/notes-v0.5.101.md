@@ -85,3 +85,6 @@
 - ARM64 (all OS) silent wrong-value diff on `pT_u32_arithmetic.c` (C99 usual arithmetic conversion `uint32_t` op `signed long` -> unsigned prints unmasked 64-bit values; x86_64 unaffected); fixed in v0.5.102.
 - macOS x86_64 (`osx/x86_64`) built-in `opendir()`/`readdir()` emitted Linux `O_DIRECTORY=0x10000` and Linux dirent offsets instead of Darwin INODE64 `getdirentries64` (`osx/arm64` unaffected); fixed in v0.5.102.
 - x86_64 prefix/postfix `++`/`--` on `float`/`double` variables falls through to integer add/sub (e.g. `r19_double_update.c` prints `5 15` vs `cc` `6 15`); fixed in v0.5.103 (`#278`).
+
+## Known Issue
+- **x86_64 16-bit element pointer `++`/`--`/`+=` stride miscalculation**: `x86_64` codegen miscalculates the element stride on 16-bit element pointers (`short *` / `unsigned short *` / `uint16_t *` `++`, `--`, and `+=`), which can cause potential out-of-bounds reads or writes (`v0.5.115` fixed `+=` while `++`/`--` remained affected; fixed in `v0.5.116`).

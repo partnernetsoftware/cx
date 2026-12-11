@@ -44,3 +44,6 @@ Verified candidate commit: `c5425e870aa044ae8d940135e257ee0e6e6900ed`
 ## Known Limitations
 - `long double` (`x87` 80-bit) and remaining platform-specific refusals are tracked verbatim in `tests/oracle-refuse-baseline.tsv` and `tests/syntax-refuse-baseline.tsv`.
 - `tools/check-workspace.cx` enforces clean worktree hygiene (`main` or `.claude/worktrees/v*`).
+
+## Known Issue
+- **x86_64 16-bit element pointer `++`/`--`/`+=` stride miscalculation**: `x86_64` codegen miscalculates the element stride on 16-bit element pointers (`short *` / `unsigned short *` / `uint16_t *` `++`, `--`, and `+=`), which can cause potential out-of-bounds reads or writes (`v0.5.115` fixed `+=` while `++`/`--` remained affected; fixed in `v0.5.116`).

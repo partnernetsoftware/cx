@@ -71,3 +71,6 @@ The source release-blocker table marks `narrow-trunc`, `narrow-trunc-sizeof`, an
 - `macos-arm64`: `tests/conform-baseline.tsv` has no native conform baseline rows yet (build + all 6 static gates PASS natively in `48631612243`).
 - `windows-arm64`: fails at `cx-g1.exe -b win/arm64` in native CI `48631612243` (non-blocking under temporary arm64 waiver, `owner=omp-ultra`, `expires=v0.5.100 or 2026-12-20`).
 - x86_64 prefix/postfix `++`/`--` on `float`/`double` variables falls through to integer add/sub (e.g. `r19_double_update.c` prints `5 15` vs `cc` `6 15`); fixed in v0.5.103 (`#278`).
+
+## Known Issue
+- **x86_64 16-bit element pointer `++`/`--`/`+=` stride miscalculation**: `x86_64` codegen miscalculates the element stride on 16-bit element pointers (`short *` / `unsigned short *` / `uint16_t *` `++`, `--`, and `+=`), which can cause potential out-of-bounds reads or writes (`v0.5.115` fixed `+=` while `++`/`--` remained affected; fixed in `v0.5.116`).

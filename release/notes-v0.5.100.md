@@ -72,3 +72,6 @@
 | Linux x86_64 allocator single-threaded (v0.5.98, v0.5.99) | **Still open** (listed above) |
 | `macos-arm64` native conform baseline rows (v0.5.98, v0.5.99) | **Still open** (conform baseline missing, LP64 probe not reached; observe hook `#93` active) |
 - x86_64 prefix/postfix `++`/`--` on `float`/`double` variables falls through to integer add/sub (e.g. `r19_double_update.c` prints `5 15` vs `cc` `6 15`); fixed in v0.5.103 (`#278`).
+
+## Known Issue
+- **x86_64 16-bit element pointer `++`/`--`/`+=` stride miscalculation**: `x86_64` codegen miscalculates the element stride on 16-bit element pointers (`short *` / `unsigned short *` / `uint16_t *` `++`, `--`, and `+=`), which can cause potential out-of-bounds reads or writes (`v0.5.115` fixed `+=` while `++`/`--` remained affected; fixed in `v0.5.116`).

@@ -66,3 +66,4 @@ Freeze base commit: `b2b7867263757733e929564e89ce4b5b7752279e`
 - Windows `DIFF_ORACLE`: 2 remaining host-UCRT formatting diffs (`pF_double_format.c` `NaN`/`inf` and `pT_unsigned_format_perror.c`), scheduled for unified 6-target shims in P9 (`v0.5.116`).
 - `long double` (80-bit x87) on `windows-x86_64` and remaining platform-specific refusals are tracked verbatim in `tests/oracle-refuse-baseline.tsv` and `tests/syntax-refuse-baseline.tsv`.
 - `std.lock.tsv` is intentionally held at `86ba8860c8848c21b81708f09e90a70f89a5453f` pending compiled-symbol `std` export matrix verification in `v0.5.116`.
+- **Known issue (x86_64 16-bit element pointer stride)**: `x86_64` codegen has a stride miscalculation on 16-bit element pointer `++`/`--` (`short *` / `unsigned short *` / `uint16_t *`), which can cause potential out-of-bounds reads or writes (`v0.5.115` fixed `+=` stride, while `++`/`--` remains affected; fixed in `v0.5.116`).
