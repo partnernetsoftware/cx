@@ -89,3 +89,4 @@ or performance tests.
 | P4 | `spec/` clauses as checkable fact tables; std API spec (`api.tsv`) complete; conform cases map to clause ids | design after P2 |
 | P5 | one IR on tape for both arms, phases T0-T5, see plans/p5-tape-ir-design.md | after P2/P3 |
 | P6 | nn arm rejoins via tape cross-check (T1/T4), then speed vs bun/python on bench/ | needs owner priority |
+| P7 | Rust-grade safety and beyond (annotations/checked subsets, static proof + runtime fallback, see plans/p7-safety-design.md) | design done, v0.5.104 |
