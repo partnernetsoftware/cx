@@ -41,10 +41,9 @@
 <a id="docs"></a>
 ## 核心规划与交接文档索引
 
-- **产品定位与生态架构蓝图：** [中文 (`docs/BLUEPRINT_zh.md`)](docs/BLUEPRINT_zh.md) · [English (`docs/BLUEPRINT.md`)](docs/BLUEPRINT.md)
+- **产品定位与生态架构蓝图：** [English (`docs/BLUEPRINT.md`)](docs/BLUEPRINT.md)
 - **GCC 与 Clang 的 CX 宿主驱动：** [English (`docs/HOST-DRIVERS.md`)](docs/HOST-DRIVERS.md) · [中文 (`docs/HOST-DRIVERS_zh.md`)](docs/HOST-DRIVERS_zh.md)
 - **`cx` CLI 与 `cx.toml` / `cx.lock` 规范：** [中文 (`docs/CLI-AND-PKG-SPEC_zh.md`)](docs/CLI-AND-PKG-SPEC_zh.md) · [English (`docs/CLI-AND-PKG-SPEC.md`)](docs/CLI-AND-PKG-SPEC.md)
-- **`v0.2.0` 品牌切换与迁仓交接核对单：** [中文 (`docs/CUTOVER-CHECKLIST_zh.md`)](docs/CUTOVER-CHECKLIST_zh.md) · [English (`docs/CUTOVER-CHECKLIST.md`)](docs/CUTOVER-CHECKLIST.md)
 
 <a id="license"></a>
 ## 开源许可

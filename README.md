@@ -43,10 +43,9 @@ Arm distribution: download `cx.com` and run `./cx.com --install` (extracts and S
 <a id="docs"></a>
 ## Documentation & Handshake Specs
 
-- **Architecture & Brand Blueprint:** [English (`docs/BLUEPRINT.md`)](docs/BLUEPRINT.md) · [Chinese (`docs/BLUEPRINT_zh.md`)](docs/BLUEPRINT_zh.md)
+- **Architecture & Brand Blueprint:** [English (`docs/BLUEPRINT.md`)](docs/BLUEPRINT.md)
 - **GCC and Clang host drivers:** [English (`docs/HOST-DRIVERS.md`)](docs/HOST-DRIVERS.md) · [Chinese (`docs/HOST-DRIVERS_zh.md`)](docs/HOST-DRIVERS_zh.md)
 - **`cx` CLI & `cx.toml` / `cx.lock` Spec:** [English (`docs/CLI-AND-PKG-SPEC.md`)](docs/CLI-AND-PKG-SPEC.md) · [Chinese (`docs/CLI-AND-PKG-SPEC_zh.md`)](docs/CLI-AND-PKG-SPEC_zh.md)
-- **`v0.2.0` Cutover Handshake Checklist:** [English (`docs/CUTOVER-CHECKLIST.md`)](docs/CUTOVER-CHECKLIST.md) · [Chinese (`docs/CUTOVER-CHECKLIST_zh.md`)](docs/CUTOVER-CHECKLIST_zh.md)
 
 <a id="license"></a>
 ## License

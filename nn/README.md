@@ -2,13 +2,13 @@
 
 This is a source-only import from unisacc commit `f764afc4de3d583e5e7470e4aba8d2d6dc99c01f`. Imported paths keep their unisacc-relative names below `nn/`: `exec/facts`, `exec/kernel`, `seed`, `flownet`, `weights/gold`, `include`, and the two generators in `tools`. The old `exec/facts/nn-migration-baseline` receipts and `exec/facts/native-train/a.c` are not construction inputs for this import. The carried headers, including the flattened header text, are inputs to the historical kernel header-pack format; they are not on the cx compiler or standard-library search path. The classic constructor and kernel emitter were adapted to build with host C, without the unisacc executable or its runtime modules.
 
-From the cx checkout root:
+From the cx checkout root (using `cx` with `#pragma cx use`, zero `#include`):
 
 ```sh
-work=$(mktemp -d)
-cc -std=gnu99 -x c tools/check-nn-regen.cx -o "$work/check-nn-regen"
-"$work/check-nn-regen"
+CX_PKGS=/path/to/cx-pkgs cx tools/check-nn-regen.cx -- --cx "$(command -v cx)"
 ```
+
+Alternatively, set `CX_BIN=/path/to/cx` (or `CX=/path/to/cx`) in the environment.
 
 The CI gate rebuilds the 18 decision networks from the gold TSVs and emits all 41 kernel files in a private directory. It compiles and runs the generated kernel over the complete declared gold corpus, compares fresh raw SHA-256 digests with `regen.sha256.tsv`, and checks that replacing a valid gold label changes the model. The temporary files are removed on exit. Run the same checker with `--manifest` to print fresh digests for review after an intentional change; review the generated delta rather than treating a manifest refresh as proof. The gate does not build a cx compiler with the NN arm or exercise the carried `flownet` interfaces.
 

@@ -1,6 +1,8 @@
 # `cx` CLI & Package Management Specification (`v0.2.0` Target)
 
-[中文版 (Chinese)](CLI-AND-PKG-SPEC_zh.md) | [Blueprint](BLUEPRINT.md) | [Cutover Checklist](CUTOVER-CHECKLIST.md)
+Status: current
+
+[中文版 (Chinese)](CLI-AND-PKG-SPEC_zh.md) | [Blueprint](BLUEPRINT.md)
 
 > **Purpose:** Defines the user-facing CLI subcommands, single-file script execution rules, and `cx.toml` / `cx.lock` package resolution workflow for `cx.com v0.2.0`, bridging `partnernetsoftware/cx` with `partnernetsoftware/cx-pkgs` (`std/` + `pkgs/`).
 
