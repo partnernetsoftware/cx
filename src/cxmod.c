@@ -822,21 +822,49 @@ int cxm_adduse(int u, char *w, int n, int line, char *sym, int sn, char *alias, 
             cxm_cpy(rroot, rnorm, CXM_PATHW); cxm_cpy(norm, rnorm, CXM_PATHW);
             v = 0; while (v < cxm_n && !cxm_samefile(cxm_path[v], norm)) v = v + 1;
         }
-        /* Reject hyphen/underscore sibling collision in the resolved directory. */
+        /* Reject any hyphen/underscore sibling collision (including mixed positions) in the resolved directory. */
         if (cxm_rd(norm, cxm_cmp, 1) != 0 - 1) {
-            char alt[CXM_PATHW];
             int alen = cxm_len(norm), slash = alen;
             while (slash > 0 && norm[slash - 1] != '/') slash = slash - 1;
-            int has_sw = 0;
-            cxm_cpy(alt, norm, CXM_PATHW);
-            for (int ci = slash; ci < alen - 3; ci++) {
-                if (alt[ci] == '_') { alt[ci] = '-'; has_sw = 1; }
-                else if (alt[ci] == '-') { alt[ci] = '_'; has_sw = 1; }
+            int blen = alen - slash;
+            char dirp[CXM_PATHW];
+            if (slash > 1) {
+                int di = 0;
+                while (di < slash - 1 && di + 1 < CXM_PATHW) { dirp[di] = norm[di]; di = di + 1; }
+                dirp[di] = 0;
+            } else if (slash == 1) {
+                dirp[0] = '/'; dirp[1] = 0;
+            } else {
+                dirp[0] = '.'; dirp[1] = 0;
             }
-            if (has_sw && cxm_rd(alt, cxm_cmp, 1) != 0 - 1 && !cxm_samefile(norm, alt)) {
-                cxm_start(u, line); cxm_m("module "); cxm_mn(w, n);
-                cxm_m(" is ambiguous (hyphen/underscore collision): ");
-                cxm_m(norm); cxm_m(" and "); cxm_m(alt); return cxm_fail();
+            DIR *dp = opendir(dirp);
+            if (dp) {
+                struct dirent *de;
+                while ((de = readdir(dp)) != 0) {
+                    const char *dn = de->d_name;
+                    int dlen = cxm_len(dn);
+                    if (dlen != blen) continue;
+                    int same_norm = 1, exact = 1;
+                    for (int ci = 0; ci < dlen; ci++) {
+                        char a = norm[slash + ci], b = dn[ci];
+                        if (a != b) exact = 0;
+                        if (a == '-') a = '_';
+                        if (b == '-') b = '_';
+                        if (a != b) { same_norm = 0; break; }
+                    }
+                    if (same_norm && !exact) {
+                        char sib[CXM_PATHW];
+                        int sp = 0;
+                        for (int ci = 0; ci < slash && sp + 1 < CXM_PATHW; ci++) sib[sp++] = norm[ci];
+                        for (int ci = 0; ci < dlen && sp + 1 < CXM_PATHW; ci++) sib[sp++] = dn[ci];
+                        sib[sp] = 0;
+                        closedir(dp);
+                        cxm_start(u, line); cxm_m("module "); cxm_mn(w, n);
+                        cxm_m(" is ambiguous (hyphen/underscore collision): ");
+                        cxm_m(norm); cxm_m(" and "); cxm_m(sib); return cxm_fail();
+                    }
+                }
+                closedir(dp);
             }
         }
     }

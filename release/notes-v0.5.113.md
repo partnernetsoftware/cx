@@ -43,4 +43,4 @@ Frozen `g3_sha256`: `40c349f1663ee17f2fd4ddd2f76862cbbf67195a8233ade0d8bf4d89a96
 - `long double` (80-bit x87) and remaining platform-specific refusals are tracked verbatim in `tests/oracle-refuse-baseline.tsv` and `tests/syntax-refuse-baseline.tsv`.
 
 ## Known Issue
-- **x86_64 16-bit element pointer `++`/`--`/`+=` stride miscalculation**: `x86_64` codegen miscalculates the element stride on 16-bit element pointers (`short *` / `unsigned short *` / `uint16_t *` `++`, `--`, and `+=`), which can cause potential out-of-bounds reads or writes (`v0.5.115` fixed `+=` while `++`/`--` remained affected; fixed in `v0.5.116`).
+- **x86_64 16-bit/32-bit pointer stride and parenthesized 32-bit dereference write**: `x86_64` codegen is affected by (a) 16-bit element pointer `++`/`--`/`+=` and 32-bit element pointer prefix `++p`/`--p` stride miscalculation, and (b) parenthesized dereference write `*(p) = v` on a 32-bit pointer clobbering adjacent 4 bytes, which can cause out-of-bounds reads or writes (all affecting `v0.5.91`..`v0.5.115`; `v0.5.115` fixed 16-bit `+=`; all fixed in `v0.5.116`).

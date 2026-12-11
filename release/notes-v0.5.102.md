@@ -36,4 +36,4 @@ Bootstrap compiler: `cx v0.5.101` (`cx.com` SHA256 `3a0843124e43f3c313252c4d5325
 - **x86_64 `++`/`--` on `float`/`double`**: prefix/postfix `++`/`--` on `float`/`double` variables falls through to integer add/sub (fixed in v0.5.103 #278; zero `bbt-zgrid` impact).
 
 ## Known Issue
-- **x86_64 16-bit element pointer `++`/`--`/`+=` stride miscalculation**: `x86_64` codegen miscalculates the element stride on 16-bit element pointers (`short *` / `unsigned short *` / `uint16_t *` `++`, `--`, and `+=`), which can cause potential out-of-bounds reads or writes (`v0.5.115` fixed `+=` while `++`/`--` remained affected; fixed in `v0.5.116`).
+- **x86_64 16-bit/32-bit pointer stride and parenthesized 32-bit dereference write**: `x86_64` codegen is affected by (a) 16-bit element pointer `++`/`--`/`+=` and 32-bit element pointer prefix `++p`/`--p` stride miscalculation, and (b) parenthesized dereference write `*(p) = v` on a 32-bit pointer clobbering adjacent 4 bytes, which can cause out-of-bounds reads or writes (all affecting `v0.5.91`..`v0.5.115`; `v0.5.115` fixed 16-bit `+=`; all fixed in `v0.5.116`).
