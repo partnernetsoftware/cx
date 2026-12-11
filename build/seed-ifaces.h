@@ -234,9 +234,9 @@ int tape_lower_x64_elf(const char *tape_path, const char *elf_path);
 #endif
 
 #ifndef CX_SEED_SKIP_cx_lower_a64
-/* CXIF v0 module cx_lower_a64 src-sha256 7d61adea29761478 -- generated, do not edit */
-#ifndef CXIF_cx_lower_a64_7d61adea29761478
-#define CXIF_cx_lower_a64_7d61adea29761478
+/* CXIF v0 module cx_lower_a64 src-sha256 8f3837ccecbbbd5d -- generated, do not edit */
+#ifndef CXIF_cx_lower_a64_8f3837ccecbbbd5d
+#define CXIF_cx_lower_a64_8f3837ccecbbbd5d
 enum { A64_MAX_CODE = 65536, A64_MAX_DATA = 16384, A64_MAX_SYMS = 256, A64_MAX_LABELS = 1024, TAPE_A64_MAX_PATCH = 2048 };
 typedef struct { uint32_t code[A64_MAX_CODE / 4]; int nwords; int overflow; uint8_t data[A64_MAX_DATA]; int dlen, blen; char lbl_name[A64_MAX_LABELS][64]; int lbl_word[A64_MAX_LABELS]; int nlbls; char sym_name[A64_MAX_SYMS][64]; int sym_off[A64_MAX_SYMS]; int nsyms; int patch_word[TAPE_A64_MAX_PATCH]; char patch_lbl[TAPE_A64_MAX_PATCH][64]; int patch_kind[TAPE_A64_MAX_PATCH]; int patch_reg[TAPE_A64_MAX_PATCH]; int npatches; } A64Emit;
 int tape_lower_a64_elf(const char *tape_path, const char *elf_path);
