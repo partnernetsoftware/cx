@@ -22,3 +22,6 @@ Commit: `c4ae95082571cba0e033dc6a41372469e48cd6df` (Wave 6 FINAL FREEZE CANDIDAT
 
 ## Known Limitations
 - `long double` (80-bit x87) and remaining platform-specific refusals are tracked verbatim in `tests/oracle-refuse-baseline.tsv` and `tests/syntax-refuse-baseline.tsv`.
+- Building from the C seed with gcc/clang fails at link (`unisa_sha256_hex`); use the released APE (fixed in v0.5.109).
+- On x86_64, negative floating-point zero (`-0.0f` / `-0.0`) evaluates as truthy in logical negation (`!`, `!!`) and boolean conditions (`if`); arm64 is unaffected (fixed in v0.5.109).
+- On arm64, converting a negative floating-point value to `_Bool` (e.g. `(_Bool)(-1.0f)` / `(_Bool)(-1.0)`) evaluates to `0` instead of `1`; x86_64 is unaffected (fixed in v0.5.109).
