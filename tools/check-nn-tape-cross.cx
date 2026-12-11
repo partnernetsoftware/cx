@@ -1,0 +1,335 @@
+/* Host-only NN/T2 frontend oracle. No test program is executed.
+ * cc -D_GNU_SOURCE -std=gnu99 -O1 -x c tools/check-nn-tape-cross.cx -o check-nn-tape-cross
+ * From the checkout root: check-nn-tape-cross ABS_NN ABS_LOGIC [--record]
+ * Requires coreutils timeout to bound each compiler invocation. --record emits
+ * a proposed baseline on stdout; default mode requires an exact 1:1 match. */
+#include "../nn/tools/regen-host.h"
+#include <ftw.h>
+#include <sys/wait.h>
+
+#define TAPE_AS_LIBRARY 1
+#define TAPE_NO_INTERP 1
+#include "tape.cx"
+#include "../src/cx_tape.cx"
+
+static const char header[] = "case\tverdict\tnn\tt2\tfirst_difference\n";
+static const char *baseline = "facts/nn-tape-baseline.tsv";
+static char *scratch;
+
+static void refuse(const char *reason, const char *detail) {
+    fprintf(stderr, "NN_TAPE_CROSS INFRA %s %s\n", reason, detail);
+    exit(2);
+}
+
+static char *join(const char *a, const char *b) {
+    char *p;
+    if (asprintf(&p, "%s/%s", a, b) < 0) refuse("path-allocation", a);
+    return p;
+}
+
+static int remove_entry(const char *path, const struct stat *st, int type, struct FTW *state) {
+    (void)st; (void)type; (void)state;
+    return remove(path);
+}
+
+static void cleanup(void) {
+    if (scratch && nftw(scratch, remove_entry, 16, FTW_DEPTH | FTW_PHYS))
+        fprintf(stderr, "NN_TAPE_CROSS INFRA scratch-cleanup %s\n", scratch);
+}
+
+static int wait_one(pid_t pid) {
+    int st;
+    pid_t got;
+    do { got = waitpid(pid, &st, 0); } while (got < 0 && errno == EINTR);
+    return got > 0 && WIFEXITED(st) ? WEXITSTATUS(st) : 128;
+}
+
+static int run(char *const argv[], const char *log) {
+    pid_t pid = fork();
+    if (pid < 0) refuse("fork", argv[2]);
+    if (pid == 0) {
+        int fd = open(log, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        if (fd < 0 || dup2(fd, 1) < 0 || dup2(fd, 2) < 0) _exit(126);
+        if (fd > 2) close(fd);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    return wait_one(pid);
+}
+
+/* Older UTAPEBIN v1.2 puts a required bit and an item count in each
+ * directory entry. Validate them against the original digest and payload.
+ * Only the envelope is translated: the canonical T2 decoder still validates
+ * every opcode and record, and all payload bytes are left untouched. */
+static uint64_t little(const unsigned char *p, unsigned n) {
+    uint64_t v = 0;
+    for (unsigned i = 0; i < n; i++) v |= (uint64_t)p[i] << (i * 8);
+    return v;
+}
+
+static int count_eq(const unsigned char *p, size_t n, uint64_t count) {
+    uint64_t v = 0;
+    for (size_t i = 0; i < n && i < 10; i++) {
+        unsigned b = p[i];
+        if (i == 9 && b > 1) return 0;
+        v |= (uint64_t)(b & 127) << (i * 7);
+        if (!(b & 128)) return (!i || b) && v == count;
+    }
+    return 0;
+}
+
+static const char *bridge(const char *in, const char *out) {
+    size_t n;
+    unsigned char *p = (unsigned char *)nn_read(in, &n);
+    if (!p) refuse("missing-nn-tapebin", in);
+    const char *bad = "LEGACY_HEADER";
+    if (n < 136 || memcmp(p, "UTAPEBIN", 8) || little(p + 8, 2) != 1 ||
+        little(p + 10, 2) != 2 || little(p + 12, 2) != 1 || little(p + 14, 2) ||
+        little(p + 16, 4) || little(p + 20, 4) != 3 || little(p + 24, 4) != 64 ||
+        little(p + 60, 4) > 6) goto done;
+    unsigned char digest[32];
+    tsha256(p + 64, n - 64, digest);
+    bad = "LEGACY_DIGEST";
+    if (memcmp(p + 28, digest, 32)) goto done;
+    size_t end = 136;
+    for (unsigned k = 1; k <= 3; k++) {
+        unsigned char *ent = p + 64 + 24 * (k - 1);
+        uint64_t off = little(ent + 4, 8), size = little(ent + 12, 8);
+        bad = "LEGACY_SECTION";
+        if (little(ent, 2) != k || little(ent + 2, 2) != 1 || (off & 7) || off < end ||
+            off > n || size > n - off || !count_eq(p + off, size, little(ent + 20, 4))) goto done;
+        bad = "LEGACY_PADDING";
+        while (end < off) if (p[end++]) goto done;
+        end = (size_t)(off + size);
+        memset(ent + 2, 0, 2);
+        memset(ent + 20, 0, 4);
+    }
+    bad = "LEGACY_TAIL";
+    if (end != n) goto done;
+    tsha256(p + 64, n - 64, p + 28);
+    if (nn_write(out, p, n)) refuse("bridge-write", out);
+    bad = NULL;
+done:
+    free(p);
+    return bad;
+}
+
+static void process_failure(const char *stage, const char *src, int rc, const char *log) {
+    size_t n;
+    char *line = nn_read(log, &n);
+    fprintf(stderr, "NN_TAPE_CROSS INFRA %s %s rc=%d first=%.*s\n",
+            stage, src, rc, line ? (int)strcspn(line, "\r\n") : 0, line ? line : "");
+    free(line);
+    exit(2);
+}
+
+static const char *nn_front(const char *src, const char *dir, char *nn, const char *canonical) {
+    char *raw = join(dir, "nn.native"), *bin = join(dir, "nn.tapebin"), *log = join(dir, "nn.log");
+    char *argv[] = {"timeout", "-k", "1", "8", nn, "-S", "--tapebin", "-b", "lnx/x86_64", (char *)src, "-o", raw, NULL};
+    int rc = run(argv, log);
+    const char *why;
+    if (rc == 1) why = "FRONTEND_REFUSED";
+    else if (rc) process_failure("nn-process", src, rc, log);
+    else {
+        why = bridge(raw, bin);
+        if (!why && tape_decode_file(bin, canonical)) why = "CANONICAL_DECODE_REFUSED";
+    }
+    free(log); free(bin); free(raw);
+    return why;
+}
+
+/* The T2 frontend emits .stdio, which both native lowerers consume but
+ * UTAPEBIN v1.2 cannot encode. Carry it through the codec in an otherwise
+ * unused unit record, then restore it in place. Reject collisions instead
+ * of silently erasing a real unit record. This is not a wire format change. */
+static void stdio_marker(const char *from, const char *to, int restore, size_t *markers) {
+    static const char stdio[] = ".stdio\n";
+    static const char marker[] = ".unit 127 6:2e737464696f\n";
+    FILE *in = fopen(from, "rb"), *out = fopen(to, "wbx");
+    if (!in || !out) refuse("stdio-adapter-open", from);
+    char *line = NULL;
+    size_t cap = 0, count = 0;
+    ssize_t n;
+    while ((n = getline(&line, &cap, in)) >= 0) {
+        const char *p = line;
+        if (!restore && !strncmp(p, ".unit", sizeof ".unit" - 1))
+            refuse("stdio-adapter-unexpected-unit", from);
+        if (!strcmp(line, restore ? marker : stdio)) {
+            p = restore ? stdio : marker;
+            n = (ssize_t)strlen(p);
+            count++;
+        }
+        if (fwrite(p, 1, (size_t)n, out) != (size_t)n) refuse("stdio-adapter-write", to);
+    }
+    if (!feof(in) || fclose(in) || fclose(out)) refuse("stdio-adapter-close", from);
+    free(line);
+    if (restore && count != *markers) refuse("stdio-adapter-roundtrip", from);
+    *markers = count;
+}
+
+static const char *t2_front(const char *src, const char *dir, char *logic, const char *canonical) {
+    char *pp = join(dir, "t2.i"), *raw = join(dir, "t2.tape"), *bin = join(dir, "t2.tapebin");
+    char *log = join(dir, "t2.log");
+    char *argv[] = {"timeout", "-k", "1", "8", logic, "-E", "-b", "lnx/x86_64", (char *)src, "-o", pp, NULL};
+    int rc = run(argv, log);
+    const char *why = NULL;
+    if (rc == 1) why = "PREPROCESS_REFUSED";
+    else if (rc) process_failure("logic-process", src, rc, log);
+    else {
+        size_t n;
+        char *bytes = nn_read(pp, &n);
+        if (!bytes) refuse("missing-t2-preprocessed", src);
+        /* -E writes the same merged bytes passed to this function by --via-tape. */
+        if (cx_tape_front_compile(bytes, raw, bin, canonical)) why = "FRONTEND_REFUSED";
+        else {
+            char *wire = join(dir, "t2-wire.tape"), *decoded = join(dir, "t2-decoded.tape");
+            size_t markers = 0;
+            stdio_marker(raw, wire, 0, &markers);
+            if (tape_encode_file(wire, bin)) why = "CANONICAL_ENCODE_REFUSED";
+            else if (tape_decode_file(bin, decoded)) why = "CANONICAL_DECODE_REFUSED";
+            else stdio_marker(decoded, canonical, 1, &markers);
+            free(decoded); free(wire);
+        }
+        free(bytes);
+    }
+    free(log); free(bin); free(raw); free(pp);
+    return why;
+}
+
+static void excerpt(FILE *out, const char *p, size_t n, size_t at) {
+    if (at >= n) { fputs("<EOF>", out); return; }
+    size_t end = at;
+    while (end < n && p[end] != '\n' && end - at < 40) end++;
+    if (end == at) fputs("<EOL>", out);
+    for (; at < end; at++) {
+        unsigned char c = (unsigned char)p[at];
+        if (c >= 32 && c < 127 && c != '\\' && c != '|') fputc(c, out);
+        else fprintf(out, "\\x%02x", (unsigned)c);
+    }
+}
+
+static void measure(const char *src, const char *dir, char *nn, char *logic) {
+    char *left = join(dir, "nn.canon"), *right = join(dir, "t2.canon"), *row = join(dir, "row");
+    const char *a = nn_front(src, dir, nn, left), *b = t2_front(src, dir, logic, right);
+    const char *v = a ? (b ? "BOTH_REFUSED" : "T2_ONLY") : (b ? "NN_ONLY" : "BOTH_SAME");
+    FILE *f = fopen(row, "wbx");
+    if (!f) refuse("result-open", src);
+    size_t at = 0, l = 0, r = 0;
+    char *ls = NULL, *rs = NULL;
+    if (!a && !b) {
+        ls = nn_read(left, &l); rs = nn_read(right, &r);
+        if (!ls || !rs || !l || !r) refuse("missing-canonical-tape", src);
+        while (at < l && at < r && ls[at] == rs[at]) at++;
+        if (at != l || at != r) v = "BOTH_DIFF";
+    }
+    fprintf(f, "%s\t%s\t%s\t%s\t", src, v, a ? a : "CANONICAL", b ? b : "CANONICAL");
+    if (!strcmp(v, "BOTH_DIFF")) {
+        fprintf(f, "byte=%zu nn=", at); excerpt(f, ls, l, at);
+        fputs(" | t2=", f); excerpt(f, rs, r, at);
+    } else fputc('-', f);
+    fputc('\n', f);
+    if (ferror(f) || fclose(f)) refuse("result-write", src);
+    free(rs); free(ls); free(row); free(right); free(left);
+}
+
+static int source_file(const struct dirent *e) {
+    size_t n = strlen(e->d_name);
+    return n > 2 && !strcmp(e->d_name + n - 2, ".c");
+}
+
+static int order(const struct dirent **a, const struct dirent **b) { return strcmp((*a)->d_name, (*b)->d_name); }
+
+static char *case_dir(size_t i) {
+    char *dir;
+    if (asprintf(&dir, "%s/%zu", scratch, i) < 0) refuse("case-dir", scratch);
+    return dir;
+}
+
+static int compare(const char *expected, const char *actual) {
+    size_t n, m;
+    char *a = nn_read(expected, &n), *b = nn_read(actual, &m);
+    if (!a || !b) refuse("baseline-read", !a ? expected : actual);
+    size_t at = 0;
+    while (at < n && at < m && a[at] == b[at]) at++;
+    int same = at == n && at == m;
+    if (!same) {
+        size_t from = at;
+        while (from && a[from - 1] != '\n') from--;
+        fprintf(stderr, "NN_TAPE_CROSS BASELINE_MISMATCH expected=%.*s observed=%.*s\n",
+                (int)strcspn(a + from, "\n"), a + from, (int)strcspn(b + from, "\n"), b + from);
+    }
+    free(a); free(b);
+    return same;
+}
+
+int main(int argc, char **argv) {
+    int record = argc == 4 && !strcmp(argv[3], "--record");
+    if ((argc != 3 && !record) || argv[1][0] != '/' || argv[2][0] != '/' ||
+        access(argv[1], X_OK) || access(argv[2], X_OK))
+        refuse("usage", "check-nn-tape-cross ABS_NN ABS_LOGIC [--record]");
+    if (load_opset1("facts/tape-opset1.tsv")) refuse("opset", "facts/tape-opset1.tsv");
+    const char *tmp = getenv("TMPDIR");
+    char *work = join(tmp && *tmp ? tmp : "/tmp", "cx-nn-tape.XXXXXX");
+    if (atexit(cleanup)) refuse("cleanup-registration", work);
+    scratch = mkdtemp(work);
+    if (!scratch) refuse("scratch", work);
+
+    static const char *suites[] = {"tests/c99-conform", "tests/oracle", NULL};
+    unsigned active = 0;
+    size_t total = 0;
+    int bad = 0;
+    for (int s = 0; suites[s]; s++) {
+        struct dirent **entries;
+        int n = scandir(suites[s], &entries, source_file, order);
+        if (n <= 0) refuse("empty-suite", suites[s]);
+        for (int i = 0; i < n; i++) {
+            char *src = join(suites[s], entries[i]->d_name), *dir = case_dir(total++);
+            if (mkdir(dir, 0700)) refuse("case-mkdir", src);
+            pid_t pid = fork();
+            if (pid < 0) refuse("case-fork", src);
+            if (!pid) {
+                scratch = NULL;
+                measure(src, dir, argv[1], argv[2]);
+                _exit(0);
+            }
+            active++;
+            if (active == 8) { bad |= wait_one(-1) != 0; active--; }
+            free(src); free(dir); free(entries[i]);
+        }
+        free(entries);
+    }
+    while (active) { bad |= wait_one(-1) != 0; active--; }
+    if (bad) refuse("case-infrastructure", work);
+
+    char *actual = join(work, "observed.tsv");
+    FILE *out = record ? stdout : fopen(actual, "wbx");
+    if (!out || fputs(header, out) == EOF) refuse("baseline-write", work);
+    if (!record && fputs(header, stdout) == EOF) refuse("report-write", "stdout");
+    size_t same = 0, diff = 0, nn_only = 0, t2_only = 0, both_refused = 0;
+    for (size_t i = 0; i < total; i++) {
+        char *dir = case_dir(i), *path = join(dir, "row");
+        size_t n;
+        char *row = nn_read(path, &n), *v = row ? strchr(row, '\t') : NULL;
+        if (!v) refuse("result-read", path);
+        if (!record && fwrite(row, 1, n, stdout) != n) refuse("report-write", path);
+        if (!strncmp(++v, "BOTH_SAME\t", sizeof "BOTH_SAME\t" - 1)) same++;
+        else {
+            if (!strncmp(v, "BOTH_DIFF\t", sizeof "BOTH_DIFF\t" - 1)) diff++;
+            else if (!strncmp(v, "NN_ONLY\t", sizeof "NN_ONLY\t" - 1)) nn_only++;
+            else if (!strncmp(v, "T2_ONLY\t", sizeof "T2_ONLY\t" - 1)) t2_only++;
+            else if (!strncmp(v, "BOTH_REFUSED\t", sizeof "BOTH_REFUSED\t" - 1)) both_refused++;
+            else refuse("result-verdict", path);
+            if (fwrite(row, 1, n, out) != n) refuse("baseline-write", path);
+        }
+        free(row); free(path); free(dir);
+    }
+    if (record ? fflush(out) : fclose(out)) refuse("baseline-close", work);
+    if (!record && fflush(stdout)) refuse("report-close", "stdout");
+    int ok = record || compare(baseline, actual);
+    if (nftw(work, remove_entry, 16, FTW_DEPTH | FTW_PHYS)) refuse("cleanup", work);
+    scratch = NULL;
+    free(actual); free(work);
+    fprintf(stderr, "NN_TAPE_CROSS %s total=%zu both_same=%zu both_diff=%zu nn_only=%zu t2_only=%zu both_refused=%zu\n",
+            record ? "RECORDED" : ok ? "PASS" : "FAIL", total, same, diff, nn_only, t2_only, both_refused);
+    return ok ? 0 : 1;
+}
