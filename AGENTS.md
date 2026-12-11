@@ -49,6 +49,17 @@ file in English. No emoji, no circled numbers, arrows written as `->`.
   evidence. A changed candidate is re-verified; evidence never carries over to a new commit.
 - Tests running real-user programs must run in a credential-free, network-isolated sandbox (empty
   HOME, cleared proxy env, network namespace or refuse).
+- T1 Every compiler change starts with a test that fails on the current compiler. The commit (or the
+  wave manifest) records the red run (case, compiler hash, observed vs expected) and the green run.
+- T2 Every bug fix adds the whole family, not one case: the construct crossed with its contexts
+  (local/global/static/member/pointer/array, sizes, signedness, targets). Families live in the
+  syntax-matrix generator or an oracle generator, not as hand-copied files.
+- T3 Every new feature lands with its P4 feature-map row (C99 or CX clause) moving status only when
+  tagged tests prove it on all six targets.
+- T4 No test is weakened to get green. A failing test is changed only when the test itself is wrong,
+  and the commit shows the reference compiler output that proves it.
+- T5 A test that cannot fail is not a test: the mutation gate must keep killing every live mutant;
+  each new suite adds at least one mutant that only it kills.
 
 ## 4. A wrong value is pushed outward in the same round
 

@@ -55,6 +55,23 @@ Known gaps: no systematic C99 conformance suite; unisacc test import in progress
 (`tests/unisacc-import.tsv`); oracle not yet run on linux-arm64/macos cells; no long-run, thread
 or performance tests.
 
+### Test-suite targets (see `plans/test-strategy.md`)
+
+| Layer | What it proves | Today | Target |
+|---|---|---|---|
+| Differential oracle vs cc | behaviour equals cc on defined C | 146 cases | 400 by v0.5.108 (unisacc imports, every fixed bug) |
+| Syntax matrix (generated families) | construct x context x target | 111 per target | 300 per target by v0.5.108 |
+| Feature map (P4) | which C99/CX parts are proven where | ch.6 48 rows | ch.6 and ch.7 complete, 0 rows without tests |
+| Third-party suites | independent tests | TCC 137 (104 same) | TCC same rising each release; add one more C suite (e.g. c-testsuite) |
+| Conform (libc/syscalls/errno/signals) | runtime library per OS | 49 | every std API row (P4 S5) has a conform case |
+| Generated programs (fuzz) | finds bugs nobody wrote a test for | none | `tools/gen-cprog.cx`: random well-defined C programs (no UB by construction), compared vs cc on six targets; every finding becomes a matrix family |
+| Metamorphic | consistency inside cx | none | same program via `-run`, `build`, `--via-tape` (P5), and per target must agree |
+| Real users (sandboxed) | what production relies on | 28 | all agy2 and moltbaby programs compile; offline self-tests run; empty HOME, no network |
+| Shadow before switch | production behaviour | per release | every agy2 upgrade gated by byte-identical shadow cycles |
+| Self-host and bootstrap | compiler identity | g2==g3, C bootstrap, 6-target cross gen | unchanged |
+| Mutation | the tests can fail | 6 mutants | 30 mutants spread over parser, typing, codegen, ABI, libc; all killed |
+| Performance | no speed regressions | none | `bench/` timed every release; a slowdown over 5 percent blocks unless justified |
+
 ## 5. Status (update in place)
 
 - Latest public: v0.5.101 (all 6 native cells green). agy2 production runs on it.
