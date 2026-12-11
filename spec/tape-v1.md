@@ -1,0 +1,67 @@
+# Tape IR v1 Specification (Minor 2, Opset 1)
+
+Tape is the target-neutral linear IR contract between front ends and back ends in `cx`
+(see `plans/p5-tape-ir-design.md`). It has a deterministic canonical text form and a
+binary encapsulation (`tapebin` v1, minor 2) that round-trip byte for byte.
+
+## 1. Binary Container (`tapebin` v1, minor 2)
+
+All fixed-width integer fields are little-endian. All offsets are measured from byte 0
+of the file. Section payloads start on 8-byte boundaries; padding bytes MUST be zero.
+
+### 1.1 Header (64 bytes)
+
+| Offset | Size | Field | Value / Rule |
+|---:|---:|---|---|
+| 0 | 8 | `magic` | `"UTAPEBIN"` |
+| 8 | 2 | `major` | `1` (any other value MUST be rejected) |
+| 10 | 2 | `minor` | `2` (minor 0/1 MUST be rejected as truncated) |
+| 12 | 2 | `opset` | `1` (any other value MUST be rejected) |
+| 14 | 2 | `flags` | `0` (unknown flag bits MUST be rejected) |
+| 16 | 4 | `target` | `0` (ISA-neutral tape; non-zero MUST be rejected) |
+| 20 | 4 | `section_count` | Number of 24-byte directory entries following header |
+| 24 | 4 | `header_bytes` | `64` |
+| 28 | 32 | `digest` | SHA-256 of bytes `[64 .. file_size)` (directory + sections) |
+| 60 | 4 | `origin_target` | `0`=unknown/handwritten, `1`=lnx/x86_64, `2`=lnx/arm64, `3`=osx/x86_64, `4`=osx/arm64, `5`=win/x86_64, `6`=win/arm64 |
+
+### 1.2 Section Directory (24 bytes per entry)
+
+Each entry at offset `64 + i * 24` contains:
+`kind:u16`, `flags:u16`, `offset:u64`, `size:u64`, `reserved:u32` (must be 0).
+
+Required section kinds:
+- `1` (`NAMES`): ULEB128 count, followed by `count` entries of `ULEB128 len + raw name bytes`.
+- `2` (`CONSTS`): ULEB128 count, followed by `count` entries of `ULEB128 len + raw bytes`.
+- `3` (`RECORDS`): ULEB128 count, followed by `count` records in original program order.
+
+Optional section kinds: `4` (`SOURCE_SHA`, 32 bytes), `5` (`TEXT_EXACT`).
+
+## 2. Records (`facts/tape-records.tsv`)
+
+Each record begins with a 1-byte `kind`:
+- `0` (`label`): `ULEB128 name_idx`
+- `1` (`.str`): `ULEB128 name_idx`, `ULEB128 const_idx`
+- `2` (`.bss`): `ULEB128 name_idx`, `ULEB128 byte_size` (<= 2^63-1)
+- `3` (`insn`): `u8 opcode` (`0..71`), followed by operands per `facts/tape-opset1.tsv`
+- `4` (`.global`): `ULEB128 name_idx`
+- `5` (`.extern`): `ULEB128 name_idx`
+- `6` (`.unit_ver`): `ULEB128 version` (object version header = 2)
+- `7` (`.gdef`): `ULEB128 name_idx`
+- `8` (`.unit`): `ULEB128 tu` (`0..127`), `ULEB128 len`, `len` raw filename bytes (no NUL)
+- `9` (`.end`): no payload; MUST be the final record of a minor 2 tape
+
+## 3. Opset 1 (`facts/tape-opset1.tsv`)
+
+Opcodes `0..71` are frozen and never renumbered. Operand shape characters:
+- `r`: virtual register `0..7`, packed two per byte (low nibble first; odd trailing high nibble `0xf`).
+- `i`: 1-byte sign kind (`0`=signed SLEB128, `1`=unsigned ULEB128) + shortest LEB128 64-bit value.
+- `L` / `s`: 1-byte kind (`0`=numeric, `1`=NAMES index) + shortest ULEB128.
+- `c`: ULEB128 count.
+
+## 4. Canonical Text & Strict Rejection
+
+- Canonical text prints one record per line (`label:`, `.global name`, `.extern name`, `.gdef name`,
+  `.str name len:HEX`, `.bss name size`, `.unit N B:HEX`, `opcode operands...`, `.end`).
+- Any unknown magic, major/minor/opset/flags/target, SHA-256 mismatch, out-of-bounds offset,
+  non-zero padding, unknown opcode (`>71`), invalid register (`>7`), out-of-range index,
+  truncated record, missing `.end`, or trailing bytes MUST be rejected with non-zero exit code.

@@ -1,3 +1,4 @@
+// covers: CX-S-2
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>

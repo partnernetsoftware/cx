@@ -11,8 +11,11 @@ history here (history lives in git and `release/`).
   dialect, emits native ELF / Mach-O / PE for six targets (linux/macos/windows x x86_64/arm64),
   carries its own libc and std. Two arms share libraries and tests: the logic arm (`cx-lgc`,
   current default, this repository's `src/`) and the nn arm (`cx-nn`, in migration).
-- Goals in priority order: correct (matches cc on defined C), complete product surface, fast
-  (`cx run` warm start competitive with bun/python), small and self-owned.
+- Goals in priority order (North Star D1-D11, see `plans/north-star.md`): C99 and POSIX/libc
+  conformance proven on all six targets (D1-D2), zero known silent wrong values backed by
+  differential/fuzz/mutation evidence (D3), competitive `-run`/compile/codegen speed (D4-D6),
+  Rust-grade safety and better design (D7), single-APE portability and byte-identical
+  reproducibility (D8-D9), and cargo/go-class developer and agent experience (D10-D11).
 - Real users: agy2 `bbt-zgrid` production (since v0.5.101), moltbaby tools, cx's own tools.
 
 ## 2. Repository map
@@ -55,6 +58,23 @@ Known gaps: no systematic C99 conformance suite; unisacc test import in progress
 (`tests/unisacc-import.tsv`); oracle not yet run on linux-arm64/macos cells; no long-run, thread
 or performance tests.
 
+### Test-suite targets (see `plans/test-strategy.md`)
+
+| Layer | What it proves | Today | Target |
+|---|---|---|---|
+| Differential oracle vs cc | behaviour equals cc on defined C | 146 cases | 400 by v0.5.108 (unisacc imports, every fixed bug) |
+| Syntax matrix (generated families) | construct x context x target | 111 per target | 300 per target by v0.5.108 |
+| Feature map (P4) | which C99/CX parts are proven where | ch.6 48 rows | ch.6 and ch.7 complete, 0 rows without tests |
+| Third-party suites | independent tests | TCC 137 (104 same) | TCC same rising each release; add one more C suite (e.g. c-testsuite) |
+| Conform (libc/syscalls/errno/signals) | runtime library per OS | 49 | every std API row (P4 S5) has a conform case |
+| Generated programs (fuzz) | finds bugs nobody wrote a test for | none | `tools/gen-cprog.cx`: random well-defined C programs (no UB by construction), compared vs cc on six targets; every finding becomes a matrix family |
+| Metamorphic | consistency inside cx | none | same program via `-run`, `build`, `--via-tape` (P5), and per target must agree |
+| Real users (sandboxed) | what production relies on | 28 | all agy2 and moltbaby programs compile; offline self-tests run; empty HOME, no network |
+| Shadow before switch | production behaviour | per release | every agy2 upgrade gated by byte-identical shadow cycles |
+| Self-host and bootstrap | compiler identity | g2==g3, C bootstrap, 6-target cross gen | unchanged |
+| Mutation | the tests can fail | 6 mutants | 30 mutants spread over parser, typing, codegen, ABI, libc; all killed |
+| Performance | no speed regressions | none | `bench/` timed every release; a slowdown over 5 percent blocks unless justified |
+
 ## 5. Status (update in place)
 
 - Latest public: v0.5.101 (all 6 native cells green). agy2 production runs on it.
@@ -70,5 +90,6 @@ or performance tests.
 | P2 | subcommand CLI `cx run/build/check/test/help/version` | design done, v0.5.103 |
 | P3 | workspace `cx.toml` + `cx.lock`, single-file scripts resolve std and cached cx-pkgs | design next |
 | P4 | `spec/` clauses as checkable fact tables; std API spec (`api.tsv`) complete; conform cases map to clause ids | design after P2 |
-| P5 | shared front end + one IR; x86_64/arm64 become emitters only | after P2/P3 |
-| P6 | nn arm and speed: baseline `cx run` cold/warm vs bun/python, shared tests across arms | needs owner priority |
+| P5 | one IR on tape for both arms, phases T0-T5, see plans/p5-tape-ir-design.md | after P2/P3 |
+| P6 | nn arm rejoins via tape cross-check (T1/T4), then speed vs bun/python on bench/ | needs owner priority |
+| P7 | Rust-grade safety and beyond (annotations/checked subsets, static proof + runtime fallback, see plans/p7-safety-design.md) | design done, v0.5.104 |

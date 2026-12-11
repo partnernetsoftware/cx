@@ -20,6 +20,11 @@
    (bytes to fd 1 or 2).  Inspection: -cx-interface M.cx prints the CXIF, -cx-plan prints the units as TSV:
    index, compile path, forced includes. */
 #include "../include/unisa_sha256.h"
+#include <errno.h>
+#include <fcntl.h>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 int cxm_rd(char *path, char *buf, int cap);
 int cxm_wr(char *path, char *buf, int n);
 int cxm_say(int fd, char *s, int n);
@@ -462,6 +467,239 @@ int cxm_deps_same(char *a, char *b) {
 int cxm_rootbad(int u, int line, char *file, char *why) {
     cxm_start(u, line); cxm_m(file); cxm_m(": "); cxm_m(why); cxm_fail(); return 0 - 1;
 }
+int cxm_rootbad_line(int u, int line, char *file, int fline, char *why) {
+    char lbuf[32]; int k = 0; int t = fline; char rev[32]; int r = 0;
+    if (t <= 0) rev[r++] = '0';
+    else { while (t > 0 && r < 30) { rev[r++] = '0' + (t % 10); t = t / 10; } }
+    while (r > 0) lbuf[k++] = rev[--r];
+    lbuf[k] = 0;
+    cxm_start(u, line); cxm_m(file); cxm_m(":"); cxm_m(lbuf); cxm_m(": "); cxm_m(why); cxm_fail();
+    return 0 - 1;
+}
+int cxm_is_std_prefix(char *p, int n) {
+    return (n == 3 && p[0] == 's' && p[1] == 't' && p[2] == 'd') ||
+           (n > 4 && p[0] == 's' && p[1] == 't' && p[2] == 'd' && p[3] == '.');
+}
+int cxm_valid_reldir(char *s, int b, int e) {
+    int k; int p;
+    if (b >= e || s[b] == '/' || s[e - 1] == '/') return 0;
+    k = b;
+    while (k < e) {
+        p = k;
+        while (p < e && s[p] != '/') {
+            if (s[p] == '\t' || (s[p] & 255) < 32) return 0;
+            p = p + 1;
+        }
+        if (p == k || (p - k == 1 && s[k] == '.') || (p - k == 2 && s[k] == '.' && s[k + 1] == '.')) return 0;
+        k = p + 1;
+    }
+    return 1;
+}
+int cxm_is_symlink(char *path) {
+#if !defined(_WIN32)
+    int nofollow =
+#if defined(__APPLE__)
+        0x0100;
+#else
+        0x20000;
+#endif
+    int fd = open(path, nofollow, 0);
+    if (fd >= 0) { close(fd); return 0; }
+    if (errno == 40 || errno == 62) return 1;
+#endif
+    return 0;
+}
+int cxm_is_hex64(char *s, int n) {
+    int i;
+    if (n != 64) return 0;
+    for (i = 0; i < 64; i++) {
+        char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return 0;
+    }
+    return 1;
+}
+int cxm_toml_root(int u, int line, char *w, int n, char *dir, int dl, int len, char *file, char *out) {
+    char cand[CXM_PATHW]; char lockfile[CXM_PATHW]; char pkg[CXM_PATHW];
+    char *s = cxm_cmp; int i = 0; int fline = 0; int sec = 0;
+    int bl = 0 - 1; int bdb = 0; int bde = 0; int k; int p;
+    char best_dir[CXM_PATHW]; best_dir[0] = 0;
+    while (i < len) {
+        int ls = i; int le; fline = fline + 1;
+        while (i < len && s[i] != '\n') i = i + 1;
+        le = i; if (i < len) i = i + 1;
+        if (le > ls && s[le - 1] == '\r') le = le - 1;
+        p = ls; while (p < le && (s[p] == ' ' || s[p] == '\t')) p = p + 1;
+        if (p >= le || s[p] == '#') continue;
+        if (s[p] == '[') {
+            int sb = p + 1; int se = sb;
+            while (se < le && s[se] != ']') se = se + 1;
+            if (se >= le) return cxm_rootbad_line(u, line, file, fline, "unclosed section header");
+            k = se + 1; while (k < le && (s[k] == ' ' || s[k] == '\t')) k = k + 1;
+            if (k < le && s[k] != '#') return cxm_rootbad_line(u, line, file, fline, "trailing tokens after section header");
+            if (se - sb == 7 && cxm_eqn(s + sb, 7, "package")) sec = 1;
+            else if (se - sb == 8 && cxm_eqn(s + sb, 8, "registry")) sec = 2;
+            else if (se - sb == 12 && cxm_eqn(s + sb, 12, "dependencies")) sec = 3;
+            else if (se - sb == 5 && cxm_eqn(s + sb, 5, "paths")) sec = 4;
+            else return cxm_rootbad_line(u, line, file, fline, "unknown section");
+            continue;
+        }
+        if (sec == 0) return cxm_rootbad_line(u, line, file, fline, "key outside section");
+        int kb; int ke;
+        if (s[p] == '"') {
+            kb = p + 1; ke = kb;
+            while (ke < le && s[ke] != '"') ke = ke + 1;
+            if (ke >= le) return cxm_rootbad_line(u, line, file, fline, "unclosed quoted key");
+            p = ke + 1;
+        } else {
+            kb = p; ke = kb;
+            while (ke < le && s[ke] != '=' && s[ke] != ' ' && s[ke] != '\t') ke = ke + 1;
+            p = ke;
+        }
+        if (ke <= kb) return cxm_rootbad_line(u, line, file, fline, "empty key");
+        while (p < le && (s[p] == ' ' || s[p] == '\t')) p = p + 1;
+        if (p >= le || s[p] != '=') return cxm_rootbad_line(u, line, file, fline, "expected '='");
+        p = p + 1; while (p < le && (s[p] == ' ' || s[p] == '\t')) p = p + 1;
+        if (p >= le || s[p] != '"') return cxm_rootbad_line(u, line, file, fline, "expected quoted string value");
+        int vb = p + 1; int ve = vb;
+        while (ve < le && s[ve] != '"') ve = ve + 1;
+        if (ve >= le) return cxm_rootbad_line(u, line, file, fline, "unclosed string value");
+        k = ve + 1; while (k < le && (s[k] == ' ' || s[k] == '\t')) k = k + 1;
+        if (k < le && s[k] != '#') return cxm_rootbad_line(u, line, file, fline, "trailing tokens after value");
+        if (sec == 1) {
+            if (!((ke - kb == 4 && cxm_eqn(s + kb, 4, "name")) ||
+                  (ke - kb == 7 && cxm_eqn(s + kb, 7, "version")) ||
+                  (ke - kb == 6 && cxm_eqn(s + kb, 6, "min_cx"))))
+                return cxm_rootbad_line(u, line, file, fline, "unknown key in [package]");
+        } else if (sec == 2) {
+            if (!((ke - kb == 4 && cxm_eqn(s + kb, 4, "repo")) ||
+                  (ke - kb == 6 && cxm_eqn(s + kb, 6, "commit"))))
+                return cxm_rootbad_line(u, line, file, fline, "unknown key in [registry]");
+        } else if (sec == 3) {
+            if (!cxm_goodname(s + kb, ke - kb)) return cxm_rootbad_line(u, line, file, fline, "bad dependency module name");
+            if (cxm_is_std_prefix(s + kb, ke - kb)) return cxm_rootbad_line(u, line, file, fline, "std.* cannot be shadowed in [dependencies]");
+        } else if (sec == 4) {
+            if (!cxm_goodname(s + kb, ke - kb)) return cxm_rootbad_line(u, line, file, fline, "bad [paths] prefix");
+            if (cxm_is_std_prefix(s + kb, ke - kb)) return cxm_rootbad_line(u, line, file, fline, "std.* cannot be shadowed in [paths]");
+            if (!cxm_valid_reldir(s, vb, ve)) return cxm_rootbad_line(u, line, file, fline, "bad [paths] directory");
+            if (ke - kb == n || (ke - kb < n && w[ke - kb] == '.')) {
+                k = 0; while (k < ke - kb && w[k] == s[kb + k]) k = k + 1;
+                if (k == ke - kb) {
+                    if (k == bl) return cxm_rootbad_line(u, line, file, fline, "duplicate [paths] prefix");
+                    if (k > bl) {
+                        bl = k; bdb = vb; bde = ve;
+                        if (ve - vb < CXM_PATHW) {
+                            int ci; for (ci = 0; ci < ve - vb; ci++) best_dir[ci] = s[vb + ci];
+                            best_dir[ve - vb] = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    /* Validate cx.lock if present in the same project root and allow module lookup from it. */
+    int lock_matched = 0; int lock_fline = 0; char lock_path[CXM_PATHW]; char lock_sha[65];
+    lock_path[0] = 0; lock_sha[0] = 0;
+    if (dl + 8 < CXM_PATHW) {
+        int lr;
+        for (k = 0; k < dl; k++) lockfile[k] = dir[k];
+        cxm_cpy(lockfile + dl, "cx.lock", CXM_PATHW - dl);
+        lr = cxm_rd(lockfile, cxm_cmp, CXM_IFMAX);
+        if (lr == 0 - 2) return cxm_rootbad(u, line, lockfile, "too large");
+        if (lr < 0 && lr != 0 - 1) return cxm_rootbad(u, line, lockfile, "read error");
+        if (lr >= 0) {
+            if (lr < 8 || !cxm_eqn(s, 8, "CXLOCK1\n")) return cxm_rootbad_line(u, line, lockfile, 1, "first line is not CXLOCK1");
+            i = 8; fline = 1;
+            while (i < lr) {
+                int ls = i; int le; fline = fline + 1;
+                while (i < lr && s[i] != '\n') i = i + 1;
+                le = i; if (i < lr) i = i + 1; else return cxm_rootbad_line(u, line, lockfile, fline, "last row has no newline");
+                if (le == ls || s[ls] == '#') continue;
+                if (le - ls > 9 && cxm_eqn(s + ls, 9, "registry\t")) continue;
+                if (le - ls > 7 && cxm_eqn(s + ls, 7, "module\t")) {
+                    int mb = ls + 7; int me = mb;
+                    while (me < le && s[me] != '\t') me = me + 1;
+                    int pb = me + 1; int pe = pb;
+                    while (pe < le && s[pe] != '\t') pe = pe + 1;
+                    int sb = pe + 1; int se = le;
+                    if (me >= le || pe >= le || pb >= pe || !cxm_goodname(s + mb, me - mb) || !cxm_valid_reldir(s, pb, pe))
+                        return cxm_rootbad_line(u, line, lockfile, fline, "malformed module row");
+                    if (!cxm_is_hex64(s + sb, se - sb))
+                        return cxm_rootbad_line(u, line, lockfile, fline, "bad sha256 in module row");
+                    if (me - mb == n && pe - pb < CXM_PATHW) {
+                        int ci = 0;
+                        while (ci < n && s[mb + ci] == w[ci]) ci = ci + 1;
+                        if (ci == n) {
+                            for (ci = 0; ci < pe - pb; ci++) lock_path[ci] = s[pb + ci];
+                            lock_path[pe - pb] = 0;
+                            for (ci = 0; ci < 64; ci++) lock_sha[ci] = s[sb + ci];
+                            lock_sha[64] = 0;
+                            lock_fline = fline;
+                            lock_matched = 1;
+                        }
+                    }
+                    continue;
+                }
+                return cxm_rootbad_line(u, line, lockfile, fline, "unknown cx.lock row");
+            }
+        }
+    }
+    if (cxm_is_std_prefix(w, n)) {
+        char *root = getenv("CX_PKGS");
+        int default_path = !root || !*root;
+        if (default_path) { root = getenv("HOME"); if (!root || !*root) root = getenv("USERPROFILE"); }
+        if (!root || !*root) return cxm_rootbad(u, line, file, "set CX_PKGS or HOME");
+        int rdl = cxm_len(root);
+        if (rdl + 16 + n + 4 >= CXM_PATHW) return cxm_rootbad(u, line, file, "std path too long");
+        for (k = 0; k < rdl; k++) pkg[k] = root[k] == '\\' ? '/' : root[k];
+        if (pkg[rdl - 1] != '/') pkg[rdl++] = '/';
+        if (default_path) { cxm_cpy(pkg + rdl, "repos/cx-pkgs/", CXM_PATHW - rdl); rdl += 14; }
+        p = 0; for (k = 0; k < rdl; k++) cand[p++] = pkg[k];
+        for (k = 0; k < n; k++) cand[p++] = w[k] == '.' ? '/' : w[k];
+        cand[p++] = '.'; cand[p++] = 'c'; cand[p++] = 'x'; cand[p] = 0;
+        if (cxm_norm(cand, out)) return cxm_rootbad(u, line, file, "module path too long");
+        return 0;
+    }
+    if (bl >= 0) {
+        int bdl = bde - bdb;
+        if (dl + bdl + 1 + (n - bl) + 4 >= CXM_PATHW) return cxm_rootbad(u, line, file, "module path too long");
+        p = 0; for (k = 0; k < dl; k++) cand[p++] = dir[k];
+        for (k = 0; k < bdl; k++) cand[p++] = best_dir[k];
+        cand[p] = 0;
+        if (cxm_is_symlink(cand)) return cxm_rootbad(u, line, file, "symlinked [paths] directory refused");
+        for (k = bl; k < n; k++) cand[p++] = w[k] == '.' ? '/' : w[k];
+        cand[p++] = '.'; cand[p++] = 'c'; cand[p++] = 'x'; cand[p] = 0;
+        if (cxm_is_symlink(cand)) return cxm_rootbad(u, line, file, "symlinked module file refused");
+        if (cxm_norm(cand, out)) return cxm_rootbad(u, line, file, "module path too long");
+        return 0;
+    }
+    if (lock_matched) {
+        char *root = getenv("CX_PKGS");
+        int default_path = !root || !*root;
+        if (default_path) { root = getenv("HOME"); if (!root || !*root) root = getenv("USERPROFILE"); }
+        if (!root || !*root) return cxm_rootbad(u, line, lockfile, "set CX_PKGS or HOME");
+        int rdl = cxm_len(root); int lpl = cxm_len(lock_path);
+        if (rdl + 16 + lpl + 4 >= CXM_PATHW) return cxm_rootbad(u, line, lockfile, "module path too long");
+        for (k = 0; k < rdl; k++) pkg[k] = root[k] == '\\' ? '/' : root[k];
+        if (pkg[rdl - 1] != '/') pkg[rdl++] = '/';
+        if (default_path) { cxm_cpy(pkg + rdl, "repos/cx-pkgs/", CXM_PATHW - rdl); rdl += 14; }
+        p = 0; for (k = 0; k < rdl; k++) cand[p++] = pkg[k];
+        for (k = 0; k < lpl; k++) cand[p++] = lock_path[k];
+        cand[p++] = '.'; cand[p++] = 'c'; cand[p++] = 'x'; cand[p] = 0;
+        if (cxm_norm(cand, out)) return cxm_rootbad(u, line, lockfile, "module path too long");
+        if (cxm_is_symlink(out)) return cxm_rootbad_line(u, line, lockfile, lock_fline, "symlinked locked module refused");
+        {
+            int fr = cxm_rd(out, cxm_cmp, CXM_IFMAX);
+            char got_sha[65];
+            if (fr == 0 - 1) return cxm_rootbad_line(u, line, lockfile, lock_fline, "missing locked module in offline cache; run cx pkg fetch");
+            if (fr < 0) return cxm_rootbad_line(u, line, lockfile, lock_fline, "cannot read locked module");
+            unisa_sha256_hex(cxm_cmp, (size_t)fr, got_sha);
+            if (!cxm_eqn(got_sha, 64, lock_sha))
+                return cxm_rootbad_line(u, line, lockfile, lock_fline, "sha256 mismatch for locked module");
+        }
+        return 0;
+    }
+    return 1;
+}
 int cxm_rootrow(int u, int line, char *w, int n, char *dir, int dl, int len, char *file, char *out) {
     char cand[CXM_PATHW]; char *s; int i; int ls; int le; int pb; int pe; int db; int k; int p;
     char pkg[CXM_PATHW]; int bl; int bdb; int bde; int external;
@@ -529,6 +767,11 @@ int cxm_rootfind(int u, int line, char *w, int n, char *out) {
     while (depth < 64) {                                   /* a relative unit path walks up with "../" */
         if (dl + 11 >= CXM_PATHW) return 1;
         k = 0; while (k < dl) { file[k] = dir[k]; k = k + 1; }
+        cxm_cpy(file + dl, "cx.toml", CXM_PATHW - dl);
+        r = cxm_rd(file, cxm_cmp, CXM_IFMAX);
+        if (r >= 0) return cxm_toml_root(u, line, w, n, dir, dl, r, file, out);
+        if (r == 0 - 2) return cxm_rootbad(u, line, file, "too large");
+        if (r != 0 - 1) return cxm_rootbad(u, line, file, "read error");
         cxm_cpy(file + dl, "cxroot.tsv", CXM_PATHW - dl);
         r = cxm_rd(file, cxm_cmp, CXM_IFMAX);
         if (r >= 0) return cxm_rootrow(u, line, w, n, dir, dl, r, file, out);

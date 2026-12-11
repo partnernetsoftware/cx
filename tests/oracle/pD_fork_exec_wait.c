@@ -1,3 +1,4 @@
+// covers: CX-S-3
 #include <stdio.h>
 #include <unistd.h>
 #include <sys/wait.h>

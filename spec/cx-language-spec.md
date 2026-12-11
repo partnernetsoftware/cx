@@ -6,11 +6,11 @@ Source: `prd_cx_spec.md` from unisacc commit `f764afc4de3d583e5e7470e4aba8d2d6dc
 
 ## CX-L: Language and execution
 
-### CX-L-1: Source language
+### CX-L-1 Source language
 
 A `.cx` unit uses C99 function bodies with a limited set of compiler extensions. The module facilities are pragma directives, not new expression syntax. The compiler also supports selected later C constructs; do not infer complete C11 support or all of POSIX from acceptance of one construct. An unsupported construct must not silently compile to a different operation. ISO C oracle cases use a system C compiler as the reference for defined behavior; undefined or unspecified cases do not establish a portable result.
 
-### CX-L-2: Mode and arguments
+### CX-L-2 Mode and arguments
 
 ```text
 cx -run FILE.cx -- ARG1 ARG2
@@ -24,13 +24,13 @@ The legacy invocation uses `--` to separate compiler arguments from program argu
 
 A run cache may key compilation on source, dependencies and compiler options, but must not include arguments used only at program execution. The frozen implementation cut the key at `--`; its roughly 7 ms warm and 4.5 s cold figures are historical measurements, not a cx performance guarantee.
 
-### CX-L-3: Target and data model
+### CX-L-3 Target and data model
 
 The cx data model is LP64 on Linux, macOS and Windows, for x86_64 and arm64: `int` is 32-bit, `long` and pointers are 64-bit. In particular, the Win64 host C compiler's LLP64 layout is not a reference for those widths. Separate language data model from the host calling convention and platform ABI. Verify platform behavior on the corresponding native runner; cross-emission and executable-format inspection are separate checks.
 
 ## CX-M: Modules, interfaces and roots
 
-### CX-M-1: Declaration and visibility
+### CX-M-1 Declaration and visibility
 
 ```c
 #pragma cx module NAME
@@ -44,9 +44,9 @@ The cx data model is LP64 on Linux, macOS and Windows, for x86_64 and arm64: `in
 
 Use the `cx` spelling. Historical `unisa` pragmas are compatibility syntax, not the style for new source. The frozen example for a symbol alias used `text.text::tx_len as slen`; the source tested it on Linux only. Import by symbol when a whole-module dependency is not required.
 
-### CX-M-2: Resolution and root format
+### CX-M-2 Resolution and root format
 
-For a dotted name, try its hierarchical path beside the consuming unit, then use the nearest ancestor `cxroot.tsv`. That root alone decides; an uncovered name does not search through more distant roots. Its first line is `CXROOT1`. Subsequent rows are `R<TAB>PREFIX<TAB>DIR`, comments starting with `#`, or empty lines. Use the longest matching prefix on a dot boundary, converting the remaining name segments to a path ending in `.cx`. For an exact alias, the mapped path identifies the file stem. Directories are relative to the root file, with no absolute path, trailing slash, empty segment, `.` or `..`. A malformed row or duplicate applicable prefix is an error, not a skipped line. This is the historical CX-U-7 contract; the resolver is in [`src/cxmod.c`](../src/cxmod.c).
+For a dotted name, try its hierarchical path beside the consuming unit, then use the nearest ancestor `cxroot.tsv`. That root alone decides; an uncovered name does not search through more distant roots. Its first line is `CXROOT1`. Subsequent rows are `R<TAB>PREFIX<TAB>DIR`, `P<TAB>PREFIX<TAB>DIR`, comments starting with `#`, or empty lines. An `R` directory is relative to the root file; a `P` directory is relative to `CX_PKGS`, which defaults to `$HOME/repos/cx-pkgs` when unset or empty. In both forms, use the longest matching prefix on a dot boundary and convert the remaining segments to a path ending in `.cx`. For an exact alias, the mapped path identifies the file stem. The directory may not have an absolute path, trailing slash, empty segment, `.` or `..`. A malformed row or duplicate applicable prefix is an error, not a skipped line. This is the historical CX-U-7 contract; the resolver is in [`src/cxmod.c`](../src/cxmod.c).
 
 A script outside a mapped tree needs its own root and a materialized dependency layout. For example, with `deps/sys/fs.cx` and `deps/text/text.cx` placed under the script directory:
 
@@ -56,41 +56,41 @@ R	sys	deps/sys
 R	text	deps/text
 ```
 
-Look up actual prefixes in the repository's [`cxroot.tsv`](../cxroot.tsv). Its layout reflects migration, not a stable install location. Do not embed a personal checkout location into a published root; dependency selection and distribution are P3 concerns.
+See the repository's [`cxroot.tsv`](../cxroot.tsv) for actual prefixes. Do not embed a personal checkout location into a published root. Dependency selection and distribution move to `cx.toml` under P3; the root format above describes the current resolver.
 
-### CX-M-3: Host docking and layering
+### CX-M-3 Host docking and layering
 
 `dock` marks a host-interop boundary, not a runtime service or blanket permission to call libc. New portable `.cx` library code uses modules and the driver's implicit prelude instead of handwritten `#include`; ordinary C and explicitly designated docking code are separate cases. The historical architecture places host ABI, libc, system calls and platform distinctions in a low-level layer. Higher layers are mechanisms, compiler/driver, and tools/applications. Depend downward; extensions use public library contracts, not compiler internals. Keep new platform choices out of ordinary product modules. See [repository rules](../AGENTS.md) for how cx applies these boundaries, and `cx-pkgs` for ownership of library sources. A file's physical location alone does not establish whether it belongs to the product build closure. Diagnostic `printf`/`fprintf` in a host tool is not a portable library dependency.
 
 The planner accepts bare `dock` as a declaration; parser acceptance of a qualified `dock include` or `dock libc` does not prove a permission is enforced for every unit and target. P4 needs negative tests at those boundaries.
 
-### CX-M-4: Imports, exports and extensions
+### CX-M-4 Imports, exports and extensions
 
 A symbol import must identify an exported function, not `*`. The frozen refusal contracts distinguish malformed symbols, a missing export, and an undeclared call after a selective import. Do not substitute a generic compile failure for those negative tests. Unknown or malformed pragmas must be diagnosed. The frozen document's newer observations supersede its older summary: plain `export NAME` was accepted, but publication of every intended symbol and rejection of every invalid export were not fully qualified there. Check current planner behavior independently rather than using the frozen release number as evidence.
 
 Treat `export use MOD[::symbol]`, re-export aliases and `use PREFIX.*` as separate features requiring explicit conformance. The historical proposals included distinct refusals for an empty wildcard, re-exporting from outside a module or from the same module, and cycles. Invalid combinations such as `NAME::*` and `PREFIX.*::symbol` must not become accepted as a side effect of implementing another form. Replace old feature-refusal tests with positive and negative semantic tests when a form is intentionally implemented.
 
-### CX-M-5: Derived interfaces and reproducibility
+### CX-M-5 Derived interfaces and reproducibility
 
 Use CXIF to inspect what the consumer sees. Derive interface declarations from the owning module; do not maintain another private declaration list by hand. Changes to compiler and host-bootstrap paths need the same planner semantics, including exact refusal cases. Check generated projections by regeneration and comparison where applicable; separately compare real executions of shared fixtures. The old three-source planner comparison was a historical migration mechanism, not a current command or proof that these paths are identical.
 
 ## CX-S: Safety and API contracts
 
-### CX-S-1: Ownership and lifetime
+### CX-S-1 Ownership and lifetime
 
 This is C with checked interfaces, not a compiler-wide borrow checker or a proof of memory safety. Runtime handle checks and any implemented static refusal must be tested separately from proposed ownership effects (`returns_owner`, `consumes`, `borrows_*`, `region`). Expose functions, bounded caller buffers or opaque handles. Specify who closes each handle, whether a borrowed descriptor remains open, who owns a result on failure, and whether a handle can be reused after close. Avoid half-open resources on failed construction and release acquired resources on every path.
 
 For the historical stream API, wrapping an fd borrowed it; creating a pipe pair owned both fds. Closed handles were rejected; slot generations were tested for 4,096 reallocations, not for wraparound. Operations mutating a running pipeline from one of its own stages were refused. The old `xs_item_set` could free caller data even on invalid input: treating failure as retention could double free. Do not use the historical behavior as a current contract without checking the pinned implementation.
 
-### CX-S-2: Bounds and errors
+### CX-S-2 Bounds and errors
 
-Use sized writes, validate lengths before pointer arithmetic, and check the result before publication. The signed `-errno` convention applies where an interface specifies it; a libc-style `-1` plus `errno` is a different contract. In a return-code API do not reconstruct an error from a stale global `errno`. For existence checks only `ENOENT` establishes absence; an inaccessible path or a component that is not a directory needs its own diagnosis. With `snprintf`-style functions, the count is the size that would have been written, excluding NUL. Check a negative return first; when destination capacity is positive and the count exceeds the remaining payload space, clamp the cursor to the final valid NUL slot, never advance by the unclamped count. Require verified capacity before issuing even a diagnostic write.
+Use sized writes, validate lengths before pointer arithmetic, and check the result before publication. New std APIs that report integer failure use `-1` and set `errno`. A legacy interface documented as returning `-errno` keeps that contract; do not read a stale global `errno` to reconstruct its error. For existence checks only `ENOENT` establishes absence; an inaccessible path or a component that is not a directory needs its own diagnosis. With `snprintf`-style functions, the count is the size that would have been written, excluding NUL. Check a negative return first; when destination capacity is positive and the count exceeds the remaining payload space, clamp the cursor to the final valid NUL slot, never advance by the unclamped count. Require verified capacity before issuing even a diagnostic write.
 
-### CX-S-3: Processes, time and I/O
+### CX-S-3 Processes, time and I/O
 
 Pass an argument vector, not an interpolated command string. A shell, when deliberately invoked, must be explicit and must not interpret untrusted data as code. Use a monotonic clock for elapsed time and deadlines and wall-clock timestamps for persistence and interchange; do not compare monotonic values from unrelated clock domains. Bound both the number of retries and their shared deadline. Capture stdout and stderr separately when their contracts differ. A timeout is not proof that a child or its descendants are gone; confirm termination before reusing shared state. Historical process wrappers normalized timeouts to 124 and signals to `128 + signal`; confirm the exact wrapper contract before relying on either.
 
-### CX-S-4: Standard library quick reference
+### CX-S-4 Standard library quick reference
 
 The module names below identify the API families described in the frozen source. For exact declarations, ownership, bounds, and per-target support inspect [`std.lock.tsv`](../std.lock.tsv), the active module map and the pinned `cx-pkgs` source. Some names have moved or may not be available in a particular root; source presence and compilation are not behavior receipts. Prefer std first, then an extension, without importing compiler internals into applications.
 
@@ -106,7 +106,7 @@ The module names below identify the API families described in the frozen source.
 
 Start a helper with a bounded file read, line iteration or argv-based child launch; use a generated table for enumerated facts and an atomic write for publication. The frozen guide did not establish portable regex, generic containers, threading or an asynchronous event loop, nor did it establish high-level HTTP/TLS merely because socket and crypto primitives existed. Its other API gaps (serialization, timezones, locale, floating point formatting, decompression) must be rechecked against the current compiler and packages; an old absence is not a current refusal. Record a minimal reproduction and a named target for missing capabilities, rather than replacing a bounded helper with an opaque shell pipeline or claiming unsupported behavior.
 
-### CX-S-5: Worked example patterns (non-normative)
+### CX-S-5 Worked example patterns (non-normative)
 
 (1) **Sum a named TSV column.** Read the input through `sy_read_file` under a 1 MiB cap; take the named column from the header; skip only the documented comment and empty rows. For each data row, validate the field count and use `tx_to_i64` with base 10. Check accumulation for overflow and release the buffer. With values `3`, `4`, `5` and one comment the frozen fixture printed `rows=3 sum=12`. A nonexistent column and an invalid numeric field are errors, not zero-valued rows.
 
@@ -114,6 +114,6 @@ Start a helper with a bounded file read, line iteration or argv-based child laun
 
 (3) **Run with a deadline and print a digest.** Import `sys.proc`, `sys.time`, `sys.sha`; initialize a `sy_spawn_t` with `sy_spawn_init`, use program argv and a process group, set `deadline_ms`, and call `sy_proc_run`. Inspect both launch status and `sy_exit_code`. Independently verify `sy_sha256_hex("abc", 3, hex)` begins `ba7816bf8f01cfea`. The frozen Linux probe with a 300 ms deadline on a long-running process printed `timed_out=1 code=124`; a child exiting 7 under a 3,000 ms deadline printed `timed_out=0 code=7`. Use the current process implementation and check cleanup separately when rerunning the example.
 
-### CX-S-6: Conformance and stability
+### CX-S-6 Conformance and stability
 
 API inventory entries should distinguish exported, proposed and aliased names, compatibility policy, and implemented, named refusal or unverified behavior for every target. A proposed API is not callable and an alias is not a second independent guarantee. Regenerate interface and API views after an effective surface change. Pin package provenance rather than editing a generated or vendored copy. A tool, test or source change must leave assertions and deadlines at least as strong; compile-only evidence, a named refusal and executed behavior are distinct. Do not carry frozen counts or stability labels forward as current facts. For execution and release procedure use the [process guides](../plans/process/).

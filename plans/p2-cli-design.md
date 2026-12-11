@@ -1,5 +1,7 @@
 # cx P2 design: subcommand CLI (`cx run|build|test|check|fmt|pkg|help|version`)
 
+North Star dimensions: D10/D11 (developer experience, agent friendliness).
+
 Status: design, owner cc (direction), executor agy-pm team. Input: docs/BLUEPRINT.md section 3,
 inventory /home/devali/.cache/cx-review/p2-p4-blueprint-inventory.md (base d1136cac7b23).
 Target version: v0.5.103 (slices S1-S3), v0.5.104 (S4-S6). Not blocked by agy2 production switch.

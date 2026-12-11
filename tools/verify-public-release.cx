@@ -1,0 +1,272 @@
+/* Run from a cx source root: cx tools/verify-public-release.cx --
+ *   --bin PATH [--tag vX.Y.Z] [--sha256 HEX] [--bbt-cmd-dir DIR/cmd]
+ *   --download --tag vX.Y.Z [--sha256 HEX] [--bbt-cmd-dir DIR/cmd]
+ * Offline mode uses the current tree and VERSION. Download mode uses the
+ * public asset and tagged source archive, without a GitHub credential.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include "cx-pkgs-lock.cx"
+
+static int refuse(const char *stage, const char *detail) {
+    fprintf(stderr, "PUBLIC_RELEASE REFUSE stage=%s detail=%s\n", stage, detail);
+    return 2;
+}
+
+static int version_id(const char *s) {
+    for (int part = 0; part < 3; part++) {
+        if (*s < '0' || *s > '9') return 0;
+        do { s++; } while (*s >= '0' && *s <= '9');
+        if (part < 2 && *s++ != '.') return 0;
+    }
+    return !*s;
+}
+
+static int digest(const char *s) {
+    if (strlen(s) != 64) return 0;
+    for (; *s; s++) if (!((*s >= '0' && *s <= '9') || (*s >= 'a' && *s <= 'f'))) return 0;
+    return 1;
+}
+
+static int path(char *dst, size_t cap, const char *dir, const char *name) {
+    int n = snprintf(dst, cap, "%s/%s", dir, name);
+    return n >= 0 && (size_t)n < cap;
+}
+
+/* The logic-arm capture helper in older cx builds ignores its timeout. */
+static int capture(char **argv, int seconds, char **out, size_t *n) {
+    int argc = 0;
+    while (argv[argc]) argc++;
+    char limit[16];
+    snprintf(limit, sizeof limit, "%ds", seconds);
+    char **bounded = malloc((argc + 4) * sizeof *bounded);
+    if (!bounded) return 125;
+    bounded[0] = "timeout";
+    bounded[1] = "--kill-after=1s";
+    bounded[2] = limit;
+    for (int i = 0; i <= argc; i++) bounded[i + 3] = argv[i];
+    int rc = cx_runv_timeout(bounded, seconds + 2, out, n);
+    free(bounded);
+    return rc;
+}
+
+static int run(char **argv, int seconds, const char *stage) {
+    char *out = 0;
+    size_t n = 0;
+    int rc = capture(argv, seconds, &out, &n);
+    if (n) fwrite(out, 1, n, rc ? stderr : stdout);
+    free(out);
+    if (!rc) return 0;
+    fprintf(stderr, "PUBLIC_RELEASE REFUSE stage=%s rc=%d\n", stage, rc);
+    return 2;
+}
+
+static int field_zero(const char *line, const char *key) {
+    const char *p = strstr(line, key);
+    if (!p) return 0;
+    p += strlen(key);
+    return p[0] == '0' && (p[1] == ' ' || !p[1]);
+}
+
+static int gate(char **argv, int seconds, const char *name, const char *prefix) {
+    char *out = 0;
+    size_t n = 0;
+    int rc = capture(argv, seconds, &out, &n);
+    int found = 0, clean = 0, parity = 0, accounted = 0, cases = 0;
+    const char *parity_prefix = !strcmp(name, "diff-oracle") ? "DIFF_ORACLE_PARITY accounted=" :
+                               !strcmp(name, "real-corpus") ? "REAL_CORPUS_PARITY accounted=" :
+                               "UNISACC_B2_PARITY accounted=";
+    char *p = out;
+    size_t len = strlen(prefix);
+    while (p && *p) {
+        char *end = strchr(p, '\n');
+        size_t parity_len = strlen(parity_prefix);
+        if (end && !strncmp(p, parity_prefix, parity_len)) {
+            *end = 0;
+            const char *fields = p + parity_len;
+            int a = 0, b = 0;
+            const char *fmt = !strcmp(name, "real-corpus") ? "%d expected=%d" : "%d dir_files=%d";
+            if (sscanf(fields, fmt, &a, &b) == 2 && a > 0 && a == b) {
+                accounted = a;
+                parity++;
+                puts(p);
+            }
+            *end = '\n';
+        }
+        if (!strncmp(p, prefix, len) && end) {
+            *end = 0;
+            const char *line = p;
+            puts(line);
+            found++;
+            if (!strcmp(name, "diff-oracle")) {
+                sscanf(line, "DIFF_ORACLE same=%d", &cases);
+                clean = field_zero(line, " diff=") && field_zero(line, " refused=") &&
+                        field_zero(line, " xfail=") && field_zero(line, " skipped=") && field_zero(line, " ref_error=");
+            } else if (!strcmp(name, "real-corpus")) {
+                sscanf(line, "REAL_CORPUS pass=%d", &cases);
+                clean = field_zero(line, " fail=") && field_zero(line, " xfail=") &&
+                        field_zero(line, " xpass=") && field_zero(line, " missing=");
+            } else {
+                sscanf(line, "UNISACC_B2 total=%d", &cases);
+                /* The Batch 2 runner enforces its own exact skip/negative/referr ledger. */
+                clean = field_zero(line, " refuse=") && field_zero(line, " diff=") && field_zero(line, " crash=");
+            }
+            *end = '\n';
+        }
+        p = end ? end + 1 : 0;
+    }
+    int good = !rc && found == 1 && clean && parity == 1 && cases == accounted;
+    if (!good && n) fwrite(out, 1, n, stderr);
+    free(out);
+    if (!good) return refuse(name, "failed command or inconsistent summary");
+    printf("PUBLIC_RELEASE_GATE %s PASS\n", name);
+    return 0;
+}
+
+static int fetch(const char *url, char *dst) {
+    char *av[] = {"/usr/bin/curl", "-q", "--fail", "--silent", "--show-error", "--location", "--max-time", "58",
+                  "--proto", "=https", "--proto-redir", "=https", "--output", dst, (char *)url, 0};
+    return run(av, 60, "download");
+}
+
+static int bbt(const char *dir, char *bin, const char *work, int elf) {
+    static const char *cmd[] = {"inspect.cx", "mnt_zgrid.cx", "shadow_trial.cx", "soak_hourly.cx",
+                                "tradfi_zgrid.cx", "watch_cron.cx", "watchdog.cx", "zgrid_trend_mg.cx", 0};
+    if (chdir(dir)) return refuse("bbt-dir", dir);
+    for (int i = 0; cmd[i]; i++) {
+        struct stat st;
+        char output[256];
+        if (lstat(cmd[i], &st) || !S_ISREG(st.st_mode)) return refuse("bbt-source", cmd[i]);
+        if (!path(output, sizeof output, work, cmd[i]) || strlen(output) < 3) return 2;
+        output[strlen(output) - 3] = 0;
+        char *av[] = {bin, "build", (char *)cmd[i], "-o", output, 0};
+        char *av_ape[] = {"sh", bin, "build", (char *)cmd[i], "-o", output, 0};
+        if (run(elf ? av : av_ape, 15, cmd[i])) return 2;
+        printf("PUBLIC_RELEASE_BBT %s COMPILED_ONLY\n", cmd[i]);
+    }
+    return 0;
+}
+
+static int verify(const char *asset, const char *tag, const char *expected, const char *cmd_dir,
+                  const char *work, const char *root, const char *home) {
+    char downloaded[256], bin[256], arch[256], src[256], corpus[256], b2[256], prev[4096], molt[4096], business[4096];
+    if (!path(downloaded, sizeof downloaded, work, "asset") || !path(arch, sizeof arch, work, "source.tar.gz") ||
+        !path(src, sizeof src, work, "source") || !path(corpus, sizeof corpus, work, "corpus") ||
+        !path(b2, sizeof b2, work, "b2") || !path(prev, sizeof prev, home, ".local/bin/cx-prev.com") ||
+        !path(molt, sizeof molt, home, "repos/moltbaby") ||
+        !path(business, sizeof business, molt, "products/bbt-zgrid")) return refuse("path", "too long");
+    if (!asset) {
+        char url[512];
+        if (!path(url, sizeof url, "https://github.com/partnernetsoftware/cx/releases/download", tag) ||
+            strlen(url) + sizeof "/cx.com" > sizeof url) return refuse("tag", tag);
+        memcpy(url + strlen(url), "/cx.com", sizeof "/cx.com");
+        if (fetch(url, downloaded)) return 2;
+    } else {
+        char *cp[] = {"cp", "--", (char *)asset, downloaded, 0};
+        if (run(cp, 12, "copy")) return 2;
+    }
+    FILE *f = fopen(downloaded, "rb");
+    unsigned char magic[4];
+    int size_ok = f && fread(magic, 1, sizeof magic, f) == sizeof magic;
+    if (f) fclose(f);
+    if (!size_ok) return refuse("asset", "short or unreadable");
+    int elf = magic[0] == 127 && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F';
+    if (!path(bin, sizeof bin, work, elf ? "cx-native" : "cx.com") || rename(downloaded, bin)) return refuse("asset", bin);
+    if (!asset && elf) return refuse("asset", "public cx.com must be APE");
+    char *text = 0;
+    size_t n = 0;
+    char *sha[] = {"sha256sum", bin, 0};
+    int rc = capture(sha, 8, &text, &n);
+    if (rc || n < 66 || text[64] != ' ') { free(text); return refuse("sha256", "could not hash asset"); }
+    text[64] = 0;
+    printf("PUBLIC_RELEASE_SHA256 %s\n", text);
+    int match = digest(text) && (!expected || !strcmp(text, expected));
+    free(text);
+    if (!match) return refuse("sha256", "digest mismatch");
+
+    if (chmod(bin, 0700)) return refuse("asset", "chmod");
+    if (!asset) {
+        char url[512];
+        if (!path(url, sizeof url, "https://codeload.github.com/partnernetsoftware/cx/tar.gz/refs/tags", tag)) return refuse("tag", tag);
+        if (fetch(url, arch) || mkdir(src, 0700)) return refuse("source", "download or mkdir");
+        char *tar[] = {"tar", "-xzf", arch, "--strip-components=1", "-C", src, 0};
+        if (run(tar, 20, "source-extract")) return 2;
+    }
+    const char *tree = asset ? root : src;
+    if (chdir(tree)) return refuse("source", tree);
+    char version[64], expected_banner[128];
+    f = fopen("VERSION", "rb");
+    int ver_ok = f && fgets(version, sizeof version, f) && fgetc(f) == EOF && !ferror(f);
+    if (f) fclose(f);
+    if (!ver_ok) return refuse("version", "missing or invalid source VERSION");
+    version[strcspn(version, "\r\n")] = 0;
+    if (!version_id(version) || (tag && strcmp(version, tag + 1))) return refuse("version", "tag and source VERSION differ");
+    snprintf(expected_banner, sizeof expected_banner, "cx %s (logic, 6 emit targets, APE)\n", version);
+    char *banner[] = {bin, "--version", 0};
+    char *banner_ape[] = {"sh", bin, "--version", 0};
+    text = 0;
+    rc = capture(elf ? banner : banner_ape, 8, &text, &n);
+    match = !rc && text && n == strlen(expected_banner) && !memcmp(text, expected_banner, n);
+    if (n) fwrite(text, 1, n, match ? stdout : stderr);
+    free(text);
+    if (!match) return refuse("version", expected_banner);
+
+    const char *pkgs = cx_pkgs_check();
+    if (!pkgs || pkgs[0] != '/' || setenv("CX_PKGS", pkgs, 1)) return refuse("std-lock", "use an absolute CX_PKGS");
+    printf("STD_LOCK PASS commit=%s\n", cx_pkgs_commit);
+    const char *cc = getenv("CC");
+    if (!cc || !*cc) cc = "cc";
+    /* Build the audited drivers from the verifier checkout, but use tagged inputs. */
+    char corpus_src[4096], b2_src[4096];
+    if (!path(corpus_src, sizeof corpus_src, root, "tools/check-real-corpus.cx") ||
+        !path(b2_src, sizeof b2_src, root, "tools/check-unisacc-batch2.cx")) return refuse("path", "runner source");
+    char *do_av[] = {bin, "-run", "tools/check-diff-oracle.cx", "--", bin, "tests/oracle", 0};
+    char *do_ape[] = {"sh", bin, "-run", "tools/check-diff-oracle.cx", "--", bin, "tests/oracle", 0};
+    char *cc_corpus[] = {(char *)cc, "-std=gnu99", "-x", "c", corpus_src, "-o", corpus, 0};
+    char *corpus_av[] = {corpus, bin, prev, business, molt, ".", 0};
+    char *cc_b2[] = {(char *)cc, "-std=gnu99", "-x", "c", "-include", "include/cx.h",
+                     b2_src, "-o", b2, 0};
+    char *b2_av[] = {b2, bin, "tests/unisacc-b2", 0};
+    if (gate(elf ? do_av : do_ape, 45, "diff-oracle", "DIFF_ORACLE ") ||
+        run(cc_corpus, 12, "real-corpus-build") || gate(corpus_av, 82, "real-corpus", "REAL_CORPUS ") ||
+        run(cc_b2, 12, "unisacc-b2-build") || gate(b2_av, 35, "unisacc-b2", "UNISACC_B2 ")) return 2;
+    return cmd_dir ? bbt(cmd_dir, bin, work, elf) : 0;
+}
+
+int main(int argc, char **argv) {
+    const char *asset = 0, *tag = 0, *sha = 0, *cmd = 0;
+    int download = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--download") && !download) download = 1;
+        else if (!strcmp(argv[i], "--bin") && !asset && i + 1 < argc) asset = argv[++i];
+        else if (!strcmp(argv[i], "--tag") && !tag && i + 1 < argc) tag = argv[++i];
+        else if (!strcmp(argv[i], "--sha256") && !sha && i + 1 < argc) sha = argv[++i];
+        else if (!strcmp(argv[i], "--bbt-cmd-dir") && !cmd && i + 1 < argc) cmd = argv[++i];
+        else return refuse("arguments", argv[i]);
+    }
+    if (download == !!asset || (download && !tag) || (tag && (tag[0] != 'v' || !version_id(tag + 1))) ||
+        (sha && !digest(sha))) return refuse("arguments", "expected --bin FILE or --download --tag vX.Y.Z; SHA256 must be lowercase hex");
+    const char *home = getenv("HOME");
+    char root[4096], cmd_abs[4096];
+    /* The existing corpus runner quotes paths in a host-shell command. */
+    if (!home || home[0] != '/' || strlen(home) > 160 || strchr(home, '\'') || !getcwd(root, sizeof root))
+        return refuse("environment", "invalid HOME or current directory");
+    if (cmd && !realpath(cmd, cmd_abs)) return refuse("bbt-dir", cmd);
+    char work[] = "/tmp/cx-verify-public.XXXXXX";
+    if (!mkdtemp(work)) return refuse("temporary", "mkdtemp");
+    char *original_tmp = 0;
+    const char *tmp = getenv("TMPDIR");
+    if (tmp) original_tmp = strdup(tmp);
+    int rc = 2;
+    if ((!tmp || original_tmp) && !setenv("TMPDIR", work, 1))
+        rc = verify(asset, tag, sha, cmd ? cmd_abs : 0, work, root, home);
+    if (chdir(root) || (original_tmp ? setenv("TMPDIR", original_tmp, 1) : unsetenv("TMPDIR")))
+        rc = refuse("cleanup", "could not restore cwd or TMPDIR");
+    free(original_tmp);
+    if (cx_rmtree(work)) rc = refuse("cleanup", work);
+    if (!rc) puts("PUBLIC_RELEASE_VERIFY PASS");
+    return rc;
+}

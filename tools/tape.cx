@@ -1,0 +1,610 @@
+/* P5 T0: Tape IR v1 (minor 2, opset 1) reader, writer, and strict validator.
+ * Usage:
+ *   tape encode <in.tape> <out.tapebin>
+ *   tape decode <in.tapebin> <out.tape>
+ *   tape validate <in.tapebin>
+ *   tape roundtrip <in.tape>
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
+
+#define TAPE_MAX_OPS 128
+#define TAPE_MAX_NAMES 1024
+#define TAPE_MAX_CONSTS 1024
+#define TAPE_MAX_RECS 4096
+#define TAPE_MAX_BUF (1 << 20)
+
+/* Compact SHA-256 (FIPS 180-4) */
+static const uint32_t TSHA_K[64] = {
+    0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+    0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+    0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+    0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+    0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+    0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+    0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+    0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+};
+
+static uint32_t tsha_rotr(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+
+static void tsha256(const unsigned char *data, size_t len, unsigned char out[32]) {
+    uint32_t h[8] = {
+        0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
+        0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u
+    };
+    size_t total = ((len + 9 + 63) / 64) * 64;
+    unsigned char *buf = calloc(1, total);
+    if (len > 0) memcpy(buf, data, len);
+    buf[len] = 0x80;
+    uint64_t bits = (uint64_t)len * 8u;
+    for (int i = 0; i < 8; i++) buf[total - 1 - i] = (unsigned char)((bits >> (i * 8)) & 0xffu);
+    for (size_t off = 0; off < total; off += 64) {
+        uint32_t w[64];
+        for (int i = 0; i < 16; i++) {
+            const unsigned char *p = buf + off + i * 4;
+            w[i] = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+        }
+        for (int i = 16; i < 64; i++) {
+            uint32_t s0 = tsha_rotr(w[i - 15], 7) ^ tsha_rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            uint32_t s1 = tsha_rotr(w[i - 2], 17) ^ tsha_rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a=h[0], b=h[1], c=h[2], d=h[3], e=h[4], f=h[5], g=h[6], hh=h[7];
+        for (int i = 0; i < 64; i++) {
+            uint32_t S1 = tsha_rotr(e, 6) ^ tsha_rotr(e, 11) ^ tsha_rotr(e, 25);
+            uint32_t ch = (e & f) ^ ((~e) & g);
+            uint32_t t1 = hh + S1 + ch + TSHA_K[i] + w[i];
+            uint32_t S0 = tsha_rotr(a, 2) ^ tsha_rotr(a, 13) ^ tsha_rotr(a, 22);
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t t2 = S0 + maj;
+            hh = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
+    }
+    free(buf);
+    for (int i = 0; i < 8; i++) {
+        out[i*4+0] = (unsigned char)((h[i] >> 24) & 0xffu);
+        out[i*4+1] = (unsigned char)((h[i] >> 16) & 0xffu);
+        out[i*4+2] = (unsigned char)((h[i] >> 8) & 0xffu);
+        out[i*4+3] = (unsigned char)(h[i] & 0xffu);
+    }
+}
+
+/* Opset 1 table loaded from facts/tape-opset1.tsv */
+static char g_op_name[TAPE_MAX_OPS][32];
+static char g_op_shape[TAPE_MAX_OPS][16];
+static int g_op_count = 0;
+
+static int load_opset1(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) { fprintf(stderr, "REFUSE tape: cannot open %s\n", path); return -1; }
+    char line[256];
+    g_op_count = 0;
+    int first = 1;
+    while (fgets(line, sizeof(line), f)) {
+        size_t n = strlen(line);
+        while (n > 0 && (line[n-1] == '\n' || line[n-1] == '\r')) line[--n] = 0;
+        if (n == 0) continue;
+        if (first) { first = 0; continue; }
+        char *t1 = strchr(line, '\t');
+        if (!t1) { fclose(f); return -1; }
+        *t1++ = 0;
+        char *t2 = strchr(t1, '\t');
+        if (!t2) { fclose(f); return -1; }
+        *t2++ = 0;
+        int op = atoi(line);
+        if (op != g_op_count || op >= TAPE_MAX_OPS) { fclose(f); return -1; }
+        strncpy(g_op_name[op], t1, 31); g_op_name[op][31] = 0;
+        strncpy(g_op_shape[op], t2, 15); g_op_shape[op][15] = 0;
+        g_op_count++;
+    }
+    fclose(f);
+    if (g_op_count != 72) { fprintf(stderr, "REFUSE tape: opset1 count=%d expected 72\n", g_op_count); return -1; }
+    return 0;
+}
+
+static int find_op(const char *name) {
+    for (int i = 0; i < g_op_count; i++) if (strcmp(g_op_name[i], name) == 0) return i;
+    return -1;
+}
+
+/* Little-endian & LEB128 helpers */
+static void put_u16(unsigned char *p, uint16_t v) { p[0]=v&0xff; p[1]=(v>>8)&0xff; }
+static void put_u32(unsigned char *p, uint32_t v) { for (int i=0;i<4;i++) p[i]=(v>>(i*8))&0xff; }
+static void put_u64(unsigned char *p, uint64_t v) { for (int i=0;i<8;i++) p[i]=(v>>(i*8))&0xff; }
+static uint16_t get_u16(const unsigned char *p) { return (uint16_t)p[0] | ((uint16_t)p[1]<<8); }
+static uint32_t get_u32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1]<<8) | ((uint32_t)p[2]<<16) | ((uint32_t)p[3]<<24);
+}
+static uint64_t get_u64(const unsigned char *p) {
+    uint64_t v = 0;
+    for (int i=0;i<8;i++) v |= ((uint64_t)p[i] << (i*8));
+    return v;
+}
+
+static int write_uleb(unsigned char *buf, size_t *pos, size_t cap, uint64_t v) {
+    for (;;) {
+        if (*pos >= cap) return -1;
+        unsigned char b = (unsigned char)(v & 0x7fu);
+        v >>= 7;
+        if (v != 0) b |= 0x80u;
+        buf[(*pos)++] = b;
+        if (v == 0) return 0;
+    }
+}
+
+static int read_uleb(const unsigned char *buf, size_t *pos, size_t end, uint64_t *out) {
+    uint64_t v = 0;
+    int shift = 0;
+    for (int i = 0; i < 10; i++) {
+        if (*pos >= end) return -1;
+        unsigned char b = buf[(*pos)++];
+        v |= (uint64_t)(b & 0x7fu) << shift;
+        if ((b & 0x80u) == 0) { *out = v; return 0; }
+        shift += 7;
+    }
+    return -1;
+}
+
+static int write_sleb(unsigned char *buf, size_t *pos, size_t cap, int64_t v) {
+    for (;;) {
+        if (*pos >= cap) return -1;
+        unsigned char b = (unsigned char)(v & 0x7f);
+        v >>= 7;
+        int done = ((v == 0 && (b & 0x40) == 0) || (v == -1 && (b & 0x40) != 0));
+        if (!done) b |= 0x80u;
+        buf[(*pos)++] = b;
+        if (done) return 0;
+    }
+}
+
+static int read_sleb(const unsigned char *buf, size_t *pos, size_t end, int64_t *out) {
+    uint64_t v = 0;
+    int shift = 0;
+    unsigned char b = 0;
+    for (int i = 0; i < 10; i++) {
+        if (*pos >= end) return -1;
+        b = buf[(*pos)++];
+        v |= (uint64_t)(b & 0x7fu) << shift;
+        shift += 7;
+        if ((b & 0x80u) == 0) {
+            if (shift < 64 && (b & 0x40u)) v |= (~0ULL << shift);
+            *out = (int64_t)v;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int hex_val(int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    return -1;
+}
+
+static int parse_hex(const char *s, size_t expect_bytes, unsigned char *out) {
+    if (strlen(s) != expect_bytes * 2) return -1;
+    for (size_t i = 0; i < expect_bytes; i++) {
+        int hi = hex_val((unsigned char)s[i*2]);
+        int lo = hex_val((unsigned char)s[i*2+1]);
+        if (hi < 0 || lo < 0) return -1;
+        out[i] = (unsigned char)((hi << 4) | lo);
+    }
+    return 0;
+}
+
+/* Name & const pools */
+static char g_names[TAPE_MAX_NAMES][128];
+static int g_nnames = 0;
+static unsigned char g_consts[TAPE_MAX_CONSTS][256];
+static size_t g_const_len[TAPE_MAX_CONSTS];
+static int g_nconsts = 0;
+
+static int intern_name(const char *s) {
+    for (int i = 0; i < g_nnames; i++) if (strcmp(g_names[i], s) == 0) return i;
+    if (g_nnames >= TAPE_MAX_NAMES) return -1;
+    strncpy(g_names[g_nnames], s, 127); g_names[g_nnames][127] = 0;
+    return g_nnames++;
+}
+
+static int add_const(const unsigned char *d, size_t n) {
+    for (int i = 0; i < g_nconsts; i++) {
+        if (g_const_len[i] == n && (n == 0 || memcmp(g_consts[i], d, n) == 0)) return i;
+    }
+    if (g_nconsts >= TAPE_MAX_CONSTS || n > 256) return -1;
+    if (n > 0) memcpy(g_consts[g_nconsts], d, n);
+    g_const_len[g_nconsts] = n;
+    return g_nconsts++;
+}
+
+static int parse_reg(const char *tok) {
+    if (tok[0] != 'r' || tok[1] < '0' || tok[1] > '7' || tok[2] != 0) return -1;
+    return tok[1] - '0';
+}
+
+/* Encode canonical tape text -> tapebin v1 (minor 2) */
+static int tape_encode_file(const char *in_path, const char *out_path) {
+    FILE *f = fopen(in_path, "r");
+    if (!f) { fprintf(stderr, "REFUSE tape: open %s\n", in_path); return 2; }
+    g_nnames = 0; g_nconsts = 0;
+    unsigned char *rec_buf = malloc(TAPE_MAX_BUF);
+    size_t rec_pos = 0;
+    uint64_t rec_cnt = 0;
+    int saw_end = 0;
+    char line[1024];
+
+    while (fgets(line, sizeof(line), f)) {
+        size_t n = strlen(line);
+        while (n > 0 && (line[n-1] == '\n' || line[n-1] == '\r')) line[--n] = 0;
+        if (n == 0 || line[0] == ';') continue;
+        if (saw_end) { fprintf(stderr, "REFUSE tape: trailing record after .end\n"); free(rec_buf); fclose(f); return 2; }
+
+        char *toks[16]; int nt = 0;
+        char *p = line;
+        while (*p && nt < 16) {
+            while (*p == ' ' || *p == '\t') p++;
+            if (!*p) break;
+            toks[nt++] = p;
+            while (*p && *p != ' ' && *p != '\t') p++;
+            if (*p) *p++ = 0;
+        }
+        if (nt == 0) continue;
+
+        size_t t0len = strlen(toks[0]);
+        if (nt == 1 && strcmp(toks[0], ".end") == 0) {
+            rec_buf[rec_pos++] = 9;
+            rec_cnt++;
+            saw_end = 1;
+        } else if (t0len > 1 && toks[0][t0len - 1] == ':' && nt == 1) {
+            toks[0][t0len - 1] = 0;
+            int idx = intern_name(toks[0]);
+            if (idx < 0) { free(rec_buf); fclose(f); return 2; }
+            rec_buf[rec_pos++] = 0;
+            write_uleb(rec_buf, &rec_pos, TAPE_MAX_BUF, (uint64_t)idx);
+            rec_cnt++;
+        } else if (strcmp(toks[0], ".global") == 0 && nt == 2) {
+            int idx = intern_name(toks[1]);
+            rec_buf[rec_pos++] = 4;
+            write_uleb(rec_buf, &rec_pos, TAPE_MAX_BUF, (uint64_t)idx);
+            rec_cnt++;
+        } else if (strcmp(toks[0], ".extern") == 0 && nt == 2) {
+            int idx = intern_name(toks[1]);
+            rec_buf[rec_pos++] = 5;
+            write_uleb(rec_buf, &rec_pos, TAPE_MAX_BUF, (uint64_t)idx);
+            rec_cnt++;
+        } else if (strcmp(toks[0], ".gdef") == 0 && nt == 2) {
+            int idx = intern_name(toks[1]);
+            rec_buf[rec_pos++] = 7;
+            write_uleb(rec_buf, &rec_pos, TAPE_MAX_BUF, (uint64_t)idx);
+            rec_cnt++;
+        } else if (strcmp(toks[0], ".str") == 0 && nt == 3) {
+            int idx = intern_name(toks[1]);
+            char *colon = strchr(toks[2], ':');
+            if (!colon) { free(rec_buf); fclose(f); return 2; }
+            *colon++ = 0;
+            size_t blen = (size_t)strtoull(toks[2], 0, 10);
+            unsigned char tmp[256];
+            if (blen > 256 || parse_hex(colon, blen, tmp) != 0) { free(rec_buf); fclose(f); return 2; }
+            int cidx = add_const(tmp, blen);
+            rec_buf[rec_pos++] = 1;
+            write_uleb(rec_buf, &rec_pos, TAPE_MAX_BUF, (uint64_t)idx);
+            write_uleb(rec_buf, &rec_pos, TAPE_MAX_BUF, (uint64_t)cidx);
+            rec_cnt++;
+        } else if (strcmp(toks[0], ".bss") == 0 && nt == 3) {
+            int idx = intern_name(toks[1]);
+            uint64_t sz = strtoull(toks[2], 0, 10);
+            rec_buf[rec_pos++] = 2;
+            write_uleb(rec_buf, &rec_pos, TAPE_MAX_BUF, (uint64_t)idx);
+            write_uleb(rec_buf, &rec_pos, TAPE_MAX_BUF, sz);
+            rec_cnt++;
+        } else if (strcmp(toks[0], ".unit") == 0 && nt == 3) {
+            uint64_t tu = strtoull(toks[1], 0, 10);
+            char *colon = strchr(toks[2], ':');
+            if (!colon || tu > 127) { free(rec_buf); fclose(f); return 2; }
+            *colon++ = 0;
+            size_t blen = (size_t)strtoull(toks[2], 0, 10);
+            unsigned char tmp[256];
+            if (blen > 256 || parse_hex(colon, blen, tmp) != 0) { free(rec_buf); fclose(f); return 2; }
+            rec_buf[rec_pos++] = 8;
+            write_uleb(rec_buf, &rec_pos, TAPE_MAX_BUF, tu);
+            write_uleb(rec_buf, &rec_pos, TAPE_MAX_BUF, (uint64_t)blen);
+            for (size_t i = 0; i < blen; i++) rec_buf[rec_pos++] = tmp[i];
+            rec_cnt++;
+        } else {
+            int op = find_op(toks[0]);
+            if (op < 0) { fprintf(stderr, "REFUSE tape: unknown opcode '%s'\n", toks[0]); free(rec_buf); fclose(f); return 2; }
+            const char *sh = g_op_shape[op];
+            int slen = (int)strlen(sh);
+            if (nt - 1 != slen) { fprintf(stderr, "REFUSE tape: arity mismatch for '%s'\n", toks[0]); free(rec_buf); fclose(f); return 2; }
+            rec_buf[rec_pos++] = 3;
+            rec_buf[rec_pos++] = (unsigned char)op;
+            /* Pack register nibbles first */
+            int regs[8], nregs = 0;
+            for (int i = 0; i < slen; i++) {
+                if (sh[i] == 'r') {
+                    int r = parse_reg(toks[i + 1]);
+                    if (r < 0) { fprintf(stderr, "REFUSE tape: bad reg '%s'\n", toks[i + 1]); free(rec_buf); fclose(f); return 2; }
+                    regs[nregs++] = r;
+                }
+            }
+            for (int i = 0; i < nregs; i += 2) {
+                int lo = regs[i];
+                int hi = (i + 1 < nregs) ? regs[i + 1] : 0xf;
+                rec_buf[rec_pos++] = (unsigned char)((hi << 4) | lo);
+            }
+            /* Emit non-register operands in shape order */
+            for (int i = 0; i < slen; i++) {
+                if (sh[i] == 'r') continue;
+                if (sh[i] == 'i') {
+                    int64_t iv = strtoll(toks[i + 1], 0, 10);
+                    rec_buf[rec_pos++] = 0;
+                    write_sleb(rec_buf, &rec_pos, TAPE_MAX_BUF, iv);
+                } else if (sh[i] == 'L' || sh[i] == 's') {
+                    int idx = intern_name(toks[i + 1]);
+                    rec_buf[rec_pos++] = 1;
+                    write_uleb(rec_buf, &rec_pos, TAPE_MAX_BUF, (uint64_t)idx);
+                } else if (sh[i] == 'c') {
+                    uint64_t cv = strtoull(toks[i + 1], 0, 10);
+                    write_uleb(rec_buf, &rec_pos, TAPE_MAX_BUF, cv);
+                }
+            }
+            rec_cnt++;
+        }
+    }
+    fclose(f);
+    if (!saw_end) { fprintf(stderr, "REFUSE tape: missing .end trailer\n"); free(rec_buf); return 2; }
+
+    /* Build NAMES, CONSTS, RECORDS sections */
+    unsigned char *s_names = malloc(TAPE_MAX_BUF); size_t l_names = 0;
+    write_uleb(s_names, &l_names, TAPE_MAX_BUF, (uint64_t)g_nnames);
+    for (int i = 0; i < g_nnames; i++) {
+        size_t ln = strlen(g_names[i]);
+        write_uleb(s_names, &l_names, TAPE_MAX_BUF, (uint64_t)ln);
+        memcpy(s_names + l_names, g_names[i], ln); l_names += ln;
+    }
+    unsigned char *s_consts = malloc(TAPE_MAX_BUF); size_t l_consts = 0;
+    write_uleb(s_consts, &l_consts, TAPE_MAX_BUF, (uint64_t)g_nconsts);
+    for (int i = 0; i < g_nconsts; i++) {
+        write_uleb(s_consts, &l_consts, TAPE_MAX_BUF, (uint64_t)g_const_len[i]);
+        if (g_const_len[i] > 0) memcpy(s_consts + l_consts, g_consts[i], g_const_len[i]);
+        l_consts += g_const_len[i];
+    }
+    unsigned char *s_recs = malloc(TAPE_MAX_BUF); size_t l_recs = 0;
+    write_uleb(s_recs, &l_recs, TAPE_MAX_BUF, rec_cnt);
+    memcpy(s_recs + l_recs, rec_buf, rec_pos); l_recs += rec_pos;
+    free(rec_buf);
+
+    size_t off_dir = 64;
+    size_t off_names = off_dir + 3 * 24; /* 136, 8-byte aligned */
+    size_t off_consts = (off_names + l_names + 7) & ~(size_t)7;
+    size_t off_recs = (off_consts + l_consts + 7) & ~(size_t)7;
+    size_t total = (off_recs + l_recs + 7) & ~(size_t)7;
+
+    unsigned char *img = calloc(1, total);
+    memcpy(img, "UTAPEBIN", 8);
+    put_u16(img + 8, 1);  /* major */
+    put_u16(img + 10, 2); /* minor */
+    put_u16(img + 12, 1); /* opset */
+    put_u16(img + 14, 0); /* flags */
+    put_u32(img + 16, 0); /* target */
+    put_u32(img + 20, 3); /* section_count */
+    put_u32(img + 24, 64);/* header_bytes */
+    put_u32(img + 60, 0); /* origin_target */
+
+    /* Directory entries */
+    put_u16(img + 64 + 0, 1); put_u64(img + 64 + 4, off_names);  put_u64(img + 64 + 12, l_names);
+    put_u16(img + 88 + 0, 2); put_u64(img + 88 + 4, off_consts); put_u64(img + 88 + 12, l_consts);
+    put_u16(img + 112+ 0, 3); put_u64(img + 112+ 4, off_recs);   put_u64(img + 112+ 12, l_recs);
+
+    memcpy(img + off_names, s_names, l_names);
+    memcpy(img + off_consts, s_consts, l_consts);
+    memcpy(img + off_recs, s_recs, l_recs);
+    free(s_names); free(s_consts); free(s_recs);
+
+    tsha256(img + 64, total - 64, img + 28);
+
+    FILE *of = fopen(out_path, "wb");
+    if (!of) { free(img); return 2; }
+    fwrite(img, 1, total, of);
+    fclose(of);
+    free(img);
+    return 0;
+}
+
+/* Decode & strictly validate tapebin v1 (minor 2); if out_path != NULL, write canonical text */
+static int tape_decode_file(const char *in_path, const char *out_path) {
+    FILE *f = fopen(in_path, "rb");
+    if (!f) { fprintf(stderr, "REFUSE tape: open %s\n", in_path); return 2; }
+    fseek(f, 0, SEEK_END);
+    long fsz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (fsz < 64 || fsz > TAPE_MAX_BUF) { fprintf(stderr, "REFUSE tape: bad size %ld\n", fsz); fclose(f); return 2; }
+    unsigned char *img = malloc((size_t)fsz);
+    if (fread(img, 1, (size_t)fsz, f) != (size_t)fsz) { free(img); fclose(f); return 2; }
+    fclose(f);
+
+    if (memcmp(img, "UTAPEBIN", 8) != 0) { fprintf(stderr, "REFUSE tape: bad magic\n"); free(img); return 2; }
+    if (get_u16(img + 8) != 1) { fprintf(stderr, "REFUSE tape: bad major\n"); free(img); return 2; }
+    if (get_u16(img + 10) != 2) { fprintf(stderr, "REFUSE tape: tape truncated (minor != 2)\n"); free(img); return 2; }
+    if (get_u16(img + 12) != 1) { fprintf(stderr, "REFUSE tape: bad opset\n"); free(img); return 2; }
+    if (get_u16(img + 14) != 0) { fprintf(stderr, "REFUSE tape: bad flags\n"); free(img); return 2; }
+    if (get_u32(img + 16) != 0) { fprintf(stderr, "REFUSE tape: non-zero target\n"); free(img); return 2; }
+    uint32_t nsec = get_u32(img + 20);
+    if (get_u32(img + 24) != 64 || get_u32(img + 60) > 6) { fprintf(stderr, "REFUSE tape: bad header\n"); free(img); return 2; }
+    if ((size_t)64 + (size_t)nsec * 24 > (size_t)fsz) { fprintf(stderr, "REFUSE tape: truncated directory\n"); free(img); return 2; }
+
+    unsigned char digest[32];
+    tsha256(img + 64, (size_t)fsz - 64, digest);
+    if (memcmp(digest, img + 28, 32) != 0) { fprintf(stderr, "REFUSE tape: sha256 mismatch\n"); free(img); return 2; }
+
+    size_t off_n=0, sz_n=0, off_c=0, sz_c=0, off_r=0, sz_r=0;
+    int has_n=0, has_c=0, has_r=0;
+    for (uint32_t i = 0; i < nsec; i++) {
+        const unsigned char *e = img + 64 + i * 24;
+        uint16_t kind = get_u16(e);
+        uint16_t fl = get_u16(e + 2);
+        uint64_t off = get_u64(e + 4);
+        uint64_t sz = get_u64(e + 12);
+        uint32_t res = get_u32(e + 20);
+        if (fl != 0 || res != 0 || (off & 7u) != 0 || off + sz > (uint64_t)fsz) {
+            fprintf(stderr, "REFUSE tape: invalid section entry\n"); free(img); return 2;
+        }
+        if (kind == 1) { off_n=(size_t)off; sz_n=(size_t)sz; has_n=1; }
+        else if (kind == 2) { off_c=(size_t)off; sz_c=(size_t)sz; has_c=1; }
+        else if (kind == 3) { off_r=(size_t)off; sz_r=(size_t)sz; has_r=1; }
+    }
+    if (!has_n || !has_c || !has_r) { fprintf(stderr, "REFUSE tape: missing required section\n"); free(img); return 2; }
+
+    /* Decode NAMES */
+    g_nnames = 0;
+    size_t pos = off_n, end = off_n + sz_n;
+    uint64_t cnt = 0;
+    if (read_uleb(img, &pos, end, &cnt) != 0 || cnt > TAPE_MAX_NAMES) { free(img); return 2; }
+    for (uint64_t i = 0; i < cnt; i++) {
+        uint64_t ln = 0;
+        if (read_uleb(img, &pos, end, &ln) != 0 || ln >= 128 || pos + ln > end) { free(img); return 2; }
+        memcpy(g_names[g_nnames], img + pos, (size_t)ln);
+        g_names[g_nnames][ln] = 0;
+        pos += (size_t)ln;
+        g_nnames++;
+    }
+    if (pos != end) { fprintf(stderr, "REFUSE tape: trailing bytes in NAMES\n"); free(img); return 2; }
+
+    /* Decode CONSTS */
+    g_nconsts = 0;
+    pos = off_c; end = off_c + sz_c;
+    if (read_uleb(img, &pos, end, &cnt) != 0 || cnt > TAPE_MAX_CONSTS) { free(img); return 2; }
+    for (uint64_t i = 0; i < cnt; i++) {
+        uint64_t ln = 0;
+        if (read_uleb(img, &pos, end, &ln) != 0 || ln > 256 || pos + ln > end) { free(img); return 2; }
+        if (ln > 0) memcpy(g_consts[g_nconsts], img + pos, (size_t)ln);
+        g_const_len[g_nconsts] = (size_t)ln;
+        pos += (size_t)ln;
+        g_nconsts++;
+    }
+    if (pos != end) { fprintf(stderr, "REFUSE tape: trailing bytes in CONSTS\n"); free(img); return 2; }
+
+    /* Decode RECORDS */
+    FILE *of = out_path ? fopen(out_path, "w") : 0;
+    if (out_path && !of) { free(img); return 2; }
+    pos = off_r; end = off_r + sz_r;
+    if (read_uleb(img, &pos, end, &cnt) != 0 || cnt == 0) { if (of) fclose(of); free(img); return 2; }
+    int saw_end = 0;
+    for (uint64_t i = 0; i < cnt; i++) {
+        if (pos >= end || saw_end) { fprintf(stderr, "REFUSE tape: truncated or trailing record\n"); if (of) fclose(of); free(img); return 2; }
+        unsigned char kind = img[pos++];
+        if (kind == 0) {
+            uint64_t ni = 0;
+            if (read_uleb(img, &pos, end, &ni) != 0 || ni >= (uint64_t)g_nnames) { if (of) fclose(of); free(img); return 2; }
+            if (of) fprintf(of, "%s:\n", g_names[ni]);
+        } else if (kind == 1) {
+            uint64_t ni = 0, ci = 0;
+            if (read_uleb(img, &pos, end, &ni) != 0 || read_uleb(img, &pos, end, &ci) != 0 ||
+                ni >= (uint64_t)g_nnames || ci >= (uint64_t)g_nconsts) { if (of) fclose(of); free(img); return 2; }
+            if (of) {
+                fprintf(of, ".str %s %zu:", g_names[ni], g_const_len[ci]);
+                for (size_t k = 0; k < g_const_len[ci]; k++) fprintf(of, "%02x", g_consts[ci][k]);
+                fprintf(of, "\n");
+            }
+        } else if (kind == 2) {
+            uint64_t ni = 0, sz = 0;
+            if (read_uleb(img, &pos, end, &ni) != 0 || read_uleb(img, &pos, end, &sz) != 0 ||
+                ni >= (uint64_t)g_nnames) { if (of) fclose(of); free(img); return 2; }
+            if (of) fprintf(of, ".bss %s %llu\n", g_names[ni], (unsigned long long)sz);
+        } else if (kind == 4 || kind == 5 || kind == 7) {
+            uint64_t ni = 0;
+            if (read_uleb(img, &pos, end, &ni) != 0 || ni >= (uint64_t)g_nnames) { if (of) fclose(of); free(img); return 2; }
+            if (of) fprintf(of, "%s %s\n", kind==4 ? ".global" : (kind==5 ? ".extern" : ".gdef"), g_names[ni]);
+        } else if (kind == 8) {
+            uint64_t tu = 0, blen = 0;
+            if (read_uleb(img, &pos, end, &tu) != 0 || read_uleb(img, &pos, end, &blen) != 0 ||
+                tu > 127 || pos + blen > end) { if (of) fclose(of); free(img); return 2; }
+            if (of) {
+                fprintf(of, ".unit %llu %llu:", (unsigned long long)tu, (unsigned long long)blen);
+                for (uint64_t k = 0; k < blen; k++) fprintf(of, "%02x", img[pos + k]);
+                fprintf(of, "\n");
+            }
+            pos += (size_t)blen;
+        } else if (kind == 9) {
+            saw_end = 1;
+            if (of) fprintf(of, ".end\n");
+        } else if (kind == 3) {
+            if (pos >= end) { if (of) fclose(of); free(img); return 2; }
+            unsigned char op = img[pos++];
+            if (op >= (unsigned char)g_op_count) { fprintf(stderr, "REFUSE tape: unknown opcode %u\n", op); if (of) fclose(of); free(img); return 2; }
+            const char *sh = g_op_shape[op];
+            int slen = (int)strlen(sh);
+            int nregs = 0;
+            for (int k = 0; k < slen; k++) if (sh[k] == 'r') nregs++;
+            int regs[8];
+            for (int k = 0; k < nregs; k += 2) {
+                if (pos >= end) { if (of) fclose(of); free(img); return 2; }
+                unsigned char b = img[pos++];
+                int lo = b & 0xf, hi = (b >> 4) & 0xf;
+                if (lo > 7) { fprintf(stderr, "REFUSE tape: bad reg\n"); if (of) fclose(of); free(img); return 2; }
+                regs[k] = lo;
+                if (k + 1 < nregs) {
+                    if (hi > 7) { fprintf(stderr, "REFUSE tape: bad reg\n"); if (of) fclose(of); free(img); return 2; }
+                    regs[k + 1] = hi;
+                } else if (hi != 0xf) {
+                    fprintf(stderr, "REFUSE tape: bad odd reg padding\n"); if (of) fclose(of); free(img); return 2;
+                }
+            }
+            if (of) fprintf(of, "%s", g_op_name[op]);
+            int ri = 0;
+            for (int k = 0; k < slen; k++) {
+                if (sh[k] == 'r') {
+                    if (of) fprintf(of, " r%d", regs[ri]);
+                    ri++;
+                } else if (sh[k] == 'i') {
+                    if (pos >= end) { if (of) fclose(of); free(img); return 2; }
+                    unsigned char ik = img[pos++];
+                    if (ik == 0) {
+                        int64_t iv = 0;
+                        if (read_sleb(img, &pos, end, &iv) != 0) { if (of) fclose(of); free(img); return 2; }
+                        if (of) fprintf(of, " %lld", (long long)iv);
+                    } else if (ik == 1) {
+                        uint64_t uv = 0;
+                        if (read_uleb(img, &pos, end, &uv) != 0) { if (of) fclose(of); free(img); return 2; }
+                        if (of) fprintf(of, " %llu", (unsigned long long)uv);
+                    } else { if (of) fclose(of); free(img); return 2; }
+                } else if (sh[k] == 'L' || sh[k] == 's') {
+                    if (pos >= end) { if (of) fclose(of); free(img); return 2; }
+                    unsigned char lk = img[pos++];
+                    uint64_t ni = 0;
+                    if (lk != 1 || read_uleb(img, &pos, end, &ni) != 0 || ni >= (uint64_t)g_nnames) {
+                        if (of) fclose(of); free(img); return 2;
+                    }
+                    if (of) fprintf(of, " %s", g_names[ni]);
+                } else if (sh[k] == 'c') {
+                    uint64_t cv = 0;
+                    if (read_uleb(img, &pos, end, &cv) != 0) { if (of) fclose(of); free(img); return 2; }
+                    if (of) fprintf(of, " %llu", (unsigned long long)cv);
+                }
+            }
+            if (of) fprintf(of, "\n");
+        } else {
+            fprintf(stderr, "REFUSE tape: unknown record kind %u\n", kind);
+            if (of) fclose(of); free(img); return 2;
+        }
+    }
+    if (of) fclose(of);
+    free(img);
+    if (!saw_end || pos != end) { fprintf(stderr, "REFUSE tape: missing .end or trailing bytes\n"); return 2; }
+    return 0;
+}
+
+#ifndef TAPE_AS_LIBRARY
+int main(int argc, char **argv) {
+    if (load_opset1("facts/tape-opset1.tsv") != 0) return 2;
+    if (argc == 4 && strcmp(argv[1], "encode") == 0) return tape_encode_file(argv[2], argv[3]);
+    if (argc == 4 && strcmp(argv[1], "decode") == 0) return tape_decode_file(argv[2], argv[3]);
+    if (argc == 3 && strcmp(argv[1], "validate") == 0) return tape_decode_file(argv[2], 0);
+    fprintf(stderr, "usage: tape encode|decode|validate ...\n");
+    return 2;
+}
+#endif
