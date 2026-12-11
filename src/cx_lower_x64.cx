@@ -10,22 +10,41 @@
 
 static const int X64_REG_ENC[8] = { 0, 1, 2, 3, 6, 7, 8, 9 }; /* rax,rcx,rdx,rbx,rsi,rdi,r8,r9 */
 
+enum { X64_MAX_LABELS = 1024, X64_MAX_SYMS = 256, X64_MAX_FIX = 2048 };
+
 typedef struct {
-    unsigned char code[65536];
-    int len;
+    unsigned char *code;
+    int len, cap;
     unsigned char data[16384];
-    int dlen;
-    char lbl_name[256][64];
-    int lbl_off[256];
+    int dlen, blen;
+    char lbl_name[X64_MAX_LABELS][64];
+    int lbl_off[X64_MAX_LABELS];
     int nlbls;
-    char sym_name[256][64];
-    int sym_off[256];
+    char sym_name[X64_MAX_SYMS][64];
+    int sym_off[X64_MAX_SYMS];
     int nsyms;
-    int fix_off[512];
-    int fix_kind[512]; /* 0=rel32 label, 1=abs64 data sym */
-    char fix_sym[512][64];
+    int fix_off[X64_MAX_FIX];
+    int fix_kind[X64_MAX_FIX]; /* 0=rel32 label, 1=abs64 data sym */
+    char fix_sym[X64_MAX_FIX][64];
     int nfix;
 } X64Emit;
+
+/* Tape has variable-length x64 encodings. Keep the common allocation
+ * small and grow on demand; the explicit limit keeps rel32 offsets safe. */
+static int x64_code_room(X64Emit *e, int need) {
+    if (e->len <= e->cap - need) return 1;
+    const int limit = 1 << 20;
+    if (need > limit - e->len) return 0;
+    int cap = e->cap ? e->cap : 65536;
+    while (e->len > cap - need) cap *= 2;
+    unsigned char *code = realloc(e->code, (size_t)cap);
+    if (!code) return 0;
+    e->code = code;
+    e->cap = cap;
+    return 1;
+}
+
+static void x64_emit_free(X64Emit *e) { free(e->code); free(e); }
 
 static void e1(X64Emit *e, unsigned char b) { e->code[e->len++] = b; }
 static void e4(X64Emit *e, uint32_t v) { for (int i=0;i<4;i++) e1(e, (unsigned char)((v>>(i*8))&0xff)); }
@@ -47,9 +66,20 @@ static void x64_mov_rr(X64Emit *e, int dst, int src) {
     if (dst == src) return;
     e_rex(e, 1, src, 0, dst); e1(e, 0x89); e_modrm(e, 3, src, dst);
 }
-/* movabs dst, imm64 */
+/* Prefer the short zero- or sign-extending move when the bits allow it. */
 static void x64_mov_ri(X64Emit *e, int dst, int64_t imm) {
-    asm_x64_mov_ri(e->code, &e->len, (int)sizeof(e->code), dst, imm);
+    if (imm >= 0 && (uint64_t)imm <= 4294967295ULL) {
+        if (dst >= 8) e_rex(e, 0, 0, 0, dst);
+        e1(e, (unsigned char)(0xb8 + (dst & 7)));
+        e4(e, (uint32_t)imm);
+        return;
+    }
+    if (imm < 0 && imm >= -2147483648LL) {
+        e_rex(e, 1, 0, 0, dst); e1(e, 0xc7); e_modrm(e, 3, 0, dst);
+        e4(e, (uint32_t)imm);
+        return;
+    }
+    asm_x64_mov_ri(e->code, &e->len, e->cap, dst, imm);
 }
 /* alu dst, src (opcode: 0x01=add, 0x29=sub, 0x31=xor, 0x21=and, 0x09=or, 0x39=cmp) */
 static void x64_alu_rr(X64Emit *e, unsigned char op, int dst, int src) {
@@ -63,15 +93,17 @@ static void x64_imul_rr(X64Emit *e, int dst, int src) {
 static void x64_shift_cl(X64Emit *e, int ext, int dst) {
     e_rex(e, 1, 0, 0, dst); e1(e, 0xd3); e_modrm(e, 3, ext, dst);
 }
-/* Integer loads and stores at [base + disp32]. */
+/* Integer loads and stores use the smallest exact displacement form. */
 static void x64_mem(X64Emit *e, int store, int width, int reg, int base, int32_t disp) {
     if (store && width == 2) e1(e, 0x66);
     e_rex(e, width == 8, reg, 0, base);
     if (!store && width <= 2) { e1(e, 0x0f); e1(e, width == 1 ? 0xb6 : 0xb7); }
     else e1(e, store ? (width == 1 ? 0x88 : 0x89) : 0x8b);
-    e_modrm(e, 2, reg, base);
+    int mode = !disp && (base & 7) != 5 ? 0 : disp >= -128 && disp <= 127 ? 1 : 2;
+    e_modrm(e, mode, reg, base);
     if ((base & 7) == 4) e1(e, 0x24);
-    e4(e, (uint32_t)disp);
+    if (mode == 1) e1(e, (unsigned char)disp);
+    else if (mode == 2) e4(e, (uint32_t)disp);
 }
 static void x64_sse(X64Emit *e, int prefix, int wide, int op, int reg, int rm) {
     if (prefix) e1(e, (unsigned char)prefix);
@@ -127,6 +159,7 @@ int tape_lower_x64_elf(const char *tape_path, const char *elf_path) {
     if (!tape_path || !elf_path || tape_opset_init() != 0) return 1;
     X64Emit *e = calloc(1, sizeof(X64Emit));
     if (!e) return -1;
+    if (!x64_code_room(e, 64)) { x64_emit_free(e); return -1; }
 
     /* _start prologue:
      *   call main
@@ -142,6 +175,8 @@ int tape_lower_x64_elf(const char *tape_path, const char *elf_path) {
      */
     e1(e, 0x48); e1(e, 0x8b); e1(e, 0x04); e1(e, 0x24); /* mov rax, [rsp] (argc -> r0) */
     e1(e, 0x48); e1(e, 0x8d); e1(e, 0x4c); e1(e, 0x24); e1(e, 0x08); /* lea rcx, [rsp+8] (argv -> r1) */
+    /* Preserve envp = argv + argc + 1 in a register outside Tape's register bank. */
+    e1(e, 0x4c); e1(e, 0x8d); e1(e, 0x7c); e1(e, 0xc1); e1(e, 0x08);
     e1(e, 0xe8);
     e->fix_off[e->nfix] = e->len; e->fix_kind[e->nfix] = 0;
     strcpy(e->fix_sym[e->nfix++], "main");
@@ -160,7 +195,7 @@ int tape_lower_x64_elf(const char *tape_path, const char *elf_path) {
     int raw_write_end = e->len;
 
     FILE *f = fopen(tape_path, "r");
-    if (!f) { free(e); return -1; }
+    if (!f) { x64_emit_free(e); return -1; }
     char line[1024];
     while (fgets(line, sizeof(line), f)) {
         size_t n = strlen(line);
@@ -183,54 +218,74 @@ int tape_lower_x64_elf(const char *tape_path, const char *elf_path) {
         size_t t0len = strlen(toks[0]);
         if (t0len > 1 && toks[0][t0len - 1] == ':') {
             toks[0][t0len - 1] = 0;
+            if (!strcmp(toks[0], "__entry")) strcpy(e->fix_sym[0], "__entry");
+            if (e->nlbls == X64_MAX_LABELS) goto invalid_mem;
             strncpy(e->lbl_name[e->nlbls], toks[0], 63);
             e->lbl_off[e->nlbls++] = e->len;
             continue;
         }
         if (strcmp(toks[0], ".str") == 0 && nt == 3) {
             char *colon = strchr(toks[2], ':');
-            if (!colon) { fclose(f); { void *ef = e; free(ef); } return -1; }
+            if (!colon) goto invalid_mem;
             *colon++ = 0;
             size_t blen = (size_t)(unsigned long long)strtoul(toks[2], 0, 10);
+            if (e->nsyms == X64_MAX_SYMS || blen >= (size_t)(sizeof(e->data) - e->dlen) ||
+                strlen(colon) < blen * 2 || tape_parse_hex(colon, blen, e->data + e->dlen))
+                goto invalid_mem;
             strncpy(e->sym_name[e->nsyms], toks[1], 63);
             e->sym_off[e->nsyms++] = e->dlen;
-            tape_parse_hex(colon, blen, e->data + e->dlen);
             e->dlen = (e->dlen + (int)blen + 8) & ~7;
             continue;
         }
         if (strcmp(toks[0], ".bss") == 0 && nt == 3) {
-            int sz = (int)(long long)strtol(toks[2], 0, 10);
+            char *end;
+            long sz = strtol(toks[2], &end, 10);
+            if (e->nsyms == X64_MAX_SYMS || end == toks[2] || *end ||
+                sz < 0 || sz >= (1 << 26) - e->blen)
+                goto invalid_mem;
             strncpy(e->sym_name[e->nsyms], toks[1], 63);
-            e->sym_off[e->nsyms++] = e->dlen;
-            e->dlen = (e->dlen + sz + 8) & ~7;
+            e->sym_off[e->nsyms++] = -2 - e->blen;
+            e->blen = (e->blen + sz + 8) & ~7;
             continue;
         }
         const char *sh;
         int op = tape_find_op(toks[0], &sh);
-        if (op < 0) { fclose(f); { void *ef = e; free(ef); } return -1; }
+        if (op < 0 || strlen(sh) >= (size_t)nt || e->nfix == X64_MAX_FIX ||
+            !x64_code_room(e, 64)) goto invalid_mem;
         int vr[4], nvr = 0; int64_t im[2]; int nim = 0; const char *sym = 0;
         for (int k = 0; sh[k]; k++) {
-            if (sh[k] == 'r') vr[nvr++] = X64_REG_ENC[tape_parse_reg(toks[k + 1])];
+            if (sh[k] == 'r') {
+                int r = tape_parse_reg(toks[k + 1]);
+                if (r < 0 || r >= 8) goto invalid_mem;
+                vr[nvr++] = X64_REG_ENC[r];
+            }
             else if (sh[k] == 'i' || sh[k] == 'c') im[nim++] = (long long)strtol(toks[k + 1], 0, 10);
             else if (sh[k] == 'L' || sh[k] == 's') sym = toks[k + 1];
         }
         switch (op) {
         case 0: x64_mov_ri(e, vr[0], im[0]); break;
         case 1: x64_mov_rr(e, vr[0], vr[1]); break;
-        case 2: x64_mov_rr(e, 10, vr[1]); x64_alu_rr(e, 0x01, 10, vr[2]); x64_mov_rr(e, vr[0], 10); break;
-        case 3: x64_mov_rr(e, 10, vr[1]); x64_alu_rr(e, 0x29, 10, vr[2]); x64_mov_rr(e, vr[0], 10); break;
-        case 4: x64_mov_rr(e, 10, vr[1]); x64_imul_rr(e, 10, vr[2]); x64_mov_rr(e, vr[0], 10); break;
-        case 5: x64_mov_rr(e, 10, vr[1]); x64_alu_rr(e, 0x31, 10, vr[2]); x64_mov_rr(e, vr[0], 10); break;
-        case 6: x64_mov_rr(e, 10, vr[1]); x64_alu_rr(e, 0x21, 10, vr[2]); x64_mov_rr(e, vr[0], 10); break;
-        case 7: x64_mov_rr(e, 10, vr[1]); x64_alu_rr(e, 0x09, 10, vr[2]); x64_mov_rr(e, vr[0], 10); break;
+        case 2: case 3: case 4: case 5: case 6: case 7: {
+            static const int alu[] = {0x01, 0x29, 0, 0x31, 0x21, 0x09};
+            int dst = vr[0], a = vr[1], b = vr[2];
+            if (dst == b && op != 3) { b = a; a = dst; }
+            int work = dst == b && dst != a ? 10 : dst;
+            x64_mov_rr(e, work, a);
+            if (op == 4) x64_imul_rr(e, work, b);
+            else x64_alu_rr(e, alu[op - 2], work, b);
+            x64_mov_rr(e, dst, work);
+            break;
+        }
         case 8: case 9: case 10: {
-            /* save rcx (1) in r11 (11) */
-            x64_mov_rr(e, 11, 1);
-            x64_mov_rr(e, 10, vr[1]);
-            x64_mov_rr(e, 1, vr[2]);
-            x64_shift_cl(e, op == 8 ? 4 : (op == 9 ? 7 : 5), 10);
-            x64_mov_rr(e, 1, 11);
-            x64_mov_rr(e, vr[0], 10);
+            int dst = vr[0], a = vr[1], b = vr[2];
+            int save = b != 1 && dst != 1;
+            int work = dst == 1 || (dst == b && dst != a) ? 10 : dst;
+            if (save) x64_mov_rr(e, 11, 1);
+            x64_mov_rr(e, work, a);
+            x64_mov_rr(e, 1, b);
+            x64_shift_cl(e, op == 8 ? 4 : (op == 9 ? 7 : 5), work);
+            if (save) x64_mov_rr(e, 1, 11);
+            x64_mov_rr(e, dst, work);
             break;
         }
         case 11: case 12: {
@@ -270,14 +325,13 @@ int tape_lower_x64_elf(const char *tape_path, const char *elf_path) {
         case 22: x64_mem(e, 1, 8, vr[1], vr[0], (int32_t)im[0]); break;
         case 23: case 24:
             if ((im[1] != 1 && im[1] != 2 && im[1] != 4 && im[1] != 8) ||
-                im[0] < (-2147483647LL - 1) || im[0] > 2147483647LL ||
-                e->len > (int)sizeof(e->code) - 10) goto invalid_mem;
+                im[0] < (-2147483647LL - 1) || im[0] > 2147483647LL) goto invalid_mem;
             x64_mem(e, op == 24, (int)im[1], vr[op == 24], vr[op == 23], (int32_t)im[0]);
             break;
         case 26: {
             if (im[1] < 0 || im[1] > 512 || im[0] < (-2147483647LL - 1) ||
                 im[0] > 2147483648LL - im[1] ||
-                e->len > (int)sizeof(e->code) - 10 - ((int)im[1] / 8 + (int)im[1] % 8) * 8) goto invalid_mem;
+                !x64_code_room(e, 10 + ((int)im[1] / 8 + (int)im[1] % 8) * 8)) goto invalid_mem;
             x64_mov_ri(e, 10, 0);
             for (int i = 0; i < im[1];) {
                 int width = im[1] - i >= 8 ? 8 : 1;
@@ -359,10 +413,11 @@ int tape_lower_x64_elf(const char *tape_path, const char *elf_path) {
         default:
             fprintf(stderr, "REFUSE x64-lower: unimplemented op %d\n", op);
         invalid_mem:
-            fclose(f); { void *ef = e; free(ef); } return -1;
+            fclose(f); x64_emit_free(e); return -1;
         }
     }
     if (is_stdio) {
+        if (e->nlbls > X64_MAX_LABELS - 2 || !x64_code_room(e, 64)) goto invalid_mem;
         int save_len = e->len;
         e->len = raw_write_off;
         x64_mov_rr(e, 7, 0); /* mov rdi, rax */
@@ -370,6 +425,8 @@ int tape_lower_x64_elf(const char *tape_path, const char *elf_path) {
         e1(e, 0x0f); e1(e, 0x05); /* syscall */
         while (e->len < save_len && e->len < raw_write_end) e1(e, 0x90);
         e->len = save_len;
+        strcpy(e->lbl_name[e->nlbls], "__tape_exit");
+        e->lbl_off[e->nlbls++] = raw_write_off;
         strncpy(e->lbl_name[e->nlbls], "__tape_write_fd", 63);
         e->lbl_off[e->nlbls++] = e->len;
         e1(e, 0x51); e1(e, 0x52); e1(e, 0x56); e1(e, 0x57);
@@ -383,30 +440,60 @@ int tape_lower_x64_elf(const char *tape_path, const char *elf_path) {
         e1(e, 0x5f); e1(e, 0x5e); e1(e, 0x5a); e1(e, 0x59);
         e1(e, 0xc3);
     }
+    int linux_call = 0, linux_env = 0;
+    for (int i = 0; i < e->nfix; i++) {
+        linux_call |= strcmp(e->fix_sym[i], "__tape_linux_call") == 0;
+        linux_env |= strcmp(e->fix_sym[i], "__tape_linux_envp") == 0;
+    }
+    if (e->nlbls + linux_call + linux_env > X64_MAX_LABELS ||
+        ((linux_call || linux_env) && !x64_code_room(e, 64))) goto invalid_mem;
+    if (linux_call) {
+        strcpy(e->lbl_name[e->nlbls], "__tape_linux_call");
+        e->lbl_off[e->nlbls++] = e->len;
+        /* r0..r5 are arguments; the low word of r6 is the x86-64 syscall number. */
+        e1(e, 0x41); e1(e, 0x51);  /* push r9 (Tape frame pointer) */
+        x64_mov_rr(e, 9, 7);
+        x64_mov_rr(e, 7, 0);
+        e1(e, 0x44); e1(e, 0x89); e1(e, 0xc0); /* mov eax, r8d */
+        x64_mov_rr(e, 8, 6);
+        x64_mov_rr(e, 6, 1);
+        x64_mov_rr(e, 10, 3);
+        e1(e, 0x0f); e1(e, 0x05);
+        e1(e, 0x41); e1(e, 0x59);  /* pop r9 */
+        e1(e, 0xc3);
+    }
+    if (linux_env) {
+        strcpy(e->lbl_name[e->nlbls], "__tape_linux_envp");
+        e->lbl_off[e->nlbls++] = e->len;
+        x64_mov_rr(e, 0, 15);
+        e1(e, 0xc3);
+    }
     fclose(f);
 
     uint64_t base_vaddr = 0x400000ULL;
     uint64_t code_off = 128; /* 64B ELF hdr + 56B Phdr + 8B pad */
     uint64_t data_off = (code_off + (uint64_t)e->len + 15) & ~15ULL;
     uint64_t total_sz = data_off + (uint64_t)(e->dlen > 0 ? e->dlen : 16);
+    uint64_t mem_sz = total_sz + (unsigned)e->blen;
 
     /* Patch fixups */
     for (int i = 0; i < e->nfix; i++) {
         if (e->fix_kind[i] == 0) {
             int target = -1;
             for (int k = 0; k < e->nlbls; k++) if (strcmp(e->lbl_name[k], e->fix_sym[i]) == 0) { target = e->lbl_off[k]; break; }
-            if (target < 0) { void *ef = e; free(ef); return -1; }
+            if (target < 0) { x64_emit_free(e); return -1; }
             int32_t rel = (int32_t)(target - (e->fix_off[i] + 4));
             put_u32(e->code + e->fix_off[i], (uint32_t)rel);
         } else {
             int soff = -1;
             for (int k = 0; k < e->nsyms; k++) if (strcmp(e->sym_name[k], e->fix_sym[i]) == 0) { soff = e->sym_off[k]; break; }
             uint64_t vaddr = base_vaddr + data_off + (uint64_t)soff;
-            if (soff < 0) {
+            if (soff < -1) vaddr = base_vaddr + total_sz + (unsigned)(-2 - soff);
+            if (soff == -1) {
                 int target = -1;
                 for (int k = 0; k < e->nlbls; k++)
                     if (strcmp(e->lbl_name[k], e->fix_sym[i]) == 0) { target = e->lbl_off[k]; break; }
-                if (target < 0) { void *ef = e; free(ef); return -1; }
+                if (target < 0) { x64_emit_free(e); return -1; }
                 vaddr = base_vaddr + code_off + (uint64_t)target;
             }
             put_u64(e->code + e->fix_off[i], vaddr);
@@ -414,6 +501,7 @@ int tape_lower_x64_elf(const char *tape_path, const char *elf_path) {
     }
 
     unsigned char *img = calloc(1, (size_t)total_sz);
+    if (!img) { x64_emit_free(e); return -1; }
     /* ELF64 header */
     img[0]=0x7f; img[1]='E'; img[2]='L'; img[3]='F';
     img[4]=2; img[5]=1; img[6]=1; /* 64-bit, LE, v1 */
@@ -432,17 +520,17 @@ int tape_lower_x64_elf(const char *tape_path, const char *elf_path) {
     put_u64(img+80, base_vaddr);
     put_u64(img+88, base_vaddr);
     put_u64(img+96, total_sz);
-    put_u64(img+104, total_sz);
+    put_u64(img+104, mem_sz);
     put_u64(img+112, 0x1000);
 
     memcpy(img + code_off, e->code, (size_t)e->len);
     if (e->dlen > 0) memcpy(img + data_off, e->data, (size_t)e->dlen);
 
     FILE *of = fopen(elf_path, "wb");
-    if (!of) { free(img); free(e); return -1; }
+    if (!of) { free(img); x64_emit_free(e); return -1; }
     fwrite(img, 1, (size_t)total_sz, of);
     fclose(of);
     chmod(elf_path, 0755);
-    free(img); free(e);
+    free(img); x64_emit_free(e);
     return 0;
 }

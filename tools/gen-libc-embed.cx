@@ -5,14 +5,153 @@
 #pragma cx use cx_pkgs_lock::pkgs_commit
 
 static const char *pkgs;
-static void emit_c_str_text(FILE *out, const char *s) {
-    while (*s) {
-        int c = *s++;
-        if (c == '\\') fputs("\\\\", out);
-        else if (c == '"') fputs("\\\"", out);
-        else if (c == '\n') fputs("\\n\"\n    \"", out);
-        else if (c != '\r') fputc(c, out);
+typedef struct {
+    unsigned char *bytes;
+    int used, cap;
+} EmbedText;
+
+static EmbedText archive;
+
+static void append_byte(EmbedText *out, unsigned char c) {
+    if (out->used == out->cap) {
+        if (out->cap >= 0x40000000) {
+            fprintf(stderr, "GEN_LIBC FAIL: embedded source too large\n");
+            exit(1);
+        }
+        out->cap = out->cap ? out->cap * 2 : 1024;
+        unsigned char *bytes = realloc(out->bytes, out->cap);
+        if (!bytes) { fprintf(stderr, "GEN_LIBC FAIL: source allocation\n"); exit(1); }
+        out->bytes = bytes;
     }
+    out->bytes[out->used++] = c;
+}
+
+static void emit_c_str_text(EmbedText *out, const char *s) {
+    while (*s) {
+        unsigned char c = *s++;
+        if (c != '\r') append_byte(out, c);
+    }
+}
+
+/* Literal runs use tags 0..127. Matches use tags 128..191 for one
+ * distance byte and 192..255 for two. Distances are stored minus one. */
+static void emit_byte(FILE *out, unsigned byte, int *used) {
+    if ((*used % 24) == 0) fputs(*used ? "\"\n    \"" : "    \"", out);
+    fprintf(out, "\\%03o", byte);
+    ++*used;
+}
+
+static void emit_literals(EmbedText *out, const unsigned char *text, int start, int len) {
+    if (!len) return;
+    append_byte(out, len - 1);
+    for (int j = 0; j < len; j++) append_byte(out, text[start + j]);
+}
+
+static int pack_lz(EmbedText *pack, const EmbedText *src) {
+    int n = src->used;
+    if (!n) return 0;
+    int *prev = malloc((size_t)n * sizeof *prev);
+    if (!prev) return 0;
+    int head[4096];
+    for (int i = 0; i < 4096; i++) head[i] = -1;
+    const unsigned char *text = src->bytes;
+    int start = 0, i = 0;
+    while (i < n) {
+        int len = 0, distance = 0;
+        int end = i + 1;
+        for (int j = i; j < end && j + 2 < n; j++) {
+            unsigned hash = (text[j] * 251u + text[j + 1] * 31u + text[j + 2]) & 4095u;
+            int at = head[hash];
+            prev[j] = at;
+            head[hash] = j;
+            if (j != i) continue;
+            int limit = n - i < 66 ? n - i : 66;
+            for (int probes = 0; at >= 0 && i - at <= 65536 && probes < 192; probes++, at = prev[at]) {
+                int k = 0;
+                while (k < limit && text[i + k] == text[at + k]) k++;
+                if (k >= (i - at <= 256 ? 3 : 4) && k > len) {
+                    len = k;
+                    distance = i - at;
+                    if (k == limit) break;
+                }
+            }
+            if (len) end = i + len;
+        }
+        if (len) {
+            emit_literals(pack, text, start, i - start);
+            int wide = distance > 256;
+            append_byte(pack, (wide ? 192 : 128) + len - 3);
+            append_byte(pack, (distance - 1) & 255);
+            if (wide) append_byte(pack, (distance - 1) >> 8);
+            start = end;
+        } else if (end - start == 128) {
+            emit_literals(pack, text, start, end - start);
+            start = end;
+        }
+        i = end;
+    }
+    emit_literals(pack, text, start, i - start);
+    free(prev);
+    return 1;
+}
+
+static int lightest(const int *weight, const int *parent, int end) {
+    int best = -1;
+    for (int i = 0; i < end; i++)
+        if (weight[i] && !parent[i] && (best < 0 || weight[i] < weight[best])) best = i;
+    return best;
+}
+
+static int emit_archive(FILE *out) {
+    EmbedText pack = {0};
+    if (!pack_lz(&pack, &archive)) return 0;
+    int weight[511] = {0}, parent[511] = {0};
+    for (int i = 0; i < pack.used; i++) weight[pack.bytes[i]]++;
+    fputs("static const char *lc_archive(void) {\n", out);
+    fprintf(out, "    static char text[%d];\n    if (*text) return text;\n"
+                 "    char packets[%d];\n    static const char tree[] =\n", archive.used, pack.used);
+    int used = 0, root = 256;
+    for (; root < 511; root++) {
+        int a = lightest(weight, parent, root);
+        if (a < 0) { free(pack.bytes); return 0; }
+        parent[a] = root;
+        int b = lightest(weight, parent, root);
+        if (b < 0) break;
+        parent[b] = -root;
+        weight[root] = weight[a] + weight[b];
+        emit_byte(out, a & 255, &used);
+        emit_byte(out, a >> 8, &used);
+        emit_byte(out, b & 255, &used);
+        emit_byte(out, b >> 8, &used);
+    }
+    if (!used) { free(pack.bytes); return 0; }
+    fputs("\";\n    static const char bits[] =\n", out);
+    used = 0;
+    unsigned byte = 0;
+    int count = 0;
+    for (int i = 0; i < pack.used; i++) {
+        int node = pack.bytes[i], len = 0;
+        unsigned long long code = 0;
+        while (node != root - 1) {
+            int p = parent[node];
+            code = (code << 1) | (p < 0);
+            len++;
+            node = p < 0 ? -p : p;
+        }
+        while (len--) {
+            byte |= (unsigned)(code & 1) << count++;
+            code >>= 1;
+            if (count == 8) { emit_byte(out, byte, &used); byte = 0; count = 0; }
+        }
+    }
+    if (count) emit_byte(out, byte, &used);
+    fputs("\";\n    lc_unhuff(packets, sizeof packets, tree, sizeof tree - 1, bits, sizeof bits - 1);\n"
+          "    lc_unpack(text, sizeof text, packets, sizeof packets);\n    return text;\n}\n", out);
+    free(pack.bytes);
+    free(archive.bytes);
+    archive.bytes = 0;
+    archive.used = archive.cap = 0;
+    return !ferror(out);
 }
 
 static char *fgets_lf(char *buf, int cap, FILE *f) {
@@ -25,7 +164,7 @@ static char *fgets_lf(char *buf, int cap, FILE *f) {
     return buf;
 }
 
-static int emit_linux_integer_tail(FILE *in, FILE *out) {
+static int emit_linux_integer_tail(FILE *in, EmbedText *out) {
     static const char *old_tail[] = {
         "      if (!left && !zpad) { while (pad > 0) { if (pos + 1 < cap) dst[pos] = ' '; pos++; pad--; } }\n",
         "      if (is_neg) { if (pos + 1 < cap) dst[pos] = '-'; pos++; }\n",
@@ -59,7 +198,7 @@ static int emit_linux_integer_tail(FILE *in, FILE *out) {
     return 1;
 }
 
-static void emit_arm_streams(FILE *out) {
+static void emit_arm_streams(EmbedText *out) {
     emit_c_str_text(out,
         "struct __cx_stream { struct __cx_stream *next; int fd; int error; int line; size_t used; char data[4096]; };\n"
         "static struct __cx_stream *__cx_streams;\n"
@@ -148,14 +287,15 @@ static void emit_arm_streams(FILE *out) {
 }
 
 /* Specialize locked inputs without modifying their upstream snapshots. */
-static int emit_c_str_fn(FILE *out, const char *fn_name, const char *path, int mode) {
+static int emit_c_str_fn(FILE *file, const char *fn_name, const char *path, int mode) {
     int f64 = mode == 2;
     int format = mode == 1 || f64;
     int stream = mode == 3;
     int arm_stream = mode == 5;
     FILE *in = fopen(path, "rb");
     if (!in) { fprintf(stderr, "GEN_LIBC FAIL: cannot open %s\n", path); return 0; }
-    fprintf(out, "const char *%s(void) {\n    return\n    \"", fn_name);
+    EmbedText *out = &archive;
+    int start = out->used;
     if (arm_stream) emit_arm_streams(out);
     char line[1024];
     int anchors = 0;
@@ -165,8 +305,16 @@ static int emit_c_str_fn(FILE *out, const char *fn_name, const char *path, int m
     int stream_anchors = 0;
     int linux_integer_anchors = 0;
     while (fgets_lf(line, sizeof line, in)) {
-        if (mode == 6 && strcmp(line, "#pragma cx module cx_fp_literal\n") == 0) continue;
-        if (mode == 6 && strcmp(line, "/* Compiler-only literal APIs */\n") == 0) break;
+        if (mode == 6) {
+            if (strcmp(line, "#pragma cx module cx_fp_literal\n") == 0) continue;
+            if (strcmp(line, "/* Compiler-only literal APIs */\n") == 0) break;
+            /* Keep injected runtime helpers distinct from the compiler's own.
+             * A bootstrap seed can inject an older copy while compiling cx. */
+            for (char *p = line; (p = strstr(p, "fp_dec_")) != 0; p += 7) {
+                p[0] = 'c';
+                p[1] = 'x';
+            }
+        }
         char *stream_write = (stream || mode == 4 || arm_stream) ? strstr(line, "write(fd, ") : 0;
         if (stream_write) {
             if (arm_stream && strcmp(line, "  long n = write(fd, ptr, sz * nmemb);\n") == 0)
@@ -314,9 +462,13 @@ static int emit_c_str_fn(FILE *out, const char *fn_name, const char *path, int m
         (!f64 || (anchors == 31 && slot_anchors == 7 && slot_reads == 3 && linux_integer_anchors == 31)) &&
         (!stream || stream_anchors == 6) && (mode != 4 || stream_anchors == 3) &&
         (!arm_stream || stream_anchors == 9);
-    if (!ok) fprintf(stderr, "GEN_LIBC FAIL: read or specialization anchors for %s\n", path);
-    fprintf(out, "\";\n}\n\n");
-    fclose(in);
+    if (fclose(in)) ok = 0;
+    if (ok && out->used == start) ok = 0;
+    if (ok) {
+        append_byte(out, 0);
+        fprintf(file, "const char *%s(void) { return lc_archive() + %d; }\n", fn_name, start);
+    }
+    if (!ok) fprintf(stderr, "GEN_LIBC FAIL: read, packing or specialization anchors for %s\n", path);
     return ok;
 }
 
@@ -327,10 +479,136 @@ static int emit_pkg(FILE *out, const char *fn_name, const char *leaf, int mode) 
     return n >= 0 && n < (int)sizeof full && emit_c_str_fn(out, fn_name, full, mode);
 }
 
-static int generate(const char *dst) {
+static int emit_fragment_end(FILE *out, int numbered, const char *name, int start) {
+    if (archive.used == start) return 0;
+    append_byte(&archive, 0);
+    if (numbered) fprintf(out, "    %d,\n", start);
+    else fprintf(out, "const char *%s(void) { return lc_archive() + %d; }\n", name, start);
+    return !ferror(out);
+}
+
+/* The headers choose a source accessor; body lines are already native or
+ * tape source and enter the archive verbatim apart from checkout LF. */
+static int emit_fragment_file(FILE *out, const char *path, int numbered) {
+    FILE *in = fopen(path, "rb");
+    if (!in) { fprintf(stderr, "GEN_LIBC FAIL: cannot open %s\n", path); return 0; }
+    const char *marker = numbered ? "%part " : "@fragment\t";
+    size_t mlen = strlen(marker);
+    char line[1024], name[80];
+    int start = archive.used, count = 0, have_fragment = 0, ok = 1;
+    if (numbered) fputs("static const int lc_tape_stdio_parts[] = {\n", out);
+    else if (!fgets_lf(line, sizeof line, in) || line[0] != '#') ok = 0;
+    while (ok && fgets_lf(line, sizeof line, in)) {
+        size_t n = strlen(line);
+        if (!n || line[n - 1] != '\n') { ok = 0; break; }
+        if (strncmp(line, marker, mlen) == 0) {
+            if (have_fragment) {
+                if (!emit_fragment_end(out, numbered, name, start)) { ok = 0; break; }
+                count++;
+            }
+            line[--n] = 0;
+            const char *id = line + mlen;
+            if (numbered) {
+                char expected[32];
+                snprintf(expected, sizeof expected, "%d", count);
+                if (strcmp(id, expected) != 0) { ok = 0; break; }
+            } else {
+                if (n - mlen >= sizeof name ||
+                    (strncmp(id, "cx_shared_", 10) != 0 && strncmp(id, "cx_libc_src_x64_", 16) != 0)) {
+                    ok = 0; break;
+                }
+                for (size_t j = 0; id[j]; j++) {
+                    char c = id[j];
+                    if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) ok = 0;
+                }
+                memcpy(name, id, n - mlen + 1);
+            }
+            have_fragment = 1;
+            start = archive.used;
+        } else {
+            if (!have_fragment) { ok = 0; break; }
+            for (size_t j = 0; j < n; j++) append_byte(&archive, (unsigned char)line[j]);
+        }
+    }
+    if (ferror(in)) ok = 0;
+    if (fclose(in)) ok = 0;
+    if (!ok || !count || !emit_fragment_end(out, numbered, name, start)) {
+        fprintf(stderr, "GEN_LIBC FAIL: invalid source fragments in %s\n", path);
+        return 0;
+    }
+    if (numbered) fputs(
+        "};\n"
+        "const char *tape_stdio_text(int part) {\n"
+        "    if ((unsigned)part >= sizeof lc_tape_stdio_parts / sizeof lc_tape_stdio_parts[0]) return 0;\n"
+        "    return lc_archive() + lc_tape_stdio_parts[part];\n"
+        "}\n", out);
+    return !ferror(out);
+}
+
+static void emit_decoder(FILE *out, const char *kind) {
+    fputs(
+        "/* All fragments share one dictionary. The serial driver expands the\n"
+        " * archive on its first lookup; fragment addresses then stay stable. */\n"
+        "static const char *lc_archive(void);\n", out);
+    fprintf(out,
+        "static void lc_bad_archive(void) {\n"
+        "    fprintf(stderr, \"cx: malformed embedded %s source\\n\");\n"
+        "    exit(2);\n"
+        "}\n", kind);
+    fputs(
+        "static void lc_unhuff(char *dst, int size, const char *tree, int treesize,\n"
+        "                      const char *bits, int count) {\n"
+        "    const unsigned char *nodes = (const unsigned char *)tree;\n"
+        "    const unsigned char *src = (const unsigned char *)bits;\n"
+        "    int byte = 0, bit = 0, root = 255 + treesize / 4;\n"
+        "    for (int out = 0; out < size; out++) {\n"
+        "        int cur = root;\n"
+        "        while (cur >= 256) {\n"
+        "            if (byte >= count) { lc_bad_archive(); return; }\n"
+        "            int edge = (cur - 256) * 4 + 2 * ((src[byte] >> bit) & 1);\n"
+        "            int child = nodes[edge] | (nodes[edge + 1] << 8);\n"
+        "            if (child >= cur) { lc_bad_archive(); return; }\n"
+        "            cur = child;\n"
+        "            if (++bit == 8) { bit = 0; byte++; }\n"
+        "        }\n"
+        "        dst[out] = (char)cur;\n"
+        "    }\n"
+        "    if (byte + (bit != 0) != count) lc_bad_archive();\n"
+        "}\n"
+        "static void lc_unpack(char *dst, int size, const char *bytes, int count) {\n"
+        "    const unsigned char *src = (const unsigned char *)bytes;\n"
+        "    int out = 0, in = 0;\n"
+        "    while (in < count) {\n"
+        "        int tag = src[in++];\n"
+        "        if (tag < 128) {\n"
+        "            int n = tag + 1;\n"
+        "            if (n > count - in || n > size - out) goto malformed;\n"
+        "            memcpy(dst + out, src + in, n);\n"
+        "            in += n;\n"
+        "            out += n;\n"
+        "        } else {\n"
+        "            int n = (tag & 63) + 3;\n"
+        "            int wide = tag >= 192;\n"
+        "            if (count - in < 1 + wide || n > size - out) goto malformed;\n"
+        "            int distance = src[in++];\n"
+        "            if (wide) distance |= src[in++] << 8;\n"
+        "            distance++;\n"
+        "            if (distance > out) goto malformed;\n"
+        "            for (int j = 0; j < n; j++, out++) dst[out] = dst[out - distance];\n"
+        "        }\n"
+        "    }\n"
+        "    if (out != size || dst[size - 1] != 0) goto malformed;\n"
+        "    return;\n"
+        "malformed:\n"
+        "    lc_bad_archive();\n"
+        "}\n\n", out);
+}
+
+static int generate_libc(const char *dst) {
     FILE *out = fopen(dst, "wb");
     if (!out) return 0;
-    fputs("/* Generated by tools/gen-libc-embed.cx from locked cx-pkgs std/libc/*.cx -- DO NOT EDIT. */\n\n", out);
+    fputs("/* Generated by tools/gen-libc-embed.cx from locked cx-pkgs and native runtime sources -- DO NOT EDIT. */\n\n", out);
+    emit_decoder(out, "libc");
     if (!emit_pkg(out, "cx_libc_src_strpbrk", "strpbrk.cx", 0)) { fclose(out); return 0; }
     if (!emit_pkg(out, "cx_libc_src_file_core", "file_core.cx", 0)) { fclose(out); return 0; }
     if (!emit_pkg(out, "cx_libc_src_file_core_buffered", "file_core.cx", 3)) { fclose(out); return 0; }
@@ -340,6 +618,8 @@ static int generate(const char *dst) {
     if (!emit_pkg(out, "cx_libc_src_sscanf", "sscanf.cx", 0)) { fclose(out); return 0; }
     if (!emit_pkg(out, "cx_libc_src_snprintf", "snprintf.cx", 1)) { fclose(out); return 0; }
     if (!emit_c_str_fn(out, "cx_libc_src_f64_runtime", "src/cx_f64_format_runtime.cx", 0)) { fclose(out); return 0; }
+    if (!emit_c_str_fn(out, "cx_libc_src_tape_wide_math", "src/cx_tape_wide_math.cx", 0)) { fclose(out); return 0; }
+    if (!emit_c_str_fn(out, "cx_libc_src_tape_wide_format", "src/cx_tape_wide_format.cx", 0)) { fclose(out); return 0; }
     if (!emit_c_str_fn(out, "cx_libc_src_trig_reduce", "src/cx_trig_reduce.cx", 0)) { fclose(out); return 0; }
     if (!emit_c_str_fn(out, "cx_libc_src_trig", "src/cx_trig_runtime.cx", 0)) { fclose(out); return 0; }
     if (!emit_c_str_fn(out, "cx_libc_src_arm_trig", "src/cx_arm_trig_runtime.cx", 0)) { fclose(out); return 0; }
@@ -355,12 +635,19 @@ static int generate(const char *dst) {
     if (!emit_pkg(out, "cx_libc_src_perror_linux", "cx_perror_linux.cx", 0)) { fclose(out); return 0; }
     if (!emit_pkg(out, "cx_libc_src_darwin_dirent", "cx_darwin_dirent.cx", 0)) { fclose(out); return 0; }
     if (!emit_c_str_fn(out, "cx_libc_src_decimal", "src/cx_fp_literal.cx", 6)) { fclose(out); return 0; }
+    if (!emit_fragment_file(out, "src/cx_native_x64_preludes.src", 0)) { fclose(out); return 0; }
+    if (!emit_archive(out)) { fclose(out); return 0; }
     fputs(
-        "static int lc_idch(char c) {\n"
+        "\nstatic int lc_idch(char c) {\n"
         "    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';\n"
         "}\n"
-        "static int lc_ident_eq(const char *start, long len, const char *name) {\n"
-        "    return len == (long)strlen(name) && strncmp(start, name, (size_t)len) == 0;\n"
+        "static int lc_ident_any(const char *start, long len, const char *names) {\n"
+        "    while (*names) {\n"
+        "        long n = (long)strlen(names);\n"
+        "        if (len == n && strncmp(start, names, (size_t)len) == 0) return 1;\n"
+        "        names += n + 1;\n"
+        "    }\n"
+        "    return 0;\n"
         "}\n"
         "void cx_libc_runtime_needs(const char *src, int *lookup, int *edit, int *time_fmt, int *process_strings) {\n"
         "    const char *p = src;\n"
@@ -384,20 +671,23 @@ static int generate(const char *dst) {
         "            const char *start = p++;\n"
         "            while (lc_idch(*p)) p++;\n"
         "            long n = p - start;\n"
-        "            if (!*lookup && lc_ident_eq(start, n, \"getenv\")) *lookup = 1;\n"
-        "            if (!*edit && (lc_ident_eq(start, n, \"setenv\") || lc_ident_eq(start, n, \"unsetenv\"))) *edit = 1;\n"
-        "            if (!*time_fmt && (lc_ident_eq(start, n, \"gmtime_r\") || lc_ident_eq(start, n, \"localtime_r\") ||\n"
-        "                lc_ident_eq(start, n, \"strftime\") || lc_ident_eq(start, n, \"mktime\") || lc_ident_eq(start, n, \"timegm\"))) *time_fmt = 1;\n"
-        "            if (!*process_strings && (lc_ident_eq(start, n, \"usleep\") || lc_ident_eq(start, n, \"sleep\") ||\n"
-        "                lc_ident_eq(start, n, \"execl\") || lc_ident_eq(start, n, \"strcat\") || lc_ident_eq(start, n, \"strncat\"))) *process_strings = 1;\n"
+        "            if (!*lookup && lc_ident_any(start, n, \"getenv\\0\")) *lookup = 1;\n"
+        "            if (!*edit && lc_ident_any(start, n, \"setenv\\0unsetenv\\0\")) *edit = 1;\n"
+        "            if (!*time_fmt && lc_ident_any(start, n, \"gmtime_r\\0localtime_r\\0strftime\\0mktime\\0timegm\\0\")) *time_fmt = 1;\n"
+        "            if (!*process_strings && lc_ident_any(start, n, \"usleep\\0sleep\\0execl\\0strcat\\0strncat\\0\")) *process_strings = 1;\n"
         "            if (*lookup && *edit && *time_fmt && *process_strings) break;\n"
         "        } else p++;\n"
         "    }\n"
         "}\n"
-        "/* True if sym is called as sym( in src AND not defined by user as sym(...) { */\n"
         "static int lc_has_undef_call(const char *src, const char *sym) {\n"
-        "    if (strstr(src, sym) == 0) return 0;\n"
-        "    return 1;\n"
+        "    return strstr(src, sym) != 0;\n"
+        "}\n"
+        "static int lc_any_substring(const char *src, const char *names) {\n"
+        "    while (*names) {\n"
+        "        if (strstr(src, names)) return 1;\n"
+        "        names += strlen(names) + 1;\n"
+        "    }\n"
+        "    return 0;\n"
         "}\n"
         "static int lc_mentions_identifier(const char *src, const char *sym) {\n"
         "    size_t n = strlen(sym);\n"
@@ -409,34 +699,16 @@ static int generate(const char *dst) {
         "    return 0;\n"
         "}\n"
         "int cx_libc_need_stdout(const char *src) {\n"
-        "    return lc_has_undef_call(src, \"puts\") || lc_has_undef_call(src, \"putchar\") || lc_has_undef_call(src, \"fflush\");\n"
+        "    return lc_any_substring(src, \"puts\\0putchar\\0fflush\\0\");\n"
         "}\n"
         "int cx_libc_need_strpbrk(const char *src) {\n"
         "    return lc_has_undef_call(src, \"strpbrk\");\n"
         "}\n"
         "int cx_libc_need_file_core(const char *src) {\n"
-        "    if (lc_has_undef_call(src, \"fopen\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"fdopen\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"fclose\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"fwrite\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"fread\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"fgetc\")) return 1;\n"
-        "    if (lc_mentions_identifier(src, \"getc\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"getchar\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"ungetc\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"feof\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"clearerr\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"rewind\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"fseek\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"ftell\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"ferror\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"fputc\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"fputs\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"fgets\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"remove\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"popen\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"pclose\")) return 1;\n"
-        "    return 0;\n"
+        "    return lc_any_substring(src, \"fopen\\0fdopen\\0fclose\\0fwrite\\0fread\\0fgetc\\0\") ||\n"
+        "           lc_mentions_identifier(src, \"getc\") ||\n"
+        "           lc_any_substring(src, \"getchar\\0ungetc\\0feof\\0clearerr\\0rewind\\0fseek\\0ftell\\0\"\n"
+        "                                 \"ferror\\0fputc\\0fputs\\0fgets\\0remove\\0popen\\0pclose\\0\");\n"
         "}\n"
         "int cx_libc_need_sscanf(const char *src) {\n"
         "    return lc_has_undef_call(src, \"sscanf\");\n"
@@ -445,43 +717,60 @@ static int generate(const char *dst) {
         "    return lc_has_undef_call(src, \"perror\");\n"
         "}\n"
         "int cx_libc_need_snprintf(const char *src) {\n"
-        "    if (lc_has_undef_call(src, \"snprintf\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"printf\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"fprintf\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"cx_fmt\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"tx_fmt\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"tx_snprintf\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"inet_pton\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"inet_ntop\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"getaddrinfo\")) return 1;\n"
-        "    return 0;\n"
+        "    return lc_any_substring(src, \"snprintf\\0printf\\0fprintf\\0cx_fmt\\0tx_fmt\\0tx_snprintf\\0\"\n"
+        "                                \"inet_pton\\0inet_ntop\\0getaddrinfo\\0\");\n"
         "}\n"
         "int cx_libc_need_strtol(const char *src) {\n"
-        "    if (lc_has_undef_call(src, \"strtol\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"strtoul\")) return 1;\n"
-        "    return 0;\n"
+        "    return lc_any_substring(src, \"strtol\\0strtoul\\0\");\n"
         "}\n"
         "int cx_libc_need_decimal(const char *src) {\n"
-        "    if (lc_has_undef_call(src, \"strtod\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"atof\")) return 1;\n"
-        "    return 0;\n"
+        "    return lc_any_substring(src, \"strtod\\0atof\\0\");\n"
         "}\n"
         "int cx_libc_need_string_extra(const char *src) {\n"
-        "    if (lc_has_undef_call(src, \"strdup\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"strncpy\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"strcspn\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"strspn\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"strtok\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"realpath\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"bsearch\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"cx_path_join\")) return 1;\n"
-        "    if (lc_has_undef_call(src, \"mkdtemp\")) return 1;\n"
-        "    return 0;\n"
+        "    return lc_any_substring(src, \"strdup\\0strncpy\\0strcspn\\0strspn\\0strtok\\0realpath\\0\"\n"
+        "                                \"bsearch\\0cx_path_join\\0mkdtemp\\0\");\n"
         "}\n",
         out
     );
-    fclose(out);
-    return 1;
+    return fclose(out) == 0;
+}
+
+static int generate_tape_stdio(const char *dst) {
+    FILE *out = fopen(dst, "wb");
+    if (!out) return 0;
+    fputs("#pragma cx module cx_tape_stdio_gen\n\n"
+          "/* Generated by tools/gen-libc-embed.cx from src/cx_tape_stdio.tape -- DO NOT EDIT. */\n\n", out);
+    fputs("#define lc_archive ts_archive\n#define lc_unhuff ts_unhuff\n"
+          "#define lc_unpack ts_unpack\n#define lc_bad_archive ts_bad_archive\n\n", out);
+    emit_decoder(out, "Tape stdio");
+    int ok = emit_fragment_file(out, "src/cx_tape_stdio.tape", 1) && emit_archive(out);
+    fputs("\n#undef lc_archive\n#undef lc_unhuff\n#undef lc_unpack\n#undef lc_bad_archive\n", out);
+    return fclose(out) == 0 && ok;
+}
+
+static int check_generated(const char *path, const char *scratch, int (*generate)(const char *)) {
+    if (!generate(scratch)) return 0;
+    FILE *a = fopen(path, "rb");
+    FILE *b = fopen(scratch, "rb");
+    if (!a || !b) {
+        if (a) fclose(a);
+        if (b) fclose(b);
+        remove(scratch);
+        fprintf(stderr, "GEN_LIBC FAIL: missing %s\n", path);
+        return 0;
+    }
+    int ok = 1;
+    for (;;) {
+        int ca = fgetc(a), cb = fgetc(b);
+        if (ca != cb) { ok = 0; break; }
+        if (ca == EOF) break;
+    }
+    if (ferror(a) || ferror(b)) ok = 0;
+    if (fclose(a)) ok = 0;
+    if (fclose(b)) ok = 0;
+    remove(scratch);
+    if (!ok) fprintf(stderr, "GEN_LIBC FAIL: %s out of date\n", path);
+    return ok;
 }
 
 int main(int argc, char **argv) {
@@ -493,9 +782,10 @@ int main(int argc, char **argv) {
     if (!do_write && !do_check) { fprintf(stderr, "usage: gen-libc-embed.cx --write|--check\n"); return 2; }
     pkgs = pkgs_check();
     if (!pkgs) return 2;
+    const char *libc = "src/cx_libc_gen.cx", *stdio = "src/cx_tape_stdio_gen.cx";
     if (do_write) {
-        if (!generate("src/cx_libc_gen.cx")) return 1;
-        printf("GEN_LIBC WROTE src/cx_libc_gen.cx\n");
+        if (!generate_libc(libc) || !generate_tape_stdio(stdio)) return 1;
+        printf("GEN_LIBC WROTE %s and %s\n", libc, stdio);
         return 0;
     }
     const char *tmp = getenv("TMPDIR");
@@ -503,20 +793,10 @@ int main(int argc, char **argv) {
     if (!tmp || !*tmp) tmp = getenv("TMP");
     if (!tmp || !*tmp) tmp = "/tmp";
     char chk_path[512];
-    snprintf(chk_path, sizeof chk_path, "%s/cx_libc_gen.check.cx", tmp);
-    if (!generate(chk_path)) return 1;
-    FILE *a = fopen("src/cx_libc_gen.cx", "rb");
-    FILE *b = fopen(chk_path, "rb");
-    if (!a || !b) { if (a) fclose(a); if (b) fclose(b); remove(chk_path); fprintf(stderr, "GEN_LIBC FAIL: missing src/cx_libc_gen.cx\n"); return 1; }
-    int ok = 1;
-    for (;;) {
-        int ca = fgetc(a), cb = fgetc(b);
-        if (ca != cb) { ok = 0; break; }
-        if (ca == EOF) break;
-    }
-    fclose(a); fclose(b);
-    remove(chk_path);
-    if (!ok) { fprintf(stderr, "GEN_LIBC FAIL: src/cx_libc_gen.cx out of date\n"); return 1; }
-    printf("GEN_LIBC PASS (src/cx_libc_gen.cx matches cx-pkgs %s)\n", pkgs_commit());
+    int chk_len = snprintf(chk_path, sizeof chk_path, "%s/cx_libc_gen.check.cx", tmp);
+    if (chk_len < 0 || chk_len >= (int)sizeof chk_path) return 1;
+    if (!check_generated(libc, chk_path, generate_libc) ||
+        !check_generated(stdio, chk_path, generate_tape_stdio)) return 1;
+    printf("GEN_LIBC PASS (%s and %s match sources; cx-pkgs %s)\n", libc, stdio, pkgs_commit());
     return 0;
 }
