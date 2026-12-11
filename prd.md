@@ -70,5 +70,5 @@ or performance tests.
 | P2 | subcommand CLI `cx run/build/check/test/help/version` | design done, v0.5.103 |
 | P3 | workspace `cx.toml` + `cx.lock`, single-file scripts resolve std and cached cx-pkgs | design next |
 | P4 | `spec/` clauses as checkable fact tables; std API spec (`api.tsv`) complete; conform cases map to clause ids | design after P2 |
-| P5 | shared front end + one IR; x86_64/arm64 become emitters only | after P2/P3 |
-| P6 | nn arm and speed: baseline `cx run` cold/warm vs bun/python, shared tests across arms | needs owner priority |
+| P5 | one IR on tape for both arms, phases T0-T5, see plans/p5-tape-ir-design.md | after P2/P3 |
+| P6 | nn arm rejoins via tape cross-check (T1/T4), then speed vs bun/python on bench/ | needs owner priority |
