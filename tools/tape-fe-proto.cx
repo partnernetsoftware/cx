@@ -1,0 +1,743 @@
+/* P5 T2 Prototype v2: Minimal C99 -> Tapebin v1 text frontend.
+ * Supports:
+ *  - int64_t/int/double functions (0..2 args), recursion via software stack in .bss (r7 = fp)
+ *  - global scalars & global arrays (.bss)
+ *  - struct definitions + local/pointer member access (s.x, p->y)
+ *  - local scalars & arrays (a[i], &a[0], *p), double arithmetic (fadd64/fsub64/fmul64/fdiv64) + cvtid/cvtdi
+ *  - arithmetic (+ - * / %), comparisons (< <= > >= == !=), ternary (?:)
+ *  - if/else, while, for, switch/case/default, break/continue, return, function calls
+ */
+#include <ctype.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define FE_MAX_LOCS    32
+#define FE_MAX_GLOBS   32
+#define FE_MAX_STRUCTS 16
+#define FE_MAX_FIELDS  16
+#define FE_MAX_LOOPS   16
+#define FE_FRAME_SZ    256
+
+typedef struct {
+    char name[32];
+    char fname[FE_MAX_FIELDS][32];
+    int foff[FE_MAX_FIELDS];
+    int nfields;
+    int size;
+} FeStruct;
+
+typedef struct {
+    const char *src;
+    const char *p;
+    FILE *out;
+    /* Locals */
+    char loc_name[FE_MAX_LOCS][32];
+    int loc_off[FE_MAX_LOCS];
+    int loc_is_arr[FE_MAX_LOCS];
+    int loc_is_dbl[FE_MAX_LOCS];
+    int loc_sid[FE_MAX_LOCS]; /* >=0 if struct or struct* */
+    int nlocs;
+    int next_off;
+    /* Globals */
+    char glob_name[FE_MAX_GLOBS][32];
+    int glob_is_arr[FE_MAX_GLOBS];
+    int glob_is_dbl[FE_MAX_GLOBS];
+    int nglobs;
+    /* Structs */
+    FeStruct structs[FE_MAX_STRUCTS];
+    int nstructs;
+    /* Break/continue label stacks */
+    int brk_lbl[FE_MAX_LOOPS];
+    int cont_lbl[FE_MAX_LOOPS];
+    int nloops;
+    /* Last expression type: 1 if double, 0 if int64 */
+    int last_dbl;
+    int lbl_id;
+    int err;
+} Fe;
+
+static void fe_ws(Fe *f) {
+    while (*f->p) {
+        if (*f->p == ' ' || *f->p == '\t' || *f->p == '\n' || *f->p == '\r') { f->p++; continue; }
+        if (f->p[0] == '/' && f->p[1] == '/') { while (*f->p && *f->p != '\n') f->p++; continue; }
+        if (f->p[0] == '/' && f->p[1] == '*') {
+            f->p += 2;
+            while (*f->p && !(f->p[0] == '*' && f->p[1] == '/')) f->p++;
+            if (*f->p) f->p += 2;
+            continue;
+        }
+        break;
+    }
+}
+
+static int fe_eat(Fe *f, const char *kw) {
+    fe_ws(f);
+    size_t n = strlen(kw);
+    if (strncmp(f->p, kw, n) != 0) return 0;
+    if (isalnum((unsigned char)kw[0]) && (isalnum((unsigned char)f->p[n]) || f->p[n] == '_')) return 0;
+    f->p += n;
+    return 1;
+}
+
+static int fe_ident(Fe *f, char *buf, size_t cap) {
+    fe_ws(f);
+    if (!isalpha((unsigned char)*f->p) && *f->p != '_') return 0;
+    size_t n = 0;
+    while (isalnum((unsigned char)*f->p) || *f->p == '_') {
+        if (n + 1 < cap) buf[n++] = *f->p;
+        f->p++;
+    }
+    buf[n] = 0;
+    return 1;
+}
+
+static int fe_find_loc(Fe *f, const char *name) {
+    for (int i = 0; i < f->nlocs; i++)
+        if (strcmp(f->loc_name[i], name) == 0) return i;
+    return -1;
+}
+
+static int fe_find_glob(Fe *f, const char *name) {
+    for (int i = 0; i < f->nglobs; i++)
+        if (strcmp(f->glob_name[i], name) == 0) return i;
+    return -1;
+}
+
+static int fe_find_struct(Fe *f, const char *name) {
+    for (int i = 0; i < f->nstructs; i++)
+        if (strcmp(f->structs[i].name, name) == 0) return i;
+    return -1;
+}
+
+static int fe_find_field(Fe *f, int sid, const char *fname) {
+    if (sid < 0 || sid >= f->nstructs) return -1;
+    FeStruct *s = &f->structs[sid];
+    for (int i = 0; i < s->nfields; i++)
+        if (strcmp(s->fname[i], fname) == 0) return s->foff[i];
+    return -1;
+}
+
+static int fe_add_loc(Fe *f, const char *name, int words, int is_arr, int is_dbl, int sid) {
+    if (f->nlocs >= FE_MAX_LOCS) { f->err = 1; return -1; }
+    int id = f->nlocs++;
+    strncpy(f->loc_name[id], name, 31);
+    f->loc_off[id] = f->next_off;
+    f->loc_is_arr[id] = is_arr;
+    f->loc_is_dbl[id] = is_dbl;
+    f->loc_sid[id] = sid;
+    f->next_off += words * 8;
+    return id;
+}
+
+static void fe_expr(Fe *f);
+
+static void fe_push_r0(Fe *f, int *sp_off) {
+    fprintf(f->out, "store64 r7 %d r0\n", *sp_off);
+    *sp_off += 8;
+}
+
+static void fe_pop_reg(Fe *f, int *sp_off, const char *reg) {
+    *sp_off -= 8;
+    fprintf(f->out, "load64 %s r7 %d\n", reg, *sp_off);
+}
+
+static void fe_primary(Fe *f) {
+    fe_ws(f);
+    f->last_dbl = 0;
+    if (*f->p == '(') {
+        const char *sv = f->p;
+        f->p++;
+        if (fe_eat(f, "double") && fe_eat(f, ")")) {
+            fe_primary(f);
+            if (!f->last_dbl) fprintf(f->out, "cvtid r0 r0\n");
+            f->last_dbl = 1;
+            return;
+        }
+        f->p = sv + 1;
+        if ((fe_eat(f, "int64_t") || fe_eat(f, "int")) && fe_eat(f, ")")) {
+            fe_primary(f);
+            if (f->last_dbl) fprintf(f->out, "cvtdi r0 r0\n");
+            f->last_dbl = 0;
+            return;
+        }
+        f->p = sv + 1;
+        fe_expr(f);
+        if (!fe_eat(f, ")")) f->err = 1;
+        return;
+    }
+    if (*f->p == '-') {
+        f->p++;
+        fe_primary(f);
+        if (f->last_dbl) {
+            fprintf(f->out, "imm r1 0\ncvtid r1 r1\nfsub64 r0 r1 r0\n");
+        } else {
+            fprintf(f->out, "imm r1 0\nsub64 r0 r1 r0\n");
+        }
+        return;
+    }
+    if (*f->p == '*') {
+        f->p++;
+        fe_primary(f);
+        fprintf(f->out, "load64 r0 r0 0\n");
+        f->last_dbl = 0;
+        return;
+    }
+    if (*f->p == '&') {
+        f->p++;
+        char name[32];
+        if (!fe_ident(f, name, sizeof(name))) { f->err = 1; return; }
+        int id = fe_find_loc(f, name);
+        int gid = id < 0 ? fe_find_glob(f, name) : -1;
+        if (id >= 0) {
+            fprintf(f->out, "imm r1 %d\nadd64 r0 r7 r1\n", f->loc_off[id]);
+        } else if (gid >= 0) {
+            fprintf(f->out, ".lea r0 %s\n", f->glob_name[gid]);
+        } else { f->err = 1; return; }
+        if (fe_eat(f, "[")) {
+            int sp = f->next_off; f->next_off += 8;
+            fe_push_r0(f, &sp);
+            fe_expr(f);
+            if (!fe_eat(f, "]")) f->err = 1;
+            fprintf(f->out, "imm r2 8\nmul64 r0 r0 r2\n");
+            fe_pop_reg(f, &sp, "r1");
+            f->next_off -= 8;
+            fprintf(f->out, "add64 r0 r1 r0\n");
+        }
+        f->last_dbl = 0;
+        return;
+    }
+    if (isdigit((unsigned char)*f->p)) {
+        const char *ns = f->p;
+        while (isdigit((unsigned char)*f->p)) f->p++;
+        if (*f->p == '.') {
+            double dv = strtod(ns, (char **)&f->p);
+            uint64_t bits = 0;
+            memcpy(&bits, &dv, 8);
+            fprintf(f->out, "imm r0 %lld\n", (long long)bits);
+            f->last_dbl = 1;
+            return;
+        }
+        int64_t v = strtoll(ns, 0, 10);
+        fprintf(f->out, "imm r0 %lld\n", (long long)v);
+        f->last_dbl = 0;
+        return;
+    }
+    char name[32];
+    if (!fe_ident(f, name, sizeof(name))) { f->err = 1; return; }
+    if (fe_eat(f, "(")) {
+        int nargs = 0;
+        int sp0 = f->next_off;
+        if (!fe_eat(f, ")")) {
+            for (;;) {
+                fe_expr(f);
+                fprintf(f->out, "store64 r7 %d r0\n", f->next_off);
+                f->next_off += 8;
+                nargs++;
+                if (!fe_eat(f, ",")) break;
+            }
+            if (!fe_eat(f, ")")) { f->err = 1; return; }
+        }
+        if (nargs >= 1) fprintf(f->out, "load64 r0 r7 %d\n", sp0);
+        if (nargs >= 2) fprintf(f->out, "load64 r1 r7 %d\n", sp0 + 8);
+        f->next_off = sp0;
+        fprintf(f->out, "imm r6 %d\nadd64 r7 r7 r6\ncall %s\nimm r6 %d\nsub64 r7 r7 r6\n",
+                FE_FRAME_SZ, name, FE_FRAME_SZ);
+        f->last_dbl = 0;
+        return;
+    }
+    int id = fe_find_loc(f, name);
+    int gid = id < 0 ? fe_find_glob(f, name) : -1;
+    if (id < 0 && gid < 0) { f->err = 1; return; }
+
+    /* Struct member access: s.x or p->x */
+    if (id >= 0 && f->loc_sid[id] >= 0 && (fe_eat(f, ".") || fe_eat(f, "->"))) {
+        int is_arrow = (f->p[-1] == '>');
+        char mname[32];
+        if (!fe_ident(f, mname, sizeof(mname))) { f->err = 1; return; }
+        int foff = fe_find_field(f, f->loc_sid[id], mname);
+        if (foff < 0) { f->err = 1; return; }
+        if (is_arrow) {
+            fprintf(f->out, "load64 r1 r7 %d\nload64 r0 r1 %d\n", f->loc_off[id], foff);
+        } else {
+            fprintf(f->out, "load64 r0 r7 %d\n", f->loc_off[id] + foff);
+        }
+        f->last_dbl = 0;
+        return;
+    }
+
+    if (fe_eat(f, "[")) {
+        int sp = f->next_off; f->next_off += 8;
+        if (id >= 0) {
+            if (f->loc_is_arr[id]) fprintf(f->out, "imm r1 %d\nadd64 r0 r7 r1\n", f->loc_off[id]);
+            else fprintf(f->out, "load64 r0 r7 %d\n", f->loc_off[id]);
+        } else {
+            fprintf(f->out, ".lea r0 %s\n", f->glob_name[gid]);
+        }
+        fe_push_r0(f, &sp);
+        fe_expr(f);
+        if (!fe_eat(f, "]")) f->err = 1;
+        fprintf(f->out, "imm r2 8\nmul64 r0 r0 r2\n");
+        fe_pop_reg(f, &sp, "r1");
+        f->next_off -= 8;
+        fprintf(f->out, "add64 r1 r1 r0\nload64 r0 r1 0\n");
+        f->last_dbl = (id >= 0) ? f->loc_is_dbl[id] : f->glob_is_dbl[gid];
+        return;
+    }
+    if (id >= 0) {
+        if (f->loc_is_arr[id]) {
+            fprintf(f->out, "imm r1 %d\nadd64 r0 r7 r1\n", f->loc_off[id]);
+            f->last_dbl = 0;
+        } else {
+            fprintf(f->out, "load64 r0 r7 %d\n", f->loc_off[id]);
+            f->last_dbl = f->loc_is_dbl[id];
+        }
+    } else {
+        if (f->glob_is_arr[gid]) {
+            fprintf(f->out, ".lea r0 %s\n", f->glob_name[gid]);
+            f->last_dbl = 0;
+        } else {
+            fprintf(f->out, ".lea r1 %s\nload64 r0 r1 0\n", f->glob_name[gid]);
+            f->last_dbl = f->glob_is_dbl[gid];
+        }
+    }
+}
+
+static void fe_mul(Fe *f) {
+    fe_primary(f);
+    for (;;) {
+        fe_ws(f);
+        int op = 0;
+        if (*f->p == '*') { op = 1; f->p++; }
+        else if (*f->p == '/') { op = 2; f->p++; }
+        else if (*f->p == '%') { op = 3; f->p++; }
+        else break;
+        int ld = f->last_dbl;
+        int sp = f->next_off; f->next_off += 8;
+        fe_push_r0(f, &sp);
+        fe_primary(f);
+        int rd = f->last_dbl;
+        fe_pop_reg(f, &sp, "r1");
+        f->next_off -= 8;
+        if (ld || rd) {
+            if (!ld) fprintf(f->out, "cvtid r1 r1\n");
+            if (!rd) fprintf(f->out, "cvtid r0 r0\n");
+            if (op == 1) fprintf(f->out, "fmul64 r0 r1 r0\n");
+            else fprintf(f->out, "fdiv64 r0 r1 r0\n");
+            f->last_dbl = 1;
+        } else {
+            if (op == 1) fprintf(f->out, "mul64 r0 r1 r0\n");
+            else if (op == 2) fprintf(f->out, ".div r0 r1 r0\n");
+            else fprintf(f->out, ".mod r0 r1 r0\n");
+            f->last_dbl = 0;
+        }
+    }
+}
+
+static void fe_add(Fe *f) {
+    fe_mul(f);
+    for (;;) {
+        fe_ws(f);
+        int op = 0;
+        if (*f->p == '+') { op = 1; f->p++; }
+        else if (*f->p == '-') { op = 2; f->p++; }
+        else break;
+        int ld = f->last_dbl;
+        int sp = f->next_off; f->next_off += 8;
+        fe_push_r0(f, &sp);
+        fe_mul(f);
+        int rd = f->last_dbl;
+        fe_pop_reg(f, &sp, "r1");
+        f->next_off -= 8;
+        if (ld || rd) {
+            if (!ld) fprintf(f->out, "cvtid r1 r1\n");
+            if (!rd) fprintf(f->out, "cvtid r0 r0\n");
+            if (op == 1) fprintf(f->out, "fadd64 r0 r1 r0\n");
+            else fprintf(f->out, "fsub64 r0 r1 r0\n");
+            f->last_dbl = 1;
+        } else {
+            if (op == 1) fprintf(f->out, "add64 r0 r1 r0\n");
+            else fprintf(f->out, "sub64 r0 r1 r0\n");
+            f->last_dbl = 0;
+        }
+    }
+}
+
+static void fe_cmp(Fe *f) {
+    fe_add(f);
+    fe_ws(f);
+    int op = 0;
+    if (f->p[0] == '<' && f->p[1] == '=') { op = 1; f->p += 2; }
+    else if (f->p[0] == '>' && f->p[1] == '=') { op = 2; f->p += 2; }
+    else if (f->p[0] == '=' && f->p[1] == '=') { op = 3; f->p += 2; }
+    else if (f->p[0] == '!' && f->p[1] == '=') { op = 4; f->p += 2; }
+    else if (f->p[0] == '<') { op = 5; f->p++; }
+    else if (f->p[0] == '>') { op = 6; f->p++; }
+    if (!op) return;
+    int sp = f->next_off; f->next_off += 8;
+    fe_push_r0(f, &sp);
+    fe_add(f);
+    fe_pop_reg(f, &sp, "r1");
+    f->next_off -= 8;
+    if (op == 1) fprintf(f->out, "sle64 r0 r1 r0\n");
+    else if (op == 2) fprintf(f->out, "sle64 r0 r0 r1\n");
+    else if (op == 3) fprintf(f->out, "eq r0 r1 r0\n");
+    else if (op == 4) fprintf(f->out, "ne r0 r1 r0\n");
+    else if (op == 5) fprintf(f->out, "slt64 r0 r1 r0\n");
+    else if (op == 6) fprintf(f->out, "slt64 r0 r0 r1\n");
+    f->last_dbl = 0;
+}
+
+static void fe_ternary(Fe *f) {
+    fe_cmp(f);
+    if (!fe_eat(f, "?")) return;
+    int l_false = f->lbl_id++, l_end = f->lbl_id++;
+    fprintf(f->out, "jumpz r0 L%d\n", l_false);
+    fe_expr(f);
+    int td = f->last_dbl;
+    if (!fe_eat(f, ":")) { f->err = 1; return; }
+    fprintf(f->out, "jump L%d\nL%d:\n", l_end, l_false);
+    fe_expr(f);
+    fprintf(f->out, "L%d:\n", l_end);
+    f->last_dbl = td || f->last_dbl;
+}
+
+static void fe_expr(Fe *f) { fe_ternary(f); }
+
+static void fe_stmt(Fe *f);
+
+static void fe_block(Fe *f) {
+    if (!fe_eat(f, "{")) { f->err = 1; return; }
+    while (!f->err && !fe_eat(f, "}")) fe_stmt(f);
+}
+
+static void fe_assign_or_decl(Fe *f, int expect_semi) {
+    if (fe_eat(f, "struct")) {
+        char sname[32], vname[32];
+        if (!fe_ident(f, sname, sizeof(sname))) { f->err = 1; return; }
+        int sid = fe_find_struct(f, sname);
+        if (sid < 0) { f->err = 1; return; }
+        int is_ptr = fe_eat(f, "*");
+        if (!fe_ident(f, vname, sizeof(vname))) { f->err = 1; return; }
+        int id = fe_add_loc(f, vname, is_ptr ? 1 : f->structs[sid].nfields, 0, 0, sid);
+        if (fe_eat(f, "=")) {
+            fe_expr(f);
+            fprintf(f->out, "store64 r7 %d r0\n", f->loc_off[id]);
+        }
+        if (expect_semi && !fe_eat(f, ";")) f->err = 1;
+        return;
+    }
+    int is_dbl = fe_eat(f, "double");
+    if (is_dbl || fe_eat(f, "int64_t") || fe_eat(f, "int")) {
+        int is_ptr = fe_eat(f, "*");
+        char name[32];
+        if (!fe_ident(f, name, sizeof(name))) { f->err = 1; return; }
+        if (fe_eat(f, "[")) {
+            int n = (int)strtol(f->p, (char **)&f->p, 10);
+            if (!fe_eat(f, "]")) { f->err = 1; return; }
+            fe_add_loc(f, name, n > 0 ? n : 1, 1, is_dbl, -1);
+            if (expect_semi && !fe_eat(f, ";")) f->err = 1;
+            return;
+        }
+        int id = fe_add_loc(f, name, 1, 0, is_ptr ? 0 : is_dbl, -1);
+        if (fe_eat(f, "=")) {
+            fe_expr(f);
+            if (is_dbl && !is_ptr && !f->last_dbl) fprintf(f->out, "cvtid r0 r0\n");
+            else if (!is_dbl && f->last_dbl) fprintf(f->out, "cvtdi r0 r0\n");
+            fprintf(f->out, "store64 r7 %d r0\n", f->loc_off[id]);
+        }
+        if (expect_semi && !fe_eat(f, ";")) f->err = 1;
+        return;
+    }
+    if (fe_eat(f, "*")) {
+        char name[32];
+        if (!fe_ident(f, name, sizeof(name))) { f->err = 1; return; }
+        int id = fe_find_loc(f, name);
+        if (id < 0 || !fe_eat(f, "=")) { f->err = 1; return; }
+        fe_expr(f);
+        fprintf(f->out, "load64 r1 r7 %d\nstore64 r1 0 r0\n", f->loc_off[id]);
+        if (expect_semi && !fe_eat(f, ";")) f->err = 1;
+        return;
+    }
+    char name[32];
+    if (!fe_ident(f, name, sizeof(name))) { f->err = 1; return; }
+    int id = fe_find_loc(f, name);
+    int gid = id < 0 ? fe_find_glob(f, name) : -1;
+    if (id < 0 && gid < 0) { f->err = 1; return; }
+
+    /* Struct member store: s.x = expr or p->x = expr */
+    if (id >= 0 && f->loc_sid[id] >= 0 && (fe_eat(f, ".") || fe_eat(f, "->"))) {
+        int is_arrow = (f->p[-1] == '>');
+        char mname[32];
+        if (!fe_ident(f, mname, sizeof(mname))) { f->err = 1; return; }
+        int foff = fe_find_field(f, f->loc_sid[id], mname);
+        if (foff < 0 || !fe_eat(f, "=")) { f->err = 1; return; }
+        fe_expr(f);
+        if (is_arrow) {
+            fprintf(f->out, "load64 r1 r7 %d\nstore64 r1 %d r0\n", f->loc_off[id], foff);
+        } else {
+            fprintf(f->out, "store64 r7 %d r0\n", f->loc_off[id] + foff);
+        }
+        if (expect_semi && !fe_eat(f, ";")) f->err = 1;
+        return;
+    }
+
+    if (fe_eat(f, "[")) {
+        int sp = f->next_off; f->next_off += 8;
+        if (id >= 0) {
+            if (f->loc_is_arr[id]) fprintf(f->out, "imm r1 %d\nadd64 r0 r7 r1\n", f->loc_off[id]);
+            else fprintf(f->out, "load64 r0 r7 %d\n", f->loc_off[id]);
+        } else {
+            fprintf(f->out, ".lea r0 %s\n", f->glob_name[gid]);
+        }
+        fe_push_r0(f, &sp);
+        fe_expr(f);
+        if (!fe_eat(f, "]") || !fe_eat(f, "=")) { f->err = 1; return; }
+        fprintf(f->out, "imm r2 8\nmul64 r0 r0 r2\n");
+        fe_pop_reg(f, &sp, "r1");
+        fprintf(f->out, "add64 r0 r1 r0\n");
+        fe_push_r0(f, &sp);
+        fe_expr(f);
+        fe_pop_reg(f, &sp, "r1");
+        f->next_off -= 8;
+        fprintf(f->out, "store64 r1 0 r0\n");
+        if (expect_semi && !fe_eat(f, ";")) f->err = 1;
+        return;
+    }
+    if (!fe_eat(f, "=")) { f->err = 1; return; }
+    fe_expr(f);
+    if (id >= 0) {
+        if (f->loc_is_dbl[id] && !f->last_dbl) fprintf(f->out, "cvtid r0 r0\n");
+        else if (!f->loc_is_dbl[id] && f->last_dbl) fprintf(f->out, "cvtdi r0 r0\n");
+        fprintf(f->out, "store64 r7 %d r0\n", f->loc_off[id]);
+    } else {
+        fprintf(f->out, ".lea r1 %s\nstore64 r1 0 r0\n", f->glob_name[gid]);
+    }
+    if (expect_semi && !fe_eat(f, ";")) f->err = 1;
+}
+
+static void fe_stmt(Fe *f) {
+    fe_ws(f);
+    if (*f->p == '{') { fe_block(f); return; }
+    if (fe_eat(f, "return")) {
+        fe_expr(f);
+        if (f->last_dbl) fprintf(f->out, "cvtdi r0 r0\n");
+        if (!fe_eat(f, ";")) f->err = 1;
+        fprintf(f->out, "ret\n");
+        return;
+    }
+    if (fe_eat(f, "break")) {
+        if (!fe_eat(f, ";") || f->nloops <= 0) { f->err = 1; return; }
+        fprintf(f->out, "jump L%d\n", f->brk_lbl[f->nloops - 1]);
+        return;
+    }
+    if (fe_eat(f, "continue")) {
+        if (!fe_eat(f, ";") || f->nloops <= 0 || f->cont_lbl[f->nloops - 1] < 0) { f->err = 1; return; }
+        fprintf(f->out, "jump L%d\n", f->cont_lbl[f->nloops - 1]);
+        return;
+    }
+    if (fe_eat(f, "if")) {
+        int l_else = f->lbl_id++, l_end = f->lbl_id++;
+        if (!fe_eat(f, "(")) { f->err = 1; return; }
+        fe_expr(f);
+        if (!fe_eat(f, ")")) { f->err = 1; return; }
+        fprintf(f->out, "jumpz r0 L%d\n", l_else);
+        fe_stmt(f);
+        if (fe_eat(f, "else")) {
+            fprintf(f->out, "jump L%d\nL%d:\n", l_end, l_else);
+            fe_stmt(f);
+            fprintf(f->out, "L%d:\n", l_end);
+        } else {
+            fprintf(f->out, "L%d:\n", l_else);
+        }
+        return;
+    }
+    if (fe_eat(f, "while")) {
+        int l_top = f->lbl_id++, l_end = f->lbl_id++;
+        f->brk_lbl[f->nloops] = l_end;
+        f->cont_lbl[f->nloops] = l_top;
+        f->nloops++;
+        fprintf(f->out, "L%d:\n", l_top);
+        if (!fe_eat(f, "(")) { f->err = 1; return; }
+        fe_expr(f);
+        if (!fe_eat(f, ")")) { f->err = 1; return; }
+        fprintf(f->out, "jumpz r0 L%d\n", l_end);
+        fe_stmt(f);
+        fprintf(f->out, "jump L%d\nL%d:\n", l_top, l_end);
+        f->nloops--;
+        return;
+    }
+    if (fe_eat(f, "for")) {
+        int l_top = f->lbl_id++, l_step = f->lbl_id++, l_end = f->lbl_id++;
+        if (!fe_eat(f, "(")) { f->err = 1; return; }
+        fe_assign_or_decl(f, 1);
+        fprintf(f->out, "L%d:\n", l_top);
+        fe_expr(f);
+        if (!fe_eat(f, ";")) { f->err = 1; return; }
+        fprintf(f->out, "jumpz r0 L%d\n", l_end);
+        const char *step_start = f->p;
+        int depth = 0;
+        while (*f->p && !(depth == 0 && *f->p == ')')) {
+            if (*f->p == '(') depth++;
+            else if (*f->p == ')') depth--;
+            f->p++;
+        }
+        const char *step_end = f->p;
+        if (!fe_eat(f, ")")) { f->err = 1; return; }
+        f->brk_lbl[f->nloops] = l_end;
+        f->cont_lbl[f->nloops] = l_step;
+        f->nloops++;
+        fe_stmt(f);
+        f->nloops--;
+        const char *after_body = f->p;
+        char step_buf[128];
+        size_t slen = (size_t)(step_end - step_start);
+        if (slen >= sizeof(step_buf)) { f->err = 1; return; }
+        memcpy(step_buf, step_start, slen); step_buf[slen] = 0;
+        fprintf(f->out, "L%d:\n", l_step);
+        f->p = step_buf;
+        fe_assign_or_decl(f, 0);
+        f->p = after_body;
+        fprintf(f->out, "jump L%d\nL%d:\n", l_top, l_end);
+        return;
+    }
+    if (fe_eat(f, "switch")) {
+        if (!fe_eat(f, "(")) { f->err = 1; return; }
+        fe_expr(f);
+        if (!fe_eat(f, ")") || !fe_eat(f, "{")) { f->err = 1; return; }
+        int sw_slot = f->next_off; f->next_off += 8;
+        fprintf(f->out, "store64 r7 %d r0\n", sw_slot);
+        int l_end = f->lbl_id++;
+        f->brk_lbl[f->nloops] = l_end;
+        f->cont_lbl[f->nloops] = (f->nloops > 0) ? f->cont_lbl[f->nloops - 1] : -1;
+        f->nloops++;
+        int next_case = -1;
+        while (!f->err && !fe_eat(f, "}")) {
+            if (fe_eat(f, "case")) {
+                int64_t cv = strtoll(f->p, (char **)&f->p, 10);
+                if (!fe_eat(f, ":")) { f->err = 1; break; }
+                int l_body = f->lbl_id++;
+                if (next_case >= 0) {
+                    fprintf(f->out, "jump L%d\nL%d:\n", l_body, next_case);
+                }
+                next_case = f->lbl_id++;
+                fprintf(f->out, "load64 r0 r7 %d\nimm r1 %lld\neq r0 r0 r1\njumpz r0 L%d\nL%d:\n",
+                        sw_slot, (long long)cv, next_case, l_body);
+            } else if (fe_eat(f, "default")) {
+                if (!fe_eat(f, ":")) { f->err = 1; break; }
+                if (next_case >= 0) { fprintf(f->out, "L%d:\n", next_case); next_case = -1; }
+            } else {
+                fe_stmt(f);
+            }
+        }
+        if (next_case >= 0) fprintf(f->out, "L%d:\n", next_case);
+        fprintf(f->out, "L%d:\n", l_end);
+        f->nloops--;
+        f->next_off -= 8;
+        return;
+    }
+    fe_assign_or_decl(f, 1);
+}
+
+static int tape_fe_compile_c(const char *c_src, const char *tape_out_path) {
+    FILE *out = fopen(tape_out_path, "w");
+    if (!out) return -1;
+
+    Fe f;
+    memset(&f, 0, sizeof(f));
+    f.src = c_src; f.p = c_src; f.out = out;
+
+    /* Pass 1: emit .bss for __stk and any top-level globals, parse struct defs */
+    fprintf(out, ".bss __stk 4096\n");
+    const char *scan = c_src;
+    f.p = scan;
+    while (!f.err) {
+        fe_ws(&f);
+        if (!*f.p) break;
+        if (fe_eat(&f, "struct")) {
+            char sname[32];
+            if (!fe_ident(&f, sname, sizeof(sname)) || !fe_eat(&f, "{")) { f.err = 1; break; }
+            FeStruct *s = &f.structs[f.nstructs++];
+            strncpy(s->name, sname, 31);
+            s->nfields = 0; s->size = 0;
+            while (!f.err && !fe_eat(&f, "}")) {
+                if (!(fe_eat(&f, "int64_t") || fe_eat(&f, "int"))) { f.err = 1; break; }
+                char fn[32];
+                if (!fe_ident(&f, fn, sizeof(fn)) || !fe_eat(&f, ";")) { f.err = 1; break; }
+                strncpy(s->fname[s->nfields], fn, 31);
+                s->foff[s->nfields] = s->size;
+                s->nfields++;
+                s->size += 8;
+            }
+            if (!fe_eat(&f, ";")) { f.err = 1; break; }
+            continue;
+        }
+        const char *sv = f.p;
+        int is_dbl = fe_eat(&f, "double");
+        if (!(is_dbl || fe_eat(&f, "int64_t") || fe_eat(&f, "int"))) break;
+        char name[32];
+        if (!fe_ident(&f, name, sizeof(name))) { f.err = 1; break; }
+        if (fe_eat(&f, "(")) {
+            /* Function starts here — stop Pass 1 */
+            f.p = sv;
+            break;
+        }
+        int gid = f.nglobs++;
+        strncpy(f.glob_name[gid], name, 31);
+        f.glob_is_dbl[gid] = is_dbl;
+        if (fe_eat(&f, "[")) {
+            int n = (int)strtol(f.p, (char **)&f.p, 10);
+            if (!fe_eat(&f, "]") || !fe_eat(&f, ";")) { f.err = 1; break; }
+            f.glob_is_arr[gid] = 1;
+            fprintf(out, ".bss %s %d\n", name, (n > 0 ? n : 1) * 8);
+        } else {
+            if (!fe_eat(&f, ";")) { f.err = 1; break; }
+            f.glob_is_arr[gid] = 0;
+            fprintf(out, ".bss %s 8\n", name);
+        }
+    }
+
+    fprintf(out, "__entry:\n.lea r7 __stk\njump main\n");
+
+    /* Pass 2: compile functions */
+    while (!f.err) {
+        fe_ws(&f);
+        if (!*f.p) break;
+        if (!(fe_eat(&f, "int64_t") || fe_eat(&f, "int") || fe_eat(&f, "double"))) { f.err = 1; break; }
+        char fname[32];
+        if (!fe_ident(&f, fname, sizeof(fname)) || !fe_eat(&f, "(")) { f.err = 1; break; }
+        f.nlocs = 0; f.next_off = 0; f.nloops = 0;
+        int nparams = 0;
+        if (!fe_eat(&f, ")")) {
+            if (!fe_eat(&f, "void")) {
+                for (;;) {
+                    int psid = -1;
+                    int pdbl = 0;
+                    if (fe_eat(&f, "struct")) {
+                        char sn[32];
+                        if (!fe_ident(&f, sn, sizeof(sn))) { f.err = 1; break; }
+                        psid = fe_find_struct(&f, sn);
+                    } else if (fe_eat(&f, "double")) {
+                        pdbl = 1;
+                    } else if (!(fe_eat(&f, "int64_t") || fe_eat(&f, "int"))) { f.err = 1; break; }
+                    (void)fe_eat(&f, "*");
+                    char pname[32];
+                    if (!fe_ident(&f, pname, sizeof(pname))) { f.err = 1; break; }
+                    fe_add_loc(&f, pname, 1, 0, pdbl, psid);
+                    nparams++;
+                    if (!fe_eat(&f, ",")) break;
+                }
+            }
+            if (!fe_eat(&f, ")")) { f.err = 1; break; }
+        }
+        fprintf(out, "%s:\n", fname);
+        if (strcmp(fname, "main") == 0) fprintf(out, ".lea r7 __stk\n");
+        if (nparams >= 1) fprintf(out, "store64 r7 %d r0\n", f.loc_off[0]);
+        if (nparams >= 2) fprintf(out, "store64 r7 %d r1\n", f.loc_off[1]);
+        fe_block(&f);
+    }
+    fprintf(out, ".end\n");
+    fclose(out);
+    return f.err ? -1 : 0;
+}
