@@ -29,10 +29,9 @@ file in English. No emoji, no circled numbers, arrows written as `->`.
 - `std/` (compiled into `cx.com`) and `pkgs/` (extensions) are owned by
   `partnernetsoftware/cx-pkgs`. A library change is a cx-pkgs commit first, with its own test,
   pushed and green there; cx then moves its single pin to that cx-pkgs commit.
-- cx keeps no copy of library sources. "Compatibility edits" or "local overlays" are forbidden.
-  Local builds read `~/repos/cx-pkgs` (or `$CX_PKGS`) and refuse when its HEAD differs from the pin;
-  CI checks out cx-pkgs at the pin. (Migration: `vendor/` is being removed; until it is gone any
-  commit touching `vendor/` is rejected.)
+- cx keeps no hand-maintained copy of library sources; generated build artifacts are derived from the pin.
+  Local development tools read `$CX_PKGS` (default `~/repos/cx-pkgs`) and refuse a dirty checkout
+  or a HEAD different from the pin. CI checks out cx-pkgs at that exact commit.
 - Checked by: the pin check in the build tools and the CI cx-pkgs checkout step.
 
 ## 3. Tests are the product's quality; do not bend them

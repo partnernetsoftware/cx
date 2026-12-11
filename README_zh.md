@@ -29,7 +29,7 @@
 | 路径 | 职责说明 | v0.2.0 发布前状态 |
 |---|---|---|
 | [`install.sh`](install.sh) / [`install.ps1`](install.ps1) | 跨平台单行安装脚本（强制核验 `SHA256SUMS`） | 已就绪（`v0.2.0` 发布前友好提示并指向过渡源） |
-| [`std.lock.tsv`](std.lock.tsv) | `cx.com` 内嵌绑定的 `cx-pkgs/std/` 提交 OID 与逐模块 SHA-256 锁表 | 表头契约已就绪，供 `v0.2.0` 导出器自动填充 |
+| [`std.lock.tsv`](std.lock.tsv) | 外部 `cx-pkgs` 仓的唯一提交钉选 | 默认 `~/repos/cx-pkgs`，也可设 `CX_PKGS`；开发门拒绝脏工作树和不同提交 |
 | [`cli/`](cli/) / [`compiler/`](compiler/) / [`include/`](include/) / [`spec/`](spec/) | 统一 CLI 前端、脱敏编译器/编码器快照、内置头与正式语言规范槽位 | 目录边界与准入红线已定义 |
 | [`examples/`](examples/) / [`tests/conform/`](tests/conform/) | 开箱即跑示例（`hello.cx`、`cx.toml.example`）与 `<30s` 公开冒烟测试集 | 示例与测试范围已就绪 |
 | [`release/`](release/) | 历次 `v0.2.x` 发行说明、`SHA256SUMS` 与可复现核验回执 | 已就绪 |

@@ -29,7 +29,7 @@ Source version: [`v0.5.102`](VERSION). See the [release notes](release/notes-v0.
 | Path | Role | Pre-v0.2.0 State |
 |---|---|---|
 | [`install.sh`](install.sh) / [`install.ps1`](install.ps1) | One-line verified installers (`SHA256SUMS` checked) | Ready (guards cleanly until `v0.2.0` release is published) |
-| [`std.lock.tsv`](std.lock.tsv) | Exact `cx-pkgs/std/` commit & per-module SHA-256 lock embedded in `cx.com` | Schema ready for `v0.2.0` snapshot exporter |
+| [`std.lock.tsv`](std.lock.tsv) | Single commit for the external `cx-pkgs` checkout | Set `CX_PKGS` or use `~/repos/cx-pkgs`; development gates require an exact, clean checkout |
 | [`cli/`](cli/) / [`compiler/`](compiler/) / [`include/`](include/) / [`spec/`](spec/) | Product CLI, clean compiler/encoder snapshot, headers, and `.cx` spec | Slot boundaries defined for automated `release-exec` export |
 | [`examples/`](examples/) / [`tests/conform/`](tests/conform/) | Runnable `.cx` samples (`hello.cx`, `cx.toml.example`) & `<30s` smoke suite | Starter examples & conformance scope ready |
 | [`release/`](release/) | Public release notes, `SHA256SUMS`, and build receipts | Ready for `v0.2.0` |

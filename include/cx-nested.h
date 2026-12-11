@@ -179,7 +179,7 @@ static int cx_run_timeout(const char *__u_cmd, int __u_secs, char **__u_out, siz
 }
 #endif
 
-/* FIPS 180-4 SHA-256: the shared implementation lives in include/unisa_sha256.h (one copy for product and cx). */
+/* FIPS 180-4 SHA-256: product and cx share the C header generated from the pinned cx-pkgs module. */
 #include "unisa_sha256.h"
 #if !__UNISA_FTRIM_LIBC || __UN_cx_sha256
 static void cx_sha256(const void *__u_buf, size_t __u_len, unsigned char __u_md[32]) { unisa_sha256(__u_buf, __u_len, __u_md); }
