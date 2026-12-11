@@ -37,3 +37,4 @@ Verified candidate commit: `a40e9052ea978164eecf7af2d5874dd97ab6ebca`
 
 ## Known Limitations
 - `long double` (80-bit x87) and remaining platform-specific refusals are tracked verbatim in `tests/oracle-refuse-baseline.tsv` and `tests/syntax-refuse-baseline.tsv`.
+- **Linux x86-64 C99 wrong-code audit**: the public v0.5.101 through v0.5.105 assets all reproduce three wrong results. `(p ? -1 : 1U) >> 31` with `p == 1` gives `4294967295` instead of `1`; comparing a signed `long long` of `-1` with an `unsigned int` of `1` using `<` gives `0` instead of `1`; `sizeof` a four-element `int` VLA after changing its bound variable to `1` gives `8` instead of `16` bytes (the differential fixture prints `10` instead of `12`). The cases and their controls are under `tests/c99-conform/`. This audit does not establish failures on other targets.

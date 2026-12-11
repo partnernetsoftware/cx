@@ -6,6 +6,11 @@ static void ping(void) { printf("ping\n"); }
 
 void (*fp)(void) = ping;
 
+static int preserves_address(int condition) {
+    int (*chosen)(int) = condition ? &add1 : &add10;
+    return chosen == add1;
+}
+
 int main(void) {
     (fp ? ping : ping)();
     (fp ? fp : fp)();
@@ -20,5 +25,6 @@ int main(void) {
            (0 ? f1 : f2)(5),
            (1 ? &add1 : &add10)(7),
            (0 ? add1 : &add10)(7));
+    printf("%d %d\n", preserves_address(1), preserves_address(0));
     return 0;
 }
