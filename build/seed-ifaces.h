@@ -76,13 +76,35 @@ int cli_dispatch(int argc, char **argv, int *action, const char *version);
 #endif
 #endif
 
+#ifndef CX_SEED_SKIP_cx_fp_literal
+/* CXIF v0 module cx_fp_literal src-sha256 a4957836b63c3b76 -- generated, do not edit */
+#ifndef CXIF_cx_fp_literal_a4957836b63c3b76
+#define CXIF_cx_fp_literal_a4957836b63c3b76
+long fp_decimal_literal_bits(const char *s, const char **end);
+long fp_decimal_x87(const char *s, const char **end, unsigned long *m);
+int fp_radix_float(const char *p);
+int fp_hex_literal_bits(const char **cursor, unsigned long long out[2]);
+int fp_hex_literal_bits_ld64(const char **cursor, unsigned long long out[2]);
+const char *fp_long_literal_end(const char *p);
+void fp_binary128_literal(const char *p, unsigned long long out[2]);
+#endif
+#endif
+
 #ifndef CX_SEED_SKIP_cx_tape_front
-/* CXIF v0 module cx_tape_front src-sha256 45d0ace344be0927 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_45d0ace344be0927
-#define CXIF_cx_tape_front_45d0ace344be0927
+/* CXIF v0 module cx_tape_front src-sha256 ebfaf94f238deae7 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_ebfaf94f238deae7
+#define CXIF_cx_tape_front_ebfaf94f238deae7
 enum { FE_MAX_LOCS = 32, FE_MAX_GLOBS = 32, FE_MAX_STRUCTS = 16, FE_MAX_FIELDS = 16, FE_MAX_LOOPS = 16 };
-typedef struct { char name[32]; char fname[FE_MAX_FIELDS][32]; int foff[FE_MAX_FIELDS]; int nfields; int size; } FeStruct;
-typedef struct { const char *src; const char *p; FILE *out; char loc_name[FE_MAX_LOCS][32]; int loc_off[FE_MAX_LOCS]; int loc_is_arr[FE_MAX_LOCS]; int loc_is_dbl[FE_MAX_LOCS]; int loc_sid[FE_MAX_LOCS]; int nlocs; int next_off; char glob_name[FE_MAX_GLOBS][32]; int glob_is_arr[FE_MAX_GLOBS]; int loc_sz[FE_MAX_LOCS]; int loc_uns[FE_MAX_LOCS]; int glob_sz[FE_MAX_GLOBS]; int glob_uns[FE_MAX_GLOBS]; int last_uns; int glob_is_dbl[FE_MAX_GLOBS]; int nglobs; FeStruct structs[FE_MAX_STRUCTS]; int nstructs; int brk_lbl[FE_MAX_LOOPS]; int cont_lbl[FE_MAX_LOOPS]; int nloops; int last_dbl; int lbl_id; int str_id; int has_stdio; char *str_buf[128]; int str_len[128]; int nstrs; char enum_name[64][32]; int64_t enum_val[64]; int nenums; char td_name[64][32]; int td_sz[64]; int td_uns[64]; int last_u32; int ginit_gid[128]; int ginit_off[128]; int64_t ginit_val[128]; int nginit; int ntds; char fn_name[32][32]; int fn_ret_dbl[32]; uint32_t fn_pdbl[32]; int nfuncs; int cur_ret_dbl; int err; } Fe;
+enum { FT_CHAR = 1, FT_SCHAR, FT_SHORT, FT_INT, FT_LONG, FT_LLONG, FT_FLOAT, FT_DOUBLE, FT_LDOUBLE, FT_VOID, FT_FILE, FT_UNSIGNED = 32, FT_CONST = 64, FT_VOLATILE = 128, FT_STRUCT = 256, FT_PTR = 512, FT_ARRAY = 65536 };
+typedef struct { int type; int align; int locals[FE_MAX_LOCS], local_align[FE_MAX_LOCS]; int local_rank[FE_MAX_LOCS]; int globals[FE_MAX_GLOBS], global_align[FE_MAX_GLOBS]; int aliases[64]; int ret_types[32]; } FeTypes;
+typedef struct { int va_first; int fn_fixed[32]; int main_seen; int vformat; FeTypes types; } FeCall;
+typedef struct { char name[32]; char fname[FE_MAX_FIELDS][32]; int foff[FE_MAX_FIELDS]; int ffp[FE_MAX_FIELDS]; int ftype[FE_MAX_FIELDS]; int falign[FE_MAX_FIELDS]; int fsid[FE_MAX_FIELDS]; int fptr[FE_MAX_FIELDS]; int fcb[FE_MAX_FIELDS]; int fwidth[FE_MAX_FIELDS], funs[FE_MAX_FIELDS], fcount[FE_MAX_FIELDS]; int fbits[FE_MAX_FIELDS], fshift[FE_MAX_FIELDS]; int align, is_union; int nfields; int size; int type_id; } FeStruct;
+enum { FE_F64 = 1, FE_F32 = 2 };
+typedef struct { uint32_t pdbl, pflt; int nargs, ret_dbl, ret_cb; } FeCallback;
+typedef struct { int loc_cb[FE_MAX_LOCS]; int glob_cb[FE_MAX_GLOBS]; char glob_cb_init[FE_MAX_GLOBS][32]; int td_cb[64]; int type_cb, last_cb; FeCallback cb[64]; int ncbs; int fn_cb[32]; } FeCallbacks;
+typedef struct { char fn_name[32][32]; int fn_record[32][32]; int fn_has_record[32]; int fn_ret_record[32]; int nfuncs; } FeFunctions;
+typedef struct { const char *p; FILE *out; char loc_name[FE_MAX_LOCS][32]; int loc_order[FE_MAX_LOCS]; int loc_off[FE_MAX_LOCS]; int loc_bytes[FE_MAX_LOCS]; int loc_is_arr[FE_MAX_LOCS]; int loc_is_dbl[FE_MAX_LOCS]; int loc_sid[FE_MAX_LOCS]; int nlocs; int next_off; char glob_name[FE_MAX_GLOBS][32]; int glob_arr_width[FE_MAX_GLOBS]; int loc_sz[FE_MAX_LOCS]; int loc_uns[FE_MAX_LOCS]; int glob_sz[FE_MAX_GLOBS]; int glob_uns[FE_MAX_GLOBS]; int last_uns; int glob_is_dbl[FE_MAX_GLOBS]; int nglobs; FeStruct structs[FE_MAX_STRUCTS]; int nstructs; int brk_lbl[FE_MAX_LOOPS]; int cont_lbl[FE_MAX_LOOPS]; int nloops; int last_dbl; int lbl_id; int has_stdio; char *str_buf[128]; int str_len[128]; int nstrs; char enum_name[64][32]; int64_t enum_val[64]; int enum_order[64]; char enum_tags[32][32]; int nenum_tags; int nenums; char td_name[64][32]; int td_order[64]; int td_sz[64]; int td_fp[64]; int td_uns[64]; int last_sid; int last_bitfield; int last_u32; int last_pointee; int ginit_gid[128]; int ginit_off[128]; int64_t ginit_val[128]; const char *ginit_src[128]; const char *ginit_end[128]; int in_const_init; int nginit; int ntds; int binding_order; FeCallbacks callbacks; FeFunctions functions; int allow_fp_assign; int cur_ret_dbl; int cur_ret_record, cur_result_off; FeCall call; const char *cur_name; int err; } Fe;
+typedef struct { int locals, frame_off, typedefs, enums, tags, structs; } FeScope;
 int tape_c_to_asm(const char *c_src, const char *tape_out_path);
 #endif
 #endif
@@ -146,20 +168,20 @@ void asm_x64_load_rbp_s32(unsigned char *buf, int *len, int cap, int reg, int of
 #endif
 
 #ifndef CX_SEED_SKIP_cx_lower_x64
-/* CXIF v0 module cx_lower_x64 src-sha256 8ded2922860475a2 -- generated, do not edit */
-#ifndef CXIF_cx_lower_x64_8ded2922860475a2
-#define CXIF_cx_lower_x64_8ded2922860475a2
+/* CXIF v0 module cx_lower_x64 src-sha256 1dfbeb869660cdbc -- generated, do not edit */
+#ifndef CXIF_cx_lower_x64_1dfbeb869660cdbc
+#define CXIF_cx_lower_x64_1dfbeb869660cdbc
 typedef struct { unsigned char code[65536]; int len; unsigned char data[16384]; int dlen; char lbl_name[256][64]; int lbl_off[256]; int nlbls; char sym_name[256][64]; int sym_off[256]; int nsyms; int fix_off[512]; int fix_kind[512]; char fix_sym[512][64]; int nfix; } X64Emit;
 int tape_lower_x64_elf(const char *tape_path, const char *elf_path);
 #endif
 #endif
 
 #ifndef CX_SEED_SKIP_cx_lower_a64
-/* CXIF v0 module cx_lower_a64 src-sha256 242bc43088702c2a -- generated, do not edit */
-#ifndef CXIF_cx_lower_a64_242bc43088702c2a
-#define CXIF_cx_lower_a64_242bc43088702c2a
+/* CXIF v0 module cx_lower_a64 src-sha256 e70da666686db91f -- generated, do not edit */
+#ifndef CXIF_cx_lower_a64_e70da666686db91f
+#define CXIF_cx_lower_a64_e70da666686db91f
 enum { A64_MAX_CODE = 65536, A64_MAX_DATA = 16384, A64_MAX_SYMS = 128, TAPE_A64_MAX_PATCH = 512 };
-typedef struct { uint32_t code[A64_MAX_CODE / 4]; int nwords; uint8_t data[A64_MAX_DATA]; int dlen; char lbl_name[A64_MAX_SYMS][64]; int lbl_word[A64_MAX_SYMS]; int nlbls; char sym_name[A64_MAX_SYMS][64]; int sym_off[A64_MAX_SYMS]; int nsyms; int patch_word[TAPE_A64_MAX_PATCH]; char patch_lbl[TAPE_A64_MAX_PATCH][64]; int patch_kind[TAPE_A64_MAX_PATCH]; int patch_reg[TAPE_A64_MAX_PATCH]; int npatches; } A64Emit;
+typedef struct { uint32_t code[A64_MAX_CODE / 4]; int nwords; int overflow; uint8_t data[A64_MAX_DATA]; int dlen; char lbl_name[A64_MAX_SYMS][64]; int lbl_word[A64_MAX_SYMS]; int nlbls; char sym_name[A64_MAX_SYMS][64]; int sym_off[A64_MAX_SYMS]; int nsyms; int patch_word[TAPE_A64_MAX_PATCH]; char patch_lbl[TAPE_A64_MAX_PATCH][64]; int patch_kind[TAPE_A64_MAX_PATCH]; int patch_reg[TAPE_A64_MAX_PATCH]; int npatches; } A64Emit;
 int tape_lower_a64_elf(const char *tape_path, const char *elf_path);
 #endif
 #endif
