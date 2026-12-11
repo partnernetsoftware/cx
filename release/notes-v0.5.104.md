@@ -1,0 +1,52 @@
+# cx v0.5.104
+
+Release date: 2026-12-11
+Verified candidate commit: `8b5369e0605ecefc440f2e4cc66e604e98c757c4`
+`cx-pkgs` lock (`std.lock.tsv`): `ef46a77bb8cddf22065991aa91409c43f9391a6a` (P4 S5 `std/abi.tsv` + generated `std/api.tsv`)
+
+## Highlights
+- **P3 Workspace & Dependency Resolution (S1-S2)**: Implemented `cx.toml` and `cx.lock` resolution in `src/cxmod.c` with SHA-256 lock verification, cache/shadowing/malformed-file refusal tests (`tests/cli/p3/`), and `tools/check-p3-s1.cx` (`cxroot.tsv` remains supported as legacy fallback).
+- **P4 Language Specification & Coverage Gate (S1-S2 + S5)**: Added `plans/p4-spec-design.md`, `facts/spec-native.tsv`, `facts/spec-coverage.tsv`, `tools/check-spec.cx`, `tools/gen-spec-coverage.cx`, C99 Clause 6 coverage (`#331`), and synced `cx-pkgs` P4 S5 (`ef46a77bb8cd`).
+- **ARM64 Single-Digit Refusals (`lnx/arm64 = 6`, Zero Non-`long double` Refusals)**: Reduced `DIFF_ORACLE` refusals on `lnx/arm64` to **6** (all `long double` / x87-80bit only), with `osx/arm64` and `win/arm64` also in single digits across 147 oracle cases.
+- **Structural Sandbox for `REAL_CORPUS` (`#339`)**: All executed real-user (`bbt-zgrid`) checks and offline `cmd/inspect.cx --self-test` / `--unknown-flag` now run inside a credential-free, network-isolated sandbox (empty `HOME`, cleared proxy environment variables, mandatory `unshare -r -n` with `REFUSE` if unavailable), guarded by an in-gate structural negative control (`REAL_CORPUS_SANDBOX_NEG PASS cred_blocked=1 net_blocked=1`) and codified in `AGENTS.md` Section 3.
+- **In-Repo Public Release Verifier (`#335`)**: Added `tools/verify-public-release.cx` for self-contained Step-4 post-release verification.
+- **P5 Tape IR T0 (`#341-r2`)**: Landed P5 Tape IR T0 foundation and design document in `plans/` ahead of `v0.5.105`/`v0.5.106` lowering work.
+- **`DIFF_ORACLE` Expanded to 147 Cases**: 147 same, 0 diff, 0 refused on `lnx/x86_64`; both `lnx/arm64` and `osx/arm64` at **6 refused** (zero non-`long double` refusals!).
+
+## Breaking / Behavioral Changes
+- **`REAL_CORPUS` Structural Sandbox**: `tools/check-real-corpus.cx` now requires `unshare -r -n` and runs all real-user checks with an empty `HOME` and cleared proxy environment variables (refuses with exit code 2 if `unshare -r -n` is unavailable; never downgrades to a networked run).
+- **`cx.toml` / `cx.lock` Added & Precedence (`cxroot.tsv` Compat to `v0.6`)**: Added `cx.toml` and `cx.lock` resolution with SHA-256 offline verification. When both `cx.toml` and `cxroot.tsv` exist in the nearest ancestor directory, `cx.toml` takes precedence; legacy `cxroot.tsv` remains supported through `v0.6`.
+- **`cx-pkgs` Pin Update**: `std.lock.tsv` updated to `ef46a77bb8cd` (P4 S5 conform/spec sync).
+
+## Fixed Bugs (Previously Affected Public Releases)
+| Bug | Fixed In | Previously Affected | Summary |
+|---|---|---|---|
+| C99 `for`-loop init `struct*` declaration SIGSEGV on `x86_64` (`#334`) | `v0.5.104` | `v0.5.99`..`v0.5.103` | `struct*` declared in `for`-loop initializer could SIGSEGV at runtime on `x86_64`. |
+| C99 `for`-loop init `int*` declaration 8-byte stride wrong value on `x86_64` (`#338`) | `v0.5.104` | `v0.5.99`..`v0.5.103` | Pointer arithmetic on `int*` declared in `for`-loop initializer used 8-byte stride instead of 4-byte stride. |
+| 2D pointer-array stride regression test & fix (`#323-r2`) | `v0.5.104` | `v0.5.103` dev | Added `tests/oracle/pC_2d_ptr_array_stride.c` covering 2D pointer-array stride across all 6 targets. |
+
+## Verification Matrix (FINAL Wave 13 `8b5369e0605e`, Run `48712038481` — 6/6 Native Targets SUCCESS)
+| Target | Job ID | `SYNTAX_MATRIX` | `DIFF_ORACLE` | Status |
+|---|---|---|---|---|
+| `linux-x86_64` | `149737464506` | `total=112 same=110 refuse=0 expected_refuse=2 runtime_diff=0` | `same=147 diff=0 refused=0` (`ALL_19_CI_GATES_HARD_PASS`; local `REAL_CORPUS 28/28` + `REAL_CORPUS_SANDBOX_NEG PASS`) | SUCCESS |
+| `linux-arm64` | `149737464685` | `total=111 same=107 refuse=2 expected_refuse=2 runtime_diff=0` (`expected=2 actual=2`) | `same=141 diff=0 refused=6` (`refuse expected=6 actual=6, diff expected=0 actual=0` — zero non-`long double`!) | SUCCESS |
+| `macos-x86_64` | `149737464572` | `total=111 same=109 refuse=0 expected_refuse=2 runtime_diff=0` (`expected=0 actual=0`) | `same=138 diff=7 refused=0 skipped=2` (`refuse expected=0 actual=0, diff expected=7 actual=7`) | SUCCESS |
+| `macos-arm64` | `149737464065` | `total=111 same=107 refuse=2 expected_refuse=2 runtime_diff=0` (`expected=2 actual=2`) | `same=135 diff=4 refused=6 skipped=2` (`refuse expected=6 actual=6, diff expected=4 actual=4` — zero non-`long double`!) | SUCCESS |
+| `windows-x86_64` | `149737464548` | `total=111 same=106 refuse=2 expected_refuse=2 runtime_diff=0 skipped=1` (`expected=2 actual=2`) | `same=108 diff=18 refused=6 ref_error=4 skipped=11` (`refuse expected=6 actual=6, diff expected=18 actual=18`) | SUCCESS |
+| `windows-arm64` | `149737464545` | `total=111 same=106 refuse=2 expected_refuse=2 runtime_diff=0 skipped=1` (`expected=2 actual=2`; `WINDOWS_CONFORM 5/5`) | `same=108 diff=18 refused=6 ref_error=4 skipped=11` (advisory/non-blocking) | SUCCESS |
+
+## Test Suite
+- **New Red-First Cases & Negative Controls Added in `v0.5.104`**:
+  - `tests/oracle/pC_2d_ptr_array_stride.c` (`#323-r2`, 2D pointer-array stride across all 6 targets)
+  - `tests/oracle/pC_for_init_struct_ptr.c` (`#334`, C99 `for`-loop init `struct*` SIGSEGV fix)
+  - `tests/oracle/pC_for_init_ptr_family.c` (`#338`, C99 `for`-loop init `int*` 8-byte stride fix)
+  - `tests/cli/p3/` (`#325`/`#327`, 11 P3 workspace/lock fixtures: locked OK, tampered SHA, missing cache, `cx.toml` vs `cxroot.tsv` precedence, legacy fallback, malformed/unknown key, shadowing)
+  - P4 S2 (`#331`, 48 C99 Clause 6 specification checks)
+  - P5 T0 (`#341-r2`, 8 Tape IR fixtures & negative controls)
+  - `REAL_CORPUS_SANDBOX_NEG` (`#339`, in-gate structural negative control verifying `open("$HOME/.bbt01-bybit")` and `connect(1.1.1.1:443)` are both blocked inside `unshare -r -n`)
+- **P4 C99 Specification Coverage Delta**: `0 -> 48` Clause 6 subclauses in `facts/c99-features.tsv` (**41 supported, 6 partial, 1 refused**: `C99-6.10.6 _Pragma`), verified by `tools/check-c99-features.cx`.
+- **Windows `DIFF_ORACLE` Skips & Reference Errors**: `windows-x86_64` `skipped=11` accounts for POSIX-only oracle cases (`fork`/`exec`/`pipe`/POSIX signals/TZif/ELF ctor-dtor) tracked 1-to-1 in `tests/win-skip-baseline.tsv`; `ref_error=4` occurs where host MinGW `cc` lacks POSIX headers/APIs (item-by-item audit & reduction queued for `v0.5.105`).
+- **Mutation Testing**: `6/6` active non-equivalent mutants killed (`0` survived, `tools/check-mutation.cx`; expansion to 30 mutants in progress for `v0.5.105`).
+
+## Known Limitations
+- `long double` (80-bit x87) and remaining platform-specific refusals are tracked verbatim in `tests/oracle-refuse-baseline.tsv` and `tests/syntax-refuse-baseline.tsv`.
