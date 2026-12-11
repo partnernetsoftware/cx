@@ -1,5 +1,7 @@
 # P4 design: checkable specification and conformance map
 
+North Star dimensions: D1/D2/D3 (C99 conformance, POSIX/libc conformance, correctness evidence).
+
 Status: design by cc, 2026-12-11. Commit as `plans/p4-spec-design.md` with the first P4 slice.
 Inputs: `docs/BLUEPRINT.md`, `spec/cx-language-spec.md` (14 clauses, 0 referenced by any test),
 `p4-spec-clause-readiness.md`, owner direction: the test suite is the most important asset because

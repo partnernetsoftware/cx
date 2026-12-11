@@ -1,5 +1,7 @@
 # P7 design: Rust-grade safety for cx, and where cx goes further
 
+North Star dimensions: D3/D7 (correctness evidence, Rust-grade safety and beyond).
+
 Status: owner direction 2026-12-11 ("learn every strength of Rust, and be stronger"), design by cc.
 Commit as `plans/p7-safety-design.md`; add row P7 to `prd.md` section 6 in the same commit.
 

@@ -1,5 +1,7 @@
 # P3 design: workspaces with `cx.toml` + `cx.lock`
 
+North Star dimensions: D9/D10/D11 (reproducibility, developer experience, agent friendliness).
+
 Status: design by cc, 2026-12-11. Commit as `plans/p3-workspace-design.md` with the first P3 slice.
 Inputs: `docs/BLUEPRINT.md` (zero-symlink workspaces, single-file scripts), P2 CLI design,
 `p3-cx-toml-readiness.md` (only `src/cxmod.c`, `tools/cx-pkgs-lock.cx` and two CI pin steps read the

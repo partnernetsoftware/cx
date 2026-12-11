@@ -11,8 +11,11 @@ history here (history lives in git and `release/`).
   dialect, emits native ELF / Mach-O / PE for six targets (linux/macos/windows x x86_64/arm64),
   carries its own libc and std. Two arms share libraries and tests: the logic arm (`cx-lgc`,
   current default, this repository's `src/`) and the nn arm (`cx-nn`, in migration).
-- Goals in priority order: correct (matches cc on defined C), complete product surface, fast
-  (`cx run` warm start competitive with bun/python), small and self-owned.
+- Goals in priority order (North Star D1-D11, see `plans/north-star.md`): C99 and POSIX/libc
+  conformance proven on all six targets (D1-D2), zero known silent wrong values backed by
+  differential/fuzz/mutation evidence (D3), competitive `-run`/compile/codegen speed (D4-D6),
+  Rust-grade safety and better design (D7), single-APE portability and byte-identical
+  reproducibility (D8-D9), and cargo/go-class developer and agent experience (D10-D11).
 - Real users: agy2 `bbt-zgrid` production (since v0.5.101), moltbaby tools, cx's own tools.
 
 ## 2. Repository map

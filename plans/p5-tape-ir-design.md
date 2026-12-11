@@ -1,5 +1,7 @@
 # P5 design: one IR for both arms, built on tape
 
+North Star dimensions: D4/D5/D6/D8 (`-run` speed, compile speed, generated code speed, portability).
+
 Status: design by cc, 2026-12-11. Commit as `plans/p5-tape-ir-design.md`; update `prd.md` roadmap
 rows P5 and P6 in the same commit. Ordering constraint from the owner: logic-arm stability first
 (agy2 runs production on cx); every P5 step must keep DIFF_ORACLE, SYNTAX_MATRIX, TCC, REAL_CORPUS,
