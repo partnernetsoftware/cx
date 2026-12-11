@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <stdio.h>
 
 int main(void) {
     char ch;
@@ -43,8 +44,8 @@ int main(void) {
     free(p);
     if (close(1)) return 20;
     errno = 0;
-    if (putchar('x') != -1 || errno != EBADF) return 21;
+    if (putchar('x') != 'x' || fflush(stdout) != -1 || errno != EBADF) return 21;
     errno = 0;
-    if (puts("x") != -1 || errno != EBADF) return 22;
+    if (puts("x") < 0 || fflush(stdout) != -1 || errno != EBADF) return 22;
     return 0;
 }
