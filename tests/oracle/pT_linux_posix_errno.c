@@ -9,6 +9,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifndef FIONREAD
+#define FIONREAD 0x541b
+#endif
+
 static int failed;
 static void check(const char *name, int ok) {
     if (!ok) { printf("FAIL %s\n", name); failed++; }
@@ -35,7 +39,11 @@ static void check_fifo(void) {
 
 static void check_raw(void) {
 #ifdef __UNISA__
+#if defined(__aarch64__)
+    EXPECT("raw close unchanged", __syscall6(57, -1, 0, 0, 0, 0), -EBADF, 0);
+#else
     EXPECT("raw close unchanged", __syscall6(3, -1, 0, 0, 0, 0), -EBADF, 0);
+#endif
     EXPECT("raw mmap", __mmap(0, 0, 0, 0x22, -1, 0), -EINVAL, 0);
     EXPECT("raw mprotect", __mprotect(1, 4096, 1), -EINVAL, 0);
     EXPECT("raw munmap", __munmap(0, 0), -EINVAL, 0);
@@ -61,10 +69,13 @@ int main(void) {
     EXPECT("dup invalid", dup(-1), -1, EBADF);
     EXPECT("dup2 invalid", dup2(-1, 1), -1, EBADF);
     EXPECT("dup3 invalid", dup3(-1, 1, 0), -1, EBADF);
-    EXPECT("ioctl invalid", ioctl(-1, 0, 0), -1, EBADF);
+    int available = 0;
+    EXPECT("ioctl invalid fd", ioctl(-1, FIONREAD, &available), -1, EBADF);
     EXPECT("kill invalid signal", kill(getpid(), -1), -1, EINVAL);
     EXPECT("poll empty", poll(0, 0, 0), 0, 0);
+    EXPECT("poll positive timeout", poll(0, 0, 1), 0, 0);
     EXPECT("poll invalid buffer", poll(0, 1, 0), -1, EFAULT);
+    EXPECT("poll invalid buffer with infinite timeout", poll(0, 1, -1), -1, EFAULT);
     EXPECT("isatty invalid", isatty(-1), 0, EBADF);
     errno = EINVAL;
     char *got = getcwd(cwd, sizeof cwd);
