@@ -33,6 +33,7 @@ enum { FE_MAX_ARGS = 32 };
 #define FE_MAX_ALIGN 64
 #define FE_OBJECT_CAP (16 * 1024 * 1024)
 enum { FE_MAX_VM = 128, FE_MAX_JUMPS = 128 };
+enum { FE_INIT_UNEVALUATED = -2 };
 
 enum { FE_IN_FRAME, FE_IN_FIXED_ARENA, FE_IN_VLA_ARENA, FE_LINKED_OBJECT, FE_LINKED_FUNCTION, FE_IN_STATIC };
 
@@ -119,7 +120,6 @@ typedef struct {
     char fn_name[32][32];
     int fn_record[32][32]; /* sid + 1 for by-value parameters */
     int fn_has_record[32];
-    int fn_ret_record[32]; /* sid + 1; caller passes result storage in r4 */
     int priority[2][32], definition[32], ndefinitions;
     int nfuncs;
 } FeFunctions;
@@ -148,11 +148,24 @@ typedef struct {
 } FeVariablyModified;
 
 typedef struct {
+    const char *expr;
+    int locals;
+} FeParamBound;
+typedef struct {
     int entry_off, start_off, fixed_bytes, used, needed;
     int vm, nvms, ngotos, nlabels;
     FeVariablyModified vms[FE_MAX_VM];
     FeJump gotos[FE_MAX_JUMPS], labels[FE_MAX_JUMPS];
+    struct FeSwitch *active_switch;
+    FeParamBound *param_bounds;
+    int nparam_bounds;
 } FeArena;
+
+struct FeSwitch {
+    int type, vm, ncases, fallback;
+    int64_t values[64];
+    int labels[64];
+};
 
 typedef struct {
     const char *p;
@@ -210,8 +223,9 @@ typedef struct {
     int binding_order;
     FeCallbacks callbacks;
     FeFunctions functions;
+    /* place: 0 is a scalar value, 1 an lvalue, 2 an address-backed non-lvalue. */
     int last_type, place, place_sid, place_field;
-    int cur_ret_dbl;
+    int cur_ret_type;
     int cur_ret_record, cur_result_off;
     int fn_scope;
     FeArena arena;
@@ -405,12 +419,15 @@ static int fe_add_loc(Fe *f, const char *name, int words, int va) {
 }
 
 static void fe_expr(Fe *f);
+static void fe_assign_value(Fe *f);
+static void fe_comma(Fe *f);
 static void fe_primary(Fe *f);
 static void fe_rvalue(Fe *f);
 static int fe_int_type(int type);
 
 static void fe_assignment(Fe *f);
 static void fe_place(Fe *f, int type, int sid, int field, int cb);
+static void fe_record_result(Fe *f, int sid);
 static void fe_normalize(Fe *f, int type);
 static int fe_wide_slot(Fe *f);
 static void fe_wide_addr(Fe *f, const char *reg, int off);
@@ -470,6 +487,7 @@ static int64_t fe_iconst(Fe *f, int min_prec);
 static int fe_type_name(Fe *f, int *type, int *align);
 static int fe_type_name_ex(Fe *f, int *type, int *align, int evaluate, int *sig);
 static int fe_uneval_type(Fe *f, int *align, int min_prec, int *sig);
+static int fe_literal_init(Fe *f, int type, int cb, int off, int gid);
 static int fe_align_query(Fe *f, int *align);
 static int fe_alignment_specs(Fe *f, int *align);
 static int fe_attributes(Fe *f, struct FeAttrs *attrs, int context);
@@ -514,7 +532,7 @@ static int fe_type_pointer(Fe *f, int element) {
     return element + FT_PTR;
 }
 
-/* Compatible array types may differ only by an omitted bound. */
+/* Different constant bounds are incompatible; an omitted bound is weakest. */
 static int fe_type_composite(Fe *f, int a, int b) {
     if (a == b) return a;
     if (fe_type_is_pointer(a) && fe_type_is_pointer(b)) {
@@ -523,9 +541,9 @@ static int fe_type_composite(Fe *f, int a, int b) {
     }
     if (fe_type_is_array(a) && fe_type_is_array(b)) {
         int na = fe_type_extent(f, a), nb = fe_type_extent(f, b);
-        if (na && nb && na != nb) return 0;
+        if (na > 0 && nb > 0 && na != nb) return 0;
         int elem = fe_type_composite(f, fe_type_element(f, a), fe_type_element(f, b));
-        return elem ? fe_type_array(f, elem, na ? na : nb) : 0;
+        return elem ? fe_type_array(f, elem, na > 0 || (na && nb <= 0) ? na : nb) : 0;
     }
     return 0;
 }
@@ -640,40 +658,104 @@ static void fe_push_vm(Fe *f, int end_off) {
     a->vm = a->nvms++;
 }
 
+enum { FE_DECL_OPTIONAL = 1, FE_DECL_PARAM = 2, FE_DECL_PROTO = 4 };
+
+static void fe_capture_bound(Fe *f, int off) {
+    int keep = f->next_off;
+    fe_assignment(f);
+    fe_rvalue(f);
+    if (f->err || !fe_int_type(f->last_type) || !fe_eat(f, "]")) { f->err = 1; return; }
+    f->next_off = keep;
+    fprintf(f->out, "imm r1 1\nsub64 r1 r0 r1\nimm r2 %d\nult64 r1 r1 r2\n"
+                    "jumpz r1 __c_arena_fail\nstore64 r7 %d r0\n", FE_OBJECT_CAP, off);
+    f->arena.needed = 1;
+}
+
+/* Prototype bounds carry shape, never code. A definition binds these
+ * symbolic extents to frame slots after the incoming arguments are saved. */
+static int fe_prototype_bound(Fe *f, const char *expr) {
+    if (!f->arena.param_bounds) return -1;
+    if (f->arena.nparam_bounds == FE_FRAME_SZ / 8) { f->err = 1; return 0; }
+    int i = f->arena.nparam_bounds++;
+    f->arena.param_bounds[i].expr = expr;
+    f->arena.param_bounds[i].locals = f->nlocs;
+    return -FE_FRAME_SZ - 1 - i * 8;
+}
+
 /* Array suffixes bind inside-out. Only the outer dimension may be omitted. */
-static int fe_array_suffix(Fe *f, int elem, int limit, int outer) {
+static int fe_array_suffix(Fe *f, int elem, int limit, int flags) {
     if (!fe_eat(f, "[")) return elem;
     int variable = limit < 0;
+    int minimum = 0;
+    if (flags & FE_DECL_PARAM) {
+        for (;;) {
+            if (!minimum && fe_eat(f, "static")) minimum = 1;
+            else if (!fe_eat(f, "const") && !fe_eat(f, "volatile") && !fe_eat(f, "restrict")) break;
+        }
+    }
     int extent = 0;
     if (!fe_eat(f, "]")) {
         const char *start = f->p;
         int was_err = f->err;
-        uint64_t n = (uint64_t)fe_iconst(f, 1);
-        if (!f->err && fe_eat(f, "]")) {
+        int star = (flags & FE_DECL_PROTO) && !minimum && fe_eat(f, "*") && fe_eat(f, "]");
+        if (!star) f->p = start;
+        uint64_t n = star ? 0 : (uint64_t)fe_iconst(f, 1);
+        if (star) extent = fe_prototype_bound(f, 0);
+        else if (!f->err && fe_eat(f, "]")) {
             if (!n || n > (uint64_t)(variable ? -limit : limit)) { f->err = 1; return 0; }
             extent = (int)n;
         } else {
             if (!variable || was_err) { f->err = 1; return 0; }
             f->err = 0;
             f->p = start;
-            int off = f->next_off;
-            if (off > FE_FRAME_SZ - 8) { f->err = 1; return 0; }
-            f->next_off += 8;
-            fe_assignment(f);
-            fe_rvalue(f);
-            if (f->err || !fe_int_type(f->last_type) || !fe_eat(f, "]")) { f->err = 1; return 0; }
-            f->next_off = off + 8;
-            fprintf(f->out, "imm r1 1\nsub64 r1 r0 r1\nimm r2 %d\nult64 r1 r1 r2\n"
-                            "jumpz r1 __c_arena_fail\nstore64 r7 %d r0\n", FE_OBJECT_CAP, off);
-            f->arena.needed = 1;
-            extent = -off - 1;
+            if (flags & FE_DECL_PROTO) {
+                int align = 0;
+                if (!fe_int_type(fe_uneval_type(f, &align, 1, 0)) || !fe_eat(f, "]")) {
+                    f->err = 1; return 0;
+                }
+                extent = fe_prototype_bound(f, start);
+            } else {
+                int off = f->next_off;
+                if (off > FE_FRAME_SZ - 8) { f->err = 1; return 0; }
+                f->next_off += 8;
+                fe_capture_bound(f, off);
+                extent = -off - 1;
+            }
         }
-    } else if (!outer) { f->err = 1; return 0; }
-    elem = fe_array_suffix(f, elem, limit, 0);
+    } else if (minimum || !(flags & FE_DECL_OPTIONAL)) { f->err = 1; return 0; }
+    elem = fe_array_suffix(f, elem, limit, flags & FE_DECL_PROTO);
     int size = fe_type_size(f, elem);
     if (!elem || (!size && !fe_dynamic_size(f, elem) && !fe_zero_sized(f, elem)) ||
         (size && extent > FE_OBJECT_CAP / size)) { f->err = 1; return 0; }
     return fe_type_array(f, elem, extent);
+}
+
+static int fe_bound_type(Fe *f, int type, int base) {
+    if (fe_type_is_pointer(type)) {
+        int elem = fe_type_element(f, type), bound = fe_bound_type(f, elem, base);
+        return bound == elem ? type : fe_type_pointer(f, bound);
+    }
+    if (!fe_type_is_array(type)) return type;
+    int elem = fe_type_element(f, type), bound = fe_bound_type(f, elem, base);
+    int extent = fe_type_extent(f, type);
+    if (extent >= -FE_FRAME_SZ && elem == bound) return type;
+    if (extent < -FE_FRAME_SZ) extent += FE_FRAME_SZ - base;
+    return fe_type_array(f, bound, extent);
+}
+
+static void fe_param_enter(Fe *f, const FeParamBound *bounds, int base) {
+    int locals = f->nlocs;
+    const char *body = f->p;
+    for (int i = 0; i < locals; i++)
+        f->call.types.locals[i] = fe_bound_type(f, f->call.types.locals[i], base);
+    for (int i = 0; i < f->arena.nparam_bounds && !f->err; i++) {
+        if (!bounds[i].expr) { f->err = 1; break; }
+        f->p = bounds[i].expr;
+        f->nlocs = bounds[i].locals;
+        fe_capture_bound(f, base + i * 8);
+    }
+    f->nlocs = locals;
+    if (!f->err) f->p = body;
 }
 
 static int fe_pointer_prefix(Fe *f, int type) {
@@ -834,7 +916,7 @@ static int fe_param_identity(int type) {
     return type < FT_PTR ? type & ~(FT_CONST | FT_VOLATILE) : type;
 }
 
-static int fe_decl_shape(Fe *f, int type, char *name, int optional, int limit, int *cb);
+static int fe_decl_shape(Fe *f, int type, char *name, int flags, int limit, int *cb);
 static int fe_callback_params(Fe *f, int ret_type, int ret_cb);
 
 static int fe_note_alias_fn(Fe *f, const char *name, int cb) {
@@ -843,7 +925,6 @@ static int fe_note_alias_fn(Fe *f, const char *name, int cb) {
     FeCallback *s = &f->callbacks.cb[cb];
     f->callbacks.fn_cb[fi] = cb;
     f->call.types.ret_types[fi] = s->ret_type;
-    f->functions.fn_ret_record[fi] = fe_type_sid(f, s->ret_type) + 1;
     return fi;
 }
 
@@ -867,7 +948,7 @@ static int fe_param_shape(Fe *f, char name[32], int *cb) {
         }
     }
     f->p = start;
-    type = fe_decl_shape(f, type, name, 1, 1024, cb);
+    type = fe_decl_shape(f, type, name, FE_DECL_OPTIONAL | FE_DECL_PARAM | FE_DECL_PROTO, -FE_OBJECT_CAP, cb);
     if (*cb < 0) { *cb = -*cb; return FT_VOID + FT_PTR; }
     if (!*cb && fe_eat(f, "(")) {
         *cb = fe_callback_params(f, type, 0);
@@ -883,24 +964,36 @@ static int fe_callback_params(Fe *f, int ret_type, int ret_cb) {
     const char *start = f->p;
     if (fe_eat(f, "void") && fe_eat(f, ")")) return fe_callback_fp(f, 0, 0, 0, 0, ret_type, ret_cb, 0);
     f->p = start;
+    int locals = f->nlocs;
+    FeParamBound *bounds = f->arena.param_bounds;
+    f->arena.param_bounds = 0;
     do {
         if (nargs && fe_eat(f, "...")) { variadic = 1; break; }
         char name[32];
         int cb = 0, type = fe_param_shape(f, name, &cb);
-        if (!type || fe_type_sid(f, type) >= 0 || nargs == FE_MAX_ARGS) { f->err = 1; return 0; }
+        if (!type || fe_type_sid(f, type) >= 0 || nargs == FE_MAX_ARGS) { f->err = 1; break; }
+        if (name[0]) {
+            int id = fe_add_loc(f, name, 0, 0);
+            if (id < 0) break;
+            f->call.types.locals[id] = type;
+            f->call.types.local_align[id] = fe_type_align(f, type);
+            f->callbacks.loc_cb[id] = cb;
+        }
         params[2 * nargs] = fe_param_identity(type);
         params[2 * nargs + 1] = cb;
         int fp = fe_type_fp(type);
         if (fp == FE_F64) pdbl |= 1u << nargs;
         if (fp == FE_F32) pflt |= 1u << nargs;
         nargs++;
-    } while (fe_eat(f, ","));
-    if (!fe_eat(f, ")")) { f->err = 1; return 0; }
+    } while (!f->err && fe_eat(f, ","));
+    f->nlocs = locals;
+    f->arena.param_bounds = bounds;
+    if (f->err || !fe_eat(f, ")")) { f->err = 1; return 0; }
     return fe_callback_fp(f, nargs, variadic, pdbl, pflt, ret_type, ret_cb, params);
 }
 
 /* Direct function declarators leave their parameter list for signature parsing. */
-static int fe_decl_shape(Fe *f, int type, char *name, int optional, int limit, int *cb) {
+static int fe_decl_shape(Fe *f, int type, char *name, int flags, int limit, int *cb) {
     int base = type, nested = 0;
     type = fe_pointer_prefix(f, type);
     if (*cb < 0 && type == base + FT_PTR) { *cb = -*cb; type = FT_VOID + FT_PTR; }
@@ -922,14 +1015,15 @@ static int fe_decl_shape(Fe *f, int type, char *name, int optional, int limit, i
     }
     if (name) {
         name[0] = 0;
-        if (!fe_ident(f, name, 32) && !optional) { f->err = 1; return 0; }
+        if (!fe_ident(f, name, 32) && !(flags & FE_DECL_OPTIONAL)) { f->err = 1; return 0; }
     }
-    int inner = nested ? fe_array_suffix(f, FT_CHAR, limit, 1) : FT_CHAR;
+    int suffix = FE_DECL_OPTIONAL | (flags & FE_DECL_PROTO);
+    int inner = nested ? fe_array_suffix(f, FT_CHAR, limit, suffix | (flags & FE_DECL_PARAM)) : FT_CHAR;
     if (nested && !fe_eat(f, ")")) { f->err = 1; return 0; }
     if (nested && fe_eat(f, "(")) {
         *cb = fe_callback_params(f, type, *cb);
         type = FT_VOID;
-    } else type = fe_array_suffix(f, type, limit, 1);
+    } else type = fe_array_suffix(f, type, limit, suffix | (nested ? 0 : flags & FE_DECL_PARAM));
     while (nested > 0) { type = fe_type_pointer(f, type); nested -= FT_PTR; }
     if (inner != FT_CHAR) {
         if (fe_type_element(f, inner) != FT_CHAR) { f->err = 1; return 0; }
@@ -1016,7 +1110,8 @@ static int64_t fe_iconst_unary(Fe *f) {
     char name[32];
     int64_t v = 0;
     if (fe_ident(f, name, sizeof(name))) {
-        if (!fe_find_enum(f, name, &v)) f->err = 1;
+        if (!fe_find_enum(f, name, &v) && (strcmp(name, "NULL") || fe_find_loc(f, name) >= 0 ||
+                                         fe_find_glob(f, name) >= 0)) f->err = 1;
         return v;
     }
     char *end = 0;
@@ -1099,7 +1194,7 @@ static int fe_type_name_ex(Fe *f, int *type, int *align, int evaluate, int *sig)
             cb = f->callbacks.type_cb;
         }
     }
-    *type = fe_decl_shape(f, value, 0, 1, evaluate ? -FE_OBJECT_CAP : FE_OBJECT_CAP, &cb);
+    *type = fe_decl_shape(f, value, 0, FE_DECL_OPTIONAL, evaluate ? -FE_OBJECT_CAP : FE_OBJECT_CAP, &cb);
     *align = fe_type_align(f, *type);
     if (sig) *sig = cb;
     return *type && !f->err;
@@ -1207,24 +1302,6 @@ static int fe_uneval_common(int a, int abits, int b, int bbits) {
     return fe_common_int(a, b);
 }
 
-static int fe_array_literal_type(Fe *f, int type) {
-    if (!fe_type_is_array(type) || fe_dynamic_size(f, type) || !fe_eat(f, "{")) return 0;
-    int elem = fe_type_element(f, type), bound = fe_type_extent(f, type), count = 0;
-    while (!f->err && !fe_eat(f, "}")) {
-        int a = 0, b = 0, sig = 0, item = 0;
-        if (fe_type_is_array(elem)) item = fe_array_literal_type(f, elem);
-        else item = fe_uneval_expr(f, &a, &b, &sig, 2);
-        if (!item || (bound && count == bound) || count == FE_OBJECT_CAP) return 0;
-        count++;
-        if (!fe_eat(f, ",")) {
-            if (!fe_eat(f, "}")) return 0;
-            break;
-        }
-    }
-    if (!bound && count) type = fe_type_array(f, elem, count);
-    return fe_type_size(f, type) ? type : 0;
-}
-
 static int fe_uneval_postfix(Fe *f, int ty, int *align, int *bits, int *sig) {
     while (ty && !f->err) {
         if (fe_eat(f, "[")) {
@@ -1311,7 +1388,7 @@ static int fe_uneval_atom(Fe *f, int *align, int *bits, int *sig) {
             *sig = f->callbacks.glob_cb[gid];
         } else if (f->cur_name && !strcmp(name, "__func__")) {
             ty = fe_type_array(f, FT_CHAR | FT_CONST, (int)strlen(f->cur_name) + 1);
-        } else if (fe_find_enum(f, name, &value)) ty = FT_INT;
+        } else if (fe_find_enum(f, name, &value) || !strcmp(name, "NULL")) ty = FT_INT;
         else {
             int fn = fe_find_fn(f, name);
             if (fn < 0) return 0;
@@ -1331,7 +1408,8 @@ static int fe_uneval_unary(Fe *f, int *align, int *bits, int *sig) {
             if (!fe_eat(f, ")") || cb < 0) return 0;
             fe_ws(f);
             if (*f->p == '{') {
-                ty = fe_array_literal_type(f, ty);
+                ty = fe_literal_init(f, ty, cb, 0, FE_INIT_UNEVALUATED);
+                *sig = cb;
                 return fe_uneval_postfix(f, ty, align, bits, sig);
             }
             int b = 0, from_cb = 0;
@@ -1380,6 +1458,44 @@ static int fe_uneval_unary(Fe *f, int *align, int *bits, int *sig) {
     return ty;
 }
 
+/* Null pointer constants outrank the ordinary pointer/void-pointer rule. */
+static int fe_cond_null(Fe *f, int type, const char *start, const char *end, int colon) {
+    if (!fe_int_type(type) && type != FT_VOID_PTR) return 0;
+    const char *save = f->p;
+    f->p = start;
+    int wrapped = 0, cast = type != FT_VOID_PTR;
+    while (!cast && fe_eat(f, "(")) {
+        const char *inside = f->p;
+        int shape = 0, align = 0;
+        if (fe_type_name(f, &shape, &align) && shape == FT_VOID_PTR && fe_eat(f, ")")) cast = 1;
+        else {
+            if (f->err) break;
+            f->p = inside;
+            wrapped++;
+        }
+    }
+    int zero = cast && !f->err && fe_iconst(f, 1) == 0 && !f->err;
+    while (zero && wrapped--) zero = fe_eat(f, ")");
+    if (colon) zero = zero && fe_eat(f, ":");
+    else if (zero) fe_ws(f);
+    zero = zero && f->p == end;
+    f->p = save;
+    f->err = 0;
+    return zero;
+}
+
+static int fe_cond_pointer(Fe *f, int a, int b, int *acb, int bcb, const char *left, const char *right) {
+    int ap = fe_type_is_pointer(a), bp = fe_type_is_pointer(b);
+    if (bp && (!ap || (a == FT_VOID_PTR && !*acb && (b != a || bcb))) &&
+        fe_cond_null(f, a, left, right, 1)) {
+        *acb = bcb;
+        return b;
+    }
+    if (ap && (!bp || (b == FT_VOID_PTR && !bcb && (a != b || *acb))) &&
+        fe_cond_null(f, b, right, f->p, 0)) return a;
+    return ap && bp && fe_callback_compatible(f, *acb, bcb) ? fe_pointer_composite(f, a, b) : 0;
+}
+
 static int fe_uneval_expr(Fe *f, int *align, int *bits, int *sig, int min_prec) {
     int a = fe_uneval_unary(f, align, bits, sig);
     while (a && !f->err) {
@@ -1392,11 +1508,13 @@ static int fe_uneval_expr(Fe *f, int *align, int *bits, int *sig, int min_prec) 
         }
         if (prec < min_prec) break;
         f->p += width;
+        const char *left = f->p;
         int ra = 0, rb = 0, bs = 0;
         int b = fe_uneval_expr(f, &ra, &rb, &bs, prec == 3 ? 1 : prec == 2 ? 2 : prec + 1);
         if (!b) return 0;
         if (prec == 3) {
             if (!fe_eat(f, ":")) return 0;
+            const char *right = f->p;
             int ca = 0, cb = 0, cs = 0, c = fe_uneval_expr(f, &ca, &cb, &cs, 3);
             if (!c) return 0;
             b = fe_type_decay(f, b);
@@ -1404,9 +1522,8 @@ static int fe_uneval_expr(Fe *f, int *align, int *bits, int *sig, int min_prec) 
             if (bs < 0) bs = -bs;
             if (cs < 0) cs = -cs;
             *sig = 0;
-            if (fe_type_is_pointer(b) && fe_type_is_pointer(c)) {
-                if (!fe_callback_compatible(f, bs, cs)) return 0;
-                a = fe_pointer_composite(f, b, c);
+            if (fe_type_is_pointer(b) || fe_type_is_pointer(c)) {
+                a = fe_cond_pointer(f, b, c, &bs, cs, left, right);
                 *sig = bs;
             } else if (b == c && (fe_type_sid(f, b) >= 0 || b == FT_VOID)) a = b;
             else a = fe_uneval_common(b, rb, c, cb);
@@ -1962,15 +2079,15 @@ static void fe_format(Fe *f, int mode) {
     int sp = f->next_off;
     int dst = 0, cap = 0;
     if (mode == 3) {
-        fe_expr(f);
+        fe_assign_value(f);
         dst = fe_spill_arg(f);
         if (!fe_eat(f, ",")) f->err = 1;
     } else if (mode) {
-        fe_expr(f);
+        fe_assign_value(f);
         dst = fe_spill_arg(f);
         if (!fe_eat(f, ",")) f->err = 1;
         if (mode == 1) {
-            fe_expr(f);
+            fe_assign_value(f);
             cap = fe_spill_arg(f);
             if (!fe_eat(f, ",")) f->err = 1;
         }
@@ -1982,7 +2099,7 @@ static void fe_format(Fe *f, int mode) {
         flen = fe_parse_str_lit(f, fmt, sizeof(fmt), 1);
         if (flen < 0) { f->err = 1; return; }
     } else {
-        fe_expr(f);
+        fe_assign_value(f);
         if (f->err || f->last_dbl) { f->err = 1; return; }
         fmt_off = fe_spill_arg(f);
     }
@@ -1991,7 +2108,7 @@ static void fe_format(Fe *f, int mode) {
     unsigned char wide[FE_FRAME_SZ / 8];
     while (!f->err && fe_eat(f, ",")) {
         if (nargs == sizeof wide) { f->err = 1; return; }
-        fe_expr(f);
+        fe_assign_value(f);
         wide[nargs] = f->last_dbl == FE_FWIDE;
         if (f->err || (wide[nargs] && fmt_off >= 0)) { f->err = 1; return; }
         if (f->last_dbl == FE_F32) fe_fp_convert(f, "r0", FE_F32, FE_F64, 0);
@@ -2098,19 +2215,19 @@ static void fe_format(Fe *f, int mode) {
 static void fe_vformat(Fe *f, int mode) {
     int sp = f->next_off, sink = 0, cap = 0;
     if (mode) {
-        fe_expr(f);
+        fe_assign_value(f);
         sink = fe_spill_arg(f);
         if (!fe_eat(f, ",")) { f->err = 1; return; }
         if (mode == 1) {
-            fe_expr(f);
+            fe_assign_value(f);
             cap = fe_spill_arg(f);
             if (!fe_eat(f, ",")) { f->err = 1; return; }
         }
     }
-    fe_expr(f);
+    fe_assign_value(f);
     int fmt = fe_spill_arg(f);
     if (!fe_eat(f, ",")) { f->err = 1; return; }
-    fe_expr(f);
+    fe_assign_value(f);
     int va = fe_spill_arg(f);
     if (!fe_eat(f, ")")) { f->err = 1; return; }
     if (!mode) fe_stdio_start(f, 1);
@@ -2133,7 +2250,7 @@ static void fe_vformat(Fe *f, int mode) {
 
 static void fe_stdio_sscanf(Fe *f) {
     int sp = f->next_off;
-    fe_expr(f);
+    fe_assign_value(f);
     int input = fe_spill_arg(f);
     char fmt[512];
     if (!fe_eat(f, ",")) { f->err = 1; return; }
@@ -2142,7 +2259,7 @@ static void fe_stdio_sscanf(Fe *f) {
     int args[FE_MAX_ARGS], nargs = 0, ai = 0;
     while (!f->err && fe_eat(f, ",")) {
         if (nargs == FE_MAX_ARGS) { f->err = 1; return; }
-        fe_expr(f);
+        fe_assign_value(f);
         args[nargs++] = fe_spill_arg(f);
     }
     if (f->err || !fe_eat(f, ")")) { f->err = 1; return; }
@@ -2206,7 +2323,7 @@ static void fe_stdio_sscanf(Fe *f) {
 static void fe_stdio_strtol(Fe *f, int uns) {
     int sp = f->next_off, args[3];
     for (int i = 0; i < 3 && !f->err; i++) {
-        fe_expr(f);
+        fe_assign_value(f);
         args[i] = fe_spill_arg(f);
         if (!fe_eat(f, i == 2 ? ")" : ",")) f->err = 1;
     }
@@ -2223,7 +2340,7 @@ static void fe_stdio_strtol(Fe *f, int uns) {
 
 static int fe_stdio_builtin(Fe *f, const char *name) {
     if (!strcmp(name, "perror")) {
-        fe_expr(f);
+        fe_assign_value(f);
         if (!fe_eat(f, ")")) f->err = 1;
         fe_stdio_call(f, "__tape_perror");
         f->has_stdio = f->call.stdio_perror = 1;
@@ -2242,7 +2359,7 @@ static int fe_stdio_builtin(Fe *f, const char *name) {
     if (fmt >= 0) { fe_vformat(f, fmt); return 1; }
     if (!strcmp(name, "__tape_stream_flags") || !strcmp(name, "__tape_flush_stdout")) {
         int flags = name[7] == 's';
-        if (flags) fe_expr(f);
+        if (flags) fe_assign_value(f);
         if (!fe_eat(f, ")")) f->err = 1;
         fprintf(f->out, "call %s\n", flags ? "__tape_stream_flags" : "__tape_stdout_flush");
         f->has_stdio = 1;
@@ -2254,11 +2371,11 @@ static int fe_stdio_builtin(Fe *f, const char *name) {
     int raw_exit = !strcmp(name, "_Exit") || !strcmp(name, "_exit");
     if (normal_exit || raw_exit || !strcmp(name, "__tape_stdout_io")) {
         f->has_stdio = 1;
-        fe_expr(f);
+        fe_assign_value(f);
         if (!strcmp(name, "__tape_stdout_io")) {
             int arg = fe_spill_arg(f);
             if (!fe_eat(f, ",")) { f->err = 1; return 1; }
-            fe_expr(f);
+            fe_assign_value(f);
             fprintf(f->out, "mov r1 r0\nload64 r0 r7 %d\n", arg);
             fe_stdio_call(f, "__tape_stdout_append");
             f->next_off = arg;
@@ -2276,18 +2393,18 @@ static int fe_stdio_builtin(Fe *f, const char *name) {
              !strcmp(name, "strcmp") ? 5 : 0;
     if (!op) return 0;
     f->has_stdio = 1;
-    fe_expr(f);
+    fe_assign_value(f);
     if (op == 4) fprintf(f->out, "imm r1 -1\ncall __tape_strnlen\n");
     else {
         int off = fe_spill_arg(f);
         if (op == 5) {
             if (!fe_eat(f, ",")) { f->err = 1; return 1; }
-            fe_expr(f);
+            fe_assign_value(f);
             fprintf(f->out, "mov r1 r0\nload64 r0 r7 %d\ncall __tape_strcmp\n", off);
         } else {
             if (op == 3) {
                 if (!fe_eat(f, ",")) { f->err = 1; return 1; }
-                fe_expr(f);
+                fe_assign_value(f);
                 fputs("imm r1 0\nimm r2 0\ncall __tape_fmt_start\n", f->out);
             } else fe_stdio_start(f, 1);
             tf_ld64(f->out, off);
@@ -2319,7 +2436,7 @@ static int fe_va_builtin(Fe *f, const char *name) {
     int op = !strcmp(name, "va_start") ? 1 : !strcmp(name, "va_arg") ? 2 :
              !strcmp(name, "va_copy") ? 3 : !strcmp(name, "va_end") ? 4 : 0;
     if (!op) return 0;
-    fe_expr(f);
+    fe_assign_value(f);
     if (op == 4) {
         if (!fe_eat(f, ")")) f->err = 1;
         fprintf(f->out, "imm r1 0\nstore64 r0 0 r1\n");
@@ -2337,7 +2454,7 @@ static int fe_va_builtin(Fe *f, const char *name) {
         fe_value_type(f, 0, 0, 0);
     } else if (op == 3) {
         int dest = fe_spill_arg(f);
-        fe_expr(f);
+        fe_assign_value(f);
         if (!fe_eat(f, ")")) { f->err = 1; return 1; }
         fprintf(f->out, "load64 r1 r0 0\nload64 r0 r7 %d\nstore64 r0 0 r1\n", dest);
         f->next_off = dest;
@@ -2347,8 +2464,7 @@ static int fe_va_builtin(Fe *f, const char *name) {
         if (record >= 0) {
             if (f->structs[record].incomplete || !fe_eat(f, ")")) { f->err = 1; return 1; }
             fprintf(f->out, "load64 r1 r0 0\nimm r2 8\nadd64 r2 r1 r2\nstore64 r0 0 r2\nload64 r0 r1 0\n");
-            fe_place(f, FT_STRUCT + record, -1, -1, 0);
-            f->place = 2;
+            fe_record_result(f, record);
             return 1;
         }
         int fp = 0, sz = 0, uns = 0, stars = 0;
@@ -2372,24 +2488,25 @@ static int fe_va_builtin(Fe *f, const char *name) {
 static void fe_record_value(Fe *f, int sid);
 static void fe_copy_from_r0(Fe *f, const char *dst, int off, int bytes);
 
-static int fe_call(Fe *f, const char *name, int cb, int member) {
+static void fe_call(Fe *f, const char *name, int cb, int member) {
     int fi = name ? fe_find_fn(f, name) : -1;
     FeCallback *sig = &f->callbacks.cb[fi >= 0 ? f->callbacks.fn_cb[fi] : cb];
     int base = f->next_off, nargs = 0;
-    int ret = fi >= 0 ? f->functions.fn_ret_record[fi] : fe_type_sid(f, sig->ret_type) + 1;
+    int type = sig->ret_type, ret = fe_type_sid(f, type);
     int result = base, arg_off[FE_MAX_ARGS];
-    if (ret) {
-        FeStruct *s = &f->structs[ret - 1];
-        if (s->incomplete) { f->err = 1; return 0; }
+    /* The result outlives the saved callee and arguments above it. */
+    if (ret >= 0) {
+        FeStruct *s = &f->structs[ret];
+        if (s->incomplete) { f->err = 1; return; }
         result = fe_aligned(base, s->align);
         int end = result + fe_aligned(s->size, 8);
-        if (end > FE_FRAME_SZ) { f->err = 1; return 0; }
+        if (end > FE_FRAME_SZ) { f->err = 1; return; }
         f->next_off = end;
     }
     int live = f->next_off;
     if (!name) {
         f->has_stdio = 1; /* A callback program uses C process I/O. */
-        if (live > FE_FRAME_SZ - 8) { f->err = 1; return 0; }
+        if (live > FE_FRAME_SZ - 8) { f->err = 1; return; }
         fe_spill_arg(f);
     }
     if (!fe_eat(f, ")")) {
@@ -2417,8 +2534,10 @@ static int fe_call(Fe *f, const char *name, int cb, int member) {
                     if (f->err) break;
                     uint32_t bit = 1u << nargs;
                     int fp = (sig->pdbl & bit) ? FE_F64 : (sig->pflt & bit) ? FE_F32 : 0;
-                    if (f->last_dbl == FE_FWIDE && !fp) { f->err = 1; break; }
-                    if (fp) fe_fp_convert(f, "r0", f->last_dbl, fp, f->last_uns);
+                    if (nargs < sig->nargs && sig->params[2 * nargs] == FT_BOOL)
+                        fe_normalize(f, FT_BOOL);
+                    else if (f->last_dbl == FE_FWIDE && !fp) { f->err = 1; break; }
+                    else if (fp) fe_fp_convert(f, "r0", f->last_dbl, fp, f->last_uns);
                     else if (variadic && f->last_dbl == FE_F32)
                         fe_fp_convert(f, "r0", FE_F32, FE_F64, 0);
                     else if (!name && !variadic) fe_fp_convert(f, "r0", f->last_dbl, 0, 0);
@@ -2433,14 +2552,14 @@ static int fe_call(Fe *f, const char *name, int cb, int member) {
     f->next_off = live;
     if ((sig->variadic && nargs < sig->nargs) ||
         (!sig->variadic && sig->nargs >= 0 &&
-         (!name || (fi >= 0 && (ret || f->functions.fn_has_record[fi]))) &&
+         (!name || (fi >= 0 && (ret >= 0 || f->functions.fn_has_record[fi]))) &&
          sig->nargs != nargs)) f->err = 1;
-    if (f->err) return 0;
+    if (f->err) return;
     if (nargs >= 1) tf_ld64(f->out, arg_off[0]);
     if (nargs >= 2) fprintf(f->out, "load64 r1 r7 %d\n", arg_off[1]);
     for (int a = 2; a < nargs; a++)
         fprintf(f->out, "load64 r2 r7 %d\nstore64 r7 %d r2\n", arg_off[a], FE_FRAME_SZ + a * 8);
-    if (ret) fprintf(f->out, "imm r6 %d\nadd64 r4 r7 r6\n", result);
+    if (ret >= 0) fprintf(f->out, "imm r6 %d\nadd64 r4 r7 r6\n", result);
     if (name) {
         fe_stdio_call(f, name);
     }
@@ -2452,20 +2571,17 @@ static int fe_call(Fe *f, const char *name, int cb, int member) {
         else fprintf(f->out, "callr r5\n");
         fprintf(f->out, "imm r6 %d\nsub64 r7 r7 r6\n", FE_FRAME_SZ);
     }
-    if (ret) {
+    if (ret >= 0) {
         fprintf(f->out, "imm r1 %d\nadd64 r0 r7 r1\n", result);
-        fe_place(f, FT_STRUCT + f->structs[ret - 1].type_id, -1, -1, 0);
-        f->place = 2; /* its address is selectable but not assignable */
-        return ret;
+        fe_record_result(f, ret);
+        return;
     }
-    int type = fi >= 0 ? f->call.types.ret_types[fi] : sig->ret_type;
     fe_value_type(f, sig->ret_dbl,
                   sig->ret_cb || type >= FT_PTR || (type & FT_UNSIGNED) != 0,
                   type < FT_PTR && (type & FT_UNSIGNED) && (type & 31) == FT_INT);
     f->callbacks.last_cb = sig->ret_cb;
     if (type) f->last_type = type;
     else if (sig->ret_cb) f->last_type = FT_PTR + FT_VOID;
-    return 0;
 }
 
 static void fe_copy_from_r0(Fe *f, const char *dst, int off, int bytes) {
@@ -2591,19 +2707,14 @@ static int fe_init_root(Fe *f, int type, int cb, int off, int gid);
 static void fe_compound_literal(Fe *f, int type, int cb) {
     int size = fe_type_size(f, type);
     int align = fe_type_align(f, type);
-    int infer = fe_type_is_array(type) && !fe_type_extent(f, type);
-    if (!align || f->in_const_init || (!size && !infer && !fe_zero_sized(f, type))) { f->err = 1; return; }
+    if (!align || f->in_const_init) { f->err = 1; return; }
     int keep = f->next_off;
     int off = fe_aligned(keep, align > 8 ? align : 8);
     if (size > FE_FRAME_SZ - off) { f->err = 1; return; }
     f->next_off = fe_aligned(off + size, 8);
-    int n = fe_init_root(f, type, cb, off, -1);
-    if (infer) {
-        if (!n) { f->err = 1; return; }
-        type = fe_type_array(f, fe_type_element(f, type), n);
-        size = fe_type_size(f, type);
-    }
+    type = fe_literal_init(f, type, cb, off, -1);
     if (f->err) return;
+    size = fe_type_size(f, type);
     int pos = fe_aligned(f->arena.fixed_bytes, align);
     if (size > FE_OBJECT_CAP - pos) { f->err = 1; return; }
     f->arena.fixed_bytes = pos + size;
@@ -2633,6 +2744,11 @@ static void fe_place(Fe *f, int type, int sid, int field, int cb) {
     f->place_sid = sid;
     f->place_field = field;
     f->callbacks.last_cb = cb;
+}
+
+static void fe_record_result(Fe *f, int sid) {
+    fe_place(f, FT_STRUCT + sid, -1, -1, 0);
+    f->place = 2;
 }
 
 static struct FePlace fe_get_place(Fe *f) {
@@ -2683,7 +2799,7 @@ static void fe_normalize(Fe *f, int type) {
     if (f->last_type == FT_VOID && type != FT_VOID) { f->err = 1; return; }
     if (type == FT_VOID) { fe_tag(f, type); return; }
     int fp = fe_type_fp(type), width = fe_type_size(f, type);
-    if (!fe_type_is_pointer(type) && (type & 31) == FT_BOOL) { fe_truth(f, 0); return; }
+    if (fe_param_identity(type) == FT_BOOL) { fe_truth(f, 0); fe_tag(f, type); return; }
     int uns = fe_type_is_pointer(type) || (type & FT_UNSIGNED) != 0;
     fe_fp_convert(f, "r0", f->last_dbl, fp, fp ? f->last_uns : uns);
     if (!fp && width > 0) fe_trunc_r0(f, width, uns);
@@ -2938,7 +3054,7 @@ static int fe_memory_builtin(Fe *f, const char *name) {
     if (!op) return 0;
     int first = f->next_off;
     for (int i = 0; i < 3; i++) {
-        fe_expr(f);
+        fe_assign_value(f);
         if (f->err || !fe_eat(f, i == 2 ? ")" : ",")) { f->err = 1; return 1; }
         if (i != 2) fe_spill_arg(f);
     }
@@ -3007,7 +3123,7 @@ static int fe_numeric_builtin(Fe *f, const char *name) {
         if (strcmp(name, routine[j].name)) continue;
         int n = routine[j].argc, first = f->next_off;
         for (int i = 0; i < n; i++) {
-            fe_expr(f);
+            fe_assign_value(f);
             if (f->err || !fe_eat(f, i + 1 == n ? ")" : ",")) { f->err = 1; return 1; }
             if (!(routine[j].integer & (1 << i))) fe_fp_convert(f, "r0", f->last_dbl, FE_F64, f->last_uns);
             else if (!strcmp(name, "ldexp")) fe_normalize(f, FT_INT);
@@ -3127,7 +3243,7 @@ static int fe_posix_builtin(Fe *f, const char *name) {
         if (!fe_eat(f, ")")) {
             do {
                 if (n == p->max) { f->err = 1; return 1; }
-                fe_expr(f);
+                fe_assign_value(f);
                 if (f->err) return 1;
                 offsets[n++] = fe_spill_arg(f);
             } while (fe_eat(f, ","));
@@ -3167,57 +3283,6 @@ static int fe_posix_builtin(Fe *f, const char *name) {
     }
     return 0;
 }
-
-static const char fe_numeric_extra[] =
-    "unsigned long __ta_math_bits(double x);"
-    "double __ta_math_value(unsigned long u);"
-    "double __tap_frexp(double x, int *e);"
-    "double __tap_ldexp(double x, int e);"
-    "double __tap_log(double x);"
-    "double __tap_copysign(double x, double y) {"
-    "  return __ta_math_value((__ta_math_bits(x) & 0x7fffffffffffffffUL) |"
-    "                         (__ta_math_bits(y) & 0x8000000000000000UL));"
-    "}"
-    "double __tap_trunc(double x) {"
-    "  unsigned long u = __ta_math_bits(x);"
-    "  int e = (int)((u >> 52) & 2047) - 1023;"
-    "  if (e < 0) return __ta_math_value(u & 0x8000000000000000UL);"
-    "  if (e >= 52) return x;"
-    "  return __ta_math_value(u & ~(0xfffffffffffffUL >> e));"
-    "}"
-    "double __tap_floor(double x) { double t = __tap_trunc(x); return x < t ? t - 1.0 : t; }"
-    "double __tap_ceil(double x) { double t = __tap_trunc(x); return t < x ? t + 1.0 : t; }"
-    "double __tap_round(double x) {"
-    "  double a = fabs(x), t = __tap_trunc(a);"
-    "  if (a - t >= 0.5) t += 1.0;"
-    "  return __tap_copysign(t, x);"
-    "}"
-    "double __tap_fmin(double x, double y) {"
-    "  if (x != x) return y; if (y != y) return x;"
-    "  if (x == 0.0 && y == 0.0) return (__ta_math_bits(x) >> 63) ? x : y;"
-    "  return x < y ? x : y;"
-    "}"
-    "double __tap_fmax(double x, double y) {"
-    "  if (x != x) return y; if (y != y) return x;"
-    "  if (x == 0.0 && y == 0.0) return (__ta_math_bits(x) >> 63) ? y : x;"
-    "  return x > y ? x : y;"
-    "}"
-    "double __tap_hypot(double x, double y) {"
-    "  if (__cx_isinf_d(x) || __cx_isinf_d(y)) return __ta_math_value(0x7ff0000000000000UL);"
-    "  if (x != x || y != y) return x + y;"
-    "  x = fabs(x); y = fabs(y);"
-    "  if (x < y) { double t = x; x = y; y = t; }"
-    "  if (y == 0.0) return x; double r = y / x; return x * sqrt(1.0 + r * r);"
-    "}"
-    "double __tap_cbrt(double x) {"
-    "  if (!__cx_isfinite_d(x) || x == 0.0) return x;"
-    "  int e = 0; double m = __tap_frexp(fabs(x), &e);"
-    "  int rem = e % 3; if (rem < 0) rem += 3;"
-    "  m *= 1 << rem; double y = 1.0;"
-    "  for (int i = 0; i < 7; i++) y = (2.0 * y + m / (y * y)) / 3.0;"
-    "  return __tap_copysign(__tap_ldexp(y, (e - rem) / 3), x);"
-    "}"
-    "double __tap_log10(double x) { return __tap_log(x) * 0.43429448190325182765; }";
 
 static char *fe_numeric_copy(char *dst, const char *p, const char *end) {
     static const char trig_lookup[] = "cx_trig_invpi[CX_TRIG_LIMBS - 1 - k]";
@@ -3277,7 +3342,7 @@ static int fe_numeric_next(Fe *f, unsigned *done, char **owned) {
     f->callbacks.ncbs = 0;
     const struct TapeRuntime *rt = f->runtime;
     if (!rt) { f->err = 1; return 0; }
-    if (stage == FE_NUM_EXTRA) { f->p = fe_numeric_extra; return 1; }
+    if (stage == FE_NUM_EXTRA) { f->p = tape_stdio_text(11); return 1; }
     if (stage == FE_WIDE_MATH || stage == FE_WIDE_FORMAT) {
         if (stage == FE_WIDE_MATH ? !rt->wide_math : !rt->wide_format) { f->err = 1; return 0; }
         f->p = stage == FE_WIDE_MATH ? rt->wide_math() : rt->wide_format();
@@ -3334,132 +3399,15 @@ static int fe_emit_posix(Fe *f) {
         f->functions.nfuncs = 0;
         f->callbacks.ncbs = 0;
     }
-    if (group == FPX_ALLOC) f->p =
-        "void *malloc(unsigned long n) {"
-        " if (n > (unsigned long)-1 - 16) { errno = 12; return 0; }"
-        " unsigned long len = n + 16;"
-        " long r = __mmap(0, len, 3, 34, -1, 0);"
-        " if ((unsigned long)r >= (unsigned long)-4095) { errno = (int)-r; return 0; }"
-        " unsigned long *p = (unsigned long *)r; p[0] = len; return p + 2; }\n"
-        "void free(void *p) { if (p) { int saved = errno; unsigned long *m = (unsigned long *)p - 2;"
-        " __munmap(m, m[0]); errno = saved; } }\n"
-        "void *calloc(unsigned long n, unsigned long s) {"
-        " if (s && n > (unsigned long)-1 / s) { errno = 12; return 0; } return malloc(n * s); }\n"
-        "void *realloc(void *p, unsigned long n) {"
-        " if (!p) return malloc(n); if (!n) { free(p); return 0; }"
-        " unsigned long old = ((unsigned long *)p)[-2] - 16;"
-        " if (n <= old) return p; void *q = malloc(n);"
-        " if (q) { memcpy(q, p, old); free(p); } return q; }\n";
-    else if (group == FPX_ENV) f->p =
-        "static char **__cx_env_owned;\n"
-        "static char **__cx_envp(void) { if (__cx_env_owned) return __cx_env_owned; return __cx_initial_env(); }\n"
-        "static unsigned long __cx_env_pos(char **e, const char *n, unsigned long len) {"
-        " unsigned long i = 0; while (e[i]) { unsigned long j = 0;"
-        " while (j < len && e[i][j] == n[j]) j++;"
-        " if (j == len && e[i][j] == '=') break; i++; } return i; }\n"
-        "char *getenv(const char *n) { unsigned long len = strlen(n); char **e = __cx_envp();"
-        " char *s = e[__cx_env_pos(e, n, len)]; if (s) return s + len + 1; return 0; }\n"
-        "static int __cx_env_check(const char *n) {"
-        " if (n && *n) { while (*n && *n != '=') n++; if (!*n) return 0; }"
-        " errno = 22; return -1; }\n"
-        "int setenv(const char *n, const char *v, int overwrite) {"
-        " if (__cx_env_check(n)) return -1;"
-        " unsigned long len = strlen(n), val = strlen(v); char **e = __cx_envp();"
-        " unsigned long i = __cx_env_pos(e, n, len); if (e[i] && !overwrite) return 0;"
-        " if (val > (unsigned long)-1 - len - 2) { errno = 12; return -1; }"
-        " char *s = malloc(len + val + 2); if (!s) return -1;"
-        " memcpy(s, n, len); s[len] = '='; memcpy(s + len + 1, v, val + 1);"
-        " if (!e[i]) { char **q = calloc(i + 2, sizeof(char *)); if (!q) { free(s); return -1; }"
-        " memcpy(q, e, i * sizeof(char *)); free(__cx_env_owned); __cx_env_owned = q; e = q; }"
-        " e[i] = s; return 0; }\n"
-        "int unsetenv(const char *n) { if (__cx_env_check(n)) return -1;"
-        " unsigned long len = strlen(n); char **e = __cx_envp(); unsigned long i = __cx_env_pos(e,n,len);"
-        " while (e[i]) { unsigned long j = i; do { e[j] = e[j + 1]; j++; } while (e[j - 1]);"
-        " i += __cx_env_pos(e + i,n,len); } return 0; }\n"
-        "int execv(const char *p, char **a) { return execve(p, a, __cx_envp()); }\n";
-    else if (group == FPX_FILE) f->p =
-        "static int __cx_file_mode(const char *mode, int adopt) {"
-        " int flags; if (*mode == 'r') flags = 0; else if (*mode == 'w') flags = adopt ? 1 : 577;"
-        " else if (*mode == 'a') flags = adopt ? 1025 : 1089; else { errno = 22; return -1; }"
-        " mode++; while (*mode) { if (*mode == '+') flags = (flags & ~3) | 2;"
-        " else if (*mode == 'x' && !adopt) flags |= 128;"
-        " else if (*mode == 'e' && !adopt) flags |= 524288;"
-        " else if (*mode != 'b') { errno = 22; return -1; } mode++; } return flags; }\n"
-        "FILE *fopen(const char *path, const char *mode) {"
-        " int flags = __cx_file_mode(mode, 0); if (flags < 0) return 0;"
-        " int *s = malloc(3 * sizeof(int)); if (!s) return 0; s[0] = open(path, flags, 0666);"
-        " if (s[0] < 0) { free(s); return 0; } s[1] = 0; s[2] = flags & 3; return (FILE *)s; }\n"
-        "FILE *fdopen(int fd, const char *mode) {"
-        " int flags = __cx_file_mode(mode, 1); if (flags < 0) return 0;"
-        " int have = fcntl(fd, 3); if (have < 0) return 0;"
-        " int access = flags & 3; if ((have & 3) != 2 && (have & 3) != access) { errno = 22; return 0; }"
-        " int *s = malloc(3 * sizeof(int)); if (!s) return 0;"
-        " if ((flags & 1024) && !(have & 1024) && fcntl(fd, 4, have | 1024) < 0) { free(s); return 0; }"
-        " s[0] = fd; s[1] = 0; s[2] = access; return (FILE *)s; }\n"
-        "static int __cx_file_fd(FILE *f) {"
-        " unsigned long h = (unsigned long)f; if (h == 3) return 0; if (h <= 2) return (int)h;"
-        " return *(int *)f; }\n"
-        "int fflush(FILE *f) {"
-        " if (!f || f == (FILE *)1) return __tape_flush_stdout();"
-        " return 0; }\n" /* Other streams have no pending buffered writes. */
-        "int fclose(FILE *f) {"
-        " int flushed = fflush(f), saved = errno, rc = close(__cx_file_fd(f));"
-        " if ((unsigned long)f > 3) free(f);"
-        " if (flushed < 0) { errno = saved; return -1; } return rc; }\n"
-        "int ferror(FILE *f) { int *status = __tape_stream_flags(f); return *status & 1; }\n"
-        "int feof(FILE *f) { int *status = __tape_stream_flags(f); return *status & 2; }\n"
-        "void clearerr(FILE *f) { int *status = __tape_stream_flags(f); *status = 0; }\n"
-        "static unsigned long __cx_file_io(char *p, unsigned long s, unsigned long n, FILE *f, int wr) {"
-        " if (!s || !n) return 0; if (n > (unsigned long)-1 / s) { errno = 75; return 0; }"
-        " unsigned long stop = n*s, i = 0, h = (unsigned long)f;"
-        " int *status = __tape_stream_flags(f);"
-        " int access = h > 3 ? ((int *)f)[2] : h == 3 ? 0 : 1;"
-        " if ((wr && access == 0) || (!wr && access == 1)) { *status |= 1; errno = 9; return 0; }"
-        " if (!wr && (*status & 2)) return 0;"
-        " if (wr && h == 1) return __tape_stdout_io(p,stop) < 0 ? 0 : n;"
-        " int fd = __cx_file_fd(f);"
-        " while (i < stop) { long r; if (wr) r = write(fd,p+i,stop-i); else r = read(fd,p+i,stop-i);"
-        " if (r > 0) i += r; else if (!r) { if (!wr) *status |= 2; else { *status |= 1; errno = 5; } break; }"
-        " else if (errno != 4) { *status |= 1; break; } } return i/s; }\n"
-        "unsigned long fread(char *p, unsigned long s, unsigned long n, FILE *f) { return __cx_file_io(p,s,n,f,0); }\n"
-        "unsigned long fwrite(const char *p, unsigned long s, unsigned long n, FILE *f) {"
-        " return __cx_file_io((char *)p,s,n,f,1); }\n"
-        "int fgetc(FILE *f) { unsigned char c; if (fread((char *)&c, 1, 1, f) != 1) return -1; return c; }\n"
-        "int getc(FILE *f) { return fgetc(f); }\n"
-        "int getchar(void) { return fgetc((FILE *)3); }\n"
-        "int fputc(int ch, FILE *f) {"
-        " unsigned char c = (unsigned char)ch; if (fwrite((char *)&c, 1, 1, f) != 1) return -1; return c; }\n"
-        "int putc(int ch, FILE *f) { return fputc(ch, f); }\n";
-    else if (group == FPX_POLL) f->p =
-        "int poll(void *fds, unsigned long n, int timeout) {"
-        " if (timeout < 0) return __cx_ppoll(fds,n,(void *)0); long tm[2];"
-        " tm[0] = timeout/1000; tm[1] = (timeout%1000)*1000000L; return __cx_ppoll(fds,n,tm); }\n";
-    else if (group == FPX_CWD) f->p =
-        "char *getcwd(char *b, unsigned long n) {"
-        " if (b) { if (!n) { errno = 22; return 0; } if (__cx_cwd(b,n) < 0) return 0; return b; }"
-        " unsigned long cap = n ? n : 256; for (;;) { char *s = malloc(cap); if (!s) return 0;"
-        " if (__cx_cwd(s,cap) >= 0) return s; free(s);"
-        " if (n || errno != 34 || cap > (unsigned long)-1/2) return 0; cap *= 2; } }\n";
-    else if (group == FPX_DUP2) f->p =
-        "int dup2(int old, int newfd) { if (old != newfd) return dup3(old,newfd,0);"
-        " if (fcntl(old,1) < 0) return -1; return old; }\n";
-    else if (group == FPX_TTY) f->p =
-        "int isatty(int fd) { unsigned char term[64]; return ioctl(fd,0x5401,term) == 0; }\n";
-    else if (group == FPX_TEMP) f->p =
-        "static int __cx_temp(char *p, int directory) { unsigned long n = strlen(p);"
-        " if (n < 6 || strcmp(p+n-6,\"XXXXXX\")) { errno = 22; return -1; }"
-        " char *end = p+n-6; int saved = errno; for (int try = 0; try < 238328; try++) {"
-        " unsigned char b[6]; int used = 0; while (used < 6) { long r = __cx_rng(b+used,6-used,0);"
-        " if (r < 0) { if (errno == 4) continue; return -1; } used += r; }"
-        " for (int i = 0; i < 6; i++) end[i] = \"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\"[b[i]%62];"
-        " int rc = directory ? mkdir(p,0700) : open(p,0302,0600);"
-        " if (rc >= 0) { errno = saved; return rc; } if (errno != 17) return -1; }"
-        " return -1; }\n"
-        "char *mkdtemp(char *p) { return __cx_temp(p,1) < 0 ? (char *)0 : p; }\n"
-        "int mkstemp(char *p) { return __cx_temp(p,0); }\n";
-    else if (group == FPX_STRCPY) f->p =
-        "char *strcpy(char *dst, const char *src) { unsigned long i = 0;"
-        " while ((dst[i] = src[i])) i++; return dst; }\n";
+    if (group == FPX_ALLOC) f->p = tape_stdio_text(12);
+    else if (group == FPX_ENV) f->p = tape_stdio_text(13);
+    else if (group == FPX_FILE) f->p = tape_stdio_text(14);
+    else if (group == FPX_POLL) f->p = tape_stdio_text(15);
+    else if (group == FPX_CWD) f->p = tape_stdio_text(16);
+    else if (group == FPX_DUP2) f->p = tape_stdio_text(17);
+    else if (group == FPX_TTY) f->p = tape_stdio_text(18);
+    else if (group == FPX_TEMP) f->p = tape_stdio_text(19);
+    else if (group == FPX_STRCPY) f->p = tape_stdio_text(20);
     else {
         const struct TapeRuntime *rt = f->runtime;
         if (!rt) { f->err = 1; return 0; }
@@ -3532,14 +3480,7 @@ static void fe_primary(Fe *f) {
         }
         if (f->err) return;
         f->p = start;
-        fe_assignment(f);
-        if (fe_eat(f, ",")) {
-            do {
-                fe_rvalue(f);
-                fe_assignment(f);
-            } while (!f->err && fe_eat(f, ","));
-            fe_rvalue(f);
-        }
+        fe_comma(f);
         if (!fe_eat(f, ")")) f->err = 1;
         fe_postfix_place(f);
         return;
@@ -3700,7 +3641,7 @@ static void fe_primary(Fe *f) {
             int pred = !strcmp(name, "__cx_isnan_d") ? 1 : !strcmp(name, "__cx_isinf_d") ? 2 :
                        !strcmp(name, "__cx_isfinite_d") ? 3 : !strcmp(name, "__cx_signbit_d") ? 4 : 0;
             if (pred) {
-                fe_expr(f);
+                fe_assign_value(f);
                 if (!fe_eat(f, ")")) { f->err = 1; return; }
                 fe_fp_convert(f, "r0", f->last_dbl, FE_F64, f->last_uns);
                 if (pred == 4) fprintf(f->out, "imm r1 63\nlshr64 r0 r0 r1\n");
@@ -3712,7 +3653,7 @@ static void fe_primary(Fe *f) {
             }
             if (!strcmp(name, "sqrt") || !strcmp(name, "sqrtf")) {
                 int fp = name[4] ? FE_F32 : FE_F64;
-                fe_expr(f);
+                fe_assign_value(f);
                 if (!fe_eat(f, ")")) { f->err = 1; return; }
                 fe_fp_convert(f, "r0", f->last_dbl, fp, f->last_uns);
                 fprintf(f->out, "fsqrt%d r0 r0\n", fp == FE_F32 ? 32 : 64);
@@ -3782,6 +3723,16 @@ static void fe_binary(Fe *f, int min_prec) {
     }
 }
 
+/* Keep only address-backed branch results live across the merge. */
+static int fe_ternary_arm(Fe *f, int base) {
+    int sid = fe_type_sid(f, f->last_type);
+    if (sid < 0) {
+        fe_rvalue(f);
+        if (!fe_type_is_pointer(f->last_type) && f->last_dbl != FE_FWIDE) f->next_off = base;
+    }
+    return sid;
+}
+
 static void fe_ternary(Fe *f) {
     fe_binary(f, 1);
     if (f->err || !fe_eat(f, "?")) return;
@@ -3789,34 +3740,42 @@ static void fe_ternary(Fe *f) {
     if (!fe_condition(f)) return;
     int l_false = f->lbl_id++, l_true = f->lbl_id++, l_end = f->lbl_id++;
     fprintf(f->out, "jumpz r0 L%d\n", l_false);
-    fe_expr(f);
+    int base = f->next_off;
+    const char *left = f->p;
+    fe_comma(f);
+    int ls = fe_ternary_arm(f, base);
     int lt = f->last_type, ld = f->last_dbl, lu = f->last_uns, cb = f->callbacks.last_cb;
     if (!fe_eat(f, ":")) { f->err = 1; return; }
+    int live = f->next_off;
+    f->next_off = base;
+    const char *right = f->p;
     tf_jmp_lbl(f->out, l_true, l_false);
     fe_ternary(f);
-    fe_rvalue(f);
+    int rs = fe_ternary_arm(f, base);
     if (f->err) return;
     int rt = f->last_type, rb = f->callbacks.last_cb;
+    if (f->next_off < live) f->next_off = live;
+    if (ls >= 0 || rs >= 0) {
+        if (ls != rs) {
+            f->err = 1; return;
+        }
+        tf_lbl(f->out, l_true);
+        fe_record_result(f, rs);
+        return;
+    }
     int fp = fe_fp_common(ld, f->last_dbl), type;
     if (lt == FT_VOID || rt == FT_VOID) type = lt == rt ? FT_VOID : 0;
+    else if (fe_type_is_pointer(lt) || fe_type_is_pointer(rt))
+        type = fe_cond_pointer(f, lt, rt, &cb, rb, left, right);
     else if (fp) type = fp == FE_F32 ? FT_FLOAT : fp == FE_FWIDE ? FT_LDOUBLE : FT_DOUBLE;
-    else if (fe_type_is_pointer(lt) || fe_type_is_pointer(rt)) {
-        if (fe_type_is_pointer(lt) && fe_type_is_pointer(rt) && lt != rt) {
-            int le = fe_type_element(f, lt), re = fe_type_element(f, rt);
-            if (le == FT_VOID) type = lt;
-            else if (re == FT_VOID) type = rt;
-            else if ((le & ~(FT_CONST | FT_VOLATILE)) == (re & ~(FT_CONST | FT_VOLATILE)))
-                type = fe_type_pointer(f, le | re);
-            else { f->err = 1; return; }
-        } else type = fe_type_is_pointer(lt) ? lt : rt;
-    } else type = fe_common_int(fe_integer_rank(lt), fe_integer_rank(rt));
+    else type = fe_common_int(fe_integer_rank(lt), fe_integer_rank(rt));
     if (!type) { f->err = 1; return; }
     fe_normalize(f, type);
     tf_jmp_lbl(f->out, l_end, l_true);
     fe_value_type(f, ld, lu, 0);
     fe_normalize(f, type);
     tf_lbl(f->out, l_end);
-    f->callbacks.last_cb = cb == rb ? cb : 0;
+    f->callbacks.last_cb = cb;
 }
 
 static void fe_assignment(Fe *f) {
@@ -3836,10 +3795,11 @@ static void fe_assignment(Fe *f) {
         fprintf(f->out, "load64 r1 r7 %d\n", slot);
         fe_copy_from_r0(f, "r1", 0, fe_type_size(f, p.type));
         f->next_off = slot;
-        fe_tag(f, FT_VOID);
+        fputs("mov r0 r1\n", f->out);
+        fe_record_result(f, record);
         return;
     }
-    fe_expr(f);
+    fe_assign_value(f);
     if (f->err) return;
     if (!simple) {
         int rt = f->last_type;
@@ -3865,15 +3825,40 @@ static void fe_assignment(Fe *f) {
 static void fe_record_value(Fe *f, int sid) {
     fe_assignment(f);
     int source = fe_type_sid(f, f->last_type);
-    if (!f->place || source < 0 || f->structs[source].type_id != f->structs[sid].type_id)
-        f->err = 1;
+    if (!f->place || source != sid) f->err = 1;
 }
 
-static void fe_expr(Fe *f) {
+/* A comma completes the left operand before starting the next. Keep a
+ * record result addressable for a copy or member selection, not assignable. */
+static void fe_comma(Fe *f) {
     int keep = f->next_off;
     fe_assignment(f);
+    if (f->err || !fe_eat_ch(f, ',')) return;
+    do {
+        if (fe_type_sid(f, f->last_type) < 0) fe_rvalue(f);
+        f->next_off = keep;
+        fe_assignment(f);
+    } while (!f->err && fe_eat_ch(f, ','));
+    if (fe_type_sid(f, f->last_type) >= 0) f->place = 2;
+    else fe_rvalue(f);
+}
+
+static void fe_value_expr(Fe *f, int comma) {
+    int keep = f->next_off;
+    if (comma) fe_comma(f);
+    else fe_assignment(f);
     fe_rvalue(f);
     if (!fe_type_is_pointer(f->last_type) && f->last_dbl != FE_FWIDE) f->next_off = keep;
+}
+
+static void fe_assign_value(Fe *f) { fe_value_expr(f, 0); }
+static void fe_expr(Fe *f) { fe_value_expr(f, 1); }
+
+static void fe_discard_expr(Fe *f) {
+    int keep = f->next_off;
+    fe_comma(f);
+    if (fe_type_sid(f, f->last_type) < 0) fe_rvalue(f);
+    f->next_off = keep;
 }
 
 static void fe_stmt(Fe *f);
@@ -4113,14 +4098,15 @@ static void fe_init_zero(Fe *f, struct FeInit *in, int off, int size, int depth)
         if (in->unions[i].depth >= depth && in->unions[i].off >= off &&
             in->unions[i].off - off < size)
             in->unions[i] = in->unions[--in->nunions];
-    if (in->gid < 0) fprintf(f->out, ".zero r7 %d %d\n", off, size);
-    else {
+    if (in->gid == -1) fprintf(f->out, ".zero r7 %d %d\n", off, size);
+    else if (in->gid >= 0) {
         int i = fe_init_slot(f, in->gid, off, 0);
         if (i >= 0) f->ginit_val[i] = size;
     }
 }
 
 static void fe_init_member(Fe *f, struct FeInit *in, int type, int off, int member, int depth) {
+    if (in->gid == FE_INIT_UNEVALUATED) return;
     int sid = fe_type_sid(f, type);
     if (sid < 0 || !f->structs[sid].is_union) return;
     for (int i = 0; i < in->nunions; i++) {
@@ -4215,17 +4201,18 @@ bad:
 }
 
 static int fe_init_room(Fe *f, struct FeInit *in, int end) {
-    if (end < in->start || end > (in->gid < 0 ? FE_FRAME_SZ : FE_OBJECT_CAP)) {
+    int limit = in->gid == -1 ? FE_FRAME_SZ : FE_OBJECT_CAP;
+    if (end < in->start || end > limit) {
         f->err = 1;
         return 0;
     }
     if (in->stride && end > in->high) {
         end = in->start + (end - in->start + in->stride - 1) / in->stride * in->stride;
-        if (end > (in->gid < 0 ? FE_FRAME_SZ : FE_OBJECT_CAP)) { f->err = 1; return 0; }
-        if (in->gid < 0) fe_init_zero(f, in, in->high, end - in->high, 0);
+        if (end > limit) { f->err = 1; return 0; }
+        if (in->gid == -1) fe_init_zero(f, in, in->high, end - in->high, 0);
         in->high = end;
     }
-    if (in->gid < 0 && fe_aligned(end, 8) > f->next_off) f->next_off = fe_aligned(end, 8);
+    if (in->gid == -1 && fe_aligned(end, 8) > f->next_off) f->next_off = fe_aligned(end, 8);
     return 1;
 }
 
@@ -4240,7 +4227,7 @@ static int fe_init_string(Fe *f, struct FeInit *in, int type, int off, int depth
     const char *start = f->p;
     int wide = sl_is_wide(f->p), width = wide ? 4 : 1;
     char bytes[512 * 4];
-    int n = fe_parse_str_lit(f, bytes, 512 * width, width);
+    int n = fe_parse_str_lit(f, in->gid == FE_INIT_UNEVALUATED ? 0 : bytes, 512 * width, width);
     if (n < 0) return 1;
     /* A subscript or operator makes this a scalar expression, not a string initializer. */
     if (*f->p != ',' && *f->p != '}' && *f->p != ';') { f->p = start; return 0; }
@@ -4248,6 +4235,7 @@ static int fe_init_string(Fe *f, struct FeInit *in, int type, int off, int depth
     if (wide == narrow || (extent && n > extent)) { f->err = 1; return 1; }
     int count = n + (!extent || n < extent);
     if (!fe_init_room(f, in, off + count * width)) return 1;
+    if (in->gid == FE_INIT_UNEVALUATED) return 1;
     fe_init_zero(f, in, off, (extent ? extent : count) * width, depth);
     for (int i = 0; i < n && !f->err; i++) {
         uint32_t value = 0;
@@ -4341,9 +4329,19 @@ static void fe_init_item(Fe *f, struct FeInit *in, struct FeInitNode *path, int 
             return;
         }
         if (fe_init_string(f, in, n->type, n->off, nest + level)) return;
-        if (record &&
-            (in->gid >= 0 ? fe_init_file_record(f, in, n->type, n->cb, n->off, nest + level)
-                          : fe_init_local_record(f, n->type, n->off, 0))) return;
+        if (record) {
+            if (in->gid >= 0) {
+                if (fe_init_file_record(f, in, n->type, n->cb, n->off, nest + level)) return;
+            } else if (in->gid == -1) {
+                if (fe_init_local_record(f, n->type, n->off, 0)) return;
+            } else {
+                const char *start = f->p;
+                int align = 0;
+                int source = fe_uneval_type(f, &align, 1, 0);
+                if (fe_type_sid(f, source) == fe_type_sid(f, n->type)) return;
+                f->p = start;
+            }
+        }
         if (f->err) return;
         if (array || record) {
             if (level == 31 || !fe_init_child(f, n, n + 1, 0, 1)) { f->err = 1; return; }
@@ -4366,10 +4364,28 @@ static void fe_init_item(Fe *f, struct FeInit *in, struct FeInitNode *path, int 
                 int i = fe_init_slot(f, in->gid, n->off, n->type);
                 if (i >= 0) f->call.types.init_field[i] = bits;
             }
+        } else if (in->gid == FE_INIT_UNEVALUATED) {
+            if (!empty) {
+                int a = 0, cb = 0;
+                const char *start = f->p;
+                int source = fe_type_decay(f, fe_uneval_type(f, &a, 1, &cb));
+                if (!source || (source & ~(FT_CONST | FT_VOLATILE)) == FT_VOID ||
+                    fe_type_sid(f, source) >= 0) f->err = 1;
+                else if (fe_type_is_pointer(n->type)) {
+                    if (fe_type_is_pointer(source)) {
+                        if (!fe_pointer_composite(f, n->type, source) ||
+                            !fe_callback_compatible(f, n->cb, cb < 0 ? -cb : cb)) f->err = 1;
+                    } else if (fe_int_type(source)) {
+                        const char *end = f->p;
+                        f->p = start;
+                        if (fe_iconst(f, 1) || f->p != end) f->err = 1;
+                    } else f->err = 1;
+                } else if (fe_type_is_pointer(source) && (n->type & 31) != FT_BOOL) f->err = 1;
+            }
         } else {
             int keep = f->next_off;
             if (empty) fprintf(f->out, "imm r0 0\n");
-            else { fe_expr(f); fe_normalize(f, n->type); }
+            else { fe_assign_value(f); fe_normalize(f, n->type); }
             f->next_off = keep;
             if (bits) fe_field_store(f, owner, field, "r7", n->off);
             else fe_store_width(f, size, "r7", n->off, "r0");
@@ -4401,7 +4417,7 @@ static void fe_init_range(Fe *f, struct FeInit *in, struct FeInitNode *first,
             f->ginit_end[i] = f->ginit_end[store];
             f->call.types.init_string[i] = f->call.types.init_string[store];
         }
-    } else if (first->off != last->off) {
+    } else if (in->gid == -1 && first->off != last->off) {
         fe_load_width(f, width, "r0", "r7", first->off);
         for (int off = first->off + width; off <= last->off; off += width)
             fe_store_width(f, width, "r7", off, "r0");
@@ -4423,7 +4439,8 @@ static void fe_init_braces(Fe *f, struct FeInit *in, int type, int cb, int off, 
     while (!f->err && !fe_eat_ch(f, '}')) {
         int designator = 0, selected = 0, range = 0;
         struct FeInitNode last;
-        while (fe_eat_ch(f, '.') || fe_eat_ch(f, '[')) {
+        while (fe_eat_ch(f, '[') ||
+               (*f->p == '.' && !isdigit((unsigned char)f->p[1]) && fe_eat_ch(f, '.'))) {
             designator = 1;
             if (range || selected == 31 || (f->p[-1] == '[' && !fe_type_is_array(path[selected].type))) {
                 f->err = 1; return;
@@ -4497,7 +4514,7 @@ static int fe_init_root(Fe *f, int type, int cb, int off, int gid) {
     in.stride = infer ? fe_type_size(f, fe_type_element(f, type)) : 0;
     in.zero_extent = infer && !in.stride ? 0 : -1;
     if (fe_eat_ch(f, '{')) {
-        if (gid < 0) fe_init_zero(f, &in, off, size, 0);
+        if (gid == -1) fe_init_zero(f, &in, off, size, 0);
         fe_init_braces(f, &in, type, cb, off, 0);
     } else if (!fe_init_string(f, &in, type, off, 0)) {
         if (array) f->err = 1;
@@ -4512,9 +4529,22 @@ static int fe_init_root(Fe *f, int type, int cb, int off, int gid) {
             fe_init_item(f, &in, &node, &level, 0);
         }
     }
-    return in.stride ? (in.high - off) / in.stride : (in.zero_extent >= 0 ? in.zero_extent : 0);
+    if (f->err) return 0;
+    if (!infer) return type;
+    int count = in.stride ? (in.high - off) / in.stride : in.zero_extent;
+    if (!count) { f->err = 1; return 0; }
+    return fe_type_array(f, fe_type_element(f, type), count);
 }
 
+/* Compound literals share initialization and bound inference in every storage mode. */
+static int fe_literal_init(Fe *f, int type, int cb, int off, int gid) {
+    int infer = fe_type_is_array(type) && !fe_type_extent(f, type);
+    if (fe_dynamic_size(f, type) ||
+        (!infer && !fe_type_size(f, type) && !fe_zero_sized(f, type))) {
+        f->err = 1; return 0;
+    }
+    return fe_init_root(f, type, cb, off, gid);
+}
 
 static void fe_block_extern_object(Fe *f, const char *name, int type, int cb, int align) {
     char link[32];
@@ -4573,11 +4603,7 @@ static void fe_block_static(Fe *f, const char *name, int type, int cb, int align
     f->loc_off[id] = gid;
     f->call.types.local_align[id] = align;
     f->callbacks.loc_cb[id] = cb;
-    if (init) {
-        int n = fe_init_root(f, type, cb, 0, gid);
-        if (fe_type_is_array(type) && !fe_type_extent(f, type) && n)
-            type = fe_type_array(f, fe_type_element(f, type), n);
-    }
+    if (init) type = fe_init_root(f, type, cb, 0, gid);
     int bytes = fe_type_size(f, type);
     if (!bytes && !fe_zero_sized(f, type)) { f->err = 1; return; }
     if (!bytes) bytes = 1;
@@ -4585,16 +4611,16 @@ static void fe_block_static(Fe *f, const char *name, int type, int cb, int align
     fprintf(f->out, ".bss %s %d\n", f->glob_name[gid], bytes + (align > 8 ? align - 1 : 0));
 }
 
-static void fe_assign_or_decl(Fe *f, int expect_semi) {
-    if (expect_semi && fe_eat(f, ";")) return;
-    if (expect_semi && fe_eat(f, "typedef")) {
+static void fe_assign_or_decl(Fe *f) {
+    if (fe_eat(f, ";")) return;
+    if (fe_eat(f, "typedef")) {
         if (!fe_struct_def(f, 1)) fe_typedef(f);
         return;
     }
-    int external = expect_semi && fe_eat(f, "extern");
-    int local_static = expect_semi && fe_eat(f, "static");
+    int external = fe_eat(f, "extern");
+    int local_static = fe_eat(f, "static");
     if (fe_struct_def(f, 0)) return;
-    if (expect_semi && !external && fe_eat(f, "va_list")) {
+    if (!external && fe_eat(f, "va_list")) {
         do {
             char name[32];
             if (!fe_ident(f, name, sizeof(name))) { f->err = 1; return; }
@@ -4603,26 +4629,17 @@ static void fe_assign_or_decl(Fe *f, int expect_semi) {
         if (!fe_eat(f, ";")) f->err = 1;
         return;
     }
-    const char *start = f->p;
-    if (fe_eat(f, "sizeof")) {
-        f->p = start;
-        fe_expr(f);
-        if (expect_semi && !fe_eat(f, ";")) f->err = 1;
-        return;
-    }
-    f->p = start;
     int decl_align = 0, type_cb = 0, spec_external = 0;
     int base = fe_decl_base(f, &decl_align, &type_cb, &spec_external);
     external |= spec_external;
     if (base) {
-        if (expect_semi && fe_eat(f, ";")) return;
+        if (fe_eat(f, ";")) return;
         do {
             char name[32];
             int cb = type_cb;
             int type = fe_decl_shape(f, base, name, 0, -FE_OBJECT_CAP, &cb);
             if (cb >= 0 && fe_eat(f, "(")) cb = -fe_callback_params(f, type, cb);
             if (cb < 0) {
-                if (!expect_semi) { f->err = 1; return; }
                 int fi = fe_note_alias_fn(f, name, -cb);
                 if (fi < 0) return;
                 int id = fe_add_loc(f, name, 0, 0);
@@ -4632,7 +4649,6 @@ static void fe_assign_or_decl(Fe *f, int expect_semi) {
                 continue;
             }
             if (external) {
-                if (!expect_semi) { f->err = 1; return; }
                 fe_block_extern_object(f, name, type, cb, decl_align);
                 continue;
             }
@@ -4677,27 +4693,43 @@ static void fe_assign_or_decl(Fe *f, int expect_semi) {
                 if (fe_dynamic_size(f, shape)) fe_emit_size(f, shape, "r0", "r1", "r2");
                 fe_push_vm(f, -1);
             }
-            if (init) {
-                int count = fe_init_root(f, type, cb, off, -1);
-                if (array && !fe_type_extent(f, type)) {
-                    if (!count) f->err = 1;
-                    else f->call.types.locals[id] = fe_type_array(f, fe_type_element(f, type), count);
-                }
-            }
+            if (init) f->call.types.locals[id] = fe_init_root(f, type, cb, off, -1);
         } while (!f->err && fe_eat(f, ","));
-        if (expect_semi && !fe_eat(f, ";")) f->err = 1;
+        if (!fe_eat(f, ";")) f->err = 1;
         return;
     }
     if (external || local_static) { f->err = 1; return; }
-    int keep = f->next_off;
-    fe_assignment(f);
-    f->next_off = keep;
-    if (expect_semi && !fe_eat(f, ";")) f->err = 1;
+    fe_discard_expr(f);
+    if (!fe_eat(f, ";")) f->err = 1;
+}
+
+static void fe_case(Fe *f, int is_case) {
+    struct FeSwitch *sw = f->arena.active_switch;
+    if (!sw || f->arena.vm != sw->vm) { f->err = 1; return; }
+    int label = f->lbl_id++;
+    if (is_case) {
+        int64_t value = fe_iconst(f, 1);
+        if ((sw->type & 31) == FT_INT)
+            value = (sw->type & FT_UNSIGNED) ? (int64_t)(uint32_t)value : (int64_t)(int32_t)value;
+        if (sw->ncases == 64) { f->err = 1; return; }
+        for (int i = 0; i < sw->ncases; i++)
+            if (sw->values[i] == value) { f->err = 1; return; }
+        sw->values[sw->ncases] = value;
+        sw->labels[sw->ncases++] = label;
+    } else {
+        if (sw->fallback >= 0) { f->err = 1; return; }
+        sw->fallback = label;
+    }
+    if (f->err || !fe_eat(f, ":")) { f->err = 1; return; }
+    tf_lbl(f->out, label);
+    fe_stmt(f);
 }
 
 static void fe_stmt(Fe *f) {
     fe_ws(f);
     if (*f->p == '{') { fe_block(f); return; }
+    int is_case = fe_eat(f, "case");
+    if (is_case || fe_eat(f, "default")) { fe_case(f, is_case); return; }
     if (fe_eat(f, "goto")) {
         char label[32];
         if (!fe_ident(f, label, sizeof(label)) || !fe_eat(f, ";")) { f->err = 1; return; }
@@ -4731,7 +4763,11 @@ static void fe_stmt(Fe *f) {
     if (fe_eat(f, "return")) {
         if (f->cur_ret_record) {
             int sid = f->cur_ret_record - 1, keep = f->next_off;
-            fe_record_value(f, sid);
+            fe_comma(f);
+            int source = fe_type_sid(f, f->last_type);
+            if (!f->place || source < 0 || f->structs[source].type_id != f->structs[sid].type_id) {
+                f->err = 1; return;
+            }
             if (f->err || !fe_eat(f, ";")) { f->err = 1; return; }
             fprintf(f->out, "load64 r1 r7 %d\n", f->cur_result_off);
             fe_copy_from_r0(f, "r1", 0, f->structs[sid].size);
@@ -4744,11 +4780,10 @@ static void fe_stmt(Fe *f) {
             return;
         }
         fe_expr(f);
-        if (f->last_type == FT_VOID) {
-            int fn = fe_find_fn(f, f->cur_name);
-            if (fn < 0 || f->call.types.ret_types[fn] != FT_VOID) { f->err = 1; return; }
-        }
-        fe_fp_convert(f, "r0", f->last_dbl, f->cur_ret_dbl, f->last_uns);
+        int type = f->cur_ret_type;
+        if (f->last_type == FT_VOID && type != FT_VOID) { f->err = 1; return; }
+        if (fe_param_identity(type) == FT_BOOL) fe_normalize(f, type);
+        else fe_fp_convert(f, "r0", f->last_dbl, fe_type_fp(type), f->last_uns);
         if (!fe_eat(f, ";")) f->err = 1;
         fprintf(f->out, "jump __cr_%d\n", f->fn_scope);
         return;
@@ -4834,7 +4869,7 @@ static void fe_stmt(Fe *f) {
         fe_save_scope(f, &s);
         if (f->nloops == FE_MAX_LOOPS || !fe_eat(f, "(")) { f->err = 1; return; }
         int l_top = f->lbl_id++, l_step = f->lbl_id++, l_end = f->lbl_id++, l_body = f->lbl_id++;
-        fe_assign_or_decl(f, 1);
+        fe_assign_or_decl(f);
         tf_lbl(f->out, l_top);
         if (!fe_eat(f, ";")) {
             fe_expr(f);
@@ -4844,7 +4879,7 @@ static void fe_stmt(Fe *f) {
         }
         tf_jmp_lbl(f->out, l_body, l_step);
         if (!fe_eat(f, ")")) {
-            fe_assign_or_decl(f, 0);
+            fe_discard_expr(f);
             if (!fe_eat(f, ")")) { f->err = 1; return; }
         }
         tf_jmp_lbl(f->out, l_top, l_body);
@@ -4863,8 +4898,8 @@ static void fe_stmt(Fe *f) {
         if (f->nloops == FE_MAX_LOOPS) { f->err = 1; return; }
         if (!fe_eat(f, "(")) { f->err = 1; return; }
         fe_expr(f);
-        int sw_u32 = f->last_u32;
-        if (!fe_int_type(f->last_type) || !fe_eat(f, ")") || !fe_eat(f, "{")) { f->err = 1; return; }
+        int type = fe_integer_rank(f->last_type);
+        if (!type || !fe_eat(f, ")")) { f->err = 1; return; }
         int sw_slot = fe_spill_arg(f);
         tf_st64(f->out, sw_slot);
         int l_end = f->lbl_id++;
@@ -4874,57 +4909,100 @@ static void fe_stmt(Fe *f) {
         f->cont_lbl[f->nloops] = -1;
         f->loop_vm[f->nloops] = s.vm;
         f->nloops++;
-        int64_t cvals[64]; int clbls[64]; int ncases = 0; int def_lbl = -1;
-        while (!f->err && !fe_eat(f, "}")) {
-            if (fe_eat(f, "case")) {
-                if (f->arena.vm != s.vm) { f->err = 1; break; }
-                fe_ws(f);
-                int64_t cv = 0;
-                if (*f->p == '\'') {
-                    f->p++;
-                    cv = (unsigned char)*f->p++;
-                    if (cv == '\\' && *f->p) { char e = *f->p++; cv = (e=='n')?'\n':(e=='t')?'\t':(e=='0')?0:(unsigned char)e; }
-                    if (*f->p != '\'') { f->err = 1; break; }
-                    f->p++;
-                } else cv = fe_iconst(f, 1);
-                if (sw_u32) cv = (int64_t)(uint32_t)cv;
-                if (!fe_eat(f, ":")) { f->err = 1; break; }
-                int lb = f->lbl_id++;
-                if (ncases < 64) { cvals[ncases] = cv; clbls[ncases] = lb; ncases++; }
-                tf_lbl(f->out, lb);
-            } else if (fe_eat(f, "default")) {
-                if (f->arena.vm != s.vm) { f->err = 1; break; }
-                if (!fe_eat(f, ":")) { f->err = 1; break; }
-                def_lbl = f->lbl_id++;
-                tf_lbl(f->out, def_lbl);
-            } else {
-                fe_stmt(f);
-            }
-        }
+        struct FeSwitch sw;
+        sw.type = type; sw.vm = s.vm; sw.ncases = 0; sw.fallback = -1;
+        struct FeSwitch *outer = f->arena.active_switch;
+        f->arena.active_switch = &sw;
+        fe_scoped_stmt(f);
+        f->arena.active_switch = outer;
         tf_jmp_lbl(f->out, l_end, l_disp);
-        for (int ci = 0; ci < ncases; ci++) {
+        for (int ci = 0; ci < sw.ncases; ci++) {
             int ln = f->lbl_id++;
             fprintf(f->out, "load64 r0 r7 %d\nimm r1 %lld\neq r0 r0 r1\njumpz r0 L%d\njump L%d\nL%d:\n",
-                    sw_slot, (long long)cvals[ci], ln, clbls[ci], ln);
+                    sw_slot, (long long)sw.values[ci], ln, sw.labels[ci], ln);
         }
-        tf_jmp_lbl(f->out, def_lbl >= 0 ? def_lbl : l_end, l_end);
+        tf_jmp_lbl(f->out, sw.fallback >= 0 ? sw.fallback : l_end, l_end);
         f->nloops--;
         fe_restore_scope(f, &s);
         return;
     }
-    fe_assign_or_decl(f, 1);
+    fe_assign_or_decl(f);
+}
+
+static void fe_file_select(Fe *f, struct FeInitNode *z) {
+    while (!f->err) {
+        if (fe_eat_ch(f, '.')) {
+            char name[32];
+            int sid = fe_type_sid(f, z->type);
+            int field = fe_ident(f, name, sizeof name) ? fe_resolve_field(f, &sid, name, &z->off) : -1;
+            if (field < 0 || f->structs[sid].fbits[field]) { f->err = 1; return; }
+            z->type = f->structs[sid].ftype[field];
+            z->cb = f->structs[sid].fcb[field];
+        } else if (fe_eat_ch(f, '[')) {
+            uint64_t at = (uint64_t)fe_iconst(f, 1);
+            struct FeInitNode item;
+            if (!fe_type_is_array(z->type) || at >= FE_OBJECT_CAP || !fe_eat_ch(f, ']') ||
+                !fe_init_child(f, z, &item, (int)at, 0)) { f->err = 1; return; }
+            *z = item;
+        } else return;
+    }
+}
+
+/* Construct one anonymous static object per file-scope literal occurrence. */
+static int fe_file_literal(Fe *f, struct FeInitNode *z, int *address, int depth) {
+    if (depth == 32 || !fe_eat_ch(f, '(')) return -1;
+    int type = 0, align = 0, cb = 0, gid;
+    if (fe_type_name_ex(f, &type, &align, 0, &cb)) {
+        if (!fe_eat_ch(f, ')')) return -1;
+        fe_ws(f);
+        if (*f->p != '{') return -1;
+        if (cb < 0 || f->cur_name || f->nglobs == FE_MAX_GLOBS) {
+            f->err = 1; return -1;
+        }
+        gid = f->nglobs++;
+        type = fe_literal_init(f, type, cb, 0, gid);
+        if (!type) return -1;
+        snprintf(f->glob_name[gid], sizeof f->glob_name[gid], "__c_lit_%d", gid);
+        f->call.types.globals[gid] = type;
+        f->call.types.global_align[gid] = align;
+        f->call.types.global_defined[gid] = 1;
+        z->off = 0; z->type = type; z->cb = cb;
+    } else {
+        if (f->err) return -1;
+        int inner_address = fe_eat_ch(f, '&');
+        gid = fe_file_literal(f, z, address, depth + 1);
+        if (gid < 0) return -1;
+        if (!fe_eat_ch(f, ')') || (inner_address && *address)) { f->err = 1; return -1; }
+        *address |= inner_address;
+    }
+    if (!*address) fe_file_select(f, z);
+    return gid;
 }
 
 /* Read a static address constant, including a subobject path rooted at a
  * previously declared file object. No runtime expression is evaluated. */
 static int fe_file_address(Fe *f, int i, int type, int cb) {
     const char *save = f->p;
-    int address = fe_eat_ch(f, '&');
+    int address = fe_eat_ch(f, '&'), inner_address = 0;
+    const char *base = f->p;
+    struct FeInitNode z;
+    int gid = fe_file_literal(f, &z, &inner_address, 0);
+    if (gid >= 0) {
+        if (address && inner_address) f->err = 1;
+        address |= inner_address;
+        int source = address ? fe_type_pointer(f, z.type) : fe_type_decay(f, z.type);
+        if ((!address && !fe_type_is_array(z.type)) ||
+            (cb && !fe_callback_compatible(f, cb, z.cb)) ||
+            !fe_pointer_composite(f, type, source)) f->err = 1;
+        goto relocate;
+    }
+    if (f->err) return 1;
+    f->p = base;
     fe_ws(f);
     const char *name_start = f->p;
     char name[32];
     if (!fe_ident(f, name, sizeof name)) { f->p = save; return 0; }
-    int gid = fe_find_glob(f, name);
+    gid = fe_find_glob(f, name);
     int void_ptr = fe_type_is_pointer(type) && (fe_type_element(f, type) & ~(FT_CONST | FT_VOLATILE)) == FT_VOID;
     if (gid < 0 && (cb || (void_ptr && fe_find_fn(f, name) >= 0))) {
         f->ginit_reloc[i] = 1;
@@ -4941,24 +5019,12 @@ static int fe_file_address(Fe *f, int i, int type, int cb) {
         f->p = save;
         return 0;
     }
-    struct FeInitNode z[32];
-    z[0].off = 0; z[0].type = f->call.types.globals[gid]; z[0].cb = f->callbacks.glob_cb[gid];
-    while (!f->err) {
-        if (fe_eat_ch(f, '.')) {
-            if (!fe_ident(f, name, sizeof name)) { f->err = 1; break; }
-            int field = fe_init_named(f, z, 0, name);
-            if (!field) { f->err = 1; break; }
-            z[0] = z[field];
-        } else if (fe_eat_ch(f, '[')) {
-            uint64_t at = (uint64_t)fe_iconst(f, 1);
-            if (!fe_type_is_array(z[0].type) || at >= FE_OBJECT_CAP || !fe_eat_ch(f, ']') ||
-                !fe_init_child(f, z, z + 1, (int)at, 0)) { f->err = 1; break; }
-            z[0] = z[1];
-        } else break;
-    }
-    if (!address && !fe_type_is_array(z[0].type)) f->err = 1;
+    z.off = 0; z.type = f->call.types.globals[gid]; z.cb = f->callbacks.glob_cb[gid];
+    fe_file_select(f, &z);
+    if (!address && !fe_type_is_array(z.type)) f->err = 1;
+relocate:
     f->ginit_reloc[i] = -gid - 1;
-    f->ginit_val[i] = z[0].off;
+    f->ginit_val[i] = z.off;
     return 1;
 }
 
@@ -5016,7 +5082,7 @@ static void fe_emit_global_init(Fe *f) {
         int fp = fe_type_fp(type), reloc = f->ginit_reloc[i];
         if (fp) {
             f->p = f->ginit_src[i];
-            fe_expr(f);
+            fe_assign_value(f);
             fe_ws(f);
             if (f->p != f->ginit_end[i]) f->err = 1;
             fe_fp_convert(f, "r0", f->last_dbl, fp, f->last_uns);
@@ -5038,13 +5104,6 @@ static void fe_emit_global_init(Fe *f) {
     }
     f->in_const_init = 0;
     f->p = cursor;
-}
-
-static void fe_file_init(Fe *f, int gid, int type, int cb) {
-    int n = fe_init_root(f, type, cb, 0, gid);
-    if (!fe_type_is_array(type) || fe_type_extent(f, type)) return;
-    if (!n) f->err = 1;
-    else f->call.types.globals[gid] = fe_type_array(f, fe_type_element(f, type), n);
 }
 
 /* A zero result leaves the input at the beginning of a function declaration. */
@@ -5110,7 +5169,7 @@ static int fe_file_decl(Fe *f) {
         if (fe_eat(f, "=")) {
             if (f->call.types.global_initialized[gid]) { f->err = 1; return 1; }
             f->call.types.global_initialized[gid] = f->call.types.global_defined[gid] = 1;
-            fe_file_init(f, gid, type, cb);
+            f->call.types.globals[gid] = fe_init_root(f, type, cb, 0, gid);
         }
     } while (!f->err && fe_eat(f, ","));
     if (!fe_eat(f, ";")) f->err = 1;
@@ -5330,13 +5389,13 @@ int tape_c_to_asm_with_runtime(const char *c_src, const char *tape_out_path, con
             ret_type = FT_STRUCT + f.structs[rsid].type_id;
             ret_record = rsid + 1;
         } else {
-            if (!fe_eat_type_attrs(&f, &ret_dbl, 0, 0, 1, &attrs, FE_ATTR_FUNCTION)) { f.err = 1; break; }
+            if (!fe_eat_type_attrs(&f, &ret_dbl, 0, 0, 2, &attrs, FE_ATTR_FUNCTION)) { f.err = 1; break; }
             ret_type = f.call.types.type;
             ret_cb = f.callbacks.type_cb;
         }
         ret_type = fe_pointer_prefix(&f, ret_type);
         if (fe_type_is_pointer(ret_type)) { ret_record = 0; ret_dbl = 0; }
-        if (ret_dbl == FE_FWIDE) { f.err = 1; break; }
+        if (ret_dbl == FE_FWIDE || fe_type_is_array(ret_type)) { f.err = 1; break; }
         char fname[32];
         while (fe_attributes(&f, &attrs, FE_ATTR_FUNCTION) && !f.err) {}
         if (!fe_ident(&f, fname, sizeof(fname))) { f.err = 1; break; }
@@ -5347,6 +5406,9 @@ int tape_c_to_asm_with_runtime(const char *c_src, const char *tape_out_path, con
         uint32_t pdbl_mask = 0, pflt_mask = 0;
         int param_record[FE_MAX_ARGS];
         int params[2 * FE_MAX_ARGS];
+        FeParamBound bounds[FE_FRAME_SZ / 8];
+        f.arena.param_bounds = bounds;
+        f.arena.nparam_bounds = 0;
         memset(param_record, 0, sizeof(param_record));
         int has_record = 0;
         if (!fe_eat(&f, ")")) {
@@ -5385,6 +5447,7 @@ int tape_c_to_asm_with_runtime(const char *c_src, const char *tape_out_path, con
                 if (!fe_eat(&f, ")")) { f.err = 1; break; }
             }
         }
+        f.arena.param_bounds = 0;
         int fi = fe_declare_fn(&f, fname);
         if (fi < 0) break;
         while (fe_attributes(&f, &attrs, FE_ATTR_FUNCTION) && !f.err) {}
@@ -5400,7 +5463,6 @@ int tape_c_to_asm_with_runtime(const char *c_src, const char *tape_out_path, con
         f.callbacks.fn_cb[fi] = fe_callback_fp(&f, nparams, variadic, pdbl_mask, pflt_mask, ret_type, ret_cb, params);
         f.call.types.ret_types[fi] = ret_type;
         f.functions.fn_has_record[fi] = has_record;
-        f.functions.fn_ret_record[fi] = ret_record;
         for (int a = 0; a < 32; a++) f.functions.fn_record[fi][a] = param_record[a];
         if (fe_eat(&f, ";")) continue;
         if (f.functions.definition[fi]) { f.err = 1; break; }
@@ -5408,7 +5470,7 @@ int tape_c_to_asm_with_runtime(const char *c_src, const char *tape_out_path, con
         if (f.nlocs != nparams || (variadic && !nparams)) { f.err = 1; break; }
         f.call.va_first = variadic ? nparams : -1;
         if (variadic) f.next_off = FE_MAX_ARGS * 8;
-        f.cur_ret_dbl = ret_dbl;
+        f.cur_ret_type = ret_type;
         f.cur_ret_record = ret_record;
         f.cur_name = fname;
         f.fn_scope = f.lbl_id++;
@@ -5437,6 +5499,8 @@ int tape_c_to_asm_with_runtime(const char *c_src, const char *tape_out_path, con
             f.has_stdio = 1;
         }
         if (is_main) f.call.main_seen = 1;
+        int bounds_off = f.next_off;
+        f.next_off += f.arena.nparam_bounds * 8;
         if (f.err || f.next_off > FE_FRAME_SZ - 16) { f.err = 1; break; }
         f.arena.entry_off = f.next_off;
         f.arena.start_off = f.next_off + 8;
@@ -5445,6 +5509,7 @@ int tape_c_to_asm_with_runtime(const char *c_src, const char *tape_out_path, con
         f.arena.nvms = 1;
         f.next_off += 16;
         fprintf(out, "jump __ca_%d\n__cb_%d:\n", f.fn_scope, f.fn_scope);
+        if (f.arena.nparam_bounds) fe_param_enter(&f, bounds, bounds_off);
         fe_block(&f);
         if (is_main) fprintf(out, "imm r0 0\n");
         fe_arena_finish(&f);
