@@ -30,6 +30,38 @@ Measure "better" with numbers, not claims: false-refusal rate on real corpora (t
 count per thousand lines, compile time, and how many bug classes are caught statically versus by check
 mode, reported each release.
 
+## 1b. Logical argument, not only numbers (owner requirement)
+
+Every claim of P7 must be derived, then measured. The spec gains `spec/safety-model.md`:
+
+1. Property. Define memory safety on the IR (tape / L2): every load and store touches a live object
+   within its bounds; every free targets a live owner exactly once; no read of an uninitialised byte;
+   no two threads access the same location with at least one write and no ordering.
+2. Core semantics. A small-step semantics for the safe core of the IR (allocation, region, handle,
+   slice, move, borrow, call, return), with `trap` as an explicit, defined outcome.
+3. Soundness theorem. For any program whose `safe` modules pass the checker: every execution step in
+   a safe module either preserves the invariants of section 1 or reaches `trap` before any undefined
+   behaviour. Proof by invariant preservation, one lemma per checker rule and per inserted runtime
+   check. A rule without its lemma is not merged.
+4. Gradual boundary theorem. Values crossing from checked/plain modules into safe modules pass
+   boundary checks; any violation is attributed to the non-safe side (blame), so a safe module is
+   never the cause of undefined behaviour.
+5. Acceptance argument versus Rust. Let A_R be the programs Rust's checker accepts (translated to the
+   cx core). The cx checker refuses only programs with a provable violation and guards the rest with
+   checks, so its accepted set strictly contains A_R while giving the same guarantee under trap
+   semantics. This is the precise meaning of "better design, not stricter".
+6. Building-block lemmas. Generation handles: dereference compares the handle generation with the
+   slot generation; free increments it; a 64-bit generation cannot wrap within the life of a process
+   at one increment per free, so use-after-free always traps. Regions: freeing a region bumps its
+   epoch, invalidating every handle into it at once. Slices: every index is compared with the stored
+   length before access.
+7. Validation of the proof. Each lemma maps to property tests and mutation targets: deleting a check
+   that a lemma relies on must be caught by a test. A mechanised proof of the core (for example in a
+   proof assistant run offline, not a product dependency) is a later goal.
+
+Order of work for every safety rule: lemma in `spec/safety-model.md` -> red-first tests -> checker
+implementation -> corpus false-refusal count -> mutation target. Numbers then confirm the argument.
+
 ## 2. Rust strengths and the cx answer
 
 | Rust strength | cx mechanism | Beyond Rust |
