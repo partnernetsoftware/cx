@@ -1,0 +1,294 @@
+/* Host-only P6 N2 probe. Build with:
+ * cc -D_GNU_SOURCE -std=gnu99 -O1 -x c tools/check-nn-lower-parity.cx -o probe
+ * Run from the Linux x86_64 checkout: timeout -k 1 85 ./probe
+ *   --nn-bin ABS --logic-bin ABS --qemu ABS
+ * Optional: --record (propose a baseline), --baseline PATH, or
+ * --self-test (require the live baseline and run 3 rejecting controls).
+ * The NN executable is explicitly supplied: nn/ does not build a runnable
+ * lowerer yet. Requires cc, aarch64-linux-gnu-gcc, and coreutils timeout.
+ * The two lowerers receive the very same T2 text, including its entry and
+ * operand spelling. Do not translate unsupported opcodes or wrap a lowerer.
+ * Source attribution also runs each arm with its own frontend against cc.
+ */
+#include "../nn/tools/regen-host.h"
+#include <ftw.h>
+#include <sys/wait.h>
+#include "../src/cx_tape.cx"
+
+static const char header[] = "target\tcase\tsame_tape\ttape_sha256\tcc_rc\tcc_stdout_sha256\tlogic_rc\tlogic_stdout_sha256\tnn_tape_rc\tnn_tape_stdout_sha256\tsource_attribution\tnn_src_rc\tnn_src_stdout_sha256\n";
+static char *scratch;
+static char *nn, *logic, *qemu;
+static char *native_target = "lnx/x86_64", *arm_target = "lnx/arm64";
+static size_t counts[5], attributed[5];
+static const char *verdicts[] = {"BOTH_SAME", "DIFF", "NN_REFUSE", "LOGIC_REFUSE", "BOTH_REFUSE"};
+static const char *attribution[] = {"BEHAV_BOTH_SAME_STRUCT_DIFF", "LOGIC_BUG", "NN_BUG", "BOTH_BUG", "NN_LOWER_REFUSE"};
+
+static void infra(const char *what, const char *detail) {
+    fprintf(stderr, "NN_LOWER_PARITY INFRA %s %s\n", what, detail);
+    exit(2);
+}
+
+static char *path_join(const char *a, const char *b) {
+    char *p;
+    if (asprintf(&p, "%s/%s", a, b) < 0) infra("path-allocation", a);
+    return p;
+}
+
+static int remove_entry(const char *path, const struct stat *st, int type, struct FTW *state) {
+    (void)st; (void)type; (void)state;
+    return remove(path);
+}
+
+static void cleanup(void) {
+    if (scratch && nftw(scratch, remove_entry, 16, FTW_DEPTH | FTW_PHYS))
+        fprintf(stderr, "NN_LOWER_PARITY INFRA scratch-cleanup %s\n", scratch);
+}
+
+static int run(char *const argv[], const char *out, const char *err) {
+    pid_t pid = fork();
+    if (pid < 0) infra("fork", argv[0]);
+    if (pid == 0) {
+        int a = open(out, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        int b = open(err, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        int z = open("/dev/null", O_RDONLY);
+        if (a < 0 || b < 0 || z < 0 || dup2(a, 1) < 0 || dup2(b, 2) < 0 || dup2(z, 0) < 0) _exit(126);
+        if (a > 2) close(a);
+        if (b > 2) close(b);
+        if (z > 2) close(z);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    int st;
+    pid_t got;
+    do { got = waitpid(pid, &st, 0); } while (got < 0 && errno == EINTR);
+    return got != pid || !WIFEXITED(st) ? -1 : WEXITSTATUS(st);
+}
+
+static int child(char *const argv[], const char *p, int nn_refusal) {
+    char *out, *err;
+    if (asprintf(&out, "%s.stdout", p) < 0 || asprintf(&err, "%s.stderr", p) < 0) infra("capture-allocation", p);
+    int rc = run(argv, out, err);
+    if (nn_refusal && rc == 1) {
+        size_t n;
+        char *s = nn_read(err, &n);
+        if (!s || strncmp(s, "reject: ", 8) || !s[8]) infra("unnamed-lower-failure", err);
+        fprintf(stderr, "NN_LOWER_REFUSAL step=%s reason=%.*s\n", p, (int)strcspn(s + 8, "\r\n"), s + 8);
+        free(s);
+    } else if (rc < 0 || rc >= 124 || (nn_refusal && rc)) {
+        fprintf(stderr, "NN_LOWER_PARITY child_rc=%d stderr=%s\n", rc, err);
+        infra("child-failure", p);
+    }
+    free(out); free(err);
+    return rc;
+}
+
+typedef struct { int rc; size_t n; char *out; } Result;
+
+static void execute(const char *exe, int arm, Result *r) {
+    char *args[] = {"timeout", "-k", "1", "3", arm ? qemu : (char *)exe, arm ? (char *)exe : NULL, NULL};
+    if (access(exe, X_OK)) infra("missing-executable", exe);
+    FILE *f = fopen(exe, "rb");
+    unsigned char elf[20];
+    if (!f || fread(elf, 1, sizeof elf, f) != sizeof elf || fclose(f) ||
+        memcmp(elf, "\177ELF\2\1", 6) || elf[18] != (arm ? 183 : 62) || elf[19])
+        infra("wrong-elf-target", exe);
+    r->rc = child(args, exe, 0);
+    char *path;
+    if (asprintf(&path, "%s.stdout", exe) < 0) infra("output-allocation", exe);
+    r->out = nn_read(path, &r->n);
+    if (!r->out) infra("run-output", path);
+    free(path);
+}
+
+static int same(const Result *a, const Result *b) {
+    return a->rc == b->rc && a->n == b->n && !memcmp(a->out, b->out, a->n);
+}
+
+static void sha_field(FILE *out, const void *bytes, size_t n) {
+    unsigned char hash[32];
+    Sha sha;
+    sha_init(&sha); sha_put(&sha, bytes, n); sha_end(&sha, hash);
+    for (size_t i = 0; i < sizeof hash; i++) fprintf(out, "%02x", (unsigned)hash[i]);
+}
+
+static void digest(FILE *out, const Result *r) {
+    if (!r->out) { fputs("-\t-", out); return; }
+    fprintf(out, "%d\t", r->rc);
+    sha_field(out, r->out, r->n);
+}
+
+static int nn_lower(char *input, char *target, char *exe) {
+    char *args[] = {"timeout", "-k", "1", "5", nn, "-b", target, input, "-o", exe, NULL};
+    char *log;
+    if (asprintf(&log, "%s.build", exe) < 0) infra("log-allocation", exe);
+    int rc = child(args, log, 1);
+    free(log);
+    if (rc) {
+        struct stat st;
+        if (!lstat(exe, &st) || errno != ENOENT) infra("artifact-after-refusal", exe);
+    }
+    return rc;
+}
+
+static void logic_tape(char *src, char *target, char *pp, char *tape) {
+    char *args[] = {"timeout", "-k", "1", "5", logic, "-E", "-b", target, src, "-o", pp, NULL};
+    if (child(args, pp, 0)) infra("logic-preprocess", src);
+    size_t n;
+    char *bytes = nn_read(pp, &n);
+    if (!bytes) infra("preprocessor-output", pp);
+    if (cx_tape_front_compile(bytes, tape, pp, NULL)) infra("n1-t2-frontend-drift", src);
+    free(bytes);
+}
+
+static void measure(FILE *out, char *src, int arm, size_t index) {
+    char *target = arm ? arm_target : native_target, *dir;
+    if (asprintf(&dir, "%s/%zu", scratch, index) < 0 || mkdir(dir, 0700)) infra("case-dir", src);
+    char *pp = path_join(dir, "input.i"), *tape = path_join(dir, "input.tape");
+    char *l = path_join(dir, "logic"), *n = path_join(dir, "nn-tape"), *s = path_join(dir, "nn-source");
+    char *ref = path_join(dir, "cc"), *log = path_join(dir, "cc-build");
+    char *args[] = {"timeout", "-k", "1", "5", arm ? "aarch64-linux-gnu-gcc" : "cc", "-std=c99", "-static", src, "-o", ref, NULL};
+    if (child(args, log, 0)) infra("reference-compile", src);
+    Result cr = {0}, lr = {0}, nr = {0}, sr = {0};
+    execute(ref, arm, &cr);
+    logic_tape(src, target, pp, tape);
+    size_t input_n, after_n;
+    char *input = nn_read(tape, &input_n);
+    if (!input || input_n < 5 || memcmp(input + input_n - 5, ".end\n", 5))
+        infra("missing-framed-tape", src);
+    int lrc = arm ? cx_tape_lower_a64_elf(tape, l) : cx_tape_lower_x64_elf(tape, l);
+    int nrc = nn_lower(tape, target, n);
+    char *after = nn_read(tape, &after_n);
+    if (!after || input_n != after_n || memcmp(input, after, input_n))
+        infra("input-changed", src);
+    free(after);
+    if (!lrc) execute(l, arm, &lr);
+    if (!nrc) execute(n, arm, &nr);
+    int v = lrc ? (nrc ? 4 : 3) : nrc ? 2 : same(&lr, &nr) ? 0 : 1;
+    int a = -1;
+    if (!nn_lower(src, target, s)) {
+        execute(s, arm, &sr);
+        a = lrc ? -1 : !same(&lr, &cr) + 2 * !same(&sr, &cr);
+    } else a = lrc ? -1 : 4;
+    counts[v]++;
+    if (a >= 0) attributed[a]++;
+    fprintf(out, "%s\t%s\t%s\t", target, src, verdicts[v]);
+    sha_field(out, input, input_n); fputc('\t', out); free(input);
+    digest(out, &cr); fputc('\t', out);
+    digest(out, &lr); fputc('\t', out);
+    digest(out, &nr);
+    fprintf(out, "\t%s\t", a < 0 ? "LOGIC_LOWER_REFUSE" : attribution[a]);
+    digest(out, &sr); fputc('\n', out);
+    free(cr.out); free(lr.out); free(nr.out); free(sr.out);
+    free(dir); free(pp); free(tape); free(l); free(n); free(s); free(ref); free(log);
+}
+
+static int compare_baseline(const char *expected, const char *actual) {
+    FILE *a = fopen(expected, "rb"), *b = fopen(actual, "rb");
+    if (!a || !b) infra("baseline-open", !a ? expected : actual);
+    char *p = NULL, *q = NULL;
+    size_t cap = 0, bcap = 0, line = 0;
+    int equal;
+    do {
+        ssize_t x = getline(&p, &cap, a), y = getline(&q, &bcap, b);
+        line++;
+        equal = x == y && (x < 0 || !memcmp(p, q, (size_t)x));
+        if (x < 0 && y < 0) break;
+    } while (equal);
+    if (!equal) fprintf(stderr, "NN_LOWER_PARITY BASELINE_MISMATCH line=%zu\n", line);
+    if (ferror(a) || ferror(b)) infra("baseline-read", expected);
+    fclose(a); fclose(b); free(p); free(q);
+    return equal;
+}
+
+static void baseline_controls(const char *live) {
+    static const char *kinds[] = {"missing", "extra", "drift"};
+    for (size_t k = 0; k < sizeof kinds / sizeof kinds[0]; k++) {
+        char *altered = path_join(scratch, kinds[k]);
+        FILE *a = fopen(live, "rb"), *b = fopen(altered, "wbx");
+        char *line = NULL;
+        size_t cap = 0;
+        if (!a || !b || getline(&line, &cap, a) < 0 || fputs(line, b) == EOF ||
+            getline(&line, &cap, a) < 0) infra("control-open", kinds[k]);
+        if (k == 2) {
+            char *t = strchr(line, '\t');
+            if (!t || !t[1]) infra("control-row", kinds[k]);
+            t[1] = t[1] == 'x' ? 'y' : 'x';
+        }
+        if (k > 0 && fputs(line, b) == EOF) infra("control-write", kinds[k]);
+        if (k == 1 && fputs(line, b) == EOF) infra("control-write", kinds[k]);
+        while (getline(&line, &cap, a) >= 0)
+            if (fputs(line, b) == EOF) infra("control-write", kinds[k]);
+        if (ferror(a) || fclose(a) || fclose(b)) infra("control-close", kinds[k]);
+        if (compare_baseline(altered, live)) infra("control-false-pass", kinds[k]);
+        fprintf(stderr, "NN_LOWER_BASELINE_CONTROL %s PASS\n", kinds[k]);
+        free(line); free(altered);
+    }
+}
+
+static char *arg_path(int argc, char **argv, int *i) {
+    if (*i + 1 == argc || argv[*i + 1][0] != '/' || access(argv[*i + 1], X_OK)) infra("executable-argument", argv[*i]);
+    return argv[++*i];
+}
+
+int main(int argc, char **argv) {
+    const char *baseline = "facts/nn-lower-baseline.tsv";
+    int record = 0, selftest = 0, override = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--nn-bin") && !nn) nn = arg_path(argc, argv, &i);
+        else if (!strcmp(argv[i], "--logic-bin") && !logic) logic = arg_path(argc, argv, &i);
+        else if (!strcmp(argv[i], "--qemu") && !qemu) qemu = arg_path(argc, argv, &i);
+        else if (!strcmp(argv[i], "--record") && !record) record = 1;
+        else if (!strcmp(argv[i], "--self-test") && !selftest) selftest = 1;
+        else if (!strcmp(argv[i], "--baseline") && !override && i + 1 < argc) { baseline = argv[++i]; override = 1; }
+        else infra("argument", argv[i]);
+    }
+    if (!nn || !logic || !qemu || (record && (selftest || override)))
+        infra("usage", "check-nn-lower-parity --nn-bin ABS --logic-bin ABS --qemu ABS [--record|--baseline PATH|--self-test]");
+    if (load_opset1("facts/tape-opset1.tsv")) infra("opset", "facts/tape-opset1.tsv");
+    const char *tmp = getenv("TMPDIR");
+    char *work = path_join(tmp && *tmp ? tmp : "/tmp", "cx-nn-lower.XXXXXX");
+    scratch = mkdtemp(work);
+    if (atexit(cleanup)) infra("cleanup-registration", work);
+    if (!scratch) infra("scratch", work);
+    const char *n1 = "facts/nn-tape-baseline.tsv";
+    FILE *cases = fopen(n1, "rb");
+    char *actual = path_join(work, "actual.tsv");
+    FILE *out = record ? stdout : fopen(actual, "wbx");
+    if (!cases || !out || fputs(header, out) == EOF) infra("open", !cases ? n1 : actual);
+    char *row = NULL, *prev = NULL;
+    size_t cap = 0, index = 0;
+    if (getline(&row, &cap, cases) < 0 || strcmp(row, "case\tverdict\tnn\tt2\tfirst_difference\n")) infra("n1-header", n1);
+    while (getline(&row, &cap, cases) >= 0) {
+        char *v = strchr(row, '\t');
+        if (!v) infra("n1-row", row);
+        *v++ = 0;
+        if (prev && strcmp(prev, row) >= 0) infra("n1-order-or-duplicate", row);
+        free(prev); prev = strdup(row);
+        if (!prev) infra("case-allocation", row);
+        if (strncmp(v, "BOTH_DIFF\t", sizeof "BOTH_DIFF\t" - 1)) continue;
+        if (strncmp(v, "BOTH_DIFF\tCANONICAL\tCANONICAL\t", sizeof "BOTH_DIFF\tCANONICAL\tCANONICAL\t" - 1)) infra("n1-case-status", row);
+        const char *leaf = strrchr(row, '/');
+        if (!leaf || leaf <= row || !leaf[1] || strchr(leaf + 1, '\r') ||
+            !((leaf - row == 17 && !strncmp(row, "tests/c99-conform/", 18)) ||
+              (leaf - row == 12 && !strncmp(row, "tests/oracle/", 13)))) infra("n1-case-path", row);
+        size_t len = strlen(leaf + 1);
+        if (len < 3 || strcmp(leaf + 1 + len - 2, ".c")) infra("n1-case-extension", row);
+        for (int arm = 0; arm < 2; arm++) measure(out, row, arm, index++);
+    }
+    if (ferror(cases) || fclose(cases) || !index || fflush(out)) infra("table-io", n1);
+    free(row); free(prev);
+    if (!record) {
+        if (fclose(out)) infra("result-close", actual);
+        if (!compare_baseline(baseline, actual)) return 1;
+        if (selftest) baseline_controls(actual);
+    }
+    if (nftw(work, remove_entry, 16, FTW_DEPTH | FTW_PHYS)) infra("cleanup", work);
+    scratch = NULL;
+    free(actual); free(work);
+    fprintf(stderr, "NN_LOWER_PARITY PASS total=%zu BOTH_SAME=%zu DIFF=%zu NN_REFUSE=%zu LOGIC_REFUSE=%zu BOTH_REFUSE=%zu INFRA=0\n",
+            index, counts[0], counts[1], counts[2], counts[3], counts[4]);
+    fprintf(stderr, "NN_SOURCE_ATTRIBUTION total=%zu BEHAV_BOTH_SAME_STRUCT_DIFF=%zu LOGIC_BUG=%zu NN_BUG=%zu BOTH_BUG=%zu NN_LOWER_REFUSE=%zu LOGIC_LOWER_REFUSE=%zu\n",
+            index, attributed[0], attributed[1], attributed[2], attributed[3], attributed[4],
+            index - attributed[0] - attributed[1] - attributed[2] - attributed[3] - attributed[4]);
+    return 0;
+}
