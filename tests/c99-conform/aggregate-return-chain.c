@@ -1,4 +1,4 @@
-// covers: C99-6.5.16.1 C99-6.8.6.4
+// covers: C99-6.5.16 C99-6.8
 #include <stdio.h>
 
 struct One { int a; };
