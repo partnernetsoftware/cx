@@ -50,3 +50,4 @@ Verified candidate commit: `8b5369e0605ecefc440f2e4cc66e604e98c757c4`
 
 ## Known Limitations
 - `long double` (80-bit x87) and remaining platform-specific refusals are tracked verbatim in `tests/oracle-refuse-baseline.tsv` and `tests/syntax-refuse-baseline.tsv`.
+- **Linux ARM64 octal subscripts (v0.5.101 through v0.5.104)**: the public compiler can reject a valid access such as `int a[9]; a[010] = 19;` because the compile-time guard treats `010` as decimal 10. The hex control `0x8` works. This was reproduced from the four published assets in QEMU. The same audit found failures in v0.5.101 for octal array dimensions, octal and hex enum values, and octal and hex `case` values; those five controls match the reference in v0.5.102 through v0.5.104. The global-initializer and `#if` controls match in all four releases. See the `radix-*` C99 regression cases.
