@@ -42,5 +42,5 @@ Last updated: 2026-12-11 (post-v0.5.111 release).
 - **Key Slices**: Prove `--via-tape` `100%` `DIFF_ORACLE`/`SYNTAX_MATRIX`/`C99_CONFORM`/`REAL_CORPUS` + `<= 10%` `bench/` medians across all 6 native targets; retire legacy x64/ARM64 codegen to reclaim D12 binary size; P6 N3 `cx-nn.com` experimental build in `~/.local/share/cx-nn/vX/`.
 
 ### v0.5.116
-- **Theme**: P7 `S3-REGION`/`S3-CLEANUP` + Compiler Self-Dogfooding (`--check`) + Full C99/POSIX Scoreboard Push
-- **Key Slices**: Complete P7 S3 static safety suite; run `cx --via-tape --check` on `cx` compiler self-host build; D12 `#pragma cx module` compiler modularization.
+- **Theme**: P7 `S3-REGION`/`S3-CLEANUP` + P8 CXC Container (S1) + Compiler Self-Dogfooding (`--check`) + Full C99/POSIX Scoreboard Push
+- **Key Slices**: Complete P7 S3 static safety suite; P8 CXC Container (S1 v0.5.116, see `plans/p8-cxc-container.md`); run `cx --via-tape --check` on `cx` compiler self-host build; D12 `#pragma cx module` compiler modularization.
