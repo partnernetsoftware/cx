@@ -1,209 +1,392 @@
-/* tools/check-mutation.cx -- mutation-score the cx linux-x86_64 test suite (conform + oracle).
- * Verifies:
- *   (c) Control build (no mutation): oracle_rc=0 conform_rc=0.
- *   (a) Each mutant compiles (build_rc=0) and produces a distinct binary (sha_diff=yes).
- *   (b) Each kill prints the first failing line (DIFF/FAIL) from oracle or conform.
- * Usage:
- *   cx tools/check-mutation.cx -- [CX_BIN] [PKGS_ROOT]
+/* Rebuild each single-site mutant and replay an existing oracle case.
+ * Usage: cx tools/check-mutation.cx -- [--shard INDEX COUNT] [CX_BIN [PKGS_ROOT]]
+ * INDEX is zero-based. ARM64 cases require AArch64 GCC and QEMU_AARCH64
+ * (an absolute path; defaults to qemu-aarch64-static from PATH).
+ * Results and raw logs live in the reported private directory.
  */
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
-typedef struct {
-    const char *name;
-    const char *target;
-    const char *replacement;
-} Mutant;
-
-static const Mutant g_mutants[6] = {
-    {
-        "m1-swap-lshift-rshift",
-        "if (is_shl) { eb(g, 0x48); eb(g, 0xd3); eb(g, 0xe0); } /* shl rax, cl */",
-        "if (is_shl) { eb(g, 0x48); eb(g, 0xd3); eb(g, 0xe8); } /* shl rax, cl */"
-    },
-    {
-        "m2-swap-rshift",
-        "int lhs_uns = ty ? cx_ty_uns(ty) : g->last_is_uns;",
-        "int lhs_uns = 0;"
-    },
-    {
-        "m3-printf-arg-off-by-one",
-        "int stack_args = nargs > 6 ? (nargs - 6) : 0;",
-        "int stack_args = nargs > 6 ? (nargs - 5) : 0;"
-    },
-    {
-        "m4-wrong-sar-to-shr",
-        "else { eb(g, 0x48); eb(g, 0xd3); eb(g, 0xf8); }        /* sar rax, cl (signed) */",
-        "else { eb(g, 0x48); eb(g, 0xd3); eb(g, 0xe8); }        /* sar rax, cl (signed) */"
-    },
-    {
-        "m5-swap-add-sub",
-        "} else if (op == '+') { eb(g, 0x48); eb(g, 0x01); eb(g, 0xc8); }",
-        "} else if (op == '+') { eb(g, 0x48); eb(g, 0x29); eb(g, 0xc8); }"
-    },
-    {
-        "m6-wrong-uns-lt",
-        "else if (eat_ch(g, '<')) { setcc = 0x9c; fsetcc = 0x92; }",
-        "else if (eat_ch(g, '<')) { setcc = 0x9c; fsetcc = 0x9c; }"
-    },
+enum { MUTANT_COUNT = 30 };
+static const struct {
+    const char *name, *file, *old, *replacement, *test;
+    int arm;
+} mutants[MUTANT_COUNT] = {
+    {"m1-swap-lshift-rshift", "src/cx_codegen_x86_64.cx", "if (is_shl) { eb(g, 0x48); eb(g, 0xd3); eb(g, 0xe0); } /* shl rax, cl */", "if (is_shl) { eb(g, 0x48); eb(g, 0xd3); eb(g, 0xe8); } /* shr rax, cl */", "tests/oracle/p15_var_shift.c", 0},
+    {"x64-fp-div-as-mul", "src/cx_codegen_x86_64.cx", "eb(g, op == '+' ? 0x58 : op == '-' ? 0x5c : op == '*' ? 0x59 : 0x5e);", "eb(g, op == '+' ? 0x58 : op == '-' ? 0x5c : 0x59);", "tests/oracle/pF_double_compound_paths.c", 0},
+    {"x64-signed-bitfield-zero-extend", "src/cx_codegen_x86_64.cx", "if (right) { eb(g, 0x48); eb(g, 0xc1); eb(g, uns ? 0xe8 : 0xf8); eb(g, (unsigned char)right); }", "if (right) { eb(g, 0x48); eb(g, 0xc1); eb(g, 0xe8); eb(g, (unsigned char)right); }", "tests/oracle/pT_struct_bitfields.c", 0},
+    {"x64-remainder-as-quotient", "src/cx_codegen_x86_64.cx", "if (op == '%') { eb(g, 0x48); eb(g, 0x89); eb(g, 0xd0); } /* mov rax, rdx */", "if (op == '%') { eb(g, 0x48); eb(g, 0x89); eb(g, 0xc0); } /* mov rax, rax */", "tests/oracle/p34_u64_divmod.c", 0},
+    {"x64-e290-confuses-pointer-and-stack-array", "src/cx_codegen_x86_64.cx", "g->locals[li].dim2 > 0 || g->locals[li].is_cptr_arr)) {\n                            fprintf(stderr, \"cx:1: CXM-E290", "g->locals[li].dim2 > 0 || g->locals[li].is_cptr_arr || cx_ty_ptr(g->locals[li].access_ty))) {\n                            fprintf(stderr, \"cx:1: CXM-E290", "tests/oracle/pC_for_init_struct_ptr.c", 0},
+    {"x64-indirect-field-swap-first-two-args", "src/cx_codegen_x86_64.cx", "if (nargs > 6) { g->err = 1; return; }\n    for (int i = nargs - 1; i >= 0; i--) {\n        if (i == 0) x64_pop_r(g, 0x5f);\n        else if (i == 1) x64_pop_r(g, 0x5e);", "if (nargs > 6) { g->err = 1; return; }\n    for (int i = nargs - 1; i >= 0; i--) {\n        if (i == 0) x64_pop_r(g, nargs > 1 ? 0x5e : 0x5f);\n        else if (i == 1) x64_pop_r(g, 0x5f);", "tests/oracle/p33_member_fnptr_call.c", 0},
+    {"x64-va-cursor-stalls", "src/cx_codegen_x86_64.cx", "eb(g, 0x48); eb(g, 0x83); eb(g, 0xc1); eb(g, 0x08); /* add rcx, 8 */", "eb(g, 0x48); eb(g, 0x83); eb(g, 0xc1); eb(g, 0x00); /* add rcx, 0 */", "tests/oracle/p01_va_int.c", 0},
+    {"x64-for-init-record-pointer-zero", "src/cx_codegen_x86_64.cx", "g->locals[g->nlocals - 1].access_ty = cx_ty_make(6, 0, fptr, 0, fsid);\n                    }\n                    if (eat_ch(g, '=')) { parse_expr(g); emit_store_rbp(g, off); }", "g->locals[g->nlocals - 1].access_ty = cx_ty_make(6, 0, fptr, 0, fsid);\n                    }\n                    if (eat_ch(g, '=')) { parse_expr(g); eb(g, 0x31); eb(g, 0xc0); emit_store_rbp(g, off); }", "tests/oracle/pC_for_init_struct_ptr.c", 0},
+    {"pp-logical-and-as-or", "src/cx_main.cx", "else if (*p == '&') v = v && rhs;", "else if (*p == '&') v = v || rhs;", "tests/oracle/pD_pp_elif_and.c", 0},
+    {"m6-wrong-uns-lt", "src/cx_codegen_x86_64.cx", "else if (eat_ch(g, '<')) { setcc = 0x9c; fsetcc = 0x92; }", "else if (eat_ch(g, '<')) { setcc = 0x9c; fsetcc = 0x9c; }", "tests/oracle/p32_u64_cmp.c", 0},
+    {"m4-wrong-sar-to-shr", "src/cx_codegen_x86_64.cx", "else { eb(g, 0x48); eb(g, 0xd3); eb(g, 0xf8); }        /* sar rax, cl (signed) */", "else { eb(g, 0x48); eb(g, 0xd3); eb(g, 0xe8); }        /* shr rax, cl */", "tests/oracle/p15_var_shift.c", 0},
+    {"m2-swap-rshift", "src/cx_codegen_x86_64.cx", "int lhs_uns = ty ? cx_ty_uns(ty) : g->last_is_uns;", "int lhs_uns = 0;", "tests/oracle/p15_var_shift.c", 0},
+    {"m5-swap-add-sub", "src/cx_codegen_x86_64.cx", "} else if (boolean && g->last_is_dbl) {\n            x64_f64_arith(g, op, 0, g->last_is_dbl);\n        } else if (op == '+') { eb(g, 0x48); eb(g, 0x01); eb(g, 0xc8); }", "} else if (boolean && g->last_is_dbl) {\n            x64_f64_arith(g, op, 0, g->last_is_dbl);\n        } else if (op == '+') { eb(g, 0x48); eb(g, 0x29); eb(g, 0xc8); }", "tests/oracle/pT_struct_bitfields.c", 0},
+    {"x64-subscript-half-element-stride", "src/cx_codegen_x86_64.cx", "if (stride != 1) { eb(g, 0x48); eb(g, 0x69); eb(g, 0xc0); e32(g, (uint32_t)stride); }", "if (stride != 1) { eb(g, 0x48); eb(g, 0x69); eb(g, 0xc0); e32(g, (uint32_t)(stride / 2)); }", "tests/oracle/pC_array_member_decay.c", 0},
+    {"m3-printf-arg-off-by-one", "src/cx_codegen_x86_64.cx", "int stack_args = nargs > 6 ? (nargs - 6) : 0;", "int stack_args = nargs > 6 ? (nargs - 5) : 0;", "tests/oracle/pT_stack_integer_args.c", 0},
+    {"arm64-u64-less-than-signed", "src/cx_codegen_arm64.cx", "else if (op == 14) cond = (uns || pl || pr) ? 2 : 10;", "else if (op == 14) cond = 10;", "tests/oracle/p32_u64_cmp.c", 1},
+    {"arm64-bitfield-zero-extends-signed", "src/cx_codegen_arm64.cx", "uint32_t op = t & A64_U ? 0xd3400000u : 0x93400000u;", "uint32_t op = 0xd3400000u;", "tests/oracle/pT_struct_bitfields.c", 1},
+    {"arm64-fp-unordered-is-less", "src/cx_codegen_arm64.cx", "uint32_t cond = op == 12 ? 0 : op == 13 ? 1 : op == 14 ? 4 :", "uint32_t cond = op == 12 ? 0 : op == 13 ? 1 : op == 14 ? 11 :", "tests/oracle/pF_double_call_compare.c", 1},
+    {"arm64-aggregate-assignment-drops-tail", "src/cx_codegen_arm64.cx", "a64_pop_x(g, 1);\n        a64_copy_object(g, a64_type_size(g, t));\n    } else {", "a64_pop_x(g, 1);\n        a64_copy_object(g, a64_type_size(g, t) & ~7);\n    } else {", "tests/oracle/pC_copy_tail.c", 1},
+    {"arm64-member-call-reverses-register-args", "src/cx_codegen_arm64.cx", "for (int i = nargs - 1; i >= 0; i--) a64_pop_x(g, i);\n            a64_pop_x(g, 9);\n            ei(g, 0xd63f0120u); /* blr x9 */\n            if (a64_is_fp(ret_t)) a64_fp_out(g, ret_t);\n            a64_root(g, ret_t, -1);\n            continue;\n        }\n        if (a64_eat_ch(g, '(')) {", "for (int i = nargs - 1; i >= 0; i--) a64_pop_x(g, nargs - 1 - i);\n            a64_pop_x(g, 9);\n            ei(g, 0xd63f0120u); /* blr x9 */\n            if (a64_is_fp(ret_t)) a64_fp_out(g, ret_t);\n            a64_root(g, ret_t, -1);\n            continue;\n        }\n        if (a64_eat_ch(g, '(')) {", "tests/oracle/p33_member_fnptr_call.c", 1},
+    {"arm64-va-gpr-cursor-stalls", "src/cx_codegen_arm64.cx", "ei(g, 0x11000022u | ((uint32_t)(fp ? 16 : 8) << 10)); /* add w2, w1, #step */", "ei(g, 0x11000022u | ((uint32_t)(fp ? 16 : 0) << 10)); /* add w2, w1, #step */", "tests/oracle/p01_va_int.c", 1},
+    {"arm64-for-init-drops-pointer-value", "src/cx_codegen_arm64.cx", "a64_local_decls(g, base, 0);\n                if (g->err) return;", "a64_local_decls(g, base, 0);\n                if (g->err) return;\n                if (g->nlocals > locals && a64_is_ptr(g->locals[locals].type)) {\n                    a64_mov_imm(g, 0, 0);\n                    a64_store_fp(g, g->locals[locals].fp_off);\n                }", "tests/oracle/pC_for_init_ptr_family.c", 1},
+    {"arm64-sizeof-drops-outer-array-rank", "src/cx_codegen_arm64.cx", "int result = alignment ? (align ? align : a64_type_align(g, t)) : a64_type_size(g, t);", "int result = alignment ? (align ? align : a64_type_align(g, t)) : a64_type_size(g, a64_is_array(t) && a64_is_array(a64_element(t)) ? a64_element(t) : t);", "tests/oracle/pC_sizeof_array_3d.c", 1},
+    {"arm64-signed-less-than-reversed", "src/cx_codegen_arm64.cx", "else if (op == 14) cond = (uns || pl || pr) ? 2 : 10;", "else if (op == 14) cond = (uns || pl || pr) ? 2 : 13;", "tests/oracle/p11_va_sum.c", 1},
+    {"arm64-u64-division-is-signed", "src/cx_codegen_arm64.cx", "else if (op == 5) ei(g, sf | (uns ? 0x1ac10800u : 0x1ac10c00u));", "else if (op == 5) ei(g, sf | 0x1ac10c00u);", "tests/oracle/p34_u64_divmod.c", 1},
+    {"arm64-signed-shift-zero-fills", "src/cx_codegen_arm64.cx", "ei(g, shift_sf | (op == 10 ? 0x1ac12000u : (t & A64_U) ? 0x1ac12400u : 0x1ac12800u));", "ei(g, shift_sf | (op == 10 ? 0x1ac12000u : 0x1ac12400u));", "tests/oracle/p15_var_shift.c", 1},
+    {"arm64-fp-multiply-emits-add", "src/cx_codegen_arm64.cx", "else if (op == 4) ei(g, 0x1e210800u | precision);", "else if (op == 4) ei(g, 0x1e212800u | precision);", "tests/oracle/pF_double_compound_paths.c", 1},
+    {"arm64-u32-arithmetic-widens", "src/cx_codegen_arm64.cx", "uint32_t sf = narrow ? 0 : 0x80000000u;", "uint32_t sf = narrow && !uns ? 0 : 0x80000000u;", "tests/oracle/pT_u32_arithmetic.c", 1},
+    {"arm64-static-fp-multiply-folds-add", "src/cx_codegen_arm64.cx", "else if (op == 4) result.number = a.number * b.number;", "else if (op == 4) result.number = a.number + b.number;", "tests/oracle/pF_static_float_arithmetic.c", 1},
+    {"arm64-struct-drops-tail-padding", "src/cx_codegen_arm64.cx", "g->structs[sid].byte_size = (end + align - 1) & ~(align - 1);", "g->structs[sid].byte_size = end;", "tests/oracle/pT_struct_tail_padding.c", 1},
 };
 
-static int run_sh(const char *cmd) {
+static long deadline;
+static const char *boot, *qemu;
+static char *root;
+static const char **sources;
+static size_t nsrc;
+
+static long tick(void) {
+    struct timespec ts;
+    return clock_gettime(CLOCK_MONOTONIC, &ts) == 0 ? ts.tv_sec : -1;
+}
+
+static char *join(const char *a, const char *b) {
+    size_t x = strlen(a), y = strlen(b);
+    char *p = malloc(x + y + 2);
+    if (!p) exit(2);
+    memcpy(p, a, x);
+    p[x] = '/';
+    memcpy(p + x + 1, b, y + 1);
+    return p;
+}
+
+static char *absolute(const char *p) {
+    return *p == '/' ? strdup(p) : join(root, p);
+}
+
+static char *working_dir(void) {
+    size_t cap = 256;
+    for (;;) {
+        char *p = malloc(cap);
+        if (!p) return 0;
+        if (getcwd(p, cap)) return p;
+        free(p);
+        if (errno != ERANGE || cap > (size_t)-1 / 2) return 0;
+        cap *= 2;
+    }
+}
+
+static char *read_text(const char *path, size_t *len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    if (fseek(f, 0, SEEK_END)) { fclose(f); return 0; }
+    long n = ftell(f);
+    if (n < 0 || fseek(f, 0, SEEK_SET)) { fclose(f); return 0; }
+    char *p = malloc((size_t)n + 1);
+    if (!p) { fclose(f); return 0; }
+    size_t got = fread(p, 1, (size_t)n, f);
+    fclose(f);
+    if (got != (size_t)n) { free(p); return 0; }
+    p[n] = 0;
+    *len = (size_t)n;
+    return p;
+}
+
+static int replace_one(const char *from, const char *to, const char *old, const char *replacement) {
+    size_t len;
+    char *buf = read_text(from, &len);
+    if (!buf) return 0;
+    size_t before = strlen(old), after = strlen(replacement);
+    char *pos = strstr(buf, old);
+    if (!pos || strstr(pos + 1, old) || !strcmp(old, replacement)) { free(buf); return 0; }
+    FILE *f = fopen(to, "wb");
+    if (!f) { free(buf); return 0; }
+    size_t head = (size_t)(pos - buf), tail = len - head - before;
+    int ok = fwrite(buf, 1, head, f) == head && fwrite(replacement, 1, after, f) == after &&
+        fwrite(pos + before, 1, tail, f) == tail;
+    if (fclose(f)) ok = 0;
+    free(buf);
+    return ok;
+}
+
+/* GNU timeout bounds the whole command group, including compiler children. */
+static int run(const char *cwd, const char *out, const char *err, const char **argv, size_t n) {
+    long now = tick();
+    if (now < 0 || now >= deadline) return 124;
+    long sec = deadline - now;
+    if (sec > 16) sec = 16;
+    char duration[24];
+    snprintf(duration, sizeof duration, "%ld", sec);
+    const char **av = calloc(n + 5, sizeof *av);
+    if (!av) return 125;
+    av[0] = "/usr/bin/timeout"; av[1] = "-s"; av[2] = "KILL"; av[3] = duration;
+    for (size_t i = 0; i < n; i++) av[i + 4] = argv[i];
     pid_t pid = fork();
-    if (pid < 0) return -1;
-    if (pid == 0) {
-        char *av[4];
-        av[0] = "sh";
-        av[1] = "-c";
-        av[2] = (char *)cmd;
-        av[3] = 0;
-        execvp("sh", av);
+    if (!pid) {
+        if (chdir(cwd)) _exit(125);
+        int a = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        int b = open(err, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (a < 0 || b < 0 || dup2(a, 1) < 0 || dup2(b, 2) < 0) _exit(125);
+        close(a); close(b);
+        execv(av[0], (char *const *)av);
         _exit(127);
     }
-    int st = 0;
-    if (waitpid(pid, &st, 0) < 0) return -1;
-    return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+    free(av);
+    if (pid < 0) return 125;
+    int status;
+    while (waitpid(pid, &status, 0) < 0) if (errno != EINTR) return 125;
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return 125;
 }
 
-static int file_sha256(const char *path, char hex[65]) {
-    char tmp[256], cmd[1024];
-    snprintf(tmp, sizeof tmp, "%s.sha", path);
-    snprintf(cmd, sizeof cmd, "sha256sum '%s' | awk '{print $1}' > '%s'", path, tmp);
-    if (run_sh(cmd) != 0) return -1;
-    FILE *f = fopen(tmp, "r");
-    if (!f || !fgets(hex, 65, f)) { if (f) fclose(f); return -1; }
-    fclose(f);
-    hex[64] = 0;
-    unlink(tmp);
-    return 0;
-}
-
-static void first_fail_line(const char *log_path, char *out, size_t cap) {
-    out[0] = 0;
-    FILE *f = fopen(log_path, "r");
-    if (!f) return;
-    char line[512];
-    while (fgets(line, sizeof line, f)) {
-        if (strncmp(line, "DIFF ", 5) == 0 || strncmp(line, "FAIL ", 5) == 0 ||
-            strncmp(line, "REFUSED ", 8) == 0 || strncmp(line, "CX_ERR ", 7) == 0) {
-            size_t n = strlen(line);
-            while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
-            for (size_t i = 0; i < n; i++) if (line[i] == '\t') line[i] = ' ';
-            if (n >= cap) n = cap - 1;
-            memcpy(out, line, n);
-            out[n] = 0;
-            break;
+static int compare(const char *a, const char *b) {
+    FILE *p = fopen(a, "rb"), *q = fopen(b, "rb");
+    int rc = -1;
+    if (p && q) {
+        char x[4096], y[4096];
+        for (;;) {
+            size_t nx = fread(x, 1, sizeof x, p), ny = fread(y, 1, sizeof y, q);
+            if (ferror(p) || ferror(q)) break;
+            if (nx != ny || memcmp(x, y, nx)) { rc = 1; break; }
+            if (nx < sizeof x) { rc = 0; break; }
         }
     }
-    fclose(f);
+    if (p) fclose(p);
+    if (q) fclose(q);
+    return rc;
 }
 
-static int apply_replace(const char *path, const char *target, const char *repl) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return -1;
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (sz <= 0 || sz > 4 * 1024 * 1024) { fclose(f); return -1; }
-    char *buf = (char *)malloc((size_t)sz + 1);
-    if (!buf) { fclose(f); return -1; }
-    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) { free(buf); fclose(f); return -1; }
-    fclose(f);
-    buf[sz] = 0;
+static int compiler(const char *dir, const char *bin, const char *log) {
+    const char **av = calloc(nsrc + 6, sizeof *av);
+    if (!av) return 125;
+    av[0] = boot; av[1] = "-b"; av[2] = "lnx/x86_64"; av[3] = "-o"; av[4] = bin;
+    for (size_t i = 0; i < nsrc; i++) av[i + 5] = sources[i];
+    int rc = run(dir, "/dev/null", log, av, nsrc + 5);
+    free(av);
+    return rc;
+}
 
-    char *pos = strstr(buf, target);
-    if (!pos) { free(buf); return -2; }
-    size_t tlen = strlen(target);
-    size_t rlen = strlen(repl);
-    size_t pre = (size_t)(pos - buf);
-    size_t suf = (size_t)sz - pre - tlen;
+static int setup(const char *dir, size_t id) {
+    if (mkdir(dir, 0700)) return 0;
+    char *p = join(dir, "src");
+    if (mkdir(p, 0700)) return 0;
+    free(p);
+    const char *links[] = {"cli", "include", "cxroot.tsv", "std.lock.tsv"};
+    for (size_t i = 0; i < sizeof links / sizeof *links; i++) {
+        char *from = join(root, links[i]), *to = join(dir, links[i]);
+        int rc = symlink(from, to);
+        free(from); free(to);
+        if (rc) return 0;
+    }
+    for (size_t i = 0; i < nsrc; i++) {
+        char *from = join(root, sources[i]), *to = join(dir, sources[i]);
+        int ok = !strcmp(sources[i], mutants[id].file) ?
+            replace_one(from, to, mutants[id].old, mutants[id].replacement) : symlink(from, to) == 0;
+        free(from); free(to);
+        if (!ok) return 0;
+    }
+    return 1;
+}
 
-    FILE *wf = fopen(path, "wb");
-    if (!wf) { free(buf); return -1; }
-    fwrite(buf, 1, pre, wf);
-    fwrite(repl, 1, rlen, wf);
-    fwrite(pos + tlen, 1, suf, wf);
-    fclose(wf);
-    free(buf);
-    return 0;
+static int infrastructure(int rc) {
+    return rc == 124 || rc == 125 || rc == 126 || rc == 127 || rc == 137;
+}
+
+static int case_build(const char *cx, const char *src, const char *bin, const char *log, int arm) {
+    const char *av[] = {cx, "-b", arm ? "lnx/arm64" : "lnx/x86_64", src, "-o", bin};
+    return run(root, "/dev/null", log, av, sizeof av / sizeof *av);
+}
+
+static int case_run(const char *bin, const char *out, const char *err, int arm) {
+    const char *av[] = {qemu, bin};
+    if (arm) return run(root, out, err, av, 2);
+    return run(root, out, err, av + 1, 1);
+}
+
+/* A mutant counts only after the exact original case agrees with cc on
+ * stdout, stderr and exit status. Tool/build failures never count as kills. */
+static int mutate(size_t id, const char *dir, const char *base) {
+    const char *name = mutants[id].name;
+    int arm = mutants[id].arm;
+    char *cx = join(dir, "cx-mut"), *buildlog = join(dir, "build.log");
+    char *src = join(root, mutants[id].test), *ref = join(dir, "ref"), *ctl = join(dir, "control");
+    char *bin = join(dir, "mutant"), *complog = join(dir, "case-build.log");
+    char *ro = join(dir, "ref.stdout"), *re = join(dir, "ref.stderr");
+    char *co = join(dir, "control.stdout"), *ce = join(dir, "control.stderr");
+    char *mo = join(dir, "mutant.stdout"), *me = join(dir, "mutant.stderr");
+    const char *target = arm ? "lnx/arm64" : "lnx/x86_64";
+    const char *step = "anchor-or-setup";
+    if (!setup(dir, id)) goto err;
+    step = "reference-build";
+    const char *cc[] = {arm ? "aarch64-linux-gnu-gcc" : "cc", "-w", "-fsigned-char", "-static", src, "-o", ref, "-lm"};
+    if (run(root, "/dev/null", buildlog, cc, sizeof cc / sizeof *cc)) goto err;
+    step = "control-build";
+    if (case_build(base, src, ctl, complog, arm)) goto err;
+    int rrc = case_run(ref, ro, re, arm), crc = case_run(ctl, co, ce, arm);
+    step = "control-not-same";
+    if (infrastructure(rrc) || rrc >= 128 || crc != rrc || compare(ro, co) || compare(re, ce)) goto err;
+    step = "mutant-build";
+    if (compiler(dir, cx, buildlog)) goto err;
+    int bytes = compare(cx, base);
+    step = "compare-compiler";
+    if (bytes < 0) goto err;
+    if (!bytes) {
+        printf("MUTANT\t%s\tSURVIVED\t%s\tbuild_rc=0\tbinary_diff=no\n", name, target);
+        return 1;
+    }
+    int rc = case_build(cx, src, bin, complog, arm);
+    const char *why = 0;
+    if (rc == 1) {
+        size_t len;
+        char *s = read_text(complog, &len);
+        if (s && strstr(s, "cx:") && (strstr(s, "rejected input") || strstr(s, "codegen error"))) why = "REFUSED";
+        free(s);
+    }
+    if (!rc) {
+        rc = case_run(bin, mo, me, arm);
+        step = "mutant-run-infrastructure";
+        if (infrastructure(rc)) goto err;
+        step = "compare-case";
+        int out = compare(mo, ro), errout = compare(me, re);
+        if (out < 0 || errout < 0) goto err;
+        if (rc != rrc) why = "EXIT_DIFF";
+        else if (out) why = "STDOUT_DIFF";
+        else if (errout) why = "STDERR_DIFF";
+    } else if (!why) {
+        step = "mutant-case-build-infrastructure";
+        goto err;
+    }
+    printf("MUTANT\t%s\t%s\t%s\tbuild_rc=0\tbinary_diff=yes\tDIFF_ORACLE=%s\tcase=%s\tcc_rc=%d\tcx_rc=%d\n",
+           name, why ? "KILLED" : "SURVIVED", target, why ? why : "SAME", mutants[id].test, rrc, rc);
+    return why ? 0 : 1;
+err:
+    printf("MUTANT\t%s\tERROR\t%s\tstage=%s\tcase=%s\n", name, target, step, mutants[id].test);
+    return 2;
+}
+
+static int number(const char *s, long *value) {
+    char *end;
+    if (!*s) return 0;
+    errno = 0;
+    *value = strtol(s, &end, 10);
+    return !errno && !*end && *value >= 0;
 }
 
 int main(int argc, char **argv) {
-    const char *cx_bin = (argc >= 2 && argv[1][0]) ? argv[1] : "cx";
-    const char *pkgs_root = (argc >= 3 && argv[2][0]) ? argv[2] : "/home/devali/repos/cx-pkgs";
-
-    char tmp[256], cmd[2048];
-    snprintf(tmp, sizeof tmp, "/tmp/cx-mut-%d", (int)getpid());
-    mkdir(tmp, 0755);
-
-    /* (c) Control run with no mutation */
-    char base_bin[512], base_sha[65], log_ora[512], log_conf[512];
-    snprintf(base_bin, sizeof base_bin, "%s/cx-base", tmp);
-    snprintf(log_ora, sizeof log_ora, "%s/ora.log", tmp);
-    snprintf(log_conf, sizeof log_conf, "%s/conf.log", tmp);
-    snprintf(cmd, sizeof cmd, "'%s' -o '%s' $(cat src/selfhost-sources.txt) >/dev/null 2>&1", cx_bin, base_bin);
-    if (run_sh(cmd) != 0 || file_sha256(base_bin, base_sha) != 0) {
-        fprintf(stderr, "check-mutation: REFUSE control-build-failed\n");
-        return 2;
-    }
-    snprintf(cmd, sizeof cmd, "'%s' tools/check-diff-oracle.cx -- '%s' tests/oracle >'%s' 2>&1", cx_bin, base_bin, log_ora);
-    int ctrl_ora = run_sh(cmd);
-    printf("CONTROL\tbuild_rc=0\tbase_sha=%.16s\toracle_rc=%d\n", base_sha, ctrl_ora);
-    if (ctrl_ora != 0) {
-        fprintf(stderr, "check-mutation: REFUSE control-not-green oracle_rc=%d\n", ctrl_ora);
-        return 2;
-    }
-
-    int killed = 0;
-    int survived = 0;
-
-    for (int i = 0; i < 6; i++) {
-        const Mutant *m = &g_mutants[i];
-        char mdir[512], cg_path[512], bin_path[512], mut_sha[65], why[256];
-        snprintf(mdir, sizeof mdir, "%s/%s", tmp, m->name);
-        snprintf(cg_path, sizeof cg_path, "%s/src/cx_codegen_x86_64.cx", mdir);
-        snprintf(bin_path, sizeof bin_path, "%s/cx-mut", mdir);
-
-        snprintf(cmd, sizeof cmd, "mkdir -p '%s' && cp -a src '%s/' && ln -sf \"$PWD/cxroot.tsv\" '%s/cxroot.tsv' && ln -sf \"$PWD/include\" '%s/include'", mdir, mdir, mdir, mdir);
-        if (run_sh(cmd) != 0 || apply_replace(cg_path, m->target, m->replacement) != 0) {
-            fprintf(stderr, "check-mutation: REFUSE setup mutant=%s\n", m->name);
+    long shard = 0, shards = 1;
+    int at = 1;
+    size_t count = MUTANT_COUNT;
+    for (size_t i = 0; i < count; i++) {
+        if (!mutants[i].name || !mutants[i].name[0]) {
+            fprintf(stderr, "REFUSE mutation catalog missing row %zu\n", i);
             return 2;
         }
-
-        snprintf(cmd, sizeof cmd,
-                 "cd '%s' && '%s' -o '%s' $(cat src/selfhost-sources.txt) >/dev/null 2>&1",
-                 mdir, cx_bin, bin_path);
-        int brc = run_sh(cmd);
-        if (brc != 0 || file_sha256(bin_path, mut_sha) != 0) {
-            printf("MUTANT\t%s\tCOMPILE_FAIL\tbuild_rc=%d\n", m->name, brc);
-            survived++;
-            continue;
-        }
-        int sha_diff = strcmp(mut_sha, base_sha) != 0 ? 1 : 0;
-
-        snprintf(cmd, sizeof cmd, "'%s' tools/check-diff-oracle.cx -- '%s' tests/oracle >'%s' 2>&1", cx_bin, bin_path, log_ora);
-        int rc_ora = run_sh(cmd);
-        why[0] = 0;
-        if (rc_ora != 0) first_fail_line(log_ora, why, sizeof why);
-
-        if (sha_diff && rc_ora != 0 && why[0]) {
-            killed++;
-            printf("MUTANT\t%s\tKILLED\tbuild_rc=0\tsha_diff=yes\toracle_rc=%d\tkilled_by=%s\n",
-                   m->name, rc_ora, why);
-        } else {
-            survived++;
-            printf("MUTANT\t%s\tSURVIVED\tbuild_rc=0\tsha_diff=%s\toracle_rc=%d\n",
-                   m->name, sha_diff ? "yes" : "no", rc_ora);
+        for (size_t j = 0; j < i; j++) if (!strcmp(mutants[i].name, mutants[j].name)) {
+            fprintf(stderr, "REFUSE mutation catalog duplicate %s\n", mutants[i].name);
+            return 2;
         }
     }
-
-    snprintf(cmd, sizeof cmd, "rm -rf '%s'", tmp);
-    run_sh(cmd);
-
-    printf("CHECK_MUTATION\tkilled=%d\tsurvived=%d\ttotal=6\n", killed, survived);
-    return survived ? 1 : 0;
+    if (argc >= 2 && !strcmp(argv[1], "--shard")) {
+        if (argc < 4 || !number(argv[2], &shard) || !number(argv[3], &shards) ||
+            shard >= shards || (size_t)shards > count) goto usage;
+        at = 4;
+    }
+    if (argc > at + 2 || (argc > at && argv[at][0] == '-')) goto usage;
+    root = working_dir();
+    if (!root) return 2;
+    boot = argc > at ? absolute(argv[at]) : 0;
+    if (argc == at) {
+        const char *path = getenv("PATH");
+        if (path) {
+            char *paths = strdup(path), *p = paths;
+            while (p && !boot) {
+                char *sep = strchr(p, ':');
+                if (sep) *sep = 0;
+                char *item = join(*p ? p : ".", "cx");
+                if (!access(item, X_OK)) boot = absolute(item);
+                free(item);
+                p = sep ? sep + 1 : 0;
+            }
+            free(paths);
+        }
+    }
+    if (!boot) goto usage;
+    if (argc > at + 1) {
+        char *p = absolute(argv[at + 1]);
+        if (!p || setenv("CX_PKGS", p, 1)) goto usage;
+        free(p);
+    }
+    qemu = getenv("QEMU_AARCH64");
+    if (!qemu || !*qemu) qemu = "qemu-aarch64-static";
+    else if (*qemu != '/') goto usage;
+    long t = tick();
+    if (t < 0) return 2;
+    deadline = t + 84;
+    size_t len;
+    char *list = read_text("src/selfhost-sources.txt", &len);
+    if (!list || !root) return 2;
+    size_t rows = 1;
+    for (size_t i = 0; i < len; i++) if (list[i] == '\n') rows++;
+    sources = calloc(rows, sizeof *sources);
+    if (!sources) return 2;
+    for (char *p = list; *p;) {
+        char *e = strchr(p, '\n');
+        if (e) *e = 0;
+        if (*p) sources[nsrc++] = p;
+        if (!e) break;
+        p = e + 1;
+    }
+    if (!nsrc) return 2;
+    const char *tmp = getenv("TMPDIR");
+    char *tmp_abs = absolute(tmp && *tmp ? tmp : "/tmp");
+    if (!tmp_abs) return 2;
+    char *dir = join(tmp_abs, "cx-mut.XXXXXXXX");
+    free(tmp_abs);
+    if (!mkdtemp(dir)) return 2;
+    char *base = join(dir, "cx-base"), *log = join(dir, "control-build.log");
+    int rc = compiler(root, base, log);
+    printf("CONTROL\tbuild_rc=%d\tshard=%ld/%ld\tevidence=%s\n", rc, shard, shards, dir);
+    if (rc) return 2;
+    int k = 0, s = 0, e = 0;
+    for (size_t i = (size_t)shard; i < count; i += (size_t)shards) {
+        fflush(stdout);
+        pid_t pid = fork();
+        if (!pid) {
+            char *item = join(dir, mutants[i].name);
+            int result = mutate(i, item, base);
+            unlink(join(item, "cx-mut"));
+            unlink(join(item, "ref"));
+            unlink(join(item, "control"));
+            unlink(join(item, "mutant"));
+            fflush(stdout);
+            _exit(result);
+        }
+        int status = 0;
+        pid_t waited = -1;
+        if (pid > 0) do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
+        rc = waited == pid && pid > 0 && WIFEXITED(status) ? WEXITSTATUS(status) : 2;
+        if (rc == 0) k++;
+        else if (rc == 1) s++;
+        else e++;
+    }
+    unlink(base);
+    printf("CHECK_MUTATION\tkilled=%d\tsurvived=%d\terrors=%d\ttotal=%d\tshard=%ld/%ld\tcatalog=%zu\n",
+           k, s, e, k + s + e, shard, shards, count);
+    return e ? 2 : s ? 1 : 0;
+usage:
+    fprintf(stderr, "REFUSE usage: check-mutation [--shard INDEX COUNT] [CX_BIN [PKGS_ROOT]]\n");
+    return 2;
 }

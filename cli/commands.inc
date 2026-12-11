@@ -13,7 +13,7 @@ static const CxCliCommand cx_commands[] = {
     {"test", "[PATH]", 0, CLI_TEST, 0},
     {"check", "FILE...", 0, CLI_CHECK, 1},
     {"fmt", "", "not implemented", CLI_FMT, 0},
-    {"pkg", "", "not implemented in this version", CLI_PKG, 0},
+    {"pkg", "fetch|check|update [DIR]", 0, CLI_PKG, 1},
     {"help", "[CMD]", 0, CLI_HELP, 0},
     {"version", "", 0, CLI_VERSION, 0},
 };
