@@ -48,3 +48,4 @@
   - `linux-arm64`: FAIL in APE matrix (`gap11_width` rc=5; native behav-gate conform 48/48 PASS).
   - `macos-arm64`: FAIL (no native conform baseline rows; APE matrix strict selfhost reject at `merged:118`).
   - `windows-arm64`: FAIL (APE matrix strict selfhost `gen2` crash `0xC0000005`).
+- x86_64 prefix/postfix `++`/`--` on `float`/`double` variables falls through to integer add/sub (e.g. `r19_double_update.c` prints `5 15` vs `cc` `6 15`); fixed in v0.5.103 (`#278`).
