@@ -1,0 +1,338 @@
+/* From the repository root on Linux x86_64:
+ * cx -run tools/check-pointer-matrix.cx -- <cx-bin> [--qemu PATH]
+ * QEMU defaults to QEMU_AARCH64, or qemu-aarch64-static from PATH.
+ * The four cx lanes are native and Tape, each targeting x86_64 and ARM64.
+ */
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use sys.time
+
+static const char *widths[] = {"01-", "02-", "04-", "08-", "16-"};
+static const char *routes[] = {"local", "parameter", "global", "static", "member", "array", "macro"};
+enum { WIDTH_COUNT = sizeof widths / sizeof widths[0], ROUTE_COUNT = sizeof routes / sizeof routes[0] };
+enum { AWAIT_MS = 60000, STEP_MS = 12000, PATH_CAP = 4096, CAPTURE_CAP = 16384,
+       CASE_CAP = WIDTH_COUNT * 2 * ROUTE_COUNT };
+
+typedef struct { char *id, *file; } Case;
+typedef struct { char bytes[CAPTURE_CAP]; long len; } Stream;
+typedef struct { Stream out, err; int rc, sig; } Result;
+
+static sy_deadline_t deadline;
+static char manifest[65536];
+static char stdout_path[PATH_CAP], stderr_path[PATH_CAP];
+static Case cases[CASE_CAP];
+static int case_count;
+static int same, refused, diff, expected_refuse, stale_refuse;
+static char refusal[CASE_CAP];
+static const char refusal_code[] = "global-ptr-unproven";
+static const char *qemu;
+static int launch_ape;
+
+static int join(char *dst, const char *dir, const char *file) {
+    int n = snprintf(dst, PATH_CAP, "%s/%s", dir, file);
+    return n > 0 && n < PATH_CAP;
+}
+
+static int regular_file(const char *path) {
+    sy_stat_t st;
+    return sy_lstat(path, &st) == 0 && st.kind == 'f';
+}
+
+static long read_bytes(int fd, char *buf, long cap) {
+    long n = sy_reg_size(fd);
+    if (n < 0 || n >= cap || sy_lseek(fd, 0, SEEK_SET) < 0 || sy_read_full(fd, buf, n)) return -1;
+    buf[n] = 0;
+    return n;
+}
+
+/* Each manifest ID denotes exactly one cell of the generator's public matrix. */
+static int case_slot(const char *id) {
+    if (strncmp(id, "ptr-", 4)) return -1;
+    id += 4;
+    int w = 0;
+    while (w < WIDTH_COUNT && strncmp(id, widths[w], 3)) w++;
+    if (w == WIDTH_COUNT) return -1;
+    id += 3;
+    int u = 0;
+    if (!strncmp(id, "signed-", 7)) id += 7;
+    else if (!strncmp(id, "unsigned-", 9)) { id += 9; u = 1; }
+    else return -1;
+    for (int r = 0; r < ROUTE_COUNT; r++) {
+        if (!strcmp(id, routes[r])) return (w * 2 + u) * ROUTE_COUNT + r;
+    }
+    return -1;
+}
+
+static int suffix(const char *s, const char *end) {
+    size_t n = strlen(s), k = strlen(end);
+    return n > k && !strcmp(s + n - k, end);
+}
+
+/* Parse before executing any row. No comments, blanks, duplicate IDs, or aliases. */
+static int load_manifest(const char *dir) {
+    char path[PATH_CAP];
+    if (!join(path, dir, "matrix.tsv") || !regular_file(path)) return -1;
+    int fd = sy_open_read(path);
+    if (fd < 0) return -1;
+    long n = read_bytes(fd, manifest, sizeof manifest);
+    sy_close(fd);
+    if (n < 8 || memcmp(manifest, "id\tfile\n", 8) || memchr(manifest, 0, (size_t)n)) return -1;
+    char *row = manifest + 8;
+    char seen[CASE_CAP] = {0};
+    while (*row) {
+        int line = case_count + 2;
+        char *end = strchr(row, '\n');
+        if (!end || case_count == CASE_CAP) return line;
+        *end = 0;
+        char *file = strchr(row, '\t');
+        if (!file) return line;
+        *file++ = 0;
+        int slot = case_slot(row);
+        size_t id_len = strlen(row);
+        if (slot < 0 || seen[slot] || strncmp(file, row, id_len) || strcmp(file + id_len, ".c") ||
+            !join(path, dir, file) || !regular_file(path)) return line;
+        seen[slot] = 1;
+        cases[case_count].id = row;
+        cases[case_count++].file = file;
+        row = end + 1;
+    }
+    return case_count == CASE_CAP ? 0 : case_count + 2;
+}
+
+static int load_baseline(void) {
+    int fd = sy_open_read("tests/pointer-matrix-refuse.tsv");
+    if (fd < 0) return 0;
+    char data[4096];
+    long n = read_bytes(fd, data, sizeof data);
+    if (sy_close(fd) || n < 10 || memcmp(data, "case\tcode\n", 10) || memchr(data, 0, (size_t)n))
+        return 0;
+    for (char *row = data + 10; *row;) {
+        char *end = strchr(row, '\n');
+        char *sep = strchr(row, '\t');
+        if (!end || !sep || sep > end) return 0;
+        *end = *sep = 0;
+        int slot = case_slot(row);
+        if (slot < 0 || refusal[slot] || strcmp(sep + 1, refusal_code)) return 0;
+        refusal[slot] = 1;
+        row = end + 1;
+    }
+    return 1;
+}
+
+static int known_refusal(const Case *c, int lane, int error, const Result *r) {
+    static const char diagnostic[] = "cx:1: CXM-global-ptr-unproven ";
+    int slot = case_slot(c->id);
+    if (lane || error || r->rc != 1 || r->sig || r->out.len || refusal[slot] != 1 ||
+        strncmp(r->err.bytes, diagnostic, sizeof diagnostic - 1) ||
+        !strstr(r->err.bytes, "\ncx: lnx/x86_64 logic compiler rejected input\n")) return 0;
+    refusal[slot] = 2;
+    expected_refuse++;
+    return 1;
+}
+
+static int capture(char **argv, Result *r) {
+    r->out.len = r->err.len = 0;
+    r->out.bytes[0] = r->err.bytes[0] = 0;
+    r->rc = r->sig = 0;
+    long left = sy_deadline_left(&deadline);
+    if (left <= 0) return -ETIMEDOUT;
+    int out = sy_open(stdout_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (out < 0) return out;
+    int err = sy_open(stderr_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (err < 0) { sy_close(out); return err; }
+    sy_spawn_t opts;
+    sy_exit_t status;
+    sy_spawn_init(&opts);
+    opts.argv = argv;
+    opts.env = environ; /* Use sys.proc's PATH search, not cx's fixed execvp paths. */
+    opts.in_fd = SY_STDIO_NULL;
+    opts.out_fd = out;
+    opts.err_fd = err;
+    opts.deadline_ms = left < STEP_MS ? left : STEP_MS;
+    int rc = sy_proc_run(&opts, &status);
+    if (!rc) {
+        r->rc = sy_exit_code(&status);
+        r->sig = status.sig;
+        r->out.len = read_bytes(out, r->out.bytes, sizeof r->out.bytes);
+        r->err.len = read_bytes(err, r->err.bytes, sizeof r->err.bytes);
+        if (status.timed_out) rc = -ETIMEDOUT;
+        else if (r->out.len < 0 || r->err.len < 0) rc = -EIO;
+    }
+    sy_close(out);
+    sy_close(err);
+    return rc;
+}
+
+static void show(const char *id, const char *lane, const char *label, const Stream *s) {
+    if (s->len <= 0) return;
+    size_t n = (size_t)(s->len > 512 ? 512 : s->len);
+    fprintf(stderr, "case=%s lane=%s %s: ", id, lane, label);
+    fwrite(s->bytes, 1, n, stderr);
+    if (n < (size_t)s->len || s->bytes[n - 1] != '\n') fputc('\n', stderr);
+}
+
+static void detail(const char *prefix, const char *id, const char *lane, const char *stage, int error, const Result *r) {
+    printf("%sREFUSED case=%s lane=%s stage=%s error=%d rc=%d signal=%d\n", prefix, id, lane, stage, error, r->rc, r->sig);
+    show(id, lane, "stdout", &r->out);
+    show(id, lane, "stderr", &r->err);
+}
+
+static int equal(const Stream *a, const Stream *b) {
+    return a->len == b->len && !memcmp(a->bytes, b->bytes, (size_t)a->len);
+}
+
+static int build(char **argv, const char *bin, Result *r) {
+    int rc = sy_unlink(bin);
+    if (rc && rc != -ENOENT) {
+        r->out.len = r->err.len = r->rc = r->sig = 0;
+        return rc;
+    }
+    rc = capture(argv, r);
+    if (rc || r->rc) return rc;
+    return regular_file(bin) ? 0 : -ENOENT;
+}
+
+static void check_case(const Case *c, const char *dir, const char *bin, char *cx, int qemu_ok) {
+    static const char *lanes[] = {"native-x86_64", "native-arm64", "tape-x86_64", "tape-arm64"};
+    char src[PATH_CAP];
+    join(src, dir, c->file); /* Validated by load_manifest. */
+    char *gcc[] = {"gcc", "-std=c99", "-pedantic", "-Werror", "-O0", src, "-o", (char *)bin, 0};
+    char *local[] = {(char *)bin, 0};
+    Result ref, got;
+    int rc = build(gcc, bin, &ref);
+    const char *failed = "gcc-build";
+    if (!rc && !ref.rc) {
+        failed = "gcc-run";
+        rc = capture(local, &ref);
+        if (!rc && !ref.rc && !ref.sig) failed = 0;
+    }
+    if (failed) detail("POINTER_MATRIX ", c->id, "gcc", failed, rc, &ref);
+    for (int i = 0; i < 4; i++) {
+        int arm = i % 2;
+        if (failed) {
+            printf("REFUSED case=%s lane=%s stage=oracle\n", c->id, lanes[i]);
+            refused++;
+            continue;
+        }
+        if (arm && !qemu_ok) {
+            printf("REFUSED case=%s lane=%s stage=qemu\n", c->id, lanes[i]);
+            refused++;
+            continue;
+        }
+        char *av[10];
+        int argc = 0;
+        if (launch_ape) av[argc++] = "sh";
+        av[argc++] = cx;
+        if (i >= 2) av[argc++] = "--via-tape";
+        av[argc++] = "-b";
+        av[argc++] = arm ? "lnx/arm64" : "lnx/x86_64";
+        av[argc++] = src;
+        av[argc++] = "-o";
+        av[argc++] = (char *)bin;
+        av[argc] = 0;
+        rc = build(av, bin, &got);
+        if (rc || got.rc) {
+            if (known_refusal(c, i, rc, &got)) {
+                printf("EXPECTED_REFUSE case=%s lane=%s code=%s\n", c->id, lanes[i], refusal_code);
+                continue;
+            }
+            detail("", c->id, lanes[i], "cx-build", rc, &got);
+            refused++;
+            continue;
+        }
+        char *guest[] = {(char *)qemu, (char *)bin, 0};
+        rc = capture(arm ? guest : local, &got);
+        if (rc) {
+            detail("", c->id, lanes[i], "cx-run", rc, &got);
+            refused++;
+            continue;
+        }
+        int stdout_same = equal(&ref.out, &got.out), stderr_same = equal(&ref.err, &got.err);
+        if (ref.rc == got.rc && !got.sig && stdout_same && stderr_same) {
+            printf("SAME case=%s lane=%s rc=%d stdout_bytes=%ld stderr_bytes=%ld\n",
+                   c->id, lanes[i], got.rc, got.out.len, got.err.len);
+            same++;
+        } else {
+            printf("DIFF case=%s lane=%s gcc_rc=%d cx_rc=%d signal=%d stdout=%s stderr=%s\n",
+                   c->id, lanes[i], ref.rc, got.rc, got.sig, stdout_same ? "same" : "different", stderr_same ? "same" : "different");
+            if (!stdout_same) {
+                show(c->id, lanes[i], "gcc stdout", &ref.out);
+                show(c->id, lanes[i], "cx stdout", &got.out);
+            }
+            if (!stderr_same) {
+                show(c->id, lanes[i], "gcc stderr", &ref.err);
+                show(c->id, lanes[i], "cx stderr", &got.err);
+            }
+            diff++;
+        }
+    }
+}
+
+static int run_matrix(char *cx, const char *dir, const char *bin) {
+    if (!load_baseline()) {
+        fprintf(stderr, "REFUSED stage=baseline\n");
+        return 2;
+    }
+    Result result;
+    char *gcc[] = {"gcc", "--version", 0};
+    int rc = capture(gcc, &result);
+    if (rc || result.rc) { detail("POINTER_MATRIX ", "-", "gcc", "prerequisite", rc, &result); return 2; }
+    const char *generator = "tools/gen-cprog.cx";
+    if (!regular_file(generator)) {
+        fprintf(stderr, "REFUSED stage=generator path=%s\n", generator);
+        return 2;
+    }
+    char *gv[] = {"sh", cx, "-run", (char *)generator, "--", "--pointer-matrix", (char *)dir, 0};
+    rc = capture(launch_ape ? gv : gv + 1, &result);
+    if (rc || result.rc) { detail("POINTER_MATRIX ", "-", "gen-cprog", "generator", rc, &result); return 2; }
+    int line = load_manifest(dir);
+    if (line) {
+        fprintf(stderr, "REFUSED stage=manifest line=%d\n", line);
+        case_count = 0;
+        return 2;
+    }
+    char *qv[] = {(char *)qemu, "--version", 0};
+    rc = capture(qv, &result);
+    int qemu_ok = !rc && !result.rc &&
+        (strstr(result.out.bytes, "qemu-aarch64") || strstr(result.err.bytes, "qemu-aarch64"));
+    if (!qemu_ok) detail("POINTER_MATRIX ", "-", "qemu", "prerequisite", rc, &result);
+    for (int i = 0; i < case_count; i++) check_case(&cases[i], dir, bin, cx, qemu_ok);
+    for (int i = 0; i < case_count; i++) {
+        if (refusal[case_slot(cases[i].id)] != 1) continue;
+        printf("STALE_REFUSE case=%s lane=native-x86_64 code=%s\n", cases[i].id, refusal_code);
+        stale_refuse++;
+    }
+    return !qemu_ok ? 2 : refused || diff || stale_refuse ? 1 : 0;
+}
+
+int main(int argc, char **argv) {
+    if ((argc != 2 && argc != 4) || !argv[1][0] || argv[1][0] == '-' ||
+        (argc == 4 && (strcmp(argv[2], "--qemu") || !argv[3][0] || argv[3][0] == '-'))) {
+        fprintf(stderr, "usage: check-pointer-matrix <cx-bin> [--qemu PATH]\n");
+        return 2;
+    }
+    /* Same environment/default as check-mutation. An explicit path takes precedence. */
+    qemu = argc == 4 ? argv[3] : sy_env("QEMU_AARCH64");
+    if (!qemu || !*qemu) qemu = "qemu-aarch64-static";
+    launch_ape = suffix(argv[1], ".com");
+    deadline = sy_deadline_in(AWAIT_MS);
+    char dir[PATH_CAP], matrix[PATH_CAP], bin[PATH_CAP];
+    if (sy_mkdtemp(sy_tmpdir(), "cx-pointer-matrix-", dir, sizeof dir) < 0) {
+        fprintf(stderr, "REFUSED stage=scratch\n");
+        return 2;
+    }
+    int rc = 2;
+    if (join(stdout_path, dir, "capture.stdout") && join(stderr_path, dir, "capture.stderr") &&
+        join(bin, dir, "case.bin") && join(matrix, dir, "matrix") && !sy_mkdir(matrix, 0700)) {
+        rc = run_matrix(argv[1], matrix, bin);
+    } else fprintf(stderr, "REFUSED stage=scratch-layout\n");
+    if (cx_rmtree(dir)) {
+        fprintf(stderr, "REFUSED stage=cleanup path=%s\n", dir);
+        rc = 2;
+    }
+    printf("POINTER_MATRIX %s cases=%d total=%d same=%d expected_refuse=%d unexpected_refuse=%d stale_refuse=%d diff=%d\n",
+           rc ? "FAIL" : "PASS", case_count, same + expected_refuse + refused + diff,
+           same, expected_refuse, refused, stale_refuse, diff);
+    return rc;
+}
