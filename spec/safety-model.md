@@ -30,15 +30,149 @@ Gradual boundary goal: before a value from a checked or plain module enters a sa
 
 For each rule, record its premises, state transition, preserved invariant, exclusions, red-first test, valid control, and mutation result. Report new false refusals and unverified cases separately for the corpus.
 
+Follow the seven fields above with a separate dependency contract, shown
+as `Dependencies:` below. An implementation must establish the listed
+facts before applying the corresponding rule.
+
 ### S0-E290: Direct return of an object in the current frame
+
+Dependencies: Core frame and return semantics; storage duration, frame identity, and direct return-expression provenance. No prior lemma.
 
 Premise: a return expression directly produces the address of an automatic local object or the decayed pointer of an automatic local array. The name denotes storage in the current frame, not static storage, an external address carried by a parameter, or heap storage. A successful return would destroy the frame and invalidate the result. The compiler can therefore refuse with `CXM-E290`. `tools/check-safety.cx` checks direct returns of `&local` and a local array, with a returned parameter as a valid control. Alias forwarding, FFI, and whole-program escape analysis are outside this lemma.
 
 ### S0-OOB: Array indexing
 
+Dependencies: Core index semantics; array identity, indexed dimension, exact index type, element width, and checked address arithmetic. No prior lemma.
+
 Premise: the expression accesses an element rather than merely forming an address, and the compiler knows the array object and the length `N > 0` of the indexed dimension. When the index can be evaluated exactly at compile time, `i < 0 || i >= N` justifies a named refusal; otherwise emit a guard. If the index is correctly extended from its actual type to the address computation width, one unsigned comparison at that width, `i < N`, rejects both negative indices and indices at or above `N`. Failure must trap before scaling the index, forming the element address, or loading or storing the element. Success continues without evaluating the index a second time. Removing a guard requires proof of the full range at each access, not just a loop's initial value and upper bound. Unbounded raw pointers, address formation alone, explicit opt-outs from run-time checks, and multidimensional or member forms not yet covered on x86_64 are outside this S0 guarantee.
 
 Validation: check the exit status and diagnostic of the same static refusal on all six targets; run the same dynamic access and its valid control on native hardware or under emulation. Replacing the guard with unconditional success must fail the dynamic rejection test. Emulation is not native acceptance evidence.
+
+## Section 1b theorems: boundary blame and acceptance
+
+These are proof sketches for the specified sequential core, conditional on
+its lemmas, interface contracts, and correct lowering. They are not claims
+that the current compiler implements the rules or that all of Rust or C is
+covered.
+
+### Gradual Boundary Blame Theorem
+
+Statement: Starting from a state that satisfies the safe invariants, every
+crossing from a checked or plain module to a safe module either installs
+values and effects satisfying the receiving interface, or traps with blame
+on the supplying side before the safe continuation can use them. Subject
+to the boundary enforcement assumptions, no step of the safe module
+causes undefined behavior. This includes arguments, returned values, and
+callback results: the supplier is whoever introduces the value or effect
+at that crossing, not necessarily the caller of the outermost function.
+
+Proof sketch: At the boundary, validate any part of the contract not already
+proved. Use trusted metadata to check object identity, liveness, generation,
+region epoch, byte extent, initialization, permissions, owner or borrow
+authority, and type-specific facts such as optional presence as required by
+the interface. Validate metadata without dereferencing the unvalidated
+value. Reserve any authority required by the continuation or retain a
+checked capability whose obligations are revalidated at use. Validate the
+effects of calls through mediated state transitions or rely on a separately
+trusted effect contract; a checked function pointer alone is not such a
+contract. Failure follows `trap(boundary, location, supplier)` without
+committing the protected boundary transition; this does not roll back
+earlier external effects. Success establishes the preconditions of the
+safe entry. Induct on safe steps using their lemmas, and apply the boundary case
+again at each reentry. Either a step preserves the invariants or it traps
+before the operation that would violate them.
+
+Trust boundary: This argument requires that neither the supplier nor an
+unmediated alias can forge or invalidate metadata or bypass the authority
+checks between validation and use. Arbitrary plain C or FFI that can corrupt
+safe storage, execution that already encountered undefined behavior, and
+concurrent invalidation are outside the theorem. A later violation of a safe
+module's own contract is not blamed on a previous supplier.
+
+### Rust Acceptance-Set Containment Theorem
+
+Statement: Let `R` be the common sequential fragment with fixed-width
+scalars, initialized arrays, single owners, shared and mutable references
+without reborrowing, options and finite enum values, and structured
+control flow with modeled cleanup. Restrict scalar operations to matching
+semantics or encode their checks explicitly. Exclude unsafe Rust,
+concurrency, unmodeled library abstractions, and unwinding visible to the
+program. Let `A_R` be the Rust-accepted programs in `R`. Let `A_CX` be
+admission by the specified cx static and runtime rules, not by the current
+compiler. Under the modeled contracts, the structural translation `T`
+preserves outcomes and observable effects for programs in `A_R`, and
+`T(A_R)` is a strict subset of `A_CX` on the common core. Compare the same
+operation graphs, not all programs that can be rewritten to compute the
+same result.
+
+Proof sketch: `T` retains control flow, evaluation order, and semantic
+operations. Represent a Rust owner by a unique token for an L2 object,
+array indexing by `S1-SLICE`, references by lifetime-bounded borrow tokens,
+options by `cx_opt`, and enum domains by the corresponding closed sets.
+Translate moves and owner drops into transfers and cleanup edges. Relate
+Rust object values and live references to the L2 byte contents,
+initialization bits, and borrow ledger, with an identity mapping for live
+objects up to renaming. Induct over core evaluation: each Rust step is
+matched by zero or more metadata steps and the corresponding L2 action.
+Registration and guard checks add no externally visible effects. On a
+successful Rust step, its witnessed liveness, permissions, initialization,
+and bounds satisfy the cx checks; refusal cannot be justified by a
+violation on that step. Where cx cannot recover a proof, this argument
+requires a sound dynamic check for the operation rather than an
+unverified refusal. For the fragment's terminal Rust bounds panic, the
+matching cx trap preserves the preceding effects and performs no failing
+access. Remaining translation cases and implementation adequacy are proof
+obligations, not established by test counts.
+
+Strictness witness: The following Rust source is in the common fragment
+but is rejected by the Rust borrow checker. The first mutable reference
+remains live when the second is taken, and Rust does not use the runtime
+indices to prove the two accesses disjoint.
+
+```rust
+fn write_pair(mut xs: [i32; 2], i: usize, j: usize) -> (i32, i32) {
+    let a = &mut xs[i];
+    let b = &mut xs[j];
+    *a = 11;
+    *b = 22;
+    (*a, *b)
+}
+```
+
+The corresponding core program, shown in L2 notation, keeps both borrow
+operations; it does not replace them with a trusted split helper:
+
+```text
+write_pair(xs: owned initialized i32[2], i, j):
+    r1 = checked_index(xs, i)
+    a = checked_borrow_mut(r1)
+    r2 = checked_index(xs, j)
+    b = checked_borrow_mut(r2)
+    store(a, 11)
+    store(b, 22)
+    result = (load(a), load(b))
+    end_borrow(b)
+    end_borrow(a)
+    return result
+```
+
+Indexing forms references without accessing the underlying bytes. With
+`(i, j) = (0, 1)` or `(1, 0)`, both byte ranges are in bounds and disjoint;
+the program returns `(11, 22)`. With `(0, 0)`, the second borrow traps
+before either store. An out-of-range index traps before forming a reference
+for that index. The overlap is possible but not inevitable, so the cx
+rule admits the operation graph with a guard. Rust can express the
+successful behavior by changing the program to split the array; that is a
+different graph and does not admit this direct program.
+
+## Implementation order
+
+Implement `S1-SLICE`, `S1-HANDLE`, `S3-NULL`, and `S3-INIT` first ->
+`S3-MOVE` and `S3-BORROW` together -> `S1-REGION` and `S3-CLEANUP` last.
+The initial `S1-HANDLE` release contract is for objects without active
+borrows; safe-mode integration must enforce the owner-operation check
+from `S3-BORROW` before release. `S3-SWITCH` is independent of the owner
+stages and can proceed once the control-flow and enum-domain facts exist.
 
 ## S1 building blocks and S2 checked execution
 
@@ -52,6 +186,8 @@ neither proof nor an available guard is unverified and cannot enter the
 verified safe subset. An unverified case is not evidence of a violation.
 
 ### S1-SLICE: Checked `cx_slice` indexing
+
+Dependencies: S0-OOB range reasoning; object identity, generation, region liveness, byte extent, element width, and validated slice construction or import.
 
 Premise: A slice denotes `(object, generation, offset, len, width)` in a live
 region, with `width > 0`, `offset <= size`, and
@@ -86,6 +222,8 @@ division-based extent check must fail the import rejection assertion.
 
 ### S1-HANDLE: Generation-checked handle lookup and release
 
+Dependencies: Trusted slot registry, object generations, current region epochs, and unique release authority; no active borrows in the S1-only contract. Region invalidation is handled later by S1-REGION.
+
 Premise: An issued handle carries the slot identity, captured generation, and
 region identity and epoch. The registry is trusted metadata, and a handle
 for lookup does not by itself confer the unique authority to release.
@@ -118,6 +256,8 @@ stale lookup assertion after reuse. Omitting the ownership check must fail
 the non-owner release assertion.
 
 ### S1-REGION: Region epoch invalidation on bulk release
+
+Dependencies: S1-HANDLE for member identity and release, S3-BORROW for absence of active member borrows, and an epoch registry with region ownership and live membership.
 
 Premise: Each member and each externally retained handle into a region
 incarnation is associated with its stable region identity and captured
@@ -157,7 +297,62 @@ stale lookup assertion in the matching-slot-and-generation case.
 
 ## S3 safe-module checker
 
+### S3-BORROW: Lifetime-bounded shared and mutable access
+
+Dependencies: Core object and owner identity, S1-SLICE range validation where indexing is used, S1-HANDLE incarnation validation where handles are used, and a trusted ledger of object generations, byte ranges, modes, and lifetime endpoints.
+
+Premise: A borrow names a checked byte range in a live object and is
+authorized by its unique owner. Its extent in execution is contained
+within that owner's live lifetime. A ledger entry identifies the borrow,
+the object incarnation, the range, and whether access is shared or mutable.
+Copies of a shared reference retain the same authority and endpoint;
+mutable authority cannot be duplicated. Transferring a reference is not
+a move of the owner of the referenced storage.
+
+State transition: Before registering a shared borrow, reject any active
+mutable borrow overlapping its range. Before registering a mutable borrow,
+reject any active shared or mutable borrow overlapping its range. For this
+test, two ranges overlap only on the same object incarnation and when
+their checked half-open byte intervals intersect. A successful step records
+the authority and its endpoint. Each use requires live borrow authority and
+the appropriate mode. Check that any return or stored reference cannot
+survive that endpoint unless it is revoked before later use. The same
+exclusion applies to owner accesses: a
+shared lease excludes overlapping owner writes, and a mutable lease
+excludes overlapping owner reads and writes. Ending a borrow revokes its
+authority, including all aliases to it. An owner move or release, including
+bulk release, is forbidden while any borrow of the owner is active,
+regardless of range. Refuse a provable violation; otherwise guard before
+registering the borrow or performing the conflicting operation.
+
+Preserved invariant: Each range admits either shared readers or one
+mutable authority, never both for overlapping bytes. A borrow never
+survives the owner or object incarnation it was issued against. The
+owner token remains in place while borrowed, and revocation prevents stale
+aliases from extending its lifetime.
+
+Exclusions: This rule does not define reborrowing, untracked raw aliases,
+foreign code that bypasses metadata, or concurrent acquisition and
+reclamation. Liveness and byte-range validity are separate from
+initialization and type representation checks.
+
+Red-first test: Reject an overlapping shared/mutable pair in both
+acquisition orders and two overlapping mutable borrows. Exercise
+runtime-dependent overlap and require a trap on the overlapping input
+before granting the second authority. Refuse moving or releasing an owner
+with a live borrow, and using a saved reference after the borrow ends.
+
+Valid control: Allow two shared borrows of the same range and simultaneous
+mutable borrows of disjoint ranges. Check the values read or written,
+then end all borrows and move or release the owner exactly once.
+
+Mutation result: Not run. Removing the shared/mutable overlap check,
+omitting the live-borrow guard on an owner operation, or accepting a revoked
+token must fail the corresponding rejection assertion.
+
 ### S3-MOVE: Single-owner transfer
+
+Dependencies: S3-BORROW for the live-borrow guard, plus owner-place and alias tracking, unique token identity, and control-flow join facts. Implement MOVE and BORROW together.
 
 Premise: At an L2 move between distinct owner places, the source holds the
 live owner, the destination is vacant, and no outstanding borrow is
@@ -193,6 +388,8 @@ when only one incoming edge owns it must fail the conditional test.
 
 ### S3-INIT: Definite initialization before a read
 
+Dependencies: Core load/store semantics; verified object incarnation, byte ranges and initialization state, plus control-flow predecessors and entry facts. Use S1-SLICE or S1-HANDLE where the access is derived from either.
+
 Premise: The L2 checker knows the byte range read, or can check that range
 against runtime initialization metadata. The proof tracks only writes
 known to cover the range for the same object incarnation. Entry facts come
@@ -226,6 +423,8 @@ union must fail the unstored-path trap assertion.
 
 ### S3-NULL: Non-null proof before dereference
 
+Dependencies: Validated `cx_opt` representation, value identity, control-flow edge refinements, and clobber or alias facts. Liveness, range and permission are separate access obligations.
+
 Premise: A `cx_opt` represents absence or a present, non-null reference.
 A null or presence test refines only the tested value on the corresponding
 control-flow edge. A reassignment or possible clobber kills facts about
@@ -257,6 +456,8 @@ must fail the refusal test. Bypassing the runtime guard must fail the
 absent-path trap assertion.
 
 ### S3-SWITCH: Exhaustive enum dispatch
+
+Dependencies: Core dispatch and control-flow semantics; promoted controlling type, closed-domain proof or guard, and converted case values. No owner-stage lemma.
 
 Premise: Analyze the domain of the promoted controlling value at the
 dispatch. A finite closed domain must be proven or validated before it
@@ -290,6 +491,8 @@ fail the missing-member refusal test. Trusting the enum tag instead of
 the guarded domain must fail the out-of-domain test.
 
 ### S3-CLEANUP: Deterministic owner release on scope exit
+
+Dependencies: S3-MOVE for transfer and moved-place facts, S3-BORROW for release authority, S1-HANDLE or S1-REGION for the corresponding release operation, and a complete scope-exit graph with validated cleanup effects.
 
 Premise: An owner type bound to `#pragma cx cleanup(fn)` has a cleanup
 contract: `fn` consumes one live owner, completes normally, and obeys its
