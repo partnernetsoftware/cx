@@ -83,3 +83,4 @@
   - `windows-arm64 only` (0): none (`p12_fmt_zu.c` on `win/arm64` is pure LP64 `sizeof(long)==8` vs MinGW LLP64 `4`).
   - `arm64 (all OS)` (6, reproduced identically on `lnx/arm64` under `qemu-aarch64-static`): `pF_decimal_exact.c`, `pF_printf_many_args.c`, `p07_stackargs_int.c`, `pC_char_array_load.c`, `pC_string_field.c`, `pSwitch_default_order.c`.
 - ARM64 (all OS) silent wrong-value diff on `pT_u32_arithmetic.c` (C99 usual arithmetic conversion `uint32_t` op `signed long` -> unsigned prints unmasked 64-bit values; x86_64 unaffected); fixed in v0.5.102.
+- macOS x86_64 (`osx/x86_64`) built-in `opendir()`/`readdir()` emitted Linux `O_DIRECTORY=0x10000` and Linux dirent offsets instead of Darwin INODE64 `getdirentries64` (`osx/arm64` unaffected); fixed in v0.5.102.
