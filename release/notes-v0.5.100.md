@@ -71,3 +71,4 @@
 | `windows-arm64` `0xC0000005` / LLP64 `long` truncation (v0.5.98, v0.5.99) | **Fixed in v0.5.100** (`#131` + `#135` unified LP64; verified on native CI run `48655267704`) |
 | Linux x86_64 allocator single-threaded (v0.5.98, v0.5.99) | **Still open** (listed above) |
 | `macos-arm64` native conform baseline rows (v0.5.98, v0.5.99) | **Still open** (conform baseline missing, LP64 probe not reached; observe hook `#93` active) |
+- x86_64 prefix/postfix `++`/`--` on `float`/`double` variables falls through to integer add/sub (e.g. `r19_double_update.c` prints `5 15` vs `cc` `6 15`); fixed in v0.5.103 (`#278`).

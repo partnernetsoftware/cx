@@ -1,0 +1,90 @@
+# AGENTS.md — rules for every agent working in this repository
+
+Read this file and `prd.md` before any work. Each rule exists because it was broken before.
+When a rule says "checked by", that check must stay green; if the check does not exist yet,
+building it is part of the next version. A rule without a check is a defect in this file.
+
+Owner language: replies to the owner in Chinese; commit messages, release notes, README and this
+file in English. No emoji, no circled numbers, arrows written as `->`.
+
+## 1. Where you may work (hard rule)
+
+- Only two places: the shared checkout `~/repos/cx` (branch `main`) and the version worktree
+  `~/repos/cx/.claude/worktrees/vX.Y.Z` on branch `vX.Y.Z`.
+- Never `git clone` or `git init` a cx copy anywhere else (`/tmp`, `~/.cache`, `~/work`, ...).
+  Never create per-task branches or worktrees (`tmp-*`, `track-*`, `cx-v102-arm64-*`, ...).
+  Several agents share one version worktree; split work by file paths; the integrator lands
+  same-file changes one at a time. Read-only snapshots: `git archive REV | tar -x -C "$(mktemp -d)"`.
+- Do not start the next version early in a scratch copy. Open `.claude/worktrees/vX.Y.Z` when the
+  branch is created.
+- `main` receives only version merges at release and release-note fixes under `release/`.
+- On the shared checkout never use `git stash`, `git reset`, `git clean`, `git checkout -- PATH`
+  on paths you did not change.
+- Checked by: `tools/check-workspace.cx` (to build): `git worktree list` has only `main` and
+  `.claude/worktrees/v*`; zero cx git repositories under `/tmp` and `~/.cache`; run in every
+  orchestrator patrol.
+
+## 2. Libraries live in cx-pkgs, never in cx (hard rule)
+
+- `std/` (compiled into `cx.com`) and `pkgs/` (extensions) are owned by
+  `partnernetsoftware/cx-pkgs`. A library change is a cx-pkgs commit first, with its own test,
+  pushed and green there; cx then moves its single pin to that cx-pkgs commit.
+- cx keeps no copy of library sources. "Compatibility edits" or "local overlays" are forbidden.
+  Local builds read `~/repos/cx-pkgs` (or `$CX_PKGS`) and refuse when its HEAD differs from the pin;
+  CI checks out cx-pkgs at the pin. (Migration: `vendor/` is being removed; until it is gone any
+  commit touching `vendor/` is rejected.)
+- Checked by: the pin check in the build tools and the CI cx-pkgs checkout step.
+
+## 3. Tests are the product's quality; do not bend them
+
+- Never delete or weaken an assertion, never remove a time limit, never edit a test so that the
+  compiler passes. A failing test is a compiler bug until proven otherwise.
+- Every new regression test is red on the unfixed compiler first, then green.
+- Skips and refusals live in tables (`tests/win-skip-baseline.tsv`,
+  `tests/syntax-refuse-baseline.tsv`, `tests/oracle-refuse-baseline.tsv`,
+  `tests/oracle-diff-baseline.tsv`). The actual set equals the table one-to-one; tables only
+  shrink unless the commit message gives the reason.
+- Report counts with denominators. "All pass" requires ran == expected (parity line).
+- Undefined or unspecified C behaviour is not a target; do not imitate GCC on UB.
+- Untested is never PASS. arm64 and per-OS evidence comes from native CI only; QEMU is debugging
+  evidence. A changed candidate is re-verified; evidence never carries over to a new commit.
+
+## 4. A wrong value is pushed outward in the same round
+
+For every silent wrong value or crash, the same round also:
+1. measures the public releases and adds an English Known issue to every hit release;
+2. checks real users (agy2 `bbt-zgrid` and everything it links, the moltbaby corpus);
+3. adds the whole family of the construct to the syntax-matrix or oracle generator;
+4. checks the other targets and OSes (x86_64/arm64 x Linux/macOS/Windows).
+
+## 5. Gates
+
+- Before every push to `vX.Y.Z`: `tools/prepush-gates.cx` over `facts/prepush-gates.tsv` (the same
+  table CI uses): self-host g2==g3, C-bootstrap with host cc, 6-target cross gen, diff oracle,
+  syntax matrix, TCC oracle, real corpus, moltbaby compile sweep, conform, std pin, ratchets,
+  tool caps. One command window is 90 s; split or parallelise, never raise the limit.
+- Release: freeze commit on the version branch; native 6-cell CI green on that exact commit
+  (blocking cells as listed in the workflow); independent verifier sign-off; English notes with a
+  fixed-in table and a generated platform section; tag only `vX.Y.Z`; promote; re-download and
+  verify the public asset; switch the local `cx`, keeping the previous version for rollback.
+
+## 6. Code rules
+
+- Scripts and tools are `.cx` under `tools/`, each with a `check-*.cx` and a row in the gate
+  table. No new shell, Python or JS tools. Gate scripts never live only in `~/.cache`.
+- Product code (`src/`, `cli/`) does not call libc directly and adds no new platform `#if`;
+  platform differences go into emitter tables.
+- Data model is LP64 on all six targets, Windows included.
+- Fixed caps in tools have an over-cap refusal and at least 2x headroom (`tools/check-tool-caps.cx`).
+
+## 7. Roles
+
+- Owner: sets goals; is not asked to decide routine matters.
+- Direction (cc): designs in `plans/`, rulings on rule questions, deviation patrol every 15 min.
+  No product-surface change starts without a design document.
+- Orchestrator (agy-pm): splits designs into tasks with five-part briefs (goal, write paths,
+  acceptance command with expected values, deadline, forbidden actions); keeps everyone busy;
+  verifies every report by command before forwarding; runs `tools/check-workspace.cx` each patrol.
+- Verifier (agy0 or as assigned): independent sign-off on every wave and release.
+- Integrator (agy1): the only one who pushes to the version branch.
+- Messages to the owner or cc only for rulings, release requests, P0 and hourly summaries.

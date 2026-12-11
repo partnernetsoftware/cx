@@ -1,0 +1,525 @@
+/* Linux x86_64 release gate; run from the repository root with pinned inputs:
+ * cx -run tools/prepush-gates.cx -- [--mode=full] ABS_BOOTSTRAP ABS_PREVIOUS ABS_CX_PKGS ABS_MOLTBABY ABS_BBT
+ * cx -run tools/prepush-gates.cx -- --mode=ci ABS_BOOTSTRAP ABS_CX_PKGS
+ * In the table, @host SOURCE... => ARGS... builds a .cx check with host cc.
+ * CC is an optional executable name, not a shell command. Gate stderr/stdout go to private logs.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <errno.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MAX_PATH 4096
+#define MAX_ARGV 64
+#define EXPECTED_GATES 16
+#define CI_GATES 14
+#define TOTAL_SECONDS 86
+
+typedef struct {
+    char id[64];
+    char receipt[64];
+    char recipe[1024];
+    int seconds;
+    int full_only;
+    int pid;
+} GateRow;
+
+static GateRow rows[EXPECTED_GATES];
+static long long deadline;
+static long long now(void);
+
+static char scratch[MAX_PATH];
+static char g1[MAX_PATH], g2[MAX_PATH], g3[MAX_PATH], cboot[MAX_PATH], trial[MAX_PATH];
+static char sources[48][256];
+static int source_count;
+static const char *bootstrap, *previous, *packages, *molt, *bbt, *host_cc;
+static int ci_mode;
+static int corpus_total, corpus_failed;
+static long long corpus_deadline;
+static char corpus_log[MAX_PATH];
+
+static int path_join(char *out, const char *a, const char *b) {
+    int n = snprintf(out, MAX_PATH, "%s/%s", a, b);
+    return n > 0 && n < MAX_PATH;
+}
+
+static int run(const char *cwd, const char *log, int seconds, char **cmd) {
+    long long tick = now();
+    if (tick < 0 || tick >= deadline) return 124;
+    if (seconds > deadline - tick) seconds = (int)(deadline - tick);
+    char time_arg[16];
+    snprintf(time_arg, sizeof time_arg, "%ds", seconds);
+    char *av[MAX_ARGV + 5];
+    av[0] = "timeout"; av[1] = "--kill-after=1s"; av[2] = time_arg;
+    int i = 0;
+    while (cmd[i] && i < MAX_ARGV) { av[i + 3] = cmd[i]; i++; }
+    if (cmd[i]) return 2;
+    av[i + 3] = 0;
+    int pid = fork();
+    if (pid == 0) {
+        int fd = open(log, O_WRONLY | O_CREAT | O_APPEND, 0600);
+        if (fd < 0 || dup2(fd, 1) < 0 || dup2(fd, 2) < 0) _exit(125);
+        if (fd > 2) close(fd);
+        if (cwd && chdir(cwd) != 0) _exit(125);
+        execvp(av[0], av);
+        _exit(127);
+    }
+    if (pid < 0) return 125;
+    int status = 0;
+    int got;
+    do { got = waitpid(pid, &status, 0); } while (got < 0 && errno == EINTR);
+    if (got != pid) return 125;
+    if (status & 127) return 128 + (status & 127);
+    return (status >> 8) & 255;
+}
+
+static int load_sources(void) {
+    FILE *f = fopen("src/selfhost-sources.txt", "r");
+    if (!f) return 0;
+    char line[256];
+    while (fgets(line, sizeof line, f)) {
+        size_t n = strlen(line);
+        if (!n || line[n - 1] != '\n') { fclose(f); return 0; }
+        line[--n] = 0;
+        if (n && line[n - 1] == '\r') line[--n] = 0;
+        if (!n) continue;
+        if (source_count == 48 || strncmp(line, "src/", 4) || access(line, R_OK) != 0) { fclose(f); return 0; }
+        strcpy(sources[source_count], line);
+        source_count++;
+    }
+    int ok = !ferror(f) && source_count > 0;
+    fclose(f);
+    return ok;
+}
+
+static int build(const char *compiler, const char *out, const char *log, int sec, int host) {
+    char *av[MAX_ARGV];
+    int n = 0;
+    av[n++] = (char *)compiler;
+    if (host) {
+        av[n++] = "-std=gnu99"; av[n++] = "-Werror=implicit-function-declaration";
+        av[n++] = "-include"; av[n++] = "include/cx.h"; av[n++] = "-O2";
+        av[n++] = "-x"; av[n++] = "c";
+    } else { av[n++] = "-b"; av[n++] = "lnx/x86_64"; }
+    for (int i = 0; i < source_count; i++) av[n++] = sources[i];
+    av[n++] = "-o"; av[n++] = (char *)out; av[n] = 0;
+    return run(0, log, sec, av);
+}
+
+static const char *expand(const char *s) {
+    if (s[0] != '@') return s;
+    if (!strcmp(s, "@host")) return s;
+    if (!strcmp(s, "@bootstrap")) return bootstrap;
+    if (!strcmp(s, "@previous")) return previous;
+    if (!strcmp(s, "@packages")) return packages;
+    if (!strcmp(s, "@molt")) return molt;
+    if (!strcmp(s, "@bbt")) return bbt;
+    if (!strcmp(s, "@g1")) return g1;
+    if (!strcmp(s, "@g2")) return g2;
+    if (!strcmp(s, "@g3")) return g3;
+    return 0;
+}
+
+static long long now(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return -1;
+    return ts.tv_sec;
+}
+
+static int cx_file(const char *s) {
+    size_t n = strlen(s);
+    return n > 3 && !strcmp(s + n - 3, ".cx");
+}
+
+static int compile_dir(const char *dir, int recursive) {
+    DIR *dp = opendir(dir);
+    if (!dp) return 0;
+    int ok = 1;
+    struct dirent *ent;
+    while ((ent = readdir(dp))) {
+        if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) continue;
+        if (!recursive && !cx_file(ent->d_name)) continue;
+        char file[MAX_PATH];
+        struct stat st;
+        if (!path_join(file, dir, ent->d_name) || lstat(file, &st) != 0) { ok = 0; break; }
+        if ((st.st_mode & 0170000) == 0040000) {
+            if (recursive && !compile_dir(file, 1)) { ok = 0; break; }
+        } else if ((st.st_mode & 0170000) == 0100000 && cx_file(ent->d_name)) {
+            long long tick = now();
+            if (tick < 0 || tick >= corpus_deadline) { ok = 0; break; }
+            int left = (int)(corpus_deadline - tick);
+            corpus_total++;
+            char *av[] = {g3, file, "-o", trial, 0};
+            if (run(dir, corpus_log, left < 10 ? left : 10, av)) {
+                corpus_failed++;
+                fprintf(stderr, "MB_FAIL: %s\n", file);
+            }
+        }
+    }
+    closedir(dp);
+    return ok;
+}
+
+static int starts(const char *s, const char *prefix) {
+    return strncmp(s, prefix, strlen(prefix)) == 0;
+}
+
+static int check_log(const char *log, const char *receipt, int rc) {
+    if (!strcmp(receipt, "-")) return rc == 0;
+    int tcc = !strcmp(receipt, "TCC_ORACLE_PARITY");
+    if (rc != (tcc ? 1 : 0)) return 0;
+    FILE *f = fopen(log, "r");
+    if (!f) return 0;
+    char line[2048];
+    int records = 0, tally = 0, diffs = 0, known = 0;
+    while (fgets(line, sizeof line, f)) {
+        int a, b, c;
+        if (starts(line, "RUNTIME_DIFF ")) {
+            diffs++;
+            if (starts(line, "RUNTIME_DIFF 137_funcall_struct_args.c cc_rc=26 cx_rc=0 cc_bytes=26 cx_bytes=26")) known++;
+        }
+        if (!strcmp(receipt, "DIFF_ORACLE_PARITY")) {
+            if (sscanf(line, "DIFF_ORACLE_PARITY accounted=%d dir_files=%d skipped=%d", &a, &b, &c) == 3 && a > 0 && a == b && c == 0) records++;
+            if (starts(line, "DIFF_ORACLE ") && strstr(line, "diff=0 refused=0 xfail=0 xpass=0 expired=0 stale=0 ref_error=0 skipped=0")) tally++;
+        } else if (!strcmp(receipt, "SYNTAX_MATRIX_PARITY")) {
+            if (sscanf(line, "SYNTAX_MATRIX_PARITY accounted=%d registered=%d skipped=%d", &a, &b, &c) == 3 && a > 0 && a == b && c == 0) records++;
+            if (starts(line, "SYNTAX_MATRIX ") && strstr(line, "refuse=0 runtime_diff=0 crash=0 ref_error=0 skipped=0")) tally++;
+        } else if (tcc) {
+            if (sscanf(line, "TCC_ORACLE_PARITY accounted=%d dir_files=%d", &a, &b) == 2 && a == 137 && a == b) records++;
+            if (starts(line, "TCC_ORACLE ") && strstr(line, " runtime_diff=1 ")) tally++;
+        } else if (!strcmp(receipt, "REAL_CORPUS_PARITY")) {
+            if (starts(line, "REAL_CORPUS_PARITY accounted=28 expected=28 ran=28\n")) records++;
+            if (starts(line, "REAL_CORPUS pass=28 fail=0 xfail=0 xpass=0 missing=0 expected=28 ran=28\n")) tally++;
+        } else if (!strcmp(receipt, "CROSS_GEN_6TARGET")) {
+            if (starts(line, "CROSS_GEN_6TARGET total=6 same=6 diff_or_compile_fail=0 refused=0 cleanup_failed=0 deadline_or_clock_failed=0 ")) records++;
+        } else if (starts(line, receipt) && starts(line + strlen(receipt), " PASS")) records++;
+    }
+    int ok = !ferror(f) && records == 1;
+    fclose(f);
+    if (strstr(receipt, "_PARITY") && strcmp(receipt, "LIBC_PARITY") && tally != 1) return 0;
+    return ok && (!tcc || (diffs == 1 && known == 1));
+}
+
+static int check_version(const char *log) {
+    FILE *f = fopen("VERSION", "r");
+    if (!f) return 0;
+    char ver[64], expected[128], actual[128];
+    int ok = fgets(ver, sizeof ver, f) != 0;
+    fclose(f);
+    if (!ok) return 0;
+    size_t n = strlen(ver);
+    while (n && (ver[n - 1] == '\n' || ver[n - 1] == '\r')) ver[--n] = 0;
+    snprintf(expected, sizeof expected, "cx %s (logic, 6 emit targets, APE)\n", ver);
+    f = fopen(log, "r");
+    if (!f) return 0;
+    ok = fgets(actual, sizeof actual, f) && !strcmp(actual, expected) && fgetc(f) == EOF;
+    fclose(f);
+    return ok;
+}
+
+static int candidate_version(const char *bin, const char *name) {
+    char log[MAX_PATH];
+    char *av[] = {(char *)bin, "--version", 0};
+    return path_join(log, scratch, name) && run(0, log, 5, av) == 0 && check_version(log);
+}
+
+static int candidate_digest(char *digest, const char *bin, const char *name) {
+    char log[MAX_PATH], line[1024];
+    char *av[] = {"sha256sum", (char *)bin, 0};
+    if (!path_join(log, scratch, name) || run(0, log, 5, av)) return 0;
+    FILE *f = fopen(log, "r");
+    if (!f) return 0;
+    int ok = fgets(line, sizeof line, f) && strlen(line) > 64 && line[64] == ' ';
+    fclose(f);
+    if (!ok) return 0;
+    for (int i = 0; i < 64; i++) {
+        char ch = line[i];
+        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) return 0;
+        digest[i] = ch;
+    }
+    digest[64] = 0;
+    return 1;
+}
+static const char *fixed_pair = "g2==g3";
+
+static int gate(char *recipe, const char *receipt, const char *log, int sec) {
+    if (!strcmp(recipe, "@selfhost")) {
+        char *cmpv[] = {"cmp", "-s", g2, g3, 0};
+        if (build(bootstrap, g1, log, sec, 0) || build(g1, g2, log, sec, 0) ||
+            build(g2, g3, log, sec, 0)) return 0;
+        int rc = run(0, log, sec, cmpv);
+        if (rc != 1 || !ci_mode) return rc == 0;
+        char g4[MAX_PATH];
+        if (!path_join(g4, scratch, "g4") || build(g3, g4, log, sec, 0)) return 0;
+        cmpv[2] = g3; cmpv[3] = g4;
+        fixed_pair = "g3==g4";
+        return run(0, log, sec, cmpv) == 0;
+    }
+    if (!strcmp(recipe, "@c-bootstrap")) {
+        char *v[] = {cboot, "--version", 0};
+        char verlog[MAX_PATH];
+        return path_join(verlog, scratch, "c-bootstrap.version") && build(host_cc, cboot, log, sec, 1) == 0 &&
+            run(0, verlog, 5, v) == 0 && check_version(verlog);
+    }
+    if (!strcmp(recipe, "@moltbaby")) {
+        char bin[MAX_PATH], skills[MAX_PATH];
+        if (!path_join(bin, molt, "bin") || !path_join(skills, molt, "skills")) return 0;
+        long long tick = now();
+        if (tick < 0 || strlen(log) >= sizeof corpus_log) return 0;
+        corpus_deadline = tick + sec;
+        strcpy(corpus_log, log);
+        int ok = compile_dir(bin, 0) && compile_dir(skills, 1);
+        printf("GATE12_EXACT: total=%d fail=%d\n", corpus_total, corpus_failed);
+        return ok && corpus_total == 56 && corpus_failed == 0;
+    }
+    char *av[MAX_ARGV];
+    int ac = 0;
+    char *p = recipe;
+    while (*p) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        char *start = p;
+        while (*p && *p != ' ') p++;
+        if (*p) *p++ = 0;
+        const char *arg = expand(start);
+        if (!arg || ac == MAX_ARGV - 1) return 0;
+        av[ac++] = (char *)arg;
+    }
+    if (!ac) return 0;
+    av[ac] = 0;
+    if (!strcmp(av[0], "@host")) {
+        int split = 1;
+        while (split < ac && strcmp(av[split], "=>")) split++;
+        if (split == 1 || split == ac || split > MAX_ARGV - 12) return 0;
+        char *ccv[MAX_ARGV];
+        int n = 0;
+        ccv[n++] = (char *)host_cc; ccv[n++] = "-std=gnu99";
+        ccv[n++] = "-Werror=implicit-function-declaration";
+        ccv[n++] = "-include"; ccv[n++] = "include/cx.h";
+        ccv[n++] = "-O1"; ccv[n++] = "-x"; ccv[n++] = "c";
+        for (int i = 1; i < split; i++) ccv[n++] = av[i];
+        ccv[n++] = "-o"; ccv[n++] = trial; ccv[n] = 0;
+        if (run(0, log, 12, ccv) != 0) return 0;
+        av[split] = trial;
+        return check_log(log, receipt, run(0, log, sec, av + split));
+    }
+    return check_log(log, receipt, run(0, log, sec, av));
+}
+
+static int gate_paths(const char *id, char *dir, char *log, char *report) {
+    return path_join(dir, scratch, id) && path_join(log, dir, "gate.log") &&
+        path_join(report, dir, "worker.out");
+}
+
+static void show_log_tail(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return; }
+    long end = ftell(f), pos = end;
+    int lines = 0;
+    char buf[1024];
+    while (pos > 0 && lines < 20) {
+        size_t n = pos > (long)sizeof buf ? sizeof buf : (size_t)pos;
+        pos -= n;
+        if (fseek(f, pos, SEEK_SET) != 0 || fread(buf, 1, n, f) != n) {
+            fclose(f); return;
+        }
+        while (n > 0) {
+            n--;
+            if (buf[n] == '\n' && pos + (long)n != end - 1 && ++lines == 20) {
+                pos += (long)n + 1;
+                break;
+            }
+        }
+    }
+    if (pos >= 0 && end > pos && fseek(f, pos, SEEK_SET) == 0) {
+        fprintf(stderr, "PREPUSH_LOG_TAIL %s\n", path);
+        while (pos < end) {
+            long left = end - pos;
+            size_t n = fread(buf, 1, left > (long)sizeof buf ? sizeof buf : (size_t)left, f);
+            if (!n || fwrite(buf, 1, n, stderr) != n) break;
+            pos += (long)n;
+        }
+        fflush(stderr);
+    }
+    fclose(f);
+}
+
+static int run_gates(void) {
+    char cpus[MAX_PATH];
+    char *nproc[] = {"nproc", 0};
+    if (!path_join(cpus, scratch, "nproc") || run(0, cpus, 5, nproc) != 0) return 0;
+    FILE *nf = fopen(cpus, "r");
+    char line[64];
+    if (!nf) return 0;
+    int slots = fgets(line, sizeof line, nf) ? atoi(line) : 0;
+    fclose(nf);
+    if (slots < 1) return 0;
+    int workers = (ci_mode ? CI_GATES : EXPECTED_GATES) - 1;
+    if (slots > workers) slots = workers;
+
+    int running = 0, done = 0, failed = 0;
+    while (done < workers) {
+        while (!failed && running < slots) {
+            int next = 0;
+            for (int i = 1; i < EXPECTED_GATES; i++)
+                if ((!ci_mode || !rows[i].full_only) && !rows[i].pid &&
+                    (!next || rows[i].seconds > rows[next].seconds)) next = i;
+            if (!next) break;
+            char dir[MAX_PATH], log[MAX_PATH], report[MAX_PATH];
+            if (!gate_paths(rows[next].id, dir, log, report) || mkdir(dir, 0700) != 0) { failed = 1; break; }
+            fflush(stdout);
+            fflush(stderr);
+            int pid = fork();
+            if (pid == 0) {
+                int fd = open(report, O_WRONLY | O_CREAT | O_EXCL, 0600);
+                if (fd < 0 || dup2(fd, 1) < 0 || dup2(fd, 2) < 0) _exit(125);
+                if (fd > 2) close(fd);
+                if (!path_join(trial, dir, "tool.bin")) _exit(125);
+                int ok = gate(rows[next].recipe, rows[next].receipt, log, rows[next].seconds);
+                fflush(stdout);
+                fflush(stderr);
+                _exit(ok ? 0 : 1);
+            }
+            if (pid < 0) { failed = 1; break; }
+            rows[next].pid = pid;
+            running++;
+        }
+        if (!running) break;
+        int status = 0, pid;
+        do { pid = waitpid(-1, &status, 0); } while (pid < 0 && errno == EINTR);
+        if (pid < 0) return 0;
+        int i = 1;
+        while (i < EXPECTED_GATES && rows[i].pid != pid) i++;
+        if (i == EXPECTED_GATES) return 0;
+        rows[i].pid = -1;
+        running--; done++;
+        char dir[MAX_PATH], log[MAX_PATH], report[MAX_PATH];
+        if (!gate_paths(rows[i].id, dir, log, report)) return 0;
+        FILE *f = fopen(report, "r");
+        int ok = status == 0 && f != 0;
+        if (f) {
+            char buf[1024];
+            while (fgets(buf, sizeof buf, f)) fputs(buf, stdout);
+            fclose(f);
+        }
+        printf("PREPUSH_GATE id=%s status=%s log=%s\n", rows[i].id, ok ? "PASS" : "FAIL", log);
+        fflush(stdout);
+        if (!ok) { show_log_tail(log); failed = 1; }
+    }
+    return !failed && done == workers;
+}
+
+int main(int argc, char **argv) {
+    int first = 1;
+    if (argc > 1 && !strcmp(argv[1], "--mode=ci")) { ci_mode = 1; first++; }
+    else if (argc > 1 && !strcmp(argv[1], "--mode=full")) first++;
+    if (argc - first != (ci_mode ? 2 : 5)) {
+        fprintf(stderr, "usage: prepush-gates [--mode=full] BOOT PREVIOUS PKGS MOLTBABY BBT | --mode=ci BOOT PKGS (absolute paths)\n");
+        return 2;
+    }
+    /* The legacy real-corpus runner interpolates these paths in single quotes. */
+    for (int i = first; i < argc; i++) {
+        if (argv[i][0] != '/' || strchr(argv[i], '\'')) {
+            fprintf(stderr, "REFUSE prepush expected absolute path without single quotes: %s\n", argv[i]);
+            return 2;
+        }
+    }
+    long long start = now();
+    if (start < 0) return 2;
+    deadline = start + TOTAL_SECONDS;
+    bootstrap = argv[first];
+    if (ci_mode) packages = argv[first + 1];
+    else {
+        previous = argv[first + 1]; packages = argv[first + 2];
+        molt = argv[first + 3]; bbt = argv[first + 4];
+    }
+    host_cc = getenv("CC"); if (!host_cc || !*host_cc) host_cc = "cc";
+    const char *tmp = getenv("TMPDIR"); if (!tmp || !*tmp) tmp = "/tmp";
+    if (tmp[0] != '/' || strchr(tmp, '\'') || !load_sources() || !path_join(scratch, tmp, "cx-prepush.XXXXXX") || !mkdtemp(scratch) ||
+        !path_join(g1, scratch, "g1") || !path_join(g2, scratch, "g2") || !path_join(g3, scratch, "g3") ||
+        !path_join(cboot, scratch, "cboot")) {
+        fprintf(stderr, "REFUSE prepush sources or scratch directory\n");
+        return 2;
+    }
+    FILE *f = fopen("facts/prepush-gates.tsv", "r");
+    if (!f) { fprintf(stderr, "REFUSE prepush gate table\n"); return 2; }
+    char line[1024];
+    if (!fgets(line, sizeof line, f) || strcmp(line, "id\tscope\tseconds\treceipt\targv\n")) {
+        fclose(f); fprintf(stderr, "REFUSE prepush gate table header\n"); return 2;
+    }
+    int seen = 0, ci_rows = 0;
+    while (fgets(line, sizeof line, f)) {
+        size_t n = strlen(line);
+        if (!n || line[n - 1] != '\n' || seen >= EXPECTED_GATES) break;
+        line[n - 1] = 0;
+        char *id = line;
+        char *scope = strchr(id, '\t');
+        if (!scope) break;
+        *scope++ = 0;
+        char *seconds = strchr(scope, '\t');
+        if (!seconds) break;
+        *seconds++ = 0;
+        int full_only = !strcmp(scope, "full");
+        if (!full_only && strcmp(scope, "ci")) break;
+        char *receipt = strchr(seconds, '\t');
+        if (!receipt) break;
+        *receipt++ = 0;
+        char *recipe = strchr(receipt, '\t');
+        if (!recipe) break;
+        *recipe++ = 0;
+        if (!*id || strlen(id) >= 64 || !*seconds || strlen(seconds) > 2 ||
+            !*receipt || !*recipe || strchr(recipe, '\t')) break;
+        const char *p = id;
+        while ((*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') || *p == '-') p++;
+        if (*p) break;
+        p = seconds;
+        while (*p >= '0' && *p <= '9') p++;
+        if (*p) break;
+        int sec = atoi(seconds);
+        if (sec <= 0 || sec > 85) break;
+        int duplicate = 0;
+        for (int i = 0; i < seen; i++) if (!strcmp(rows[i].id, id)) duplicate = 1;
+        if (duplicate || strlen(receipt) >= sizeof rows[seen].receipt) break;
+        strcpy(rows[seen].id, id);
+        strcpy(rows[seen].receipt, receipt);
+        strcpy(rows[seen].recipe, recipe);
+        rows[seen].seconds = sec;
+        rows[seen].full_only = full_only;
+        if (!full_only) ci_rows++;
+        seen++;
+    }
+    int ok = feof(f) && !ferror(f) && seen == EXPECTED_GATES && ci_rows == CI_GATES &&
+        !rows[0].full_only && !strcmp(rows[0].id, "selfhost") && !strcmp(rows[0].recipe, "@selfhost");
+    fclose(f);
+    if (!ok) { fprintf(stderr, "REFUSE prepush gate table rows=%d expected=%d first=selfhost\n", seen, EXPECTED_GATES); return 2; }
+    char selflog[MAX_PATH];
+    if (!path_join(selflog, scratch, "selfhost")) return 2;
+    ok = gate(rows[0].recipe, rows[0].receipt, selflog, rows[0].seconds);
+    char seed_digest[65], fixed_digest[65], after[65];
+    if (ok) ok = candidate_digest(fixed_digest, g3, "g3.before");
+    if (ok && ci_mode)
+        ok = candidate_version(g1, "g1.version") && candidate_version(g3, "g3.version") &&
+            candidate_digest(seed_digest, g1, "g1.before");
+    printf("PREPUSH_GATE id=selfhost status=%s log=%s\n", ok ? "PASS" : "FAIL", selflog);
+    fflush(stdout);
+    if (!ok) show_log_tail(selflog);
+    if (!ok || !run_gates()) return 1;
+    if (!candidate_digest(after, g3, "g3.after") || strcmp(after, fixed_digest) ||
+        (ci_mode && (!candidate_digest(after, g1, "g1.after") || strcmp(after, seed_digest)))) {
+        fprintf(stderr, "REFUSE prepush candidate digest changed or unavailable\n");
+        return 1;
+    }
+    if (ci_mode) {
+        printf("PREPUSH_CI_IDENTITY fixed_point=%s g1=%s g1_sha256=%s g3=%s g3_sha256=%s\n",
+            fixed_pair, g1, seed_digest, g3, fixed_digest);
+        printf("ALL_%d_CI_GATES_HARD_PASS g3_sha256=%s\n", CI_GATES, fixed_digest);
+    } else printf("ALL_%d_GATES_HARD_PASS g3_sha256=%s\n", EXPECTED_GATES, fixed_digest);
+    return 0;
+}

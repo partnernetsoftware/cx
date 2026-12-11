@@ -1,0 +1,248 @@
+/* tools/check-workspace.cx -- Enforce workspace hygiene (worktrees + no /tmp or ~/.cache cx .git dirs). */
+#include <dirent.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int starts_with(const char *s, const char *p) {
+    size_t n = strlen(p);
+    return strncmp(s, p, n) == 0;
+}
+
+static void strip_trailing_slash(char *s) {
+    size_t n = strlen(s);
+    while (n > 1 && s[n - 1] == '/') {
+        s[n - 1] = 0;
+        n--;
+    }
+}
+
+static int is_cx_name(const char *name) {
+    return starts_with(name, "cx-") || starts_with(name, "v05");
+}
+
+static int path_exists(const char *p) {
+    struct stat st;
+    return lstat(p, &st) == 0;
+}
+
+static void scan_dir(const char *dir, int depth, int under_cx, const char *label, long *hits) {
+    if (depth > 3) return;
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != 0) {
+        const char *name = de->d_name;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+        if (starts_with(name, "bbt-")) continue;
+
+        size_t need = strlen(dir) + 1 + strlen(name) + 1;
+        char *sub = (char *)malloc(need);
+        if (!sub) { closedir(d); return; }
+        snprintf(sub, need, "%s/%s", dir, name);
+
+        struct stat st;
+        if (lstat(sub, &st) != 0) {
+            free(sub);
+            continue;
+        }
+        if (strcmp(name, ".git") == 0) {
+            if (under_cx) {
+                printf("BAD_%s_GIT %s\n", label, sub);
+                (*hits)++;
+            }
+            free(sub);
+            continue;
+        }
+        if (S_ISDIR(st.st_mode) && depth < 3) {
+            int next_cx = under_cx || is_cx_name(name);
+            scan_dir(sub, depth + 1, next_cx, label, hits);
+        }
+        free(sub);
+    }
+    closedir(d);
+}
+
+static int check_worktrees(const char *repo_abs, long *wt_count, long *bad_wt) {
+    int pfd[2];
+    if (pipe(pfd) != 0) {
+        fprintf(stderr, "REFUSE check-workspace pipe failed errno=%d\n", errno);
+        return 2;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        fprintf(stderr, "REFUSE check-workspace fork failed errno=%d\n", errno);
+        return 2;
+    }
+    if (pid == 0) {
+        dup2(pfd[1], 1);
+        close(pfd[0]);
+        close(pfd[1]);
+        char *argv[7];
+        argv[0] = "git";
+        argv[1] = "-C";
+        argv[2] = (char *)repo_abs;
+        argv[3] = "worktree";
+        argv[4] = "list";
+        argv[5] = "--porcelain";
+        argv[6] = 0;
+        execvp("git", argv);
+        _exit(127);
+    }
+    close(pfd[1]);
+
+    size_t prefix_len = strlen(repo_abs) + strlen("/.claude/worktrees/v") + 1;
+    char *wt_prefix = (char *)malloc(prefix_len);
+    if (!wt_prefix) {
+        close(pfd[0]);
+        fprintf(stderr, "REFUSE check-workspace out of memory\n");
+        return 2;
+    }
+    snprintf(wt_prefix, prefix_len, "%s/.claude/worktrees/v", repo_abs);
+
+    size_t cap = 4096, len = 0;
+    char *buf = (char *)malloc(cap);
+    if (!buf) {
+        free(wt_prefix);
+        close(pfd[0]);
+        fprintf(stderr, "REFUSE check-workspace out of memory\n");
+        return 2;
+    }
+    for (;;) {
+        if (len + 1024 > cap) {
+            cap *= 2;
+            char *nb = (char *)realloc(buf, cap);
+            if (!nb) {
+                free(buf);
+                free(wt_prefix);
+                close(pfd[0]);
+                fprintf(stderr, "REFUSE check-workspace out of memory\n");
+                return 2;
+            }
+            buf = nb;
+        }
+        ssize_t r = read(pfd[0], buf + len, cap - len - 1);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        len += (size_t)r;
+    }
+    buf[len] = 0;
+    close(pfd[0]);
+
+    char *p = buf;
+    while (*p) {
+        char *nl = strchr(p, '\n');
+        if (nl) *nl = 0;
+        size_t ln = strlen(p);
+        while (ln > 0 && p[ln - 1] == '\r') p[--ln] = 0;
+        if (starts_with(p, "worktree ")) {
+            char *wt = p + 9;
+            strip_trailing_slash(wt);
+            (*wt_count)++;
+            int ok = (strcmp(wt, repo_abs) == 0) ||
+                     (starts_with(wt, wt_prefix) && strstr(wt, "..") == 0);
+            if (!ok) {
+                printf("BAD_WORKTREE %s\n", wt);
+                (*bad_wt)++;
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    free(buf);
+    free(wt_prefix);
+
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0) {
+        if (errno != EINTR) {
+            fprintf(stderr, "REFUSE check-workspace waitpid failed errno=%d\n", errno);
+            return 2;
+        }
+    }
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+        fprintf(stderr, "REFUSE check-workspace git worktree list failed\n");
+        return 2;
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    const char *repo_arg = ".";
+    const char *tmp_dir = "/tmp";
+    const char *cache_dir = 0;
+    int i;
+    for (i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--repo") == 0 && i + 1 < argc) {
+            repo_arg = argv[++i];
+        } else if (strcmp(argv[i], "--tmp-dir") == 0 && i + 1 < argc) {
+            tmp_dir = argv[++i];
+        } else if (strcmp(argv[i], "--cache-dir") == 0 && i + 1 < argc) {
+            cache_dir = argv[++i];
+        } else {
+            fprintf(stderr, "REFUSE check-workspace unknown argument: %s\n", argv[i]);
+            return 2;
+        }
+    }
+
+    char repo_abs[4096];
+    if (repo_arg[0] == '/') {
+        if (strlen(repo_arg) >= sizeof(repo_abs)) {
+            fprintf(stderr, "REFUSE check-workspace repo path too long\n");
+            return 2;
+        }
+        strcpy(repo_abs, repo_arg);
+    } else {
+        if (!getcwd(repo_abs, sizeof(repo_abs))) {
+            fprintf(stderr, "REFUSE check-workspace getcwd failed\n");
+            return 2;
+        }
+        if (strcmp(repo_arg, ".") != 0) {
+            if (strlen(repo_abs) + 1 + strlen(repo_arg) >= sizeof(repo_abs)) {
+                fprintf(stderr, "REFUSE check-workspace repo path too long\n");
+                return 2;
+            }
+            strcat(repo_abs, "/");
+            strcat(repo_abs, repo_arg);
+        }
+    }
+    strip_trailing_slash(repo_abs);
+
+    char *default_cache = 0;
+    if (!cache_dir) {
+        const char *home = getenv("HOME");
+        if (home && home[0]) {
+            size_t need = strlen(home) + strlen("/.cache") + 1;
+            default_cache = (char *)malloc(need);
+            if (default_cache) {
+                snprintf(default_cache, need, "%s/.cache", home);
+                cache_dir = default_cache;
+            }
+        }
+    }
+
+    long wt_count = 0, bad_wt = 0, tmp_hits = 0, cache_hits = 0;
+    int wrc = check_worktrees(repo_abs, &wt_count, &bad_wt);
+    if (wrc != 0) {
+        free(default_cache);
+        return wrc;
+    }
+
+    if (tmp_dir && tmp_dir[0] && path_exists(tmp_dir)) {
+        scan_dir(tmp_dir, 0, 0, "TMP", &tmp_hits);
+    }
+    if (cache_dir && cache_dir[0] && path_exists(cache_dir)) {
+        scan_dir(cache_dir, 0, 0, "CACHE", &cache_hits);
+    }
+    free(default_cache);
+
+    int ok = (bad_wt == 0 && tmp_hits == 0 && cache_hits == 0);
+    printf("CHECK_WORKSPACE worktrees=%ld bad_wt=%ld tmp_cx_git=%ld cache_cx_git=%ld %s\n",
+           wt_count, bad_wt, tmp_hits, cache_hits, ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}

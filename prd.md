@@ -1,0 +1,74 @@
+# cx — product requirements and project map
+
+Single source for what cx is, where things are, what is done and what is next. Rules for agents
+are in `AGENTS.md`. Product vision and positioning: `docs/BLUEPRINT.md` (this file wins on
+conflicts about current state). Update the "Status" and "Roadmap" sections in place; never append
+history here (history lives in git and `release/`).
+
+## 1. What cx is
+
+- `cx.com`: one Actually Portable Executable (about 10 MB) that compiles and runs C99 and the `.cx`
+  dialect, emits native ELF / Mach-O / PE for six targets (linux/macos/windows x x86_64/arm64),
+  carries its own libc and std. Two arms share libraries and tests: the logic arm (`cx-lgc`,
+  current default, this repository's `src/`) and the nn arm (`cx-nn`, in migration).
+- Goals in priority order: correct (matches cc on defined C), complete product surface, fast
+  (`cx run` warm start competitive with bun/python), small and self-owned.
+- Real users: agy2 `bbt-zgrid` production (since v0.5.101), moltbaby tools, cx's own tools.
+
+## 2. Repository map
+
+| Path | What | Notes |
+|---|---|---|
+| `src/` | compiler (24 files, about 28k lines) | `cx_main.cx` driver, `cxmod.c` module system, `cx_codegen_x86_64.cx` (parser+sema+codegen, 15k lines), `cx_codegen_arm64.cx`, `cx_libc_gen.cx` built-in libc, `cx_elf64/macho/pe64.cx`, math runtimes |
+| `cli/` | subcommand CLI (P2, in progress) | design `plans/p2-cli-design.md` |
+| `spec/` | language spec clauses (P4, placeholder) | |
+| `tools/` | `check-*.cx` gates, generators, build tools | every tool has a check and a gate row |
+| `facts/` | fact tables, e.g. `prepush-gates.tsv` | table -> generator -> table |
+| `tests/` | oracle, tcc-oracle, conform, baselines | see section 4 |
+| `release/` | English release notes per version | Known issues kept current |
+| `plans/` | designs from cc | one file per design |
+| `std.lock.tsv` | pin to cx-pkgs | becomes a single cx-pkgs commit pin |
+| external `~/repos/cx-pkgs` | `std/` and `pkgs/` | the only place libraries change |
+
+## 3. Workflow
+
+- Branches: `main` (integration and release) and one `vX.Y.Z` per version, worked in
+  `.claude/worktrees/vX.Y.Z`. No other branches, worktrees or clones.
+- Flow: design (cc) -> tasks (agy-pm) -> change in the version worktree -> prepush gates ->
+  integrator pushes -> native CI -> verifier sign-off -> freeze -> release -> next branch.
+- Libraries: cx-pkgs commit -> cx pin bump -> gates.
+
+## 4. Test suite (all compare against host cc; no hand-written expected values)
+
+| Suite | Size | Purpose |
+|---|---|---|
+| diff oracle `tests/oracle` | about 141 + 4 known-diff | one minimal repro per fixed bug |
+| syntax matrix (generated) | about 108 per target | construct x context families |
+| TCC oracle `tests/tcc-oracle` | 137 (104 same) | third-party tests2 |
+| conform `tests/conform` | 49 cases, 6 suites | libc / syscall / errno / signal behaviour per target |
+| real corpus | 28 programs | agy2, moltbaby, cx tools |
+| moltbaby sweep | 56 files | compile only |
+| self-host, C-bootstrap, cross-gen | 6 targets | compiler identity |
+| ratchet tables | 4 tables | skips / refusals / expected diffs |
+
+Known gaps: no systematic C99 conformance suite; unisacc test import in progress
+(`tests/unisacc-import.tsv`); oracle not yet run on linux-arm64/macos cells; no long-run, thread
+or performance tests.
+
+## 5. Status (update in place)
+
+- Latest public: v0.5.101 (all 6 native cells green). agy2 production runs on it.
+- In progress: v0.5.102 (refusal baselines down to about 5 rows, oracle ratchet on 6 targets).
+- Open structural fixes: remove `vendor/` and pin cx-pkgs directly; all work back in version
+  worktrees, zero `/tmp` repos; `tools/check-workspace.cx`.
+
+## 6. Roadmap (priority order)
+
+| P | Item | State |
+|---|---|---|
+| P1 | correctness on 6 targets + agy2 production | ongoing |
+| P2 | subcommand CLI `cx run/build/check/test/help/version` | design done, v0.5.103 |
+| P3 | workspace `cx.toml` + `cx.lock`, single-file scripts resolve std and cached cx-pkgs | design next |
+| P4 | `spec/` clauses as checkable fact tables; std API spec (`api.tsv`) complete; conform cases map to clause ids | design after P2 |
+| P5 | shared front end + one IR; x86_64/arm64 become emitters only | after P2/P3 |
+| P6 | nn arm and speed: baseline `cx run` cold/warm vs bun/python, shared tests across arms | needs owner priority |
