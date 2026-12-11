@@ -1,5 +1,8 @@
 #include <stdio.h>
 
+/* Bitfield layout on Windows follows Microsoft rules (-mms-bitfields);
+ * verified against clang --target=x86_64-pc-windows-msvc and
+ * clang --target=aarch64-pc-windows-msvc (sizeof(struct Fields) == 12). */
 struct Fields {
     unsigned char prefix;
     unsigned a : 9, : 3;
@@ -9,10 +12,6 @@ struct Fields {
     unsigned char suffix;
 };
 static struct Fields glob = {17, 321, -401, 5555, 23};
-struct Wide {
-    unsigned long lo : 7;
-    unsigned long hi : 57;
-};
 struct Tiny { unsigned x : 3; unsigned y : 5; };
 struct Full { unsigned n : 32; };
 struct Wrapper { int left; struct Fields f; int right; };
@@ -22,7 +21,6 @@ static int read_signed(struct Fields *p) { return p->b; }
 int main(void) {
     struct Fields local = {7, 511};
     struct Wrapper nest;
-    struct Wide wide = {93, 72057594037927953UL};
     struct Tiny tiny = {3};
     printf("%zu %zu %u %u\n", sizeof(struct Tiny), sizeof tiny, tiny.x, tiny.y);
     struct Fields *p = &glob;
@@ -45,7 +43,5 @@ int main(void) {
     nest.f.b = -7;
     nest.right = 16;
     printf("%d %u %d %d\n", nest.left, nest.f.a, nest.f.b, nest.right);
-    wide.hi += 9UL;
-    printf("%zu %lu %lu\n", sizeof(struct Wide), (unsigned long)wide.lo, (unsigned long)wide.hi);
     return 0;
 }

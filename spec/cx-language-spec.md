@@ -117,3 +117,7 @@ Start a helper with a bounded file read, line iteration or argv-based child laun
 ### CX-S-6 Conformance and stability
 
 API inventory entries should distinguish exported, proposed and aliased names, compatibility policy, and implemented, named refusal or unverified behavior for every target. A proposed API is not callable and an alias is not a second independent guarantee. Regenerate interface and API views after an effective surface change. Pin package provenance rather than editing a generated or vendored copy. A tool, test or source change must leave assertions and deadlines at least as strong; compile-only evidence, a named refusal and executed behavior are distinct. Do not carry frozen counts or stability labels forward as current facts. For execution and release procedure use the [process guides](../plans/process/).
+
+### Platform ABI
+
+All cx targets use the unified LP64 data model (`sizeof(long) == 8`, `sizeof(void *) == 8`). On Windows targets (`win/x86_64`, `win/arm64`), bitfield layout follows Microsoft rules (matching MSVC and MinGW `-mms-bitfields`), while `long` remains 64-bit LP64; structs containing `long` bitfields are therefore not guaranteed ABI-compatible with MSVC or MinGW LLP64 layouts.
