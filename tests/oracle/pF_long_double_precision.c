@@ -1,6 +1,13 @@
 #include <stdio.h>
 
+static long double hex_global = 0X1.00000000000008P53l;
+
 int main(void) {
+    long double hex_local = -0x1.8p-2L;
+    double hex_array[] = {(double)0x1p-4L, (double)+0x1.8p+1l};
+    if (sizeof(0x1p0L) != sizeof(long double) || sizeof(+0X1P0l) != sizeof(long double) ||
+        hex_global != 9007199254740993.0L || hex_local != -0.375L ||
+        hex_array[0] != 0.0625 || hex_array[1] + 0x1p-1L != 3.5L) return 1;
     long double one_more = 9007199254740993.0L;
     long double third = 1.0L / 3.0L;
     long double tiny = 1e-4000L;
