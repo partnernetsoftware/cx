@@ -1,0 +1,39 @@
+# cx v0.5.105
+
+Release date: 2026-12-11
+Verified candidate commit: `a40e9052ea978164eecf7af2d5874dd97ab6ebca`
+`cx-pkgs` lock (`std.lock.tsv`): `ef46a77bb8cddf22065991aa91409c43f9391a6a`
+
+## Highlights
+- **Generative C99 Differential Fuzzer (`tools/gen-cprog.cx`, `#345`/`#346`/`#347`)**: Landed `gen-cprog` v1+v2 achieving **500/500** randomized C99 differential pass rate and fixed x86_64 nested union braced initialization (`#347`), expanding `DIFF_ORACLE` to **148 cases** (148 same, 0 diff, 0 refused on `lnx/x86_64`).
+- **Mutation Testing Scaled 5x (`tools/check-mutation.cx`)**: Expanded to **30/30** active non-equivalent mutants killed in **33s** (`0` survived).
+- **P3 Workspace CLI (`S3-S4`, `#328`/`#330-r2`)**: Implemented `cx pkg fetch`, `cx pkg check`, and `cx pkg update` and wired Gate #20 `p3-workspace` (**17/17** fixtures PASS).
+- **P4 Specification Coverage (`S3-S4`, `#332`/`#333-r2`)**: Expanded C99 Clause 6 + Clause 7 specification map to **72 rows** (`51 supported / 13 partial / 8 refused`, verified by `--release-summary`) and added `CX-M-2`/`CX-M-3`/`CX-M-4` negative refusal tests.
+- **P7 Safety Model Foundation (`S0`)**: Added `spec/safety-model.md` and `CXM-array-bounds` (**42/42** checks PASS, **0** false rejections).
+- **Windows ARM64 Refusals Reduced (`#344`)**: Reduced `win/arm64` `DIFF_ORACLE` refusals from **8 to 6** (matching `lnx/arm64=6` and `osx/arm64=6`).
+
+## Fixed Bugs
+| Bug | Fixed In | Summary |
+|---|---|---|
+| x86_64 nested union braced initialization (`#347`) | `v0.5.105` | Caught by `gen-cprog` v2; previously refused cleanly (`rc=1 CXM-aggregate-layout braced-init`, zero silent wrong value) on public `v0.5.101`..`v0.5.104`; now compiles and matches `cc` (`DIFF_ORACLE 148/0/0`). |
+
+## Verification Matrix (Wave 5 `a40e9052ea97`, Run `48714418372` — 6/6 Native Targets SUCCESS)
+| Target | Job ID | `SYNTAX_MATRIX` | `DIFF_ORACLE` | Status |
+|---|---|---|---|---|
+| `linux-x86_64` | `149745304948` | `total=112 same=110 refuse=0 expected_refuse=2 runtime_diff=0` | `same=148 diff=0 refused=0` (all CI gates PASS, incl. Gate #20 `p3-workspace 17/17`) | SUCCESS |
+| `linux-arm64` | `149745304870` | `total=111 same=107 refuse=2 expected_refuse=2 runtime_diff=0` (`expected=2 actual=2`) | `same=142 diff=0 refused=6` (`refuse expected=6 actual=6, diff expected=0 actual=0`) | SUCCESS |
+| `macos-x86_64` | `149745304959` | `total=111 same=109 refuse=0 expected_refuse=2 runtime_diff=0` (`expected=0 actual=0`) | `same=139 diff=7 refused=0 skipped=2` (`refuse expected=0 actual=0, diff expected=7 actual=7`) | SUCCESS |
+| `macos-arm64` | `149745304751` | `total=111 same=107 refuse=2 expected_refuse=2 runtime_diff=0` (`expected=2 actual=2`) | `same=136 diff=4 refused=6 skipped=2` (`refuse expected=6 actual=6, diff expected=4 actual=4`) | SUCCESS |
+| `windows-x86_64` | `149745304520` | `total=111 same=106 refuse=2 expected_refuse=2 runtime_diff=0 skipped=1` (`expected=2 actual=2`) | `same=109 diff=18 refused=6 ref_error=4 skipped=11` (`refuse expected=6 actual=6, diff expected=18 actual=18`) | SUCCESS |
+| `windows-arm64` | `149745304829` | `total=111 same=106 refuse=2 expected_refuse=2 runtime_diff=0 skipped=1` (`expected=2 actual=2`; `WINDOWS_CONFORM 5/5`) | `same=109 diff=18 refused=6 ref_error=4 skipped=11` (`refuse expected=6 actual=6`, advisory/non-blocking) | SUCCESS |
+
+## Test Suite
+- **Generative Differential Fuzzing (`tools/gen-cprog.cx`)**: **500/500** PASS locally on `lnx/x86_64` and **50/50** PASS locally on `lnx/arm64` via QEMU (caught & closed `#347` nested union braced init; not yet wired into 6-target native CI — scheduled as the #1 item in `v0.5.106`).
+- **Mutation Testing**: `tools/check-mutation.cx` **30/30** killed (`0` survived, 15 `x86_64` + 15 `ARM64`) in **33s**.
+- **P3 Workspace Gate (`p3-workspace`)**: **17/17** fixtures PASS (`cx pkg fetch`/`check`/`update` + lock/shadowing/malformed refusal tests).
+- **P4 C99 Specification Map**: **72 rows** across Clauses 6 & 7 (`51 supported / 13 partial / 8 refused`) + 8 refusal fixtures + `CX-M-2`/`3`/`4` negative tests.
+- **P7 Safety (`CXM-array-bounds`)**: **42/42** PASS, **0** false rejections.
+- **`DIFF_ORACLE`**: **148/0/0** on `lnx/x86_64`, **6** refusals on all 3 ARM64 targets (`lnx/arm64`, `osx/arm64`, `win/arm64`).
+
+## Known Limitations
+- `long double` (80-bit x87) and remaining platform-specific refusals are tracked verbatim in `tests/oracle-refuse-baseline.tsv` and `tests/syntax-refuse-baseline.tsv`.
