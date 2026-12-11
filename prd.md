@@ -9,8 +9,10 @@ history here (history lives in git and `release/`).
 
 - `cx.com`: one Actually Portable Executable (about 10 MB) that compiles and runs C99 and the `.cx`
   dialect, emits native ELF / Mach-O / PE for six targets (linux/macos/windows x x86_64/arm64),
-  carries its own libc and std. Two arms share libraries and tests: the logic arm (`cx-lgc`,
-  current default, this repository's `src/`) and the nn arm (`cx-nn`, in migration).
+  carries its own libc and std. Two arms share libraries and tests: the logic arm (`cx.com`,
+  current default, `~/.local/share/cx-lgc/<tag>/cx.com`, this repository's `src/`) and the nn arm
+  (`cx-nn.com`, experimental after N0+N1, `~/.local/share/cx-nn/<tag>/cx-nn.com`); the
+  `~/.local/bin/cx` symlink decides the default arm.
 - Goals in priority order (North Star D1-D11, see `plans/north-star.md`): C99 and POSIX/libc
   conformance proven on all six targets (D1-D2), zero known silent wrong values backed by
   differential/fuzz/mutation evidence (D3), competitive `-run`/compile/codegen speed (D4-D6),

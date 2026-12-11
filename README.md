@@ -15,6 +15,8 @@ Use `cx run examples/hello.cx a b`, `cx build examples/hello.cx -o hello`, or
 `cx check examples/hello.cx`. `cx test [PATH]` runs files ending in `_test.cx`
 or `_test.c` without arguments (default: `tests/`). Run `cx help` for usage.
 
+Arm distribution: `cx.com` is the default logic arm (`~/.local/share/cx-lgc/<tag>/cx.com`), `cx-nn.com` is the experimental NN arm (after N0+N1, `~/.local/share/cx-nn/<tag>/cx-nn.com`), and the `~/.local/bin/cx` symlink selects the default arm.
+
 <a id="positioning"></a>
 ## Brand Positioning: Why `cx` (Not a Raw `unisacc` Dump)
 
