@@ -78,6 +78,7 @@ typedef struct {
     int td_target_sid_p1;
     int td_array_rank;
     int td_array_dims[3];
+    int td_vla_count; /* captured extent slot for a block-scope array alias */
     int td_function;
     const char *td_fn_params;
     uint32_t td_fn_result;
@@ -1585,6 +1586,7 @@ static void x64_vla_alloc(Cg *g) {
 
 static void x64_vla_checkpoint(Cg *g) {
     if (g->has_computed_goto) { cg_refuse(g, "vla-computed-goto", ""); return; }
+    if (g->nvla == MAX_LOCALS) { cg_refuse(g, "vla", "scope capacity"); return; }
     int off = add_local_slots(g, "", 1);
     if (g->err) return;
     eb(g, 0x48); eb(g, 0x89); eb(g, 0xa5); e32(g, (uint32_t)off); /* mov [rbp+off], rsp */
@@ -1909,7 +1911,8 @@ static int x64_eat_scalar_decl(Cg *g, int *width, int *uns, int *flt, int *depth
     while (eat_kw(g, "const") || eat_kw(g, "volatile")) {}
     char name[64];
     int sid = read_ident(g, name) ? find_struct(g, name) : -1;
-    if (sid >= 0 && !g->structs[sid].td_function && !g->structs[sid].td_target_sid_p1 && (g->structs[sid].td_ptr_depth ||
+    if (sid >= 0 && !g->structs[sid].td_array_rank && !g->structs[sid].td_function &&
+        !g->structs[sid].td_target_sid_p1 && (g->structs[sid].td_ptr_depth ||
         (g->structs[sid].td_is_flt && (g->structs[sid].td_elem_sz == 8 || g->structs[sid].td_elem_sz == 4 ||
             x64_scoped_type(g, name, 0) == sid)))) {
         StructInfo *alias = &g->structs[sid];
@@ -3449,6 +3452,7 @@ static int x64_sizeof_enum_definition(Cg *g) {
 
 static int x64_array_compound(Cg *g, int size_only, int *size);
 static int x64_define_aggregate(Cg *g, int kind, const char *tag, int sid);
+static uint32_t x64_typedef_element(StructInfo *st);
 
 static int x64_sizeof_anonymous_aggregate(Cg *g) {
     const char *save = g->p;
@@ -5555,6 +5559,13 @@ static void parse_primary(Cg *g) {
                 int sptr = 0;
                 while (eat_ch(g, '*')) sptr++;
                 if (sptr > 0) sz = 8;
+                else if (g->structs[sid].td_vla_count) {
+                    if (!eat_ch(g, ')')) { cg_refuse(g, "vla-sizeof", "type name"); return; }
+                    emit_load_rbp(g, g->structs[sid].td_vla_count);
+                    x64_row_scale(g, 0, x64_object_width(g, x64_typedef_element(&g->structs[sid])), 0);
+                    x64_set_value(g, cx_ty_make(4, 1, 0, 0, 0));
+                    return;
+                }
                 else if (g->structs[sid].td_array_rank && !g->structs[sid].byte_size) {
                     cg_refuse(g, "typedef-array", "incomplete-sizeof"); return;
                 }
@@ -7990,6 +8001,9 @@ static void parse_unary(Cg *g) {
                 X64Address pa;
                 if (!x64_named_type(g, pli, pgi, &pa)) { cg_refuse(g, "addr-paren", ""); return; }
                 int rv = x64_postfix_start(g);
+                if (!rv && pli >= 0 && g->locals[pli].vla_size_off) {
+                    cg_refuse(g, "addr-path", "whole VLA address"); return;
+                }
                 if (!rv) x64_forget_origin(g, pli, pgi);
                 x64_named_address(g, pli, pgi, !rv);
                 if (g->err || !x64_walk_address(g, &pa, 0, 0) || !eat_ch(g, ')')) { cg_refuse(g, "addr-paren", ""); return; }
@@ -8025,6 +8039,9 @@ static void parse_unary(Cg *g) {
             if (x64_named_type(g, lidx, gi, &a)) {
                 /* &p does not inspect p's old value, but &p[i] and &p->f do. */
                 int reads_value = x64_postfix_start(g);
+                if (!reads_value && lidx >= 0 && g->locals[lidx].vla_size_off) {
+                    cg_refuse(g, "addr-path", "whole VLA address"); return;
+                }
                 if (!reads_value) x64_forget_origin(g, lidx, gi);
                 x64_named_address(g, lidx, gi, !reads_value);
                 if (g->err || !x64_walk_address(g, &a, 0, 0)) return;
@@ -10898,6 +10915,51 @@ static void parse_expr_raw(Cg *g) {
 
 static void x64_static_local(Cg *g, int width, int count, int align);
 
+/* Read a dynamic extent once; the caller either uses it now or saves it. */
+static int x64_read_vla_bound(Cg *g) {
+    parse_expr(g);
+    if (g->err) return 0;
+    if (g->last_is_dbl || !x64_promote_int(g->last_ty) || !eat_ch(g, ']'))
+        return cg_refuse(g, "vla", "integer bound required");
+    return 1;
+}
+
+/* RAX is the unrounded size; keep it separate from the adjusted stack size. */
+static void x64_bind_vla(Cg *g, const char *name, uint32_t ty, uint32_t row_bits, int row_count) {
+    x64_vla_checkpoint(g);
+    if (g->err) return;
+    int size_off = add_local(g, "");
+    if (g->err) return;
+    emit_store_rbp(g, size_off);
+    eb(g, 0x48); eb(g, 0x83); eb(g, 0xc0); eb(g, 15);
+    eb(g, 0x48); eb(g, 0x83); eb(g, 0xe0); eb(g, 0xf0);
+    x64_vla_alloc(g);
+    eb(g, 0x48); eb(g, 0x89); eb(g, 0xe0);
+    int li = g->nlocals, off = add_local_slots(g, name, 1);
+    if (g->err) return;
+    emit_store_rbp(g, off);
+    LocalInfo *l = &g->locals[li];
+    l->vla_size_off = size_off;
+    l->vla_row_count = row_count;
+    if (row_count) row_bits = (uint32_t)(li + 1) << X64_ROW_SHIFT;
+    l->access_ty = cx_ty_addr(ty) | row_bits;
+    if (!row_bits && !cx_ty_ptr(ty)) {
+        if (cx_ty_base(ty) == 1) l->is_char_ptr = 1;
+        else if (cx_ty_base(ty) == 3) l->is_char_ptr = 5;
+    }
+}
+
+static void x64_bind_vla_row_pointer(Cg *g, const char *name, uint32_t ptr, int slot) {
+    int li = g->nlocals, off = add_local_slots(g, name, 1);
+    if (g->err) return;
+    g->locals[li].vla_row_count = slot;
+    g->locals[li].access_ty = ptr | (uint32_t)(li + 1) << X64_ROW_SHIFT;
+    if (eat_ch(g, '=')) {
+        parse_expr(g);
+        if (!g->err) emit_store_rbp(g, off);
+    }
+}
+
 static void x64_parse_local_fnptr(Cg *g, int is_static, int decl_sz, int decl_uns, int decl_flt, uint32_t result) {
     g->p++;
     char fpname[64];
@@ -10914,9 +10976,22 @@ static void x64_parse_local_fnptr(Cg *g, int is_static, int decl_sz, int decl_un
     if (eat_ch(g, '[')) {
         if (result) { cg_refuse(g, "fnptr-decl", "pointer-to-record-array declarator"); return; }
         int64_t ad2 = 0, ad3 = 0;
-        if (is_static || pstars > 6 || !parse_const_int(g, &ad2) || ad2 < 1 || !eat_ch(g, ']')) {
-            cg_refuse(g, "ptr-arr-decl", ""); return;
+        if (is_static || pstars > 6) { cg_refuse(g, "ptr-arr-decl", "storage or depth"); return; }
+        const char *bound = g->p;
+        if (!parse_const_int(g, &ad2) || !eat_ch(g, ']')) {
+            if (is_fparr || pstars != 1) { cg_refuse(g, "ptr-arr-decl", "variable row shape"); return; }
+            g->p = bound;
+            x64_vla_checkpoint(g);
+            if (g->err || !x64_read_vla_bound(g)) return;
+            if (eat_ch(g, '[')) { cg_refuse(g, "ptr-arr-decl", "variable row rank"); return; }
+            int slot = add_local(g, "");
+            if (g->err) return;
+            emit_store_rbp(g, slot);
+            x64_bind_vla_row_pointer(g, fpname, x64_scalar_ty(decl_sz, decl_uns, decl_flt, 1), slot);
+            if (!g->err && !eat_ch(g, ';')) cg_refuse(g, "ptr-arr-decl", "terminator");
+            return;
         }
+        if (ad2 < 1) { cg_refuse(g, "ptr-arr-decl", "row extent"); return; }
         if (eat_ch(g, '[')) {
             if (!parse_const_int(g, &ad3) || ad3 < 1 || !eat_ch(g, ']')) { cg_refuse(g, "ptr-arr-decl", ""); return; }
         }
@@ -11528,6 +11603,21 @@ static void x64_local_typedef_array(Cg *g, uint32_t ty, int width, int count, in
         int ptr = eat_ch(g, '*');
         char name[64];
         if (!read_ident(g, name)) { cg_refuse(g, "typedef-array", "declarator"); return; }
+        if (sid >= 0 && g->structs[sid].td_vla_count) {
+            int slot = g->structs[sid].td_vla_count;
+            if (is_static || eat_ch(g, '[')) { cg_refuse(g, "typedef-array", "variable declarator"); return; }
+            if (ptr) {
+                x64_bind_vla_row_pointer(g, name, cx_ty_addr(ty), slot);
+                if (g->err) return;
+            } else {
+                if (eat_ch(g, '=')) { cg_refuse(g, "typedef-array", "variable initializer"); return; }
+                emit_load_rbp(g, slot);
+                x64_row_scale(g, 0, x64_object_width(g, ty), 0);
+                x64_bind_vla(g, name, ty, 0, 0);
+                if (g->err) return;
+            }
+            continue;
+        }
         int n = count, row = d2, plane = d3, mark = 0;
         if (ptr) {
             if (sid < 0 || !count || d2 || is_static || width <= 0 || count > 2147483647 / width) {
@@ -11794,6 +11884,39 @@ static void x64_block_typedef(Cg *g) {
         }
         char name[64];
         if (!read_ident(g, name)) { cg_refuse(g, "block-typedef", "declarator"); return; }
+        if (bt && eat_ch(g, '[')) {
+            const char *bound = g->p;
+            int64_t count = 0;
+            int fixed = parse_const_int(g, &count) && eat_ch(g, ']');
+            int slot = 0, elem = depth ? 8 : width;
+            if ((bt == 3 && !depth) || depth >= 7 || elem <= 0 ||
+                (fixed && (count <= 0 || count > 2147483647 / elem))) {
+                cg_refuse(g, "block-typedef", "array type"); return;
+            }
+            if (!fixed) {
+                g->p = bound;
+                x64_vla_checkpoint(g);
+                if (g->err || !x64_read_vla_bound(g)) return;
+                slot = add_local(g, "");
+                if (g->err) return;
+                emit_store_rbp(g, slot);
+            }
+            if (g->nstructs >= MAX_STRUCTS) { cg_refuse(g, "block-typedef", "type-capacity"); return; }
+            int aid = g->nstructs++;
+            StructInfo *st = &g->structs[aid];
+            memset(st, 0, sizeof *st);
+            st->td_array_rank = 1;
+            st->td_array_dims[0] = fixed ? (int)count : 0;
+            st->td_vla_count = slot;
+            st->td_elem_sz = width;
+            st->td_is_uns = uns;
+            st->td_is_flt = bt == 2 ? 0 : flt;
+            st->td_ptr_depth = depth;
+            st->align = elem;
+            st->byte_size = fixed ? (int)count * elem : 0;
+            if (!x64_bind_type(g, name, aid, 0)) return;
+            continue;
+        }
         int sid = inherited;
         int target = inherited;
         if (inherited >= 0 && g->structs[inherited].td_target_sid_p1) {
@@ -12677,31 +12800,47 @@ static void parse_stmt(Cg *g) {
                     if (*g->p != ']') {
                         const char *vsv = g->p;
                         int64_t ev = 0;
-                        if (!parse_const_int(g, &ev)) {
+                        int fixed = parse_const_int(g, &ev);
+                        const char *after = g->p;
+                        int dynamic_row = 0;
+                        if (fixed) fixed = eat_ch(g, ']');
+                        if (fixed && eat_ch(g, '[') && !eat_ch(g, ']')) {
+                            int64_t probe;
+                            dynamic_row = !parse_const_int(g, &probe) || !eat_ch(g, ']');
+                        }
+                        g->p = after;
+                        if (!fixed || dynamic_row) {
                             if (is_static_local) { cg_refuse(g, "static-local", "variable-array"); return; }
                             if (requested) { cg_refuse(g, "alignas", "variable-array"); return; }
-                            /* C99 VLA: T name[runtime_expr]; */
                             g->p = vsv;
-                            x64_vla_checkpoint(g);
-                            if (g->err) return;
-                            parse_expr(g);
-                            if (g->err || !eat_ch(g, ']')) { g->err = 1; return; }
-                            if (elem_width > 1) {
-                                emit_imul_rax_imm(g, (int32_t)((uint32_t)elem_width)); /* imul rax, rax, elem_width */
+                            if (!x64_read_vla_bound(g)) return;
+                            int row_count = 0;
+                            uint32_t row_bits = 0;
+                            if (eat_ch(g, '[')) {
+                                if (is_ptr) { cg_refuse(g, "vla", "pointer element matrix"); return; }
+                                const char *inner = g->p;
+                                int64_t cols;
+                                if (parse_const_int(g, &cols) && eat_ch(g, ']')) {
+                                    if (cols <= 0 || cols > 2147483647 / elem_width) {
+                                        cg_refuse(g, "vla", "row extent"); return;
+                                    }
+                                    row_bits = x64_fixed_row_bits(g, (int)cols);
+                                    elem_width *= (int)cols;
+                                } else {
+                                    g->p = inner;
+                                    x64_push_rax(g);
+                                    if (!x64_read_vla_bound(g)) return;
+                                    row_count = add_local(g, "");
+                                    if (g->err) return;
+                                    emit_store_rbp(g, row_count);
+                                    x64_pop_r(g, 0x58);
+                                }
+                                if (eat_ch(g, '[')) { cg_refuse(g, "vla", "array rank"); return; }
                             }
-                            int size_off = add_local_slots(g, "", 1);
-                            emit_store_rbp(g, size_off);
-                            eb(g, 0x48); eb(g, 0x83); eb(g, 0xc0); eb(g, 15);   /* add rax, 15 */
-                            eb(g, 0x48); eb(g, 0x83); eb(g, 0xe0); eb(g, 0xf0); /* and rax, -16 */
-                            x64_vla_alloc(g);
-                            eb(g, 0x48); eb(g, 0x89); eb(g, 0xe0);              /* mov rax, rsp */
-                            int voff = add_local_slots(g, name, 1);
-                            emit_store_rbp(g, voff);
-                            g->locals[g->nlocals - 1].byte_size = 8;
-                            g->locals[g->nlocals - 1].vla_size_off = size_off;
-                            if (is_char_decl && is_ptr == 0) g->locals[g->nlocals - 1].is_char_ptr = 1;
-                            else if (!is_char_decl && is_i32_decl && is_ptr == 0) g->locals[g->nlocals - 1].is_char_ptr = 5;
-                            g->locals[g->nlocals - 1].access_ty = x64_scalar_ty(decl_sz, decl_uns, is_dbl_decl, is_ptr + 1);
+                            x64_row_scale(g, 0, elem_width, row_count);
+                            uint32_t ty = x64_scalar_ty(decl_sz, decl_uns, decl_flt, is_ptr);
+                            x64_bind_vla(g, name, ty, row_bits, row_count);
+                            if (g->err) return;
                             if (eat_ch(g, ',')) continue;
                             if (!eat_ch(g, ';')) { g->err = 1; return; }
                             return;
@@ -15141,10 +15280,7 @@ static void parse_func(Cg *g) {
             const char *bound = d ? g->locals[i].vla_inner : g->locals[i].vla_outer;
             if (!bound) continue;
             g->p = bound;
-            parse_expr(g);
-            if (g->err || g->last_is_dbl || !x64_promote_int(g->last_ty) || !eat_ch(g, ']')) {
-                cg_refuse(g, "vla-parameter", "integer bound required"); return;
-            }
+            if (!x64_read_vla_bound(g)) return;
             if (d) {
                 int slot = add_local(g, "");
                 if (g->err) return;
@@ -15290,6 +15426,38 @@ const char *cx_shared_win_runv_src(void) {
         "    close(fd);\n"
         "  }\n"
         "  unlink(outf); if (out) *out = buf; else if (buf) free(buf); if (outn) *outn = len; return rc;\n"
+        "}\n";
+}
+
+const char *cx_shared_win_dir_src(void) {
+    return
+        "typedef struct { long h; int first; unsigned char fd[320]; unsigned char ent[280]; } __cx_wdir_t;\n"
+        "static void *opendir(const char *path) {\n"
+        "  if (!path) return 0;\n"
+        "  char pat[512]; int i = 0;\n"
+        "  while (path[i] && i < 508) { pat[i] = path[i]; i++; }\n"
+        "  pat[i] = '/'; pat[i + 1] = '*'; pat[i + 2] = 0;\n"
+        "  __cx_wdir_t *d = (__cx_wdir_t *)calloc(1, 616);\n"
+        "  if (!d) return 0;\n"
+        "  long h = (long)FindFirstFileA(pat, d->fd);\n"
+        "  if (h == -1) { free(d); return 0; }\n"
+        "  d->h = h; d->first = 1;\n"
+        "  return (void *)d;\n"
+        "}\n"
+        "static struct dirent *readdir(void *dp) {\n"
+        "  __cx_wdir_t *d = (__cx_wdir_t *)dp;\n"
+        "  if (!d) return 0;\n"
+        "  if (d->first) { d->first = 0; }\n"
+        "  else { if (!FindNextFileA(d->h, d->fd)) return 0; }\n"
+        "  int i = 0;\n"
+        "  while (i < 255 && d->fd[44 + i]) { d->ent[19 + i] = d->fd[44 + i]; i++; }\n"
+        "  d->ent[19 + i] = 0;\n"
+        "  return (struct dirent *)d->ent;\n"
+        "}\n"
+        "static int closedir(void *dp) {\n"
+        "  __cx_wdir_t *d = (__cx_wdir_t *)dp;\n"
+        "  if (!d) return -1;\n"
+        "  FindClose(d->h); free(d); return 0;\n"
         "}\n";
 }
 
@@ -16388,37 +16556,7 @@ int cx_compile_x86_64(const char *src, unsigned char *out_code, size_t cap, size
     }
 
     if (strstr(src, "opendir") != 0 || strstr(src, "readdir") != 0 || strstr(src, "closedir") != 0) {
-        static const char *win_dirent_prelude =
-            "typedef struct { long h; int first; unsigned char fd[320]; unsigned char ent[280]; } __cx_wdir_t;\n"
-            "static void *opendir(const char *path) {\n"
-            "  if (!path) return 0;\n"
-            "  char pat[512]; int i = 0;\n"
-            "  while (path[i] && i < 508) { pat[i] = path[i]; i++; }\n"
-            "  pat[i] = '/'; pat[i + 1] = '*'; pat[i + 2] = 0;\n"
-            "  __cx_wdir_t *d = (__cx_wdir_t *)calloc(1, sizeof(__cx_wdir_t));\n"
-            "  if (!d) return 0;\n"
-            "  long h = (long)FindFirstFileA(pat, d->fd);\n"
-            "  if (h == -1) { free(d); return 0; }\n"
-            "  d->h = h; d->first = 1;\n"
-            "  return (void *)d;\n"
-            "}\n"
-            "static struct dirent *readdir(void *dp) {\n"
-            "  __cx_wdir_t *d = (__cx_wdir_t *)dp;\n"
-            "  if (!d) return 0;\n"
-            "  if (d->first) { d->first = 0; }\n"
-            "  else { if (!FindNextFileA(d->h, d->fd)) return 0; }\n"
-            "  int i = 0;\n"
-            "  while (i < 255 && d->fd[44 + i]) { d->ent[19 + i] = d->fd[44 + i]; i++; }\n"
-            "  d->ent[19 + i] = 0;\n"
-            "  return (struct dirent *)d->ent;\n"
-            "}\n"
-            "static int closedir(void *dp) {\n"
-            "  __cx_wdir_t *d = (__cx_wdir_t *)dp;\n"
-            "  if (!d) return -1;\n"
-            "  FindClose(d->h);\n"
-            "  free(d);\n"
-            "  return 0;\n"
-            "}\n";
+        const char *win_dirent_prelude = cx_shared_win_dir_src();
         static const char *dirent_prelude =
             "typedef struct { int fd; int pos; int len; unsigned char buf[4096]; } __cx_dir_t;\n"
             "static void *opendir(const char *path) {\n"
