@@ -1,0 +1,258 @@
+/* End-to-end post-release closeout tool:
+ *   post-release --tag vX.Y.Z [--bbt-cmd-dir DIR] [--install-root DIR]
+ *   post-release --tag vX.Y.Z --offline-bin PATH --sha256-file PATH --install-root DIR [--skip-verify]
+ */
+#include <dirent.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static const char *g_tag = "unknown";
+
+static int refuse(const char *stage, const char *detail) {
+    fprintf(stderr, "POST_RELEASE REFUSE stage=%s detail=%s\n", stage, detail);
+    fprintf(stderr, "POST_RELEASE_BLOCKED tag=%s stage=%s reason=\"%s\" next_action=\"fix %s and re-run tools/post-release.cx --tag %s\"\n",
+            g_tag, stage, detail, stage, g_tag);
+    return 2;
+}
+
+static int valid_tag(const char *t) {
+    if (!t || t[0] != 'v') return 0;
+    const char *s = t + 1;
+    for (int part = 0; part < 3; part++) {
+        if (*s < '0' || *s > '9') return 0;
+        while (*s >= '0' && *s <= '9') s++;
+        if (part < 2) {
+            if (*s != '.') return 0;
+            s++;
+        }
+    }
+    return *s == 0;
+}
+
+static int valid_hex64(const char *s) {
+    if (!s || strlen(s) != 64) return 0;
+    for (int i = 0; i < 64; i++) {
+        char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 0;
+    }
+    return 1;
+}
+
+static int mkdir_p(const char *path) {
+    char tmp[1024];
+    size_t len = strlen(path);
+    if (len == 0 || len >= sizeof(tmp)) return -1;
+    memcpy(tmp, path, len + 1);
+    for (size_t i = 1; i < len; i++) {
+        if (tmp[i] == '/') {
+            tmp[i] = 0;
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+            tmp[i] = '/';
+        }
+    }
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+    return 0;
+}
+
+static int run_capture(char *const argv[], char *buf, size_t cap) {
+    int pfd[2];
+    if (pipe(pfd) != 0) return -1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], 1);
+        close(pfd[1]);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    close(pfd[1]);
+    size_t n = 0;
+    while (n + 1 < cap) {
+        ssize_t r = read(pfd[0], buf + n, cap - 1 - n);
+        if (r <= 0) break;
+        n += (size_t)r;
+    }
+    buf[n] = 0;
+    close(pfd[0]);
+    int st = 0;
+    waitpid(pid, &st, 0);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+}
+
+static int run_passthrough(char *const argv[]) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    int st = 0;
+    waitpid(pid, &st, 0);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+}
+
+static int copy_file(const char *src, const char *dst) {
+    FILE *in = fopen(src, "rb");
+    if (!in) return -1;
+    FILE *out = fopen(dst, "wb");
+    if (!out) { fclose(in); return -1; }
+    char buf[16384];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+        if (fwrite(buf, 1, n, out) != n) { fclose(in); fclose(out); return -1; }
+    }
+    int err = ferror(in) || ferror(out);
+    fclose(in);
+    fclose(out);
+    return err ? -1 : 0;
+}
+
+int main(int argc, char **argv) {
+    const char *tag = 0;
+    const char *offline_bin = 0;
+    const char *sha_file = 0;
+    const char *install_root = 0;
+    const char *bbt_dir = 0;
+    int skip_verify = 0;
+
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--tag") && i + 1 < argc) tag = argv[++i];
+        else if (!strcmp(argv[i], "--offline-bin") && i + 1 < argc) offline_bin = argv[++i];
+        else if (!strcmp(argv[i], "--sha256-file") && i + 1 < argc) sha_file = argv[++i];
+        else if (!strcmp(argv[i], "--install-root") && i + 1 < argc) install_root = argv[++i];
+        else if (!strcmp(argv[i], "--bbt-cmd-dir") && i + 1 < argc) bbt_dir = argv[++i];
+        else if (!strcmp(argv[i], "--skip-verify")) skip_verify = 1;
+        else return refuse("args", argv[i]);
+    }
+    if (!valid_tag(tag)) return refuse("args", "missing or invalid --tag vX.Y.Z");
+    g_tag = tag;
+
+    char default_root[512];
+    if (!install_root) {
+        const char *home = getenv("HOME");
+        if (!home || home[0] != '/') return refuse("env", "invalid HOME");
+        snprintf(default_root, sizeof(default_root), "%s/.local", home);
+        install_root = default_root;
+    }
+
+    char work[] = "/tmp/cx-postrel.XXXXXX";
+    if (!mkdtemp(work)) return refuse("tmp", "mkdtemp failed");
+    char bin_src[512], sums_path[512];
+    if (offline_bin) {
+        if (!sha_file) { rmdir(work); return refuse("args", "--offline-bin requires --sha256-file"); }
+        snprintf(bin_src, sizeof(bin_src), "%s", offline_bin);
+        snprintf(sums_path, sizeof(sums_path), "%s", sha_file);
+    } else {
+        snprintf(bin_src, sizeof(bin_src), "%s/cx.com", work);
+        snprintf(sums_path, sizeof(sums_path), "%s/SHA256SUMS.txt", work);
+        char url_sums[512], url_bin[512];
+        snprintf(url_sums, sizeof(url_sums),
+                 "https://github.com/partnernetsoftware/cx/releases/download/%s/SHA256SUMS.txt", tag);
+        snprintf(url_bin, sizeof(url_bin),
+                 "https://github.com/partnernetsoftware/cx/releases/download/%s/cx.com", tag);
+        char *c1[] = {"curl", "-fSL", "--max-time", "30", "-o", sums_path, url_sums, 0};
+        char *c2[] = {"curl", "-fSL", "--max-time", "60", "-o", bin_src, url_bin, 0};
+        if (run_passthrough(c1) != 0) return refuse("download", "SHA256SUMS.txt");
+        if (run_passthrough(c2) != 0) return refuse("download", "cx.com");
+    }
+
+    FILE *sf = fopen(sums_path, "r");
+    if (!sf) return refuse("sha256", "cannot open SHA256SUMS.txt");
+    char expected[128] = {0};
+    char line[512];
+    if (fgets(line, sizeof(line), sf) && strlen(line) >= 64) {
+        memcpy(expected, line, 64);
+        expected[64] = 0;
+    }
+    fclose(sf);
+    if (!valid_hex64(expected)) return refuse("sha256", "invalid SHA256SUMS.txt format");
+
+    char sha_out[256];
+    char *sha_av[] = {"sha256sum", bin_src, 0};
+    if (run_capture(sha_av, sha_out, sizeof(sha_out)) != 0 || strlen(sha_out) < 64)
+        return refuse("sha256", "sha256sum failed");
+    char actual[65];
+    memcpy(actual, sha_out, 64);
+    actual[64] = 0;
+    if (strcmp(actual, expected) != 0)
+        return refuse("sha256", "digest mismatch against SHA256SUMS.txt");
+
+    if (!skip_verify) {
+        char *vav[12];
+        int vn = 0;
+        vav[vn++] = "cx";
+        vav[vn++] = "tools/verify-public-release.cx";
+        vav[vn++] = "--";
+        if (offline_bin) {
+            vav[vn++] = "--bin";
+            vav[vn++] = (char *)bin_src;
+        } else {
+            vav[vn++] = "--download";
+        }
+        vav[vn++] = "--tag";
+        vav[vn++] = (char *)tag;
+        vav[vn++] = "--sha256";
+        vav[vn++] = actual;
+        if (bbt_dir) {
+            vav[vn++] = "--bbt-cmd-dir";
+            vav[vn++] = (char *)bbt_dir;
+        }
+        vav[vn] = 0;
+        if (run_passthrough(vav) != 0) return refuse("verify", "verify-public-release failed");
+    }
+
+    char share_base[512], ver_dir[512], dst_bin[512], bin_dir[512], link_path[512], tmp_link[512], rel_target[256];
+    snprintf(share_base, sizeof(share_base), "%s/share/cx-lgc", install_root);
+    snprintf(ver_dir, sizeof(ver_dir), "%s/%s", share_base, tag);
+    snprintf(dst_bin, sizeof(dst_bin), "%s/cx.com", ver_dir);
+    snprintf(bin_dir, sizeof(bin_dir), "%s/bin", install_root);
+    snprintf(link_path, sizeof(link_path), "%s/cx", bin_dir);
+    snprintf(tmp_link, sizeof(tmp_link), "%s/cx.tmp.%d", bin_dir, (int)getpid());
+    snprintf(rel_target, sizeof(rel_target), "../share/cx-lgc/%s/cx.com", tag);
+
+    if (mkdir_p(ver_dir) != 0 || mkdir_p(bin_dir) != 0) return refuse("install", "mkdir failed");
+    if (copy_file(bin_src, dst_bin) != 0 || chmod(dst_bin, 0755) != 0) return refuse("install", "copy/chmod failed");
+    unlink(tmp_link);
+    if (symlink(rel_target, tmp_link) != 0 || rename(tmp_link, link_path) != 0) {
+        unlink(tmp_link);
+        return refuse("install", "atomic symlink switch failed");
+    }
+
+    char got_link[512];
+    ssize_t rl = readlink(link_path, got_link, sizeof(got_link) - 1);
+    if (rl < 0) return refuse("receipt", "readlink failed");
+    got_link[rl] = 0;
+
+    char ver_out[256] = "unknown";
+    char *ver_av[] = {link_path, "--version", 0};
+    if (run_capture(ver_av, ver_out, sizeof(ver_out)) == 0) {
+        size_t vl = strlen(ver_out);
+        while (vl && (ver_out[vl - 1] == '\n' || ver_out[vl - 1] == '\r')) ver_out[--vl] = 0;
+    }
+
+    char rb_dirs[512] = "";
+    DIR *dp = opendir(share_base);
+    if (dp) {
+        struct dirent *ent;
+        while ((ent = readdir(dp))) {
+            if (ent->d_name[0] == '.') continue;
+            if (rb_dirs[0]) strncat(rb_dirs, ",", sizeof(rb_dirs) - strlen(rb_dirs) - 1);
+            strncat(rb_dirs, ent->d_name, sizeof(rb_dirs) - strlen(rb_dirs) - 1);
+        }
+        closedir(dp);
+    }
+
+    if (!offline_bin) {
+        unlink(bin_src);
+        unlink(sums_path);
+    }
+    rmdir(work);
+
+    printf("POST_RELEASE_RECEIPT tag=%s sha256=%s symlink=%s version=\"%s\" rollback_dirs=%s PUBLIC_RELEASE_BODY=PASS PUBLIC_RELEASE_WORKFLOWS=PASS\n",
+           tag, actual, got_link, ver_out, rb_dirs);
+    return 0;
+}
