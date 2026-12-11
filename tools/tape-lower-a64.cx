@@ -1,0 +1,300 @@
+/* P5 T1 Part 3: Table-driven Tapebin v1 (minor 2, opset 1) -> executable Linux AArch64 ELF64 emitter.
+ * Virtual registers r0..r7 map to x19..x26; scratch registers x9, x10; FP d0, d1.
+ * _start calls entry_fn, writes 8-byte little-endian r0 to fd 1 (SYS_write=64), exits with r0&0xff (SYS_exit=93).
+ */
+#define TAPE_AS_LIBRARY 1
+#include "tape-lower-proto.cx"
+#include <sys/stat.h>
+
+#define A64_MAX_CODE  65536
+#define A64_MAX_DATA  16384
+#define A64_MAX_SYMS  128
+#define A64_MAX_PATCH 512
+#define A64_VADDR_BASE 0x400000ULL
+#define A64_CODE_OFF   0x100ULL
+#define A64_DATA_OFF   0x10000ULL
+
+typedef struct {
+    uint32_t code[A64_MAX_CODE / 4];
+    int nwords;
+    uint8_t data[A64_MAX_DATA];
+    int dlen;
+    char lbl_name[A64_MAX_SYMS][64];
+    int lbl_word[A64_MAX_SYMS];
+    int nlbls;
+    char sym_name[A64_MAX_SYMS][64];
+    int sym_off[A64_MAX_SYMS];
+    int nsyms;
+    int patch_word[A64_MAX_PATCH];
+    char patch_lbl[A64_MAX_PATCH][64];
+    int patch_kind[A64_MAX_PATCH]; /* 0=b, 1=cbz, 2=bl */
+    int patch_reg[A64_MAX_PATCH];
+    int npatches;
+} A64Emit;
+
+static int a64_vreg(int vr) {
+    if (vr < 0 || vr > 7) return 19;
+    return 19 + vr;
+}
+
+static void a64_w(A64Emit *e, uint32_t w) {
+    if (e->nwords < A64_MAX_CODE / 4) e->code[e->nwords++] = w;
+}
+
+static void a64_mov_imm64(A64Emit *e, int rd, uint64_t val) {
+    a64_w(e, 0xd2800000u | (((uint32_t)(val & 0xffffu)) << 5) | (uint32_t)rd);
+    uint64_t h1 = (val >> 16) & 0xffffu;
+    uint64_t h2 = (val >> 32) & 0xffffu;
+    uint64_t h3 = (val >> 48) & 0xffffu;
+    if (h1) a64_w(e, 0xf2a00000u | ((uint32_t)h1 << 5) | (uint32_t)rd);
+    if (h2) a64_w(e, 0xf2c00000u | ((uint32_t)h2 << 5) | (uint32_t)rd);
+    if (h3) a64_w(e, 0xf2e00000u | ((uint32_t)h3 << 5) | (uint32_t)rd);
+}
+
+static int a64_find_lbl(A64Emit *e, const char *name) {
+    for (int i = 0; i < e->nlbls; i++)
+        if (strcmp(e->lbl_name[i], name) == 0) return e->lbl_word[i];
+    return -1;
+}
+
+static int a64_find_sym(A64Emit *e, const char *name) {
+    for (int i = 0; i < e->nsyms; i++)
+        if (strcmp(e->sym_name[i], name) == 0) return e->sym_off[i];
+    return -1;
+}
+
+static void a64_add_patch(A64Emit *e, int kind, const char *lbl, int reg) {
+    if (e->npatches < A64_MAX_PATCH) {
+        e->patch_word[e->npatches] = e->nwords;
+        strncpy(e->patch_lbl[e->npatches], lbl, 63);
+        e->patch_kind[e->npatches] = kind;
+        e->patch_reg[e->npatches] = reg;
+        e->npatches++;
+    }
+    a64_w(e, 0xd503201fu); /* nop placeholder */
+}
+
+static int a64_parse_hex(const char *hex, size_t n, uint8_t *out) {
+    for (size_t i = 0; i < n; i++) {
+        unsigned int v = 0;
+        for (int k = 0; k < 2; k++) {
+            char c = hex[i * 2 + k];
+            v <<= 4;
+            if (c >= '0' && c <= '9') v |= (unsigned int)(c - '0');
+            else if (c >= 'a' && c <= 'f') v |= (unsigned int)(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') v |= (unsigned int)(c - 'A' + 10);
+        }
+        out[i] = (uint8_t)v;
+    }
+    return 0;
+}
+
+static int tape_lower_to_a64_elf(const char *tape_path, const char *elf_path) {
+    FILE *f = fopen(tape_path, "r");
+    if (!f) return -1;
+
+    A64Emit *e = (A64Emit *)calloc(1, sizeof(A64Emit));
+    if (!e) { fclose(f); return -1; }
+
+    /* _start: bl main; sub sp, sp, #16; str x19, [sp]; write(1, sp, 8); exit(x19 & 0xff) */
+    int start_bl_idx = e->nwords;
+    a64_w(e, 0x94000000u); /* patched to bl main/entry */
+    a64_w(e, 0xd10043ffu); /* sub sp, sp, #16 */
+    a64_w(e, 0xf90003f3u); /* str x19, [sp] */
+    a64_w(e, 0xd2800020u); /* mov x0, #1 */
+    a64_w(e, 0x910003e1u); /* mov x1, sp */
+    a64_w(e, 0xd2800102u); /* mov x2, #8 */
+    a64_w(e, 0xd2800808u); /* mov x8, #64 (SYS_write) */
+    a64_w(e, 0xd4000001u); /* svc #0 */
+    a64_w(e, 0x92401e60u); /* and x0, x19, #0xff */
+    a64_w(e, 0xd2800ba8u); /* mov x8, #93 (SYS_exit) */
+    a64_w(e, 0xd4000001u); /* svc #0 */
+
+    int entry_word = -1;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p || *p == '#' || *p == '\n' || *p == '\r') continue;
+        char *toks[8];
+        int nt = 0;
+        while (*p && nt < 8) {
+            while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+            if (!*p) break;
+            toks[nt++] = p;
+            while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
+            if (*p) *p++ = 0;
+        }
+        if (nt == 0) continue;
+        if (strcmp(toks[0], ".end") == 0) break;
+        if (strcmp(toks[0], ".unit") == 0 || strcmp(toks[0], ".global") == 0 ||
+            strcmp(toks[0], ".extern") == 0 || strcmp(toks[0], ".gdef") == 0) continue;
+        size_t t0len = strlen(toks[0]);
+        if (t0len > 1 && toks[0][t0len - 1] == ':') {
+            toks[0][t0len - 1] = 0;
+            if (entry_word < 0) entry_word = e->nwords;
+            strncpy(e->lbl_name[e->nlbls], toks[0], 63);
+            e->lbl_word[e->nlbls++] = e->nwords;
+            continue;
+        }
+        if (strcmp(toks[0], ".str") == 0 && nt == 3) {
+            char *colon = strchr(toks[2], ':');
+            if (!colon) { fclose(f); free(e); return -1; }
+            *colon++ = 0;
+            size_t blen = (size_t)strtoull(toks[2], 0, 10);
+            strncpy(e->sym_name[e->nsyms], toks[1], 63);
+            e->sym_off[e->nsyms++] = e->dlen;
+            a64_parse_hex(colon, blen, e->data + e->dlen);
+            e->dlen = (e->dlen + (int)blen + 8) & ~7;
+            continue;
+        }
+        if (strcmp(toks[0], ".bss") == 0 && nt == 3) {
+            int sz = (int)strtoll(toks[2], 0, 10);
+            strncpy(e->sym_name[e->nsyms], toks[1], 63);
+            e->sym_off[e->nsyms++] = e->dlen;
+            e->dlen = (e->dlen + sz + 8) & ~7;
+            continue;
+        }
+
+        int op = find_op(toks[0]);
+        if (op < 0) { fclose(f); free(e); return -1; }
+        const char *sh = g_op_shape[op];
+        int vr[4], nvr = 0;
+        int64_t im[2]; int nim = 0;
+        const char *sym = 0;
+        for (int k = 0; sh[k]; k++) {
+            if (sh[k] == 'r') vr[nvr++] = a64_vreg(parse_reg(toks[k + 1]));
+            else if (sh[k] == 'i' || sh[k] == 'c') im[nim++] = strtoll(toks[k + 1], 0, 10);
+            else if (sh[k] == 'L' || sh[k] == 's') sym = toks[k + 1];
+        }
+        switch (op) {
+        case 0: a64_mov_imm64(e, vr[0], (uint64_t)im[0]); break;
+        case 1: a64_w(e, 0xaa0003e0u | ((uint32_t)vr[1] << 16) | (uint32_t)vr[0]); break;
+        case 2: a64_w(e, 0x8b000000u | ((uint32_t)vr[2] << 16) | ((uint32_t)vr[1] << 5) | (uint32_t)vr[0]); break;
+        case 3: a64_w(e, 0xcb000000u | ((uint32_t)vr[2] << 16) | ((uint32_t)vr[1] << 5) | (uint32_t)vr[0]); break;
+        case 4: a64_w(e, 0x9b007c00u | ((uint32_t)vr[2] << 16) | ((uint32_t)vr[1] << 5) | (uint32_t)vr[0]); break;
+        case 5: a64_w(e, 0xca000000u | ((uint32_t)vr[2] << 16) | ((uint32_t)vr[1] << 5) | (uint32_t)vr[0]); break;
+        case 6: a64_w(e, 0x8a000000u | ((uint32_t)vr[2] << 16) | ((uint32_t)vr[1] << 5) | (uint32_t)vr[0]); break;
+        case 7: a64_w(e, 0xaa000000u | ((uint32_t)vr[2] << 16) | ((uint32_t)vr[1] << 5) | (uint32_t)vr[0]); break;
+        case 8: a64_w(e, 0x9ac02000u | ((uint32_t)vr[2] << 16) | ((uint32_t)vr[1] << 5) | (uint32_t)vr[0]); break;
+        case 9: a64_w(e, 0x9ac02400u | ((uint32_t)vr[2] << 16) | ((uint32_t)vr[1] << 5) | (uint32_t)vr[0]); break;
+        case 10: a64_w(e, 0x9ac02800u | ((uint32_t)vr[2] << 16) | ((uint32_t)vr[1] << 5) | (uint32_t)vr[0]); break;
+        case 11: a64_w(e, 0x9ac00c00u | ((uint32_t)vr[2] << 16) | ((uint32_t)vr[1] << 5) | (uint32_t)vr[0]); break;
+        case 12:
+            a64_w(e, 0x9ac00c00u | ((uint32_t)vr[2] << 16) | ((uint32_t)vr[1] << 5) | 9u);
+            a64_w(e, 0x9b008000u | ((uint32_t)vr[2] << 16) | ((uint32_t)vr[1] << 10) | (9u << 5) | (uint32_t)vr[0]);
+            break;
+        case 15: case 16: case 17: case 18: case 19: case 20: {
+            a64_w(e, 0xeb00001fu | ((uint32_t)vr[2] << 16) | ((uint32_t)vr[1] << 5));
+            uint32_t icond = 10u; /* 15: slt -> inv ge (10) */
+            if (op == 16) icond = 12u; /* sle -> inv gt (12) */
+            else if (op == 17) icond = 2u; /* ult (lo=3) -> inv hs (2) */
+            else if (op == 18) icond = 8u; /* ule (ls=9) -> inv hi (8) */
+            else if (op == 19) icond = 1u; /* eq -> inv ne (1) */
+            else if (op == 20) icond = 0u; /* ne -> inv eq (0) */
+            a64_w(e, 0x9a9f07e0u | (icond << 12) | (uint32_t)vr[0]);
+            break;
+        }
+        case 21:
+            a64_mov_imm64(e, 9, (uint64_t)im[0]);
+            a64_w(e, 0xf8696800u | ((uint32_t)vr[1] << 5) | (uint32_t)vr[0]);
+            break;
+        case 22:
+            a64_mov_imm64(e, 9, (uint64_t)im[0]);
+            a64_w(e, 0xf8296800u | ((uint32_t)vr[0] << 5) | (uint32_t)vr[1]);
+            break;
+        case 25: {
+            int soff = a64_find_sym(e, sym);
+            if (soff < 0) { fclose(f); free(e); return -1; }
+            a64_mov_imm64(e, vr[0], A64_VADDR_BASE + A64_DATA_OFF + (uint64_t)soff);
+            break;
+        }
+        case 27: a64_add_patch(e, 0, sym, 0); break;
+        case 28: a64_add_patch(e, 1, sym, vr[0]); break;
+        case 29:
+            a64_w(e, 0xf81f0ffeu); /* str x30, [sp, #-16]! */
+            a64_add_patch(e, 2, sym, 0);
+            a64_w(e, 0xf84107feu); /* ldr x30, [sp], #16 */
+            break;
+        case 37: a64_w(e, 0xd65f03c0u); break;
+        case 47: a64_w(e, 0xd503201fu); break;
+        case 48: case 49: case 50: case 51: {
+            a64_w(e, 0x9e670000u | ((uint32_t)vr[1] << 5) | 0u);
+            a64_w(e, 0x9e670000u | ((uint32_t)vr[2] << 5) | 1u);
+            uint32_t fop = 0x1e612800u;
+            if (op == 49) fop = 0x1e613800u;
+            else if (op == 50) fop = 0x1e610800u;
+            else if (op == 51) fop = 0x1e611800u;
+            a64_w(e, fop);
+            a64_w(e, 0x9e660000u | (0u << 5) | (uint32_t)vr[0]);
+            break;
+        }
+        case 62:
+            a64_w(e, 0x9e620000u | ((uint32_t)vr[1] << 5) | 0u);
+            a64_w(e, 0x9e660000u | (0u << 5) | (uint32_t)vr[0]);
+            break;
+        case 66:
+            a64_w(e, 0x9e670000u | ((uint32_t)vr[1] << 5) | 0u);
+            a64_w(e, 0x9e780000u | (0u << 5) | (uint32_t)vr[0]);
+            break;
+        default:
+            fclose(f); free(e); return -1;
+        }
+    }
+    fclose(f);
+
+    if (entry_word < 0) entry_word = a64_find_lbl(e, "main");
+    if (entry_word < 0) { free(e); return -1; }
+    int32_t erel = entry_word - start_bl_idx;
+    e->code[start_bl_idx] = 0x94000000u | ((uint32_t)erel & 0x03ffffffu);
+
+    for (int i = 0; i < e->npatches; i++) {
+        int lw = a64_find_lbl(e, e->patch_lbl[i]);
+        if (lw < 0) { free(e); return -1; }
+        int32_t rel = lw - e->patch_word[i];
+        if (e->patch_kind[i] == 0) {
+            e->code[e->patch_word[i]] = 0x14000000u | ((uint32_t)rel & 0x03ffffffu);
+        } else if (e->patch_kind[i] == 1) {
+            e->code[e->patch_word[i]] = 0xb4000000u | (((uint32_t)rel & 0x7ffffu) << 5) | (uint32_t)e->patch_reg[i];
+        } else {
+            e->code[e->patch_word[i]] = 0x94000000u | ((uint32_t)rel & 0x03ffffffu);
+        }
+    }
+
+    size_t total_sz = (size_t)A64_DATA_OFF + (size_t)A64_MAX_DATA;
+    uint8_t *elf = (uint8_t *)calloc(1, total_sz);
+    if (!elf) { free(e); return -1; }
+
+    elf[0] = 0x7f; elf[1] = 'E'; elf[2] = 'L'; elf[3] = 'F';
+    elf[4] = 2; elf[5] = 1; elf[6] = 1;
+    *(uint16_t *)(elf + 16) = 2;
+    *(uint16_t *)(elf + 18) = 183; /* EM_AARCH64 */
+    *(uint32_t *)(elf + 20) = 1;
+    *(uint64_t *)(elf + 24) = A64_VADDR_BASE + A64_CODE_OFF;
+    *(uint64_t *)(elf + 32) = 64;
+    *(uint16_t *)(elf + 52) = 64;
+    *(uint16_t *)(elf + 54) = 56;
+    *(uint16_t *)(elf + 56) = 1;
+
+    uint8_t *ph = elf + 64;
+    *(uint32_t *)(ph + 0) = 1; /* PT_LOAD */
+    *(uint32_t *)(ph + 4) = 7; /* PF_R | PF_W | PF_X */
+    *(uint64_t *)(ph + 8) = 0;
+    *(uint64_t *)(ph + 16) = A64_VADDR_BASE;
+    *(uint64_t *)(ph + 24) = A64_VADDR_BASE;
+    *(uint64_t *)(ph + 32) = total_sz;
+    *(uint64_t *)(ph + 40) = total_sz;
+    *(uint64_t *)(ph + 48) = 0x1000;
+
+    memcpy(elf + A64_CODE_OFF, e->code, (size_t)e->nwords * 4);
+    memcpy(elf + A64_DATA_OFF, e->data, (size_t)e->dlen);
+
+    FILE *of = fopen(elf_path, "wb");
+    if (!of) { free(elf); free(e); return -1; }
+    fwrite(elf, 1, total_sz, of);
+    fclose(of);
+    chmod(elf_path, 0755);
+    free(elf);
+    free(e);
+    return 0;
+}
