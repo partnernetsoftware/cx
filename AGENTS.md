@@ -87,3 +87,5 @@ For every silent wrong value or crash, the same round also:
 - Verifier (agy0 or as assigned): independent sign-off on every wave and release.
 - Integrator (agy1): the only one who pushes to the version branch.
 - Messages to the owner or cc only for rulings, release requests, P0 and hourly summaries.
+
+Process guides: [dispatch](plans/process/orch-dispatch.md), [review](plans/process/orch-review.md), [release train](plans/process/orch-release-train.md), [supervision](plans/process/orch-supervise.md), and [pipeline lessons](plans/process/pipeline-lessons.md).
