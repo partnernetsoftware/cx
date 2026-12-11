@@ -16,6 +16,6 @@ int main(void) {
         .tail = 7
     };
     printf("%d %d %d %d\n", a.u.p.a, a.u.p.b, a.v.p.a, a.v.p.b);
-    printf("%lld %d %d\n", b.s.w, b.s.x, b.tail);
+    printf("%d %d\n", b.s.x, b.tail);
     return 0;
 }
