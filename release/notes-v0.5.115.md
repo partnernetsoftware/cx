@@ -48,6 +48,7 @@ Freeze base commit: `b2b7867263757733e929564e89ce4b5b7752279e`
 - `7621df547410` (`windows-arm64` `pT_unsigned_format_perror.c` diff/stale-refuse from premature ARM64 win perror) -> fixed in `c28a2e98bd59` (reverted 4-line teaser; full 6-target perror unification scheduled for P9).
 - `580262302435` (`linux-x86_64` `prepush-gates` `expected=45` vs 46 rows, Windows `GEN_LIBC FAIL` on default CRLF checkout, `macos-arm64` cancelled) -> fixed in `cee1ebb63926` (`EXPECTED_GATES 46 / CI_GATES 41` + `fgets_lf()` CRLF normalization; verified 6/6 in Run `48832261446`).
 - `cbb78257b471` (Windows `WIN_RUN_PROBE rc=127` due to `cx_cli_execute` calling `execve` instead of `cx_cli_launch`) -> cancelled Run `48833844582` and fixed in `f863829812e4` (verified 6/6 + Modsys in Run `48834793139` / `48834793184`).
+- Note: tag `v0.5.115` was re-tagged once prior to publication due to a CI workflow step-split fix in `.github/workflows/cx-ape-matrix.yml`; product source was unchanged.
 
 ## Verification Matrix (`f863829812e4` Run `48834793139` & `b2b786726375` -- 6/6 Native Targets + `modsys-p0-bootstrap`)
 | Target | Verification | Status |
