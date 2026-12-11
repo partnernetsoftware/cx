@@ -121,3 +121,11 @@ API inventory entries should distinguish exported, proposed and aliased names, c
 ### Platform ABI
 
 All cx targets use the unified LP64 data model (`sizeof(long) == 8`, `sizeof(void *) == 8`). On Windows targets (`win/x86_64`, `win/arm64`), bitfield layout follows Microsoft rules (matching MSVC and MinGW `-mms-bitfields`), while `long` remains 64-bit LP64; structs containing `long` bitfields are therefore not guaranteed ABI-compatible with MSVC or MinGW LLP64 layouts.
+
+### `long double` Platform ABI
+
+| Targets | Representation | `sizeof(long double)` | `_Alignof(long double)` |
+|---|---|---:|---:|
+| `linux-x86_64`, `macos-x86_64`, `windows-x86_64` (MinGW ref) | x87 80-bit extended | 16 | 16 |
+| `linux-arm64` | IEEE binary128 | 16 | 16 |
+| `macos-arm64`, `windows-arm64` | IEEE binary64 | 8 | 8 |

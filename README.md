@@ -15,7 +15,7 @@ Use `cx run examples/hello.cx a b`, `cx build examples/hello.cx -o hello`, or
 `cx check examples/hello.cx`. `cx test [PATH]` runs files ending in `_test.cx`
 or `_test.c` without arguments (default: `tests/`). Run `cx help` for usage.
 
-Arm distribution: `cx.com` is the default logic arm (`~/.local/share/cx-lgc/<tag>/cx.com`), `cx-nn.com` is the experimental NN arm (after N0+N1, `~/.local/share/cx-nn/<tag>/cx-nn.com`), and the `~/.local/bin/cx` symlink selects the default arm.
+Arm distribution: download `cx.com` and run `./cx.com --install` (extracts and SHA256-verifies the native binary into `~/.local/share/cx-lgc/v<VER>/cx` and symlinks `~/.local/bin/cx`, keeping previous versions for rollback; zero external interpreters). `cx-nn.com` is the experimental NN arm (`~/.local/share/cx-nn/<tag>/cx-nn.com`).
 
 <a id="positioning"></a>
 ## Brand Positioning: Why `cx` (Not a Raw `unisacc` Dump)
@@ -43,10 +43,9 @@ Arm distribution: `cx.com` is the default logic arm (`~/.local/share/cx-lgc/<tag
 <a id="docs"></a>
 ## Documentation & Handshake Specs
 
-- **Architecture & Brand Blueprint:** [English (`docs/BLUEPRINT.md`)](docs/BLUEPRINT.md) · [Chinese (`docs/BLUEPRINT_zh.md`)](docs/BLUEPRINT_zh.md)
+- **Architecture & Brand Blueprint:** [English (`docs/BLUEPRINT.md`)](docs/BLUEPRINT.md)
 - **GCC and Clang host drivers:** [English (`docs/HOST-DRIVERS.md`)](docs/HOST-DRIVERS.md) · [Chinese (`docs/HOST-DRIVERS_zh.md`)](docs/HOST-DRIVERS_zh.md)
 - **`cx` CLI & `cx.toml` / `cx.lock` Spec:** [English (`docs/CLI-AND-PKG-SPEC.md`)](docs/CLI-AND-PKG-SPEC.md) · [Chinese (`docs/CLI-AND-PKG-SPEC_zh.md`)](docs/CLI-AND-PKG-SPEC_zh.md)
-- **`v0.2.0` Cutover Handshake Checklist:** [English (`docs/CUTOVER-CHECKLIST.md`)](docs/CUTOVER-CHECKLIST.md) · [Chinese (`docs/CUTOVER-CHECKLIST_zh.md`)](docs/CUTOVER-CHECKLIST_zh.md)
 
 <a id="license"></a>
 ## License

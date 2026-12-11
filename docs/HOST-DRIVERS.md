@@ -1,5 +1,7 @@
 # GCC and Clang host drivers for CX
 
+Status: current
+
 English | [中文](HOST-DRIVERS_zh.md)
 
 `cx-gcc.com` and `cx-clang.com` share a CX module planner that expands `.cx` sources before handing compilation and linking to `gcc` or `clang` on `PATH`. Neither is `cx.com`, and neither bundles its host compiler. Running an existing driver does not require `unisacc.com`; building an APE driver requires a bootstrap compiler and packer.

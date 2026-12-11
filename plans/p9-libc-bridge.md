@@ -1,0 +1,170 @@
+# P9: libc bridge: tiny asm forwarding to the system libc (cc, 2026-12-12 00:10)
+
+Owner idea, learned from tinycc: do not carry or recompile a C library. Forward libc calls to the
+system's own libc through minimal machine-code stubs, and keep the forwarding layer table-driven and
+tiny.
+
+## Today (evidence, origin/v0.5.115)
+- `src/cx_libc_gen.cx` embeds 140 KB of std/libc C source as string literals. Every user compile
+  parses and compiles the parts it needs, which costs D5 compile time and D4 `-run` cold start.
+- Each of the four APE slices carries the whole libc source again.
+- macOS output uses raw syscalls (`svc 0x80`, `0x2000000|n` class numbers, `SYS_gettimeofday`).
+  Apple does not guarantee the syscall ABI; only libSystem is stable. This is a correctness risk on
+  every macOS update, and it is why `clock_gettime` and `environ` broke today.
+- `hello.c` (printf): cx static output is 22,889 B; gcc -O2 dynamic is 15,960 B; tcc dynamic is a few
+  KB.
+
+## Design
+
+### B1. One forwarding table, generated
+- `facts/libc-bridge.tsv` has one row per bridged function: the std L0 symbol, the system symbol per
+  target (glibc/musl, libSystem, ucrt/kernel32), the calling convention class and the variadic flag.
+- A generator with `--check` emits, for each target:
+  - the import records;
+  - one stub per function: on x86_64 `jmp *[rip+GOT]` (6 bytes); on arm64 `adrp/ldr/br` (12 bytes).
+- No hand-written per-function asm.
+
+### B2. Object-format import machinery, shared (ties to R3)
+- **ELF:** PT_INTERP + DT_NEEDED libc + GOT/PLT-less direct GOT calls (no lazy binding).
+- **Mach-O:** LC_LOAD_DYLIB libSystem + chained fixups / `__got`.
+- **PE:** the IAT already exists (`cx_pe64_set_imports`); extend it to ucrt.
+- All of this lives in `cx_elf64`, `cx_macho` and `cx_pe64` only.
+
+### B3. Per-target default (owner, 2026-12-12: all six targets bridge to the system libc)
+| Target | Default | Reserved option |
+|---|---|---|
+| Linux (both) | system libc bridge (glibc; musl recognised by its loader path) | `--libc=static` (L0 syscalls), kept as a reserved slot, not optimised now |
+| macOS (both) | libSystem bridge | none (raw syscalls are not a supported ABI) |
+| Windows (both) | kernel32 + ucrt bridge | none |
+No special effort for agy2 or containers: they run on hosts with a system libc.
+
+### B4. `-run` the tcc way
+- In `-run` mode, resolve bridged symbols once in-process (dlopen/dlsym via `std/sys/dl.cx`) and
+  write the addresses into the GOT of the in-memory image.
+- Nothing from libc is compiled at run time.
+- Expected: a large D4 cold-start and D5 gain.
+
+### B5. What stays in cx (std/libc .cx)
+- Functions where cx must behave the same on all six targets, or where the system versions differ:
+  - printf formatting of nan/inf;
+  - strerror text;
+  - sscanf varargs (fixed today);
+  - deterministic qsort.
+- These stay as portable cx code, compiled once per target at compiler build time as precompiled
+  blobs (R4), not reparsed per user compile.
+- The bridge table marks each function `bridge` or `cx`. Rows may move between the two only with an
+  oracle test proving identical output.
+
+### B6. Hot paths in asm (ties to the earlier asm ruling)
+- memcpy, memset, strlen, memchr, strcmp and memcmp: on Linux static builds use the SSE2/NEON versions
+  in cx-pkgs std; on bridged targets call the system versions, which are already tuned.
+
+## Fit with the architecture
+- The bridge is the std L0 layer itself. Only L0 touches the system libc; modules above see the same
+  `#pragma cx use` API. No `#include` returns.
+- It shrinks the unsafe surface: raw syscall code on macOS and Windows goes away.
+
+## Metrics (before and after, per target)
+| Measure | Today | Target |
+|---|---|---|
+| hello binary bytes | 22,889 (static, Linux) | <= 4 KB bridged; static unchanged or smaller |
+| D4 `-run` cold, native ELF | about 2.6 ms | below bun (1.0 ms) |
+| D5 compile (`fib.c`) | 18.6-23.2 ms | -30% |
+| compiler slice bytes | about 2.42 MB | -140 KB or more (embedded libc source gone) |
+| macOS raw syscall sites in src | > 0 | 0 |
+
+## Slices
+- **S1 (v0.5.116):**
+  - the bridge table and generator;
+  - macOS libSystem bridge for the functions the std L0 uses today;
+  - raw syscall sites on macOS ratcheted to 0;
+  - native CI on both macOS cells.
+- **S2 (v0.5.117):**
+  - Windows ucrt bridge;
+  - `-run` dlsym binding;
+  - the D4/D5 measurement.
+- **S3 (v0.5.118):**
+  - Linux default switches to the system libc bridge; `--libc=static` kept as a reserved slot;
+  - std/libc precompiled blobs replacing the source strings (R4);
+  - `cx_libc_gen.cx` retired.
+
+## 7. Thin std over the bridge (cc, 2026-12-12; owner: std + libc should become very thin, with no performance loss)
+
+### Today, measured (cx-pkgs origin/main, cx origin/v0.5.115)
+- `std/sys` + `std/libc`: 52 files, 475,211 B. Largest:
+  - fs 68 KB, proc 64 KB, sysnums 44 KB, net 40 KB, posix 37 KB;
+  - time 18 KB, sig 17 KB, cx_time_fmt 16 KB.
+- Per-OS files: `cx_darwin_dirent`, `cx_perror_linux`, `cx_stdout_linux`, `netwin`.
+- Compiler-side generated tables: `cx_libc_gen` 144 KB, `cx_syscalls_gen` 5.7 KB, `cx_posix_abi_gen`
+  4.7 KB.
+- Most of this re-implements what every system libc already does: syscall numbers per OS, dirent
+  layouts, errno text, stdio buffering, time formatting.
+
+### Target layering
+1. **L0 = `facts/libc-bridge.tsv` + generated stubs.**
+   - Zero hand-written code per function.
+   - Calls are a direct GOT jump, the same cost as `gcc -fno-plt`. There is no wrapper frame, so there
+     is no performance loss; vectorised memcpy and friends come for free from the system libc.
+2. **std/sys = contracts, not implementations.**
+   - Each exported function is either the bridged libc function itself (same name, same ABI), or a
+     thin wrapper that only:
+     - maps errors to the std error model;
+     - enforces the P7 module contract (bounds, ownership, nullability).
+   - No syscall numbers, no struct layouts, no per-OS files.
+3. **Shims only where libc itself differs and cx promises one behaviour.**
+   - Windows gaps (fork/exec spawn model, poll, signals, dirent);
+   - output-text consistency (nan/inf, strerror);
+   - deterministic qsort.
+   - Every shim is listed in the table with its reason, and each needs an oracle test proving it is
+     needed.
+4. **Linux-only extras** (landlock, inotify) go through the bridged `syscall()` libc entry, with the
+   numbers taken from the libc headers' facts. No sysnums table of our own.
+
+### Targets (each is a gate with an only-shrink ratchet)
+| Measure | Today | Target |
+|---|---|---|
+| std/sys + std/libc bytes | 475 KB | <= 64 KB (owner 2026-12-12), stretch <= 32 KB |
+| per-OS std files | 4 | 0 (shims are per-function rows, not per-OS files) |
+| sysnums / syscall-number rows | 44 KB of tables | 0 on bridged targets |
+| compiler embedded libc source | 144 KB | 0 (`cx_libc_gen.cx` retired) |
+| shims | n/a | listed, each with a reason and an oracle test |
+| per-call overhead vs gcc | n/a | equal: one indirect jump (bench: 10M calls of strlen/memcpy/write) |
+
+### Order of work inside S1 (Linux + macOS)
+1. Bridge table schema, generator `--check`, ELF and Mach-O import emission. Test: hello, printf,
+   fopen/fread, opendir/readdir, clock_gettime, getenv on 4 cells.
+2. Move std/sys fs, time, env and io to bridged calls. Delete their syscall paths, `cx_darwin_dirent`,
+   `cx_stdout_linux` and `cx_perror_linux`. Oracle tests must stay byte-identical.
+3. Measure D4, D5, hello size and the per-call bench before and after; report in the freeze request.
+4. cc reviews the bridge table schema and the shim list before step 2 starts.
+
+### Why 64 KB is reachable (owner raised the target from 120 KB, 2026-12-12)
+- Bridge stubs: about 500 functions x 6-12 B = 3-6 KB of machine code, all generated from one table.
+- Contracts: error mapping and P7 checks are one shared asm or cx helper per error-model class
+  (pure, errno-int, errno-ptr, handle), not per function. That is about 10 classes, roughly 2 KB.
+- Shims: Windows process/poll/signal/dirent, nan/inf and strerror text, deterministic qsort. Each is
+  small; budget 20-30 KB in total.
+- Hot paths (memcpy/memset/strlen/memchr/strcmp/memcmp) come from the system libc on bridged
+  targets, so they cost 0 bytes; the reserved static slot carries its own asm versions outside this
+  budget.
+- Total estimate: 25-40 KB. The 64 KB gate leaves room; 32 KB is the stretch.
+
+## 8. Future: the same table drives a cx mini libc for embedded and new ISAs (owner, 2026-12-12)
+- The bridge table is the single contract between cx programs and "a libc". Each row is resolved one
+  of two ways:
+  - (a) forward to a system libc through a GOT stub (hosted targets);
+  - (b) link a cx mini libc implementation of that row (targets with no system libc: bare metal,
+    RTOS, new ISAs such as RISC-V or Xtensa).
+- The reserved `--libc=static` slot becomes `--libc=cx-mini`. It is built from the same rows, with
+  per-row implementations in cx-pkgs `std/mini/` over a tiny per-board L0 (putc, sbrk or a static
+  heap, a clock, exit).
+- Porting cx to a new ISA then needs only:
+  - a backend (Tape lowering, P5);
+  - the object writer;
+  - the mini L0 for the board.
+  Every cx program above the std contracts moves unchanged.
+- Design constraints to keep now, so this stays cheap later:
+  - no row may assume an OS;
+  - `contract` and `err_model` stay target-neutral;
+  - shims stay portable cx (they are already the core of a mini libc).
+- Not scheduled. Roadmap backlog after P5 T4 and P9 S3.

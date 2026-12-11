@@ -19,6 +19,13 @@ history here (history lives in git and `release/`).
   Rust-grade safety and better design (D7), single-APE portability and byte-identical
   reproducibility (D8-D9), and cargo/go-class developer and agent experience (D10-D11).
 - Real users: agy2 `bbt-zgrid` production (since v0.5.101), moltbaby tools, cx's own tools.
+- Authoritative active documents (all historical plans/docs live under `archive/`):
+  `prd.md`, `AGENTS.md`, `docs/BLUEPRINT.md`, `docs/CLI-AND-PKG-SPEC.md`, `docs/HOST-DRIVERS.md`,
+  `plans/north-star.md`, `plans/roadmap.md`, `plans/test-strategy.md`,
+  `plans/p2-cli-design.md`, `plans/p3-workspace-design.md`, `plans/p4-spec-design.md`,
+  `plans/p5-tape-ir-design.md`, `plans/p6-nn-arm-design.md`, `plans/p7-safety-design.md`,
+  `plans/p8-cxc-container.md`, `plans/p9-libc-bridge.md`, `plans/quality-next.md`, `plans/reuse-design.md`,
+  `plans/unisacc-tools-triage.md`, `plans/devsvc-eval.md`, and `spec/`.
 
 ## 2. Repository map
 

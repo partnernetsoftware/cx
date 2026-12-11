@@ -1,6 +1,6 @@
 # `cx` CLI 与库包管理规范（`v0.2.0` 目标规格）
 
-[English](CLI-AND-PKG-SPEC.md) | [架构蓝图](BLUEPRINT_zh.md) | [v0.2.0 迁移交接清单](CUTOVER-CHECKLIST_zh.md)
+[English](CLI-AND-PKG-SPEC.md) | [架构蓝图](BLUEPRINT.md)
 
 > **文档定位：** 定义 `cx.com v0.2.0` 面向用户与 AI Agent 的命令行交互界面、单文件脚本直跑机制以及对接 `partnernetsoftware/cx-pkgs`（`std/` + `pkgs/`）的 `cx.toml` / `cx.lock` 包管理协议。
 

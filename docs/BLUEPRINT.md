@@ -1,6 +1,8 @@
 # `cx` Product Storefront & Ecosystem Blueprint (`v0.2.0` Baseline)
 
-[中文版 (Chinese)](BLUEPRINT_zh.md) | [Back to README](../README.md)
+Status: current
+
+[Back to README](../README.md)
 
 > **Context (2026-12-01):** Active compiler R&D (`v0.1.16` / `v0.1.17`) and standard-library extraction (`STD-1`..`STD-8` into `cx-pkgs/std/`) run in [partnernetsoftware/unisacc](https://github.com/partnernetsoftware/unisacc) and `partnernetsoftware/cx-pkgs`. This document defines **what `partnernetsoftware/cx` contains**, **why it is a clean product storefront rather than a wholesale `unisacc` dump**, and **how `cx` + `cx-pkgs` form a self-owned industrial stack** once `v0.2.0` ships.
 
