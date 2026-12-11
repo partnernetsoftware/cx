@@ -148,3 +148,23 @@ No special effort for agy2 or containers: they run on hosts with a system libc.
   targets, so they cost 0 bytes; the reserved static slot carries its own asm versions outside this
   budget.
 - Total estimate: 25-40 KB. The 64 KB gate leaves room; 32 KB is the stretch.
+
+## 8. Future: the same table drives a cx mini libc for embedded and new ISAs (owner, 2026-12-12)
+- The bridge table is the single contract between cx programs and "a libc". Each row is resolved one
+  of two ways:
+  - (a) forward to a system libc through a GOT stub (hosted targets);
+  - (b) link a cx mini libc implementation of that row (targets with no system libc: bare metal,
+    RTOS, new ISAs such as RISC-V or Xtensa).
+- The reserved `--libc=static` slot becomes `--libc=cx-mini`. It is built from the same rows, with
+  per-row implementations in cx-pkgs `std/mini/` over a tiny per-board L0 (putc, sbrk or a static
+  heap, a clock, exit).
+- Porting cx to a new ISA then needs only:
+  - a backend (Tape lowering, P5);
+  - the object writer;
+  - the mini L0 for the board.
+  Every cx program above the std contracts moves unchanged.
+- Design constraints to keep now, so this stays cheap later:
+  - no row may assume an OS;
+  - `contract` and `err_model` stay target-neutral;
+  - shims stay portable cx (they are already the core of a mini libc).
+- Not scheduled. Roadmap backlog after P5 T4 and P9 S3.
