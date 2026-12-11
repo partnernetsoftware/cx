@@ -4,26 +4,16 @@
  * In the table, @host SOURCE... => ARGS... builds a .cx check with host cc.
  * CC is an optional executable name, not a shell command. Gate stderr/stdout go to private logs.
  */
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <dirent.h>
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <errno.h>
-#include <sys/wait.h>
-#include <time.h>
-#include <unistd.h>
-#if !defined(__UNISA__) && !defined(__CX__)
-#include "../include/cx-nested.h"
-#endif
-#include "cx-pkgs-lock.cx"
+#pragma cx use cx_pkgs_lock::pkgs_check
+#pragma cx use sys.time::sy_mono_ns
 
 #define MAX_PATH 4096
 #define MAX_ARGV 64
-#define EXPECTED_GATES 36
-#define CI_GATES 32
+#define EXPECTED_GATES 41
+#define CI_GATES 37
 #define TOTAL_SECONDS 86
+#define MAX_SOURCES 48
+#define MAX_SEED_FLAGS 16
 
 typedef struct {
     char id[64];
@@ -40,8 +30,9 @@ static long long now(void);
 
 static char scratch[MAX_PATH];
 static char g1[MAX_PATH], g2[MAX_PATH], g3[MAX_PATH], cboot[MAX_PATH], trial[MAX_PATH];
-static char sources[48][256];
-static int source_count;
+static char sources[MAX_SOURCES][256], seed_sources[MAX_SOURCES][256], seed_flags[MAX_SEED_FLAGS][128];
+static int source_count, seed_count, seed_flag_count;
+static char source_manifest[256];
 static const char *bootstrap, *previous, *molt, *bbt, *host_cc;
 static int ci_mode;
 static int corpus_total, corpus_failed;
@@ -83,8 +74,35 @@ static int run(const char *cwd, const char *log, int seconds, char **cmd) {
     return (status >> 8) & 255;
 }
 
+static int load_seed_facts(void) {
+    FILE *f = fopen("facts/seed-build.tsv", "r");
+    if (!f) return 0;
+    char line[288];
+    int ok = fgets(line, sizeof line, f) && !strcmp(line, "key\tvalue\n");
+    while (ok && fgets(line, sizeof line, f)) {
+        size_t n = strlen(line);
+        if (!n || line[n - 1] != '\n') { ok = 0; break; }
+        line[--n] = 0;
+        if (n && line[n - 1] == '\r') line[--n] = 0;
+        char *value = strchr(line, '\t');
+        if (!value || !value[1] || strchr(value + 1, '\t')) { ok = 0; break; }
+        *value++ = 0;
+        if (!strcmp(line, "sources_file") && !source_manifest[0] && strlen(value) < sizeof source_manifest)
+            strcpy(source_manifest, value);
+        else if (!strcmp(line, "flag") && seed_flag_count < MAX_SEED_FLAGS && strlen(value) < sizeof seed_flags[0])
+            strcpy(seed_flags[seed_flag_count++], value);
+        else if (!strcmp(line, "seed_source") && seed_count < MAX_SOURCES && strlen(value) < sizeof seed_sources[0] &&
+                 (!strncmp(value, "src/", 4) || !strncmp(value, "cli/", 4)) && access(value, R_OK) == 0)
+            strcpy(seed_sources[seed_count++], value);
+        else ok = 0;
+    }
+    ok = ok && !ferror(f) && source_manifest[0] && seed_flag_count && seed_count;
+    fclose(f);
+    return ok;
+}
+
 static int load_sources(void) {
-    FILE *f = fopen("src/selfhost-sources.txt", "r");
+    FILE *f = fopen(source_manifest, "r");
     if (!f) return 0;
     char line[256];
     while (fgets(line, sizeof line, f)) {
@@ -93,7 +111,7 @@ static int load_sources(void) {
         line[--n] = 0;
         if (n && line[n - 1] == '\r') line[--n] = 0;
         if (!n) continue;
-        if (source_count == 48 || strncmp(line, "src/", 4) || access(line, R_OK) != 0) { fclose(f); return 0; }
+        if (source_count == MAX_SOURCES || strncmp(line, "src/", 4) || access(line, R_OK) != 0) { fclose(f); return 0; }
         strcpy(sources[source_count], line);
         source_count++;
     }
@@ -102,30 +120,57 @@ static int load_sources(void) {
     return ok;
 }
 
-static int build(const char *compiler, const char *out, const char *log, int sec, int host) {
+static int build_native(const char *compiler, const char *out, const char *log, int sec) {
     char *av[MAX_ARGV];
-    char flag_buf[16][128];
     int n = 0;
     av[n++] = (char *)compiler;
-    if (host) {
-        FILE *sf = fopen("facts/seed-build.tsv", "r");
-        if (!sf) return 125;
-        char sline[256];
-        int fc = 0;
-        while (fgets(sline, sizeof sline, sf)) {
-            size_t sl = strlen(sline);
-            while (sl && (sline[sl - 1] == '\n' || sline[sl - 1] == '\r')) sline[--sl] = 0;
-            if (!strncmp(sline, "flag\t", 5) && fc < 16) {
-                snprintf(flag_buf[fc], sizeof flag_buf[fc], "%s", sline + 5);
-                av[n++] = flag_buf[fc++];
-            }
-        }
-        fclose(sf);
-        if (fc == 0) return 125;
-    } else { av[n++] = "-b"; av[n++] = "lnx/x86_64"; }
+    av[n++] = "-b"; av[n++] = "lnx/x86_64";
     for (int i = 0; i < source_count; i++) av[n++] = sources[i];
     av[n++] = "-o"; av[n++] = (char *)out; av[n] = 0;
     return run(0, log, sec, av);
+}
+
+static int seed_argv(char **av) {
+    int n = 0;
+    av[n++] = (char *)host_cc;
+    for (int i = 0; i < seed_flag_count; i++) av[n++] = seed_flags[i];
+    return n;
+}
+
+static int build_seed(const char *log, int sec) {
+    if (seed_flag_count + source_count + seed_count + 6 > MAX_ARGV) return 125;
+    long long start = now();
+    if (start < 0) return 125;
+    long long stop = start + sec;
+    char *av[MAX_ARGV];
+    char objects[MAX_SOURCES][MAX_PATH];
+    for (int i = 0; i < seed_count; i++) {
+        const char *source = seed_sources[i];
+        const char *stem = strrchr(source, '/') + 1;
+        size_t len = strlen(stem);
+        if (len <= 3 || strcmp(stem + len - 3, ".cx")) return 125;
+        char skip[280];
+        int k = snprintf(skip, sizeof skip, "-DCX_SEED_SKIP_%.*s", (int)len - 3, stem);
+        if (k < 0 || k >= (int)sizeof skip) return 125;
+        k = snprintf(objects[i], sizeof objects[i], "%s.seed.%d.o", trial, i);
+        if (k < 0 || k >= (int)sizeof objects[i]) return 125;
+        int n = seed_argv(av);
+        av[n++] = skip;
+        av[n++] = "-c"; av[n++] = seed_sources[i];
+        av[n++] = "-o"; av[n++] = objects[i]; av[n] = 0;
+        long long tick = now();
+        if (tick < 0 || tick >= stop) return 124;
+        int rc = run(0, log, (int)(stop - tick), av);
+        if (rc) return rc;
+    }
+    int n = seed_argv(av);
+    for (int i = 0; i < source_count; i++) av[n++] = sources[i];
+    av[n++] = "-x"; av[n++] = "none";
+    for (int i = 0; i < seed_count; i++) av[n++] = objects[i];
+    av[n++] = "-o"; av[n++] = cboot; av[n] = 0;
+    long long tick = now();
+    if (tick < 0 || tick >= stop) return 124;
+    return run(0, log, (int)(stop - tick), av);
 }
 
 static const char *expand(const char *s) {
@@ -142,9 +187,8 @@ static const char *expand(const char *s) {
 }
 
 static long long now(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return -1;
-    return ts.tv_sec;
+    int64_t ns = sy_mono_ns();
+    return ns < 0 ? -1 : ns / 1000000000LL;
 }
 
 static int cx_file(const char *s) {
@@ -292,12 +336,12 @@ static const char *fixed_pair = "g2==g3";
 static int gate(char *recipe, const char *receipt, const char *log, int sec) {
     if (!strcmp(recipe, "@selfhost")) {
         char *cmpv[] = {"cmp", "-s", g2, g3, 0};
-        if (build(bootstrap, g1, log, sec, 0) || build(g1, g2, log, sec, 0) ||
-            build(g2, g3, log, sec, 0)) return 0;
+        if (build_native(bootstrap, g1, log, sec) || build_native(g1, g2, log, sec) ||
+            build_native(g2, g3, log, sec)) return 0;
         int rc = run(0, log, sec, cmpv);
         if (rc != 1 || !ci_mode) return rc == 0;
         char g4[MAX_PATH];
-        if (!path_join(g4, scratch, "g4") || build(g3, g4, log, sec, 0)) return 0;
+        if (!path_join(g4, scratch, "g4") || build_native(g3, g4, log, sec)) return 0;
         cmpv[2] = g3; cmpv[3] = g4;
         fixed_pair = "g3==g4";
         return run(0, log, sec, cmpv) == 0;
@@ -305,7 +349,7 @@ static int gate(char *recipe, const char *receipt, const char *log, int sec) {
     if (!strcmp(recipe, "@c-bootstrap")) {
         char *v[] = {cboot, "--version", 0};
         char verlog[MAX_PATH];
-        return path_join(verlog, scratch, "c-bootstrap.version") && build(host_cc, cboot, log, sec, 1) == 0 &&
+        return path_join(verlog, scratch, "c-bootstrap.version") && build_seed(log, sec) == 0 &&
             run(0, verlog, 5, v) == 0 && check_version(verlog);
     }
     if (!strcmp(recipe, "@moltbaby")) {
@@ -458,6 +502,7 @@ static int run_gates(void) {
 }
 
 int main(int argc, char **argv) {
+    setenv("PATH", "/usr/bin:/bin", 1);
     int first = 1;
     if (argc > 1 && !strcmp(argv[1], "--mode=ci")) { ci_mode = 1; first++; }
     else if (argc > 1 && !strcmp(argv[1], "--mode=full")) first++;
@@ -475,7 +520,7 @@ int main(int argc, char **argv) {
     long long start = now();
     if (start < 0) return 2;
     deadline = start + TOTAL_SECONDS;
-    if (!cx_pkgs_check()) return 2;
+    if (!pkgs_check()) return 2;
     bootstrap = argv[first];
     if (!ci_mode) {
         previous = argv[first + 1];
@@ -483,7 +528,8 @@ int main(int argc, char **argv) {
     }
     host_cc = getenv("CC"); if (!host_cc || !*host_cc) host_cc = "cc";
     const char *tmp = getenv("TMPDIR"); if (!tmp || !*tmp) tmp = "/tmp";
-    if (tmp[0] != '/' || strchr(tmp, '\'') || !load_sources() || !path_join(scratch, tmp, "cx-prepush.XXXXXX") || !mkdtemp(scratch) ||
+    if (tmp[0] != '/' || strchr(tmp, '\'') || !load_seed_facts() || !load_sources() ||
+        !path_join(scratch, tmp, "cx-prepush.XXXXXX") || !mkdtemp(scratch) ||
         !path_join(g1, scratch, "g1") || !path_join(g2, scratch, "g2") || !path_join(g3, scratch, "g3") ||
         !path_join(cboot, scratch, "cboot")) {
         fprintf(stderr, "REFUSE prepush sources or scratch directory\n");
