@@ -94,6 +94,7 @@ For every silent wrong value or crash, the same round also:
 - Compiler behavioral differences in fact tables -> generators, not ad-hoc special cases. Checked by: none yet (gap -> `v0.5.115`).
 - Single command 90 s timeout ceiling. Checked by: `prepush-gates`.
 - Never write build/test artifacts into repo `out/`. Checked by: none yet (gap -> `v0.5.115`).
+- Product, tools, and CI do not invoke external interpreters (python/perl/node/bun/ruby). Checked by: `no-interpreter`.
 
 ## 7. Roles
 

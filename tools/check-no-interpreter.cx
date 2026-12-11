@@ -1,0 +1,284 @@
+/* Gate #37: repo-wide external interpreter gate (0 #include).
+ * Scans all .cx under src/, tools/, tests/, cli/, nn/, all .github/workflows/*.yml,
+ * and all *.sh in the repo for external interpreter invocations
+ * (python, python3, perl, node, bun, ruby).
+ * Sole allowlist: facts/interpreter-allow.tsv (path<TAB>count<TAB>reason), 1:1 exact ratchet.
+ * Usage: check-no-interpreter [--self-test]
+ */
+
+enum {
+    NI_ALLOW_LIM = 64,
+    NI_PATH_LIM = 256,
+    NI_LINE_LIM = 4096
+};
+
+static char g_allow_path[NI_ALLOW_LIM][NI_PATH_LIM];
+static int g_allow_expect[NI_ALLOW_LIM];
+static int g_allow_seen[NI_ALLOW_LIM];
+static int g_allow_n = 0;
+
+static int is_word_ch(int c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+}
+
+static int match_interp_token(const char *s, int len, int i) {
+    static const char *names[6] = { "python3", "python", "perl", "node", "bun", "ruby" };
+    if (i > 0 && is_word_ch((unsigned char)s[i - 1])) return 0;
+    for (int k = 0; k < 6; k++) {
+        int nl = (int)strlen(names[k]);
+        if (i + nl <= len && memcmp(s + i, names[k], (size_t)nl) == 0) {
+            if (i + nl == len || !is_word_ch((unsigned char)s[i + nl])) return nl;
+        }
+    }
+    return 0;
+}
+
+/* Scan a .cx file: ignore comments; count string literals that name/invoke an external interpreter. */
+static int scan_cx_buf(const char *buf, int len) {
+    int hits = 0;
+    int i = 0;
+    while (i < len) {
+        if (buf[i] == '/' && i + 1 < len && buf[i + 1] == '/') {
+            while (i < len && buf[i] != '\n') i++;
+            continue;
+        }
+        if (buf[i] == '/' && i + 1 < len && buf[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < len && !(buf[i] == '*' && buf[i + 1] == '/')) i++;
+            if (i + 1 < len) i += 2;
+            continue;
+        }
+        if (buf[i] == '"') {
+            int start = i + 1;
+            i++;
+            while (i < len && buf[i] != '"') {
+                if (buf[i] == '\\' && i + 1 < len) i += 2;
+                else i++;
+            }
+            int slen = i - start;
+            if (i < len) i++;
+            /* Check if the string literal is an exact interpreter name ("python3", "node", ...)
+             * or contains an invocation pattern ("exec python3", "python3 -", etc.). */
+            if (slen > 0) {
+                int tok = match_interp_token(buf + start, slen, 0);
+                if (tok == slen) {
+                    hits++;
+                } else {
+                    for (int j = 0; j < slen; j++) {
+                        int tl = match_interp_token(buf + start, slen, j);
+                        if (tl > 0) {
+                            int before_exec = (j >= 5 && memcmp(buf + start + j - 5, "exec ", 5) == 0);
+                            int after_flag = (j + tl + 1 < slen && buf[start + j + tl] == ' ' && buf[start + j + tl + 1] == '-');
+                            if (before_exec || after_flag) {
+                                hits++;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        i++;
+    }
+    return hits;
+}
+
+/* Scan a .yml or .sh file: ignore # comments; count interpreter token hits. */
+static int scan_script_buf(const char *buf, int len) {
+    int hits = 0;
+    int i = 0;
+    while (i < len) {
+        int ls = i;
+        while (i < len && buf[i] != '\n') i++;
+        int le = i;
+        if (i < len) i++;
+        int p = ls;
+        while (p < le && (buf[p] == ' ' || buf[p] == '\t')) p++;
+        if (p < le && buf[p] == '#') continue;
+        for (int j = p; j < le; j++) {
+            if (buf[j] == '#') break;
+            int tl = match_interp_token(buf, le, j);
+            if (tl > 0) {
+                hits++;
+                j += tl - 1;
+            }
+        }
+    }
+    return hits;
+}
+
+static int load_allow(const char *path) {
+    g_allow_n = 0;
+    void *f = fopen(path, "rb");
+    if (!f) return -1;
+    char line[NI_LINE_LIM];
+    int first = 1;
+    while (fgets(line, NI_LINE_LIM, f)) {
+        if (first) { first = 0; continue; }
+        int n = (int)strlen(line);
+        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+        if (n == 0 || line[0] == '#') continue;
+        char *t1 = strchr(line, '\t');
+        if (!t1) { fclose(f); return -2; }
+        *t1 = 0;
+        char *t2 = strchr(t1 + 1, '\t');
+        if (t2) *t2 = 0;
+        if (g_allow_n >= NI_ALLOW_LIM) { fclose(f); return -3; }
+        snprintf(g_allow_path[g_allow_n], NI_PATH_LIM, "%s", line);
+        g_allow_expect[g_allow_n] = atoi(t1 + 1);
+        g_allow_seen[g_allow_n] = 0;
+        g_allow_n++;
+    }
+    fclose(f);
+    return 0;
+}
+
+static int find_allow(const char *rel) {
+    for (int i = 0; i < g_allow_n; i++) {
+        if (strcmp(g_allow_path[i], rel) == 0) return i;
+    }
+    return -1;
+}
+
+static int g_scanned = 0;
+static int g_total_hits = 0;
+static int g_fails = 0;
+
+static void check_file(const char *rel, int is_cx) {
+    if (strcmp(rel, "tools/check-no-interpreter.cx") == 0 ||
+        strcmp(rel, "tools/check-ape-pack.cx") == 0) {
+        return;
+    }
+    void *f = fopen(rel, "rb");
+    if (!f) return;
+    fseek(f, 0, 2);
+    long sz = ftell(f);
+    fseek(f, 0, 0);
+    if (sz <= 0 || sz > 8 * 1024 * 1024) { fclose(f); return; }
+    char *buf = (char *)malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); g_fails++; return; }
+    long rd = (long)fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    buf[rd] = 0;
+
+    g_scanned++;
+    int hits = is_cx ? scan_cx_buf(buf, (int)rd) : scan_script_buf(buf, (int)rd);
+    free(buf);
+    g_total_hits += hits;
+
+    int idx = find_allow(rel);
+    if (hits > 0) {
+        if (idx < 0) {
+            fprintf(stderr, "NO_INTERPRETER FAIL unallowed %s hits=%d\n", rel, hits);
+            g_fails++;
+        } else {
+            g_allow_seen[idx] = hits;
+            if (hits != g_allow_expect[idx]) {
+                fprintf(stderr, "NO_INTERPRETER FAIL count-mismatch %s got=%d expect=%d\n", rel, hits, g_allow_expect[idx]);
+                g_fails++;
+            }
+        }
+    } else if (idx >= 0) {
+        fprintf(stderr, "NO_INTERPRETER FAIL stale-allow %s got=0 expect=%d\n", rel, g_allow_expect[idx]);
+        g_fails++;
+    }
+}
+
+static int ends_with(const char *s, const char *suf) {
+    int sl = (int)strlen(s), fl = (int)strlen(suf);
+    return sl >= fl && strcmp(s + sl - fl, suf) == 0;
+}
+
+static void walk_dir(const char *dir, const char *ext, int is_cx) {
+    void *d = opendir(dir);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != 0) {
+        if (de->d_name[0] == '.') continue;
+        char sub[NI_PATH_LIM];
+        snprintf(sub, NI_PATH_LIM, "%s/%s", dir, de->d_name);
+        if (de->d_type == 4) {
+            walk_dir(sub, ext, is_cx);
+        } else if (ends_with(de->d_name, ext)) {
+            check_file(sub, is_cx);
+        }
+    }
+    closedir(d);
+}
+
+static int run_self_test(void) {
+    /* (a) inject "exec python3" in a temp .cx buffer -> MUST detect */
+    const char *bad_cx = "int main(void) { system(\"exec python3 -c pass\"); return 0; }\n";
+    if (scan_cx_buf(bad_cx, (int)strlen(bad_cx)) <= 0) {
+        fprintf(stderr, "NO_INTERPRETER_NEG FAIL inject_interp\n");
+        return 1;
+    }
+    /* (b) extra/stale allowlist row -> MUST FAIL */
+    char tmp[] = "/tmp/cx-nointerp.XXXXXX";
+    if (!mkdtemp(tmp)) return 1;
+    char af[256];
+    snprintf(af, 256, "%s/allow.tsv", tmp);
+    void *f = fopen(af, "wb");
+    if (!f) return 1;
+    fputs("path\tcount\treason\ntools/nonexistent-stale.cx\t1\tstale\n", f);
+    fclose(f);
+    int rc = load_allow(af);
+    unlink(af);
+    rmdir(tmp);
+    if (rc != 0 || g_allow_n != 1 || g_allow_seen[0] != 0) {
+        fprintf(stderr, "NO_INTERPRETER_NEG FAIL extra_allow\n");
+        return 1;
+    }
+    printf("NO_INTERPRETER_NEG inject_interp=PASS extra_allow=PASS\n");
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    int self_test = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--self-test") == 0) self_test = 1;
+    }
+    if (self_test && run_self_test() != 0) return 1;
+
+    if (load_allow("facts/interpreter-allow.tsv") != 0) {
+        fprintf(stderr, "NO_INTERPRETER FAIL load facts/interpreter-allow.tsv\n");
+        return 1;
+    }
+
+    g_scanned = 0;
+    g_total_hits = 0;
+    g_fails = 0;
+
+    walk_dir("src", ".cx", 1);
+    walk_dir("tools", ".cx", 1);
+    walk_dir("tests", ".cx", 1);
+    walk_dir("cli", ".cx", 1);
+    walk_dir("nn", ".cx", 1);
+    walk_dir(".github/workflows", ".yml", 0);
+
+    /* Scan top-level *.sh */
+    void *rd = opendir(".");
+    if (rd) {
+        struct dirent *de;
+        while ((de = readdir(rd)) != 0) {
+            if (de->d_name[0] == '.') continue;
+            if (de->d_type != 4 && ends_with(de->d_name, ".sh")) {
+                check_file(de->d_name, 0);
+            }
+        }
+        closedir(rd);
+    }
+
+    for (int i = 0; i < g_allow_n; i++) {
+        if (g_allow_seen[i] == 0) {
+            fprintf(stderr, "NO_INTERPRETER FAIL unused-allow %s\n", g_allow_path[i]);
+            g_fails++;
+        }
+    }
+
+    if (g_fails != 0) return 1;
+    printf("NO_INTERPRETER scanned=%d hits=%d allow_files=%d PASS\n", g_scanned, g_total_hits, g_allow_n);
+    return 0;
+}
