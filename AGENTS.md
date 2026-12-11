@@ -88,6 +88,12 @@ For every silent wrong value or crash, the same round also:
   platform differences go into emitter tables.
 - Data model is LP64 on all six targets, Windows included.
 - Fixed caps in tools have an over-cap refusal and at least 2x headroom (`tools/check-tool-caps.cx`).
+- No `#include` in `.cx` outside `std/`, only `#pragma cx use`. Checked by: `no-include`.
+- No raw `__syscallN` outside L0 `std/`. Checked by: none yet (gap -> `v0.5.115`).
+- Platform differences only in L0 emitter/`std` tables. Checked by: none yet (gap -> `v0.5.115`).
+- Compiler behavioral differences in fact tables -> generators, not ad-hoc special cases. Checked by: none yet (gap -> `v0.5.115`).
+- Single command 90 s timeout ceiling. Checked by: `prepush-gates`.
+- Never write build/test artifacts into repo `out/`. Checked by: none yet (gap -> `v0.5.115`).
 
 ## 7. Roles
 
