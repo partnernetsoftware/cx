@@ -91,9 +91,9 @@ void fp_binary128_literal(const char *p, unsigned long long out[2]);
 #endif
 
 #ifndef CX_SEED_SKIP_cx_tape_front
-/* CXIF v0 module cx_tape_front src-sha256 ebfaf94f238deae7 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_ebfaf94f238deae7
-#define CXIF_cx_tape_front_ebfaf94f238deae7
+/* CXIF v0 module cx_tape_front src-sha256 5ea28d09fcff3ec8 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_5ea28d09fcff3ec8
+#define CXIF_cx_tape_front_5ea28d09fcff3ec8
 enum { FE_MAX_LOCS = 32, FE_MAX_GLOBS = 32, FE_MAX_STRUCTS = 16, FE_MAX_FIELDS = 16, FE_MAX_LOOPS = 16 };
 enum { FT_CHAR = 1, FT_SCHAR, FT_SHORT, FT_INT, FT_LONG, FT_LLONG, FT_FLOAT, FT_DOUBLE, FT_LDOUBLE, FT_VOID, FT_FILE, FT_UNSIGNED = 32, FT_CONST = 64, FT_VOLATILE = 128, FT_STRUCT = 256, FT_PTR = 512, FT_ARRAY = 65536 };
 typedef struct { int type; int align; int locals[FE_MAX_LOCS], local_align[FE_MAX_LOCS]; int local_rank[FE_MAX_LOCS]; int globals[FE_MAX_GLOBS], global_align[FE_MAX_GLOBS]; int aliases[64]; int ret_types[32]; } FeTypes;
