@@ -11,6 +11,10 @@
 
 源码版本：[`v0.5.101`](VERSION)。变更和已知问题见[发布说明](release/notes-v0.5.101.md)，已公开的下载见 [GitHub Releases](https://github.com/partnernetsoftware/cx/releases)。
 
+用 `cx run examples/hello.cx a b` 运行，`cx build examples/hello.cx -o hello`
+构建，或 `cx check examples/hello.cx` 检查。`cx test [PATH]` 无参运行以
+`_test.cx` 或 `_test.c` 结尾的文件（默认目录 `tests/`）。用 `cx help` 查看用法。
+
 <a id="positioning"></a>
 ## 品牌与三仓解耦定位
 

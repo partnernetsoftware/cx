@@ -1775,6 +1775,8 @@ int cxm_bodyname(char *out, int p) {
     out[p] = '.'; out[p + 1] = 'c'; out[p + 2] = 'x'; out[p + 3] = 0;
     return 0;
 }
+static int cxm_memory_plan;
+
 /* write cxm_out to $TMPDIR/ua-cxif-<user>-<sha16>.h unless that file already holds these bytes */
 int cxm_put(char *path) {
     char hex[65]; char *td; char *usr; int p; int k; int n; char ch;
@@ -1799,8 +1801,10 @@ int cxm_put(char *path) {
     path[p] = '-'; p = p + 1;
     k = 0; while (k < 16) { path[p] = hex[k]; p = p + 1; k = k + 1; }
     path[p] = '.'; path[p + 1] = 'h'; path[p + 2] = 0;
-    n = cxm_rd(path, cxm_cmp, CXM_IFMAX);
-    if (n == cxm_nout) { k = 0; while (k < n && cxm_cmp[k] == cxm_out[k]) k = k + 1; if (k == n) return 0; }
+    if (!cxm_memory_plan) {
+        n = cxm_rd(path, cxm_cmp, CXM_IFMAX);
+        if (n == cxm_nout) { k = 0; while (k < n && cxm_cmp[k] == cxm_out[k]) k = k + 1; if (k == n) return 0; }
+    }
     if (cxm_wr(path, cxm_out, cxm_nout)) { cxm_start(0 - 1, 0); cxm_m("cannot write the interface "); cxm_m(path); return cxm_fail(); }
     return 0;
 }
@@ -2305,6 +2309,14 @@ int cxm_plan(char **paths, int n) {
     cxm_warn_reset();
     int rc = cxm_plan_inner(paths, n);
     cxm_warn_summary();
+    return rc;
+}
+
+/* The host captures cxm_wr calls instead of materializing files in this mode. */
+int cxm_plan_memory(char **paths, int n) {
+    cxm_memory_plan = 1;
+    int rc = cxm_plan(paths, n);
+    cxm_memory_plan = 0;
     return rc;
 }
 /* the k-th interface file unit u is compiled with (after cx.h and the -include list) */

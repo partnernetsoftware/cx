@@ -11,6 +11,10 @@ maintenance: keep README.md and README_zh.md in lockstep: same section ids in th
 
 Source version: [`v0.5.102`](VERSION). See the [release notes](release/notes-v0.5.102.md) for changes and known issues, and [GitHub Releases](https://github.com/partnernetsoftware/cx/releases) for published downloads.
 
+Use `cx run examples/hello.cx a b`, `cx build examples/hello.cx -o hello`, or
+`cx check examples/hello.cx`. `cx test [PATH]` runs files ending in `_test.cx`
+or `_test.c` without arguments (default: `tests/`). Run `cx help` for usage.
+
 <a id="positioning"></a>
 ## Brand Positioning: Why `cx` (Not a Raw `unisacc` Dump)
 
