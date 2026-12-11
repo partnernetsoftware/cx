@@ -212,6 +212,22 @@ typedef struct {
     int value[128];
 } X64Layout;
 
+/* A path carries the type of the object whose address is in rax. A pointer
+ * value in rax already (cast or call) enters with from_value set. */
+typedef struct X64Address {
+    uint32_t ty;
+    int count;
+    int dim2;
+    int dim3;
+    int dim4;
+    int is_ptr_arr;
+    int local_bounds;
+    int byval_bytes;
+    int denied_write;
+    int bit_width;
+    int bit_shift;
+} X64Address;
+
 typedef struct {
     const char *p;
     unsigned char code[MAX_CODE];
@@ -269,6 +285,9 @@ typedef struct {
     int last_push_rax_end; /* code offset right after push rax (0x50), or -1 */
     int last_cmp_end; /* code offset right after integer setcc+movzx (7 bytes), or 0 */
     int in_unevaluated_expr;
+    /* Only the result ending at sizeof_end retains its pre-decay array shape. */
+    X64Address *sizeof_object;
+    const char *sizeof_end;
     int os_kind; /* 0=lnx/osx, 2=win/x86_64 */
     int fmt_slots;
     int in_unsafe;
@@ -1961,7 +1980,7 @@ static int x64_eat_scalar_decl(Cg *g, int *width, int *uns, int *flt, int *depth
     while (eat_kw(g, "const") || eat_kw(g, "volatile")) {}
     char name[64];
     int sid = read_ident(g, name) ? find_struct(g, name) : -1;
-    if (sid >= 0 && !g->structs[sid].td_target_sid_p1 && (g->structs[sid].td_ptr_depth ||
+    if (sid >= 0 && !g->structs[sid].td_function && !g->structs[sid].td_target_sid_p1 && (g->structs[sid].td_ptr_depth ||
         (g->structs[sid].td_is_flt && (g->structs[sid].td_elem_sz == 8 || g->structs[sid].td_elem_sz == 4 ||
             x64_scoped_type(g, name, 0) == sid)))) {
         StructInfo *alias = &g->structs[sid];
@@ -1998,6 +2017,10 @@ static int x64_bool_type(uint32_t ty) {
 static int x64_narrow_update_type(uint32_t ty) {
     int base = cx_ty_base(ty);
     return !cx_ty_ptr(ty) && (base == 1 || base == 2);
+}
+
+static int x64_record_pointer(uint32_t ty) {
+    return cx_ty_ptr(ty) == 1 && cx_ty_base(ty) == 6;
 }
 
 static int x64_fp_kind(uint32_t ty) {
@@ -2153,6 +2176,10 @@ static void cx_struct_layout_add(Cg *g, StructInfo *st, int *cur_off, int *max_a
             ? x64_scalar_ty(g->structs[fsid].td_elem_sz, g->structs[fsid].td_is_uns, g->structs[fsid].td_is_flt, fptr)
             : cx_ty_make(6, 0, fptr, 0, fsid))
         : x64_decl_ty(g, fsv, fptr);
+    if (fsid >= 0 && g->structs[fsid].td_function) {
+        if (!fptr) { cg_refuse(g, "aggregate-layout", "function-member"); return; }
+        fty = cx_ty_make(7, 0, fptr, 0, 0);
+    }
     if (eat_ch(g, ':')) {
         if (requested > 0) { cg_refuse(g, "alignas", "bit-field"); return; }
         if (x64_is_ld_ty(fty)) { cg_refuse(g, "aggregate-layout", "long-double-bitfield"); return; }
@@ -2281,22 +2308,6 @@ static uint32_t ptr_ty_from_elem(int esz, int uns) {
     return cx_ty_make(4, 0, 0, 0, 0);
 }
 
-/* A path carries the type of the object whose address is in rax. A pointer
- * value in rax already (cast or call) enters with from_value set. */
-typedef struct {
-    uint32_t ty;
-    int count;
-    int dim2;
-    int dim3;
-    int dim4;
-    int is_ptr_arr;
-    int local_bounds;
-    int byval_bytes;
-    int denied_write;
-    int bit_width;
-    int bit_shift;
-} X64Address;
-
 /* High bits identify a captured row bound or a fixed array typedef. */
 #define X64_ROW_SHIFT 21
 static int x64_row_count(Cg *g, uint32_t ty) {
@@ -2381,6 +2392,7 @@ static void x64_narrow_value(Cg *g, uint32_t ty, int width) {
 static void x64_set_value(Cg *g, uint32_t ty) {
     g->last_ty = ty;
     g->last_is_dbl = x64_fp_kind(ty);
+    if (g->sizeof_object) g->sizeof_end = 0;
 }
 
 /* Extended values travel as addresses of binary80 objects in rax.
@@ -3008,26 +3020,39 @@ static void x64_member_result(Cg *g, X64Address *a) {
 
 /* Resolve expression types using ordinary conversions, then discard emitted
  * code and relocations. Statement expressions cannot enter this path. */
-static uint32_t x64_unevaluated_type(Cg *g, const char *operand, int unary) {
+static uint32_t x64_probe_type(Cg *g, const char *operand, int unary, X64Address *object) {
     int len = g->len, rolen = g->rolen, bss = g->bss_len;
     int fixups = g->nfixups, strfix = g->nstrfix, gotos = g->ngotos, is_dbl = g->last_is_dbl;
     int push_end = g->last_push_rax_end;
     int64_t count_bytes = g_cnt_bytes;
+    X64Address *saved_object = g->sizeof_object;
+    const char *saved_end = g->sizeof_end;
+    g->sizeof_object = object;
+    g->sizeof_end = 0;
     unsigned char freed[MAX_LOCALS];
     for (int i = 0; i < g->nlocals; i++) freed[i] = (unsigned char)g->locals[i].is_freed;
     g->p = operand;
     g->last_push_rax_end = -1;
     g->in_unevaluated_expr++;
     if (unary) parse_unary(g);
+    else if (object) x64_comma_expr(g);
     else parse_expr_raw(g);
     g->in_unevaluated_expr--;
     uint32_t ty = g->last_ty;
+    skip_ws(g);
+    if (object && g->p != g->sizeof_end) x64_value_type(object, ty);
+    g->sizeof_object = saved_object;
+    g->sizeof_end = saved_end;
     for (int i = 0; i < g->nlocals; i++) g->locals[i].is_freed = freed[i];
     g->len = len; g->rolen = rolen; g->bss_len = bss;
     g->nfixups = fixups; g->nstrfix = strfix; g->ngotos = gotos;
     g->last_push_rax_end = push_end; g->last_is_dbl = is_dbl;
     g_cnt_bytes = count_bytes;
     return g->err ? 0 : ty;
+}
+
+static uint32_t x64_unevaluated_type(Cg *g, const char *operand, int unary) {
+    return x64_probe_type(g, operand, unary, 0);
 }
 static const char *x64_skip_generic_item(const char *p, char stop1, char stop2) {
     int dp = 0, db = 0, dc = 0;
@@ -3136,8 +3161,8 @@ static int x64_generic_type(Cg *g, const char *end, X64GenericType *out, int dep
             if (st->td_fn_params) {
                 out->params = st->td_fn_params;
                 out->result = st->td_fn_result;
-                out->ty = cx_ty_make(7, 0, 1, 0, 0);
-                ptr = 1;
+                ptr = !st->td_function;
+                out->ty = cx_ty_make(7, 0, ptr, 0, 0);
             } else if (st->td_array_rank) {
                 if (st->td_array_rank != 1) return 0;
                 out->ty = x64_scalar_ty(st->td_elem_sz, st->td_is_uns, st->td_is_flt, st->td_ptr_depth);
@@ -3156,6 +3181,7 @@ static int x64_generic_type(Cg *g, const char *end, X64GenericType *out, int dep
         out->ty = cx_ty_addr(out->ty);
         while (eat_kw(g, "const") || eat_kw(g, "volatile") || eat_kw(g, "restrict")) {}
     }
+    if (out->params && !ptr) return 0;
     const char *qend = g->p;
     int array_pointer = 0;
     if (eat_ch(g, '(')) {
@@ -3410,41 +3436,29 @@ static int x64_parse_generic_select(Cg *g, const char **sel_out, const char **en
     return 1;
 }
 
-static int64_t x64_sizeof_address_expr(Cg *g, const char *operand, int paren, X64Address *addr) {
-    skip_ws(g);
-    if (!paren || *g->p == ')') {
-        if (addr->bit_width) return cg_refuse(g, "addr-path", "bitfield-sizeof");
-        int64_t size = x64_object_width(g, addr->ty);
-        if (addr->count) size *= addr->count;
-        if (addr->dim2) size *= addr->dim2;
-        if (addr->dim3) size *= addr->dim3;
-        return size;
-    }
-    uint32_t ty = x64_unevaluated_type(g, operand, 0);
-    int size = x64_object_width(g, ty);
-    if (!g->err && size <= 0) cg_refuse(g, "addr-path", "sizeof-expression-type");
-    x64_set_value(g, cx_ty_make(4, 1, 0, 0, 0));
-    g->last_is_uns = 1;
-    return g->err ? 0 : size;
+static int64_t x64_sizeof_object(Cg *g, X64Address *addr) {
+    if (addr->bit_width) return cg_refuse(g, "addr-path", "bitfield-sizeof");
+    int64_t size = x64_object_width(g, addr->ty);
+    if (addr->count) size *= addr->count;
+    if (addr->dim2) size *= addr->dim2;
+    if (addr->dim3) size *= addr->dim3;
+    if (addr->dim4) size *= addr->dim4;
+    return size;
 }
 
-/* Look through parentheses around the leading field, without treating the
- * field itself as an rvalue in sizeof(((p->field))). */
-static int x64_grouped_bitfield_size(Cg *g, const char *start) {
-    int groups = 0;
-    while (eat_ch(g, '(')) groups++;
-    char name[64];
-    if (read_ident(g, name) && x64_postfix_start(g)) {
-        int li = find_local_idx(g, name);
-        int gi = li < 0 ? find_global_idx(g, name) : -1;
-        X64Address a;
-        if (x64_named_type(g, li, gi, &a) && x64_walk_address(g, &a, 0, -1) && a.bit_width) {
-            while (groups && eat_ch(g, ')')) groups--;
-            return x64_sizeof_address_expr(g, start, 1, &a);
-        }
-    }
-    g->p = start;
-    return 0;
+static int64_t x64_sizeof_expr(Cg *g, const char *operand, int paren) {
+    X64Address object;
+    x64_probe_type(g, operand, !paren, &object);
+    if (g->err) return 0;
+    int64_t size = x64_sizeof_object(g, &object);
+    if (!size && !g->err) cg_refuse(g, "addr-path", "sizeof-expression-type");
+    return size;
+}
+
+static int64_t x64_sizeof_address_expr(Cg *g, const char *operand, int paren, X64Address *addr) {
+    skip_ws(g);
+    if (!paren || *g->p == ')') return x64_sizeof_object(g, addr);
+    return x64_sizeof_expr(g, operand, paren);
 }
 
 /* Opening brace consumed; enum constants are ordinary lexical names. */
@@ -3549,21 +3563,21 @@ static int parse_const_sizeof(Cg *g, int64_t *out) {
     const char *operand = g->p;
     skip_ws(g);
     if (paren && *g->p == '(') {
-        int size = x64_grouped_bitfield_size(g, operand);
-        if (g->err) return 0;
-        if (size > 0) {
-            if (!eat_ch(g, ')')) return 0;
-            *out = size;
-            return 1;
-        }
+        int64_t size = x64_sizeof_expr(g, operand, paren);
+        if (size <= 0 || !eat_ch(g, ')')) return 0;
+        *out = size;
+        return 1;
     }
     char name[64];
-    if (!read_ident(g, name)) return 0;
-    int li = find_local_idx(g, name);
-    int gi = li < 0 ? find_global_idx(g, name) : -1;
+    int named = read_ident(g, name);
+    int li = named ? find_local_idx(g, name) : -1;
+    int gi = named && li < 0 ? find_global_idx(g, name) : -1;
     X64Address addr;
-    if (!x64_named_type(g, li, gi, &addr) || !x64_walk_address(g, &addr, 0, -1)) return 0;
-    int64_t bytes = x64_sizeof_address_expr(g, operand, paren, &addr);
+    int64_t bytes;
+    if (x64_named_type(g, li, gi, &addr)) {
+        if (!x64_walk_address(g, &addr, 0, -1)) return 0;
+        bytes = x64_sizeof_address_expr(g, operand, paren, &addr);
+    } else bytes = x64_sizeof_expr(g, operand, paren);
     if (bytes <= 0 || (paren && !eat_ch(g, ')'))) return 0;
     *out = bytes;
     return 1;
@@ -3834,6 +3848,11 @@ static void x64_address_value(Cg *g, X64Address *a) {
     if (a->count) {
         uint32_t row_bits = a->dim2 && x64_fixed_row(g, a->ty) ? a->ty & (~0u << X64_ROW_SHIFT) : 0;
         x64_set_value(g, cx_ty_addr(a->ty) | row_bits);
+        if (g->sizeof_object) {
+            *g->sizeof_object = *a;
+            skip_ws(g);
+            g->sizeof_end = g->p;
+        }
         return;
     }
     if (cx_ty_base(a->ty) == 7 && !cx_ty_ptr(a->ty)) {
@@ -3849,6 +3868,11 @@ static void x64_address_value(Cg *g, X64Address *a) {
     if (!x64_is_ld_ty(a->ty) && (cx_ty_ptr(a->ty) || cx_ty_base(a->ty) != 6))
         x64_load_member(g, a, width);
     x64_member_result(g, a);
+    if (g->sizeof_object && a->bit_width) {
+        *g->sizeof_object = *a;
+        skip_ws(g);
+        g->sizeof_end = g->p;
+    }
 }
 
 static void x64_copy_object(Cg *g, int width) {
@@ -4157,13 +4181,20 @@ static int x64_define_aligned_aggregate(Cg *g, int kind, const char *tag, int si
         for (;;) {
             int fptr = 0;
             while (eat_ch(g, '*')) { fptr++; while (eat_kw(g, "const") || eat_kw(g, "volatile")) {} }
+            int row = 0;
             char name[64];
             if (eat_ch(g, '(')) {
                 if (!eat_ch(g, '*') || !read_ident(g, name) || !eat_ch(g, ')'))
                     return cg_refuse(g, "aggregate-layout", "function-field");
-                if (eat_ch(g, '(') && !x64_skip_delimited(g, '(', ')'))
-                    return cg_refuse(g, "aggregate-layout", "function-field-params");
-                fptr = 1;
+                if (eat_ch(g, '(')) {
+                    if (!x64_skip_delimited(g, '(', ')'))
+                        return cg_refuse(g, "aggregate-layout", "function-field-params");
+                    fptr = 1;
+                } else if (eat_ch(g, '[')) {
+                    row = x64_field_extent(g);
+                    if (row <= 0) return cg_refuse(g, "aggregate-layout", "pointer-to-array-extent");
+                    fptr++;
+                } else fptr++;
             } else if (!x64_read_field_name(g, name)) return cg_refuse(g, "aggregate-layout", "field-name");
             int n = eat_ch(g, '[') ? x64_field_extent(g) : 0;
             int d2 = n && eat_ch(g, '[') ? x64_field_extent(g) : 0;
@@ -4177,6 +4208,7 @@ static int x64_define_aligned_aggregate(Cg *g, int kind, const char *tag, int si
             dims[0] = n; dims[1] = d2; dims[2] = d3;
             cx_struct_layout_add(g, st, &size, &align, name, fbt, fptr, fsid, dims, start,
                                  field_align ? field_align : -tail_attr, pack);
+            if (!g->err && row) st->field_ty[st->nfields - 1] |= x64_fixed_row_bits(g, row);
             if (g->err) return -1;
             if (eat_ch(g, ';')) break;
             if (!eat_ch(g, ',')) return cg_refuse(g, "aggregate-layout", "field-separator");
@@ -4360,13 +4392,13 @@ static void x64_store_address(Cg *g, X64Address *a, char op) {
 
 static int x64_address_deref(Cg *g, X64Address *a, int from_value, int writing) {
     if (a->count) {
-        a->count = a->dim2; a->dim2 = a->dim3; a->dim3 = 0;
+        a->count = a->dim2; a->dim2 = a->dim3; a->dim3 = a->dim4; a->dim4 = 0;
     } else {
         if (!cx_ty_ptr(a->ty)) { cg_refuse(g, "addr-path", "deref-nonptr"); return 0; }
-        if (a->denied_write == 2 || (writing && a->denied_write)) {
+        if (writing >= 0 && (a->denied_write == 2 || (writing && a->denied_write))) {
             cg_refuse(g, "global-ptr-unproven", ""); return 0;
         }
-        if (!from_value) emit_load_rax(g, 0);
+        if (writing >= 0 && !from_value) emit_load_rax(g, 0);
         int fixed_row = x64_fixed_row(g, a->ty);
         uint32_t row_bits = a->ty & (~0u << X64_ROW_SHIFT);
         a->ty = cx_ty_deref(a->ty);
@@ -4587,6 +4619,46 @@ static int x64_skip_compound_lit_cast(Cg *g) {
     return 0;
 }
 
+static void x64_init_data_record(Cg *g, int sid, int off, int max_end, int braced, int *extent);
+
+static void x64_init_data_record_array(Cg *g, int sid, int off, int max_end,
+                                       int count, int d2, int d3, int braced, int *extent) {
+    int stride = (max_end - off) / count;
+    for (int i = 0; !g->err; i++) {
+        skip_ws(g);
+        if (braced && eat_ch(g, '}')) return;
+        if (!braced && *g->p == '}') return;
+        if (braced && eat_ch(g, '[')) {
+            int64_t index;
+            if (!parse_const_int(g, &index) || index < i || index >= count ||
+                !eat_ch(g, ']') || !eat_ch(g, '=')) {
+                cg_refuse(g, "aggregate-init", "record array designator"); return;
+            }
+            i = (int)index;
+        }
+        if (stride <= 0 || i >= count) {
+            cg_refuse(g, "aggregate-init", "record array extent"); return;
+        }
+        int inner = eat_ch(g, '{');
+        int at = off + i * stride;
+        if (d2) x64_init_data_record_array(g, sid, at, at + stride, d2, d3, 0, inner, extent);
+        else x64_init_data_record(g, sid, at, at + stride, inner, extent);
+        if (g->err || (!braced && i + 1 == count)) return;
+        const char *before = g->p;
+        if (!eat_ch(g, ',')) {
+            if (braced && !eat_ch(g, '}')) cg_refuse(g, "aggregate-init", "record array delimiter");
+            return;
+        }
+        if (!braced) {
+            skip_ws(g);
+            if (*g->p == '}' || *g->p == '[' || (*g->p == '.' && !isdigit((unsigned char)g->p[1]))) {
+                g->p = before;
+                return;
+            }
+        }
+    }
+}
+
 static void x64_init_data_record(Cg *g, int gsid, int off, int max_end, int braced, int *extent) {
     StructInfo *s = &g->structs[gsid];
     int k = 0;
@@ -4620,6 +4692,13 @@ static void x64_init_data_record(Cg *g, int gsid, int off, int max_end, int brac
                 if (g->err) return;
             }
             while (ep-- > 0) { if (!eat_ch(g, ')')) { g->err = 1; return; } }
+        } else if (s->field_is_arr[k] && !cx_ty_ptr(ty) && cx_ty_base(ty) == 6 && s->field_size[k] > 0) {
+            int at = off + foff;
+            int end = at + s->field_size[k];
+            if (end > max_end) { cg_refuse(g, "aggregate-init", "record array extent"); return; }
+            x64_init_data_record_array(g, cx_ty_sid(ty), at, end,
+                s->field_count[k], s->field_dim2[k], s->field_dim3[k], eat_ch(g, '{'), extent);
+            if (g->err) return;
         } else if (s->field_is_arr[k]) {
             int fcnt = s->field_count[k];
             int flex = s->field_size[k] == 0 && fcnt == 1;
@@ -4882,13 +4961,16 @@ static void parse_primary(Cg *g) {
         }
         if (!x64_record_literal(g)) {
             x64_comma_expr(g);
+            int object = g->sizeof_object && g->p == g->sizeof_end;
             if (!eat_ch(g, ')')) { g->err = 1; return; }
+            if (object) { skip_ws(g); g->sizeof_end = g->p; }
         }
         if (g->err) return;
         if (eat_ch(g, '(')) { x64_indirect_field_call(g); return; }
         if ((cx_ty_ptr(g->last_ty) || cx_ty_base(g->last_ty) == 6) && x64_postfix_start(g)) {
             X64Address a;
-            x64_value_type(&a, g->last_ty);
+            if (g->sizeof_object && g->sizeof_end == g->p) a = *g->sizeof_object;
+            else x64_value_type(&a, g->last_ty);
             if (x64_walk_address(g, &a, 1, 0)) {
                 x64_address_value(g, &a);
                 if (!g->err && eat_ch(g, '(')) x64_indirect_field_call(g);
@@ -5112,23 +5194,13 @@ static void parse_primary(Cg *g) {
         if (matched_type) {}
         else {
             skip_ws(g);
-            if (has_paren && *g->p == '(' && (sz = x64_grouped_bitfield_size(g, operand)) > 0) {
+            if ((*g->p == '(' || *g->p == '!' || *g->p == '~' ||
+                 *g->p == '-' || *g->p == '+') && (sz = x64_sizeof_expr(g, operand, has_paren)) > 0) {
                 /* The expression parser left the closing parenthesis. */
             } else if (g->err) return;
             else if (*g->p == '"') {
                 sz = x64_read_string(g, 0, MAX_RODATA) + 1;
                 if (g->err) return;
-            } else {
-            if (*g->p == '!' || *g->p == '~' || *g->p == '-' || *g->p == '+') {
-                while (*g->p == '!' || *g->p == '~' || *g->p == '-' || *g->p == '+') { g->p++; skip_ws(g); }
-                if (has_paren) {
-                    int pd = 0;
-                    while (*g->p && (pd > 0 || *g->p != ')')) { if (*g->p == '(') pd++; else if (*g->p == ')') pd--; g->p++; }
-                } else {
-                    char dummy_id[64];
-                    if (!read_ident(g, dummy_id)) { while (isalnum((unsigned char)*g->p)) g->p++; }
-                }
-                sz = 4;
             } else {
             int is_deref = 0;
             while (eat_ch(g, '*')) is_deref++;
@@ -5161,17 +5233,10 @@ static void parse_primary(Cg *g) {
                 return;
             }
             if (!read_ident(g, vname)) {
-                if (has_paren && !is_deref && !tag) {
-                    uint32_t ety = x64_unevaluated_type(g, operand, 0);
-                    if (g->err) return;
-                    sz = x64_object_width(g, ety);
-                    if (!sz && cx_ty_base(ety) == 7) sz = 4;
-                    if (!sz || !eat_ch(g, ')')) { g->err = 1; return; }
-                    eb(g, 0x48); eb(g, 0xc7); eb(g, 0xc0); e32(g, (uint32_t)sz);
-                    return;
-                }
-                g->err = 1; return;
-            }
+                if (tag) { g->err = 1; return; }
+                sz = x64_sizeof_expr(g, operand, has_paren);
+                if (g->err) return;
+            } else {
             int sid = (has_paren && !is_deref) ? (tag ? x64_find_tag(g, vname) : find_struct(g, vname)) : -1;
             if (sid >= 0) {
                 int sptr = 0;
@@ -5186,17 +5251,20 @@ static void parse_primary(Cg *g) {
                 int lidx = find_local_idx(g, vname);
                 int gidx = lidx < 0 ? find_global_idx(g, vname) : -1;
                 X64Address a;
+                skip_ws(g);
+                const char *suffix = g->p;
                 if (!is_deref && (lidx >= 0 || gidx >= 0) &&
-                    (eat_2(g, '+', '+') || eat_2(g, '-', '-'))) {
+                    (eat_2(g, '+', '+') || eat_2(g, '-', '-')) &&
+                    (!has_paren || eat_ch(g, ')'))) {
                     if (!x64_named_type(g, lidx, gidx, &a) || a.count || a.bit_width) {
                         cg_refuse(g, "sizeof", "invalid postfix operand"); return;
                     }
                     sz = x64_object_width(g, a.ty);
-                    if (has_paren && !eat_ch(g, ')')) { cg_refuse(g, "sizeof", "missing-rparen"); return; }
                     eb(g, 0xb8); e32(g, (uint32_t)sz);
                     x64_set_value(g, cx_ty_make(4, 1, 0, 0, 0));
                     return;
                 }
+                g->p = suffix;
                 int postfix = !is_deref && x64_postfix_start(g);
                 if (is_deref == 1 && lidx >= 0 && !x64_postfix_start(g) &&
                     x64_fixed_row(g, g->locals[lidx].access_ty)) {
@@ -5240,38 +5308,16 @@ static void parse_primary(Cg *g) {
                     }
                     sz = x64_sizeof_address_expr(g, operand, has_paren, &a);
                     if (sz <= 0) { g->err = 1; return; }
-                } else if (is_deref && lidx >= 0) {
-                    if (g->locals[lidx].struct_id >= 0 && (eat_2(g, '-', '>') || eat_ch(g, '.'))) {
-                        char mfn[64];
-                        if (!read_ident(g, mfn)) { g->err = 1; return; }
-                        int lsid = g->locals[lidx].struct_id;
-                        int mfi = find_field_idx(g, lsid, mfn);
-                        if (mfi < 0) { g->err = 1; return; }
-                        int mpsid = g->structs[lsid].field_psid[mfi] - 1;
-                        if (mpsid >= 0) {
-                            sz = cx_struct_byte_size(g, mpsid);
-                        } else if (g->structs[lsid].field_is_cptr[mfi] == 1) sz = 1;
-                        else if (g->structs[lsid].field_is_cptr[mfi] == 2 || g->structs[lsid].field_is_cptr[mfi] == 3) sz = 4;
-                        else sz = 8;
-                    } else if (g->locals[lidx].struct_id >= 0) {
-                        int lsid = g->locals[lidx].struct_id;
-                        if (eat_ch(g, '.')) {
-                            char lfn[64];
-                            if (!read_ident(g, lfn)) { g->err = 1; return; }
-                            int lfi = find_field_idx(g, lsid, lfn);
-                            if (lfi < 0) { g->err = 1; return; }
-                            if (g->structs[lsid].field_size[lfi] > 0) {
-                                sz = g->structs[lsid].field_size[lfi];
-                            } else if (g->structs[lsid].field_is_arr[lfi] > 0) {
-                                int nxt = (lfi + 1 < g->structs[lsid].nfields) ? g->structs[lsid].field_off[lfi + 1] : (g->structs[lsid].total_slots * 8);
-                                sz = nxt - g->structs[lsid].field_off[lfi];
-                            } else sz = 8;
-                        } else {
-                            sz = cx_struct_byte_size(g, lsid);
-                        }
-                    } else if (g->locals[lidx].is_char_ptr == 1 || g->locals[lidx].is_char_ptr == 2) sz = 1;
-                    else if (g->locals[lidx].is_char_ptr == 5 || g->locals[lidx].is_char_ptr == 6) sz = 4;
-                    else sz = 8;
+                } else if (is_deref && x64_postfix_start(g) && x64_named_type(g, lidx, gidx, &a)) {
+                    if (!x64_walk_address(g, &a, 0, -1)) return;
+                    for (int i = 0; i < is_deref; i++)
+                        if (!x64_address_deref(g, &a, 0, -1)) return;
+                    sz = x64_sizeof_address_expr(g, operand, has_paren, &a);
+                    if (sz <= 0) { g->err = 1; return; }
+                } else if (is_deref || *g->p == '(' ||
+                           (has_paren && *g->p != ')' && !x64_postfix_start(g))) {
+                    sz = x64_sizeof_expr(g, operand, has_paren);
+                    if (g->err) return;
                 } else if (!is_deref && lidx >= 0 && eat_ch(g, '[')) {
                     while (*g->p && *g->p != ']') g->p++;
                     if (!eat_ch(g, ']')) { g->err = 1; return; }
@@ -5330,6 +5376,7 @@ static void parse_primary(Cg *g) {
         }
         if (has_paren && !eat_ch(g, ')')) { g->err = 1; return; }
         eb(g, 0x48); eb(g, 0xc7); eb(g, 0xc0); e32(g, (uint32_t)sz);
+        x64_set_value(g, cx_ty_make(4, 1, 0, 0, 0));
         return;
     }
     char name[64];
@@ -7384,16 +7431,20 @@ static void parse_unary(Cg *g) {
         g->p = sv + 1;
         {
             eat_kw(g, "const");
-            int had_struct = eat_kw(g, "struct");
+            int tagged = x64_eat_aggregate(g);
             char ct[64];
-            int sid = read_ident(g, ct) ? find_struct(g, ct) : -1;
-            if (had_struct || sid >= 0) {
+            int sid = read_ident(g, ct) ? (tagged ? x64_find_tag(g, ct) : find_struct(g, ct)) : -1;
+            if (tagged || sid >= 0) {
                 int ptrs = 0;
                 while (eat_ch(g, '*')) { ptrs++; while (eat_kw(g, "const") || eat_kw(g, "volatile")) {} }
-                if ((ptrs > 0 || (sid >= 0 && (g->structs[sid].td_ptr_depth > 0 || g->structs[sid].td_fn_params))) && eat_ch(g, ')')) {
+                int fn_alias = sid >= 0 && g->structs[sid].td_fn_params;
+                int alias_ptr = sid >= 0 && (g->structs[sid].td_ptr_depth
+                    || (fn_alias && !g->structs[sid].td_function));
+                if ((ptrs > 0 || alias_ptr) && eat_ch(g, ')')) {
                     parse_unary(g);
                     if (sid < 0) x64_set_value(g, cx_ty_make(7, 0, ptrs, 0, 0));
-                    else if (g->structs[sid].td_fn_params) x64_set_value(g, cx_ty_make(7, 0, ptrs + 1, 0, 0));
+                    else if (fn_alias)
+                        x64_set_value(g, cx_ty_make(7, 0, ptrs + !g->structs[sid].td_function, 0, 0));
                     else if (g->structs[sid].td_elem_sz > 0)
                         x64_set_value(g, x64_scalar_ty(g->structs[sid].td_elem_sz, g->structs[sid].td_is_uns, g->structs[sid].td_is_flt, ptrs));
                     else x64_set_value(g, cx_ty_make(6, 0, ptrs, 0, sid));
@@ -7439,7 +7490,8 @@ static void parse_unary(Cg *g) {
                 return;
             }
             if (x64_named_type(g, lidx, gi, &a) &&
-                (x64_postfix_start(g) || x64_narrow_update_type(a.ty) || (x64_fp_kind(a.ty) && !(lidx >= 0 && g->locals[lidx].is_dbl == 1)) ||
+                (x64_postfix_start(g) || x64_record_pointer(a.ty) || x64_narrow_update_type(a.ty) ||
+                 (x64_fp_kind(a.ty) && !(lidx >= 0 && g->locals[lidx].is_dbl == 1)) ||
                  (lidx >= 0 && g->locals[lidx].static_doff))) {
                 x64_named_address(g, lidx, gi, 0);
                 if (!g->err && x64_walk_address(g, &a, 0, 1)) x64_inc_address(g, &a, is_inc, 0);
@@ -7542,6 +7594,8 @@ static void parse_unary(Cg *g) {
     if (g->p[0] == '+' && g->p[1] != '+') {
         g->p++;
         parse_unary(g);
+        uint32_t ty = x64_promote_int(g->last_ty);
+        if (ty) x64_integer_result(g, ty);
         return;
     }
     if (eat_ch(g, '!')) {
@@ -8941,7 +8995,7 @@ static void parse_expr_raw(Cg *g) {
         int ld_gi = ld_li < 0 ? find_global_idx(g, name) : -1;
         X64Address ld_addr;
         if (x64_named_type(g, ld_li, ld_gi, &ld_addr) &&
-            ((ld_addr.ty >> X64_ROW_SHIFT) || x64_narrow_update_type(ld_addr.ty) ||
+            ((ld_addr.ty >> X64_ROW_SHIFT) || x64_record_pointer(ld_addr.ty) || x64_narrow_update_type(ld_addr.ty) ||
              (x64_fp_kind(ld_addr.ty) && !(ld_li >= 0 && g->locals[ld_li].is_dbl == 1)))) {
             x64_named_address(g, ld_li, ld_gi, 0);
             if (!g->err) x64_inc_address(g, &ld_addr, is_inc, 0);
@@ -9005,7 +9059,7 @@ static void parse_expr_raw(Cg *g) {
             int ld_gi = ld_li < 0 ? find_global_idx(g, name) : -1;
             X64Address ld_addr;
             if (x64_named_type(g, ld_li, ld_gi, &ld_addr)) {
-                if ((ld_addr.ty >> X64_ROW_SHIFT) || x64_narrow_update_type(ld_addr.ty) ||
+                if ((ld_addr.ty >> X64_ROW_SHIFT) || x64_record_pointer(ld_addr.ty) || x64_narrow_update_type(ld_addr.ty) ||
                     (x64_fp_kind(ld_addr.ty) && !(ld_li >= 0 && g->locals[ld_li].is_dbl == 1))) {
                     x64_named_address(g, ld_li, ld_gi, 0);
                     if (!g->err) x64_inc_address(g, &ld_addr, is_inc, 1);
@@ -11120,7 +11174,13 @@ static void x64_init_local_record(Cg *g, int off, int sid, int braced) {
 }
 
 static void x64_comma_expr(Cg *g) {
-    do { parse_expr_raw(g); } while (!g->err && eat_ch(g, ','));
+    int comma = 0;
+    do {
+        parse_expr_raw(g);
+        if (g->err || !eat_ch(g, ',')) break;
+        comma = 1;
+    } while (1);
+    if (comma) g->sizeof_end = 0;
 }
 
 static void x64_condition_expr(Cg *g) {
@@ -11190,6 +11250,13 @@ static void x64_block_typedef(Cg *g) {
                 st->td_is_flt = bt == 2 ? 0 : flt;
             }
             st->td_ptr_depth = depth;
+            if (eat_ch(g, '(')) {
+                st->td_fn_params = g->p;
+                if (!x64_skip_delimited(g, '(', ')')) { g->err = 1; return; }
+                st->td_fn_result = x64_scalar_ty(bt == 3 ? 0 : width, uns, bt != 2 && flt, depth);
+                st->td_function = 1;
+                st->total_slots = 0;
+            }
         }
         if (!x64_bind_type(g, name, sid, 0)) return;
     } while (eat_ch(g, ','));
@@ -12450,6 +12517,10 @@ static void parse_stmt(Cg *g) {
                     while (eat_ch(g, '*')) { is_ptr++; while (eat_kw(g, "const") || eat_kw(g, "volatile")) {} }
                     char vname[64];
                     if (!read_ident(g, vname)) { g->err = 1; return; }
+                    if (!is_ptr && g->structs[sid].td_function && eat_ch(g, ';')) {
+                        x64_bind_type(g, vname, g->structs[sid].td_fn_result, 2);
+                        return;
+                    }
                     if (eat_ch(g, '(')) {
                         x64_block_prototype(g, vname, cx_ty_make(6, 0, is_ptr, 0, sid));
                         return;
@@ -12588,6 +12659,8 @@ static void parse_stmt(Cg *g) {
                     } else if (is_ptr && g->structs[sid].td_elem_sz > 0) {
                         g->locals[g->nlocals - 1].access_ty = x64_scalar_ty(g->structs[sid].td_elem_sz, g->structs[sid].td_is_uns, g->structs[sid].td_is_flt, is_ptr);
                     }
+                    if (is_ptr && g->structs[sid].td_function)
+                        g->locals[g->nlocals - 1].access_ty = cx_ty_make(7, 0, is_ptr, 0, 0);
                     if (is_tarr || sarr_n > 0) {
                         g->locals[g->nlocals - 1].is_char_ptr = 4;
                         if (is_ptr && sarr_n > 0) g->locals[g->nlocals - 1].is_cptr_arr = 2;
@@ -12598,7 +12671,7 @@ static void parse_stmt(Cg *g) {
                             int count = sarr_n ? sarr_n : g->structs[sid].total_slots;
                             LocalInfo *l = &g->locals[g->nlocals - 1];
                             l->struct_id = -1;
-                            l->access_ty = cx_ty_make(7, 0, 1 + is_ptr, 0, 0);
+                            l->access_ty = cx_ty_make(7, 0, is_ptr + !g->structs[sid].td_function, 0, 0);
                             l->is_char_ptr = count ? 4 : 0;
                             l->byte_size = 8 * (count ? count : 1);
                             x64_static_local(g, 8, count, align);
@@ -12930,6 +13003,23 @@ static int x64_record_lifecycle(Cg *g, const char *name, const int *priority, in
     return 1;
 }
 
+static int x64_function_initializer(Cg *g, char target[64], const char *name) {
+    target[0] = 0;
+    if (!eat_ch(g, '=')) return 1;
+    skip_ws(g);
+    const char *start = g->p;
+    int64_t old = 0;
+    if (parse_const_int(g, &old)) return 1;
+    g->p = start;
+    eat_ch(g, '&');
+    if (!read_ident(g, target)) return cg_refuse(g, "fnptr-init", name);
+    if (strcmp(target, "fprintf") == 0 && g->fmt_slots) strcpy(target, "__cx_fprintf_indirect");
+    else if (strcmp(target, "fprintf") == 0 || strcmp(target, "printf") == 0 ||
+             strcmp(target, "snprintf") == 0 || strcmp(target, "sprintf") == 0)
+        return cg_refuse(g, "addr-builtin", target);
+    return 1;
+}
+
 static void parse_func(Cg *g) {
     int lifecycle[2] = {-1, -1};
     if (!x64_function_attributes(g, lifecycle)) return;
@@ -13180,6 +13270,8 @@ static void parse_func(Cg *g) {
             st->td_is_flt = td_stars && tbt == 2 ? 0 : td_flt;
             st->td_ptr_depth = td_stars;
             if (eat_ch(g, '(')) {
+                st->td_fn_params = g->p;
+                st->td_fn_result = x64_scalar_ty(tbt == 3 ? 0 : td_sz, td_uns, tbt == 1 && td_flt, td_stars);
                 if (!x64_skip_delimited(g, '(', ')')) { g->err = 1; return; }
                 st->td_function = 1;
             } else if (!x64_typedef_shape(g, st, 0)) return;
@@ -13387,8 +13479,8 @@ static void parse_func(Cg *g) {
                     g->err = 1; return;
                 }
                 if (!gptr && g->structs[gsid].td_function) {
-                    if (!eat_ch(g, ';')) { g->err = 1; return; }
-                    return;
+                    g->p = gsv;
+                    goto parse_fn_or_glob;
                 }
                 int sz = gptr ? 8 : g->structs[gsid].is_union ? g->structs[gsid].byte_size : nbytes;
                 if (g->nglobals >= MAX_GLOBALS) { g->err = 1; return; }
@@ -13399,7 +13491,10 @@ static void parse_func(Cg *g) {
                 memset(g->rodata + g->rolen, 0, (size_t)sz);
                 g->rolen += sz;
                 int is_tarr = (!gptr && g->structs[gsid].nfields == 0 && (g->structs[gsid].total_slots > 0 || g->structs[gsid].td_array_rank > 0));
-                if (!gptr && g->structs[gsid].is_union && eat_ch(g, '=')) {
+                int function_pointer = gptr && g->structs[gsid].td_function;
+                if (function_pointer) {
+                    if (!x64_function_initializer(g, g->globals[g->nglobals].fn_init, vname)) return;
+                } else if (!gptr && g->structs[gsid].is_union && eat_ch(g, '=')) {
                     x64_init_global_union(g, gsid, off);
                     if (g->err) return;
                 } else if (eat_ch(g, '=')) {
@@ -13443,6 +13538,11 @@ static void parse_func(Cg *g) {
                     g->globals[g->nglobals].ptr_is_flt = (gptr == 1) ? g->structs[gsid].td_is_flt : 0;
                 } else {
                     g->globals[g->nglobals].struct_id_p1 = gsid + 1;
+                }
+                if (function_pointer) {
+                    g->globals[g->nglobals].access_ty = cx_ty_make(7, 0, gptr, 0, 0);
+                    g->globals[g->nglobals].ptr_elem_size = 0;
+                    g->globals[g->nglobals].ptr_is_flt = 0;
                 }
                 g->nglobals++;
                 if (eat_ch(g, ',')) continue;
@@ -13556,23 +13656,8 @@ static void parse_func(Cg *g) {
             else if (*g->p == ')') pdepth--;
             g->p++;
         }
-        char fp_init[64]; fp_init[0] = 0;
-        if (eat_ch(g, '=')) {
-            skip_ws(g);
-            const char *isv = g->p;
-            int64_t dummy = 0;
-            if (!parse_const_int(g, &dummy)) {
-                g->p = isv;
-                eat_ch(g, '&');
-                if (!read_ident(g, fp_init)) { cg_refuse(g, "fnptr-init", name); return; }
-                if (strcmp(fp_init, "fprintf") == 0 && g->fmt_slots) {
-                    strcpy(fp_init, "__cx_fprintf_indirect");
-                } else if (strcmp(fp_init, "fprintf") == 0 || strcmp(fp_init, "printf") == 0 ||
-                           strcmp(fp_init, "snprintf") == 0 || strcmp(fp_init, "sprintf") == 0) {
-                    cg_refuse(g, "addr-builtin", fp_init); return;
-                }
-            }
-        }
+        char fp_init[64];
+        if (!x64_function_initializer(g, fp_init, name)) return;
         if (!eat_ch(g, ';')) { g->err = 1; return; }
         if (!x64_align_rodata(g, object_align)) return;
         int fpoff = g->rolen;
@@ -13604,9 +13689,13 @@ static void parse_func(Cg *g) {
             cg_refuse(g, "long-double-context", "non-function-declarator"); return;
         }
     }
-    if (fn_ret_sid >= 0 && g->structs[fn_ret_sid].td_function && gptr == 0 && eat_ch(g, ';')) {
-        return;
+    const char *alias_end = 0;
+    if (fn_ret_sid >= 0 && g->structs[fn_ret_sid].td_function && gptr == 0) {
+        if (!eat_ch(g, ';')) { g->err = 1; return; }
+        alias_end = g->p;
     }
+    /* The char-type parser also uses g_is_flt as signed-char pointer metadata. */
+    int scalar_fp = gbt == 2 ? 0 : g_is_flt;
     /* Top-level global array: [static] [const] T [*const] name[N][M] [= { ... }]; */
     if (eat_ch(g, '[')) {
         skip_ws(g);
@@ -13653,8 +13742,8 @@ static void parse_func(Cg *g) {
         g->globals[gidx_new].access_ty = x64_scalar_ty(gbt == 3 ? 0 : g_elem_sz, g_is_uns, gbt != 2 ? g_is_flt : 0, gptr);
         g->globals[gidx_new].dim2 = dim2;
         g->globals[gidx_new].dim3 = dim3;
-        g->globals[gidx_new].value_is_f64 = gptr ? 0 : g_is_flt;
-        g->globals[gidx_new].f32_decl = g_is_flt == 2;
+        g->globals[gidx_new].value_is_f64 = gptr ? 0 : scalar_fp;
+        g->globals[gidx_new].f32_decl = scalar_fp == 2;
         g->globals[gidx_new].object_align = object_align;
         int count = 0;
         if (eat_ch(g, '=')) {
@@ -13869,7 +13958,7 @@ static void parse_func(Cg *g) {
         return;
     }
     /* Top-level global variable(s): [static] int a [= const], b[N], c [= const]; */
-    if (!eat_ch(g, '(')) {
+    if (!alias_end && !eat_ch(g, '(')) {
         for (;;) {
             if (eat_ch(g, '[')) {
                 int dn = 1;
@@ -13996,7 +14085,7 @@ static void parse_func(Cg *g) {
                         g->globals[gi].generic_qual = generic_qual;
                     }
                 } else {
-                    if (g_is_flt && !gptr) {
+                    if (scalar_fp && !gptr) {
                         if (!parse_static_f64(g, &init, g_is_flt == 2)) { g->err = 1; return; }
                         if (g_is_flt == 2) init = (int64_t)(uint64_t)x64_f64_bits_to_f32_bits((uint64_t)init);
                     } else if (!parse_const_int(g, &init)) { g->err = 1; return; }
@@ -14025,8 +14114,8 @@ static void parse_func(Cg *g) {
                 obj->ptr_is_uns = gptr == 1 ? g_is_uns : 0;
                 if (gptr == 1 && !init) obj->narrow_inputs |= X64_ORIGIN_ZERO;
                 obj->ptr_is_flt = gptr == 1 ? g_is_flt : 0;
-                obj->value_is_f64 = gptr ? 0 : g_is_flt;
-                obj->f32_decl = !gptr && g_is_flt == 2;
+                obj->value_is_f64 = gptr ? 0 : scalar_fp;
+                obj->f32_decl = !gptr && scalar_fp == 2;
                 obj->access_ty = ty;
                 obj->generic_qual = generic_qual;
             }
@@ -14054,8 +14143,8 @@ static void parse_func(Cg *g) {
     int param_f32 = 0;
     int is_va_fn = 0;
     int is_va_list_fn = 0;
-    const char *params = g->p;
-    int prototype = x64_skip_delimited(g, '(', ')') && eat_ch(g, ';');
+    const char *params = alias_end ? g->structs[fn_ret_sid].td_fn_params : g->p;
+    int prototype = alias_end || (x64_skip_delimited(g, '(', ')') && eat_ch(g, ';'));
     g->p = params;
     if (!eat_ch(g, ')')) {
         const char *void_sv = g->p;
@@ -14194,6 +14283,8 @@ static void parse_func(Cg *g) {
                     p_ptr = 2;
                 } else if (psid >= 0 && p_ptr == 0 && g->structs[psid].nfields == 0 &&
                            g->structs[psid].total_slots > 1) p_ptr = 1;
+                int fn_alias = psid >= 0 && g->structs[psid].td_function;
+                if (fn_alias && !p_ptr) p_ptr = 1;
                 add_local_slots_ex(g, pname, 1, psid);
                 g->locals[g->nlocals - 1].f32_decl = p_flt == 2;
                 if (p_flt && !p_ptr && nparams < 24) {
@@ -14205,8 +14296,8 @@ static void parse_func(Cg *g) {
                 g->locals[g->nlocals - 1].dim3 = pdim3;
                 g->locals[g->nlocals - 1].vla_outer = outer;
                 g->locals[g->nlocals - 1].vla_inner = inner;
-                if (p_fnptr)
-                    g->locals[g->nlocals - 1].access_ty = cx_ty_make(7, 0, 1, 0, 0);
+                if (p_fnptr || fn_alias)
+                    g->locals[g->nlocals - 1].access_ty = cx_ty_make(7, 0, fn_alias ? p_ptr : 1, 0, 0);
                 else if (psid >= 0 && g->structs[psid].td_fn_array)
                     g->locals[g->nlocals - 1].access_ty = cx_ty_make(7, 0, p_ptr, 0, 0);
                 else if (array_rank)
@@ -14238,6 +14329,7 @@ static void parse_func(Cg *g) {
         }
     }
     if (nparams > 24) { g->err = 1; return; }
+    if (alias_end) g->p = alias_end;
     int ret_f64 = gptr ? 0 : g_is_flt;
     uint32_t fn_ret_ty = ret_ld ? cx_ty_make(8, 0, 0, 0, 0)
         : fn_ret_sid >= 0 && g->structs[fn_ret_sid].byte_size > 0
@@ -14246,6 +14338,10 @@ static void parse_func(Cg *g) {
     if (fn_ret_sid >= 0 && gptr == 1 && g->structs[fn_ret_sid].td_array_rank == 1 &&
         g->structs[fn_ret_sid].td_array_dims[0] > 0)
         fn_ret_ty = cx_ty_addr(x64_typedef_element(&g->structs[fn_ret_sid])) | x64_row_typedef(fn_ret_sid);
+    if (alias_end) {
+        fn_ret_ty = g->structs[fn_ret_sid].td_fn_result;
+        ret_f64 = x64_fp_kind(fn_ret_ty);
+    }
     if (ret_f64 || ret_ld || param_f64 || cx_ty_ptr(fn_ret_ty)) {
         int i;
         for (i = 0; i < g->nf64_sigs; i++) if (strcmp(g->f64_sigs[i].name, name) == 0) break;
@@ -14261,7 +14357,7 @@ static void parse_func(Cg *g) {
         g->f64_sigs[i].ret_ty = fn_ret_ty;
     }
     if (!x64_function_attributes(g, lifecycle)) return;
-    int declaration = eat_ch(g, ';');
+    int declaration = alias_end || eat_ch(g, ';');
     if (!x64_record_lifecycle(g, name, lifecycle, declaration,
                              gbt == 3 && !gptr && !ret_ld && nparams == 0 && !is_va_fn)) return;
     if (declaration) return;
