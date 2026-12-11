@@ -9,7 +9,7 @@ maintenance: keep README.md and README_zh.md in lockstep: same section ids in th
 
 **`partnernetsoftware/cx` is the source and distribution repository for `cx`, the single-file native C99 and `.cx` toolchain.**
 
-Source version: [`v0.5.100`](VERSION). See the [release notes](release/notes-v0.5.100.md) for changes and known issues, and [GitHub Releases](https://github.com/partnernetsoftware/cx/releases) for published downloads.
+Source version: [`v0.5.101`](VERSION). See the [release notes](release/notes-v0.5.101.md) for changes and known issues, and [GitHub Releases](https://github.com/partnernetsoftware/cx/releases) for published downloads.
 
 <a id="positioning"></a>
 ## Brand Positioning: Why `cx` (Not a Raw `unisacc` Dump)
