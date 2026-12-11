@@ -397,6 +397,127 @@ int tape_parse_reg(const char *tok) {
     return tok[1] - '0';
 }
 
+/* x64 and the assembler strip record terminators before splitting; A64
+ * also accepts an embedded CR/LF as a separator. */
+static int tape_space(char c, int a64) {
+    return c == ' ' || c == '\t' || (a64 && (c == '\n' || c == '\r'));
+}
+
+static int tape_split(char *p, char **toks, int cap, int a64) {
+    int n = 0;
+    while (*p && n < cap) {
+        while (tape_space(*p, a64)) p++;
+        if (!*p) break;
+        toks[n++] = p;
+        while (*p && !tape_space(*p, a64)) p++;
+        if (*p) *p++ = 0;
+    }
+    return n;
+}
+
+static int tape_record(char *line) {
+    size_t n = strlen(line);
+    while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+    return n && line[0] != ';';
+}
+
+struct TapeLowerInput {
+    char scratch[1024];
+    int line_no, is_stdio, saw_entry;
+    const char *item, *reason;
+    int regs[4];
+    int64_t imm[2];
+    const char *sym;
+};
+
+/* Return 1 for an instruction, 0 for EOF or .end, and -1 for refusal.
+ * A null register map selects the legacy A64 text and register rules. */
+int tape_lower_next(struct TapeLowerInput *in, struct TapeLowerData *data,
+                    struct TapeLowerLabels *labels, FILE *f, int offset,
+                    const int *reg_map, int *opcode) {
+    int a64 = !reg_map;
+    for (;;) {
+        char *p;
+        int rc = tape_lower_read_line(data, f, in->scratch, a64 ? 512 : 1024, &p);
+        if (rc < 0) {
+            in->line_no++;
+            in->item = "text";
+            in->reason = "cannot read tape record or record limit";
+        }
+        if (rc <= 0) return rc;
+        in->line_no++;
+        if (a64) {
+            while (*p == ' ' || *p == '\t') p++;
+            if (!*p || *p == '#' || *p == '\n' || *p == '\r') continue;
+        } else if (!tape_record(p)) continue;
+        char *toks[16];
+        int nt = tape_split(p, toks, a64 ? 8 : 16, a64);
+        if (!nt) continue;
+        in->item = p = toks[0];
+        if (strcmp(p, ".end") == 0) return 0;
+        if (strcmp(p, ".unit") == 0 || strcmp(p, ".global") == 0 ||
+            strcmp(p, ".extern") == 0 || strcmp(p, ".gdef") == 0) continue;
+        if (strcmp(p, ".stdio") == 0) { in->is_stdio = 1; continue; }
+        size_t n = strlen(p);
+        if (n > 1 && p[n - 1] == ':') {
+            p[n - 1] = 0;
+            if (!a64 && !strcmp(p, "__entry")) in->saw_entry = 1;
+            if (tape_lower_label_add(labels, p, offset)) return -1;
+            continue;
+        }
+        int bss = strcmp(p, ".bss") == 0;
+        if (bss || strcmp(p, ".str") == 0) {
+            if (nt != 3 || tape_lower_data_add(data, toks[1], toks[2], bss)) {
+                in->reason = "invalid data record or data limit";
+                return -1;
+            }
+            continue;
+        }
+        const char *shape;
+        int op = tape_find_op(p, &shape);
+        if (op < 0 || strlen(shape) >= (size_t)nt) return -1;
+        int nr = 0, ni = 0;
+        in->sym = 0;
+        for (int i = 0; shape[i]; i++) {
+            const char *arg = toks[i + 1];
+            char kind = shape[i];
+            if (kind == 'r') {
+                if (nr == 4) return -1;
+                int r = tape_parse_reg(arg);
+                if (r < 0 && !a64) return -1;
+                in->regs[nr++] = a64 ? 19 + (r < 0 ? 0 : r) : reg_map[r];
+            } else if (kind == 'i' || kind == 'c') {
+                if (ni == 2) return -1;
+                in->imm[ni++] = (long long)strtol(arg, 0, 10);
+            } else if (kind == 'L' || kind == 's') in->sym = arg;
+        }
+        *opcode = op;
+        return 1;
+    }
+}
+
+void tape_lower_refuse(const struct TapeLowerInput *in, const char *arch) {
+    fprintf(stderr, "REFUSE %s-lower: line %d: %s: %s\n", arch, in->line_no,
+            in->item ? in->item : "", in->reason ? in->reason : "invalid instruction or emitter limit");
+}
+
+int tape_lower_linux_refs(const struct TapeLowerFixes *f) {
+    int refs = 0;
+    for (int i = 0; i < f->count; i++) {
+        const char *name = f->entries[i].name;
+        refs |= strcmp(name, "__tape_linux_call") == 0;
+        refs |= (strcmp(name, "__tape_linux_envp") == 0) << 1;
+    }
+    return refs;
+}
+
+void tape_lower_free(struct TapeLowerData *data, struct TapeLowerLabels *labels,
+                     struct TapeLowerFixes *fixes) {
+    tape_lower_data_free(data);
+    free(labels->slots);
+    free(fixes->entries);
+}
+
 /* Encode canonical tape text -> tapebin v1 (minor 2) */
 int tape_asm_to_bin(const char *in_path, const char *out_path) {
     if (tape_opset_init() != 0) return 2;
@@ -410,20 +531,11 @@ int tape_asm_to_bin(const char *in_path, const char *out_path) {
     char line[1024];
 
     while (fgets(line, sizeof(line), f)) {
-        size_t n = strlen(line);
-        while (n > 0 && (line[n-1] == '\n' || line[n-1] == '\r')) line[--n] = 0;
-        if (n == 0 || line[0] == ';') continue;
+        if (!tape_record(line)) continue;
         if (saw_end) { fprintf(stderr, "REFUSE tape: trailing record after .end\n"); free(rec_buf); fclose(f); return 2; }
 
-        char *toks[16]; int nt = 0;
-        char *p = line;
-        while (*p && nt < 16) {
-            while (*p == ' ' || *p == '\t') p++;
-            if (!*p) break;
-            toks[nt++] = p;
-            while (*p && *p != ' ' && *p != '\t') p++;
-            if (*p) *p++ = 0;
-        }
+        char *toks[16];
+        int nt = tape_split(line, toks, 16, 0);
         if (nt == 0) continue;
 
         size_t t0len = strlen(toks[0]);

@@ -808,11 +808,37 @@ int cxm_adduse(int u, char *w, int n, int line, char *sym, int sn, char *alias, 
     cand[p] = '.'; cand[p + 1] = 'c'; cand[p + 2] = 'x'; cand[p + 3] = 0;
     if (cxm_norm(cand, norm)) { cxm_start(u, line); cxm_m("module path too long"); return cxm_fail(); }
     v = 0; while (v < cxm_n && !cxm_samefile(cxm_path[v], norm)) v = v + 1;
-    if (v == cxm_n && cxm_rd(norm, cxm_cmp, 1) == 0 - 1) {     /* nothing beside the unit: the package root */
+    {
+        int beside_exists = (cxm_rd(norm, cxm_cmp, 1) != 0 - 1);
         char rnorm[CXM_PATHW];
+        rnorm[0] = 0;
         rr = cxm_rootfind(u, line, w, n, rnorm);
         if (rr < 0) return 1;
-        if (rr == 0) { cxm_cpy(rroot, rnorm, CXM_PATHW); cxm_cpy(norm, rnorm, CXM_PATHW); v = 0; while (v < cxm_n && !cxm_samefile(cxm_path[v], norm)) v = v + 1; }
+        if (beside_exists && rr == 0 && cxm_rd(rnorm, cxm_cmp, 1) != 0 - 1 && !cxm_samefile(norm, rnorm)) {
+            cxm_start(u, line); cxm_m("module "); cxm_mn(w, n); cxm_m(" is ambiguous: ");
+            cxm_m(norm); cxm_m(" and "); cxm_m(rnorm); return cxm_fail();
+        }
+        if (v == cxm_n && !beside_exists && rr == 0) {
+            cxm_cpy(rroot, rnorm, CXM_PATHW); cxm_cpy(norm, rnorm, CXM_PATHW);
+            v = 0; while (v < cxm_n && !cxm_samefile(cxm_path[v], norm)) v = v + 1;
+        }
+        /* Reject hyphen/underscore sibling collision in the resolved directory. */
+        if (cxm_rd(norm, cxm_cmp, 1) != 0 - 1) {
+            char alt[CXM_PATHW];
+            int alen = cxm_len(norm), slash = alen;
+            while (slash > 0 && norm[slash - 1] != '/') slash = slash - 1;
+            int has_sw = 0;
+            cxm_cpy(alt, norm, CXM_PATHW);
+            for (int ci = slash; ci < alen - 3; ci++) {
+                if (alt[ci] == '_') { alt[ci] = '-'; has_sw = 1; }
+                else if (alt[ci] == '-') { alt[ci] = '_'; has_sw = 1; }
+            }
+            if (has_sw && cxm_rd(alt, cxm_cmp, 1) != 0 - 1 && !cxm_samefile(norm, alt)) {
+                cxm_start(u, line); cxm_m("module "); cxm_mn(w, n);
+                cxm_m(" is ambiguous (hyphen/underscore collision): ");
+                cxm_m(norm); cxm_m(" and "); cxm_m(alt); return cxm_fail();
+            }
+        }
     }
     if (v < cxm_n && !cxm_eq(cxm_path[v], norm) && !cxm_deps_same(cxm_path[v], norm)) {
         cxm_start(u, line); cxm_m("module "); cxm_mn(w, n); cxm_m(" has two lexical entries: ");
