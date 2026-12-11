@@ -1,16 +1,29 @@
 /* Host-only NN/T2 frontend oracle. No test program is executed.
- * cc -D_GNU_SOURCE -std=gnu99 -O1 -x c tools/check-nn-tape-cross.cx -o check-nn-tape-cross
- * From the checkout root: check-nn-tape-cross ABS_NN ABS_LOGIC [--record]
+ * Run from the checkout root:
+ * ./cx -run tools/check-nn-tape-cross.cx -- ABS_NN ABS_LOGIC [--record]
  * Requires coreutils timeout to bound each compiler invocation. --record emits
  * a proposed baseline on stdout; default mode requires an exact 1:1 match. */
-#include "../nn/tools/regen-host.h"
-#include <ftw.h>
-#include <sys/wait.h>
+#pragma cx use nn.tools.regen_host
+#pragma cx use compiler.cx_tape
+#pragma cx use compiler.cx_tape_codec
 
-#define TAPE_AS_LIBRARY 1
-#define TAPE_NO_INTERP 1
-#include "../src/cx_tape_codec.cx"
-#include "../src/cx_tape.cx"
+static int rm_tree(const char *path) {
+    DIR *d = opendir(path);
+    if (!d) return unlink(path);
+    struct dirent *e;
+    int rc = 0;
+    while ((e = readdir(d)) != NULL) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        size_t lp = strlen(path), ln = strlen(e->d_name);
+        char *sub = malloc(lp + ln + 2);
+        if (!sub) { rc = -1; continue; }
+        memcpy(sub, path, lp); sub[lp] = '/'; memcpy(sub + lp + 1, e->d_name, ln + 1);
+        if (rm_tree(sub) != 0) rc = -1;
+        free(sub);
+    }
+    closedir(d);
+    return rmdir(path) == 0 ? rc : -1;
+}
 
 static const char header[] = "case\tverdict\tnn\tt2\tfirst_difference\n";
 static const char *baseline = "facts/nn-tape-baseline.tsv";
@@ -18,23 +31,24 @@ static char *scratch;
 
 static void refuse(const char *reason, const char *detail) {
     fprintf(stderr, "NN_TAPE_CROSS INFRA %s %s\n", reason, detail);
+    if (scratch && rm_tree(scratch))
+        fprintf(stderr, "NN_TAPE_CROSS INFRA scratch-cleanup %s\n", scratch);
     exit(2);
 }
 
 static char *join(const char *a, const char *b) {
-    char *p;
-    if (asprintf(&p, "%s/%s", a, b) < 0) refuse("path-allocation", a);
+    size_t cap = strlen(a) + strlen(b) + 2;
+    char *p = malloc(cap);
+    if (!p || cx_path_join(p, cap, a, b)) refuse("path-allocation", a);
     return p;
 }
 
-static int remove_entry(const char *path, const struct stat *st, int type, struct FTW *state) {
-    (void)st; (void)type; (void)state;
-    return remove(path);
-}
-
-static void cleanup(void) {
-    if (scratch && nftw(scratch, remove_entry, 16, FTW_DEPTH | FTW_PHYS))
-        fprintf(stderr, "NN_TAPE_CROSS INFRA scratch-cleanup %s\n", scratch);
+static FILE *new_output(const char *path) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) return NULL;
+    FILE *out = fdopen(fd, "wb");
+    if (!out) close(fd);
+    return out;
 }
 
 static int wait_one(pid_t pid) {
@@ -88,7 +102,7 @@ static const char *bridge(const char *in, const char *out) {
         little(p + 16, 4) || little(p + 20, 4) != 3 || little(p + 24, 4) != 64 ||
         little(p + 60, 4) > 6) goto done;
     unsigned char digest[32];
-    tsha256(p + 64, n - 64, digest);
+    tape_sha256(p + 64, n - 64, digest);
     bad = "LEGACY_DIGEST";
     if (memcmp(p + 28, digest, 32)) goto done;
     size_t end = 136;
@@ -106,8 +120,9 @@ static const char *bridge(const char *in, const char *out) {
     }
     bad = "LEGACY_TAIL";
     if (end != n) goto done;
-    tsha256(p + 64, n - 64, p + 28);
-    if (nn_write(out, p, n)) refuse("bridge-write", out);
+    tape_sha256(p + 64, n - 64, p + 28);
+    FILE *f = new_output(out);
+    if (!f || fwrite(p, 1, n, f) != n || fclose(f)) refuse("bridge-write", out);
     bad = NULL;
 done:
     free(p);
@@ -132,7 +147,7 @@ static const char *nn_front(const char *src, const char *dir, char *nn, const ch
     else if (rc) process_failure("nn-process", src, rc, log);
     else {
         why = bridge(raw, bin);
-        if (!why && tape_decode_file(bin, canonical)) why = "CANONICAL_DECODE_REFUSED";
+        if (!why && tape_read_bin(bin, canonical)) why = "CANONICAL_DECODE_REFUSED";
     }
     free(log); free(bin); free(raw);
     return why;
@@ -145,24 +160,28 @@ static const char *nn_front(const char *src, const char *dir, char *nn, const ch
 static void stdio_marker(const char *from, const char *to, int restore, size_t *markers) {
     static const char stdio[] = ".stdio\n";
     static const char marker[] = ".unit 127 6:2e737464696f\n";
-    FILE *in = fopen(from, "rb"), *out = fopen(to, "wbx");
-    if (!in || !out) refuse("stdio-adapter-open", from);
-    char *line = NULL;
-    size_t cap = 0, count = 0;
-    ssize_t n;
-    while ((n = getline(&line, &cap, in)) >= 0) {
-        const char *p = line;
-        if (!restore && !strncmp(p, ".unit", sizeof ".unit" - 1))
+    size_t size, count = 0;
+    char *bytes = nn_read(from, &size);
+    FILE *out = new_output(to);
+    if (!bytes || !out) refuse("stdio-adapter-open", from);
+    const char *match = restore ? marker : stdio;
+    size_t match_n = restore ? sizeof marker - 1 : sizeof stdio - 1;
+    for (size_t at = 0; at < size;) {
+        const char *line = bytes + at;
+        const char *nl = memchr(line, '\n', size - at);
+        size_t n = nl ? (size_t)(nl - line + 1) : size - at;
+        at += n;
+        if (!restore && n >= sizeof ".unit" - 1 && !memcmp(line, ".unit", sizeof ".unit" - 1))
             refuse("stdio-adapter-unexpected-unit", from);
-        if (!strcmp(line, restore ? marker : stdio)) {
-            p = restore ? stdio : marker;
-            n = (ssize_t)strlen(p);
+        if (n == match_n && !memcmp(line, match, n)) {
+            line = restore ? stdio : marker;
+            n = restore ? sizeof stdio - 1 : sizeof marker - 1;
             count++;
         }
-        if (fwrite(p, 1, (size_t)n, out) != (size_t)n) refuse("stdio-adapter-write", to);
+        if (fwrite(line, 1, n, out) != n) refuse("stdio-adapter-write", to);
     }
-    if (!feof(in) || fclose(in) || fclose(out)) refuse("stdio-adapter-close", from);
-    free(line);
+    if (fclose(out)) refuse("stdio-adapter-close", from);
+    free(bytes);
     if (restore && count != *markers) refuse("stdio-adapter-roundtrip", from);
     *markers = count;
 }
@@ -180,13 +199,13 @@ static const char *t2_front(const char *src, const char *dir, char *logic, const
         char *bytes = nn_read(pp, &n);
         if (!bytes) refuse("missing-t2-preprocessed", src);
         /* -E writes the same merged bytes passed to this function by --via-tape. */
-        if (cx_tape_front_compile(bytes, raw, bin, canonical)) why = "FRONTEND_REFUSED";
+        if (tape_compile(bytes, raw)) why = "FRONTEND_REFUSED";
         else {
             char *wire = join(dir, "t2-wire.tape"), *decoded = join(dir, "t2-decoded.tape");
             size_t markers = 0;
             stdio_marker(raw, wire, 0, &markers);
-            if (tape_encode_file(wire, bin)) why = "CANONICAL_ENCODE_REFUSED";
-            else if (tape_decode_file(bin, decoded)) why = "CANONICAL_DECODE_REFUSED";
+            if (tape_asm_to_bin(wire, bin)) why = "CANONICAL_ENCODE_REFUSED";
+            else if (tape_read_bin(bin, decoded)) why = "CANONICAL_DECODE_REFUSED";
             else stdio_marker(decoded, canonical, 1, &markers);
             free(decoded); free(wire);
         }
@@ -212,7 +231,7 @@ static void measure(const char *src, const char *dir, char *nn, char *logic) {
     char *left = join(dir, "nn.canon"), *right = join(dir, "t2.canon"), *row = join(dir, "row");
     const char *a = nn_front(src, dir, nn, left), *b = t2_front(src, dir, logic, right);
     const char *v = a ? (b ? "BOTH_REFUSED" : "T2_ONLY") : (b ? "NN_ONLY" : "BOTH_SAME");
-    FILE *f = fopen(row, "wbx");
+    FILE *f = new_output(row);
     if (!f) refuse("result-open", src);
     size_t at = 0, l = 0, r = 0;
     char *ls = NULL, *rs = NULL;
@@ -232,17 +251,44 @@ static void measure(const char *src, const char *dir, char *nn, char *logic) {
     free(rs); free(ls); free(row); free(right); free(left);
 }
 
-static int source_file(const struct dirent *e) {
-    size_t n = strlen(e->d_name);
-    return n > 2 && !strcmp(e->d_name + n - 2, ".c");
+static int order(const void *a, const void *b) {
+    return strcmp(*(char *const *)a, *(char *const *)b);
 }
 
-static int order(const struct dirent **a, const struct dirent **b) { return strcmp((*a)->d_name, (*b)->d_name); }
+static size_t source_files(const char *suite, char ***result) {
+    DIR *dir = opendir(suite);
+    if (!dir) refuse("empty-suite", suite);
+    char **entries = NULL;
+    size_t n = 0, cap = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *e = readdir(dir);
+        if (!e) {
+            if (errno) refuse("suite-read", suite);
+            break;
+        }
+        size_t len = strlen(e->d_name);
+        if (len <= 2 || strcmp(e->d_name + len - 2, ".c")) continue;
+        if (n == cap) {
+            cap = cap ? cap * 2 : 16;
+            char **grown = realloc(entries, cap * sizeof *entries);
+            if (!grown) refuse("suite-allocation", suite);
+            entries = grown;
+        }
+        entries[n++] = join(suite, e->d_name);
+    }
+    if (closedir(dir)) refuse("suite-close", suite);
+    if (!n) refuse("empty-suite", suite);
+    qsort(entries, n, sizeof *entries, order);
+    *result = entries;
+    return n;
+}
 
 static char *case_dir(size_t i) {
-    char *dir;
-    if (asprintf(&dir, "%s/%zu", scratch, i) < 0) refuse("case-dir", scratch);
-    return dir;
+    char number[32];
+    int n = snprintf(number, sizeof number, "%zu", i);
+    if (n < 0 || (size_t)n >= sizeof number) refuse("case-dir", scratch);
+    return join(scratch, number);
 }
 
 static int compare(const char *expected, const char *actual) {
@@ -267,10 +313,9 @@ int main(int argc, char **argv) {
     if ((argc != 3 && !record) || argv[1][0] != '/' || argv[2][0] != '/' ||
         access(argv[1], X_OK) || access(argv[2], X_OK))
         refuse("usage", "check-nn-tape-cross ABS_NN ABS_LOGIC [--record]");
-    if (load_opset1("facts/tape-opset1.tsv")) refuse("opset", "facts/tape-opset1.tsv");
+    if (tape_opset_init()) refuse("opset", "facts/tape-opset1.tsv");
     const char *tmp = getenv("TMPDIR");
     char *work = join(tmp && *tmp ? tmp : "/tmp", "cx-nn-tape.XXXXXX");
-    if (atexit(cleanup)) refuse("cleanup-registration", work);
     scratch = mkdtemp(work);
     if (!scratch) refuse("scratch", work);
 
@@ -279,11 +324,10 @@ int main(int argc, char **argv) {
     size_t total = 0;
     int bad = 0;
     for (int s = 0; suites[s]; s++) {
-        struct dirent **entries;
-        int n = scandir(suites[s], &entries, source_file, order);
-        if (n <= 0) refuse("empty-suite", suites[s]);
-        for (int i = 0; i < n; i++) {
-            char *src = join(suites[s], entries[i]->d_name), *dir = case_dir(total++);
+        char **entries;
+        size_t n = source_files(suites[s], &entries);
+        for (size_t i = 0; i < n; i++) {
+            char *src = entries[i], *dir = case_dir(total++);
             if (mkdir(dir, 0700)) refuse("case-mkdir", src);
             pid_t pid = fork();
             if (pid < 0) refuse("case-fork", src);
@@ -294,7 +338,7 @@ int main(int argc, char **argv) {
             }
             active++;
             if (active == 8) { bad |= wait_one(-1) != 0; active--; }
-            free(src); free(dir); free(entries[i]);
+            free(src); free(dir);
         }
         free(entries);
     }
@@ -302,7 +346,7 @@ int main(int argc, char **argv) {
     if (bad) refuse("case-infrastructure", work);
 
     char *actual = join(work, "observed.tsv");
-    FILE *out = record ? stdout : fopen(actual, "wbx");
+    FILE *out = record ? stdout : new_output(actual);
     if (!out || fputs(header, out) == EOF) refuse("baseline-write", work);
     if (!record && fputs(header, stdout) == EOF) refuse("report-write", "stdout");
     size_t same = 0, diff = 0, nn_only = 0, t2_only = 0, both_refused = 0;
@@ -326,7 +370,7 @@ int main(int argc, char **argv) {
     if (record ? fflush(out) : fclose(out)) refuse("baseline-close", work);
     if (!record && fflush(stdout)) refuse("report-close", "stdout");
     int ok = record || compare(baseline, actual);
-    if (nftw(work, remove_entry, 16, FTW_DEPTH | FTW_PHYS)) refuse("cleanup", work);
+    if (rm_tree(work)) refuse("cleanup", work);
     scratch = NULL;
     free(actual); free(work);
     fprintf(stderr, "NN_TAPE_CROSS %s total=%zu both_same=%zu both_diff=%zu nn_only=%zu t2_only=%zu both_refused=%zu\n",
