@@ -30,3 +30,4 @@ Full table in `release/scoreboard-v0.5.109.md` (`tcc` is `MISSING`):
 
 ## Known Limitations
 - `long double` (80-bit x87) and remaining platform-specific refusals are tracked verbatim in `tests/oracle-refuse-baseline.tsv` and `tests/syntax-refuse-baseline.tsv`.
+- Build workflow definition sourced from `v0.5.110` (`4e748027cb73`) reading `src/selfhost-sources.txt` against frozen tag `v0.5.109` (`fb62d6c2e482`).

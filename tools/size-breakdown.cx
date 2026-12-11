@@ -1,0 +1,305 @@
+/* Inspect disk bytes, not virtual address space. Supports little-endian ELF64
+ * and the cx APE DOS/PE stub, including its raw or gzip POSIX slices.
+ * Usage: size-breakdown BINARY [--check-budget BASELINE.tsv]
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef unsigned long long U64;
+typedef struct { FILE *f; U64 base, size; } Image;
+typedef struct { U64 off, size; int kind; } Range;
+enum { TEXT, RODATA, DATA, BSS, STD, TABLES, DEBUG, UNKNOWN, KINDS };
+typedef struct {
+    Range *ranges;
+    size_t used, cap;
+    U64 memory, packed, mixed;
+} Breakdown;
+
+static U64 little(const unsigned char *p, int n) {
+    U64 v = 0;
+    while (n) v = (v << 8) | p[--n];
+    return v;
+}
+
+static int inside(U64 size, U64 off, U64 n) { return off <= size && n <= size - off; }
+
+static int at(Image im, U64 off, void *dst, size_t n) {
+    return inside(im.size, off, n) && fseek(im.f, (long)(im.base + off), SEEK_SET) == 0 &&
+           fread(dst, 1, n, im.f) == n;
+}
+
+static int add(Breakdown *b, Image im, U64 off, U64 size, int kind) {
+    if (!size) return 1;
+    if (!inside(im.size, off, size)) return 0;
+    if (b->used == b->cap) {
+        size_t cap = b->cap ? b->cap * 2 : 32;
+        if (cap < b->cap || cap > (size_t)-1 / sizeof(Range)) return 0;
+        Range *p = realloc(b->ranges, cap * sizeof(Range));
+        if (!p) return 0;
+        b->ranges = p;
+        b->cap = cap;
+    }
+    Range r = { im.base + off, size, kind };
+    b->ranges[b->used++] = r;
+    return 1;
+}
+
+static int memory(Breakdown *b, U64 size) {
+    if (size > (U64)-1 - b->memory) return 0;
+    b->memory += size;
+    return 1;
+}
+
+static int starts(const char *s, const char *prefix) { return !strncmp(s, prefix, strlen(prefix)); }
+
+static int special(const char *name) {
+    if (starts(name, ".debug") || starts(name, ".zdebug") || starts(name, ".stab") ||
+        !strcmp(name, ".gdb_index")) return DEBUG;
+    if (!strcmp(name, "std") || starts(name, "std.") || !strcmp(name, "embedded-std") ||
+        starts(name, ".embedded-std") || starts(name, ".cx_std") || starts(name, ".cx.std"))
+        return STD;
+    if (!strcmp(name, "tables") || starts(name, "tables.") || starts(name, ".tables") ||
+        starts(name, ".cx_tables") || starts(name, ".cx.tables")) return TABLES;
+    return UNKNOWN;
+}
+
+static int elf(Image im, Breakdown *b, const char **key) {
+    unsigned char h[64], s[64];
+    if (!at(im, 0, h, sizeof h) || memcmp(h, "\177ELF\002\001\001", 7) ||
+        little(h + 52, 2) != 64) return 0;
+    U64 machine = little(h + 18, 2);
+    if (key) *key = machine == 62 ? "elf-x86_64" : machine == 183 ? "elf-arm64" : "elf-other";
+    U64 shoff = little(h + 40, 8), sections = little(h + 60, 2);
+    U64 phoff = little(h + 32, 8), segments = little(h + 56, 2);
+    if (shoff) {
+        U64 stridx = little(h + 62, 2), names = 0, names_size = 0;
+        if (little(h + 58, 2) != 64 || !at(im, shoff, s, sizeof s)) return 0;
+        if (!sections) sections = little(s + 32, 8);
+        if (stridx == 65535) stridx = little(s + 40, 4);
+        if (!sections || sections > (im.size - shoff) / 64 || stridx >= sections) return 0;
+        if (stridx) {
+            if (!at(im, shoff + stridx * 64, s, sizeof s) || little(s + 4, 4) != 3) return 0;
+            names = little(s + 24, 8);
+            names_size = little(s + 32, 8);
+            if (!inside(im.size, names, names_size)) return 0;
+        }
+        for (U64 i = 1; i < sections; i++) {
+            if (!at(im, shoff + i * 64, s, sizeof s)) return 0;
+            U64 type = little(s + 4, 4), flags = little(s + 8, 8);
+            U64 off = little(s + 24, 8), n = little(s + 32, 8);
+            if (type == 8) {
+                if ((flags & 2) && !memory(b, n)) return 0;
+                continue;
+            }
+            if (!inside(im.size, off, n)) return 0;
+            int kind = UNKNOWN;
+            if (stridx) {
+                U64 index = little(s, 4);
+                char name[64];
+                if (index >= names_size) return 0;
+                size_t read = names_size - index < sizeof name - 1 ? (size_t)(names_size - index) : sizeof name - 1;
+                if (!at(im, names + index, name, read)) return 0;
+                name[read] = 0;
+                kind = special(name);
+            }
+            if (kind == UNKNOWN && (flags & 2)) kind = flags & 4 ? TEXT : flags & 1 ? DATA : RODATA;
+            if (kind != UNKNOWN && !add(b, im, off, n, kind)) return 0;
+        }
+        return 1;
+    }
+    if (sections) return 0;
+    if (!segments) return 1;
+    if (little(h + 54, 2) != 56 || phoff < sizeof h ||
+        !inside(im.size, phoff, segments * 56)) return 0;
+    U64 headers = phoff + segments * 56;
+    for (U64 i = 0; i < segments; i++) {
+        if (!at(im, phoff + i * 56, s, 56)) return 0;
+        if (little(s, 4) != 1) continue;
+        U64 flags = little(s + 4, 4), off = little(s + 8, 8);
+        U64 disk = little(s + 32, 8), mem = little(s + 40, 8);
+        if (disk > mem || !inside(im.size, off, disk) || !memory(b, mem - disk)) return 0;
+        /* A sectionless RWX load cannot prove the .text/.data boundary. */
+        if (off + disk <= headers) continue;
+        U64 start = off < headers ? headers : off;
+        int mixed = (flags & 3) == 3;
+        if (mixed) b->mixed += off + disk - start;
+        int kind = mixed ? UNKNOWN : flags & 1 ? TEXT : flags & 2 ? DATA : RODATA;
+        if (!add(b, im, start, off + disk - start, kind)) return 0;
+    }
+    return 1;
+}
+
+static int number(const char **p, U64 *out) {
+    const char *start = *p;
+    U64 v = 0;
+    while (**p >= '0' && **p <= '9') {
+        unsigned digit = (unsigned)(**p - '0');
+        if (v > ((U64)-1 - digit) / 10) return 0;
+        v = v * 10 + digit;
+        (*p)++;
+    }
+    *out = v;
+    return *p != start;
+}
+
+static int ape(Image im, Breakdown *b) {
+    unsigned char dos[64], h[24], s[40];
+    if (!at(im, 0, dos, sizeof dos) || memcmp(dos, "MZqFpD=", 7)) return 0;
+    U64 pe = little(dos + 60, 4);
+    if (pe < sizeof dos || !at(im, pe, h, sizeof h) || memcmp(h, "PE\0\0", 4)) return 0;
+    U64 count = little(h + 6, 2), opt = little(h + 20, 2);
+    U64 table = pe + sizeof h + opt, pe_end = table + count * sizeof s;
+    U64 first_raw = im.size;
+    if (!count || opt < 112 || pe_end > im.size ||
+        !at(im, pe + sizeof h, h, 2) || little(h, 2) != 0x20b) return 0;
+    for (U64 i = 0; i < count; i++) {
+        if (!at(im, table + i * sizeof s, s, sizeof s)) return 0;
+        char name[9];
+        memcpy(name, s, 8); name[8] = 0;
+        U64 mem = little(s + 8, 4), n = little(s + 16, 4), off = little(s + 20, 4);
+        U64 flags = little(s + 36, 4);
+        if (mem > n && !memory(b, mem - n)) return 0;
+        if (!n) continue;
+        if (off < table + count * sizeof s || !inside(im.size, off, n)) return 0;
+        if (off < first_raw) first_raw = off;
+        if (off + n > pe_end) pe_end = off + n;
+        int kind = special(name);
+        if (kind == UNKNOWN) kind = flags & 0x20 ? TEXT : flags & 0x40 ? (flags & 0x80000000ULL ? DATA : RODATA) : UNKNOWN;
+        if (!add(b, im, off, n, kind)) return 0;
+    }
+    static const char *lanes[] = {
+        "Linuxx86_64) o=", "Linuxaarch64|Linuxarm64) o=", "Darwinx86_64) o=", "Darwinarm64) o="
+    };
+    /* The release packer puts its shell script in the raw PE header gap. */
+    if (first_raw <= sizeof dos || first_raw > 65536) return 0;
+    char *stub = malloc((size_t)first_raw + 1);
+    if (!stub) return 0;
+    int ok = at(im, 0, stub, (size_t)first_raw);
+    stub[first_raw] = 0;
+    U64 last = pe_end;
+    for (int i = 0; ok && i < 4; i++) {
+        size_t n = strlen(lanes[i]);
+        const char *found = 0;
+        for (U64 j = sizeof dos; j + n < first_raw; j++) {
+            if (!memcmp(stub + j, lanes[i], n)) { found = stub + j + n; break; }
+        }
+        U64 off, size;
+        if (!found || !number(&found, &off) || !off || strncmp(found, " n=", 3)) { ok = 0; break; }
+        found += 3;
+        if (!number(&found, &size) || size < 4 || --off < last || !inside(im.size, off, size)) { ok = 0; break; }
+        last = off + size;
+        unsigned char magic[4];
+        if (!at(im, off, magic, sizeof magic)) { ok = 0; break; }
+        if (!memcmp(magic, "\177ELF", 4)) {
+            Image slice = { im.f, im.base + off, size };
+            ok = elf(slice, b, 0);
+        } else if (!memcmp(magic, "\037\213\010", 3)) {
+            b->packed += size; /* compressed bytes stay in the unaccounted bucket */
+        } else if (little(magic, 4) != 0xfeedfacfULL) ok = 0;
+    }
+    free(stub);
+    if (!ok) return 0;
+    unsigned char footer[64];
+    if (!at(im, im.size - sizeof footer, footer, sizeof footer)) return 0;
+    if (memcmp(footer, "CXSH0001", 8)) return 1;
+    U64 toc = little(footer + 8, 8), n = little(footer + 16, 4), tail = little(footer + 24, 8);
+    U64 end = im.size - sizeof footer;
+    if (tail > im.size - last || toc < im.size - tail || !inside(end, toc, n * 32) || toc + n * 32 != end) return 0;
+    last = im.size - tail;
+    for (U64 i = 0; i < n; i++) {
+        if (!at(im, toc + i * 32, s, 32)) return 0;
+        char name[17]; memcpy(name, s, 16); name[16] = 0;
+        U64 off = little(s + 16, 8), size = little(s + 24, 8);
+        if (off < last || !inside(toc, off, size)) return 0;
+        last = off + size;
+        if (!add(b, im, off, size, special(name))) return 0;
+    }
+    return 1;
+}
+
+static int compare(const void *a, const void *b) {
+    U64 x = ((const Range *)a)->off, y = ((const Range *)b)->off;
+    return x < y ? -1 : x > y;
+}
+
+static int totals(Breakdown *b, U64 size, U64 *bytes) {
+    if (b->used > 1) qsort(b->ranges, b->used, sizeof(Range), compare);
+    U64 last = 0, classified = 0;
+    for (size_t i = 0; i < b->used; i++) {
+        const Range *r = &b->ranges[i];
+        if (r->off < last || !inside(size, r->off, r->size)) return 0;
+        last = r->off + r->size;
+        if (r->kind == UNKNOWN) continue;
+        bytes[r->kind] += r->size;
+        classified += r->size;
+    }
+    bytes[UNKNOWN] = size - classified;
+    return 1;
+}
+
+static int budget(const char *path, const char *key, U64 size) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { perror(path); return 2; }
+    char line[512];
+    U64 baseline = 0;
+    int ok = fgets(line, sizeof line, f) && !strcmp(line, "format\tbytes\tidentity\n");
+    while (ok && fgets(line, sizeof line, f)) {
+        char *tab = strchr(line, '\t');
+        size_t n = strlen(line);
+        if (!tab || !n || line[n - 1] != '\n') { ok = 0; break; }
+        line[n - 1] = 0; *tab = 0;
+        const char *p = tab + 1;
+        U64 value;
+        if (!number(&p, &value) || !value || *p != '\t' || !p[1] || strchr(p + 1, '\t')) { ok = 0; break; }
+        if (!strcmp(line, key)) {
+            if (baseline) { ok = 0; break; }
+            baseline = value;
+        }
+    }
+    if (ferror(f)) ok = 0;
+    fclose(f);
+    if (!ok || !baseline) { fprintf(stderr, "SIZE_BUDGET invalid or missing baseline for %s\n", key); return 2; }
+    int exceeded = size > baseline && size - baseline > baseline / 100;
+    printf("SIZE_BUDGET %s key=%s baseline=%llu total=%llu allowance=%llu\n",
+           exceeded ? "FAIL" : "PASS", key, baseline, size, baseline / 100);
+    return exceeded;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2 && !(argc == 4 && !strcmp(argv[2], "--check-budget"))) {
+        fputs("usage: size-breakdown BINARY [--check-budget BASELINE.tsv]\n", stderr);
+        return 2;
+    }
+    FILE *f = fopen(argv[1], "rb");
+    if (!f) { perror(argv[1]); return 2; }
+    long end = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+    Image im = { f, 0, end > 0 ? (U64)end : 0 };
+    Breakdown b = {0};
+    U64 bytes[KINDS] = {0};
+    unsigned char magic[4];
+    const char *format = "elf", *key = "ape";
+    int ok = at(im, 0, magic, sizeof magic);
+    if (ok && !memcmp(magic, "MZqF", 4)) { format = "ape"; ok = ape(im, &b); }
+    else if (ok) ok = elf(im, &b, &key);
+    if (ok) ok = totals(&b, im.size, bytes);
+    fclose(f); free(b.ranges);
+    if (!ok) { fprintf(stderr, "SIZE_BREAKDOWN invalid or unsupported image: %s\n", argv[1]); return 2; }
+    printf("SIZE_BREAKDOWN format=%s total=%llu text=%llu rodata=%llu data=%llu bss=%llu embedded_std=%llu tables=%llu debug=%llu unaccounted=%llu",
+           format, im.size, bytes[TEXT], bytes[RODATA], bytes[DATA], bytes[BSS],
+           bytes[STD], bytes[TABLES], bytes[DEBUG], bytes[UNKNOWN]);
+    printf(" memory_only_bss=%llu packed_unaccounted=%llu mixed_load_unaccounted=%llu\n",
+           b.memory, b.packed, b.mixed);
+    static const char *labels[] = { ".text", ".rodata", ".data", ".bss", "embedded-std", "tables", "debug", "unaccounted" };
+    U64 counted = 0;
+    unsigned shown = 0;
+    printf("%-15s %12s %8s\n", "section", "file bytes", "share");
+    for (int i = 0; i < KINDS; i++) {
+        counted += bytes[i];
+        unsigned next = counted == im.size ? 10000 : (unsigned)((double)counted * 10000.0 / (double)im.size);
+        unsigned share = next - shown; shown = next;
+        printf("%-15s %12llu %5u.%02u%%\n", labels[i], bytes[i], share / 100, share % 100);
+    }
+    printf("%-15s %12llu   100.00%%\n", "total", im.size);
+    return argc == 4 ? budget(argv[3], key, im.size) : 0;
+}

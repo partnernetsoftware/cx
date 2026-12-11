@@ -17,6 +17,7 @@ Last updated: 2026-12-11 (post-v0.5.108 release).
 | D7 Safety (P7) | S0/S1 std safe types in `cx-pkgs`; S2 shadow-memory prototype (`5/5 traps + 10/10 valid`) | `spec/safety-model.md` lemmas; S2 wired into `cx run --check`; S3 `#pragma cx safe` |
 | D8/D9 Portability & Repro | 1 APE, 6 native targets, `g2==g3`, `std.lock.tsv` hash pin, byte-identical release body check | Add single-source `facts/seed-build.tsv` + all-workflows release gate |
 | D10/D11 DX & Agent | `cx run/build/check/test`, `cx.toml`/`cx.lock`, `CXM-*` codes | Machine-readable `--fix`, full diagnostic code table |
+| D12 Binary Size (new) | ~11MB APE (`cx.com`), unmeasured breakdown | `v0.5.110` `tools/size-breakdown.cx` (segments/runtime/std/tables/debug) into scoreboard + `<=1%` unjustified growth gate |
 
 ## 2. Five-Release Plan (v0.5.109 -> v0.5.113)
 
@@ -36,9 +37,10 @@ Last updated: 2026-12-11 (post-v0.5.108 release).
 - **North Star**: D1, D2, D3, D5/D6 (P5 T1/T2), D7 (P7 S2/S3 prep)
 - **Slices & Owners**:
   1. **P5 T1/T2 Expansion** (`2:omp-ultra`): Add `facts/tape-refuse-baseline.tsv` 1:1 parity ratchet in CI + runtime `abort()` guard if `--via-tape` ever enters legacy codegen (per `2:cc` ruling #2); expand `cx_tape_front.cx` + `cx_tape_lower_{x64,a64}.cx` (ISA-level code only, reusing existing ELF/Mach-O/PE writers) to pass `>= 50%` of `DIFF_ORACLE` under `--via-tape` on Linux x64+ARM64.
-  2. **P7 S2 + `spec/safety-model.md` Expansion** (`2:ompcdx3`): Expand existing `spec/safety-model.md` (landed in v0.5.105 S0) rule-by-rule (lemma first for `2:cc` review, then implementation, without waiting for T5); merge `--check` shadow-memory into `cx --via-tape --check` (converting prototype `check-tape-safety.cx` into its test suite) and run all 5 trap classes on 6 native CI targets.
+  2. **P7 S2 + `spec/safety-model.md` Review Follow-up** (`2:ompcdx2` / `2:ompcdx3`): Add `2:cc`'s 3 review items to `spec/safety-model.md` (standalone `S3-BORROW` lemma with `MOVE`/`REGION` dependencies, the two §1b theorem statements & proof sketches for Gradual Boundary blame + Rust acceptance-set containment `A_R`, and a `Dependencies:` line on every lemma; implementation order: `SLICE`/`HANDLE`/`NULL`/`INIT` -> `MOVE`+`BORROW` -> `REGION`+`CLEANUP`); merge `--check` shadow-memory into `cx --via-tape --check` (converting prototype `check-tape-safety.cx` into its test suite) and run all 5 trap classes on 6 native CI targets.
   3. **D1/D2 C99 & Windows/macOS Diff Shrink** (`2:ompcdx3` + `2:agy0`): Clear remaining Batch 3/4 `c99-conform` `REFUSED` cases (compound literal file storage, 2D row-pointer param diff, global struct designated init); shrink `win/x86_64` & `win/arm64` diff baselines (`18 -> <= 14`); upgrade 2-3 `C99` `partial -> supported` (`6.7.5.2`, `7.12 <math.h>`).
   4. **D3 Mutation & Fuzzing** (`2:agy0`): Expand `gen-cprog` v5 with floating-point `-0.0`/ternary/union/bitfield generators; `check-mutation` `45 -> 55` killed (covering P5 `--via-tape` & seed-build gates).
+  5. **D12 Size & Self-Compile Scoreboard + North Star Sync** (`2:agy1` / `2:ompcdx1`): Update `plans/north-star.md` (add D12 + self-compile time + P5 `#pragma cx module` modularity + P7 compiler `--check` dogfooding + measured-hotspot ASM rules); build `tools/size-breakdown.cx` (breaking down `cx.com` by target segments, runtime, embedded `std`, tables, debug info) + `<=1%` unjustified size-growth ratchet + add `cx self-compile time` to `tools/scoreboard.cx`.
 - **Acceptance Targets**: `C99 >= 59/5/8`, `C99_CONFORM >= 93` (`0 DIFF`), `win` diff `<= 14`, `--via-tape` `DIFF_ORACLE >= 80/159` with 0 silent wrong values, `spec/safety-model.md` merged, all workflows GREEN.
 
 ### v0.5.111 (Target: Next Release Cycle)
@@ -48,6 +50,8 @@ Last updated: 2026-12-11 (post-v0.5.108 release).
   1. **P5 T1/T2 6-Target Lowering** (`2:omp-ultra`): Table-driven Mach-O (`osx/x86_64`, `osx/arm64`) and PE (`win/x86_64`, `win/arm64`) support in `cx_tape_lower_*`; `--via-tape` reaches `>= 90%` `DIFF_ORACLE` + `SYNTAX_MATRIX` + `C99_CONFORM` parity with 0 diffs.
   2. **P7 S2 6-Target `cx run --check`** (`2:ompcdx3`): Run shadow-memory trap tests across all 6 native CI cells; publish `tools/safety-report.cx` baseline over `cx-pkgs` std.
   3. **D1/D2 Conformance** (`2:ompcdx3`): C99 Batch 5 (`93 -> 110` cases); POSIX subset fact table (`facts/posix-features.tsv`); shrink macOS (`7`/`4`) & Windows (`<= 14 -> <= 10`) diff baselines.
+  4. **Measured-Hotspot ASM Batch 1 (`cx-pkgs` `std/` + `v0.5.111`, parallel)** (`2:omp-ultra` / `2:ompcdx2`): Profile with `bench` + `perf` first; implement `memcpy`/`memset`/`strlen` ASM in `cx-pkgs` `std/` (strictly per `AGENTS.md §2`: C reference oracle, 6-target coverage or explicit C fallback, mutation-gate coverage; later candidates `memcmp`/`sha256`/`inflate`/`printf` number formatting & hot lower sequences), without crowding out tests or P5.
+  5. **Modularity & Dogfooding**: Enforce `#pragma cx module` boundaries across P5 split front-end/lower files (checked by P4 spec checks) and progressively run `cx --via-tape --check` on `cx` compiler's own sources.
 - **Acceptance Targets**: `--via-tape` passes `>= 90%` of `DIFF_ORACLE` & `SYNTAX_MATRIX` on 6 targets; `C99 >= 61/3/8`; `cx run --check` green on 6 targets.
 
 ### v0.5.112 (Target: T3 Readiness & Soak Gate)
@@ -67,6 +71,22 @@ Last updated: 2026-12-11 (post-v0.5.108 release).
   2. **P5 T4 Opset 2 Kickoff** (`2:omp-ultra`): Append-only opset 2 (unbounded SSA virtual registers + 8/16/32/64 operand widths) and linear-scan register allocator in tape lower — bringing BOTH x86_64 and ARM64 `bench/*.c` toward `< 1.5x gcc -O2` without duplicating optimizations per backend.
   3. **P7 S3/S4/S5/S6 Staged Rollout (post-T4/T5 L2)**: S3 `#pragma cx safe` intra-procedural checks (moves/borrows/init/null/bounds/exhaustive switch/cleanup) -> S4 CXIF inter-procedural summaries -> S5 threads Send/Sync -> S6 module-by-module migration of `cx-pkgs` std & `agy2`.
 - **Acceptance Targets**: Default path is Tape IR with 0 regressions across all 6 native targets + `modsys` + `agy2` production soak; T4 regalloc benchmark baseline published on `release/scoreboard-v0.5.113.md`.
+
+## 2a. P6 Parallel Track: `nn/` Arm Migration & Dual-Product Packaging (`cx.com` / `cx-nn.com`, `cx` symlink)
+
+Product naming rule (owner & 2:cc ruling 2026-12-11):
+- **`cx.com`**: Logic arm APE binary (stays `cx.com` with install layout `~/.local/share/cx-lgc/vX/cx.com` for now; rename `cx.com -> cx-lgc.com` is deferred to TBD after `cx-nn.com` ships and both arms stabilize, decided by `2:cc`).
+- **`cx-nn.com`**: NN arm APE binary (published as `experimental` asset after N0 `nn-regen` green + N1 tape cross-check, installed at `~/.local/share/cx-nn/vX/cx-nn.com`; never becomes default until passing all hard gates).
+- **Default entry (`cx` symlink)**: `~/.local/bin/cx` symlink decides the default arm; `tools/post-release.cx` manages symlink switching under the same quality gates.
+
+Dedicated 1-person track (`2:ompcdx3`) running in parallel with P5 (zero edits to `src/` or default compile path):
+
+| Phase | Target | Owner | Content & Exit Criterion |
+|---|---|---|---|
+| **N0** | `v0.5.110`-`v0.5.111` (start 15:30, Gate ETA 16:15) | `2:ompcdx3` | Migrate authoritative `nn` arm sources (`exec/facts`, `seed`, `flownet`, generators per `unisacc-nn-arm-inventory.md`) from `~/repos/unisacc` via `git archive` into `cx/nn/` (no weight binaries in git); deterministically regenerate `weights`/`kernel` byte-identical to existing `unisacc` artifacts; add CI gate `nn-regen` (`tools/check-nn-regen.cx`). |
+| **N1** | `v0.5.111`-`v0.5.112` | `2:ompcdx3` | `nn` front-end (`e2`/`e1`/`e3`) emits tape on `tests/oracle` & `tests/c99-conform` inputs, cross-checked against logic-arm T2 canonical tape text; every diff tracked 1:1 in a shrinking baseline table. |
+| **N2** | Post-T3 (`v0.5.113`+) | `2:ompcdx3` + `2:omp-ultra` | Same canonical tape lowered by BOTH logic lower and `nn` lower -> 6-target behavioral oracle parity. |
+| **N3** | Post-T4 | `2:agy-pm` + `2:cc` | Compare logic arm vs `nn` arm on `scoreboard` D4/D6 — faster arm becomes default ("two parallel products, best one wins"). |
 
 ## 3. Risks & Mitigations
 

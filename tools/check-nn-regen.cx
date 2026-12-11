@@ -1,0 +1,225 @@
+/* Rebuild the classic-18 models and all kernel files; do not read old artifacts.
+ * Host build: cc -std=gnu99 -x c tools/check-nn-regen.cx -o check-nn-regen
+ * Run from the checkout root. --manifest prints fresh digests for review. */
+#include "../nn/tools/regen-host.h"
+#include <sys/wait.h>
+
+static char *scratch;
+static const char *host_cc;
+static const char *stages[] = {
+    "abi", "binsel", "combo", "enc", "irsel", "isel", "lex", "opinfo", "parse",
+    "peep", "pfconv", "pp", "prec", "regmap", "reloc", "scope", "tyinfo", "type", NULL
+};
+
+static void refuse(const char *reason, const char *path) {
+    fprintf(stderr, "NN_REGEN REFUSE %s %s\n", reason, path);
+    exit(2);
+}
+
+static char *join(const char *a, const char *b) {
+    size_t na = strlen(a), nb = strlen(b);
+    if (na > SIZE_MAX - nb - 2) refuse("path-overflow", a);
+    char *p = malloc(na + nb + 2);
+    if (!p) refuse("allocation", a);
+    memcpy(p, a, na);
+    p[na] = '/';
+    memcpy(p + na + 1, b, nb + 1);
+    return p;
+}
+
+static int remove_tree(const char *path) {
+    DIR *d = opendir(path);
+    if (!d) return -1;
+    int bad = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *e = readdir(d);
+        if (!e) { bad |= errno != 0; break; }
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char *p = join(path, e->d_name);
+        struct stat st;
+        if (lstat(p, &st)) bad = 1;
+        else if (S_ISDIR(st.st_mode)) bad |= remove_tree(p) != 0;
+        else bad |= unlink(p) != 0;
+        free(p);
+    }
+    bad |= closedir(d) != 0;
+    bad |= rmdir(path) != 0;
+    return bad ? -1 : 0;
+}
+
+static void cleanup(void) {
+    if (scratch && remove_tree(scratch)) fprintf(stderr, "NN_REGEN REFUSE scratch-cleanup %s\n", scratch);
+}
+
+static int run(const char *out, char *const argv[]) {
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        if (out) {
+            int fd = open(out, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+            if (fd < 0 || dup2(fd, STDOUT_FILENO) < 0) _exit(126);
+            if (fd != STDOUT_FILENO) close(fd);
+        }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    int st;
+    pid_t got;
+    do { got = waitpid(pid, &st, 0); } while (got < 0 && errno == EINTR);
+    return got == pid && WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+static void compile(char *src, char *exe) {
+    char *v[] = {(char *)host_cc, "-D_GNU_SOURCE", "-std=gnu99", "-O2",
+        "-Werror=implicit-function-declaration", "-include", "stdio.h", "-x", "c", src, "-o", exe, NULL};
+    if (run(NULL, v)) refuse("host-compile", src);
+}
+
+static void build_model(char *constructor, const char *output, const char *mutant) {
+    FILE *out = fopen(output, "wbx");
+    if (!out || fputc('{', out) == EOF) refuse("output", output);
+    char *tmp = join(scratch, "stage.json");
+    for (int i = 0; stages[i]; i++) {
+        const char *stage = stages[i];
+        char *name = malloc(strlen(stage) + sizeof ".tsv");
+        if (!name) refuse("allocation", stage);
+        sprintf(name, "%s.tsv", stage);
+        char *gold = join("nn/weights/gold", name);
+        char *v[] = {constructor, (char *)stage, (char *)(mutant && !strcmp(stage, "pp") ? mutant : gold), NULL};
+        if (run(tmp, v)) refuse("construct-stage", stage);
+        size_t n;
+        char *bytes = nn_read(tmp, &n);
+        if (!bytes || !n || fprintf(out, "%s\"%s\":", i ? "," : "", stage) < 0 ||
+            fwrite(bytes, 1, n, out) != n || unlink(tmp)) refuse("join-stage", stage);
+        free(bytes);
+        free(gold);
+        free(name);
+    }
+    free(tmp);
+    if (fputc('}', out) == EOF || fclose(out)) refuse("output-close", output);
+}
+
+static void digest_file(FILE *out, const char *name, const char *path) {
+    size_t n;
+    char hex[65];
+    char *data = nn_read(path, &n);
+    if (!data) refuse("digest-read", path);
+    nn_sha256(data, n, hex);
+    free(data);
+    if (fprintf(out, "%s\t%s\n", name, hex) < 0) refuse("digest-write", path);
+}
+
+static int kernel_file(const struct dirent *d) {
+    return strcmp(d->d_name, ".") && strcmp(d->d_name, "..");
+}
+
+static int filename_order(const struct dirent **a, const struct dirent **b) {
+    return strcmp((*a)->d_name, (*b)->d_name);
+}
+
+static void manifest(FILE *out, const char *built, const char *kernel) {
+    if (fputs("path\tsha256\n", out) == EOF) refuse("manifest-header", kernel);
+    struct dirent **files;
+    int n = scandir(kernel, &files, kernel_file, filename_order);
+    if (n != 41) refuse("kernel-file-count", kernel);
+    for (int i = 0; i < n; i++) {
+        const char *name = files[i]->d_name;
+        char *rel = join("kernel", name), *path = join(kernel, name);
+        digest_file(out, rel, path);
+        free(path);
+        free(rel);
+        free(files[i]);
+    }
+    free(files);
+    digest_file(out, "weights/built.json", built);
+}
+
+static int match(const char *expected, const char *actual) {
+    size_t ne, na;
+    char *e = nn_read(expected, &ne), *a = nn_read(actual, &na);
+    if (!e || !a) refuse("comparison-read", !e ? expected : actual);
+    int same = ne == na && !memcmp(e, a, ne);
+    free(a);
+    free(e);
+    return same;
+}
+
+int main(int argc, char **argv) {
+    int record = argc == 2 && !strcmp(argv[1], "--manifest");
+    if (argc != 1 && !record) refuse("usage", "check-nn-regen [--manifest]");
+    host_cc = getenv("CC");
+    if (!host_cc || !*host_cc) host_cc = "cc";
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp) tmp = "/tmp";
+    char *work = join(tmp, "cx-nn-regen.XXXXXX");
+    if (atexit(cleanup)) refuse("cleanup-registration", work);
+    scratch = mkdtemp(work);
+    if (!scratch) refuse("scratch", work);
+
+    char *gold = join(scratch, "gold"), *emit = join(scratch, "emit"), *libneed = join(scratch, "libneed");
+    compile("nn/tools/gold-partition-material.cx", gold);
+    compile("nn/tools/kernel-emit.cx", emit);
+    compile("nn/seed/unisa_libneed.c", libneed);
+    char *table = join(scratch, "libneed.tsv"), *built = join(scratch, "built.json"), *kernel = join(scratch, "kernel");
+    if (mkdir(kernel, 0700)) refuse("kernel-dir", kernel);
+    char *lv[] = {libneed, "table", "nn/include", NULL};
+    if (run(table, lv)) refuse("libneed", "nn/include");
+    build_model(gold, built, NULL);
+    char *ev[] = {emit, "--write", "nn", kernel, built, table, NULL};
+    if (run(NULL, ev)) refuse("kernel-emit", kernel);
+    char *self = join(scratch, "self"), *self_src = join(kernel, "unisa_self.c");
+    compile(self_src, self);
+    char *sv[] = {self, NULL};
+    char *self_log = join(scratch, "self.out");
+    if (run(self_log, sv)) refuse("kernel-gold-selftest", self_src);
+    size_t self_len;
+    char *self_result = nn_read(self_log, &self_len);
+    if (!self_result || !self_len || !strstr(self_result, " decisions, 0 wrong\n"))
+        refuse("kernel-gold-selftest-receipt", self_src);
+    if (!record && fputs(self_result, stdout) == EOF) refuse("selftest-log", "stdout");
+    free(self_result);
+
+    if (record) {
+        manifest(stdout, built, kernel);
+        if (fflush(stdout)) refuse("manifest-close", "stdout");
+    } else {
+        char *actual = join(scratch, "generated.tsv");
+        FILE *out = fopen(actual, "wbx");
+        if (!out) refuse("manifest-open", actual);
+        manifest(out, built, kernel);
+        if (fclose(out)) refuse("manifest-close", actual);
+        if (!match("nn/regen.sha256.tsv", actual)) refuse("sha256-drift", "nn/regen.sha256.tsv");
+
+        /* Change one valid answer to another same-width valid answer. Construction
+         * must still succeed, and the same byte comparison must reject it. */
+        size_t n;
+        char *pp = nn_read("nn/weights/gold/pp.tsv", &n);
+        char *row = pp ? strstr(pp, "\nifdef\t0\tskip\n") : NULL;
+        if (!row) refuse("negative-control-anchor", "pp.tsv");
+        memcpy(row + sizeof "\nifdef\t0\t" - 1, "take", 4);
+        char *mutant = join(scratch, "pp-mutant.tsv"), *mutated = join(scratch, "mutated.json");
+        if (nn_write(mutant, pp, n)) refuse("negative-control-write", mutant);
+        free(pp);
+        build_model(gold, mutated, mutant);
+        if (match(built, mutated)) refuse("negative-control-survived", mutant);
+        free(mutated);
+        free(mutant);
+        free(actual);
+    }
+
+    free(self_log);
+    free(self_src);
+    free(self);
+    free(kernel);
+    free(built);
+    free(table);
+    free(libneed);
+    free(emit);
+    free(gold);
+    if (remove_tree(scratch)) refuse("scratch-cleanup", scratch);
+    scratch = NULL;
+    free(work);
+    if (!record) puts("NN_REGEN PASS models=18 kernel=41 gold-selftest=PASS negative=sha256-drift");
+    return 0;
+}
