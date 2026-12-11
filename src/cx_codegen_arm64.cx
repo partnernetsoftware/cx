@@ -69,7 +69,11 @@ typedef struct {
     int insn_idx;
     uint64_t type;
     unsigned fp_params;
+    unsigned single_params;
+    uint64_t arg_widths;
+    unsigned unsigned_params;
     int arity;
+    int variadic;
     uint64_t p0;
 } A64Fn;
 typedef struct { char name[64]; int max; } A64Bound;
@@ -93,14 +97,21 @@ typedef struct { char name[64]; int insn_idx; } A64Lbl;
 typedef struct { int insn_idx; char target[64]; } A64Goto;
 
 typedef struct {
+    uint64_t widths;
+    unsigned fp, singles, unsigned_params;
+    int fixed; /* Nonzero only for a prototype with an ellipsis. */
+} A64Variadic;
+
+typedef struct {
     char name[64];
     int off;
     int initialized;
     int incomplete;
     int align;
     uint64_t type;
+    A64Variadic call;
 } A64Glob;
-typedef struct { int dst; int src; int size; int symbol; } A64Init;
+typedef struct { int dst; int src; int size; int symbol; const char *function; } A64Init;
 
 typedef struct {
     const char *p;
@@ -118,6 +129,7 @@ typedef struct {
     int nenums;
     A64Struct structs[A64_MAX_STRUCTS];
     int nstructs;
+    struct { int tag; int td; int stops; } scope_floor;
     char tdefs[64][32];
     int ntdefs;
     uint64_t tdtypes[64];
@@ -139,7 +151,7 @@ typedef struct {
     unsigned char *sdata;
     size_t sdata_cap;
     size_t sdata_need;
-    int cur_va_save_off;
+    struct { int stack, gr_top, vr_top, gr_off, vr_off, win_home; } va;
     int slen;
     int bss_len;
     A64Init inits[A64_MAX_SFIX / 2];
@@ -150,9 +162,6 @@ typedef struct {
     int nsfix;
     int last_push_x0_end;
     struct {
-        int fninit_g[32];
-        char fninit_fn[32][64];
-        int nfninits;
         char ctors_name[32][64];
         int ctors_prio[32];
         int nctors;
@@ -170,7 +179,7 @@ typedef struct {
     int tmeta;
     int vmeta;
     uint64_t vfnp0;
-    uint64_t decl_fnp0;
+    struct { uint64_t fnp0; const char *args; } decl;
     int vlocal;
     int decl_align;
     int max_bss_align;
@@ -323,29 +332,75 @@ static void a64_pop_x(A64 *g, int reg) {
 
 enum { A64_GPR_ARGS = 8, A64_MAX_ARGS = 24 };
 
-/* Integer and pointer arguments use x0-x7, then consecutive eight-byte
- * stack slots. After loading the registers their 128 bytes of staging
- * space are dead, enough to hold all outgoing slots at A64_MAX_ARGS. */
-static int a64_call_args(A64 *g, int nargs) {
-    if (nargs <= A64_GPR_ARGS) {
+/* Locations 0..7 name x registers, 8..15 name v registers and negative
+ * locations encode stack offsets as -1-offset. Darwin packs named stack
+ * scalars at natural width and puts its entire ellipsis on the stack.
+ * Windows routes even named FP arguments of variadic functions through x. */
+static int a64_arg_slot(int os, int variadic, int unnamed, int fp, int width,
+                         int *nx, int *nf, int *stack) {
+    if (!(os == 1 && unnamed)) {
+        if (fp && !(os == 2 && variadic)) {
+            if (*nf < 8) return 8 + (*nf)++;
+        } else if (*nx < A64_GPR_ARGS) return (*nx)++;
+    }
+    if (os != 1 || unnamed) width = 8;
+    int off = (*stack + width - 1) & -width;
+    *stack = off + width;
+    return -1 - off;
+}
+
+static int a64_call_args(A64 *g, int nargs, unsigned fp, unsigned singles,
+                         uint64_t widths, int fixed, int variadic) {
+    if (!fp && nargs <= A64_GPR_ARGS && (g->os_kind != 1 || !variadic || nargs <= fixed)) {
         for (int i = nargs - 1; i >= 0; i--) a64_pop_x(g, i);
         return 0;
     }
-    int bytes = ((nargs - A64_GPR_ARGS) * 8 + 15) & ~15;
+    int nx = 0, nf = 0, stack = 0, first_spill = nargs, loc[A64_MAX_ARGS];
+    for (int i = 0; i < nargs; i++) {
+        int width = 8 >> ((widths >> (2 * i)) & 3);
+        loc[i] = a64_arg_slot(g->os_kind, variadic, variadic && i >= fixed,
+                              (fp >> i) & 1u, width, &nx, &nf, &stack);
+        if (loc[i] < 0 && first_spill == nargs) first_spill = i;
+    }
+    if (!stack) {
+        for (int i = nargs - 1; i >= 0; i--) {
+            int reg = loc[i];
+            if (reg < 8) a64_pop_x(g, reg);
+            else {
+                a64_pop_x(g, 10);
+                ei(g, (((singles >> i) & 1u) ? 0x1e270140u : 0x9e670140u) |
+                    (uint32_t)(reg - 8)); /* fmov s/d, w10/x10 */
+            }
+        }
+        return 0;
+    }
+    /* Reuse staging only above the highest live spilled source. Register
+     * sources above that boundary are loaded before writing any stack slot. */
+    int bytes = (stack + 15) & ~15;
     int skip = nargs * 16 - bytes;
+    int packed = skip > (nargs - 1 - first_spill) * 16;
+    int stage = packed ? 0 : bytes;
+    int out = packed ? skip : 0;
     g->last_push_x0_end = 0;
-    for (int i = 0; i < A64_GPR_ARGS; i++) {
-        int src = (nargs - 1 - i) * 16;
-        ei(g, 0xf94003e0u | ((uint32_t)(src / 8) << 10) | (uint32_t)i); /* ldr xI, [sp, #src] */
+    if (stage) ei(g, 0xd10003ffu | ((uint32_t)stage << 10)); /* sub sp, sp, #stage */
+    for (int i = 0; i < nargs; i++) {
+        int reg = loc[i];
+        int src = stage + (nargs - 1 - i) * 16;
+        if (reg >= 0 && reg < 8) {
+            ei(g, 0xf94003e0u | ((uint32_t)(src / 8) << 10) | (uint32_t)reg);
+        } else if (reg >= 8) {
+            int single = (singles >> i) & 1u;
+            ei(g, (single ? 0xbd4003e0u : 0xfd4003e0u) |
+                ((uint32_t)(src / (single ? 4 : 8)) << 10) | (uint32_t)(reg - 8));
+        } else {
+            int shift = g->os_kind == 1 && i < fixed ? 3 - ((widths >> (2 * i)) & 3) : 3;
+            ei(g, 0xf94003eau | ((uint32_t)(src / 8) << 10)); /* ldr x10, [sp, #src] */
+            ei(g, 0x390003eau | ((uint32_t)shift << 30) |
+                ((uint32_t)((out - 1 - reg) >> shift) << 10)); /* str{b,h,w,x} at stack slot */
+        }
     }
-    for (int i = A64_GPR_ARGS; i < nargs; i++) {
-        int src = (nargs - 1 - i) * 16;
-        int dst = skip + (i - A64_GPR_ARGS) * 8;
-        ei(g, 0xf94003eau | ((uint32_t)(src / 8) << 10)); /* ldr x10, [sp, #src] */
-        ei(g, 0xf90003eau | ((uint32_t)(dst / 8) << 10)); /* str x10, [sp, #dst] */
-    }
-    ei(g, 0x910003ffu | ((uint32_t)skip << 10)); /* add sp, sp, #skip */
-    return bytes;
+    if (packed) ei(g, 0x910003ffu | ((uint32_t)skip << 10)); /* add sp, sp, #skip */
+    return packed ? bytes : bytes + nargs * 16;
 }
 
 static void a64_lea_fp(A64 *g, int off);
@@ -369,7 +424,7 @@ static int a64_find_loc_idx(A64 *g, const char *name) {
 static int a64_find_tdef(A64 *g, const char *name) {
     if (a64_eq(name, "FILE") || a64_eq(name, "DIR")) return 0;
     int i;
-    for (i = 0; i < g->ntdefs; i++)
+    for (i = g->ntdefs - 1; i >= 0; i--)
         if (a64_eq(g->tdefs[i], name)) return i;
     return -1;
 }
@@ -426,6 +481,7 @@ static int a64_promoted_conflict(A64 *g, int outer, int inner) {
 /* Outside to inside: lead pointers, array extents, trailing pointers, base. */
 #define A64_U 16
 #define A64_F64 9
+#define A64_F32 10
 #define A64_PTR (1ull << 12)
 #define A64_LEAD (1ull << 16)
 #define A64_D1 (1ull << 20)
@@ -441,14 +497,16 @@ static int a64_promoted_conflict(A64 *g, int outer, int inner) {
 /* Scalar field pseudo-types reuse the unused inner-array extent word. */
 #define A64_BF_UNIT (1ull << 40)
 #define A64_BF_BOOL (1ull << 49)
-static int a64_bit_width(uint64_t t) { return (int)((t >> 40) & 63); }
+#define A64_BF_FULL (1ull << 50)
+static int a64_bit_width(uint64_t t) { return t & A64_BF_FULL ? 64 : (int)((t >> 40) & 63); }
 static int a64_bit_shift(uint64_t t) { return (int)((t >> 46) & 7); }
 static int a64_is_bitfield(uint64_t t) {
     return !((t & (A64_EXTENT * A64_D1 | A64_WIDE_D1)) || (t & (15 * A64_LEAD))) && a64_bit_width(t);
 }
 static uint64_t a64_value_type(uint64_t t) {
     if (!a64_is_bitfield(t)) return t & ~A64_LVALUE;
-    return a64_bit_width(t) < 32 ? 4 : 4 | (t & A64_U);
+    int width = a64_bit_width(t);
+    return width < 32 ? 4 : (width == 32 ? 4 : 8) | (t & A64_U);
 }
 
 static int a64_sid(uint64_t t) { return (int)((t >> 5) & 127) - 1; }
@@ -494,31 +552,60 @@ static int a64_type_size(A64 *g, uint64_t t) {
     int sid = a64_sid(t);
     if (sid >= 0) return g->structs[sid].byte_size;
     int base = (int)(t & 15);
-    return base == A64_F64 ? 8 : base;
+    return base == A64_F64 ? 8 : base == A64_F32 ? 4 : base;
 }
 static int a64_aggregate(uint64_t t) {
     return !a64_is_ptr(t) && !a64_is_array(t) && a64_sid(t) >= 0;
 }
-static int a64_is_f64(uint64_t t) { return (t & ~A64_LVALUE) == A64_F64; }
+static int a64_is_fp(uint64_t t) {
+    t &= ~A64_LVALUE;
+    return t == A64_F64 || t == A64_F32;
+}
+static uint64_t a64_common_fp(uint64_t a, uint64_t b) {
+    if (a == A64_F64 || b == A64_F64) return A64_F64;
+    if (a == A64_F32 || b == A64_F32) return A64_F32;
+    return 0;
+}
 
-/* Expression values remain in GPRs as raw payloads. Only operations and
- * the call boundary transfer them into the FP register bank. */
-static void a64_f64_in(A64 *g, uint64_t t, int reg) {
-    uint32_t op = a64_is_f64(t) ? 0x9e670000u :
-        (t & A64_U) ? 0x9e630000u : 0x9e620000u;
-    ei(g, op | ((uint32_t)reg << 5) | (uint32_t)reg);
+/* Scalar floats use their native-width bit pattern in general registers. */
+static void a64_fp_in(A64 *g, uint64_t dst, uint64_t src, int reg, int value) {
+    src &= ~A64_LVALUE;
+    uint32_t op;
+    if (src == A64_F64) op = 0x9e670000u;      /* fmov d, x */
+    else if (src == A64_F32) op = 0x1e270000u; /* fmov s, w */
+    else {
+        op = (src & A64_U) ? 0x9e230000u : 0x9e220000u; /* ucvtf/scvtf s, x */
+        if (dst == A64_F64) op |= 0x00400000u;
+    }
+    ei(g, op | ((uint32_t)value << 5) | (uint32_t)reg);
+    if (a64_is_fp(src) && dst != src)
+        ei(g, (dst == A64_F32 ? 0x1e624000u : 0x1e22c000u) |
+            ((uint32_t)reg << 5) | (uint32_t)reg);
 }
-static void a64_convert_f64(A64 *g, uint64_t dst, uint64_t src) {
-    if (a64_is_f64(dst) == a64_is_f64(src)) return;
-    uint64_t integral = a64_is_f64(dst) ? src : dst;
+static void a64_fp_out(A64 *g, uint64_t t) {
+    ei(g, t == A64_F32 ? 0x1e260000u : 0x9e660000u); /* fmov w0,s0 / x0,d0 */
+}
+static void a64_convert_fp(A64 *g, uint64_t dst, uint64_t src) {
+    dst &= ~A64_LVALUE;
+    src &= ~A64_LVALUE;
+    if (dst == src || (!a64_is_fp(dst) && !a64_is_fp(src))) return;
+    uint64_t integral = a64_is_fp(dst) ? src : dst;
     if (a64_is_ptr(integral) || a64_aggregate(integral)) { g->err = 1; return; }
-    a64_f64_in(g, src, 0);
-    if (a64_is_f64(dst)) ei(g, 0x9e660000u); /* fmov x0, d0 */
-    else ei(g, (dst & A64_U) ? 0x9e790000u : 0x9e780000u); /* fcvtzu/fcvtzs x0, d0 */
+    if (a64_is_fp(dst)) {
+        a64_fp_in(g, dst, src, 0, 0);
+        a64_fp_out(g, dst);
+    } else {
+        a64_fp_in(g, src, src, 0, 0);
+        uint32_t op = (dst & A64_U) ? 0x9e390000u : 0x9e380000u;
+        ei(g, op | (src == A64_F64 ? 0x00400000u : 0)); /* fcvtzu/fcvtzs x0, s0/d0 */
+    }
 }
-static void a64_test_value(A64 *g) {
-    if (a64_is_f64(g->value)) ei(g, 0xd37ff800u); /* lsl x0, x0, #1: ignore the sign of zero */
+static void a64_test_fp(A64 *g, uint64_t t) {
+    t &= ~A64_LVALUE;
+    if (t == A64_F64) ei(g, 0xd37ff800u); /* lsl x0, x0, #1 */
+    else if (t == A64_F32) ei(g, 0x531f7800u); /* lsl w0, w0, #1 */
 }
+static void a64_test_value(A64 *g) { a64_test_fp(g, g->value); }
 static int a64_type_align(A64 *g, uint64_t t) {
     while (a64_is_array(t)) t = a64_element(t);
     if (a64_aggregate(t)) return g->structs[a64_sid(t)].align;
@@ -544,7 +631,7 @@ static void a64_load_at(A64 *g, uint64_t t, int dst, int addr) {
     uint32_t op = 0;
     if (sz == 1) op = t & A64_U ? 0x39400000u : 0x39800000u;
     else if (sz == 2) op = t & A64_U ? 0x79400000u : 0x79800000u;
-    else if (sz == 4) op = t & A64_U ? 0xb9400000u : 0xb9800000u;
+    else if (sz == 4) op = (t & A64_U) || a64_is_fp(t) ? 0xb9400000u : 0xb9800000u;
     else if (sz == 8) op = 0xf9400000u;
     else { g->err = 1; return; }
     ei(g, op | ((uint32_t)addr << 5) | (uint32_t)dst);
@@ -572,10 +659,14 @@ static void a64_store_at(A64 *g, uint64_t t, int src, int addr) {
     ei(g, op | ((uint32_t)addr << 5) | (uint32_t)src);
 }
 
-static int a64_bit_mask(int width, int shift, int byte) {
-    return (int)((((1ull << width) - 1) << shift) >> (byte * 8)) & 255;
+static int a64_bit_byte_count(int width, int first) {
+    int past = first + 8;
+    if (first < 0) first = 0;
+    if (past > width) past = width;
+    return past - first;
 }
 static void a64_extract_bits(A64 *g, int reg, int shift, int width, uint64_t t) {
+    if (width == 64) return;
     uint32_t op = t & A64_U ? 0xd3400000u : 0x93400000u; /* ubfx/sbfx */
     ei(g, op | ((uint32_t)shift << 16) | ((uint32_t)(shift + width - 1) << 10) |
         ((uint32_t)reg << 5) | (uint32_t)reg);
@@ -589,30 +680,35 @@ static void a64_load_field(A64 *g, uint64_t t, int dst, int addr) {
     }
     uint32_t base = 0x39400000u | ((uint32_t)addr << 5);
     ei(g, base | (uint32_t)dst);
+    /* Shift before combining bytes only when the field spans nine bytes. */
+    int trim = width + shift > 64 ? shift : 0;
+    if (trim) a64_extract_bits(g, dst, trim, 8 - trim, A64_U);
     for (int i = 1; i < (width + shift + 7) / 8; i++) {
         ei(g, base | ((uint32_t)i << 10) | 9u);
-        ei(g, 0xaa090000u | ((uint32_t)(i * 8) << 10) | ((uint32_t)dst << 5) | (uint32_t)dst);
+        ei(g, 0xaa090000u | ((uint32_t)(i * 8 - trim) << 10) | ((uint32_t)dst << 5) | (uint32_t)dst);
     }
-    a64_extract_bits(g, dst, shift, width, t);
+    a64_extract_bits(g, dst, shift - trim, width, t);
 }
 /* x0 = value; preserve non-field bits, then return the value actually stored. */
 static void a64_store_field(A64 *g, uint64_t t, int addr) {
     int width = a64_bit_width(t), shift = a64_bit_shift(t);
     if (!a64_is_bitfield(t)) {
         a64_store_at(g, t, 0, addr);
-        a64_narrow_value(g, t, a64_type_size(g, t));
+        if (!a64_is_fp(t)) a64_narrow_value(g, t, a64_type_size(g, t));
         return;
     }
     if (t & A64_BF_BOOL) {
         ei(g, 0xf100001fu); /* cmp x0, #0 */
         ei(g, 0x9a9f07e0u); /* cset x0, ne */
     }
-    ei(g, 0xd340000bu | ((uint32_t)((64 - shift) & 63) << 16) | ((uint32_t)(width - 1) << 10));
     for (int i = 0; i < (width + shift + 7) / 8; i++) {
         uint32_t off = ((uint32_t)i << 10) | ((uint32_t)addr << 5);
-        uint32_t lsb = (uint32_t)(i * 8);
-        ei(g, 0xd340016au | (lsb << 16) | ((lsb + 7) << 10)); /* ubfx x10, x11, lsb, 8 */
-        int mask = a64_bit_mask(width, shift, i);
+        int lsb = i * 8 - shift;
+        int count = a64_bit_byte_count(width, lsb);
+        uint32_t rotate = (uint32_t)(lsb & 63);
+        uint32_t top = (uint32_t)((lsb < 0 ? 0 : lsb) + count - 1);
+        ei(g, 0xd340000au | (rotate << 16) | (top << 10)); /* ubfiz/ubfx x10, x0 */
+        int mask = ((1 << count) - 1) << (lsb < 0 ? -lsb : 0);
         if (mask != 255) {
             ei(g, 0x39400009u | off);
             a64_mov_imm(g, 12, mask);
@@ -625,12 +721,12 @@ static void a64_store_field(A64 *g, uint64_t t, int addr) {
 }
 static void a64_convert_field(A64 *g, uint64_t dst, uint64_t src) {
     if ((dst & A64_BF_BOOL) && a64_is_bitfield(dst)) {
-        if (a64_is_f64(src)) ei(g, 0xd37ff800u); /* ignore the sign of zero */
-    } else a64_convert_f64(g, dst, src);
+        a64_test_fp(g, src);
+    } else a64_convert_fp(g, dst, src);
 }
 /* x0 = source, x1 = destination. Aggregates always travel as addresses. */
 static void a64_copy_object(A64 *g, int size) {
-    if (size <= 0) { g->err = 1; return; }
+    if (size < 0) { g->err = 1; return; }
     if (size > 32) {
         ei(g, 0xaa0103e4u); /* mov x4, x1 */
         a64_mov_imm(g, 2, size);
@@ -714,6 +810,7 @@ static void a64_darwin_posix(A64 *g, int nr, int null_on_error) {
 
 static int a64_add_loc_type(A64 *g, const char *name, uint64_t type) {
     int size = a64_type_size(g, type);
+    if (!size && a64_aggregate(type) && g->structs[a64_sid(type)].align) size = 1;
     if (g->nlocals >= A64_MAX_LOCALS || size <= 0 || size > 0x7fffffff - 7) { g->err = 1; return -8; }
     int prev_end = g->frame_low;
     int alloc = (size + 7) & ~7;
@@ -732,10 +829,6 @@ static int a64_add_loc_type(A64 *g, const char *name, uint64_t type) {
     g->locals[g->nlocals].gmeta = g->tmeta;
     g->nlocals++;
     return off;
-}
-static void a64_clear_freed(A64 *g) {
-    int i;
-    for (i = 0; i < g->nlocals; i++) g->locals[i].is_freed = 0;
 }
 static int g_a64_no_bounds = 0;
 void cx_set_no_bounds_a64(int v) { g_a64_no_bounds = v; }
@@ -874,7 +967,8 @@ static uint64_t a64_named_scalar(const char *n) {
     if (a64_eq(n, "int64_t") || a64_eq(n, "intptr_t") || a64_eq(n, "ssize_t") ||
         a64_eq(n, "intmax_t") || a64_eq(n, "ptrdiff_t") ||
         a64_eq(n, "off_t") || a64_eq(n, "time_t") || a64_eq(n, "FILE") || a64_eq(n, "DIR")) return 8;
-    if (a64_eq(n, "double") || a64_eq(n, "float")) return A64_F64;
+    if (a64_eq(n, "double")) return A64_F64;
+    if (a64_eq(n, "float")) return A64_F32;
     if (a64_eq(n, "uint64_t") || a64_eq(n, "uintptr_t") || a64_eq(n, "size_t") ||
         a64_eq(n, "uintmax_t") || a64_eq(n, "__u_word") || a64_eq(n, "ino_t")) return 8 | A64_U;
     return 0;
@@ -928,9 +1022,49 @@ static int a64_char_literal(A64 *g) {
     return (int)(int8_t)value;
 }
 
+static uint64_t a64_float_literal(A64 *g, int64_t *bits) {
+    const char *digits = g->p;
+    while (isdigit((unsigned char)*digits)) digits++;
+    if (!((*digits == '.' && (digits != g->p || isdigit((unsigned char)digits[1]))) ||
+          (digits != g->p && (*digits == 'e' || *digits == 'E')))) return 0;
+    const char *end = g->p;
+    *bits = cx_decimal_literal_bits(g->p, &end);
+    if (end == g->p || *end == 'l' || *end == 'L') { g->p = end; g->err = 1; return 0; }
+    int single = *end == 'f' || *end == 'F';
+    g->p = end + single;
+    return single ? A64_F32 : A64_F64;
+}
+static uint64_t a64_integer_literal(A64 *g, int64_t *value, int *longs) {
+    int nondecimal = *g->p == '0';
+    int64_t v = a64_read_const_digits(&g->p);
+    int uns = 0, count = 0;
+    while (*g->p == 'u' || *g->p == 'U' || *g->p == 'l' || *g->p == 'L') {
+        if (*g->p == 'u' || *g->p == 'U') uns = 1;
+        else count++;
+        g->p++;
+    }
+    int wide = count > 0 || v < 0 || v > 4294967295LL;
+    if (!wide && v > 2147483647LL) {
+        if (uns || nondecimal) uns = 1;
+        else wide = 1;
+    }
+    *value = v;
+    if (longs) *longs = count;
+    return (wide ? 8 : 4) | ((uns || v < 0) ? A64_U : 0);
+}
+
 static int a64_const_expr(A64 *g, int64_t *out);
+static int a64_object_measure(A64 *g, int alignment);
 static int a64_const_prim(A64 *g, int64_t *out) {
     a64_skip(g);
+    if (a64_eat_kw(g, "sizeof")) {
+        *out = a64_object_measure(g, 0);
+        return !g->err;
+    }
+    if (a64_eat_kw(g, "_Alignof") || a64_eat_kw(g, "__alignof__")) {
+        *out = a64_object_measure(g, 1);
+        return !g->err;
+    }
     if (a64_eat_kw(g, "_Generic")) {
         if (!a64_eat_ch(g, '(')) return 0;
         int64_t cv = 0;
@@ -1068,23 +1202,15 @@ static uint64_t a64_dimensions(A64 *g, uint64_t t, int *unsized) {
     return a64_array_type(g, t, d1, d2);
 }
 static uint64_t a64_type_spec(A64 *g, int can_define);
-static uint64_t a64_declarator(A64 *g, uint64_t t, char name[64]) {
+static uint64_t a64_parse_declarator(A64 *g, uint64_t t, char name[64], int allow_abstract) {
+    name[0] = 0;
     t = a64_stars(g, t);
     if (!a64_eat_ch(g, '(')) {
-        if (!a64_ident(g, name)) g->err = 1;
+        if (!a64_ident(g, name) && !allow_abstract) g->err = 1;
         return t;
     }
     uint64_t pt = a64_stars(g, t);
-    if (pt == t || !a64_ident(g, name)) { g->err = 1; return 0; }
-    int unsized = 0;
-    if (*g->p == '[') pt = a64_dimensions(g, pt, &unsized);
-    if (!a64_eat_ch(g, ')')) { g->err = 1; return 0; }
-    if (a64_eat_ch(g, '(')) {
-        int saved_tm = g->tmeta;
-        uint64_t fp0 = a64_type_spec(g, 0);
-        if (fp0) fp0 = a64_stars(g, fp0);
-        g->tmeta = saved_tm;
-        g->decl_fnp0 = fp0;
+    if (pt == t && allow_abstract) {
         int depth = 1;
         while (*g->p && depth) {
             if (*g->p == '(') depth++;
@@ -1092,6 +1218,28 @@ static uint64_t a64_declarator(A64 *g, uint64_t t, char name[64]) {
             g->p++;
         }
         if (depth) g->err = 1;
+        return a64_pointer(g, t) | A64_CODEPTR;
+    }
+    if (pt == t || (!a64_ident(g, name) && !allow_abstract)) { g->err = 1; return 0; }
+    int unsized = 0;
+    if (*g->p == '[') pt = a64_dimensions(g, pt, &unsized);
+    if (!a64_eat_ch(g, ')')) { g->err = 1; return 0; }
+    if (a64_eat_ch(g, '(')) {
+        const char *args = g->p, *ellipsis = 0;
+        int saved_tm = g->tmeta;
+        uint64_t fp0 = a64_type_spec(g, 0);
+        if (fp0) fp0 = a64_stars(g, fp0);
+        g->tmeta = saved_tm;
+        g->decl.fnp0 = fp0;
+        int depth = 1;
+        while (*g->p && depth) {
+            if (depth == 1 && g->p[0] == '.' && g->p[1] == '.' && g->p[2] == '.') ellipsis = g->p;
+            if (*g->p == '(') depth++;
+            else if (*g->p == ')') depth--;
+            g->p++;
+        }
+        if (depth) g->err = 1;
+        g->decl.args = ellipsis ? args : 0;
         return pt | A64_CODEPTR;
     }
     if (!a64_eat_ch(g, '[')) { g->err = 1; return 0; }
@@ -1099,13 +1247,20 @@ static uint64_t a64_declarator(A64 *g, uint64_t t, char name[64]) {
     int d2 = a64_eat_ch(g, '[') ? a64_extent(g) : 0;
     return a64_array_type(g, t, d1, d2) | (((pt - t) / A64_PTR) * A64_LEAD);
 }
+static uint64_t a64_declarator(A64 *g, uint64_t t, char name[64]) {
+    g->decl.args = 0;
+    return a64_parse_declarator(g, t, name, 0);
+}
 static uint64_t a64_type_spec(A64 *g, int can_define);
 static int a64_eat_alignas(A64 *g, int *out_align) {
     if (!a64_eat_kw(g, "_Alignas")) return 0;
     if (!a64_eat_ch(g, '(')) { g->err = 1; return 1; }
-    int saved = g->decl_align;
+    int saved = g->decl_align, saved_meta = g->tmeta;
+    uint64_t saved_fnp0 = g->decl.fnp0;
     uint64_t at = a64_type_spec(g, 0);
     g->decl_align = saved;
+    g->tmeta = saved_meta;
+    g->decl.fnp0 = saved_fnp0;
     int a = 0;
     if (at) {
         at = a64_stars(g, at);
@@ -1119,32 +1274,98 @@ static int a64_eat_alignas(A64 *g, int *out_align) {
     if (a > *out_align) *out_align = a;
     return 1;
 }
-static void a64_struct_body(A64 *g, int sid, int is_union, int ms_layout) {
-    int end = 0, align = 1, win_unit = 0;
+/* The opening delimiter has already been consumed. */
+static int a64_skip_delimited(A64 *g, int open, int close) {
+    int depth = 1;
+    while (depth && !g->err) {
+        a64_skip(g);
+        int ch = *g->p;
+        if (!ch) return 0;
+        g->p++;
+        if (ch == open) depth++;
+        else if (ch == close) depth--;
+        else if (ch == '"' || ch == '\'') {
+            while (*g->p && *g->p != ch) {
+                if (*g->p == '\\' && g->p[1]) g->p++;
+                g->p++;
+            }
+            if (*g->p) g->p++;
+        }
+    }
+    return !depth;
+}
+
+typedef struct A64Attrs {
+    int align;
+    int packed;
+    int ms_layout;
+} A64Attrs;
+
+static int a64_attrs(A64 *g, A64Attrs *attrs, int read_align) {
+    while (a64_eat_kw(g, "__attribute__")) {
+        if (!a64_eat_ch(g, '(') || !a64_eat_ch(g, '(')) { g->err = 1; return 0; }
+        while (!a64_eat_ch(g, ')')) {
+            if (a64_eat_ch(g, ',')) continue;
+            char name[64];
+            if (!a64_ident(g, name)) { g->err = 1; return 0; }
+            int have_arg = a64_eat_ch(g, '(');
+            if (attrs && (a64_eq(name, "aligned") || a64_eq(name, "__aligned__"))) {
+                if (read_align) {
+                    int64_t n = 16;
+                    if ((have_arg && (!a64_const_expr(g, &n) || !a64_eat_ch(g, ')'))) ||
+                        n <= 0 || n > 4096 || (n & (n - 1))) {
+                        g->err = 1; return 0;
+                    }
+                    if (n > attrs->align) attrs->align = (int)n;
+                } else if (have_arg && !a64_skip_delimited(g, '(', ')')) {
+                    g->err = 1; return 0;
+                }
+            } else if (have_arg) { g->err = 1; return 0; }
+            else if (attrs && (a64_eq(name, "packed") || a64_eq(name, "__packed__"))) attrs->packed = 1;
+            /* GCC ignores the x86 layout attributes on Linux AArch64. */
+            else if (attrs && (a64_eq(name, "ms_struct") || a64_eq(name, "__ms_struct__")))
+                attrs->ms_layout = g->os_kind != 0;
+            else if (attrs && (a64_eq(name, "gcc_struct") || a64_eq(name, "__gcc_struct__"))) attrs->ms_layout = 0;
+            else if (!a64_eq(name, "unused") && !a64_eq(name, "__unused__") &&
+                     !a64_eq(name, "noinline") && !a64_eq(name, "__noinline__")) {
+                g->err = 1; return 0;
+            }
+            if (!a64_eat_ch(g, ',') && *g->p != ')') { g->err = 1; return 0; }
+        }
+        if (!a64_eat_ch(g, ')')) { g->err = 1; return 0; }
+    }
+    return !g->err;
+}
+
+/* Abstract declarators in cast type names may carry attributes inside (*). */
+static uint64_t a64_abstract_fn_pointer(A64 *g, uint64_t ret) {
+    if (!a64_eat_ch(g, '(')) return ret;
+    const char *start = g->p - 1;
+    if (!a64_attrs(g, 0, 0)) return 0;
+    uint64_t t = a64_stars(g, ret);
+    if (t == ret || !a64_attrs(g, 0, 0) || !a64_eat_ch(g, ')') || !a64_eat_ch(g, '(')) {
+        g->p = start;
+        return ret;
+    }
+    if (!a64_skip_delimited(g, '(', ')')) { g->err = 1; return 0; }
+    return t | A64_CODEPTR;
+}
+
+static void a64_struct_body(A64 *g, int sid, int is_union, A64Attrs *attrs) {
+    int end = 0, align = 1, win_unit = 0, ms_layout = attrs->ms_layout;
     int64_t bit_end = 0;
     g->structs[sid].is_union = is_union;
     while (!g->err && !a64_eat_ch(g, '}')) {
+        A64Attrs member = {0};
+        if (!a64_attrs(g, &member, 1)) return;
         const char *spec = g->p;
-        int member_align = 0;
-        if (a64_eat_kw(g, "__attribute__")) {
-            int64_t n = 0;
-            if (!a64_eat_ch(g, '(') || !a64_eat_ch(g, '(') || !a64_eat_kw(g, "aligned") ||
-                !a64_eat_ch(g, '(') || !a64_const_expr(g, &n) || !a64_eat_ch(g, ')') ||
-                !a64_eat_ch(g, ')') || !a64_eat_ch(g, ')') ||
-                n <= 0 || n > 16 || (n & (n - 1))) {
-                fprintf(stderr, "cx: arm64 invalid or unsupported member alignment\n");
-                g->err = 1; return;
-            }
-            member_align = (int)n;
-            spec = g->p;
-        }
         while (a64_eat_kw(g, "const") || a64_eat_kw(g, "volatile")) {}
         int boolean = a64_eat_kw(g, "_Bool");
         if (!boolean) g->p = spec;
         int old_structs = g->nstructs;
         uint64_t base = boolean ? 1 | A64_U : a64_type_spec(g, 1);
         if (!base) { g->err = 1; return; }
-        if (g->decl_align > member_align) member_align = g->decl_align;
+        if (!boolean && g->decl_align > member.align) member.align = g->decl_align;
         do {
             char name[64];
             name[0] = 0;
@@ -1155,7 +1376,9 @@ static void a64_struct_body(A64 *g, int sid, int is_union, int ms_layout) {
             uint64_t t = *g->p == ':' || anon ? base : a64_declarator(g, base, name);
             t = a64_dimensions(g, t, &unsized);
             int n = a64_type_size(g, t), a = a64_type_align(g, t);
-            int pack = g->pack;
+            int pack = attrs->packed || member.packed ? 1 : g->pack;
+            int member_align = member.align;
+            if (g->pack && member_align > g->pack) member_align = g->pack;
             if (pack && pack < a) a = pack;
             if (a < member_align) a = member_align;
             int fi = g->structs[sid].nfields;
@@ -1166,18 +1389,26 @@ static void a64_struct_body(A64 *g, int sid, int is_union, int ms_layout) {
                 fprintf(stderr, "cx: arm64 duplicate aggregate member\n");
                 g->err = 1; return;
             }
-            if (g->err || unsized || n <= 0 || a <= 0 || fi >= A64_MAX_FIELDS ||
+            if (g->err || unsized || (!n && !(a64_aggregate(t) && g->structs[a64_sid(t)].align)) ||
+                a <= 0 || fi >= A64_MAX_FIELDS ||
                 end > 0x7fffffff - n - a) { g->err = 1; return; }
             int off;
             if (a64_eat_ch(g, ':')) {
-                int max_width = boolean ? 1 : n * 8;
+                /* Darwin clang suppresses a bit-field's over-alignment when
+                   the active pragma pack is smaller than the request. */
+                if (g->os_kind == 1 && g->pack && member.align > g->pack) {
+                    member_align = 0;
+                    a = a64_type_align(g, t);
+                    if (pack < a) a = pack;
+                }
                 int64_t width;
-                int unit = n * 8;
-                if ((t != (uint64_t)n && t != ((uint64_t)n | A64_U)) || n > 4 ||
-                    !a64_const_expr(g, &width) || width < 0 || width > max_width || (!width && name[0])) {
+                if (n > 8 || (t != (uint64_t)n && t != ((uint64_t)n | A64_U)) ||
+                    !a64_const_expr(g, &width) || width < 0 || width > (boolean ? 1 : n * 8) ||
+                    (!width && name[0])) {
                     fprintf(stderr, "cx: arm64 invalid bit-field declaration\n");
                     g->err = 1; return;
                 }
+                int unit = n * 8;
                 int64_t start = bit_end ? bit_end : (int64_t)end * 8;
                 if (ms_layout) {
                     /* MS fields of unlike sizes get separate allocation units. */
@@ -1195,7 +1426,14 @@ static void a64_struct_body(A64 *g, int sid, int is_union, int ms_layout) {
                         int boundary = member_align * 8;
                         start = (start + boundary - 1) / boundary * boundary;
                     }
-                    if (!width || (!pack && start + width > (start / unit + 1) * unit))
+                    if (!width) {
+                        /* AAPCS64 zero-width barriers keep their natural alignment even under packing. */
+                        if (g->os_kind == 0) {
+                            a = n > member.align ? n : member.align;
+                            unit = a * 8;
+                        }
+                        start = (start + unit - 1) / unit * unit;
+                    } else if (!pack && start + width > (start / unit + 1) * unit)
                         start = (start + unit - 1) / unit * unit;
                 }
                 bit_end = start + width;
@@ -1206,7 +1444,8 @@ static void a64_struct_body(A64 *g, int sid, int is_union, int ms_layout) {
                 }
                 if (!name[0]) continue;
                 off = (int)(start / 8);
-                t |= ((uint64_t)width | ((uint64_t)(start % 8) << 6)) * A64_BF_UNIT;
+                t |= (((uint64_t)width & 63) | ((uint64_t)(start % 8) << 6)) * A64_BF_UNIT;
+                if (width == 64) t |= A64_BF_FULL;
                 if (boolean) t |= A64_BF_BOOL;
                 g->structs[sid].has_bits = 1;
             } else {
@@ -1225,6 +1464,8 @@ static void a64_struct_body(A64 *g, int sid, int is_union, int ms_layout) {
         } while (a64_eat_ch(g, ','));
         if (!a64_eat_ch(g, ';')) { g->err = 1; return; }
     }
+    if (!a64_attrs(g, attrs, 1)) return;
+    if (align < attrs->align) align = attrs->align;
     if (end > 0x7fffffff - (align - 1)) { g->err = 1; return; }
     g->structs[sid].align = align;
     g->structs[sid].byte_size = (end + align - 1) & ~(align - 1);
@@ -1232,7 +1473,7 @@ static void a64_struct_body(A64 *g, int sid, int is_union, int ms_layout) {
 static uint64_t a64_type_spec(A64 *g, int can_define) {
     const char *start = g->p;
     int sign = 0, is_union = 0, dalign = 0, is_const = 0, is_ll = 0, is_schar = 0;
-    g->decl_align = 0; g->tmeta = 0; g->decl_fnp0 = 0;
+    g->decl_align = 0; g->tmeta = 0; g->decl.fnp0 = 0;
     for (;;) {
         if (a64_eat_kw(g, "unsigned")) sign = 1;
         else if (a64_eat_kw(g, "signed")) sign = -1;
@@ -1242,31 +1483,48 @@ static uint64_t a64_type_spec(A64 *g, int can_define) {
     }
     if (a64_eat_kw(g, "va_list")) return A64_PTR | 8;
     if (a64_eat_kw(g, "struct") || (is_union = a64_eat_kw(g, "union"))) {
-        int ms_layout = g->os_kind == 2;
-        if (a64_eat_kw(g, "__attribute__")) {
-            if (!a64_eat_ch(g, '(') || !a64_eat_ch(g, '(')) { g->err = 1; return 0; }
-            if (a64_eat_kw(g, "ms_struct")) ms_layout = 1;
-            else if (a64_eat_kw(g, "gcc_struct")) ms_layout = 0;
-            else { g->err = 1; return 0; }
-            if (!a64_eat_ch(g, ')') || !a64_eat_ch(g, ')')) { g->err = 1; return 0; }
-        }
+        A64Attrs attrs = {0};
+        attrs.ms_layout = g->os_kind == 2;
+        if (!a64_attrs(g, &attrs, 1)) return 0;
         char tag[64]; tag[0] = 0;
         a64_ident(g, tag);
         int sid = tag[0] ? a64_find_struct(g, tag) : -1;
         if (can_define && a64_eat_ch(g, '{')) {
-            if (sid < 0 && g->nstructs < A64_MAX_STRUCTS) sid = g->nstructs++;
-            if (sid < 0 || g->structs[sid].byte_size) { g->err = 1; return 0; }
+            if (sid < g->scope_floor.tag && g->nstructs < A64_MAX_STRUCTS) {
+                sid = g->nstructs++;
+                memset(&g->structs[sid], 0, sizeof g->structs[sid]);
+            }
+            if (sid < g->scope_floor.tag || g->structs[sid].align) { g->err = 1; return 0; }
             a64_cpy(g->structs[sid].tag, tag, 64);
-            a64_struct_body(g, sid, is_union, ms_layout);
+            /* Trailing packed/layout attributes affect placement, not just size. */
+            const char *body = g->p;
+            int saved_pack = g->pack, saved_enums = g->nenums;
+            if (a64_skip_delimited(g, '{', '}')) a64_attrs(g, &attrs, 0);
+            g->p = body;
+            g->pack = saved_pack;
+            g->nenums = saved_enums;
+            if (g->err) return 0;
+            a64_struct_body(g, sid, is_union, &attrs);
         } else if (sid < 0 && can_define && tag[0] && g->nstructs < A64_MAX_STRUCTS) {
             a64_skip(g);
             if (*g->p == ';' || *g->p == '*') {
                 sid = g->nstructs++;
+                memset(&g->structs[sid], 0, sizeof g->structs[sid]);
                 a64_cpy(g->structs[sid].tag, tag, 64);
                 g->structs[sid].is_union = is_union;
             }
         }
-        if (sid >= 0 && g->structs[sid].is_union == is_union) return (uint64_t)(sid + 1) << 5;
+        if (sid >= 0 && g->structs[sid].is_union == is_union) {
+            while (a64_eat_alignas(g, &dalign)) { if (g->err) return 0; }
+            for (;;) {
+                if (a64_eat_kw(g, "const")) is_const = 1;
+                else if (!a64_eat_kw(g, "volatile") && !a64_eat_kw(g, "restrict")) break;
+            }
+            g->decl_align = dalign;
+            g->tmeta = is_const ? 2 : 0;
+            g->decl.fnp0 = 0;
+            return (uint64_t)(sid + 1) << 5;
+        }
         if (can_define) g->err = 1;
         g->p = start;
         return 0;
@@ -1312,7 +1570,7 @@ static uint64_t a64_type_spec(A64 *g, int can_define) {
         if (a64_ident(g, name)) {
             int td = a64_find_tdef(g, name);
             t = a64_named_scalar(name);
-            if (!t && td >= 0) { t = g->tdtypes[td]; g->decl_fnp0 = g->tdfnp0[td]; g->tmeta = g->tdgmeta[td]; }
+            if (!t && td >= 0) { t = g->tdtypes[td]; g->decl.fnp0 = g->tdfnp0[td]; g->tmeta = g->tdgmeta[td]; }
             if (!t && a64_eq(name, "mode_t")) t = (g->os_kind == 1 ? 2 : 4) | A64_U;
             if (!t && a64_eq(name, "dev_t")) t = (g->os_kind == 1 ? 4 : 8) | A64_U;
         }
@@ -1485,12 +1743,14 @@ static void a64_update(A64 *g, int inc, int post) {
     ei(g, 0xaa0003e2u); /* mov x2, x0 (address) */
     a64_load_field(g, t, 0, 2);
     if (post) ei(g, 0xaa0003e1u); /* save old value */
-    if (a64_is_f64(t)) {
-        a64_mov_imm(g, 9, 0x3ff0000000000000LL);
-        ei(g, 0x9e670121u); /* fmov d1, x9 */
-        a64_f64_in(g, t, 0);
-        ei(g, inc ? 0x1e612800u : 0x1e613800u);
-        ei(g, 0x9e660000u);
+    if (a64_is_fp(t)) {
+        uint64_t ft = a64_value_type(t);
+        int single = ft == A64_F32;
+        a64_mov_imm(g, 9, single ? 0x3f800000LL : 0x3ff0000000000000LL);
+        a64_fp_in(g, ft, ft, 1, 9);
+        a64_fp_in(g, ft, ft, 0, 0);
+        ei(g, (inc ? 0x1e212800u : 0x1e213800u) | (single ? 0 : 0x00400000u));
+        a64_fp_out(g, ft);
     } else {
         a64_mov_imm(g, 9, step);
         ei(g, inc ? 0x8b090000u : 0xcb090000u);
@@ -1505,7 +1765,9 @@ static void a64_postfix(A64 *g) {
         if (a64_eat_ch(g, '[')) {
             int array = a64_is_array(t);
             int alen = array ? a64_dim(t) : 0;
-            if (!array && (!a64_is_ptr(t) || (t & A64_CODEPTR))) { g->err = 1; return; }
+            if (!array && (!a64_is_ptr(t) || ((t & A64_CODEPTR) && !a64_is_ptr(a64_element(t))))) {
+                g->err = 1; return;
+            }
             uint64_t elem = a64_element(t);
             int stride = a64_type_size(g, elem);
             if (stride <= 0) { g->err = 1; return; }
@@ -1580,7 +1842,7 @@ static void a64_postfix(A64 *g) {
             for (int i = nargs - 1; i >= 0; i--) a64_pop_x(g, i);
             a64_pop_x(g, 9);
             ei(g, 0xd63f0120u); /* blr x9 */
-            if (a64_is_f64(ret_t)) ei(g, 0x9e660000u); /* fmov x0, d0 */
+            if (a64_is_fp(ret_t)) a64_fp_out(g, ret_t);
             a64_root(g, ret_t, -1);
             continue;
         }
@@ -1604,7 +1866,7 @@ static void a64_postfix(A64 *g) {
             for (int i = nargs - 1; i >= 0; i--) a64_pop_x(g, i);
             a64_pop_x(g, 9);
             ei(g, 0xd63f0120u); /* blr x9 */
-            if (a64_is_f64(ret_t)) ei(g, 0x9e660000u); /* fmov x0, d0 */
+            if (a64_is_fp(ret_t)) a64_fp_out(g, ret_t);
             a64_root(g, ret_t, -1);
             continue;
         }
@@ -1636,6 +1898,130 @@ static uint64_t a64_unevaluated_type(A64 *g) {
     return type;
 }
 
+static int a64_object_measure(A64 *g, int alignment) {
+    int hp = a64_eat_ch(g, '(');
+    const char *operand = g->p;
+    int saved_align = g->decl_align;
+    /* A bare incomplete array has no size; its columns may still be measured. */
+    char root[64];
+    if (a64_ident(g, root) && a64_find_loc_idx(g, root) < 0) {
+        int gi = a64_find_glob(g, root);
+        if (gi >= 0 && g->globs[gi].incomplete) {
+            a64_skip(g);
+            if ((hp && *g->p == ')') || (!hp && *g->p != '[')) { g->err = 1; return 0; }
+        }
+    }
+    g->p = operand;
+    uint64_t t = hp ? a64_type_spec(g, 0) : 0;
+    int align = 0;
+    if (t) {
+        int unsized = 0;
+        t = a64_stars(g, t);
+        t = a64_dimensions(g, t, &unsized);
+        if (unsized) g->err = 1;
+    } else if (hp) {
+        char name[64];
+        if (a64_ident(g, name) && a64_eat_ch(g, ')')) {
+            int li = a64_find_loc_idx(g, name);
+            int gi = li < 0 ? a64_find_glob(g, name) : -1;
+            if (li >= 0) { t = g->locals[li].type; align = g->locals[li].align; }
+            else if (gi >= 0 && !g->globs[gi].incomplete) {
+                t = g->globs[gi].type; align = g->globs[gi].align;
+            }
+            if (t) hp = 0;
+        }
+        if (!t) {
+            g->p = operand;
+            t = a64_unevaluated_type(g);
+        }
+    } else {
+        int len = g->len, slen = g->slen, nsfix = g->nsfix, nfixups = g->nfixups;
+        int low = g->frame_low, nlocals = g->nlocals, push = g->last_push_x0_end;
+        unsigned math = g->math_parts;
+        g->unevaluated++;
+        a64_unary(g);
+        t = g->value;
+        g->unevaluated--;
+        g->len = len; g->slen = slen; g->nsfix = nsfix; g->nfixups = nfixups;
+        g->frame_low = low; g->nlocals = nlocals; g->last_push_x0_end = push;
+        g->math_parts = math;
+    }
+    g->decl_align = saved_align;
+    t &= ~A64_LVALUE;
+    int result = alignment ? (align ? align : a64_type_align(g, t)) : a64_type_size(g, t);
+    if (a64_is_bitfield(t) || result <= 0 || (hp && !a64_eat_ch(g, ')'))) g->err = 1;
+    return result;
+}
+
+static void a64_param_addr(A64 *g, int reg, int off) {
+    if (off >= -4095 && off <= 4095) {
+        ei(g, (off < 0 ? 0xd10003a0u : 0x910003a0u) |
+            ((uint32_t)(off < 0 ? -off : off) << 10) | (uint32_t)reg);
+    } else {
+        a64_mov_imm(g, reg, off);
+        ei(g, 0x8b0003a0u | ((uint32_t)reg << 16) | (uint32_t)reg);
+    }
+}
+
+static int a64_va_alloc(A64 *g, int cells) {
+    int align = g->decl_align;
+    g->decl_align = 0;
+    int off = a64_add_loc_type(g, "", 8 | ((uint64_t)cells * A64_D1));
+    g->decl_align = align;
+    return off;
+}
+
+/* Linux uses the AAPCS64 {stack, gr_top, vr_top, gr_offs, vr_offs}.
+ * The compiler's va_list value is a pointer to independent cursor storage.
+ * Darwin and Windows both use a simple pointer, into different save areas. */
+static void a64_va_start(A64 *g, int off) {
+    if (g->os_kind != 0) {
+        a64_param_addr(g, 0, g->va.stack);
+    } else {
+        int cursor = a64_va_alloc(g, 4);
+        a64_param_addr(g, 9, cursor);
+        a64_param_addr(g, 0, g->va.stack);
+        ei(g, 0xf9000120u); /* str x0, [x9] */
+        a64_param_addr(g, 0, g->va.gr_top);
+        ei(g, 0xf9000520u); /* str x0, [x9, #8] */
+        a64_param_addr(g, 0, g->va.vr_top);
+        ei(g, 0xf9000920u); /* str x0, [x9, #16] */
+        a64_mov_imm(g, 0, (uint32_t)g->va.gr_off);
+        ei(g, 0xb9001920u); /* str w0, [x9, #24] */
+        a64_mov_imm(g, 0, (uint32_t)g->va.vr_off);
+        ei(g, 0xb9001d20u); /* str w0, [x9, #28] */
+        ei(g, 0xaa0903e0u); /* mov x0, x9 */
+    }
+    a64_store_fp(g, off);
+}
+
+static void a64_va_arg(A64 *g, int off, uint64_t type) {
+    a64_load_fp(g, off);
+    if (g->os_kind == 0) {
+        int fp = a64_is_fp(type);
+        int field = fp ? 7 : 6;
+        ei(g, 0xb9800001u | ((uint32_t)field << 10)); /* ldrsw x1, [x0, #offs] */
+        int stack = g->len;
+        ei(g, 0x36f80001u); /* tbz w1, #31, stack */
+        ei(g, 0x11000022u | ((uint32_t)(fp ? 16 : 8) << 10)); /* add w2, w1, #step */
+        ei(g, 0xb9000002u | ((uint32_t)field << 10)); /* str w2, [x0, #offs] */
+        ei(g, fp ? 0xf9400802u : 0xf9400402u); /* ldr x2, [x0, #top] */
+        ei(g, 0x8b010041u); /* add x1, x2, x1 */
+        int done = g->len;
+        ei(g, 0x14000000u);
+        g->insn[stack] |= (uint32_t)(g->len - stack) << 5;
+        ei(g, 0xf9400001u); /* ldr x1, [x0] */
+        ei(g, 0x91002022u); /* add x2, x1, #8 */
+        ei(g, 0xf9000002u); /* str x2, [x0] */
+        a64_patch_b(g, done, g->len);
+    } else {
+        ei(g, 0xaa0003e1u); /* mov x1, x0 */
+        ei(g, 0x91002000u); /* add x0, x0, #8 */
+        a64_store_fp(g, off);
+    }
+    a64_load_at(g, type, 0, 1);
+}
+
 static void a64_primary(A64 *g) {
     a64_skip(g);
     a64_root(g, 0, -1);
@@ -1643,9 +2029,24 @@ static void a64_primary(A64 *g) {
         char apn[64], lastn[64];
         if (!a64_eat_ch(g, '(') || !a64_ident(g, apn) || !a64_eat_ch(g, ',') || !a64_ident(g, lastn) || !a64_eat_ch(g, ')')) { g->err = 1; return; }
         int li = a64_find_loc_idx(g, apn);
-        if (li < 0 || g->cur_va_save_off == 0) { g->err = 1; return; }
-        a64_lea_fp(g, g->cur_va_save_off);
-        a64_store_fp(g, g->locals[li].fp_off);
+        if (li < 0 || !g->va.stack) { g->err = 1; return; }
+        a64_va_start(g, g->locals[li].fp_off);
+        a64_root(g, 4, -1);
+        return;
+    }
+    if (a64_eat_kw(g, "va_copy")) {
+        char dst[64], src[64];
+        if (!a64_eat_ch(g, '(') || !a64_ident(g, dst) || !a64_eat_ch(g, ',') ||
+            !a64_ident(g, src) || !a64_eat_ch(g, ')')) { g->err = 1; return; }
+        int dl = a64_find_loc_idx(g, dst), sl = a64_find_loc_idx(g, src);
+        if (dl < 0 || sl < 0) { g->err = 1; return; }
+        a64_load_fp(g, g->locals[sl].fp_off);
+        if (g->os_kind == 0) {
+            int cursor = a64_va_alloc(g, 4);
+            a64_param_addr(g, 1, cursor);
+            a64_copy_object(g, 32);
+        }
+        a64_store_fp(g, g->locals[dl].fp_off);
         a64_root(g, 4, -1);
         return;
     }
@@ -1664,35 +2065,15 @@ static void a64_primary(A64 *g) {
         vt = a64_stars(g, vt);
         if (!a64_eat_ch(g, ')')) { g->err = 1; return; }
         int li = a64_find_loc_idx(g, apn);
-        if (li < 0) { g->err = 1; return; }
-        a64_load_fp(g, g->locals[li].fp_off);   /* x0 = ap */
-        ei(g, 0xaa0003e1u);                      /* mov x1, x0 */
-        ei(g, 0x91002000u);                      /* add x0, x0, #8 */
-        a64_store_fp(g, g->locals[li].fp_off);   /* ap = ap + 8 */
-        ei(g, 0xf9400020u);                      /* ldr x0, [x1] */
-        if (a64_is_f64(vt)) ei(g, 0x9e670000u);  /* fmov d0, x0 */
+        if (li < 0 || vt == A64_F32 || a64_aggregate(vt)) { g->err = 1; return; }
+        a64_va_arg(g, g->locals[li].fp_off, vt);
         a64_root(g, vt, -1);
         return;
     }
     if (a64_eat_kw(g, "_Alignof") || a64_eat_kw(g, "__alignof__")) {
-        if (!a64_eat_ch(g, '(')) { g->err = 1; return; }
-        int saved = g->decl_align;
-        uint64_t t = a64_type_spec(g, 0);
-        g->decl_align = saved;
-        int a = 0;
-        if (t) {
-            t = a64_stars(g, t);
-            a = a64_type_align(g, t);
-        } else {
-            char name[64];
-            if (!a64_ident(g, name)) { g->err = 1; return; }
-            int li = a64_find_loc_idx(g, name);
-            int gi = li < 0 ? a64_find_glob(g, name) : -1;
-            if (li >= 0) a = g->locals[li].align ? g->locals[li].align : a64_type_align(g, g->locals[li].type);
-            else if (gi >= 0) a = g->globs[gi].align ? g->globs[gi].align : a64_type_align(g, g->globs[gi].type);
-        }
-        if (a <= 0 || !a64_eat_ch(g, ')')) { g->err = 1; return; }
-        a64_mov_imm(g, 0, a);
+        int align = a64_object_measure(g, 1);
+        if (g->err) return;
+        a64_mov_imm(g, 0, align);
         a64_root(g, 8 | A64_U, -1);
         return;
     }
@@ -1713,7 +2094,7 @@ static void a64_primary(A64 *g) {
             if (!is_def) {
                 uint64_t at = a64_type_spec(g, 0);
                 int ameta = g->tmeta;
-                uint64_t afnp0 = g->decl_fnp0;
+                uint64_t afnp0 = g->decl.fnp0;
                 if (!at) { g->err = 1; return; }
                 at = a64_stars(g, at);
                 if (at == ct && ameta == cmeta && afnp0 == cfnp0) matched = 1;
@@ -1746,71 +2127,8 @@ static void a64_primary(A64 *g) {
         return;
     }
     if (a64_eat_kw(g, "sizeof")) {
-        int hp = a64_eat_ch(g, '(');
-        const char *operand = g->p;
-        uint64_t t = hp ? a64_type_spec(g, 0) : 0;
-        if (t) {
-            int unsized = 0;
-            t = a64_stars(g, t);
-            t = a64_dimensions(g, t, &unsized);
-            if (unsized) { g->err = 1; return; }
-        } else {
-            int derefs = 0;
-            while (a64_eat_ch(g, '*')) derefs++;
-            char name[64];
-            if (!a64_ident(g, name)) { g->err = 1; return; }
-            int li = a64_find_loc_idx(g, name);
-            int gi = li < 0 ? a64_find_glob(g, name) : -1;
-            if (li >= 0) t = g->locals[li].type;
-            else if (gi >= 0) t = g->globs[gi].type;
-            uint64_t incomplete = gi >= 0 && g->globs[gi].incomplete ? t : 0;
-            for (;;) {
-                if (a64_eat_ch(g, '[')) {
-                    if (!a64_is_array(t) && !a64_is_ptr(t)) { g->err = 1; return; }
-                    int depth = 1;
-                    while (*g->p && depth) {
-                        a64_skip(g);
-                        char c = *g->p;
-                        if (!c) break;
-                        g->p++;
-                        if (c == '[') depth++;
-                        else if (c == ']') depth--;
-                        else if (c == '\'' || c == '"') {
-                            while (*g->p && *g->p != c) {
-                                if (*g->p == '\\' && g->p[1]) g->p++;
-                                g->p++;
-                            }
-                            if (*g->p == c) g->p++;
-                        }
-                    }
-                    if (depth) { g->err = 1; return; }
-                    t = a64_element(t);
-                    continue;
-                }
-                int arrow = a64_eat_2(g, '-', '>');
-                if (!arrow && !a64_eat_ch(g, '.')) break;
-                if (arrow) {
-                    if (!a64_is_ptr(t)) { g->err = 1; return; }
-                    t = a64_element(t);
-                }
-                if (!a64_aggregate(t) || !a64_ident(g, name)) { g->err = 1; return; }
-                int sid = a64_sid(t);
-                int member_off = 0;
-                if (!a64_field_path(g, sid, name, 0, A64_MAX_STRUCTS, &member_off, &t)) { g->err = 1; return; }
-            }
-            while (derefs-- > 0) {
-                if (!a64_is_ptr(t) && !a64_is_array(t)) { g->err = 1; return; }
-                t = a64_element(t);
-            }
-            if (incomplete && t == incomplete) { g->err = 1; return; }
-            a64_skip(g);
-            if (hp && *g->p != ')') {
-                g->p = operand;
-                t = a64_unevaluated_type(g);
-            }
-        }
-        int size = a64_type_size(g, t);
-        if (g->err || a64_is_bitfield(t) || size <= 0 || (hp && !a64_eat_ch(g, ')'))) { g->err = 1; return; }
+        int size = a64_object_measure(g, 0);
+        if (g->err) return;
         a64_mov_imm(g, 0, size);
         a64_root(g, 8 | A64_U, -1);
         return;
@@ -1838,63 +2156,20 @@ static void a64_primary(A64 *g) {
         a64_mov_imm(g, 0, a64_char_literal(g));
         return;
     }
-    const char *digits = g->p;
-    while (isdigit((unsigned char)*digits)) digits++;
-    if ((*digits == '.' && (digits != g->p || isdigit((unsigned char)digits[1]))) ||
-        (digits != g->p && (*digits == 'e' || *digits == 'E'))) {
-        const char *end = g->p;
-        long bits = cx_decimal_literal_bits(g->p, &end);
-        if (end == g->p || *end == 'l' || *end == 'L') {
-            g->p = end; g->err = 1; return;
-        }
-        if (*end == 'f' || *end == 'F') {
-            end++;
-            a64_mov_imm(g, 0, bits);
-            ei(g, 0x1e270000u); /* fmov s0, w0 */
-            ei(g, 0x1e22c000u); /* fcvt d0, s0 */
-            ei(g, 0x9e660000u); /* fmov x0, d0 */
-            g->p = end;
-            a64_root(g, A64_F64, -1);
-            return;
-        }
-        g->p = end;
-        a64_mov_imm(g, 0, bits);
-        a64_root(g, A64_F64, -1);
+    int64_t fp_bits;
+    uint64_t fp_type = a64_float_literal(g, &fp_bits);
+    if (g->err) return;
+    if (fp_type) {
+        a64_mov_imm(g, 0, fp_bits);
+        a64_root(g, fp_type, -1);
         return;
     }
     if (isdigit((unsigned char)*g->p)) {
-        int64_t v = 0;
-        int nondecimal = *g->p == '0';
-        if (g->p[0] == '0' && (g->p[1] == 'x' || g->p[1] == 'X')) {
-            g->p += 2;
-            while (isxdigit((unsigned char)*g->p)) {
-                char c = *g->p++;
-                int d = (c >= '0' && c <= '9') ? (c - '0') : ((c >= 'a' && c <= 'f') ? (c - 'a' + 10) : (c - 'A' + 10));
-                v = (v << 4) | d;
-            }
-        } else if (g->p[0] == '0' && (g->p[1] == 'b' || g->p[1] == 'B')) {
-            g->p += 2;
-            while (*g->p == '0' || *g->p == '1') { v = (v << 1) | (*g->p - '0'); g->p++; }
-        } else if (g->p[0] == '0' && g->p[1] >= '0' && g->p[1] <= '7') {
-            g->p++;
-            while (*g->p >= '0' && *g->p <= '7') { v = (v << 3) | (*g->p - '0'); g->p++; }
-        } else {
-            while (isdigit((unsigned char)*g->p)) { v = v * 10 + (*g->p - '0'); g->p++; }
-        }
-        int uns = 0, longs = 0;
-        while (*g->p == 'u' || *g->p == 'U' || *g->p == 'l' || *g->p == 'L') {
-            if (*g->p == 'u' || *g->p == 'U') uns = 1;
-            else longs++;
-            g->p++;
-        }
-        int wide = longs > 0;
-        if (v < 0 || v > 4294967295LL) wide = 1;
-        else if (!wide && v > 2147483647LL) {
-            if (uns || nondecimal) uns = 1;
-            else wide = 1;
-        }
+        int64_t v;
+        int longs;
+        uint64_t t = a64_integer_literal(g, &v, &longs);
         a64_mov_imm(g, 0, v);
-        a64_root(g, (wide ? 8 : 4) | ((uns || v < 0) ? A64_U : 0), -1);
+        a64_root(g, t, -1);
         g->vmeta = (longs >= 2) ? 1 : 0;
         g->vfnp0 = 0;
         return;
@@ -1925,8 +2200,11 @@ static void a64_primary(A64 *g) {
             int nargs = 0;
             int fn_loc = a64_find_loc_idx(g, name) + 1;
             int fn = fn_loc ? -1 : a64_find_func(g, name);
+            int fn_glob = fn_loc ? -1 : a64_find_glob(g, name);
+            A64Variadic *indirect = fn_glob >= 0 ? &g->globs[fn_glob].call : 0;
+            if (indirect && !indirect->fixed) indirect = 0;
             int fmt_fixed = 0;
-            if (!fn_loc && fn < 0) {
+            if (!fn_loc && (fn < 0 || g->funcs[fn].insn_idx < 0)) {
                 if (a64_eq(name, "printf")) fmt_fixed = 1;
                 else if (a64_eq(name, "fprintf")) fmt_fixed = 2;
                 else if (a64_eq(name, "snprintf")) fmt_fixed = 3;
@@ -1947,6 +2225,9 @@ static void a64_primary(A64 *g) {
                     else if (a64_eq(name, "atan")) runtime = "__cx_arm_atan";
                     else if (a64_eq(name, "asin")) runtime = "__cx_arm_asin";
                     else if (a64_eq(name, "acos")) runtime = "__cx_arm_acos";
+                    else if (a64_eq(name, "sinh")) runtime = "__cx_arm_sinh";
+                    else if (a64_eq(name, "cosh")) runtime = "__cx_arm_cosh";
+                    else if (a64_eq(name, "tanh")) runtime = "__cx_arm_tanh";
                     else if (a64_eq(name, "ldexp")) { runtime = "__cx_arm_ldexp"; math_arity = 2; }
                     else if (a64_eq(name, "frexp")) { runtime = "__cx_arm_frexp"; math_arity = 2; }
                     else if (a64_eq(name, "fmod")) { runtime = "__cx_arm_fmod"; math_arity = 2; math_fp = 3; }
@@ -1954,26 +2235,47 @@ static void a64_primary(A64 *g) {
                     else if (a64_eq(name, "pow")) { runtime = "__cx_arm_pow"; math_arity = 2; math_fp = 3; }
                 }
             }
-            unsigned fp = fn >= 0 ? g->funcs[fn].fp_params :
+            unsigned fp = indirect ? indirect->fp : fn >= 0 ? g->funcs[fn].fp_params :
                 (math || runtime) ? math_fp : 0;
-            int nf = 0;
+            unsigned singles = indirect ? indirect->singles : fn >= 0 ? g->funcs[fn].single_params : 0;
+            int fixed = indirect ? indirect->fixed : fn >= 0 ? g->funcs[fn].arity : A64_MAX_ARGS;
+            int variadic = indirect || (fn >= 0 && g->funcs[fn].variadic);
+            uint64_t widths = indirect ? indirect->widths : fn >= 0 ? g->funcs[fn].arg_widths : 0;
+            int out_slots[A64_MAX_ARGS], nout = 0;
             if (!a64_eat_ch(g, ')')) {
                 for (;;) {
                     if (nargs == A64_MAX_ARGS) {
-                        fprintf(stderr, "cx: arm64 integer argument limit (%d)\n", A64_MAX_ARGS);
+                        fprintf(stderr, "cx: arm64 argument limit (%d)\n", A64_MAX_ARGS);
                         g->err = 1; return;
                     }
+                    const char *arg_start = g->p;
+                    if (!g->unevaluated && a64_eat_ch(g, '&')) {
+                        char out[64];
+                        if (a64_ident(g, out)) {
+                            a64_skip(g);
+                            int local = a64_find_loc_idx(g, out);
+                            if (local >= 0 && (*g->p == ',' || *g->p == ')')) out_slots[nout++] = local;
+                        }
+                    }
+                    g->p = arg_start;
                     a64_expr(g);
                     if ((fp >> nargs) & 1u) {
-                        a64_convert_f64(g, A64_F64, g->value);
-                        nf++;
-                    } else if (a64_is_f64(g->value) && (!fmt_fixed || nargs < fmt_fixed)) {
-                        int fg_ok = a64_find_glob(g, name);
+                        uint64_t t = (singles >> nargs) & 1u ? A64_F32 : A64_F64;
+                        a64_convert_fp(g, t, g->value);
+                    } else if ((variadic && nargs >= fixed) || (fmt_fixed && nargs >= fmt_fixed)) {
+                        if (g->value == A64_F32) a64_convert_fp(g, A64_F64, A64_F32);
+                        if (a64_is_fp(g->value)) fp |= 1u << nargs;
+                    } else if (a64_is_fp(g->value)) {
                         if (!a64_eq(name, "printf") && !a64_eq(name, "fprintf") && !a64_eq(name, "snprintf") &&
-                            !(fg_ok >= 0 && (g->globs[fg_ok].type & A64_CODEPTR))) {
-                            fprintf(stderr, "cx: arm64 unproven double parameter: %s\n", name);
+                            !(fn_glob >= 0 && (g->globs[fn_glob].type & A64_CODEPTR))) {
+                            fprintf(stderr, "cx: arm64 unproven floating parameter: %s\n", name);
                             g->err = 1; return;
                         }
+                    }
+                    if (g->os_kind == 1 && (fn >= 0 || indirect) && nargs < fixed) {
+                        int width = 8 >> ((widths >> (nargs * 2)) & 3);
+                        unsigned u = indirect ? indirect->unsigned_params : g->funcs[fn].unsigned_params;
+                        if (width < 4) a64_narrow_value(g, (u >> nargs) & 1u ? A64_U : 0, width);
                     }
                     a64_push_x0(g);
                     nargs++;
@@ -1982,6 +2284,8 @@ static void a64_primary(A64 *g) {
                     g->err = 1; return;
                 }
             }
+            /* An escaped slot may have been reassigned; wait until all arguments are checked. */
+            for (int i = 0; i < nout; i++) g->locals[out_slots[i]].is_freed = 0;
             if (free_li >= 0 && !g->unevaluated) g->locals[free_li].is_freed = 1;
             if (fmt_fixed) { a64_format_call(g, fmt_fixed, nargs); return; }
             a64_root(g, a64_call_type(g, name), -1);
@@ -1995,7 +2299,7 @@ static void a64_primary(A64 *g) {
                 } else {
                     for (int i = nargs - 1; i >= 0; i--) {
                         a64_pop_x(g, i);
-                        a64_f64_in(g, A64_F64, i);
+                        a64_fp_in(g, A64_F64, A64_F64, i, i);
                     }
                 }
                 if (math) ei(g, math);
@@ -2012,9 +2316,8 @@ static void a64_primary(A64 *g) {
                 a64_root(g, A64_F64, -1);
                 return;
             }
-            if (fn >= 0 && (fp || a64_is_f64(g->value)) &&
-                (nargs != g->funcs[fn].arity || nf > 8 || nargs - nf > A64_GPR_ARGS)) {
-                fprintf(stderr, "cx: arm64 double signature or register limit: %s\n", name);
+            if (fn >= 0 && ((variadic && nargs < fixed) || (!variadic && fp && nargs != fixed))) {
+                fprintf(stderr, "cx: arm64 argument count does not match signature: %s\n", name);
                 g->err = 1; return;
             }
             int i;
@@ -2833,32 +3136,24 @@ static void a64_primary(A64 *g) {
                     ei(g, 0xf9400000u); /* ldr x0, [x0] */
                 } else a64_load_fp(g, g->locals[idx].fp_off);
                 ei(g, 0xaa0003e9u); /* mov x9, x0 */
-                int bytes = a64_call_args(g, nargs);
+                int bytes = a64_call_args(g, nargs, 0, 0, 0, nargs, 0);
                 ei(g, 0xd63f0120u); /* blr x9 */
                 if (bytes) ei(g, 0x910003ffu | ((uint32_t)bytes << 10)); /* add sp, sp, #bytes */
                 return;
             }
-            int fn_glob = a64_find_glob(g, name);
             if (fn_glob >= 0 && (g->globs[fn_glob].type & A64_CODEPTR)) {
-                int nreg = nargs > 8 ? 8 : nargs;
-                for (i = nargs - 1; i >= 8; i--) a64_pop_x(g, 10);
-                for (i = nreg - 1; i >= 0; i--) a64_pop_x(g, i);
+                int bytes = a64_call_args(g, nargs, indirect ? fp : 0, indirect ? singles : 0,
+                                          indirect ? widths : 0, indirect ? fixed : nargs, variadic);
                 a64_emit_symbol_addr(g, 9, fn_glob);
                 ei(g, 0xf9400129u); /* ldr x9, [x9] */
                 ei(g, 0xd63f0120u); /* blr x9 */
+                if (bytes) ei(g, 0x910003ffu | ((uint32_t)bytes << 10)); /* add sp, sp, #bytes */
+                if (indirect && a64_is_fp(a64_element(g->globs[fn_glob].type & ~A64_CODEPTR)))
+                    a64_fp_out(g, a64_element(g->globs[fn_glob].type & ~A64_CODEPTR));
                 a64_root(g, a64_element(g->globs[fn_glob].type & ~A64_CODEPTR), -1);
                 return;
             }
-            int bytes = 0;
-            if (nf) {
-                int nx = nargs - nf;
-                for (i = nargs - 1; i >= 0; i--) {
-                    if ((fp >> i) & 1u) {
-                        a64_pop_x(g, 10);
-                        ei(g, 0x9e670140u | (uint32_t)(--nf)); /* fmov dN, x10 */
-                    } else a64_pop_x(g, --nx);
-                }
-            } else bytes = a64_call_args(g, nargs);
+            int bytes = a64_call_args(g, nargs, fp, singles, widths, fixed, variadic);
             if (g->nfixups < A64_MAX_FIXUPS) {
                 g->fixups[g->nfixups].insn_idx = g->len;
                 strncpy(g->fixups[g->nfixups].target, name, 63);
@@ -2868,7 +3163,7 @@ static void a64_primary(A64 *g) {
             } else g->err = 1;
             ei(g, 0x94000000u); /* bl #0 (patched) */
             if (bytes) ei(g, 0x910003ffu | ((uint32_t)bytes << 10)); /* add sp, sp, #bytes */
-            if (a64_is_f64(g->value)) ei(g, 0x9e660000u); /* fmov x0, d0 */
+            if (a64_is_fp(g->value)) a64_fp_out(g, g->value);
             return;
         }
         if (a64_eq(name, "errno")) {
@@ -2940,7 +3235,6 @@ static void a64_unary(A64 *g) {
     }
     if (a64_eat_ch(g, '&')) {
         a64_unary(g);
-        a64_check_use(g);
         if (a64_is_bitfield(g->value)) { g->err = 1; return; }
         if (!(g->value & A64_LVALUE)) {
             if (!(g->value & A64_CODEPTR)) g->err = 1;
@@ -2953,8 +3247,13 @@ static void a64_unary(A64 *g) {
         a64_unary(g);
         a64_rvalue(g);
         uint64_t t = a64_element(g->value);
-        if (!a64_is_ptr(g->value) || ((g->value & A64_CODEPTR) && !a64_is_ptr(t)) ||
-            !a64_type_size(g, t)) { g->err = 1; return; }
+        if ((g->value & A64_CODEPTR) && !a64_is_ptr(t)) return; /* function designator */
+        if (!a64_is_ptr(g->value)) { g->err = 1; return; }
+        /* GNU C permits dereferencing void * in discarded expressions. */
+        if (t == A64_VOID) { a64_root(g, t, -1); return; }
+        if (!a64_type_size(g, t) && !(a64_aggregate(t) && g->structs[a64_sid(t)].align)) {
+            g->err = 1; return;
+        }
         a64_root(g, t | A64_LVALUE, -1);
         return;
     }
@@ -2962,16 +3261,18 @@ static void a64_unary(A64 *g) {
         char op = g->p[-1];
         a64_unary(g);
         a64_rvalue(g);
-        if (a64_is_f64(g->value)) {
+        if (a64_is_fp(g->value)) {
             if (op == '~') { g->err = 1; return; }
             if (op == '+') return;
-            a64_f64_in(g, g->value, 0);
+            uint64_t t = g->value;
+            uint32_t precision = t == A64_F64 ? 0x00400000u : 0;
+            a64_fp_in(g, t, t, 0, 0);
             if (op == '-') {
-                ei(g, 0x1e614000u); /* fneg d0, d0 */
-                ei(g, 0x9e660000u);
+                ei(g, 0x1e214000u | precision); /* fneg */
+                a64_fp_out(g, t);
             } else {
-                ei(g, 0x1e602008u); /* fcmp d0, #0.0 */
-                ei(g, 0x9a9f07e0u); /* cset x0, eq */
+                ei(g, 0x1e202008u | precision); /* fcmp with zero */
+                ei(g, 0x9a9f17e0u); /* cset x0, eq */
                 a64_root(g, 4, -1);
             }
             return;
@@ -2994,6 +3295,8 @@ static void a64_unary(A64 *g) {
         uint64_t t = a64_type_spec(g, 0);
         if (t) {
             t = a64_stars(g, t);
+            t = a64_abstract_fn_pointer(g, t);
+            if (g->err) return;
             if (a64_eat_ch(g, ')')) {
                 a64_skip(g);
                 if (*g->p == '{') {
@@ -3006,9 +3309,9 @@ static void a64_unary(A64 *g) {
                     a64_unary(g);
                     a64_rvalue(g);
                     if (a64_aggregate(t)) { g->err = 1; return; }
-                    a64_convert_f64(g, t, g->value);
+                    a64_convert_fp(g, t, g->value);
                     int width = a64_type_size(g, t);
-                    if (width == 1 || width == 2 || width == 4)
+                    if (!a64_is_fp(t) && (width == 1 || width == 2 || width == 4))
                         ei(g, ((t & A64_U) ? 0xd3400000u : 0x93400000u) | (((uint32_t)width * 8u - 1u) << 10));
                     a64_root(g, t, -1);
                 }
@@ -3055,6 +3358,173 @@ static int a64_operator(A64 *g, int assign, int *prec) {
     return op;
 }
 
+/* Each binary32 operation rounds independently. Binary64 has sufficient
+ * precision to round the four basic operations on binary32 operands. */
+static uint64_t a64_round_shift(uint64_t mant, int shift) {
+    uint64_t q = mant >> shift, half = 1ull << (shift - 1);
+    uint64_t rem = mant & ((half << 1) - 1);
+    return q + (rem > half || (rem == half && (q & 1)));
+}
+static uint64_t a64_widen_f32(uint64_t bits) {
+    uint64_t sign = (bits & 0x80000000ull) << 32, mant = bits & 0x7fffffull;
+    int exp = (int)((bits >> 23) & 255);
+    if (exp == 255) return sign | 0x7ff0000000000000ull | (mant << 29);
+    if (exp) return sign | ((uint64_t)(exp + 896) << 52) | (mant << 29);
+    if (!mant) return sign;
+    exp = 897;
+    while (mant < 0x800000) { mant <<= 1; exp--; }
+    return sign | ((uint64_t)exp << 52) | ((mant & 0x7fffff) << 29);
+}
+static uint64_t a64_narrow_f64(uint64_t bits) {
+    uint64_t sign = (bits >> 32) & 0x80000000ull, mant = bits & 0xfffffffffffffull;
+    int exp = (int)((bits >> 52) & 2047) - 1023;
+    if (exp == 1024 && mant) return sign | 0x7fc00000ull;
+    if (exp > 127) return sign | 0x7f800000ull;
+    if (exp < -150) return sign;
+    int shift = exp < -126 ? -97 - exp : 29;
+    uint64_t q = a64_round_shift(mant | (1ull << 52), shift);
+    if (exp >= -126) q += (uint64_t)(exp + 126) << 23;
+    return sign | q;
+}
+static uint64_t a64_int_to_f32(int64_t value, uint64_t type) {
+    int neg = !(type & A64_U) && value < 0;
+    uint64_t mag = neg ? 0 - (uint64_t)value : (uint64_t)value;
+    if (!mag) return 0;
+    int exp = 0;
+    for (uint64_t rest = mag >> 1; rest; rest >>= 1) exp++;
+    uint64_t q = exp > 23 ? a64_round_shift(mag, exp - 23) : mag << (23 - exp);
+    return ((uint64_t)neg << 31) | (((uint64_t)(exp + 126) << 23) + q);
+}
+typedef union { uint64_t bits; double number; } A64FPBits;
+
+static uint64_t a64_static_fp(uint64_t dst, uint64_t src, int64_t value) {
+    if (dst == src) return (uint64_t)value;
+    if (src == A64_F32) return a64_widen_f32((uint64_t)value);
+    if (src == A64_F64) return a64_narrow_f64((uint64_t)value);
+    if (dst == A64_F32) return a64_int_to_f32(value, src);
+    A64FPBits result;
+    if (src & A64_U) result.number = (double)(uint64_t)value;
+    else result.number = (double)value;
+    return result.bits;
+}
+static int64_t a64_fold_fp(int op, uint64_t fp, uint64_t lt, uint64_t rt, int64_t l, int64_t r) {
+    A64FPBits a, b, result;
+    a.bits = a64_static_fp(fp, lt, l);
+    b.bits = a64_static_fp(fp, rt, r);
+    if (fp == A64_F32) {
+        a.bits = a64_widen_f32(a.bits);
+        b.bits = a64_widen_f32(b.bits);
+    }
+    if (op == 2) result.number = a.number + b.number;
+    else if (op == 3) result.number = a.number - b.number;
+    else if (op == 4) result.number = a.number * b.number;
+    else result.number = a.number / b.number;
+    return (int64_t)(fp == A64_F32 ? a64_narrow_f64(result.bits) : result.bits);
+}
+static int64_t a64_const_int_width(int64_t v, uint64_t t) {
+    if (t == 4) return (int32_t)v;
+    if (t == (4 | A64_U)) return (uint32_t)v;
+    return v;
+}
+static uint64_t a64_arithmetic_constant(A64 *g, int min_prec, int64_t *out);
+static uint64_t a64_constant_operand(A64 *g, int64_t *out) {
+    if (a64_eat_ch(g, '(')) {
+        const char *start = g->p;
+        int align = g->decl_align, meta = g->tmeta;
+        uint64_t fnp0 = g->decl.fnp0;
+        uint64_t cast = a64_type_spec(g, 0);
+        g->decl_align = align; g->tmeta = meta; g->decl.fnp0 = fnp0;
+        if (g->err) return 0;
+        if (cast && a64_eat_ch(g, ')')) {
+            uint64_t src = a64_constant_operand(g, out);
+            uint64_t size = cast & ~(uint64_t)A64_U;
+            if (!src || a64_is_fp(src) || (size != 1 && size != 2 && size != 4 && size != 8)) return 0;
+            if (size == 1) *out = (cast & A64_U) ? (int64_t)(uint8_t)*out : (int64_t)(int8_t)*out;
+            else if (size == 2) *out = (cast & A64_U) ? (int64_t)(uint16_t)*out : (int64_t)(int16_t)*out;
+            else *out = a64_const_int_width(*out, cast);
+            return size < 4 ? 4 : cast;
+        }
+        g->p = start;
+        uint64_t t = a64_arithmetic_constant(g, 3, out);
+        if (!a64_eat_ch(g, ')')) return 0;
+        return t;
+    }
+    if (a64_eat_ch(g, '+') || a64_eat_ch(g, '-') || a64_eat_ch(g, '~')) {
+        char op = g->p[-1];
+        uint64_t t = a64_constant_operand(g, out);
+        if (!t || op == '+') return t;
+        if (a64_is_fp(t)) {
+            if (op == '~') return 0;
+            *out ^= (int64_t)(1ull << (t == A64_F32 ? 31 : 63));
+        } else if (op == '~') *out = a64_const_int_width(~*out, t);
+        else *out = a64_const_int_width((int64_t)(0 - (uint64_t)*out), t);
+        return t;
+    }
+    uint64_t t = a64_float_literal(g, out);
+    if (t || g->err) return t;
+    if (isdigit((unsigned char)*g->p)) return a64_integer_literal(g, out, 0);
+    if (*g->p == '\'') { *out = a64_char_literal(g); return 4; }
+    char name[64];
+    return a64_ident(g, name) && a64_find_enum(g, name, out) ? 4 : 0;
+}
+static uint64_t a64_arithmetic_constant(A64 *g, int min_prec, int64_t *out) {
+    uint64_t lt = a64_constant_operand(g, out);
+    while (lt && !g->err) {
+        int prec = min_prec;
+        int op = a64_operator(g, 0, &prec);
+        if (!op) return lt;
+        int64_t r;
+        uint64_t rt = a64_arithmetic_constant(g, prec + 1, &r);
+        if (!rt || op > 11) return 0;
+        uint64_t fp = a64_common_fp(lt, rt);
+        if (fp) {
+            if (op > 5) return 0;
+            *out = a64_fold_fp(op, fp, lt, rt, *out, r);
+            lt = fp;
+        } else {
+            int64_t l = *out;
+            if (op == 10 || op == 11) {
+                if (r < 0 || r >= (int)(lt & ~A64_U) * 8) return 0;
+                if (op == 10) l = (int64_t)((uint64_t)l << r);
+                else if (lt & A64_U) l = (int64_t)((uint64_t)l >> r);
+                else l >>= r;
+            } else {
+                int wide = ((lt | rt) & 8) != 0;
+                int uns = (!wide && ((lt | rt) & A64_U)) || lt == (8 | A64_U) || rt == (8 | A64_U);
+                lt = (wide ? 8 : 4) | (uns ? A64_U : 0);
+                if (op == 2) l = (int64_t)((uint64_t)l + (uint64_t)r);
+                else if (op == 3) l = (int64_t)((uint64_t)l - (uint64_t)r);
+                else if (op == 4) l = (int64_t)((uint64_t)l * (uint64_t)r);
+                else if (op == 5 || op == 6) {
+                    if (!r) return 0;
+                    if (uns) {
+                        uint64_t a = (uint64_t)a64_const_int_width(l, lt);
+                        uint64_t b = (uint64_t)a64_const_int_width(r, lt);
+                        l = (int64_t)(op == 5 ? a / b : a % b);
+                    } else l = op == 5 ? l / r : l % r;
+                } else if (op == 7) l &= r;
+                else if (op == 8) l |= r;
+                else l ^= r;
+            }
+            *out = a64_const_int_width(l, lt);
+        }
+    }
+    return 0;
+}
+
+static int a64_integer_scalar(uint64_t t) {
+    t &= ~A64_U;
+    return t == 1 || t == 2 || t == 4 || t == 8;
+}
+static uint64_t a64_integer_common(uint64_t left, uint64_t right) {
+    left = a64_promote_integer(left);
+    right = a64_promote_integer(right);
+    uint64_t lw = left & ~A64_U, rw = right & ~A64_U;
+    if (lw > rw) return left;
+    if (rw > lw) return right;
+    return left | right;
+}
+
 /* x0 = left, x1 = right. x3 remains available for a compound target. */
 static uint64_t a64_compute(A64 *g, int op, uint64_t left, uint64_t right) {
     int pl = a64_is_ptr(left), pr = a64_is_ptr(right);
@@ -3063,23 +3533,25 @@ static uint64_t a64_compute(A64 *g, int op, uint64_t left, uint64_t right) {
     int narrow = (left & ~A64_U) == 4 && (right & ~A64_U) == 4;
     int uns = narrow ? (((left | right) & A64_U) != 0) : ((left == (8 | A64_U) || right == (8 | A64_U) || pl || pr) ? 1 : 0);
     if (a64_aggregate(left) || a64_aggregate(right)) { g->err = 1; return 0; }
-    if (a64_is_f64(left) || a64_is_f64(right)) {
+    uint64_t fp = a64_common_fp(left, right);
+    if (fp) {
         if (pl || pr || op == 6 || (op > 6 && op < 12)) { g->err = 1; return 0; }
-        a64_f64_in(g, left, 0);
-        a64_f64_in(g, right, 1);
-        if (op == 2) ei(g, 0x1e612800u);
-        else if (op == 3) ei(g, 0x1e613800u);
-        else if (op == 4) ei(g, 0x1e610800u);
-        else if (op == 5) ei(g, 0x1e611800u);
+        uint32_t precision = fp == A64_F64 ? 0x00400000u : 0;
+        a64_fp_in(g, fp, left, 0, 0);
+        a64_fp_in(g, fp, right, 1, 1);
+        if (op == 2) ei(g, 0x1e212800u | precision);
+        else if (op == 3) ei(g, 0x1e213800u | precision);
+        else if (op == 4) ei(g, 0x1e210800u | precision);
+        else if (op == 5) ei(g, 0x1e211800u | precision);
         else {
             uint32_t cond = op == 12 ? 0 : op == 13 ? 1 : op == 14 ? 4 :
                 op == 15 ? 9 : op == 16 ? 12 : 10;
-            ei(g, 0x1e612000u); /* fcmp d0, d1 */
+            ei(g, 0x1e212000u | precision); /* fcmp */
             ei(g, 0x9a9f07e0u | ((cond ^ 1u) << 12));
             return 4;
         }
-        ei(g, 0x9e660000u);
-        return A64_F64;
+        a64_fp_out(g, fp);
+        return fp;
     }
     if (op <= 11 && (pl || pr)) {
         uint64_t elem = a64_element(pl ? left : right);
@@ -3176,18 +3648,35 @@ static void a64_ternary(A64 *g) {
     int cbz_idx = g->len;
     ei(g, 0xb4000000u);
     a64_expr(g);
+    while (a64_eat_ch(g, ',')) a64_expr(g);
     uint64_t first = g->value;
     int m1 = g->vmeta;
-    while (a64_eat_ch(g, ',')) { a64_expr(g); first = g->value; }
     if (!a64_eat_ch(g, ':')) { g->err = 1; return; }
     int b_end = g->len;
     ei(g, 0x14000000u);
     g->insn[cbz_idx] |= ((uint32_t)((g->len - cbz_idx) & 0x7ffff)) << 5;
     a64_ternary(g);
     a64_rvalue(g);
-    if (a64_is_f64(first) != a64_is_f64(g->value)) {
-        fprintf(stderr, "cx: arm64 mixed double conditional\n");
-        g->err = 1; return;
+    uint64_t fp = a64_common_fp(first, g->value);
+    if (fp) {
+        a64_convert_fp(g, fp, g->value);
+        if (first != fp) {
+            int skip = g->len;
+            ei(g, 0x14000000u);
+            a64_patch_b(g, b_end, g->len);
+            a64_convert_fp(g, fp, first);
+            b_end = skip;
+        }
+        a64_patch_b(g, b_end, g->len);
+        a64_root(g, fp, -1);
+        return;
+    }
+    if (a64_integer_scalar(first) && a64_integer_scalar(g->value)) {
+        uint64_t common = a64_integer_common(first, g->value);
+        a64_patch_b(g, b_end, g->len);
+        if (common == (4 | A64_U) && first != g->value) a64_narrow_value(g, common, 4);
+        a64_root(g, common, -1);
+        return;
     }
     a64_patch_b(g, b_end, g->len);
     if (first == g->value || (a64_is_ptr(first) && !g->value)) a64_root(g, first, -1);
@@ -3314,6 +3803,7 @@ static void a64_fp_dst(A64 *g, int off) {
     ei(g, 0xaa0a03e0u); /* mov x0, x10 */
 }
 static void a64_zero_local(A64 *g, int off, int size) {
+    if (!size) return;
     a64_lea_fp(g, off);
     a64_mov_imm(g, 1, size);
     int head = g->len;
@@ -3342,33 +3832,36 @@ static uint64_t a64_init_element(A64 *g, uint64_t t, int i, int *off) {
 }
 
 #define A64_INIT_DEPTH (A64_MAX_STRUCTS + 4)
+typedef struct { int axis, count, index, stride; } A64InitRange;
+
+/* Try the old GNU field: spelling without consuming an ordinary expression. */
+static int a64_init_label(A64 *g, char *name) {
+    const char *start = g->p;
+    if (a64_ident(g, name) && a64_eat_ch(g, ':')) return 1;
+    g->p = start;
+    return 0;
+}
 static int a64_has_designator(A64 *g) {
     a64_skip(g);
     return *g->p == '[' || (*g->p == '.' && !isdigit((unsigned char)g->p[1]));
-}
-/* A brace-elided child leaves a following designator to its owning list. */
-static int a64_init_comma(A64 *g) {
-    if (!a64_eat_ch(g, ',')) return 0;
-    const char *comma = g->p - 1;
-    if (!a64_has_designator(g)) return 1;
-    g->p = comma;
-    return 0;
 }
 static uint64_t a64_init_walk(A64 *g, uint64_t t, const int *path, int depth, int *off) {
     for (int j = 0; j < depth; j++) t = a64_init_element(g, t, path[j], off);
     return t;
 }
 static uint64_t a64_init_select(A64 *g, uint64_t root, int *path, int *depth,
-                               int *off, int *designated) {
-    *designated = a64_has_designator(g);
+                               int *off, int *designated, A64InitRange *range, int *nranges) {
+    char name[64];
+    *nranges = 0;
+    int label = a64_init_label(g, name);
+    *designated = label || a64_has_designator(g);
     if (*designated) {
         *depth = 0;
         uint64_t t = root;
         do {
             if (*depth == A64_INIT_DEPTH) goto invalid;
-            if (a64_eat_ch(g, '.')) {
-                char name[64];
-                if (!a64_aggregate(t) || !a64_ident(g, name)) goto invalid;
+            if (label || a64_eat_ch(g, '.')) {
+                if (!a64_aggregate(t) || (!label && !a64_ident(g, name))) goto invalid;
                 int n = a64_field_path(g, a64_sid(t), name, path + *depth,
                                        A64_INIT_DEPTH - *depth, off, &t);
                 if (!n) goto invalid;
@@ -3376,12 +3869,25 @@ static uint64_t a64_init_select(A64 *g, uint64_t root, int *path, int *depth,
             } else if (a64_eat_ch(g, '[')) {
                 int64_t index = 0;
                 if (!a64_is_array(t) || !a64_const_expr(g, &index) ||
-                    index < 0 || index >= a64_dim(t) || !a64_eat_ch(g, ']')) goto invalid;
+                    index < 0 || index >= a64_dim(t)) goto invalid;
+                if (g->p[0] == '.' && g->p[1] == '.' && g->p[2] == '.') {
+                    int64_t last = 0;
+                    g->p += 3;
+                    if (!a64_const_expr(g, &last) || last < index || last >= a64_dim(t)) goto invalid;
+                    if (last > index) {
+                        int r = (*nranges)++;
+                        range[r].axis = *depth;
+                        range[r].count = (int)(last - index + 1);
+                        range[r].index = 0;
+                        range[r].stride = a64_type_size(g, a64_element(t));
+                    }
+                }
+                if (!a64_eat_ch(g, ']')) goto invalid;
                 path[(*depth)++] = (int)index;
                 t = a64_init_element(g, t, (int)index, off);
             } else goto invalid;
-        } while (a64_has_designator(g));
-        if (!a64_eat_ch(g, '=')) goto invalid;
+        } while (!label && a64_has_designator(g));
+        if (!label && !a64_eat_ch(g, '=')) goto invalid;
         return t;
     }
     if (*depth) return a64_init_walk(g, root, path, *depth, off);
@@ -3398,77 +3904,105 @@ static void a64_init_advance(A64 *g, uint64_t root, int *path, int *depth) {
         (*depth)--;
     }
 }
-static void a64_init_local_in(A64 *g, uint64_t t, int off, int in_braces) {
-    a64_skip(g);
-    int bits = a64_aggregate(t) && g->structs[a64_sid(t)].has_bits;
-    if (bits && in_braces && *g->p != '{') a64_zero_local(g, off, a64_type_size(g, t));
-    if (a64_char_array(t) && *g->p == '"') {
-        int source = a64_string_data(g);
-        int length = g->slen - source;
-        int size = a64_type_size(g, t);
-        if (g->err || length - 1 > size) { g->err = 1; return; }
-        if (length > size) length = size;
-        if (size > length) a64_zero_local(g, off + length, size - length);
-        a64_lea_fp(g, off);
-        ei(g, 0xaa0003e1u);
-        a64_emit_sfix_addr(g, 0, source);
-        a64_copy_object(g, length);
-    } else if (a64_eat_ch(g, '{')) {
-        int path[A64_INIT_DEPTH], depth = a64_init_count(g, t) != 0;
-        path[0] = 0;
-        if (a64_aggregate(t) || a64_is_array(t)) a64_zero_local(g, off, a64_type_size(g, t));
-        while (!g->err && !a64_eat_ch(g, '}')) {
-            int at = off, designated = 0;
-            uint64_t elem = a64_init_select(g, t, path, &depth, &at, &designated);
-            if (g->err) return;
-            a64_init_local_in(g, elem, at, 1);
-            a64_init_advance(g, t, path, &depth);
-            if (!a64_eat_ch(g, ',')) {
-                if (!a64_eat_ch(g, '}')) g->err = 1;
-                break;
-            }
+static uint64_t a64_init_descend(A64 *g, uint64_t t, int *path, int *depth, int *off) {
+    if (*depth == A64_INIT_DEPTH || !a64_init_count(g, t)) { g->err = 1; return 0; }
+    path[(*depth)++] = 0;
+    return a64_init_element(g, t, 0, off);
+}
+static int a64_init_repeat(A64InitRange *range, int n, int *path) {
+    for (int i = n - 1; i >= 0; i--) {
+        if (++range[i].index < range[i].count) {
+            int off = 0;
+            for (int j = 0; j < n; j++) off += range[j].index * range[j].stride;
+            return off;
         }
-    } else if (in_braces && (a64_is_array(t) || a64_aggregate(t))) {
-        int limit = a64_init_count(g, t), i = 0;
-        while (i < limit && !g->err) {
-            a64_skip(g);
-            if (*g->p == '}' || !*g->p) break;
-            int at = off;
-            uint64_t elem = a64_init_element(g, t, i++, &at);
-            a64_init_local_in(g, elem, at, 1);
-            if (i < limit) {
-                a64_skip(g);
-                if (*g->p == '}') break;
-                if (!a64_init_comma(g)) break;
-            }
-        }
-        if (!bits && !g->err && i < limit) {
-            int at = off;
-            a64_init_element(g, t, i, &at);
-            a64_zero_local(g, at, off + a64_type_size(g, t) - at);
-        } else if (!bits && !g->err && a64_aggregate(t) && g->structs[a64_sid(t)].is_union) {
-            int at = off;
-            uint64_t elem = a64_init_element(g, t, 0, &at);
-            int size = a64_type_size(g, elem), total = a64_type_size(g, t);
-            if (size < total) a64_zero_local(g, off + size, total - size);
-        }
+        range[i].index = 0;
+    }
+    for (int i = 0; i < n; i++) path[range[i].axis] += range[i].count - 1;
+    return 0;
+}
+static void a64_init_local_value(A64 *g, uint64_t t, int off) {
+    a64_fp_dst(g, off);
+    if (a64_aggregate(t)) {
+        if (g->value != t) { g->err = 1; return; }
+        a64_copy_object(g, a64_type_size(g, t));
     } else {
-        if (a64_is_array(t)) { g->err = 1; return; }
+        if (a64_aggregate(g->value) || a64_is_array(t)) { g->err = 1; return; }
+        a64_convert_field(g, t, g->value);
+        if (a64_is_bitfield(t)) a64_store_field(g, t, 1);
+        else a64_store_at(g, t, 0, 1);
+    }
+}
+static void a64_init_local_string(A64 *g, uint64_t t, int off) {
+    int source = a64_string_data(g);
+    int length = g->slen - source;
+    int size = a64_type_size(g, t);
+    if (g->err || length - 1 > size) { g->err = 1; return; }
+    if (length > size) length = size;
+    if (size > length) a64_zero_local(g, off + length, size - length);
+    a64_lea_fp(g, off);
+    ei(g, 0xaa0003e1u);
+    a64_emit_sfix_addr(g, 0, source);
+    a64_copy_object(g, length);
+}
+static void a64_init_local(A64 *g, uint64_t t, int off) {
+    a64_skip(g);
+    if (a64_char_array(t) && *g->p == '"') {
+        a64_init_local_string(g, t, off);
+        return;
+    }
+    if (!a64_eat_ch(g, '{')) {
         a64_expr(g);
+        if (!g->err) a64_init_local_value(g, t, off);
+        return;
+    }
+    a64_skip(g);
+    if (a64_char_array(t) && *g->p == '"') {
+        a64_init_local_string(g, t, off);
+        a64_eat_ch(g, ',');
+        if (!a64_eat_ch(g, '}')) g->err = 1;
+        return;
+    }
+    int path[A64_INIT_DEPTH], depth = a64_init_count(g, t) != 0;
+    path[0] = 0;
+    if (a64_aggregate(t) || a64_is_array(t)) a64_zero_local(g, off, a64_type_size(g, t));
+    while (!g->err && !a64_eat_ch(g, '}')) {
+        int at = off, designated, nranges;
+        A64InitRange range[A64_INIT_DEPTH];
+        uint64_t elem = a64_init_select(g, t, path, &depth, &at, &designated, range, &nranges);
         if (g->err) return;
-        a64_fp_dst(g, off);
-        if (a64_aggregate(t)) {
-            if (g->value != t) { g->err = 1; return; }
-            a64_copy_object(g, a64_type_size(g, t));
-        } else {
-            if (a64_aggregate(g->value)) { g->err = 1; return; }
-            a64_convert_field(g, t, g->value);
-            if (a64_is_bitfield(t)) a64_store_field(g, t, 1);
-            else a64_store_at(g, t, 0, 1);
+        a64_skip(g);
+        if (*g->p != '{') {
+            if (*g->p == '"') {
+                while (!g->err && !a64_char_array(elem) && (a64_aggregate(elem) || a64_is_array(elem)))
+                    elem = a64_init_descend(g, elem, path, &depth, &at);
+            }
+            if (!g->err && !(a64_char_array(elem) && *g->p == '"')) {
+                a64_expr(g);
+                while (!g->err && elem != g->value && (a64_aggregate(elem) || a64_is_array(elem)))
+                    elem = a64_init_descend(g, elem, path, &depth, &at);
+                if (!g->err) a64_init_local_value(g, elem, at);
+            } else if (!g->err) a64_init_local_string(g, elem, at);
+        } else a64_init_local(g, elem, at);
+        int delta;
+        while (!g->err && (delta = a64_init_repeat(range, nranges, path)) != 0) {
+            a64_lea_fp(g, at);
+            if (a64_is_bitfield(elem)) {
+                a64_root(g, elem | A64_LVALUE, -1);
+                a64_rvalue(g);
+                a64_init_local_value(g, elem, at + delta);
+            } else {
+                a64_fp_dst(g, at + delta);
+                a64_copy_object(g, a64_type_size(g, elem));
+            }
+        }
+        a64_init_advance(g, t, path, &depth);
+        if (!a64_eat_ch(g, ',')) {
+            if (!a64_eat_ch(g, '}')) g->err = 1;
+            break;
         }
     }
 }
-static void a64_init_local(A64 *g, uint64_t t, int off) { a64_init_local_in(g, t, off, 0); }
 static int a64_alloc_object(A64 *g, uint64_t t);
 static void a64_init_object(A64 *g, uint64_t t, int dst);
 static void a64_local_decls(A64 *g, uint64_t base, int storage_static) {
@@ -3502,14 +4036,27 @@ static void a64_local_decls(A64 *g, uint64_t base, int storage_static) {
 }
 static void a64_alias(A64 *g, const char *name, uint64_t t) {
     int i = a64_find_tdef(g, name);
-    if (i < 0) {
+    if (i < g->scope_floor.td) {
         if (g->ntdefs >= 64) { g->err = 1; return; }
         i = g->ntdefs++;
         a64_cpy(g->tdefs[i], name, 32);
     }
     g->tdtypes[i] = t;
-    g->tdfnp0[i] = g->decl_fnp0;
+    g->tdfnp0[i] = g->decl.fnp0;
     g->tdgmeta[i] = g->tmeta;
+}
+static void a64_typedef_decl(A64 *g) {
+    uint64_t base = a64_type_spec(g, 1);
+    if (!base) { g->err = 1; return; }
+    do {
+        char name[64];
+        int unsized = 0;
+        uint64_t t = a64_declarator(g, base, name);
+        t = a64_dimensions(g, t, &unsized);
+        if (g->err || unsized) { g->err = 1; return; }
+        a64_alias(g, name, t);
+    } while (a64_eat_ch(g, ','));
+    if (!a64_eat_ch(g, ';')) g->err = 1;
 }
 static void a64_add_init(A64 *g, int dst, int src, int size, int symbol) {
     if (g->ninits >= A64_MAX_SFIX / 2) { g->err = 1; return; }
@@ -3518,6 +4065,7 @@ static void a64_add_init(A64 *g, int dst, int src, int size, int symbol) {
     g->inits[i].src = src;
     g->inits[i].size = size;
     g->inits[i].symbol = symbol;
+    g->inits[i].function = 0;
 }
 static void a64_reset_initializer(A64 *g, uint64_t t, int image, int dst, int begin) {
     if (a64_is_bitfield(t)) return; /* Bit-field insertion already masks the old value. */
@@ -3527,35 +4075,42 @@ static void a64_reset_initializer(A64 *g, uint64_t t, int image, int dst, int be
     for (int i = begin; i < g->ninits; i++) {
         int at = g->inits[i].dst;
         if (!g->inits[i].size && at <= dst && at > dst - size) continue;
-        if (i != out) {
-            g->inits[out].dst = at;
-            g->inits[out].src = g->inits[i].src;
-            g->inits[out].size = g->inits[i].size;
-            g->inits[out].symbol = g->inits[i].symbol;
-        }
+        if (i != out) g->inits[out] = g->inits[i];
         out++;
     }
     g->ninits = out;
 }
-static void a64_init_global_in(A64 *g, uint64_t t, int image, int dst, int in_braces) {
-    a64_skip(g);
-    if (a64_eat_ch(g, '{')) {
-        int path[A64_INIT_DEPTH], depth = a64_init_count(g, t) != 0, begin = g->ninits;
-        path[0] = 0;
-        while (!g->err && !a64_eat_ch(g, '}')) {
-            int off = 0, designated = 0;
-            uint64_t elem = a64_init_select(g, t, path, &depth, &off, &designated);
-            if (g->err) return;
-            if (designated) a64_reset_initializer(g, elem, image + off, dst - off, begin);
-            a64_init_global_in(g, elem, image + off, dst - off, 1);
-            a64_init_advance(g, t, path, &depth);
-            if (!a64_eat_ch(g, ',')) {
-                if (!a64_eat_ch(g, '}')) g->err = 1;
-                break;
+/* Recognize the type and opening brace of a compound literal, allowing
+   parentheses around the whole expression. Leave ordinary casts untouched. */
+static uint64_t a64_init_compound(A64 *g, int *wrappers) {
+    const char *start = g->p;
+    *wrappers = 0;
+    if (!a64_eat_ch(g, '(')) return 0;
+    while (a64_eat_ch(g, '(')) (*wrappers)++;
+    int align = g->decl_align, meta = g->tmeta;
+    uint64_t fnp0 = g->decl.fnp0;
+    uint64_t type = a64_type_spec(g, 0);
+    if (type && !g->err) {
+        int unsized = 0;
+        type = a64_stars(g, type);
+        type = a64_abstract_fn_pointer(g, type);
+        type = a64_dimensions(g, type, &unsized);
+        if (!g->err && a64_eat_ch(g, ')')) {
+            a64_skip(g);
+            if (*g->p == '{') {
+                if (unsized) type |= (uint64_t)a64_infer_extent(g, type) * A64_D1;
+                g->decl_align = align; g->tmeta = meta; g->decl.fnp0 = fnp0;
+                return type;
             }
         }
-        return;
     }
+    g->decl_align = align; g->tmeta = meta; g->decl.fnp0 = fnp0;
+    g->p = start;
+    *wrappers = 0;
+    return 0;
+}
+static void a64_init_global_value(A64 *g, uint64_t t, int image, int dst) {
+    a64_skip(g);
     if (*g->p == '"') {
         int src = a64_string_data(g);
         if (a64_char_array(t)) {
@@ -3569,53 +4124,44 @@ static void a64_init_global_in(A64 *g, uint64_t t, int image, int dst, int in_br
         } else g->err = 1;
         return;
     }
-    if (in_braces && (a64_is_array(t) || a64_aggregate(t))) {
-        int n = a64_init_count(g, t), i = 0;
-        while (i < n && !g->err) {
-            a64_skip(g);
-            if (*g->p == '}' || !*g->p) break;
-            int off = 0;
-            uint64_t elem = a64_init_element(g, t, i++, &off);
-            a64_init_global_in(g, elem, image + off, dst - off, 1);
-            if (i < n) {
-                a64_skip(g);
-                if (*g->p == '}') break;
-                if (!a64_init_comma(g)) break;
-            }
-        }
-        return;
-    }
     if (a64_aggregate(t) || a64_is_array(t)) { g->err = 1; return; }
     if (a64_is_bitfield(t)) {
         int64_t value;
         if (!a64_const_expr(g, &value)) { g->err = 1; return; }
         int width = a64_bit_width(t), shift = a64_bit_shift(t);
-        uint64_t bits = (uint64_t)((t & A64_BF_BOOL) ? value != 0 : value) << shift;
+        uint64_t bits = (uint64_t)((t & A64_BF_BOOL) ? value != 0 : value);
         for (int i = 0; i < (width + shift + 7) / 8; i++) {
-            int mask = a64_bit_mask(width, shift, i);
-            g->sdata[image + i] = (unsigned char)((g->sdata[image + i] & ~mask) | ((bits >> (i * 8)) & mask));
+            int lsb = i * 8 - shift;
+            int mask = ((1 << a64_bit_byte_count(width, lsb)) - 1) << (lsb < 0 ? -lsb : 0);
+            uint64_t byte = lsb < 0 ? bits << -lsb : bits >> lsb;
+            g->sdata[image + i] = (unsigned char)((g->sdata[image + i] & ~mask) | (byte & mask));
         }
+        return;
+    }
+    if (a64_is_fp(t)) {
+        int64_t value;
+        uint64_t source = a64_arithmetic_constant(g, 3, &value);
+        if (!source) { g->err = 1; return; }
+        uint64_t bits = a64_static_fp(t, source, value);
+        int size = a64_type_size(g, t);
+        for (int i = 0; i < size; i++) g->sdata[image + i] = (unsigned char)(bits >> (i * 8));
         return;
     }
     int64_t value = 0;
     int neg = a64_eat_ch(g, '-');
     a64_skip(g);
-    if (a64_is_f64(t)) {
-        const char *end = g->p;
-        uint64_t bits = (uint64_t)cx_decimal_literal_bits(g->p, &end);
-        if (end == g->p || *end == 'f' || *end == 'F' || *end == 'l' || *end == 'L') {
-            g->err = 1; return;
-        }
-        g->p = end;
-        if (neg) bits ^= 1ull << 63;
-        for (int i = 0; i < 8; i++) g->sdata[image + i] = (unsigned char)(bits >> (i * 8));
-        return;
-    }
     if (isdigit((unsigned char)*g->p) || *g->p == '\'' || *g->p == '(') {
-        if (!a64_const_expr(g, &value)) { g->err = 1; return; }
+        const char *start = g->p;
+        if (!a64_const_expr(g, &value)) {
+            g->p = start;
+            uint64_t source = a64_arithmetic_constant(g, 3, &value);
+            if (!source || a64_is_fp(source)) { g->err = 1; return; }
+        }
     } else {
         char name[64];
         int address = a64_eat_ch(g, '&');
+        a64_skip(g);
+        const char *function = g->p;
         if (!a64_ident(g, name)) { g->err = 1; return; }
         int li = a64_find_loc_idx(g, name);
         if (li >= 0 && a64_is_ptr(t) && !neg && (address || a64_is_array(g->locals[li].type))) {
@@ -3628,14 +4174,94 @@ static void a64_init_global_in(A64 *g, uint64_t t, int image, int dst, int in_br
             a64_add_init(g, dst, 0, 0, gi);
             return;
         }
+        if (li < 0 && gi < 0 && a64_is_ptr(t) && !neg &&
+            (a64_find_func(g, name) >= 0 ||
+             ((t & A64_CODEPTR) && !a64_eq(name, "NULL") && !a64_find_enum(g, name, &value)))) {
+            a64_add_init(g, dst, 0, 0, -1);
+            if (!g->err) g->inits[g->ninits - 1].function = function;
+            return;
+        }
         if (address || (!a64_eq(name, "NULL") && !a64_find_enum(g, name, &value))) { g->err = 1; return; }
     }
     uint64_t bits = neg ? 0 - (uint64_t)value : (uint64_t)value;
     int size = a64_type_size(g, t);
     for (int i = 0; i < size; i++) g->sdata[image + i] = (unsigned char)(bits >> (i * 8));
 }
+static void a64_copy_initializer(A64 *g, uint64_t t, int image, int dst, int delta, int begin) {
+    if (a64_is_bitfield(t)) {
+        int width = a64_bit_width(t), shift = a64_bit_shift(t);
+        for (int i = 0; i < (width + shift + 7) / 8; i++) {
+            int lsb = i * 8 - shift;
+            int mask = ((1 << a64_bit_byte_count(width, lsb)) - 1) << (lsb < 0 ? -lsb : 0);
+            g->sdata[image + delta + i] = (unsigned char)
+                ((g->sdata[image + delta + i] & ~mask) | (g->sdata[image + i] & mask));
+        }
+        return;
+    }
+    int size = a64_type_size(g, t);
+    a64_reset_initializer(g, t, image + delta, dst - delta, begin);
+    for (int i = 0; i < size; i++) g->sdata[image + delta + i] = g->sdata[image + i];
+    int end = g->ninits;
+    for (int i = begin; i < end && !g->err; i++) {
+        int at = g->inits[i].dst;
+        if (!g->inits[i].size && at <= dst && at > dst - size) {
+            a64_add_init(g, at - delta, g->inits[i].src, 0, g->inits[i].symbol);
+            if (!g->err) g->inits[g->ninits - 1].function = g->inits[i].function;
+        }
+    }
+}
+static void a64_init_global(A64 *g, uint64_t t, int image, int dst) {
+    a64_skip(g);
+    if (!a64_eat_ch(g, '{')) {
+        int wrappers;
+        uint64_t ct = a64_init_compound(g, &wrappers);
+        if (g->err) return;
+        if (ct) {
+            if (ct != t) { g->err = 1; return; }
+            a64_init_global(g, t, image, dst);
+            while (wrappers-- && !g->err) if (!a64_eat_ch(g, ')')) g->err = 1;
+        } else a64_init_global_value(g, t, image, dst);
+        return;
+    }
+    a64_skip(g);
+    if (a64_char_array(t) && *g->p == '"') {
+        a64_init_global_value(g, t, image, dst);
+        a64_eat_ch(g, ',');
+        if (!a64_eat_ch(g, '}')) g->err = 1;
+        return;
+    }
+    int path[A64_INIT_DEPTH], depth = a64_init_count(g, t) != 0, begin = g->ninits;
+    path[0] = 0;
+    while (!g->err && !a64_eat_ch(g, '}')) {
+        int off = 0, designated, nranges, wrappers = 0;
+        A64InitRange range[A64_INIT_DEPTH];
+        uint64_t elem = a64_init_select(g, t, path, &depth, &off, &designated, range, &nranges);
+        if (g->err) return;
+        a64_skip(g);
+        if (*g->p != '{') {
+            uint64_t ct = a64_init_compound(g, &wrappers);
+            while (!g->err && elem != ct && !(a64_char_array(elem) && *g->p == '"') &&
+                   (a64_aggregate(elem) || a64_is_array(elem)))
+                elem = a64_init_descend(g, elem, path, &depth, &off);
+            if (ct && ct != elem) g->err = 1;
+        }
+        if (g->err) return;
+        if (designated) a64_reset_initializer(g, elem, image + off, dst - off, begin);
+        a64_init_global(g, elem, image + off, dst - off);
+        while (wrappers-- && !g->err) if (!a64_eat_ch(g, ')')) g->err = 1;
+        int delta;
+        while (!g->err && (delta = a64_init_repeat(range, nranges, path)) != 0)
+            a64_copy_initializer(g, elem, image + off, dst - off, delta, begin);
+        a64_init_advance(g, t, path, &depth);
+        if (!a64_eat_ch(g, ',')) {
+            if (!a64_eat_ch(g, '}')) g->err = 1;
+            break;
+        }
+    }
+}
 static int a64_alloc_object(A64 *g, uint64_t t) {
     int size = a64_type_size(g, t), align = a64_type_align(g, t);
+    if (!size && a64_aggregate(t) && g->structs[a64_sid(t)].align) size = 1;
     if (g->decl_align > align) align = g->decl_align;
     if (align > g->max_bss_align) g->max_bss_align = align;
     if (g->err || size <= 0 || align <= 0 || g->bss_len > 0x7ffffffe - size - align) {
@@ -3650,21 +4276,59 @@ static void a64_init_object(A64 *g, uint64_t t, int dst) {
     int size = a64_type_size(g, t), image = g->slen;
     if (!a64_sdata_room(g, size)) return;
     for (int i = 0; i < size; i++) g->sdata[g->slen++] = 0;
-    a64_add_init(g, dst, image, size, -1);
-    a64_init_global_in(g, t, image, dst, 0);
+    if (size) a64_add_init(g, dst, image, size, -1);
+    a64_init_global(g, t, image, dst);
 }
+static void a64_global_variadic(A64 *g, A64Variadic *sig, const char *args) {
+    const char *end = g->p;
+    int align = g->decl_align, meta = g->tmeta;
+    uint64_t fnp0 = g->decl.fnp0;
+    g->p = args;
+    while (!g->err) {
+        int i = sig->fixed;
+        if (i >= A64_MAX_ARGS) { g->err = 1; break; }
+        char name[64];
+        int unsized = 0;
+        uint64_t t = a64_type_spec(g, 0);
+        if (!t) { g->err = 1; break; }
+        t = a64_parse_declarator(g, t, name, 1);
+        t = a64_dimensions(g, t, &unsized);
+        int width = unsized || a64_is_array(t) || a64_aggregate(t) ? 8 : a64_type_size(g, t);
+        sig->widths |= (uint64_t)(width == 1 ? 3 : width == 2 ? 2 : width == 4 ? 1 : 0) << (2 * i);
+        if (a64_is_fp(t)) sig->fp |= 1u << i;
+        if (t == A64_F32) sig->singles |= 1u << i;
+        if (t & A64_U) sig->unsigned_params |= 1u << i;
+        sig->fixed++;
+        if (!a64_eat_ch(g, ',')) { g->err = 1; break; }
+        a64_skip(g);
+        if (g->p[0] == '.' && g->p[1] == '.' && g->p[2] == '.') break;
+    }
+    g->p = end;
+    g->decl_align = align;
+    g->tmeta = meta;
+    g->decl.fnp0 = fnp0;
+}
+
 static void a64_global_decl(A64 *g, const char *name, uint64_t t, int storage_extern) {
     int unsized = 0;
     t = a64_dimensions(g, t, &unsized);
     int init = a64_eat_ch(g, '=');
+    int gi = a64_find_glob(g, name);
     int incomplete = unsized && storage_extern && !init;
+    if (unsized && !incomplete && gi >= 0 && !g->globs[gi].incomplete) {
+        uint64_t prior = g->globs[gi].type;
+        if (!a64_is_array(prior) || a64_element(prior) != a64_element(t | A64_D1)) {
+            g->err = 1; return;
+        }
+        t = prior;
+        unsized = 0;
+    }
     if (unsized) {
         if (incomplete) t |= A64_D1;
         else if (init) t |= (uint64_t)a64_infer_extent(g, t) * A64_D1;
         else { g->err = 1; return; }
     }
     if (g->err) return;
-    int gi = a64_find_glob(g, name);
     if (gi < 0) {
         if (g->nglobs >= A64_MAX_GLOBS) { g->err = 1; return; }
         gi = g->nglobs++;
@@ -3689,26 +4353,29 @@ static void a64_global_decl(A64 *g, const char *name, uint64_t t, int storage_ex
             g->globs[gi].incomplete = 0;
         }
     }
+    if ((t & A64_CODEPTR) && g->decl.args && !g->globs[gi].call.fixed)
+        a64_global_variadic(g, &g->globs[gi].call, g->decl.args);
     if (storage_extern && !init) return;
     if (!g->globs[gi].off) g->globs[gi].off = a64_alloc_object(g, t);
     if (init && !g->err) {
         g->globs[gi].initialized = 1;
-        if (t & A64_CODEPTR) {
-            a64_eat_ch(g, '&');
-            char fnm[64];
-            if (!a64_ident(g, fnm)) { g->err = 1; return; }
-            if (g->life.nfninits < 32) {
-                g->life.fninit_g[g->life.nfninits] = gi;
-                a64_cpy(g->life.fninit_fn[g->life.nfninits], fnm, 64);
-                g->life.nfninits++;
-            }
-        } else a64_init_object(g, t, g->globs[gi].off);
+        a64_init_object(g, t, g->globs[gi].off);
     }
 }
-static void a64_apply_inits(A64 *g) {
-    for (int i = 0; i < g->ninits; i++) {
+static void a64_apply_inits(A64 *g, int begin) {
+    for (int i = begin; i < g->ninits; i++) {
         int sym = g->inits[i].symbol;
-        if (sym >= 0) a64_emit_symbol_addr(g, 9, sym);
+        if (g->inits[i].function) {
+            if (g->nfixups == A64_MAX_FIXUPS) { g->err = 1; return; }
+            int fix = g->nfixups++;
+            const char *saved = g->p;
+            g->p = g->inits[i].function;
+            a64_ident(g, g->fixups[fix].target);
+            g->p = saved;
+            g->fixups[fix].insn_idx = g->len;
+            g->fixups[fix].is_adr = 1;
+            ei(g, 0x10000009u); /* adr x9, fn */
+        } else if (sym >= 0) a64_emit_symbol_addr(g, 9, sym);
         else a64_emit_sfix_addr(g, 9, g->inits[i].src);
         a64_emit_sfix_addr(g, 10, g->inits[i].dst);
         int size = g->inits[i].size;
@@ -3726,24 +4393,46 @@ static void a64_apply_inits(A64 *g) {
 }
 
 static void a64_stmt(A64 *g) {
+    g->scope_floor.stops = 0;
     a64_skip(g);
     if (a64_eat_kw(g, "unsafe")) {
         if (!a64_eat_ch(g, '{')) { g->err = 1; return; }
         g->in_unsafe++;
-        int locals = g->nlocals;
-        while (!a64_eat_ch(g, '}')) { if (!*g->p || g->err) { g->err = 1; return; } a64_stmt(g); }
+        int locals = g->nlocals, td = g->ntdefs, floor = g->scope_floor.td;
+        int en = g->nenums, tags = g->nstructs, tag_floor = g->scope_floor.tag;
+        g->scope_floor.tag = tags;
+        g->scope_floor.td = td;
+        int stops = 0;
+        while (!a64_eat_ch(g, '}')) {
+            if (!*g->p || g->err) { g->err = 1; return; }
+            a64_stmt(g);
+            stops |= g->scope_floor.stops;
+        }
         g->nlocals = locals;
+        g->ntdefs = td; g->scope_floor.td = floor;
+        g->nenums = en; g->nstructs = tags; g->scope_floor.tag = tag_floor;
         g->in_unsafe--;
-        a64_clear_freed(g);
+        g->scope_floor.stops = stops;
         return;
     }
     if (a64_eat_ch(g, '{')) {
-        int locals = g->nlocals;
-        while (!a64_eat_ch(g, '}')) { if (!*g->p || g->err) { g->err = 1; return; } a64_stmt(g); }
+        int locals = g->nlocals, td = g->ntdefs, floor = g->scope_floor.td;
+        int en = g->nenums, tags = g->nstructs, tag_floor = g->scope_floor.tag;
+        g->scope_floor.tag = tags;
+        g->scope_floor.td = td;
+        int stops = 0;
+        while (!a64_eat_ch(g, '}')) {
+            if (!*g->p || g->err) { g->err = 1; return; }
+            a64_stmt(g);
+            stops |= g->scope_floor.stops;
+        }
         g->nlocals = locals;
-        a64_clear_freed(g);
+        g->ntdefs = td; g->scope_floor.td = floor;
+        g->nenums = en; g->nstructs = tags; g->scope_floor.tag = tag_floor;
+        g->scope_floor.stops = stops;
         return;
     }
+    if (a64_eat_kw(g, "typedef")) { a64_typedef_decl(g); return; }
     if (a64_eat_kw(g, "extern")) {
         while (*g->p && *g->p != ';') g->p++;
         a64_eat_ch(g, ';');
@@ -3766,7 +4455,7 @@ static void a64_stmt(A64 *g) {
                         for (li = g->nlocals - 1; li >= 0; li--) {
                             if (strcmp(g->locals[li].name, rname) == 0) {
                                 if (g->locals[li].static_off) break;
-                                fprintf(stderr, "cx: safety error: cannot return address of local variable '%s'\n", rname);
+                                fprintf(stderr, "cx:1: CXM-E290 safety error: cannot return address of local variable '%s'\n", rname);
                                 g->err = 1; return;
                             }
                         }
@@ -3793,32 +4482,53 @@ static void a64_stmt(A64 *g) {
             }
             g->p = rsv;
             a64_expr(g);
-            a64_convert_f64(g, g->return_type, g->value);
-            if (a64_is_f64(g->return_type)) a64_f64_in(g, A64_F64, 0);
+            a64_convert_fp(g, g->return_type, g->value);
+            if (a64_is_fp(g->return_type)) a64_fp_in(g, g->return_type, g->return_type, 0, 0);
             if (!a64_eat_ch(g, ';')) { g->err = 1; return; }
         }
         ei(g, 0x910003bfu); /* mov sp, x29 */
         ei(g, 0xa8c17bfdu); /* ldp x29, x30, [sp], #16 */
+        if (g->va.win_home) ei(g, 0x910003ffu | ((uint32_t)g->va.win_home << 10));
         ei(g, 0xd65f03c0u); /* ret */
+        g->scope_floor.stops = 1;
         return;
     }
     if (a64_eat_kw(g, "if")) {
+        int en = g->nenums;
         if (!a64_eat_ch(g, '(')) { g->err = 1; return; }
         a64_expr(g);
         if (!a64_eat_ch(g, ')')) { g->err = 1; return; }
+        unsigned char incoming[A64_MAX_LOCALS], taken[A64_MAX_LOCALS];
+        int n = g->nlocals;
+        for (int i = 0; i < n; i++) incoming[i] = (unsigned char)g->locals[i].is_freed;
         a64_test_value(g);
         int cbz_idx = g->len;
         ei(g, 0xb4000000u); /* cbz x0, else_lbl */
         a64_stmt(g);
+        int then_stops = g->scope_floor.stops;
         if (a64_eat_kw(g, "else")) {
             int b_idx = g->len;
             ei(g, 0x14000000u); /* b end_lbl */
             g->insn[cbz_idx] = 0xb4000000u | (((uint32_t)((g->len - cbz_idx) & 0x7ffff)) << 5);
+            for (int i = 0; i < n; i++) {
+                taken[i] = (unsigned char)g->locals[i].is_freed;
+                g->locals[i].is_freed = incoming[i];
+            }
             a64_stmt(g);
+            int else_stops = g->scope_floor.stops;
+            for (int i = 0; i < n; i++) {
+                if (else_stops) g->locals[i].is_freed = taken[i];
+                else if (!then_stops) g->locals[i].is_freed = g->locals[i].is_freed && taken[i];
+            }
+            g->scope_floor.stops = then_stops && else_stops;
             g->insn[b_idx] = 0x14000000u | ((uint32_t)((g->len - b_idx) & 0x3ffffff));
         } else {
             g->insn[cbz_idx] = 0xb4000000u | (((uint32_t)((g->len - cbz_idx) & 0x7ffff)) << 5);
+            for (int i = 0; i < n; i++)
+                g->locals[i].is_freed = incoming[i] && (then_stops || g->locals[i].is_freed);
+            g->scope_floor.stops = 0;
         }
+        g->nenums = en;
         return;
     }
     if (a64_eat_kw(g, "goto")) {
@@ -3837,6 +4547,7 @@ static void a64_stmt(A64 *g) {
         g->brk_dep[g->nbrk] = g->loop_depth;
         g->nbrk++;
         ei(g, 0x14000000u); /* b end (patched) */
+        g->scope_floor.stops = 1;
         return;
     }
     if (a64_eat_kw(g, "continue")) {
@@ -3845,9 +4556,11 @@ static void a64_stmt(A64 *g) {
         g->cont_dep[g->ncont] = g->loop_depth;
         g->ncont++;
         ei(g, 0x14000000u); /* b cont (patched) */
+        g->scope_floor.stops = 1;
         return;
     }
     if (a64_eat_kw(g, "while")) {
+        int en = g->nenums;
         int top = g->len;
         if (!a64_eat_ch(g, '(')) { g->err = 1; return; }
         a64_expr(g);
@@ -3867,9 +4580,12 @@ static void a64_stmt(A64 *g) {
             if (g->brk_dep[pi] == cur_dep) { a64_patch_b(g, g->brk_pos[pi], end_idx); g->brk_dep[pi] = 0; }
         for (pi = 0; pi < g->ncont; pi++)
             if (g->cont_dep[pi] == cur_dep) { a64_patch_b(g, g->cont_pos[pi], top); g->cont_dep[pi] = 0; }
+        g->nenums = en;
+        g->scope_floor.stops = 0;
         return;
     }
     if (a64_eat_kw(g, "for")) {
+        int en = g->nenums;
         if (!a64_eat_ch(g, '(')) { g->err = 1; return; }
         int locals = g->nlocals;
         char loop_ivar[64]; loop_ivar[0] = 0;
@@ -3961,9 +4677,12 @@ static void a64_stmt(A64 *g) {
         for (pi = 0; pi < g->ncont; pi++)
             if (g->cont_dep[pi] == cur_dep) { a64_patch_b(g, g->cont_pos[pi], step_idx); g->cont_dep[pi] = 0; }
         g->nlocals = locals;
+        g->nenums = en;
+        g->scope_floor.stops = 0;
         return;
     }
     if (a64_eat_kw(g, "do")) {
+        int en = g->nenums;
         int top = g->len;
         g->loop_depth++;
         a64_stmt(g);
@@ -3981,13 +4700,18 @@ static void a64_stmt(A64 *g) {
             if (g->brk_dep[pi] == cur_dep) { a64_patch_b(g, g->brk_pos[pi], end_idx); g->brk_dep[pi] = 0; }
         for (pi = 0; pi < g->ncont; pi++)
             if (g->cont_dep[pi] == cur_dep) { a64_patch_b(g, g->cont_pos[pi], cond_idx); g->cont_dep[pi] = 0; }
+        g->nenums = en;
+        g->scope_floor.stops = 0;
         return;
     }
     if (a64_eat_kw(g, "switch")) {
+        int en = g->nenums, tags = g->nstructs, tag_floor = g->scope_floor.tag;
+        g->scope_floor.tag = tags;
         if (!a64_eat_ch(g, '(')) { g->err = 1; return; }
         a64_expr(g);
         if (!a64_eat_ch(g, ')') || !a64_eat_ch(g, '{')) { g->err = 1; return; }
-        int locals = g->nlocals;
+        int locals = g->nlocals, td = g->ntdefs, floor = g->scope_floor.td;
+        g->scope_floor.td = td;
         int sw_off = a64_add_loc(g, "__sw");
         a64_store_fp(g, sw_off);
         g->loop_depth++;
@@ -4030,6 +4754,9 @@ static void a64_stmt(A64 *g) {
         for (pi = 0; pi < g->nbrk; pi++)
             if (g->brk_dep[pi] == cur_dep) { a64_patch_b(g, g->brk_pos[pi], end_idx); g->brk_dep[pi] = 0; }
         g->nlocals = locals;
+        g->ntdefs = td; g->scope_floor.td = floor;
+        g->nenums = en; g->nstructs = tags; g->scope_floor.tag = tag_floor;
+        g->scope_floor.stops = 0;
         return;
     }
     const char *decl = g->p;
@@ -4055,6 +4782,7 @@ static void a64_stmt(A64 *g) {
                 g->lbls[g->nlbls].insn_idx = g->len;
                 g->nlbls++;
             }
+            if (!a64_attrs(g, 0, 0)) return;
             a64_stmt(g);
             return;
         }
@@ -4065,95 +4793,86 @@ static void a64_stmt(A64 *g) {
     if (!a64_eat_ch(g, ';')) g->err = 1;
 }
 
-static void a64_func(A64 *g) {
-    if (a64_eat_kw(g, "typedef")) {
-        if (a64_eat_kw(g, "enum")) {
-            char etag[64];
-            a64_ident(g, etag);
-            if (!a64_eat_ch(g, '{')) { g->err = 1; return; }
-            int64_t next_v = 0;
-            while (!a64_eat_ch(g, '}')) {
-                char en[64];
-                if (!a64_ident(g, en)) { g->err = 1; return; }
-                if (a64_eat_ch(g, '=')) {
-                    int64_t v = 0;
-                    if (!a64_const_expr(g, &v)) { g->err = 1; return; }
-                    next_v = v;
-                }
-                if (g->nenums < A64_MAX_ENUMS) {
-                    strncpy(g->enums[g->nenums].name, en, 63);
-                    g->enums[g->nenums].name[63] = 0;
-                    g->enums[g->nenums].val = next_v;
-                    g->nenums++;
-                }
-                next_v++;
-                a64_eat_ch(g, ',');
+static int a64_function_attrs(A64 *g, int *priority) {
+    if (!a64_eat_kw(g, "__attribute__")) return 0;
+    if (!a64_eat_ch(g, '(') || !a64_eat_ch(g, '(')) { g->err = 1; return 1; }
+    while (!a64_eat_ch(g, ')')) {
+        char name[64];
+        if (!a64_ident(g, name)) { g->err = 1; return 1; }
+        int kind = a64_eq(name, "constructor") ? 0 : a64_eq(name, "destructor") ? 1 : -1;
+        int64_t value = 65535;
+        if (a64_eat_ch(g, '(')) {
+            if (kind < 0) {
+                if (!a64_skip_delimited(g, '(', ')')) return 1;
+            } else if (!a64_const_expr(g, &value) || value < 0 || value > 65535 || !a64_eat_ch(g, ')')) {
+                g->err = 1; return 1;
             }
-            char ealias[64];
-            if (!a64_ident(g, ealias)) { g->err = 1; return; }
-            a64_alias(g, ealias, 4);
-            a64_eat_ch(g, ';');
+        }
+        if (kind >= 0) {
+            if (priority[kind] >= 0 && priority[kind] != value) { g->err = 1; return 1; }
+            priority[kind] = (int)value;
+        }
+        if (!a64_eat_ch(g, ',')) {
+            if (!a64_eat_ch(g, ')')) g->err = 1;
+            break;
+        }
+    }
+    if (!a64_eat_ch(g, ')')) g->err = 1;
+    return 1;
+}
+static void a64_life_record(A64 *g, char *names, int *priorities, int *count, const char *name, int priority) {
+    if (priority < 0) return;
+    for (int i = 0; i < *count; i++) {
+        if (a64_eq(names + i * 64, name)) {
+            if (priorities[i] != priority) g->err = 1;
             return;
         }
-        uint64_t base = a64_type_spec(g, 1);
-        if (!base) { g->err = 1; return; }
-        do {
-            char name[64];
-            int unsized = 0;
-            uint64_t t = a64_declarator(g, base, name);
-            t = a64_dimensions(g, t, &unsized);
-            if (g->err || unsized) { g->err = 1; return; }
-            a64_alias(g, name, t);
-        } while (a64_eat_ch(g, ','));
-        if (!a64_eat_ch(g, ';')) g->err = 1;
+    }
+    if (*count >= 32) { g->err = 1; return; }
+    a64_cpy(names + *count * 64, name, 64);
+    priorities[(*count)++] = priority;
+}
+static void a64_life_call(A64 *g, const char *name) {
+    if (g->nfixups >= A64_MAX_FIXUPS) { g->err = 1; return; }
+    int fix = g->nfixups++;
+    g->fixups[fix].insn_idx = g->len;
+    a64_cpy(g->fixups[fix].target, name, 64);
+    g->fixups[fix].is_adr = 0;
+    ei(g, 0x94000000u);
+}
+static void a64_life_emit(A64 *g, const char *names, const int *priorities, int count, int reverse) {
+    unsigned remaining = count == 32 ? ~0u : (1u << count) - 1;
+    while (remaining && !g->err) {
+        int best = -1;
+        for (int i = 0; i < count; i++) {
+            if (!(remaining & (1u << i))) continue;
+            if (best < 0 || (reverse ? priorities[i] >= priorities[best] : priorities[i] < priorities[best])) best = i;
+        }
+        remaining &= ~(1u << best);
+        a64_life_call(g, names + best * 64);
+    }
+}
+
+static void a64_func(A64 *g) {
+    if (a64_eat_kw(g, "typedef")) {
+        a64_typedef_decl(g);
         return;
     }
-    int storage_extern = 0, is_ctor = 0, is_dtor = 0, attr_prio = 65535;
-    for (;;) {
+    int storage_extern = 0, priority[2] = {-1, -1};
+    while (!g->err) {
         if (a64_eat_kw(g, "extern")) storage_extern = 1;
-        else if (a64_eat_kw(g, "__attribute__")) {
-            if (a64_eat_ch(g, '(') && a64_eat_ch(g, '(')) {
-                char an[64];
-                if (a64_ident(g, an)) {
-                    if (a64_eq(an, "constructor")) is_ctor = 1;
-                    else if (a64_eq(an, "destructor")) is_dtor = 1;
-                    if (a64_eat_ch(g, '(')) {
-                        int64_t pv = 0;
-                        if (a64_const_expr(g, &pv)) attr_prio = (int)pv;
-                        a64_eat_ch(g, ')');
-                    }
-                }
-                int d = 2;
-                while (*g->p && d > 0) { if (*g->p == '(') d++; else if (*g->p == ')') d--; g->p++; }
-            }
-        }
-        else if (!a64_eat_kw(g, "static") && !a64_eat_kw(g, "inline")) break;
+        else if (!a64_eat_kw(g, "static") && !a64_eat_kw(g, "inline") && !a64_function_attrs(g, priority)) break;
     }
     uint64_t base = a64_type_spec(g, 1);
     if (!base || g->err) { g->err = 1; return; }
-    while (a64_eat_kw(g, "__attribute__")) {
-        if (a64_eat_ch(g, '(') && a64_eat_ch(g, '(')) {
-            char an[64];
-            if (a64_ident(g, an)) {
-                if (a64_eq(an, "constructor")) is_ctor = 1;
-                else if (a64_eq(an, "destructor")) is_dtor = 1;
-                if (a64_eat_ch(g, '(')) {
-                    int64_t pv = 0;
-                    if (a64_const_expr(g, &pv)) attr_prio = (int)pv;
-                    a64_eat_ch(g, ')');
-                }
-            }
-            int d = 2;
-            while (*g->p && d > 0) { if (*g->p == '(') d++; else if (*g->p == ')') d--; g->p++; }
-        }
-    }
+    while (!g->err && a64_function_attrs(g, priority)) {}
     if (a64_eat_ch(g, ';')) return;
     char name[64];
     uint64_t declared = a64_declarator(g, base, name);
     if (g->err) return;
-    if (is_ctor && g->life.nctors < 32) { a64_cpy(g->life.ctors_name[g->life.nctors], name, 64); g->life.ctors_prio[g->life.nctors++] = attr_prio; }
-    if (is_dtor && g->life.ndtors < 32) { a64_cpy(g->life.dtors_name[g->life.ndtors], name, 64); g->life.dtors_prio[g->life.ndtors++] = attr_prio; }
+    int lifecycle = priority[0] >= 0 || priority[1] >= 0;
     if (!a64_eat_ch(g, '(')) {
+        if (lifecycle) { g->err = 1; return; }
         for (;;) {
             a64_global_decl(g, name, declared, storage_extern);
             if (g->err || !a64_eat_ch(g, ',')) break;
@@ -4168,7 +4887,8 @@ static void a64_func(A64 *g) {
     g->ngotos = 0;
     int nparams = 0;
     int is_variadic = 0;
-    g->cur_va_save_off = 0;
+    g->va.stack = 0;
+    g->va.win_home = 0;
     if (!a64_eat_ch(g, ')')) {
         const char *sv_v = g->p;
         if (a64_eat_kw(g, "void") && a64_eat_ch(g, ')')) {
@@ -4187,7 +4907,11 @@ static void a64_func(A64 *g) {
                 int unsized = 0;
                 uint64_t param_base = a64_type_spec(g, 1);
                 if (!param_base || g->err) { g->err = 1; return; }
-                uint64_t pt = a64_declarator(g, param_base, pn);
+                uint64_t pt = a64_parse_declarator(g, param_base, pn, 1);
+                if (!(pt & A64_CODEPTR) && a64_eat_ch(g, '(')) {
+                    if (!a64_skip_delimited(g, '(', ')')) return;
+                    pt = a64_pointer(g, pt) | A64_CODEPTR;
+                }
                 pt = a64_dimensions(g, pt, &unsized);
                 if (unsized) pt |= A64_D1;
                 if (a64_is_array(pt)) pt = a64_pointer(g, a64_element(pt));
@@ -4201,14 +4925,38 @@ static void a64_func(A64 *g) {
         }
     }
     if (nparams > A64_MAX_ARGS) { g->err = 1; return; }
+    while (!g->err && a64_function_attrs(g, priority)) {}
+    if (g->err) return;
+    if (priority[0] >= 0 || priority[1] >= 0) {
+        if (nparams || is_variadic || declared != A64_VOID || a64_eq(name, "main")) { g->err = 1; return; }
+        a64_life_record(g, &g->life.ctors_name[0][0], g->life.ctors_prio, &g->life.nctors, name, priority[0]);
+        a64_life_record(g, &g->life.dtors_name[0][0], g->life.dtors_prio, &g->life.ndtors, name, priority[1]);
+        if (g->err) return;
+    }
     int fi = a64_find_func(g, name);
+    unsigned fp = 0, singles = 0;
+    uint64_t widths = 0;
+    unsigned unsigned_params = 0;
+    for (int i = 0; i < nparams; i++) {
+        uint64_t t = g->locals[i].type;
+        if (a64_is_fp(t)) fp |= 1u << i;
+        if (t == A64_F32) singles |= 1u << i;
+        int width = a64_aggregate(t) ? 8 : a64_type_size(g, t);
+        widths |= (uint64_t)(width == 1 ? 3 : width == 2 ? 2 : width == 4 ? 1 : 0) << (2 * i);
+        if (t & A64_U) unsigned_params |= 1u << i;
+    }
     if (a64_eat_ch(g, ';')) {
         if (fi < 0 && g->nfuncs < A64_MAX_FUNCS) {
             strncpy(g->funcs[g->nfuncs].name, name, 63);
             g->funcs[g->nfuncs].name[63] = 0;
             g->funcs[g->nfuncs].insn_idx = -1;
             g->funcs[g->nfuncs].type = declared;
+            g->funcs[g->nfuncs].fp_params = fp;
+            g->funcs[g->nfuncs].single_params = singles;
             g->funcs[g->nfuncs].arity = nparams;
+            g->funcs[g->nfuncs].variadic = is_variadic;
+            g->funcs[g->nfuncs].arg_widths = widths;
+            g->funcs[g->nfuncs].unsigned_params = unsigned_params;
             g->nfuncs++;
         }
         g->nlocals = 0; return;
@@ -4221,74 +4969,98 @@ static void a64_func(A64 *g) {
     }
     g->funcs[fi].insn_idx = g->len;
     g->funcs[fi].type = declared;
-    unsigned fp = 0;
-    int nf = 0;
-    for (int i = 0; i < nparams; i++) {
-        if (a64_is_f64(g->locals[i].type)) { fp |= 1u << i; nf++; }
-    }
-    if (nf && (nf > 8 || nparams - nf > A64_GPR_ARGS)) {
-        fprintf(stderr, "cx: arm64 double register limit: %s\n", name);
-        g->err = 1; return;
-    }
+    g->funcs[fi].single_params = singles;
     g->funcs[fi].fp_params = fp;
     g->funcs[fi].arity = nparams;
+    g->funcs[fi].variadic = is_variadic;
+    g->funcs[fi].arg_widths = widths;
+    g->funcs[fi].unsigned_params = unsigned_params;
     g->funcs[fi].p0 = nparams > 0 ? g->locals[0].type : 0;
     g->return_type = declared;
 
+    if (is_variadic && g->os_kind == 2 && nparams < A64_GPR_ARGS) {
+        int home = (A64_GPR_ARGS - nparams) * 8;
+        g->va.win_home = (home + 15) & ~15;
+        ei(g, 0xd10003ffu | ((uint32_t)g->va.win_home << 10)); /* below incoming sp */
+    }
     ei(g, 0xa9bf7bfdu); /* stp x29, x30, [sp, #-16]! */
     ei(g, 0x910003fdu); /* mov x29, sp */
     int sub_idx = g->len;
     ei(g, 0xd14003ffu); /* sub sp, sp, #hi12, lsl #12 (patched) */
     ei(g, 0xd10003ffu); /* sub sp, sp, #lo12 (patched) */
 
-    int i;
-    int nx = 0;
-    nf = 0;
-    for (i = 0; i < nparams; i++) {
+    int nx = 0, nf = 0, stack = 0;
+    int in_stack = 16 + g->va.win_home;
+    for (int i = 0; i < nparams; i++) {
         int off = g->locals[i].fp_off;
+        int shift = 3 - ((widths >> (2 * i)) & 3);
+        int reg = a64_arg_slot(g->os_kind, is_variadic, 0, (fp >> i) & 1u,
+                               1 << shift, &nx, &nf, &stack);
+        if (reg < 0) {
+            int sp_off = in_stack - 1 - reg;
+            int s = g->os_kind == 1 ? shift : 3;
+            ei(g, 0x394003a9u | ((uint32_t)s << 30) |
+                ((uint32_t)(sp_off >> s) << 10)); /* load stack scalar into x9 */
+            reg = 9;
+        } else if (reg >= 8) {
+            int single = (singles >> i) & 1u;
+            if (off >= -256) {
+                ei(g, (single ? 0xbc0003a0u : 0xfc0003a0u) |
+                    (((uint32_t)(off & 0x1ff)) << 12) | (uint32_t)(reg - 8));
+            } else {
+                a64_param_addr(g, 10, off);
+                ei(g, (single ? 0xbd000140u : 0xfd000140u) | (uint32_t)(reg - 8));
+            }
+            continue;
+        }
         if (a64_aggregate(g->locals[i].type)) {
             int sz = a64_type_size(g, g->locals[i].type);
-            if (nx < A64_GPR_ARGS) ei(g, 0xaa0003e9u | ((uint32_t)(nx++) << 16)); /* mov x9, x[nx] */
-            else {
-                int sp_off = 16 + (i - A64_GPR_ARGS) * 8;
-                ei(g, 0xf94003a9u | (((uint32_t)((sp_off / 8) & 0xfff)) << 10)); /* ldr x9, [x29, #sp_off] */
-            }
-            a64_emit_local_addr(g, i);
-            ei(g, 0xaa0003eau); /* mov x10, x0 */
+            if (reg != 9) ei(g, 0xaa0003e9u | ((uint32_t)reg << 16)); /* mov x9, xArg */
+            a64_param_addr(g, 10, off);
             a64_mov_imm(g, 11, sz);
             int head = g->len;
             ei(g, 0x3840152cu); /* ldrb w12, [x9], #1 */
             ei(g, 0x3800154cu); /* strb w12, [x10], #1 */
             ei(g, 0xf100056bu); /* subs x11, x11, #1 */
             ei(g, 0x54000001u | (((uint32_t)((head - g->len) & 0x7ffff)) << 5));
-        } else if (fp & (1u << i)) {
-            if (off >= -256) ei(g, 0xfc0003a0u | (((uint32_t)(off & 0x1ff)) << 12) | (uint32_t)nf++);
-            else { ei(g, 0x910003eau); a64_add_off_reg(g, 10, off); ei(g, 0xfd000140u | (uint32_t)nf++); }
-        } else if (nx < A64_GPR_ARGS) {
-            if (off >= -256) ei(g, 0xf80003a0u | (((uint32_t)(off & 0x1ff)) << 12) | (uint32_t)nx++);
-            else { ei(g, 0x910003eau); a64_add_off_reg(g, 10, off); ei(g, 0xf9000140u | (uint32_t)nx++); }
+        } else if (off >= -256) {
+            ei(g, 0xf80003a0u | (((uint32_t)(off & 0x1ff)) << 12) | (uint32_t)reg);
         } else {
-            int sp_off = 16 + (i - A64_GPR_ARGS) * 8;
-            ei(g, 0xf94003a9u | (((uint32_t)((sp_off / 8) & 0xfff)) << 10)); /* ldr x9, [x29, #sp_off] */
-            if (off >= -256) ei(g, 0xf80003a9u | (((uint32_t)(off & 0x1ff)) << 12)); /* stur x9, [x29, #off] */
-            else { ei(g, 0x910003eau); a64_add_off_reg(g, 10, off); ei(g, 0xf9000149u); }
+            a64_param_addr(g, 10, off);
+            ei(g, 0xf9000140u | (uint32_t)reg);
         }
     }
     if (is_variadic) {
-        for (int s = 0; s < 16; s++) a64_add_loc_type(g, "", 8);
-        int va_base = g->locals[g->nlocals - 1].fp_off;
-        g->cur_va_save_off = va_base;
-        for (int s = 0; s < 16; s++) {
-            int dst_off = va_base + s * 8;
+        g->va.stack = in_stack + stack;
+        if (g->os_kind == 0) {
+            g->va.gr_off = (nx - A64_GPR_ARGS) * 8;
+            g->va.vr_off = (nf - 8) * 16;
+            g->va.gr_top = 0;
+            g->va.vr_top = 0;
             if (nx < A64_GPR_ARGS) {
-                ei(g, 0xaa0003e0u | ((uint32_t)nx << 16)); /* mov x0, x{nx} */
-                a64_store_fp(g, dst_off);
-                nx++;
-            } else {
-                int sp_off = 16 + (nx - A64_GPR_ARGS) * 8;
-                ei(g, 0xf94003a0u | (((uint32_t)((sp_off / 8) & 0xfff)) << 10)); /* ldr x0, [x29, #sp_off] */
-                a64_store_fp(g, dst_off);
-                nx++;
+                int base = a64_va_alloc(g, A64_GPR_ARGS - nx);
+                g->va.gr_top = base - g->va.gr_off;
+                a64_param_addr(g, 10, base);
+                for (int r = nx; r < A64_GPR_ARGS; r++)
+                    ei(g, 0xf9000140u | ((uint32_t)(r - nx) << 10) | (uint32_t)r);
+            }
+            if (nf < 8) {
+                g->frame_low &= ~15;
+                int base = a64_va_alloc(g, (8 - nf) * 2);
+                g->va.vr_top = base - g->va.vr_off;
+                a64_param_addr(g, 10, base);
+                for (int r = nf; r < 8; r++)
+                    ei(g, 0x3d800140u | ((uint32_t)(r - nf) << 10) | (uint32_t)r);
+            }
+        } else if (g->os_kind == 1) {
+            g->va.stack = in_stack + ((stack + 7) & ~7);
+        } else if (nx < A64_GPR_ARGS) {
+            /* Home just below incoming SP so the register area runs
+             * directly into the caller's stacked arguments. */
+            g->va.stack = in_stack - (A64_GPR_ARGS - nx) * 8;
+            for (int r = nx; r < A64_GPR_ARGS; r++) {
+                int off = g->va.stack + (r - nx) * 8;
+                ei(g, 0xf90003a0u | ((uint32_t)(off / 8) << 10) | (uint32_t)r);
             }
         }
     }
@@ -4307,6 +5079,7 @@ static void a64_func(A64 *g) {
     ei(g, 0xd2800000u); /* mov x0, #0 */
     ei(g, 0x910003bfu); /* mov sp, x29 */
     ei(g, 0xa8c17bfdu); /* ldp x29, x30, [sp], #16 */
+    if (g->va.win_home) ei(g, 0x910003ffu | ((uint32_t)g->va.win_home << 10));
     ei(g, 0xd65f03c0u); /* ret */
 
     int max_bytes = -g->frame_low;
@@ -4343,7 +5116,7 @@ static const int g_a64_sfs_o[]   = {0, 4, 8, 16, 24, 32, 40};
 static const int g_a64_sfs_s[]   = {4, 4, 8, 8, 8, 8, 8};
 
 static const char *g_a64_rt_names[] = {
-    "strstr", "strncpy", "fwrite", "printf", "fprintf",
+    "strstr", "strncpy", "fwrite", "printf",
     "snprintf", "getenv", "cx_runv_timeout", "cx_sha256_hex"
 };
 
@@ -4352,7 +5125,6 @@ static const char *g_a64_rt_srcs[] = {
     "char *strncpy(char *d, const char *s, size_t n) {\n  size_t i = 0;\n  while (i < n && s[i]) { d[i] = s[i]; i++; }\n  while (i < n) { d[i] = 0; i++; }\n  return d;\n}\n",
     "size_t fwrite(const char *p, size_t sz, size_t nm, long long fd) {\n  size_t tot = sz * nm;\n  if (tot == 0) return 0;\n  long long r = write((int)fd, p, tot);\n  return (r > 0 && sz > 0) ? (size_t)(r / (long long)sz) : 0;\n}\n",
     "int printf(const char *fmt, long long a0, long long a1, long long a2, long long a3, long long a4, long long a5, long long a6, long long a7, long long a8, long long a9, long long a10, long long a11) {\n  char b[1024]; int has_f = 0; size_t fi = 0;\n  while (fmt[fi]) { if (fmt[fi] == '%') { fi++; while (fmt[fi] == '-' || fmt[fi] == '+' || fmt[fi] == ' ' || fmt[fi] == '0' || fmt[fi] == '.' || (fmt[fi] >= '0' && fmt[fi] <= '9') || fmt[fi] == 'l') fi++; if (fmt[fi] == 'f') { has_f = 1; break; } } if (fmt[fi]) fi++; }\n  if (!has_f) { int n = snprintf(b, 1024, fmt, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11); if (n > 0) write(1, b, (size_t)n); return n; }\n  long long args[12]; args[0] = a0; args[1] = a1; args[2] = a2; args[3] = a3; args[4] = a4; args[5] = a5; args[6] = a6; args[7] = a7; args[8] = a8; args[9] = a9; args[10] = a10; args[11] = a11;\n  int ai = 0; int o = 0; size_t i = 0;\n  while (fmt[i] && o < 1000) {\n    if (fmt[i] != '%') { b[o++] = fmt[i++]; continue; }\n    i++; if (fmt[i] == '%') { b[o++] = '%'; i++; continue; }\n    int prec = 6;\n    while (fmt[i] == '-' || fmt[i] == '+' || fmt[i] == ' ' || fmt[i] == '0' || (fmt[i] >= '0' && fmt[i] <= '9') || fmt[i] == 'l') i++;\n    if (fmt[i] == '.') { i++; prec = 0; while (fmt[i] >= '0' && fmt[i] <= '9') { prec = prec * 10 + (fmt[i] - '0'); i++; } }\n    if (fmt[i] == 'f') {\n      i++; double dv = *(double *)&args[ai++];\n      if (dv < 0.0) { b[o++] = '-'; dv = -dv; }\n      double scale = 1.0; int k; for (k = 0; k < prec; k++) scale = scale * 10.0;\n      long long sc = (long long)(dv * scale + 0.5);\n      long long ip = sc; for (k = 0; k < prec; k++) ip = ip / 10;\n      long long fp = sc; long long p10 = 1; for (k = 0; k < prec; k++) p10 = p10 * 10; fp = sc - ip * p10;\n      char tmp[32]; int tl = 0; if (ip == 0) tmp[tl++] = '0'; else { while (ip > 0) { tmp[tl++] = (char)('0' + (ip % 10)); ip = ip / 10; } }\n      while (tl > 0) b[o++] = tmp[--tl];\n      if (prec > 0) { b[o++] = '.'; for (k = prec - 1; k >= 0; k--) { tmp[k] = (char)('0' + (fp % 10)); fp = fp / 10; } for (k = 0; k < prec; k++) b[o++] = tmp[k]; }\n    } else { if (fmt[i]) i++; ai++; }\n  }\n  if (o > 0) write(1, b, (size_t)o);\n  return o;\n}\n",
-    "int fprintf(long long fd, const char *fmt, long long a0, long long a1, long long a2, long long a3, long long a4, long long a5, long long a6, long long a7, long long a8, long long a9, long long a10, long long a11) {\n  char b[1024]; int rfd = (fd >= 100) ? (int)(fd - 100) : (int)fd;\n  int has_f = 0; size_t fi = 0;\n  while (fmt[fi]) { if (fmt[fi] == '%') { fi++; while (fmt[fi] == '-' || fmt[fi] == '+' || fmt[fi] == ' ' || fmt[fi] == '0' || fmt[fi] == '.' || (fmt[fi] >= '0' && fmt[fi] <= '9') || fmt[fi] == 'l') fi++; if (fmt[fi] == 'f') { has_f = 1; break; } } if (fmt[fi]) fi++; }\n  if (!has_f) { int n = snprintf(b, 1024, fmt, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11); if (n > 0) __cx_fprintf_write(rfd, b, (size_t)n); return n; }\n  long long args[12]; args[0] = a0; args[1] = a1; args[2] = a2; args[3] = a3; args[4] = a4; args[5] = a5; args[6] = a6; args[7] = a7; args[8] = a8; args[9] = a9; args[10] = a10; args[11] = a11;\n  int ai = 0; int o = 0; size_t i = 0;\n  while (fmt[i] && o < 1000) {\n    if (fmt[i] != '%') { b[o++] = fmt[i++]; continue; }\n    i++; if (fmt[i] == '%') { b[o++] = '%'; i++; continue; }\n    int prec = 6;\n    while (fmt[i] == '-' || fmt[i] == '+' || fmt[i] == ' ' || fmt[i] == '0' || (fmt[i] >= '0' && fmt[i] <= '9') || fmt[i] == 'l') i++;\n    if (fmt[i] == '.') { i++; prec = 0; while (fmt[i] >= '0' && fmt[i] <= '9') { prec = prec * 10 + (fmt[i] - '0'); i++; } }\n    char sp = fmt[i]; if (!sp) break; i++;\n    if (sp == 'f') {\n      double dv = *(double *)&args[ai++];\n      if (dv < 0.0) { b[o++] = '-'; dv = -dv; }\n      double scale = 1.0; int k; for (k = 0; k < prec; k++) scale = scale * 10.0;\n      long long sc = (long long)(dv * scale + 0.5);\n      long long ip = sc; for (k = 0; k < prec; k++) ip = ip / 10;\n      long long p10 = 1; for (k = 0; k < prec; k++) p10 = p10 * 10; long long fp = sc - ip * p10;\n      char tmp[32]; int tl = 0; if (ip == 0) tmp[tl++] = '0'; else { while (ip > 0) { tmp[tl++] = (char)('0' + (ip % 10)); ip = ip / 10; } }\n      while (tl > 0) b[o++] = tmp[--tl];\n      if (prec > 0) { b[o++] = '.'; for (k = prec - 1; k >= 0; k--) { tmp[k] = (char)('0' + (fp % 10)); fp = fp / 10; } for (k = 0; k < prec; k++) b[o++] = tmp[k]; }\n    } else if (sp == 'd') {\n      long long v = args[ai++]; if (v < 0) { b[o++] = '-'; v = -v; }\n      char tmp[32]; int tl = 0; if (v == 0) tmp[tl++] = '0'; else { while (v > 0) { tmp[tl++] = (char)('0' + (v % 10)); v = v / 10; } }\n      while (tl > 0) b[o++] = tmp[--tl];\n    } else if (sp == 'c') {\n      b[o++] = (char)args[ai++];\n    } else if (sp == 's') {\n      const char *s = (const char *)args[ai++]; if (!s) s = \"(null)\";\n      while (*s && o < 1000) b[o++] = *s++;\n    } else { ai++; }\n  }\n  if (o > 0) __cx_fprintf_write(rfd, b, (size_t)o);\n  return o;\n}\n",
     "int snprintf(char *dst, size_t cap, const char *fmt, long long a0, long long a1, long long a2, long long a3, long long a4, long long a5, long long a6, long long a7, long long a8, long long a9, long long a10, long long a11) {\n  long long args[12]; args[0] = a0; args[1] = a1; args[2] = a2; args[3] = a3; args[4] = a4; args[5] = a5; args[6] = a6; args[7] = a7; args[8] = a8; args[9] = a9; args[10] = a10; args[11] = a11;\n  int ai = 0; size_t o = 0; size_t i = 0;\n  while (fmt[i]) {\n    if (fmt[i] != '%') { if (o + 1 < cap) dst[o] = fmt[i]; o++; i++; continue; }\n    i++;\n    if (fmt[i] == '%') { if (o + 1 < cap) dst[o] = '%'; o++; i++; continue; }\n    while (fmt[i] == 'l' || fmt[i] == 'z' || fmt[i] == '.' || fmt[i] == '-' || fmt[i] == '0' || (fmt[i] >= '1' && fmt[i] <= '9')) i++;\n    char sp = fmt[i]; if (!sp) break; i++;\n    long long v = (ai < 12) ? args[ai] : 0; ai++;\n    if (sp == 's') {\n      const char *s = v ? (const char *)v : \"(null)\";\n      size_t k = 0; while (s[k]) { if (o + 1 < cap) dst[o] = s[k]; o++; k++; }\n    } else if (sp == 'c') {\n      if (o + 1 < cap) dst[o] = (char)v; o++;\n    } else if (sp == 'd' || sp == 'u' || sp == 'x') {\n      char t[32]; int tn = 0; unsigned long long uv = (unsigned long long)v;\n      if (sp == 'd' && v < 0) { if (o + 1 < cap) dst[o] = '-'; o++; uv = (unsigned long long)(-v); }\n      unsigned long long base = (sp == 'x') ? 16 : 10;\n      if (uv == 0) t[tn++] = '0';\n      while (uv > 0 && tn < 30) { unsigned long long d = uv % base; t[tn++] = (char)(d < 10 ? ('0' + d) : ('a' + d - 10)); uv /= base; }\n      while (tn > 0) { tn--; if (o + 1 < cap) dst[o] = t[tn]; o++; }\n    }\n  }\n  if (cap > 0) dst[(o < cap) ? o : (cap - 1)] = 0;\n  return (int)o;\n}\n",
     "char *getenv(const char *name) {\n  if (!name || !name[0]) return 0;\n  char **ep = (char **)environ;\n  if (!ep) return 0;\n  size_t n = 0; while (name[n]) n++;\n  int i;\n  for (i = 0; ep[i]; i++) {\n    char *e = ep[i];\n    size_t j = 0;\n    while (j < n && e[j] == name[j]) j++;\n    if (j == n && e[n] == '=') return e + n + 1;\n  }\n  return 0;\n}\n",
     "int cx_runv_timeout(char **av, int to, char **out, size_t *outn) {\n  if (out) *out = 0;\n  if (outn) *outn = 0;\n  if (!av || !av[0]) return -1;\n  int pfd[2];\n  if (pipe(pfd) < 0) return -1;\n  int pid = fork();\n  if (pid == 0) {\n    close(pfd[0]);\n    dup2(pfd[1], 1); dup2(pfd[1], 2);\n    close(pfd[1]);\n    int has_slash = 0; int k = 0;\n    while (av[0][k]) { if (av[0][k] == '/') has_slash = 1; k++; }\n    if (has_slash) {\n      execve(av[0], av, (char **)environ);\n    } else {\n      const char *path = getenv(\"PATH\");\n      if (!path || !path[0]) path = \"/usr/bin:/bin\";\n      char cand[512];\n      const char *p = path;\n      while (*p) {\n        int dl = 0;\n        while (p[dl] && p[dl] != ':') dl++;\n        if (dl > 0 && dl + k + 2 < 512) {\n          int j;\n          for (j = 0; j < dl; j++) cand[j] = p[j];\n          cand[dl] = '/';\n          for (j = 0; j < k; j++) cand[dl + 1 + j] = av[0][j];\n          cand[dl + 1 + k] = 0;\n          execve(cand, av, (char **)environ);\n        }\n        p += dl;\n        if (*p == ':') p++;\n      }\n    }\n    _exit(127);\n  }\n  close(pfd[1]);\n  if (pid < 0) { close(pfd[0]); return -1; }\n  size_t cap = 65536; size_t len = 0;\n  char *buf = (char *)malloc(cap);\n  if (buf) {\n    for (;;) {\n      if (len + 4096 >= cap) {\n        size_t ncap = cap * 2;\n        char *nb = (char *)realloc(buf, ncap);\n        if (!nb) break;\n        buf = nb; cap = ncap;\n      }\n      long r = read(pfd[0], buf + len, cap - len - 1);\n      if (r <= 0) break;\n      len += (size_t)r;\n    }\n    buf[len] = 0;\n  }\n  close(pfd[0]);\n  int st = 0;\n  waitpid(pid, &st, 0);\n  if (out) *out = buf; else if (buf) free(buf);\n  if (outn) *outn = len;\n  return (st >> 8) & 255;\n}\n",
@@ -4360,6 +5132,7 @@ static const char *g_a64_rt_srcs[] = {
 };
 
 static const char *g_a64_w_cnames[] = {
+    "_spawnv",
     "LoadLibraryA", "GetProcAddress", "getpid",
     "GetProcessHeap", "HeapAlloc", "HeapReAlloc", "HeapFree",
     "FindFirstFileA", "FindNextFileA", "FindClose",
@@ -4370,10 +5143,13 @@ static const char *g_a64_w_cnames[] = {
     "rmdir", "mkdir", "__rename", "rename",
     "chmod", "chdir", "getcwd", "_fullpath", "access",
     "_ux_errno", "getenv", "exit", "qsort",
-    "_configure_narrow_argv", "__p___argc", "__p___argv", "isatty"
+    "_configure_narrow_argv", "__p___argc", "__p___argv", "isatty", "MoveFileExA"
+    , "__cx_win_spawn_suspend", "GetFileAttributesA", "GetModuleFileNameA",
+    "CreateJobObjectA", "AssignProcessToJobObject", "TerminateJobObject", "ResumeThread"
 };
 
 static const char *g_a64_w_dnames[] = {
+    "_spawnv",
     "LoadLibraryA", "GetProcAddress", "GetCurrentProcessId",
     "GetProcessHeap", "HeapAlloc", "HeapReAlloc", "HeapFree",
     "FindFirstFileA", "FindNextFileA", "FindClose",
@@ -4384,10 +5160,13 @@ static const char *g_a64_w_dnames[] = {
     "_rmdir", "_mkdir", "rename", "rename",
     "_chmod", "_chdir", "_getcwd", "_fullpath", "_access",
     "_errno", "getenv", "exit", "qsort",
-    "_configure_narrow_argv", "__p___argc", "__p___argv", "_isatty"
+    "_configure_narrow_argv", "__p___argc", "__p___argv", "_isatty", "MoveFileExA"
+    , "CreateProcessA", "GetFileAttributesA", "GetModuleFileNameA",
+    "CreateJobObjectA", "AssignProcessToJobObject", "TerminateJobObject", "ResumeThread"
 };
 
 static const int g_a64_w_is_k32[] = {
+    0,
     1, 1, 1,
     1, 1, 1, 1,
     1, 1, 1,
@@ -4398,10 +5177,11 @@ static const int g_a64_w_is_k32[] = {
     0, 0, 0, 0,
     0, 0, 0, 0, 0,
     0, 0, 0, 0,
-    0, 0, 0, 0
+    0, 0, 0, 0, 1
+    , 1, 1, 1, 1, 1, 1, 1
 };
 
-int cx_compile_arm64(const char *src, unsigned char *out_code, size_t cap, size_t *out_len, int os_kind) {
+int cx_compile_arm64(const char *src, unsigned char *out_code, size_t cap, size_t *out_len, int os_kind, int check_only) {
     if (cap < 8) { *out_len = 8; return -2; }
     size_t a64_sz = sizeof(A64); if (a64_sz < 16777216) a64_sz = 16777216;
     A64 *g = (A64 *)calloc(1, a64_sz);
@@ -4440,6 +5220,22 @@ int cx_compile_arm64(const char *src, unsigned char *out_code, size_t cap, size_
             a64_cpy(g->structs[sid].fname, "d_name", 32);
             g->structs[sid].foff[0] = 19;
             g->structs[sid].ftype[0] = (uint64_t)(1 | A64_U | ((uint64_t)256 << 20));
+        }
+        /* POSIX pollfd: int fd, short events, short revents. */
+        if (os_kind != 2 && g->nstructs < A64_MAX_STRUCTS) {
+            int sid = g->nstructs++;
+            a64_cpy(g->structs[sid].tag, "pollfd", 64);
+            g->structs[sid].align = 4;
+            g->structs[sid].byte_size = 8;
+            g->structs[sid].nfields = 3;
+            a64_cpy(g->structs[sid].fname, "fd", 32);
+            a64_cpy(g->structs[sid].fname + 32, "events", 32);
+            a64_cpy(g->structs[sid].fname + 64, "revents", 32);
+            g->structs[sid].foff[1] = 4;
+            g->structs[sid].foff[2] = 6;
+            g->structs[sid].ftype[0] = 4;
+            g->structs[sid].ftype[1] = 2;
+            g->structs[sid].ftype[2] = 2;
         }
         /* Pre-register struct stat layout from facts/posix_abi.tsv */
         if (g->nstructs < A64_MAX_STRUCTS) {
@@ -4501,7 +5297,7 @@ int cx_compile_arm64(const char *src, unsigned char *out_code, size_t cap, size_
         }
     }
     /* _start: bl main; exit syscall per os_kind (0=lnx svc0-x8, 1=osx svc80-x16, 2=win ucrtbase argv+exit) */
-    int main_bl;
+    int main_bl, crt_exit_fix = -1;
     if (os_kind == 2) {
         ei(g, 0xd2800020u); /* mov x0, #1 (_crt_argv_unexpanded_arguments) */
         if (g->nfixups < A64_MAX_FIXUPS) { g->fixups[g->nfixups].insn_idx = g->len; a64_cpy(g->fixups[g->nfixups].target, "_configure_narrow_argv", 64); g->fixups[g->nfixups].is_adr = 0; g->nfixups++; }
@@ -4515,6 +5311,7 @@ int cx_compile_arm64(const char *src, unsigned char *out_code, size_t cap, size_
         ei(g, 0xaa1303e0u); /* mov x0, x19 */
         main_bl = g->len;
         ei(g, 0x94000000u); /* bl main */
+        crt_exit_fix = g->nfixups;
         if (g->nfixups < A64_MAX_FIXUPS) { g->fixups[g->nfixups].insn_idx = g->len; a64_cpy(g->fixups[g->nfixups].target, "exit", 64); g->fixups[g->nfixups].is_adr = 0; g->nfixups++; }
         ei(g, 0x94000000u); /* bl exit */
     } else {
@@ -4535,67 +5332,31 @@ int cx_compile_arm64(const char *src, unsigned char *out_code, size_t cap, size_
         a64_func(g);
     }
     int main_idx = -1;
-    if (!g->err && (g->life.nctors > 0 || g->life.ndtors > 0 || g->life.nfninits > 0)) {
+    if (!check_only && !g->err && g->life.ndtors) {
+        if (g->nfuncs >= A64_MAX_FUNCS || a64_find_func(g, "__cx_arm_dtors") >= 0) g->err = 1;
+        else {
+            int fini = g->nfuncs++;
+            a64_cpy(g->funcs[fini].name, "__cx_arm_dtors", 64);
+            g->funcs[fini].insn_idx = g->len;
+            g->funcs[fini].type = A64_VOID;
+            ei(g, 0xa9bf7bfdu); /* stp x29, x30, [sp, #-16]! */
+            a64_life_emit(g, &g->life.dtors_name[0][0], g->life.dtors_prio, g->life.ndtors, 1);
+            ei(g, 0xa8c17bfdu); /* ldp x29, x30, [sp], #16 */
+            ei(g, 0xd65f03c0u); /* ret */
+        }
+    }
+    if (!check_only && !g->err && (g->life.nctors > 0 || g->life.ndtors > 0)) {
         int tramp = g->len;
         ei(g, 0xa9bf7bfdu); /* stp x29, x30, [sp, #-16]! */
         ei(g, 0xa9bf53f3u); /* stp x19, x20, [sp, #-16]! */
         ei(g, 0xaa0003f3u); /* mov x19, x0 */
         ei(g, 0xaa0103f4u); /* mov x20, x1 */
-        for (int fi = 0; fi < g->life.nfninits; fi++) {
-            if (g->nfixups < A64_MAX_FIXUPS) {
-                g->fixups[g->nfixups].insn_idx = g->len;
-                a64_cpy(g->fixups[g->nfixups].target, g->life.fninit_fn[fi], 64);
-                g->fixups[g->nfixups].is_adr = 1;
-                g->nfixups++;
-            }
-            ei(g, 0x10000000u); /* adr x0, fn */
-            a64_emit_symbol_addr(g, 10, g->life.fninit_g[fi]);
-            ei(g, 0xf9000140u); /* str x0, [x10] */
-        }
-        for (int a = 0; a < g->life.nctors; a++) {
-            for (int b = a + 1; b < g->life.nctors; b++) {
-                if (g->life.ctors_prio[b] < g->life.ctors_prio[a]) {
-                    int tp = g->life.ctors_prio[a]; g->life.ctors_prio[a] = g->life.ctors_prio[b]; g->life.ctors_prio[b] = tp;
-                    char tn[64]; a64_cpy(tn, g->life.ctors_name[a], 64); a64_cpy(g->life.ctors_name[a], g->life.ctors_name[b], 64); a64_cpy(g->life.ctors_name[b], tn, 64);
-                }
-            }
-        }
-        for (int ci = 0; ci < g->life.nctors; ci++) {
-            if (g->nfixups < A64_MAX_FIXUPS) {
-                g->fixups[g->nfixups].insn_idx = g->len;
-                a64_cpy(g->fixups[g->nfixups].target, g->life.ctors_name[ci], 64);
-                g->fixups[g->nfixups].is_adr = 0;
-                g->nfixups++;
-            }
-            ei(g, 0x94000000u); /* bl ctor */
-        }
+        a64_life_emit(g, &g->life.ctors_name[0][0], g->life.ctors_prio, g->life.nctors, 0);
         ei(g, 0xaa1303e0u); /* mov x0, x19 */
         ei(g, 0xaa1403e1u); /* mov x1, x20 */
-        if (g->nfixups < A64_MAX_FIXUPS) {
-            g->fixups[g->nfixups].insn_idx = g->len;
-            a64_cpy(g->fixups[g->nfixups].target, "main", 64);
-            g->fixups[g->nfixups].is_adr = 0;
-            g->nfixups++;
-        }
-        ei(g, 0x94000000u); /* bl main */
+        a64_life_call(g, "main");
         ei(g, 0xaa0003f3u); /* mov x19, x0 */
-        for (int a = 0; a < g->life.ndtors; a++) {
-            for (int b = a + 1; b < g->life.ndtors; b++) {
-                if (g->life.dtors_prio[b] > g->life.dtors_prio[a]) {
-                    int tp = g->life.dtors_prio[a]; g->life.dtors_prio[a] = g->life.dtors_prio[b]; g->life.dtors_prio[b] = tp;
-                    char tn[64]; a64_cpy(tn, g->life.dtors_name[a], 64); a64_cpy(g->life.dtors_name[a], g->life.dtors_name[b], 64); a64_cpy(g->life.dtors_name[b], tn, 64);
-                }
-            }
-        }
-        for (int di = 0; di < g->life.ndtors; di++) {
-            if (g->nfixups < A64_MAX_FIXUPS) {
-                g->fixups[g->nfixups].insn_idx = g->len;
-                a64_cpy(g->fixups[g->nfixups].target, g->life.dtors_name[di], 64);
-                g->fixups[g->nfixups].is_adr = 0;
-                g->nfixups++;
-            }
-            ei(g, 0x94000000u); /* bl dtor */
-        }
+        if (g->life.ndtors) a64_life_call(g, "__cx_arm_dtors");
         ei(g, 0xaa1303e0u); /* mov x0, x19 */
         ei(g, 0xa8c153f3u); /* ldp x19, x20, [sp], #16 */
         ei(g, 0xa8c17bfdu); /* ldp x29, x30, [sp], #16 */
@@ -4617,6 +5378,7 @@ int cx_compile_arm64(const char *src, unsigned char *out_code, size_t cap, size_
         fprintf(stderr, "cx: arm64 reject at merged:%d near '%s'\n", line, snip);
         return -1;
     }
+    if (check_only) { *out_len = 0; free(g); return 0; }
 
     int i, j;
     for (int part = 0; part < 3; part++) {
@@ -4634,40 +5396,54 @@ int cx_compile_arm64(const char *src, unsigned char *out_code, size_t cap, size_
             return -1;
         }
     }
+    /* Initializer function references participate in normal runtime discovery. */
+    int init_count = g->ninits, init_entry = -1, init_branch = -1;
+    if (init_count) {
+        init_entry = g->len;
+        a64_apply_inits(g, 0);
+        if (g->err) return -1;
+        init_branch = g->len;
+        ei(g, 0x14000000u);
+    }
     /* Shared std/libc on-demand inclusion by undefined called symbols in g->fixups (U3) */
     {
         int need_sp = 0, need_fc = 0, need_sc = 0, need_sn = 0, need_st = 0, need_se = 0;
         int need_puts = 0, need_putchar = 0, need_perror = 0;
         int need_fmt = 0, need_print = 0, need_decimal = 0, need_atof = 0;
+        int need_vsn = 0, need_fprintf = 0;
         int need_signal = 0;
-        int need_exit = 0;
         int need_env_edit = 0, need_execv = 0, need_wait_macros = 0;
         for (j = 0; j < g->nfixups; j++) {
             const char *t = g->fixups[j].target;
             if (a64_eq(t, "strpbrk")) need_sp = 1;
-            else if (a64_eq(t, "puts")) { need_puts = 1; if (g->os_kind != 2) need_fc = 1; }
+            else if (a64_eq(t, "puts")) { need_puts = 1; need_fc = 1; }
             else if (a64_eq(t, "putchar")) { need_putchar = 1; need_fc = 1; }
             else if (g->os_kind == 0 && a64_eq(t, "perror")) need_perror = 1;
             else if (g->os_kind != 2 && a64_eq(t, "signal")) need_signal = 1;
-            else if (g->os_kind != 2 && a64_eq(t, "exit")) need_exit = 1;
             else if (g->os_kind != 2 && (a64_eq(t, "setenv") || a64_eq(t, "unsetenv"))) need_env_edit = 1;
             else if (g->os_kind != 2 && a64_eq(t, "execv")) need_execv = 1;
             else if (g->os_kind != 2 && (a64_eq(t, "WIFEXITED") || a64_eq(t, "WEXITSTATUS"))) need_wait_macros = 1;
             else if (a64_eq(t, "fopen") || a64_eq(t, "fclose") || a64_eq(t, "fgets") ||
-                     a64_eq(t, "fdopen") || (g->os_kind != 2 && a64_eq(t, "fflush")) ||
+                     a64_eq(t, "fdopen") || a64_eq(t, "fflush") ||
                      a64_eq(t, "fgetc") || a64_eq(t, "getchar") || a64_eq(t, "ungetc") ||
                      a64_eq(t, "feof") || a64_eq(t, "clearerr") || a64_eq(t, "rewind") ||
                      a64_eq(t, "fseek") || a64_eq(t, "ftell") || a64_eq(t, "ferror") ||
                      a64_eq(t, "fputc") || a64_eq(t, "fputs") || a64_eq(t, "fread") ||
                      a64_eq(t, "fwrite") || a64_eq(t, "remove")) need_fc = 1;
-            else if (g->os_kind != 2 && a64_eq(t, "fprintf")) { need_fc = 1; need_sn = 1; }
+            else if (a64_eq(t, "fprintf") && a64_find_func(g, t) < 0) {
+                need_fc = 1; need_fprintf = 1;
+                if (a64_find_func(g, "vsnprintf") < 0) { need_fmt = 1; need_vsn = 1; }
+            }
             else if (a64_eq(t, "sscanf")) need_sc = 1;
-            else if (a64_eq(t, "snprintf") || a64_eq(t, "printf") || a64_eq(t, "fprintf")) need_sn = 1;
+            else if (a64_eq(t, "snprintf") || a64_eq(t, "printf")) need_sn = 1;
             else if (a64_eq(t, "strtol") || a64_eq(t, "strtoul")) need_st = 1;
             else if (a64_eq(t, "__cx_snprintf_slots")) need_fmt = 1;
+            else if (a64_eq(t, "vsnprintf") && a64_find_func(g, t) < 0) {
+                need_fmt = 1; need_vsn = 1;
+            }
             else if (a64_eq(t, "__cx_arm_fprintf_slots")) {
                 need_fmt = 1; need_print = 1;
-                if (g->os_kind != 2) need_fc = 1;
+                need_fc = 1;
             }
             else if (a64_eq(t, "strtod")) need_decimal = 1;
             else if (a64_eq(t, "atof")) { need_atof = 1; need_decimal = 1; }
@@ -4710,10 +5486,72 @@ int cx_compile_arm64(const char *src, unsigned char *out_code, size_t cap, size_
             g->p = cx_libc_src_snprintf_f64();
             while (!g->err) { a64_skip(g); if (!*g->p) break; a64_func(g); }
         }
+        if (need_vsn && !g->err) {
+            /* The common formatter reads reversed slots. Walk only the
+             * argument-consuming parts of its grammar to marshal va_list. */
+            g->p = "static int vsnprintf(char *dst, size_t cap, const char *fmt, va_list ap) {\n"
+                   "  long local[24]; long *args = local;\n"
+                   "  size_t room = 0; const char *p = fmt;\n"
+                   "  for (; *p; p++) if (*p == '%' || *p == '*') room++;\n"
+                   "  if (room > 2147483647L) return -1;\n"
+                   "  if (room > 24) { args = malloc(room * 8); if (!args) return -1; }\n"
+                   "  int used = 0; int invalid = 0;\n"
+                   "  for (p = fmt; *p;) {\n"
+                   "    if (*p++ != '%') continue;\n"
+                   "    if (*p == '%') { p++; continue; }\n"
+                   "    while (*p && strchr(\"+ #-0\", *p)) p++;\n"
+                   "    if (*p == '*') { args[room - 1 - used++] = va_arg(ap, int); p++; }\n"
+                   "    else while (*p >= '0' && *p <= '9') p++;\n"
+                   "    if (*p == '.') {\n"
+                   "      p++;\n"
+                   "      if (*p == '*') { args[room - 1 - used++] = va_arg(ap, int); p++; }\n"
+                   "      else while (*p >= '0' && *p <= '9') p++;\n"
+                   "    }\n"
+                   "    int len = 0;\n"
+                   "    if (*p == 'h') { p++; len = 1; if (*p == 'h') { p++; len = 2; } }\n"
+                   "    else if (*p && strchr(\"lzjt\", *p)) { len = 3; if (*p == 'l' && p[1] == 'l') p++; p++; }\n"
+                   "    if (*p == 'L') { invalid = 1; break; }\n"
+                   "    char c = *p; if (!c) break; p++;\n"
+                   "    long v;\n"
+                   "    if (strchr(\"fFeEgG\", c)) { double d = va_arg(ap, double); memcpy(&v, &d, 8); }\n"
+                   "    else if (c == 'p' || (c == 's' && !len)) v = (long)va_arg(ap, void *);\n"
+                   "    else if (strchr(\"di\", c)) {\n"
+                   "      if (len == 3) v = va_arg(ap, long);\n"
+                   "      else { v = va_arg(ap, int); if (len == 1) v = (short)v; if (len == 2) v = (signed char)v; }\n"
+                   "    } else if (strchr(\"uoxX\", c)) {\n"
+                   "      if (len == 3) v = va_arg(ap, unsigned long); else v = va_arg(ap, unsigned int);\n"
+                   "    } else if (c == 'c' && !len) v = va_arg(ap, int);\n"
+                   "    else { invalid = 1; break; }\n"
+                   "    args[room - 1 - used++] = v;\n"
+                   "  }\n"
+                   "  int rc = invalid ? -1 : __cx_snprintf_slots(dst, cap, fmt, args + room - used, used, 0);\n"
+                   "  if (args != local) free(args);\n"
+                   "  return rc;\n"
+                   "}\n";
+            a64_func(g);
+        }
+        if (need_fprintf && !g->err) {
+            /* Address-taken fprintf must consume the target's real ellipsis ABI. */
+            g->p = "static int fprintf(FILE *stream, const char *fmt, ...) {\n"
+                   "  char local[1024]; va_list ap; va_start(ap, fmt);\n"
+                   "  int size = vsnprintf(local, sizeof(local), fmt, ap);\n"
+                   "  va_end(ap);\n"
+                   "  if (size <= 0) return size;\n"
+                   "  int fd = (long)stream >= 100 ? (int)((long)stream - 100) : (int)(long)stream;\n"
+                   "  if (size < (int)sizeof(local)) return __cx_stream_write(fd, local, (size_t)size) == size ? size : -1;\n"
+                   "  char *full = malloc((size_t)size + 1);\n"
+                   "  if (!full) { errno = ENOMEM; return -1; }\n"
+                   "  va_start(ap, fmt);\n"
+                   "  int done = vsnprintf(full, (size_t)size + 1, fmt, ap);\n"
+                   "  va_end(ap);\n"
+                   "  long written = done == size ? __cx_stream_write(fd, full, (size_t)size) : -1;\n"
+                   "  free(full);\n"
+                   "  return written == size ? size : -1;\n"
+                   "}\n";
+            a64_func(g);
+        }
         if (need_print && !g->err) {
-            g->p = g->os_kind != 2
-                ? "static long __cx_fprintf_write(int fd, const void *p, size_t n) { return __cx_stream_write(fd, p, n); }\n"
-                : "static long __cx_fprintf_write(int fd, const void *p, size_t n) { return write(fd, p, n); }\n";
+            g->p = "static long __cx_fprintf_write(int fd, const void *p, size_t n) { return __cx_stream_write(fd, p, n); }\n";
             a64_func(g);
             g->p = "static int __cx_arm_fprintf_slots(long fp, const char *fmt, const long *args, int argc, unsigned wide) {\n"
                    "  char local[1024]; int fd = fp >= 100 ? (int)(fp - 100) : (int)fp;\n"
@@ -4731,11 +5569,8 @@ int cx_compile_arm64(const char *src, unsigned char *out_code, size_t cap, size_
         }
         if (need_signal && a64_find_func(g, "signal") < 0) a64_emit_signal(g);
         if (need_puts && a64_find_func(g, "puts") < 0) {
-            g->p = g->os_kind == 2
-                ? "static int puts(const char *s) { long n = strlen(s);"
-                  " return write(1, s, n) == n && write(1, \"\\n\", 1) == 1 ? 0 : -1; }\n"
-                : "static int puts(const char *s) { long n = strlen(s);"
-                  " return __cx_stream_write(1, s, n) == n && __cx_stream_write(1, \"\\n\", 1) == 1 ? 0 : -1; }\n";
+            g->p = "static int puts(const char *s) { long n = strlen(s);"
+                   " return __cx_stream_write(1, s, n) == n && __cx_stream_write(1, \"\\n\", 1) == 1 ? 0 : -1; }\n";
             a64_func(g);
         }
         if (need_putchar && a64_find_func(g, "putchar") < 0) {
@@ -4758,15 +5593,9 @@ int cx_compile_arm64(const char *src, unsigned char *out_code, size_t cap, size_
             int exists = 0;
             for (j = 0; j < g->nfuncs; j++) if (a64_eq(g->funcs[j].name, "__cx_f_enc")) { exists = 1; break; }
             if (!exists) {
-                g->p = g->os_kind == 2 ? cx_libc_src_file_core() : cx_libc_src_file_core_arm_streams();
+                g->p = cx_libc_src_file_core_arm_streams();
                 while (!g->err) { a64_skip(g); if (!*g->p) break; a64_func(g); }
             }
-        }
-        if (need_exit && a64_find_func(g, "exit") < 0) {
-            g->p = a64_find_func(g, "__cx_stream_flush") >= 0
-                ? "static void exit(int status) { fflush(0); _exit(status); }\n"
-                : "static void exit(int status) { _exit(status); }\n";
-            a64_func(g);
         }
         if (need_sc) {
             int exists = 0;
@@ -4945,18 +5774,31 @@ int cx_compile_arm64(const char *src, unsigned char *out_code, size_t cap, size_
                 if (!exists) {
                     static const char *unix_qsort_src =
                         "void qsort(void *base, size_t n, size_t sz, int (*cmp)(const void *, const void *)) {\n"
+                        "  if (!base || n < 2 || sz == 0 || !cmp) return;\n"
                         "  unsigned char *a = (unsigned char *)base;\n"
-                        "  size_t i;\n"
-                        "  for (i = 1; i < n; i++) {\n"
-                        "    size_t j = i;\n"
-                        "    while (j > 0 && cmp(a + (j - 1) * sz, a + j * sz) > 0) {\n"
+                        "  size_t start = n / 2;\n"
+                        "  size_t end = n;\n"
+                        "  while (end > 1) {\n"
+                        "    if (start > 0) {\n"
+                        "      start--;\n"
+                        "    } else {\n"
+                        "      end--;\n"
+                        "      unsigned char *p0 = a; unsigned char *pe = a + end * sz;\n"
                         "      size_t k;\n"
-                        "      for (k = 0; k < sz; k++) {\n"
-                        "        unsigned char t = a[(j - 1) * sz + k];\n"
-                        "        a[(j - 1) * sz + k] = a[j * sz + k];\n"
-                        "        a[j * sz + k] = t;\n"
+                        "      for (k = 0; k < sz; k++) { unsigned char t = p0[k]; p0[k] = pe[k]; pe[k] = t; }\n"
+                        "    }\n"
+                        "    size_t root = start;\n"
+                        "    while (root * 2 + 1 < end) {\n"
+                        "      size_t child = root * 2 + 1;\n"
+                        "      if (child + 1 < end && (int)cmp(a + child * sz, a + (child + 1) * sz) < 0) child++;\n"
+                        "      if ((int)cmp(a + root * sz, a + child * sz) < 0) {\n"
+                        "        unsigned char *pr = a + root * sz; unsigned char *pc = a + child * sz;\n"
+                        "        size_t k;\n"
+                        "        for (k = 0; k < sz; k++) { unsigned char t = pr[k]; pr[k] = pc[k]; pc[k] = t; }\n"
+                        "        root = child;\n"
+                        "      } else {\n"
+                        "        break;\n"
                         "      }\n"
-                        "      j--;\n"
                         "    }\n"
                         "  }\n"
                         "}\n";
@@ -5051,40 +5893,6 @@ int cx_compile_arm64(const char *src, unsigned char *out_code, size_t cap, size_
                 "  if (outn) *outn = len;\n"
                 "  return rc;\n"
                 "}\n";
-            if (a64_eq(g_a64_rt_names[i], "fprintf") && a64_find_func(g, "__cx_fprintf_write") < 0) {
-                if (os_kind != 2) {
-                    g->p = "static char __cx_a64_obuf[4096];\n"
-                           "static size_t __cx_a64_olen;\n"
-                           "static void __cx_a64_oflush(void) {\n"
-                           "  if (__cx_a64_olen) { write(1, __cx_a64_obuf, __cx_a64_olen); __cx_a64_olen = 0; }\n"
-                           "}\n";
-                    while (!g->err) { a64_skip(g); if (!*g->p) break; a64_func(g); }
-                    g->p = a64_find_func(g, "__cx_stream_write") >= 0
-                        ? "static long __cx_fprintf_write(int fd, const void *p, size_t n) {\n"
-                          "  if (fd != 1) return __cx_stream_write(fd, p, n);\n"
-                          "  const char *s = (const char *)p; size_t k = 0;\n"
-                          "  while (k < n) { if (__cx_a64_olen == 4096) __cx_a64_oflush(); __cx_a64_obuf[__cx_a64_olen++] = s[k++]; }\n"
-                          "  return (long)n;\n"
-                          "}\n"
-                        : "static long __cx_fprintf_write(int fd, const void *p, size_t n) {\n"
-                          "  if (fd != 1) return write(fd, p, n);\n"
-                          "  const char *s = (const char *)p; size_t k = 0;\n"
-                          "  while (k < n) { if (__cx_a64_olen == 4096) __cx_a64_oflush(); __cx_a64_obuf[__cx_a64_olen++] = s[k++]; }\n"
-                          "  return (long)n;\n"
-                          "}\n";
-                    a64_func(g);
-                    if (a64_find_func(g, "fflush") >= 0 && a64_find_func(g, "__cx_a64_fflush") < 0) {
-                        int prev_nf = g->nfixups;
-                        g->p = "static int __cx_a64_fflush(void *s) { if (!s || s == (void *)101) __cx_a64_oflush(); return fflush(s); }\n";
-                        a64_func(g);
-                        for (int fi = 0; fi < prev_nf; fi++)
-                            if (a64_eq(g->fixups[fi].target, "fflush")) strcpy(g->fixups[fi].target, "__cx_a64_fflush");
-                    }
-                } else {
-                    g->p = "static long __cx_fprintf_write(int fd, const void *p, size_t n) { return write(fd, p, n); }\n";
-                    a64_func(g);
-                }
-            }
             const char *rt_src = (os_kind == 2 && a64_eq(g_a64_rt_names[i], "cx_runv_timeout")) ? win_runv_src : g_a64_rt_srcs[i];
             g->p = rt_src;
             while (!g->err) {
@@ -5115,20 +5923,86 @@ int cx_compile_arm64(const char *src, unsigned char *out_code, size_t cap, size_
             }
         }
     }
-    if (g->ninits) {
-        int init_entry = g->len;
-        a64_apply_inits(g);
+    if (g->ninits > init_count) {
+        if (init_branch >= 0) a64_patch_b(g, init_branch, g->len);
+        else init_entry = g->len;
+        a64_apply_inits(g, init_count);
         if (g->err) return -1;
-        int entry_branch = g->len;
+        init_branch = g->len;
         ei(g, 0x14000000u);
-        for (i = 0; i < g->nfuncs; i++) {
-            if (a64_eq(g->funcs[i].name, "main")) {
-                a64_patch_b(g, entry_branch, g->funcs[i].insn_idx);
-                main_idx = init_entry;
-                break;
+    }
+    if (init_entry >= 0) {
+        if (main_idx < 0) {
+            int main_fn = a64_find_func(g, "main");
+            if (main_fn >= 0) main_idx = g->funcs[main_fn].insn_idx;
+        }
+        if (main_idx >= 0) {
+            a64_patch_b(g, init_branch, main_idx);
+            main_idx = init_entry;
+        }
+    }
+    /* Explicit exit bypasses the main-return wrapper. Finalize here before
+     * passing the preserved status to the kernel or Windows CRT. */
+    {
+        int end = g->nfixups;
+        int need = 0;
+        if (a64_find_func(g, "exit") < 0) {
+            for (int k = 0; k < end; k++) {
+                if (k == crt_exit_fix) continue;
+                if (a64_eq(g->fixups[k].target, "exit")) {
+                    a64_cpy(g->fixups[k].target, "__cx_exit_final", 64);
+                    need = 1;
+                }
+            }
+        }
+        if (need) {
+            if (g->nfuncs >= A64_MAX_FUNCS) return -1;
+            int fn = g->nfuncs++;
+            a64_cpy(g->funcs[fn].name, "__cx_exit_final", 64);
+            g->funcs[fn].insn_idx = g->len;
+            ei(g, 0xa9bf7be0u); /* stp x0, x30, [sp, #-16]! */
+            if (g->life.ndtors) a64_life_call(g, "__cx_arm_dtors");
+            int f = a64_find_func(g, "fflush");
+            if (a64_find_func(g, "__cx_stream_flush") >= 0 && f >= 0) {
+                ei(g, 0xd2800000u);
+                ei(g, 0x94000000u | ((uint32_t)(g->funcs[f].insn_idx - g->len) & 0x3ffffff));
+            }
+            ei(g, 0xa8c17be0u); /* ldp x0, x30, [sp], #16 */
+            if (os_kind == 2) {
+                if (g->nfixups >= A64_MAX_FIXUPS) return -1;
+                g->fixups[g->nfixups].insn_idx = g->len;
+                a64_cpy(g->fixups[g->nfixups].target, "exit", 64);
+                g->fixups[g->nfixups++].is_adr = 0;
+                ei(g, 0x94000000u); /* UCRT exit never returns */
+            } else if (os_kind == 1) {
+                ei(g, 0xd2800030u); ei(g, 0xd4001001u);
+            } else {
+                ei(g, 0xd2800ba8u); ei(g, 0xd4000001u);
             }
         }
     }
+    /* Include the main wrapper in the final Windows IAT page calculation. */
+    if (main_idx < 0)
+        for (i = 0; i < g->nfuncs; i++)
+            if (a64_eq(g->funcs[i].name, "main")) { main_idx = g->funcs[i].insn_idx; break; }
+    if (main_idx < 0) {
+        fprintf(stderr, "cx: arm64 reject: missing main\n");
+        return -1;
+    }
+    int flush_fn = a64_find_func(g, "fflush");
+    if (a64_find_func(g, "__cx_stream_flush") >= 0 && flush_fn >= 0) {
+        int flush = g->funcs[flush_fn].insn_idx;
+        int entry = g->len;
+        ei(g, 0xa9bf7bffu); /* stp xzr, x30, [sp, #-16]! */
+        ei(g, 0x94000000u | ((uint32_t)(main_idx - g->len) & 0x3ffffff));
+        ei(g, 0xf90003e0u); /* str x0, [sp] (main status) */
+        ei(g, 0xd2800000u); /* mov x0, #0 (all output streams) */
+        ei(g, 0x94000000u | ((uint32_t)(flush - g->len) & 0x3ffffff));
+        ei(g, 0xa8c17be0u); /* ldp x0, x30, [sp], #16 */
+        ei(g, 0xd65f03c0u); /* ret */
+        main_idx = entry;
+    }
+    if (main_bl >= 0) g->insn[main_bl] = 0x94000000u | ((uint32_t)((main_idx - main_bl) & 0x3ffffff));
     /* Windows ARM64 (os_kind == 2): emit on-demand shared IAT thunk table (adrp x16; ldr x16; br x16) */
     if (os_kind == 2) {
         const char *used_k32[24], *used_crt[40];
@@ -5136,14 +6010,13 @@ int cx_compile_arm64(const char *src, unsigned char *out_code, size_t cap, size_
         int win_thunk_insns[48], win_thunk_is_k32[48], win_thunk_idx[48], n_win_thunks = 0;
         int wn = sizeof(g_a64_w_cnames) / sizeof(g_a64_w_cnames[0]);
         for (i = 0; i < wn && g->nfuncs < A64_MAX_FUNCS && n_win_thunks < 48; i++) {
-            /* Only emit thunk if referenced by at least one fixup and not already defined */
-            int refd = 0, exists = 0;
+            /* An external prototype reserves the slot, but is not a definition. */
+            int refd = 0;
             for (j = 0; j < g->nfixups; j++)
                 if (a64_eq(g->fixups[j].target, g_a64_w_cnames[i])) { refd = 1; break; }
             if (!refd) continue;
-            for (j = 0; j < g->nfuncs; j++)
-                if (a64_eq(g->funcs[j].name, g_a64_w_cnames[i])) { exists = 1; break; }
-            if (exists) continue;
+            int fi = a64_find_func(g, g_a64_w_cnames[i]);
+            if (fi >= 0 && g->funcs[fi].insn_idx >= 0) continue;
             int dll_slot = -1;
             if (g_a64_w_is_k32[i]) {
                 for (j = 0; j < nk32; j++) if (a64_eq(used_k32[j], g_a64_w_dnames[i])) { dll_slot = j; break; }
@@ -5154,10 +6027,12 @@ int cx_compile_arm64(const char *src, unsigned char *out_code, size_t cap, size_
             }
             if (dll_slot < 0) continue;
             int tidx = g->len;
-            strncpy(g->funcs[g->nfuncs].name, g_a64_w_cnames[i], 63);
-            g->funcs[g->nfuncs].name[63] = 0;
-            g->funcs[g->nfuncs].insn_idx = tidx;
-            g->nfuncs++;
+            if (fi < 0) {
+                fi = g->nfuncs++;
+                strncpy(g->funcs[fi].name, g_a64_w_cnames[i], 63);
+                g->funcs[fi].name[63] = 0;
+            }
+            g->funcs[fi].insn_idx = tidx;
             if (a64_eq(g_a64_w_cnames[i], "__cx_win_create_out")) {
                 ei(g, 0xaa0103e3u); /* mov x3, x1 (sa) */
                 ei(g, 0xd2a80001u); /* movz x1, #0x4000, lsl #16 */
@@ -5172,7 +6047,8 @@ int cx_compile_arm64(const char *src, unsigned char *out_code, size_t cap, size_
                 ei(g, 0x90000010u);
                 ei(g, 0xf9400210u);
                 ei(g, 0xd61f0200u); /* br x16 */
-            } else if (a64_eq(g_a64_w_cnames[i], "__cx_win_spawn")) {
+            } else if (a64_eq(g_a64_w_cnames[i], "__cx_win_spawn") ||
+                       a64_eq(g_a64_w_cnames[i], "__cx_win_spawn_suspend")) {
                 ei(g, 0xa9be7bfdu); /* stp x29, x30, [sp, #-32]! */
                 ei(g, 0xd10043ffu); /* sub sp, sp, #16 */
                 ei(g, 0xa9000be1u); /* stp x1, x2, [sp, #0] (si, pi) */
@@ -5181,7 +6057,7 @@ int cx_compile_arm64(const char *src, unsigned char *out_code, size_t cap, size_
                 ei(g, 0xd2800002u); /* movz x2, #0 */
                 ei(g, 0xd2800003u); /* movz x3, #0 */
                 ei(g, 0xd2800024u); /* movz x4, #1 */
-                ei(g, 0xd2800005u); /* movz x5, #0 */
+                ei(g, a64_eq(g_a64_w_cnames[i], "__cx_win_spawn_suspend") ? 0xd2800085u : 0xd2800005u);
                 ei(g, 0xd2800006u); /* movz x6, #0 */
                 ei(g, 0xd2800007u); /* movz x7, #0 */
                 win_thunk_insns[n_win_thunks] = g->len;
@@ -5240,31 +6116,6 @@ int cx_compile_arm64(const char *src, unsigned char *out_code, size_t cap, size_
             }
         }
     }
-
-    if (main_idx < 0)
-        for (i = 0; i < g->nfuncs; i++)
-            if (a64_eq(g->funcs[i].name, "main")) { main_idx = g->funcs[i].insn_idx; break; }
-    if (main_idx < 0) {
-        fprintf(stderr, "cx: arm64 reject: missing main\n");
-        return -1;
-    }
-    if (a64_find_func(g, "__cx_stream_flush") >= 0 || a64_find_func(g, "__cx_a64_oflush") >= 0) {
-        int flush = a64_find_func(g, "__cx_stream_flush") >= 0 ? g->funcs[a64_find_func(g, "fflush")].insn_idx : -1;
-        int oflush = a64_find_func(g, "__cx_a64_oflush") >= 0 ? g->funcs[a64_find_func(g, "__cx_a64_oflush")].insn_idx : -1;
-        int entry = g->len;
-        ei(g, 0xa9bf7bffu); /* stp xzr, x30, [sp, #-16]! */
-        ei(g, 0x94000000u | ((uint32_t)(main_idx - g->len) & 0x3ffffff));
-        ei(g, 0xf90003e0u); /* str x0, [sp] (main status) */
-        if (oflush >= 0) ei(g, 0x94000000u | ((uint32_t)(oflush - g->len) & 0x3ffffff));
-        if (flush >= 0) {
-            ei(g, 0xd2800000u); /* mov x0, #0 (all output streams) */
-            ei(g, 0x94000000u | ((uint32_t)(flush - g->len) & 0x3ffffff));
-        }
-        ei(g, 0xa8c17be0u); /* ldp x0, x30, [sp], #16 */
-        ei(g, 0xd65f03c0u); /* ret */
-        main_idx = entry;
-    }
-    if (main_bl >= 0) g->insn[main_bl] = 0x94000000u | ((uint32_t)((main_idx - main_bl) & 0x3ffffff));
 
     int unresolved = 0;
     for (i = 0; i < g->nfixups; i++) {

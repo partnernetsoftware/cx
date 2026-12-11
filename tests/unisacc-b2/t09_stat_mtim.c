@@ -1,0 +1,3 @@
+#include <stdio.h>
+#include <sys/stat.h>
+int main(void){ struct stat st; st.st_mtim.tv_nsec = 5; printf("%d\n", (int)st.st_mtim.tv_nsec); return 0; }

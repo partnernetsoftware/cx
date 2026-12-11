@@ -451,9 +451,9 @@ int cxm_deps_same(char *a, char *b) {
 }
 /* Package root (spec CX-U-7).  A use NAME with no file beside the using unit is looked up through the
    nearest ancestor directory of that unit holding cxroot.tsv: "CXROOT1\n", then rows
-   "R<TAB>PREFIX<TAB>DIR\n" ('#' lines and empty lines are comments).  PREFIX is a module name; DIR is a
-   directory relative to the cxroot.tsv directory: not empty, no leading or trailing '/', no empty, "."
-   or ".." segment, no tab.  The longest PREFIX equal to NAME's leading dot segments maps NAME to
+   R rows map relative to this table; P rows map relative to CX_PKGS
+   (default $HOME/repos/cx-pkgs). Both use TYPE<TAB>PREFIX<TAB>DIR.
+   DIR has no empty, "." or ".." segment. The longest PREFIX maps NAME to
    DIR/<the remaining segments, '.' as '/'>.cx.  The nearest cxroot.tsv decides alone: a NAME none of its
    rows covers is not looked up further up.  A malformed file, a malformed row and a PREFIX given twice
    are refused by name; rows are never skipped.
@@ -464,17 +464,17 @@ int cxm_rootbad(int u, int line, char *file, char *why) {
 }
 int cxm_rootrow(int u, int line, char *w, int n, char *dir, int dl, int len, char *file, char *out) {
     char cand[CXM_PATHW]; char *s; int i; int ls; int le; int pb; int pe; int db; int k; int p;
-    int bl; int bdb; int bde;
-    s = cxm_cmp; bl = 0 - 1; bdb = 0; bde = 0;
+    char pkg[CXM_PATHW]; int bl; int bdb; int bde; int external;
+    s = cxm_cmp; bl = 0 - 1; bdb = 0; bde = 0; external = 0;
     if (len < 8 || !cxm_eqn(s, 8, "CXROOT1\n")) return cxm_rootbad(u, line, file, "first line is not CXROOT1");
     i = 8;
     while (i < len) {
         ls = i; while (i < len && s[i] != '\n') i = i + 1;
         le = i; if (i < len) i = i + 1; else return cxm_rootbad(u, line, file, "last row has no newline");
         if (le == ls || s[ls] == '#') continue;
-        if (le - ls < 5 || s[ls] != 'R' || s[ls + 1] != '\t') return cxm_rootbad(u, line, file, "row is not R<TAB>PREFIX<TAB>DIR");
+        if (le - ls < 5 || (s[ls] != 'R' && s[ls] != 'P') || s[ls + 1] != '\t') return cxm_rootbad(u, line, file, "row is not R/P<TAB>PREFIX<TAB>DIR");
         pb = ls + 2; pe = pb; while (pe < le && s[pe] != '\t') pe = pe + 1;
-        if (pe >= le) return cxm_rootbad(u, line, file, "row is not R<TAB>PREFIX<TAB>DIR");
+        if (pe >= le) return cxm_rootbad(u, line, file, "row is not R/P<TAB>PREFIX<TAB>DIR");
         if (!cxm_goodname(s + pb, pe - pb)) return cxm_rootbad(u, line, file, "bad PREFIX");
         db = pe + 1;
         if (db >= le || s[db] == '/' || s[le - 1] == '/') return cxm_rootbad(u, line, file, "bad DIR");
@@ -488,11 +488,30 @@ int cxm_rootrow(int u, int line, char *w, int n, char *dir, int dl, int len, cha
             k = 0; while (k < pe - pb && w[k] == s[pb + k]) k = k + 1;
             if (k == pe - pb) {
                 if (k == bl) return cxm_rootbad(u, line, file, "PREFIX given twice");
-                if (k > bl) { bl = k; bdb = db; bde = le; }
+                if (k > bl) { bl = k; bdb = db; bde = le; external = s[ls] == 'P'; }
             }
         }
     }
     if (bl < 0) return 1;
+    if (external) {
+        char *root = getenv("CX_PKGS");
+        int default_path = !root || !*root;
+        if (default_path) {
+            root = getenv("HOME");
+            if (!root || !*root) root = getenv("USERPROFILE");
+        }
+        if (!root || !*root) return cxm_rootbad(u, line, file, "set CX_PKGS or HOME");
+        dl = cxm_len(root);
+        if (dl + 16 >= CXM_PATHW) return cxm_rootbad(u, line, file, "CX_PKGS path too long");
+        for (k = 0; k < dl; k++) pkg[k] = root[k] == '\\' ? '/' : root[k];
+        if (pkg[dl - 1] != '/') pkg[dl++] = '/';
+        if (default_path) {
+            cxm_cpy(pkg + dl, "repos/cx-pkgs/", CXM_PATHW - dl);
+            dl += 14;
+        }
+        pkg[dl] = 0;
+        dir = pkg;
+    }
     if (dl + (bde - bdb) + 1 + (n - bl) + 4 >= CXM_PATHW) return cxm_rootbad(u, line, file, "module path too long");
     p = 0; k = 0; while (k < dl) { cand[p] = dir[k]; p = p + 1; k = k + 1; }
     k = bdb; while (k < bde) { cand[p] = s[k]; p = p + 1; k = k + 1; }
@@ -1756,6 +1775,8 @@ int cxm_bodyname(char *out, int p) {
     out[p] = '.'; out[p + 1] = 'c'; out[p + 2] = 'x'; out[p + 3] = 0;
     return 0;
 }
+static int cxm_memory_plan;
+
 /* write cxm_out to $TMPDIR/ua-cxif-<user>-<sha16>.h unless that file already holds these bytes */
 int cxm_put(char *path) {
     char hex[65]; char *td; char *usr; int p; int k; int n; char ch;
@@ -1780,8 +1801,10 @@ int cxm_put(char *path) {
     path[p] = '-'; p = p + 1;
     k = 0; while (k < 16) { path[p] = hex[k]; p = p + 1; k = k + 1; }
     path[p] = '.'; path[p + 1] = 'h'; path[p + 2] = 0;
-    n = cxm_rd(path, cxm_cmp, CXM_IFMAX);
-    if (n == cxm_nout) { k = 0; while (k < n && cxm_cmp[k] == cxm_out[k]) k = k + 1; if (k == n) return 0; }
+    if (!cxm_memory_plan) {
+        n = cxm_rd(path, cxm_cmp, CXM_IFMAX);
+        if (n == cxm_nout) { k = 0; while (k < n && cxm_cmp[k] == cxm_out[k]) k = k + 1; if (k == n) return 0; }
+    }
     if (cxm_wr(path, cxm_out, cxm_nout)) { cxm_start(0 - 1, 0); cxm_m("cannot write the interface "); cxm_m(path); return cxm_fail(); }
     return 0;
 }
@@ -2286,6 +2309,14 @@ int cxm_plan(char **paths, int n) {
     cxm_warn_reset();
     int rc = cxm_plan_inner(paths, n);
     cxm_warn_summary();
+    return rc;
+}
+
+/* The host captures cxm_wr calls instead of materializing files in this mode. */
+int cxm_plan_memory(char **paths, int n) {
+    cxm_memory_plan = 1;
+    int rc = cxm_plan(paths, n);
+    cxm_memory_plan = 0;
     return rc;
 }
 /* the k-th interface file unit u is compiled with (after cx.h and the -include list) */
