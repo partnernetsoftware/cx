@@ -1,7 +1,5 @@
 # P7 design: Rust-grade safety for cx, and where cx goes further
 
-North Star dimensions: D3/D7 (correctness evidence, Rust-grade safety and beyond).
-
 Status: owner direction 2026-12-11 ("learn every strength of Rust, and be stronger"), design by cc.
 Commit as `plans/p7-safety-design.md`; add row P7 to `prd.md` section 6 in the same commit.
 
@@ -115,3 +113,37 @@ implementation -> corpus false-refusal count -> mutation target. Numbers then co
   agy2 and a false-refusal count; rules with false refusals stay warnings until fixed.
 - Annotation burden: inference first, annotations only at module interfaces.
 - Performance of check mode: it is a development mode; release builds keep static guarantees only.
+
+## 9. Module boundaries are the foundation (owner, 2026-12-11)
+
+C99's reputation suffers because nothing has a boundary:
+- any file can `#include` anything;
+- any line can call libc directly.
+
+As a result, ownership, lifetime and bounds facts cannot be stated anywhere, let alone checked.
+cx now has the boundary: there is no `#include` outside std L0, and modules are reached only through
+`#pragma cx use`. This turns safety into a property of module interfaces:
+
+1. **Unsafe surface = std L0 only.**
+   - The only code that touches raw C headers, raw pointers from the OS and libc is the L0 binding
+     list (`std/include-l0.tsv`, 14 files today).
+   - Rust spreads `unsafe` blocks wherever authors choose. cx confines them to one audited list by
+     construction.
+   - Metric: unsafe surface = lines in L0 units. It must only shrink or be justified, and is reported
+     every release.
+2. **Every module export carries its contract.**
+   - The contract states the ownership transfer (owned, borrowed or moved), slice bounds,
+     nullability, lifetime region and cleanup duty.
+   - It is written once in the export table that `std/api.tsv` generates, and is checked at every
+     `use` site by the compiler.
+   - Callers need no annotations; that is where cx is simpler than Rust.
+3. **Module-local reasoning.**
+   - Lemmas S3-* are proved per module: a module is safe if its body respects its own exports'
+     contracts and only calls contracted imports.
+   - Whole-program safety follows by composition (Theorem 2). This is what C could never do, because
+     headers leaked everything.
+4. **Gates:**
+   - an export without a contract row fails;
+   - a `use` of a non-exported symbol fails;
+   - a raw pointer crossing a module boundary without a contract fails;
+   - L0 growth without a reason row fails.
