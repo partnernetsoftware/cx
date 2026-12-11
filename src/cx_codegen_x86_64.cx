@@ -2789,6 +2789,8 @@ static int x64_postfix_start(Cg *g) {
 static int x64_skip_delimited(Cg *g, char open, char close);
 
 /* A negative access mode traverses only types, for unevaluated sizeof. */
+static int x64_try_simple_local(Cg *g, const char *stop_ops, int *out_lidx);
+static void x64_emit_load_rbp_rcx(Cg *g, LocalInfo *lc);
 static int x64_walk_address(Cg *g, X64Address *a, int from_value, int writing) {
     int unevaluated = writing < 0;
     for (;;) {
@@ -2849,17 +2851,27 @@ static int x64_walk_address(Cg *g, X64Address *a, int from_value, int writing) {
                 if (row_ptr && fixed_row) stride *= fixed_row;
                 int bounded = check_local_const_bounds(g, a->local_bounds);
                 if (g->err) return 0;
-                eb(g, 0x50); /* push base */
-                parse_expr(g);
-                if (g->err || !eat_ch(g, ']')) { cg_refuse(g, "addr-path", "subscript-close"); return 0; }
-                if (!bounded) emit_local_rt_bounds(g, a->local_bounds);
-                if (row_count && !row_ptr && !g_x64_no_bounds && !g->in_unsafe) {
-                    eb(g, 0x48); eb(g, 0x3b); eb(g, 0x85); e32(g, (uint32_t)row_count);
-                    eb(g, 0x72); eb(g, 2); eb(g, 0x0f); eb(g, 0x0b);
+                int ili = -1;
+                const char *idx_sv = g->p;
+                if (bounded && !row_count && (stride == 1 || stride == 2 || stride == 4 || stride == 8) &&
+                    x64_try_simple_local(g, "+-*/%<>&|^=?:!~,", &ili) && eat_ch(g, ']')) {
+                    x64_emit_load_rbp_rcx(g, &g->locals[ili]);
+                    unsigned char sc = stride == 1 ? 0x08 : (stride == 2 ? 0x48 : (stride == 4 ? 0x88 : 0xc8));
+                    eb(g, 0x48); eb(g, 0x8d); eb(g, 0x04); eb(g, sc); /* lea rax, [rax + rcx*stride] */
+                } else {
+                    g->p = idx_sv;
+                    eb(g, 0x50); /* push base */
+                    parse_expr(g);
+                    if (g->err || !eat_ch(g, ']')) { cg_refuse(g, "addr-path", "subscript-close"); return 0; }
+                    if (!bounded) emit_local_rt_bounds(g, a->local_bounds);
+                    if (row_count && !row_ptr && !g_x64_no_bounds && !g->in_unsafe) {
+                        eb(g, 0x48); eb(g, 0x3b); eb(g, 0x85); e32(g, (uint32_t)row_count);
+                        eb(g, 0x72); eb(g, 2); eb(g, 0x0f); eb(g, 0x0b);
+                    }
+                    eb(g, 0x59); /* pop base */
+                    x64_row_scale(g, 0, stride, row_ptr ? row_count : 0);
+                    eb(g, 0x48); eb(g, 0x01); eb(g, 0xc8); /* rax = base + index * stride */
                 }
-                eb(g, 0x59); /* pop base */
-                x64_row_scale(g, 0, stride, row_ptr ? row_count : 0);
-                eb(g, 0x48); eb(g, 0x01); eb(g, 0xc8); /* rax = base + index * stride */
             }
             if (a->is_ptr_arr) {
                 a->count = 0;
@@ -11221,6 +11233,86 @@ static void x64_block_extern(Cg *g) {
     if (!eat_ch(g, ';')) cg_refuse(g, "block-extern", "terminator");
 }
 
+static int x64_try_void_local_update(Cg *g, char end_ch) {
+    skip_ws(g);
+    const char *sv = g->p;
+    int pre = 0;
+    if (sv[0] == '+' && sv[1] == '+') { pre = 1; g->p += 2; }
+    else if (sv[0] == '-' && sv[1] == '-') { pre = -1; g->p += 2; }
+    int li = -1;
+    skip_ws(g);
+    const char *p = g->p;
+    if (!x64_ident_start(*p)) { g->p = sv; return 0; }
+    char name[64]; int n = 0;
+    while (x64_ident_char(*p) && n < 63) name[n++] = *p++;
+    name[n] = 0;
+    if (x64_ident_char(*p)) { g->p = sv; return 0; }
+    li = find_local_idx(g, name);
+    if (li < 0) { g->p = sv; return 0; }
+    LocalInfo *lc = &g->locals[li];
+    if (lc->is_dbl || lc->is_char_ptr || lc->struct_id >= 0 || lc->static_doff || lc->vla_size_off ||
+        lc->is_ptr_arr || lc->is_cptr_arr || lc->dim2 > 0 || lc->is_byval_param || lc->narrow_kind ||
+        cx_ty_ptr(lc->access_ty) || lc->byte_size > 8 || (lc->generic_qual & 1)) { g->p = sv; return 0; }
+    g->p = p;
+    skip_ws(g);
+    int off = lc->rbp_off;
+    int is32 = lc->is_u32 != 0;
+    if (pre) {
+        if (*g->p != end_ch && *g->p != ',') { g->p = sv; return 0; }
+        if (!is32) eb(g, 0x48);
+        eb(g, 0xff);
+        if (off >= -128 && off <= 127) { eb(g, pre > 0 ? 0x45 : 0x4d); eb(g, (unsigned char)(off & 0xff)); }
+        else { eb(g, pre > 0 ? 0x85 : 0x8d); e32(g, (uint32_t)off); }
+        return 1;
+    }
+    if ((g->p[0] == '+' && g->p[1] == '+') || (g->p[0] == '-' && g->p[1] == '-')) {
+        int dir = g->p[0] == '+' ? 1 : -1;
+        g->p += 2;
+        skip_ws(g);
+        if (*g->p != end_ch && *g->p != ',') { g->p = sv; return 0; }
+        if (!is32) eb(g, 0x48);
+        eb(g, 0xff);
+        if (off >= -128 && off <= 127) { eb(g, dir > 0 ? 0x45 : 0x4d); eb(g, (unsigned char)(off & 0xff)); }
+        else { eb(g, dir > 0 ? 0x85 : 0x8d); e32(g, (uint32_t)off); }
+        return 1;
+    }
+    if ((g->p[0] == '+' || g->p[0] == '-') && g->p[1] == '=') {
+        char op = g->p[0];
+        g->p += 2;
+        int32_t imm = 0;
+        int rli = -1;
+        if (x64_try_small_dec_imm(g, "+-*/%<>&|^=?:!~", &imm)) {
+            skip_ws(g);
+            if (*g->p != end_ch && *g->p != ',') { g->p = sv; return 0; }
+            if (!is32) eb(g, 0x48);
+            if (imm <= 127) {
+                eb(g, 0x83);
+                if (off >= -128 && off <= 127) { eb(g, op == '+' ? 0x45 : 0x6d); eb(g, (unsigned char)(off & 0xff)); }
+                else { eb(g, op == '+' ? 0x85 : 0xad); e32(g, (uint32_t)off); }
+                eb(g, (unsigned char)imm);
+            } else {
+                eb(g, 0x81);
+                if (off >= -128 && off <= 127) { eb(g, op == '+' ? 0x45 : 0x6d); eb(g, (unsigned char)(off & 0xff)); }
+                else { eb(g, op == '+' ? 0x85 : 0xad); e32(g, (uint32_t)off); }
+                e32(g, (uint32_t)imm);
+            }
+            return 1;
+        }
+        if (x64_try_simple_local(g, "+-*/%<>&|^=?:!~", &rli)) {
+            skip_ws(g);
+            if (*g->p != end_ch && *g->p != ',') { g->p = sv; return 0; }
+            x64_emit_load_rbp_rcx(g, &g->locals[rli]);
+            if (!is32) eb(g, 0x48);
+            eb(g, op == '+' ? 0x01 : 0x29);
+            if (off >= -128 && off <= 127) { eb(g, 0x4d); eb(g, (unsigned char)(off & 0xff)); }
+            else { eb(g, 0x8d); e32(g, (uint32_t)off); }
+            return 1;
+        }
+    }
+    g->p = sv;
+    return 0;
+}
+
 static void parse_stmt(Cg *g) {
     g->stmt_stops = 0;
     {
@@ -11700,8 +11792,8 @@ static void parse_stmt(Cg *g) {
             int n = g->nlocals;
             for (int li = 0; li < n; li++) incoming[li] = g->locals[li].is_freed;
             clear_freed_flags(g);
-            parse_expr(g);
-            while (eat_ch(g, ',')) parse_expr(g);
+            if (!x64_try_void_local_update(g, ')')) parse_expr(g);
+            while (eat_ch(g, ',')) { if (!x64_try_void_local_update(g, ')')) parse_expr(g); }
             if (!eat_ch(g, ')')) { g->err = 1; return; }
             for (int li = 0; li < n; li++) g->locals[li].is_freed = incoming[li];
         }
@@ -12599,8 +12691,8 @@ static void parse_stmt(Cg *g) {
         }
         g->p = sv;
     }
-    parse_expr_raw(g);
-    while (eat_ch(g, ',')) parse_expr_raw(g);
+    if (!x64_try_void_local_update(g, ';')) parse_expr_raw(g);
+    while (eat_ch(g, ',')) { if (!x64_try_void_local_update(g, ';')) parse_expr_raw(g); }
     if (!eat_ch(g, ';')) g->err = 1;
 }
 
