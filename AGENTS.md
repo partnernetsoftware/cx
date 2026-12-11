@@ -47,6 +47,8 @@ file in English. No emoji, no circled numbers, arrows written as `->`.
 - Undefined or unspecified C behaviour is not a target; do not imitate GCC on UB.
 - Untested is never PASS. arm64 and per-OS evidence comes from native CI only; QEMU is debugging
   evidence. A changed candidate is re-verified; evidence never carries over to a new commit.
+- Tests running real-user programs must run in a credential-free, network-isolated sandbox (empty
+  HOME, cleared proxy env, network namespace or refuse).
 
 ## 4. A wrong value is pushed outward in the same round
 
