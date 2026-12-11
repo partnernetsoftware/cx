@@ -1,0 +1,213 @@
+/* Option A link-symbol & source isolation gate for cx-nn.
+ * Enforces 2:cc Option A boundary 1: nn/driver/ and built cx-nn binary MUST
+ * have 0 references to src/cx_frontend*, src/cx_tape_front*, or tape_compile.
+ * Pure 0-#include .cx: zero /bin/sh, zero sh -c, zero external nm.
+ *
+ * Usage:
+ *   check-nn-symbol-isolation [--driver-dir DIR] [--binary ELF] [--neg-control]
+ */
+#pragma cx use nn.tools.regen_host
+
+static const char *forbidden_tokens[] = {
+    "cx_frontend",
+    "cx_tape_front",
+    "tape_compile",
+    NULL
+};
+
+static int has_forbidden(const char *s, const char **hit) {
+    for (int i = 0; forbidden_tokens[i]; i++) {
+        if (strstr(s, forbidden_tokens[i])) {
+            if (hit) *hit = forbidden_tokens[i];
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static unsigned short rd_u16(const unsigned char *p) {
+    return (unsigned short)((unsigned int)p[0] | ((unsigned int)p[1] << 8));
+}
+
+static unsigned int rd_u32(const unsigned char *p) {
+    return (unsigned int)p[0] | ((unsigned int)p[1] << 8) |
+           ((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24);
+}
+
+static unsigned long rd_u64(const unsigned char *p) {
+    unsigned long lo = (unsigned long)rd_u32(p);
+    unsigned long hi = (unsigned long)rd_u32(p + 4);
+    return lo | (hi << 32);
+}
+
+static int scan_source_file(const char *path, int *files_scanned) {
+    size_t n = 0;
+    char *buf = nn_read(path, &n);
+    if (!buf) {
+        fprintf(stderr, "NN_SYMBOL_ISOLATION REFUSE read %s\n", path);
+        return -1;
+    }
+    (*files_scanned)++;
+    const char *hit = NULL;
+    int bad = has_forbidden(buf, &hit);
+    if (bad) {
+        fprintf(stderr, "NN_SYMBOL_ISOLATION FAIL source=%s forbidden=%s\n", path, hit);
+    }
+    free(buf);
+    return bad ? 1 : 0;
+}
+
+static int scan_driver_dir(const char *dir, int *files_scanned) {
+    DIR *d = opendir(dir);
+    if (!d) {
+        if (errno == ENOENT) return 0;
+        fprintf(stderr, "NN_SYMBOL_ISOLATION REFUSE opendir %s errno=%d\n", dir, errno);
+        return -1;
+    }
+    struct dirent *e;
+    int violations = 0;
+    while ((e = readdir(d)) != NULL) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        size_t lp = strlen(dir), ln = strlen(e->d_name);
+        char *sub = malloc(lp + ln + 2);
+        if (!sub) { closedir(d); return -1; }
+        memcpy(sub, dir, lp); sub[lp] = '/'; memcpy(sub + lp + 1, e->d_name, ln + 1);
+        struct stat st;
+        if (stat(sub, &st) == 0) {
+            if (S_ISDIR(st.st_mode)) {
+                int r = scan_driver_dir(sub, files_scanned);
+                if (r < 0) { free(sub); closedir(d); return -1; }
+                violations += r;
+            } else if (S_ISREG(st.st_mode)) {
+                int r = scan_source_file(sub, files_scanned);
+                if (r < 0) { free(sub); closedir(d); return -1; }
+                violations += r;
+            }
+        }
+        free(sub);
+    }
+    closedir(d);
+    return violations;
+}
+
+/* Native ELF64 SHT_SYMTAB (type 2) + SHT_DYNSYM (type 11) + SHT_STRTAB parser. */
+static int scan_elf64_binary(const char *path, int *syms_scanned, char hex_out[65]) {
+    size_t n = 0;
+    char *raw = nn_read(path, &n);
+    if (!raw || n < 64) {
+        fprintf(stderr, "NN_SYMBOL_ISOLATION REFUSE elf-read %s\n", path);
+        free(raw);
+        return -1;
+    }
+    nn_sha256(raw, n, hex_out);
+    const unsigned char *b = (const unsigned char *)raw;
+    if (b[0] != 0x7f || b[1] != 'E' || b[2] != 'L' || b[3] != 'F' || b[4] != 2 || b[5] != 1) {
+        fprintf(stderr, "NN_SYMBOL_ISOLATION REFUSE not-elf64-le %s\n", path);
+        free(raw);
+        return -1;
+    }
+    unsigned long shoff = rd_u64(b + 40);
+    unsigned short shentsize = rd_u16(b + 58);
+    unsigned short shnum = rd_u16(b + 60);
+    if (shnum == 0) {
+        free(raw);
+        return 0;
+    }
+    if (shentsize < 64 || shoff + (unsigned long)shnum * shentsize > n) {
+        fprintf(stderr, "NN_SYMBOL_ISOLATION REFUSE bad-shdr %s\n", path);
+        free(raw);
+        return -1;
+    }
+    int violations = 0;
+    for (unsigned short i = 0; i < shnum; i++) {
+        const unsigned char *sh = b + shoff + (unsigned long)i * shentsize;
+        unsigned int sh_type = rd_u32(sh + 4);
+        if (sh_type != 2 && sh_type != 11) continue;
+        unsigned long sym_off = rd_u64(sh + 24);
+        unsigned long sym_size = rd_u64(sh + 32);
+        unsigned int str_idx = rd_u32(sh + 40);
+        unsigned long sym_entsize = rd_u64(sh + 56);
+        if (sym_entsize < 24 || str_idx >= shnum || sym_off + sym_size > n) continue;
+        const unsigned char *str_sh = b + shoff + (unsigned long)str_idx * shentsize;
+        unsigned long str_off = rd_u64(str_sh + 24);
+        unsigned long str_size = rd_u64(str_sh + 32);
+        if (str_off + str_size > n) continue;
+        unsigned long count = sym_size / sym_entsize;
+        for (unsigned long k = 0; k < count; k++) {
+            unsigned int name_off = rd_u32(b + sym_off + k * sym_entsize);
+            if ((unsigned long)name_off >= str_size) continue;
+            const char *sname = (const char *)(b + str_off + name_off);
+            if (!*sname) continue;
+            (*syms_scanned)++;
+            const char *hit = NULL;
+            if (has_forbidden(sname, &hit)) {
+                fprintf(stderr, "NN_SYMBOL_ISOLATION FAIL binary=%s sym=%s forbidden=%s\n",
+                        path, sname, hit);
+                violations++;
+            }
+        }
+    }
+    free(raw);
+    return violations;
+}
+
+static int run_neg_control(void) {
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp) tmp = ".";
+    char dir[512];
+    snprintf(dir, sizeof dir, "%s/cx-nn-iso-neg.XXXXXX", tmp);
+    if (!mkdtemp(dir)) return 1;
+    char file[600];
+    snprintf(file, sizeof file, "%s/dummy_driver.cx", dir);
+    const char *payload = "/* neg control */\n#pragma cx use compiler.cx_tape_front\nint f(void){return 0;}\n";
+    int ok = 0;
+    if (nn_write(file, payload, strlen(payload)) == 0) {
+        int scanned = 0;
+        int v = scan_driver_dir(dir, &scanned);
+        if (v > 0 && scanned == 1) ok = 1;
+    }
+    unlink(file);
+    rmdir(dir);
+    if (!ok) {
+        fprintf(stderr, "NN_SYMBOL_ISOLATION NEG_CONTROL FAIL\n");
+        return 1;
+    }
+    printf("NN_SYMBOL_ISOLATION NEG_CONTROL PASS injected=cx_tape_front\n");
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    const char *driver_dir = "nn/driver";
+    const char *binary = NULL;
+    int do_neg = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--driver-dir") && i + 1 < argc) driver_dir = argv[++i];
+        else if (!strcmp(argv[i], "--binary") && i + 1 < argc) binary = argv[++i];
+        else if (!strcmp(argv[i], "--neg-control")) do_neg = 1;
+        else {
+            fprintf(stderr, "usage: check-nn-symbol-isolation [--driver-dir DIR] [--binary ELF] [--neg-control]\n");
+            return 2;
+        }
+    }
+    int files_scanned = 0;
+    int src_v = scan_driver_dir(driver_dir, &files_scanned);
+    if (src_v < 0) return 2;
+
+    int syms_scanned = 0;
+    int bin_v = 0;
+    char bin_sha[65];
+    strcpy(bin_sha, "none");
+    if (binary) {
+        bin_v = scan_elf64_binary(binary, &syms_scanned, bin_sha);
+        if (bin_v < 0) return 2;
+    }
+    if (do_neg && run_neg_control() != 0) return 1;
+    if (src_v > 0 || bin_v > 0) {
+        fprintf(stderr, "NN_SYMBOL_ISOLATION FAIL src_violations=%d bin_violations=%d\n", src_v, bin_v);
+        return 1;
+    }
+    printf("NN_SYMBOL_ISOLATION PASS driver_dir=%s files=%d binary=%s sha256=%s scanned_syms=%d forbidden=0 neg_control=%s\n",
+           driver_dir, files_scanned, binary ? binary : "none", bin_sha, syms_scanned,
+           do_neg ? "PASS" : "SKIP");
+    return 0;
+}
