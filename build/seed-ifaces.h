@@ -116,9 +116,9 @@ int sl_read(const char **pp, unsigned char *out, int cap, int width);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_tape_stdio_gen)
-/* CXIF v0 module cx_tape_stdio_gen src-sha256 0ec9ae8c70da66dc -- generated, do not edit */
-#ifndef CXIF_cx_tape_stdio_gen_0ec9ae8c70da66dc
-#define CXIF_cx_tape_stdio_gen_0ec9ae8c70da66dc
+/* CXIF v0 module cx_tape_stdio_gen src-sha256 8f9eab0234705dbe -- generated, do not edit */
+#ifndef CXIF_cx_tape_stdio_gen_8f9eab0234705dbe
+#define CXIF_cx_tape_stdio_gen_8f9eab0234705dbe
 const char *tape_stdio_text(int part);
 #endif
 #endif
