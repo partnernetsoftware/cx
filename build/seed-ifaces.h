@@ -124,9 +124,9 @@ const char *tape_stdio_text(int part);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_builtin_abi)
-/* CXIF v0 module cx_builtin_abi src-sha256 36e815800972bb9e -- generated, do not edit */
-#ifndef CXIF_cx_builtin_abi_36e815800972bb9e
-#define CXIF_cx_builtin_abi_36e815800972bb9e
+/* CXIF v0 module cx_builtin_abi src-sha256 abef6824a16d2650 -- generated, do not edit */
+#ifndef CXIF_cx_builtin_abi_abef6824a16d2650
+#define CXIF_cx_builtin_abi_abef6824a16d2650
 int builtin_unsigned_char(int os_kind, int arm64);
 int builtin_abi_scalar(const char *name);
 const char *builtin_abi_records(void);
@@ -152,9 +152,9 @@ int fe_abi_return_extend(int width, int is_unsigned);
     !defined(CX_SEED_SKIP_cx_builtin_abi) && \
     !defined(CX_SEED_SKIP_cx_abi_return) && \
     !defined(CX_SEED_SKIP_cx_tape_front)
-/* CXIF v0 module cx_tape_front src-sha256 e58fcfefaa48c3fd -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_e58fcfefaa48c3fd
-#define CXIF_cx_tape_front_e58fcfefaa48c3fd
+/* CXIF v0 module cx_tape_front src-sha256 7c706b50ae468228 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_7c706b50ae468228
+#define CXIF_cx_tape_front_7c706b50ae468228
 struct FeAttrs { int align, packed, layout, priority[2]; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
 enum { FE_SYMBOL_CAP = 8192, FE_NAME_CAP = 128, FE_FIELD_CAP = 1024, FE_MAX_LOOPS = 16 };
@@ -181,7 +181,7 @@ struct FeTypedef { char name[FE_NAME_CAP]; int type, order, cb; };
 struct FeEnumerator { char name[FE_NAME_CAP]; int64_t val; int order; };
 struct FeEnumTag { char name[FE_NAME_CAP]; };
 struct FeSymbols { struct FeLocal *locals; int nlocs, local_cap; struct FeGlobal *globals; int nglobs, global_cap; struct FeBlockSymbol *block_symbols; int nblock_symbols, block_symbol_cap; FeStruct **structs; int nstructs, struct_cap, struct_slots; struct FeEnumerator *enums; int nenums, enum_cap; struct FeEnumTag *enum_tags; int nenum_tags, enum_tag_cap; struct FeTypedef *typedefs; int ntds, td_cap, binding_order; struct FeFunction *functions; int nfuncs, fn_cap, ndefinitions; };
-struct TapeRuntime { const char *(*decimal)(void); const char *(*reduce)(void); const char *(*trig)(void); const char *(*math)(void); const char *(*perror_source)(void); const char *(*time_fmt)(void); const char *(*time_helpers)(void); const char *(*qsort_source)(void); int arm64; const char *(*wide_math)(void); const char *(*wide_format)(void); int (*abi_const)(const char *, int, int64_t *); const char *(*directory)(void); const char *(*hash_source)(void); const char *(*runv_source)(void); };
+struct TapeRuntime { const char *(*decimal)(void); const char *(*reduce)(void); const char *(*trig)(void); const char *(*math)(void); const char *(*perror_source)(void); const char *(*time_fmt)(void); const char *(*time_helpers)(void); const char *(*qsort_source)(void); int arm64; const char *(*wide_math)(void); const char *(*wide_format)(void); int (*abi_const)(const char *, int, int64_t *); const char *(*directory)(void); const char *(*hash_source)(void); const char *(*runv_source)(void); const char *(*string_extra)(void); };
 typedef struct { char name[FE_NAME_CAP]; int vm; } FeJump;
 typedef struct { int parent, end_off; } FeVariablyModified;
 typedef struct { const char *expr; int locals; } FeParamBound;
@@ -197,7 +197,7 @@ enum { FE_FMT_FP_PREC = 1074 };
 enum { FE_WIDE_FMT_CAP = 18000 };
 struct FePlace { int type, sid, field, cb; };
 enum { FE_NUM_DEC = 1, FE_NUM_TRIG = 2, FE_NUM_MATH = 4, FE_NUM_EXTRA = 8, FE_NUM_HYP = 16, FE_NUM_HYP_MATH = 20 };
-enum { FPX_ALLOC = 1, FPX_ENV = 2, FPX_FILE = 4, FPX_POLL = 8, FPX_CWD = 16, FPX_DUP2 = 32, FPX_TTY = 64, FPX_TEMP = 128, FPX_QSORT = 256, FPX_TIME = 512, FPX_TIME_HELPERS = 1024, FPX_TIME_FORMAT = 2048, FPX_STRCPY = 4096, FPX_FGETS = 8192, FPX_STRING = 16384, FPX_DIR = 32768, FPX_HASH = 65536, FPX_RUNV = 131072, FPX_REALPATH = 262144, FPX_ATEXIT = 524288, FPX_EXECVP = 1048576, FPX_REMOVE = 2097152 };
+enum { FPX_ALLOC = 1, FPX_ENV = 2, FPX_FILE = 4, FPX_POLL = 8, FPX_CWD = 16, FPX_DUP2 = 32, FPX_TTY = 64, FPX_TEMP = 128, FPX_QSORT = 256, FPX_TIME = 512, FPX_TIME_HELPERS = 1024, FPX_TIME_FORMAT = 2048, FPX_STRCPY = 4096, FPX_FGETS = 8192, FPX_STRING = 16384, FPX_DIR = 32768, FPX_HASH = 65536, FPX_RUNV = 131072, FPX_REALPATH = 262144, FPX_ATEXIT = 524288, FPX_EXECVP = 1048576, FPX_REMOVE = 2097152, FPX_PATH_JOIN = 4194304 };
 struct FeLinuxCall { const char *name; short x64, arm; char min, max, leading_dir, tail_kind, raw, result; };
 struct FePosixCall { const char *name; unsigned runtime; int other_result; };
 struct FeScope { int locals, frame_off, typedefs, enums, tags, structs, vm; };
