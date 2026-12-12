@@ -1,156 +1,444 @@
-/* Gate #35: cross-compile every CI tool across its exact CI targets using @g3 (compile-only).
- * Zero #include in this tool itself!
- * Usage: check-cross-compile-tools <g3_bin>
+/* Compile the tools declared by the shared CI gate table and native workflow.
+ * The Linux prepush table also identifies its genuine host-cc recipes.
+ * Usage: check-cross-compile-tools G3
  */
 
-static int run_compile(const char *cx, const char *target, const char *src, const char *out) {
-    int pid = fork();
-    if (pid < 0) return -1;
-    if (pid == 0) {
-        int devnull = open("/dev/null", 2);
-        if (devnull >= 0) {
-            dup2(devnull, 1);
-            dup2(devnull, 2);
-            if (devnull > 2) close(devnull);
+enum { UNIX_ARMS = 15, WIN_ARMS = 48, ALL_ARMS = 63, HOST_ARM = 64 };
+static const char *targets[] = {"lnx/x86_64", "lnx/arm64", "osx/x86_64", "osx/arm64", "win/x86_64", "win/arm64"};
+static const char *names[] = {"linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64", "windows-x86_64", "windows-arm64"};
+
+typedef struct {
+    char path[1024]; /* One invocation's sources, separated by newline. */
+    int arms;
+} Tool;
+
+typedef struct {
+    Tool *tools;
+    int count;
+    int room;
+} Suite;
+
+static int add(Suite *s, const char *path, int len, int arms) {
+    if (len < 1 || len >= (int)sizeof s->tools[0].path || !arms) return 0;
+    for (int i = 0; i < s->count; i++) {
+        if ((int)strlen(s->tools[i].path) == len && !memcmp(s->tools[i].path, path, len)) {
+            s->tools[i].arms |= arms;
+            return 1;
         }
-        char *av[8];
-        av[0] = (char *)cx;
-        av[1] = "-b";
-        av[2] = (char *)target;
-        av[3] = (char *)src;
-        av[4] = "-o";
-        av[5] = (char *)out;
-        av[6] = 0;
-        execvp(av[0], av);
-        _exit(127);
     }
-    int st = 0;
-    if (waitpid(pid, &st, 0) < 0) return -1;
-    return (st & 0x7f) == 0 ? ((st >> 8) & 0xff) : 128 + (st & 0x7f);
+    if (s->count == s->room) {
+        if (s->room >= 4096) return 0;
+        int room = s->room ? s->room * 2 : 32;
+        Tool *p = realloc(s->tools, sizeof(Tool) * room);
+        if (!p) return 0;
+        s->tools = p;
+        s->room = room;
+    }
+    Tool *t = s->tools + s->count++;
+    memcpy(t->path, path, len);
+    t->path[len] = 0;
+    t->arms = arms;
+    return 1;
+}
+
+static int pathchar(int c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == '/';
+}
+
+static int scan_paths(Suite *s, const char *p, int arms) {
+    while (*p) {
+        if (*p == '#') break;
+        if (!pathchar(*p)) { p++; continue; }
+        const char *start = p;
+        while (pathchar(*p)) p++;
+        if (p - start > 2 && !memcmp(start, "./", 2)) start += 2;
+        int n = (int)(p - start);
+        if (n <= 9 || memcmp(start, "tools/", 6) || memcmp(p - 3, ".cx", 3)) continue;
+        if (!add(s, start, n, arms)) return 0;
+    }
+    return 1;
+}
+
+static int read_table(Suite *s, const char *path, int arms) {
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char line[2048];
+    int ok = fgets(line, sizeof line, f) && !strcmp(line, "id\tscope\tseconds\treceipt\targv\n");
+    while (ok && fgets(line, sizeof line, f)) {
+        char *nl = strchr(line, '\n');
+        char *scope = strchr(line, '\t');
+        if (!nl || !scope) { ok = 0; break; }
+        *nl = 0;
+        scope++;
+        if (strncmp(scope, "ci\t", 3)) continue;
+        char *recipe = scope;
+        for (int i = 0; i < 3 && recipe; i++) {
+            recipe = strchr(recipe, '\t');
+            if (recipe) recipe++;
+        }
+        if (!recipe) { ok = 0; break; }
+        char *body = strstr(recipe, " --");
+        char *host_end = strstr(recipe, " =>");
+        int host = !strncmp(recipe, "@host ", 6);
+        if (host && !host_end) { ok = 0; break; }
+        if (host_end) *host_end = 0;
+        if (body) *body = 0;
+        Suite inputs = {0};
+        char group[1024];
+        int used = 0;
+        ok = scan_paths(&inputs, recipe, 1);
+        for (int i = 0; ok && i < inputs.count; i++) {
+            Tool *tools = inputs.tools;
+            const char *p = tools[i].path;
+            int n = (int)strlen(p);
+            if (used + n + 1 >= (int)sizeof group) { ok = 0; break; }
+            if (used) group[used++] = '\n';
+            memcpy(group + used, p, n);
+            used += n;
+        }
+        if (ok && used) ok = add(s, group, used, host ? HOST_ARM : arms);
+        free(inputs.tools);
+    }
+    if (ferror(f)) ok = 0;
+    fclose(f);
+    return ok;
+}
+
+static int mask_for(const char *guard) {
+    if (!*guard) return ALL_ARMS;
+    const char *p = strstr(guard, "runner.os != 'Windows'");
+    if (p) return UNIX_ARMS;
+    p = strstr(guard, "runner.os == 'Windows'");
+    if (p) return WIN_ARMS;
+    p = strstr(guard, "matrix.name == '");
+    if (p) {
+        p += 16;
+        for (int i = 0; i < 6; i++) {
+            int n = (int)strlen(names[i]);
+            if (!strncmp(p, names[i], n) && p[n] == '\'') return 1 << i;
+        }
+    }
+    return 0;
+}
+
+/* A concrete -b target can differ from the runner executing the step. */
+static int output_arms(const char *command, int native) {
+    const char *flag = strstr(command, " -b ");
+    if (!flag) return native;
+    const char *p = flag + 4;
+    if (*p == '\x22' || *p == '\'') p++;
+    if (!strncmp(p, "${{ matrix.target }}", 20) ||
+        (!strncmp(p, "$TARGET", 7) && !pathchar(p[7]))) return native;
+    for (int i = 0; i < 6; i++) {
+        int n = (int)strlen(targets[i]);
+        if (!strncmp(p, targets[i], n) && !pathchar(p[n])) return 1 << i;
+    }
+    return 0;
+}
+
+static int scan_run(Suite *s, const char *line, const char *guard, int available, int *shared) {
+    Suite called = {0};
+    int ok = scan_paths(&called, line, 1);
+    if (!called.count) { free(called.tools); return ok; }
+    int arms = mask_for(guard) & available;
+    if (!arms) ok = 0;
+    if (strstr(line, " -- prepush-linux ")) *shared |= arms;
+    arms = output_arms(line, arms);
+    if (!arms) ok = 0;
+    for (int i = 0; ok && i < called.count; i++) {
+        char *path = called.tools[i].path;
+        ok = add(s, path, (int)strlen(path), arms);
+    }
+    free(called.tools);
+    return ok;
+}
+
+static int read_workflow(Suite *s, const char *path, int *shared) {
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char line[2048], guard[2048];
+    guard[0] = 0;
+    int available = 0, steps = 0, block = 0, ok = 1;
+    while (ok && fgets(line, sizeof line, f)) {
+        char *nl = strchr(line, '\n');
+        if (!nl) { ok = 0; break; }
+        *nl = 0;
+        const char *p = line;
+        while (*p == ' ') p++;
+        int col = (int)(p - line);
+        if (!steps && !strncmp(p, "target: ", 8)) {
+            int hit = 0;
+            for (int i = 0; i < 6; i++) if (!strcmp(p + 8, targets[i])) hit = 1 << i;
+            if (!hit || (available & hit)) { ok = 0; break; }
+            available |= hit;
+        }
+        if (!strcmp(p, "steps:")) steps = 1;
+        if (!steps || !*p || *p == '#') continue;
+        if (block && col > block) { ok = scan_run(s, p, guard, available, shared); continue; }
+        block = 0;
+        if (col == 6 && !strncmp(p, "- ", 2)) guard[0] = 0;
+        if (col != 8) continue;
+        if (!strncmp(p, "if: ", 4)) strcpy(guard, p + 4);
+        if (!strncmp(p, "run: ", 5)) {
+            p += 5;
+            if (*p == '|' || *p == '>') block = col;
+            else ok = scan_run(s, p, guard, available, shared);
+        }
+    }
+    if (ferror(f) || available != ALL_ARMS) ok = 0;
+    fclose(f);
+    return ok;
+}
+
+static int spawn_compile(const char *cx, const char *target, const char *src,
+                         const char *tmp, const char *out, const char *log) {
+    int pid = fork();
+    if (pid == 0) {
+        int fd = open(log, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd < 0 || dup2(fd, 1) < 0 || dup2(fd, 2) < 0) _exit(125);
+        if (fd > 2) close(fd);
+        if (setenv("TMPDIR", tmp, 1)) _exit(125);
+        char *av[64];
+        int n = 0;
+        if (target) {
+            av[n++] = (char *)cx;
+            av[n++] = "-b";
+            av[n++] = (char *)target;
+        } else {
+            const char *cc = getenv("CC");
+            av[n++] = cc && *cc ? (char *)cc : "cc";
+            av[n++] = "-std=gnu99"; av[n++] = "-x"; av[n++] = "c";
+            av[n++] = "-include"; av[n++] = "include/cx.h";
+        }
+        char sources[1024];
+        size_t len = strlen(src);
+        if (len >= sizeof sources) _exit(125);
+        memcpy(sources, src, len + 1);
+        char *p = sources;
+        do {
+            if (n >= 60) _exit(125);
+            av[n++] = p;
+            p = strchr(p, '\n');
+            if (p) *p++ = 0;
+        } while (p);
+        av[n++] = "-o"; av[n++] = (char *)out; av[n] = 0;
+        execvp(av[0], av);
+        _exit(125);
+    }
+    return pid;
+}
+
+static int reap(int pid, int *rc) {
+    int status, got;
+    do { got = waitpid(pid, &status, 0); } while (got < 0 && errno == EINTR);
+    if (got > 0) *rc = (status & 127) ? 128 + (status & 127) : (status >> 8) & 255;
+    return got;
+}
+
+enum { COMPILE_SLOTS = 8 };
+
+typedef struct {
+    int pid;
+    const char *target, *src;
+    char tmp[512], out[512], log[512];
+} Slot;
+
+static int compile_failed(const Slot *slot, int rc) {
+    fprintf(stderr, "CROSS_COMPILE_TOOLS_CHECK FAIL target=%s tool=%s rc=%d\n",
+            slot->target ? slot->target : "host-cc", slot->src, rc);
+    FILE *f = fopen(slot->log, "r");
+    if (f) {
+        char line[1024];
+        while (fgets(line, sizeof line, f)) fputs(line, stderr);
+        fclose(f);
+    }
+    return 1;
+}
+
+static int collect_slot(Slot *slots, int *pass, int *host, int *fail) {
+    int rc, pid = reap(-1, &rc);
+    if (pid < 0) return -1;
+    for (int k = 0; k < COMPILE_SLOTS; k++) {
+        Slot *slot = slots + k;
+        if (slot->pid != pid) continue;
+        if (rc) *fail += compile_failed(slot, rc);
+        else if (slot->target) (*pass)++;
+        else (*host)++;
+        unlink(slot->out);
+        unlink(slot->log);
+        slot->pid = 0;
+        return k;
+    }
+    return -1;
+}
+
+static int run_jobs(const Suite *s, const char *cx, const char *tmp, int *pass, int *host) {
+    Slot slots[COMPILE_SLOTS] = {0};
+    for (int k = 0; k < COMPILE_SLOTS; k++) {
+        Slot *slot = slots + k;
+        /* cx can rewrite content-addressed files in TMPDIR. Share only within a slot. */
+        snprintf(slot->tmp, sizeof slot->tmp, "%s/w%d", tmp, k);
+        snprintf(slot->out, sizeof slot->out, "%s/w%d/out.bin", tmp, k);
+        snprintf(slot->log, sizeof slot->log, "%s/w%d/compile.log", tmp, k);
+        if (mkdir(slot->tmp, 0700)) {
+            fprintf(stderr, "CROSS_COMPILE_TOOLS_CHECK FAIL create worker directory\n");
+            return 1;
+        }
+    }
+    int running = 0, fail = 0;
+    /* Start the slower host recipes first; backfill each slot as soon as it exits. */
+    for (int arm = 6; arm >= 0; arm--) {
+        for (int i = 0; i < s->count; i++) {
+            const Tool *tool = s->tools + i;
+            if (!(tool->arms & (1 << arm))) continue;
+            int k = 0;
+            if (running == COMPILE_SLOTS) {
+                k = collect_slot(slots, pass, host, &fail);
+                if (k < 0) goto wait_failed;
+                running--;
+            } else {
+                while (slots[k].pid) k++;
+            }
+            Slot *slot = slots + k;
+            slot->target = arm == 6 ? 0 : targets[arm];
+            slot->src = tool->path;
+            int pid = spawn_compile(cx, slot->target, slot->src, slot->tmp, slot->out, slot->log);
+            if (pid < 0) fail += compile_failed(slot, 125);
+            else { slot->pid = pid; running++; }
+        }
+    }
+    while (running > 0) {
+        if (collect_slot(slots, pass, host, &fail) < 0) goto wait_failed;
+        running--;
+    }
+    return fail;
+
+wait_failed:
+    fprintf(stderr, "CROSS_COMPILE_TOOLS_CHECK FAIL wait for compiler\n");
+    for (int k = 0; k < COMPILE_SLOTS; k++) {
+        int rc;
+        if (slots[k].pid) reap(slots[k].pid, &rc);
+    }
+    return fail + 1;
+}
+
+static int write_text(const char *path, const char *data) {
+    FILE *f = fopen(path, "w");
+    if (!f) return 0;
+    int ok = fputs(data, f) >= 0;
+    return fclose(f) == 0 && ok;
+}
+
+static int rejected_symbol(const char *log) {
+    FILE *f = fopen(log, "r");
+    if (!f) return 0;
+    char line[1024];
+    int ok = 0;
+    while (fgets(line, sizeof line, f)) {
+        if (strstr(line, "unresolved symbol") && strstr(line, "cx_ci_negative_undefined")) ok = 1;
+    }
+    fclose(f);
+    return ok;
+}
+
+static int negatives(const char *cx, const char *tmp, const char *out, const char *log) {
+    char src[512], table[512], workflow[512];
+    snprintf(src, sizeof src, "%s/neg.cx", tmp);
+    snprintf(table, sizeof table, "%s/gates.tsv", tmp);
+    snprintf(workflow, sizeof workflow, "%s/workflow.yml", tmp);
+    if (!write_text(src, "int main(void) { return cx_ci_negative_undefined(); }\n") ||
+        !write_text(table, "id\tscope\tseconds\treceipt\targv\nnew\tci\t9\t-\t@g3 -run tools/neg.cx --\n") ||
+        !write_text(workflow, "target: lnx/x86_64\ntarget: lnx/arm64\ntarget: osx/x86_64\ntarget: osx/arm64\ntarget: win/x86_64\ntarget: win/arm64\nsteps:\n      - name: Inject\n        if: matrix.name == 'linux-x86_64'\n        run: cx -b lnx/arm64 tools/neg.cx\n")) return 0;
+    int ok = 1;
+    for (int i = 0; i < 2; i++) {
+        Suite discovered = {0};
+        int shared = 0;
+        int read_ok = i ? read_workflow(&discovered, workflow, &shared) : read_table(&discovered, table, 1);
+        int found = read_ok && discovered.count == 1 && discovered.tools[0].arms == (1 << i) && !strcmp(discovered.tools[0].path, "tools/neg.cx");
+        free(discovered.tools);
+        int rc = 125;
+        int pid = found ? spawn_compile(cx, targets[i], src, tmp, out, log) : -1;
+        if (pid > 0) reap(pid, &rc);
+        unlink(out);
+        if (rc != 1 || !rejected_symbol(log)) ok = 0;
+        else printf("CROSS_COMPILE_TOOLS_NEG source=%s compiler_rc=1 PASS\n", i ? "workflow" : "table");
+    }
+    return ok;
+}
+
+static int wrapper_tools(Suite *s, const char *wrapper, int arms) {
+    FILE *f = fopen(wrapper, "r");
+    if (!f) return 0;
+    int ok = 1;
+    char line[2048];
+    while (ok && fgets(line, sizeof line, f)) {
+        if (!strchr(line, '\n')) { ok = 0; break; }
+        int mask = arms;
+        if (strstr(line, "\"tools/prepush-gates.cx\"")) mask = 1;
+        ok = scan_paths(s, line, mask);
+    }
+    if (ferror(f)) ok = 0;
+    fclose(f);
+    return ok;
+}
+
+/* Keep preexisting portability probes beyond this workflow's native recipes. */
+static int retained_probes(Suite *s) {
+    DIR *dir = opendir("tools");
+    if (!dir) return 0;
+    int ok = 1;
+    struct dirent *entry;
+    while (ok && (entry = readdir(dir))) {
+        const char *name = entry->d_name;
+        int len = (int)strlen(name);
+        if (len <= 6 || strncmp(name, "ci-", 3) || strcmp(name + len - 3, ".cx")) continue;
+        char path[256];
+        int n = snprintf(path, sizeof path, "tools/%s", name);
+        ok = n > 0 && n < (int)sizeof path && add(s, path, n, 1);
+    }
+    closedir(dir);
+    const char *rules = "tools/check-rule-gates.cx";
+    const char *cli = "tests/cli/check-output-guard.cx";
+    return ok && add(s, rules, (int)strlen(rules), UNIX_ARMS) &&
+           add(s, cli, (int)strlen(cli), 1);
 }
 
 int main(int argc, char **argv) {
-    if (argc < 2 || !argv[1][0]) {
-        fprintf(stderr, "usage: check-cross-compile-tools <g3_bin>\n");
+    if (argc != 2 || !argv[1][0]) { fprintf(stderr, "usage: check-cross-compile-tools G3\n"); return 2; }
+    Suite s = {0};
+    int shared = 0;
+    if (!read_workflow(&s, ".github/workflows/cx-behav-gate.yml", &shared) || shared != 1 ||
+        !read_table(&s, "facts/prepush-gates.tsv", shared) ||
+        !wrapper_tools(&s, "tools/ci-behav-gate.cx", UNIX_ARMS) ||
+        !wrapper_tools(&s, "tools/ci-behav-win.cx", WIN_ARMS) || !retained_probes(&s) || !s.count) {
+        fprintf(stderr, "REFUSE CROSS_COMPILE_TOOLS_CHECK invalid or unsupported CI inputs\n");
+        free(s.tools);
         return 2;
     }
-    const char *cx = argv[1];
-    char tmp[] = "/tmp/cx-xctools.XXXXXX";
-    if (!mkdtemp(tmp)) {
-        fprintf(stderr, "CROSS_COMPILE_TOOLS_CHECK FAIL mkdtemp\n");
-        return 1;
+    const char *root = getenv("TMPDIR");
+    if (!root || !*root) root = "/tmp";
+    char tmp[384], out[512], log[512];
+    int n = snprintf(tmp, sizeof tmp, "%s/cx-xctools.XXXXXX", root);
+    if (n < 0 || n >= (int)sizeof tmp || !mkdtemp(tmp)) { free(s.tools); return 2; }
+    snprintf(out, sizeof out, "%s/out.bin", tmp);
+    snprintf(log, sizeof log, "%s/compile.log", tmp);
+    int pass = 0, host = 0, fail = 0;
+    int tool_inputs = 0;
+    for (int i = 0; i < s.count; i++) {
+        Tool *tools = s.tools;
+        const char *src = tools[i].path;
+        tool_inputs++;
+        for (const char *p = src; *p; p++) if (*p == '\n') tool_inputs++;
     }
-
-    const char *unix_targets[4];
-    unix_targets[0] = "lnx/x86_64";
-    unix_targets[1] = "lnx/arm64";
-    unix_targets[2] = "osx/x86_64";
-    unix_targets[3] = "osx/arm64";
-
-    const char *unix_tools[8];
-    unix_tools[0] = "tools/check-std-lock.cx";
-    unix_tools[1] = "tools/check-cx-identity.cx";
-    unix_tools[2] = "tools/gen-libc-embed.cx";
-    unix_tools[3] = "tools/check-libc-parity.cx";
-    unix_tools[4] = "tools/check-refuse-ratchet.cx";
-    unix_tools[5] = "tools/check-conform.cx";
-    unix_tools[6] = "tools/check-rule-gates.cx";
-    unix_tools[7] = "tools/ci-behav-gate.cx";
-
-    const char *win_targets[2];
-    win_targets[0] = "win/x86_64";
-    win_targets[1] = "win/arm64";
-
-    char outp[256];
-    snprintf(outp, 256, "%s/out.bin", tmp);
-    int passed = 0;
-    int fail = 0;
-
-    for (int w = 0; w < 4 && !fail; w++) {
-        for (int t = 0; t < 8 && !fail; t++) {
-            int rc = run_compile(cx, unix_targets[w], unix_tools[t], outp);
-            unlink(outp);
-            if (rc != 0) {
-                fprintf(stderr, "CROSS_COMPILE_TOOLS_CHECK FAIL target=%s tool=%s rc=%d\n",
-                        unix_targets[w], unix_tools[t], rc);
-                fail = 1;
-            } else passed++;
-        }
+    fail = run_jobs(&s, argv[1], tmp, &pass, &host);
+    if (!fail && !negatives(argv[1], tmp, out, log)) {
+        fprintf(stderr, "CROSS_COMPILE_TOOLS_CHECK FAIL discovery negative control\n");
+        fail++;
     }
-    for (int w = 0; w < 2 && !fail; w++) {
-        for (int t = 0; t < 4 && !fail; t++) {
-            int rc = run_compile(cx, win_targets[w], unix_tools[t], outp);
-            unlink(outp);
-            if (rc != 0) {
-                fprintf(stderr, "CROSS_COMPILE_TOOLS_CHECK FAIL target=%s tool=%s rc=%d\n",
-                        win_targets[w], unix_tools[t], rc);
-                fail = 1;
-            } else passed++;
-        }
-    }
-    /* linux-x86_64 host-only CI gates */
-    const char *x64_only[2];
-    x64_only[0] = "tools/prepush-gates.cx";
-    x64_only[1] = "tools/check-no-include.cx";
-    for (int t = 0; t < 2 && !fail; t++) {
-        int rc = run_compile(cx, "lnx/x86_64", x64_only[t], outp);
-        unlink(outp);
-        if (rc != 0) {
-            fprintf(stderr, "CROSS_COMPILE_TOOLS_CHECK FAIL target=lnx/x86_64 tool=%s rc=%d\n",
-                    x64_only[t], rc);
-            fail = 1;
-        } else passed++;
-    }
-
-    /* Auto-discover all tools/ci-*.cx on lnx/x86_64 + CI-compiled tests/cli/check-output-guard.cx */
-    {
-        void *d = opendir("tools");
-        if (d) {
-            struct dirent *de;
-            while (!fail && (de = readdir(d)) != 0) {
-                int nl = (int)strlen(de->d_name);
-                if (nl > 6 && strncmp(de->d_name, "ci-", 3) == 0 &&
-                    strcmp(de->d_name + nl - 3, ".cx") == 0) {
-                    char sp[256];
-                    snprintf(sp, sizeof sp, "tools/%s", de->d_name);
-                    int rc = run_compile(cx, "lnx/x86_64", sp, outp);
-                    unlink(outp);
-                    if (rc != 0) {
-                        fprintf(stderr, "CROSS_COMPILE_TOOLS_CHECK FAIL target=lnx/x86_64 auto=%s rc=%d\n", sp, rc);
-                        fail = 1;
-                    } else passed++;
-                }
-            }
-            closedir(d);
-        }
-        if (!fail) {
-            int rc = run_compile(cx, "lnx/x86_64", "tests/cli/check-output-guard.cx", outp);
-            unlink(outp);
-            if (rc != 0) {
-                fprintf(stderr, "CROSS_COMPILE_TOOLS_CHECK FAIL target=lnx/x86_64 tool=tests/cli/check-output-guard.cx rc=%d\n", rc);
-                fail = 1;
-            } else passed++;
-        }
-    }
-
-    /* Negative control: unresolved symbol MUST FAIL */
-    char neg_src[256];
-    snprintf(neg_src, 256, "%s/neg_unresolved.cx", tmp);
-    void *nf = fopen(neg_src, "wb");
-    if (!nf) fail = 1;
-    else {
-        fputs("int main(void) { return definitely_missing_sym_xyz(); }\n", nf);
-        fclose(nf);
-        int neg_rc = run_compile(cx, "lnx/arm64", neg_src, outp);
-        unlink(neg_src);
-        unlink(outp);
-        if (neg_rc == 0) {
-            fprintf(stderr, "CROSS_COMPILE_TOOLS_CHECK FAIL neg_unresolved unexpectedly passed\n");
-            fail = 1;
-        }
-    }
-    rmdir(tmp);
-    if (fail) return 1;
-    printf("CROSS_COMPILE_TOOLS_CHECK passed=%d neg_unresolved=PASS PASS\n", passed);
-    return 0;
+    cx_rmtree(tmp);
+    free(s.tools);
+    printf("CROSS_COMPILE_TOOLS_CHECK recipes=%d tool_inputs=%d passed=%d host=%d fail=%d neg_table=%s neg_workflow=%s %s\n",
+           s.count, tool_inputs, pass, host, fail, fail ? "NOT_PASS" : "PASS", fail ? "NOT_PASS" : "PASS", fail ? "FAIL" : "PASS");
+    return fail ? 1 : 0;
 }
