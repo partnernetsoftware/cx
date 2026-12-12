@@ -1,0 +1,220 @@
+/* Linux x86-64, from the source root with TMPDIR set for measurements:
+ * cx -run tools/compile-ir.cx -- CANDIDATE_ELF PREVIOUS_ELF [SOURCE]
+ * cx -run tools/compile-ir.cx -- --compare PREVIOUS.callgrind CANDIDATE.callgrind
+ * Exit 1 is reserved for a measured regression; invalid measurements return 2.
+ */
+struct Cost {
+    long ir;
+    char *fn;
+};
+struct Profile {
+    long total;
+    struct Cost hot[10];
+};
+
+/* With string compression and recursion splitting off, Callgrind emits one
+ * fn block per function. For sectionless cx ELFs the fn is an entry VA, not
+ * a symbol name. Keep that exact attribution, even when ob and fl are ???. */
+static void rank_cost(struct Profile *p, char *fn, long ir) {
+    int i = 9;
+    if (ir <= p->hot[i].ir) return;
+    free(p->hot[i].fn);
+    while (i > 0 && ir > p->hot[i - 1].ir) {
+        p->hot[i] = p->hot[i - 1];
+        i--;
+    }
+    p->hot[i].fn = strdup(fn);
+    p->hot[i].ir = ir;
+}
+
+static long count_ir(char *s) {
+    if (*s < '0' || *s > '9') return -1;
+    char *end;
+    long n = strtol(s, &end, 10);
+    return *end || n < 0 || n == 9223372036854775807L ? -1 : n;
+}
+
+static int parse_profile(FILE *f, struct Profile *p) {
+    char line[4096], fn[4096];
+    long summary = 0, sum = 0, self = 0;
+    int events = 0, edge = 0, positions = 0;
+    fn[0] = 0;
+    while (fgets(line, sizeof line, f)) {
+        char *nl = strchr(line, '\n');
+        if (!nl) return 0;
+        *nl = 0;
+        if (!*line || line[0] == '#') continue;
+        if (p->total) return 0;
+        if (line[0] >= '0' && line[0] <= '9') {
+            char *cost = strchr(line, ' ');
+            if (!cost || !*fn) return 0;
+            long ir = count_ir(cost + 1);
+            if (ir < 0) return 0;
+            /* The row immediately after calls= is inclusive callee cost. */
+            if (!edge) {
+                if (ir > summary - sum) return 0;
+                sum += ir;
+                self += ir;
+            }
+            edge = 0;
+        } else if (edge) return 0;
+        else if (!strncmp(line, "calls=", 6)) edge = 1;
+        else if (!strncmp(line, "fn=", 3)) {
+            rank_cost(p, fn, self);
+            strcpy(fn, line + 3);
+            self = 0;
+        } else if (!strncmp(line, "positions:", 10)) {
+            if (positions || strcmp(line, "positions: line")) return 0;
+            positions = 1;
+        } else if (!strncmp(line, "events:", 7)) {
+            if (events || strcmp(line, "events: Ir")) return 0;
+            events = 1;
+        } else if (!strncmp(line, "summary: ", 9)) {
+            if (summary) return 0;
+            summary = count_ir(line + 9);
+            if (summary <= 0) return 0;
+        } else if (!strncmp(line, "totals: ", 8)) {
+            rank_cost(p, fn, self);
+            p->total = count_ir(line + 8);
+            if (p->total <= 0 || p->total != summary || sum != summary) return 0;
+        }
+    }
+    return !ferror(f) && events && positions && p->total > 0;
+}
+
+static int load_profile(char *path, struct Profile *p) {
+    FILE *f = fopen(path, "r");
+    int ok = f && parse_profile(f, p);
+    if (f) fclose(f);
+    if (!ok) fprintf(stderr, "COMPILE_IR invalid or incomplete Ir profile: %s\n", path);
+    return ok;
+}
+
+static int compare(char *source, char *before, char *after) {
+    struct Profile a, b;
+    memset(&a, 0, sizeof a);
+    memset(&b, 0, sizeof b);
+    int rc = 2;
+    if (load_profile(before, &a) && load_profile(after, &b)) {
+        long delta = b.total - a.total;
+        rc = delta > a.total / 20;
+        printf("COMPILE_IR %s source=%s previous=%ld candidate=%ld delta_pct=%.3f limit_pct=5\n",
+               rc ? "FAIL" : "PASS", source, a.total, b.total, 100.0 * delta / a.total);
+        if (rc) {
+            printf("COMPILE_IR candidate top 10 by self Ir (fn is a symbol or Callgrind entry address)\n");
+            for (int i = 0; i < 10 && b.hot[i].ir; i++)
+                printf("COMPILE_IR_HOT rank=%d self_ir=%ld fn=%s\n", i + 1, b.hot[i].ir, b.hot[i].fn);
+        }
+    }
+    for (int i = 0; i < 10; i++) {
+        free(a.hot[i].fn);
+        free(b.hot[i].fn);
+    }
+    return rc;
+}
+
+static int native_elf(char *path) {
+    unsigned char h[20];
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    int ok = fread(h, 1, sizeof h, f) == sizeof h && !memcmp(h, "\177ELF", 4) &&
+             h[4] == 2 && h[5] == 1 && h[18] == 62 && h[19] == 0;
+    fclose(f);
+    return ok;
+}
+
+static int profile(char *cx, char *source, char *output, char *log) {
+    char option[4096 + sizeof "--callgrind-out-file="];
+    int n = snprintf(option, sizeof option, "--callgrind-out-file=%s", log);
+    if (n < 0 || n >= (int)sizeof option) return 0;
+    char *av[] = {"/usr/bin/env", "valgrind", "--quiet", "--tool=callgrind", "--compress-strings=no",
+                  "--compress-pos=no", "--separate-recs=1", option, cx, "-b", "lnx/x86_64",
+                  source, "-o", output, 0};
+    char *out = 0;
+    size_t len = 0;
+    int status = cx_runv_timeout(av, 10, &out, &len);
+    int ok = !status && native_elf(output);
+    if (!ok && len) fwrite(out, 1, len, stderr);
+    free(out);
+    unlink(output);
+    if (!ok) fprintf(stderr, "COMPILE_IR failed: compiler=%s source=%s status=%d\n", cx, source, status);
+    return ok;
+}
+
+static int measure(char *candidate, char *previous, char *source) {
+    const char *tmp = getenv("TMPDIR");
+    char dir[4096], output[4096], before[4096], after[4096];
+    if (!tmp || tmp[0] != '/' || cx_path_join(dir, sizeof dir, tmp, "cx-compile-ir.XXXXXX") ||
+        !mkdtemp(dir)) {
+        fprintf(stderr, "COMPILE_IR cannot create scratch directory under TMPDIR\n");
+        return 2;
+    }
+    int rc = 2;
+    if (!cx_path_join(output, sizeof output, dir, "program") &&
+        !cx_path_join(before, sizeof before, dir, "previous") &&
+        !cx_path_join(after, sizeof after, dir, "candidate") &&
+        profile(previous, source, output, before) && profile(candidate, source, output, after))
+        rc = compare(source, before, after);
+    return cx_rmtree(dir) ? 2 : rc;
+}
+
+/* gh release list (non-TTY) ends each row with TAG and PUBLISHED AT.
+ * Select the newest stable version strictly before VERSION, even on a
+ * post-publication rerun when the candidate itself is already Latest. */
+static int version(char *s, int *v) {
+    char tail;
+    return sscanf(s, "%d.%d.%d %c", &v[0], &v[1], &v[2], &tail) == 3 &&
+           v[0] >= 0 && v[1] >= 0 && v[2] >= 0;
+}
+
+static int older(int *a, int *b) {
+    for (int i = 0; i < 3; i++) if (a[i] != b[i]) return a[i] < b[i];
+    return 0;
+}
+
+static int previous_tag(char *version_file, char *list) {
+    int current[3], best[3] = {-1, 0, 0};
+    char line[4096];
+    FILE *f = fopen(version_file, "r");
+    if (!f) return 2;
+    int ok = fgets(line, sizeof line, f) && version(line, current);
+    fclose(f);
+    if (!ok) return 2;
+    f = fopen(list, "r");
+    if (!f) return 2;
+    while (fgets(line, sizeof line, f)) {
+        char *date = strrchr(line, '\t');
+        if (!date || !strchr(date, '\n')) { ok = 0; break; }
+        *date = 0;
+        char *tag = strrchr(line, '\t');
+        int v[3];
+        if (!tag || tag[1] != 'v' || !version(tag + 2, v)) continue;
+        if (older(v, current) && older(best, v)) memcpy(best, v, sizeof best);
+    }
+    ok = ok && !ferror(f) && best[0] >= 0;
+    fclose(f);
+    if (!ok) { fprintf(stderr, "COMPILE_IR no previous public release in %s\n", list); return 2; }
+    printf("tag=v%d.%d.%d\n", best[0], best[1], best[2]);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[1], "--previous-tag")) return previous_tag(argv[2], argv[3]);
+    if (argc == 4 && !strcmp(argv[1], "--compare")) return compare("replay", argv[2], argv[3]);
+    if ((argc != 3 && argc != 4) || !native_elf(argv[1]) || !native_elf(argv[2])) {
+        fprintf(stderr, "usage: compile-ir CANDIDATE_ELF PREVIOUS_ELF [SOURCE] (linux-x86_64)\n");
+        return 2;
+    }
+    if (argc == 4) return measure(argv[1], argv[2], argv[3]);
+    /* Three compile-only programs from check-real-corpus.cx's cx_tools_ok. */
+    char *sources[] = {"bench/fib.c", "tools/check-refuse-ratchet.cx", "tools/check-libc-parity.cx",
+                       "tools/check-cross-gen.cx"};
+    int failed = 0, errors = 0;
+    for (int i = 0; i < 4; i++) {
+        int rc = measure(argv[1], argv[2], sources[i]);
+        if (rc == 1) failed++;
+        if (rc == 2) errors++;
+    }
+    printf("COMPILE_IR_SUMMARY measured=%d expected=4 regressions=%d errors=%d\n", 4 - errors, failed, errors);
+    return errors ? 2 : failed != 0;
+}

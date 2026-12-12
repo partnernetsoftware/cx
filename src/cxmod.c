@@ -400,25 +400,8 @@ int cxm_goodname(char *w, int n) {
 #if defined(_WIN32)
 int *_ux_errno(void);
 #define CXM_STAT_ERRNO (*_ux_errno())
-static DIR *cxm_opendir(char *dir) {
-    /* Temporary seed compatibility (rule-gates: win32-seed-opendir, expires v0.5.118).
-       Remove this preflight and its UCRT mode-byte access when the pinned seed
-       includes the shared Win32 opendir errno fix and both Windows native lanes
-       still refuse non-directory/access errors. _stat64 needs no trailing slash
-       except at a volume root. */
-    int n = cxm_len(dir);
-    if (n > 1 && dir[n - 1] == '/' && !(n == 3 && dir[1] == ':')) dir[n - 1] = 0;
-    struct stat st;
-    if (stat(dir, &st) != 0) { errno = CXM_STAT_ERRNO; return 0; }
-    /* UCRT _stat64 stores the 16-bit mode at byte 6. */
-    const unsigned char *raw = (const unsigned char *)&st;
-    if ((raw[7] & 0xf0) != 0x40) { errno = ENOTDIR; return 0; }
-    errno = 0;
-    return opendir(dir);
-}
 #else
 #define CXM_STAT_ERRNO errno
-#define cxm_opendir opendir
 #endif
 
 #if defined(__CX_WIN_FILEID__)
@@ -844,7 +827,7 @@ static int cxm_candidates(int u, int line, char *w, int n, char *path, char *pic
     char dir[CXM_PATHW];
     if (slash) cxm_cpyn(dir, path, slash, CXM_PATHW);
     else cxm_cpy(dir, ".", CXM_PATHW);
-    DIR *dp = cxm_opendir(dir);
+    DIR *dp = opendir(dir);
     if (!dp) {
         if (hint || errno == ENOENT) return found;
         return cxm_rootbad(u, line, dir, "cannot read module candidate directory");
@@ -2692,6 +2675,12 @@ int cxm_plan_memory(char **paths, int n) {
 /* the k-th interface file unit u is compiled with (after cx.h and the -include list) */
 char *cxm_incpath(int u, int k) { int x; x = cxm_inc[u][k]; if (x < 0) return cxm_renpool[0 - x - 1]; return (x & 1) ? cxm_full[x / 2] : cxm_typ[x / 2]; }
 int cxm_nincof(char *path) { int u; u = cxm_find(path); return u >= 0 ? cxm_ninc[u] : 0; }
+/* On the checked DAG every direct dependency has a strictly smaller closure. */
+int cxm_dependency_count(int u) {
+    int n = 0, v = 0;
+    while (v < cxm_n) { if (cxm_reach[u][v]) n = n + 1; v = v + 1; }
+    return n;
+}
 /* -cx-plan: index, path, forced includes (cx.h for a .cx unit, the -include list, the interfaces), one unit a line */
 int cxm_planprint(char **opt, int nopt) {
     int u; int k;

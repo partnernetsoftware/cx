@@ -34,6 +34,8 @@ cx <subcommand> [options] [target] [args...]
 
 ### Backward Compatibility Mode
 
+The internal diagnostic `CX_CLI_INVENTORY=1` lists parser entries on stderr when general help is requested; it is not a command-line option and does not change help on stdout.
+
 When invoked with legacy flags (`cx -c`, `cx -S`, `cx -cx-plan`, or `sh ./cx.com file.cx -- args`), `cx.com` preserves `unisacc` driver behavior for one transition cycle (`v0.2.x`) so existing fleet scripts continue working unmodified.
 
 ---

@@ -1,0 +1,303 @@
+/* cx tools/p9-macho.cx -- x86_64|arm64 MANIFEST OUT CODE
+ * CODE begins with int main(void); it calls the 16-byte entries immediately
+ * following it in manifest order. dyld invokes main and handles its return.
+ * The native runner signs the resulting executable before running it. */
+
+#define MAX_IMPORTS 128
+#define IMAGE_BASE 0x100000000ULL
+
+struct Import {
+    char *key;
+    char *name;
+    int data;
+};
+
+static int identifier(const char *s) {
+    if (!*s || (*s >= '0' && *s <= '9')) return 0;
+    for (; *s; s++) {
+        if ((*s < 'a' || *s > 'z') && (*s < 'A' || *s > 'Z') &&
+            (*s < '0' || *s > '9') && *s != '_') return 0;
+    }
+    return 1;
+}
+
+static int darwin_name(char *name, int arm) {
+    char *suffix = strchr(name, '$');
+    if (!suffix) return identifier(name);
+    if (strcmp(suffix, "$DARWIN_EXTSN") && (arm || strcmp(suffix, "$INODE64"))) return 0;
+    *suffix = 0;
+    int ok = identifier(name);
+    *suffix = '$';
+    return ok;
+}
+
+/* Split the LF-terminated input in place. Reject ambiguous keys and slots. */
+static int parse(char *p, int arm, struct Import *items, unsigned *names) {
+    int count = 0;
+    while (*p) {
+        if (count == MAX_IMPORTS) return 0;
+        char *end = strchr(p, '\n');
+        if (!end) return 0;
+        *end = 0;
+        char *name = strchr(p, '\t');
+        if (!name) return 0;
+        *name++ = 0;
+        char *kind = strchr(name, '\t');
+        if (!kind) return 0;
+        *kind++ = 0;
+        if (!identifier(p) || !darwin_name(name, arm) || !strcmp(name, "main")) return 0;
+        int data = !strcmp(kind, "data");
+        if (!data && strcmp(kind, "func")) return 0;
+        for (int i = 0; i < count; i++) {
+            if (!strcmp(p, items[i].key) || !strcmp(name, items[i].name)) return 0;
+        }
+        items[count].key = p;
+        items[count].name = name;
+        items[count].data = data;
+        *names += strlen(name) + 2; /* Mach-O underscore and NUL */
+        count++;
+        p = end + 1;
+    }
+    return count;
+}
+
+static void put16(unsigned char *p, unsigned v) {
+    p[0] = v;
+    p[1] = v >> 8;
+}
+
+static void put32(unsigned char *p, unsigned v) {
+    put16(p, v);
+    put16(p + 2, v >> 16);
+}
+
+static void put64(unsigned char *p, uint64_t v) {
+    put32(p, (unsigned)v);
+    put32(p + 4, (unsigned)(v >> 32));
+}
+
+static unsigned align_up(unsigned n, unsigned a) {
+    return (n + a - 1) & ~(a - 1);
+}
+
+static void command(unsigned char *p, unsigned type, unsigned size) {
+    put32(p, type);
+    put32(p + 4, size);
+}
+
+static void segment(unsigned char *p, const char *name, uint64_t address, uint64_t vmsize,
+                    unsigned off, unsigned size, unsigned prot, int section) {
+    command(p, 0x19, 72 + 80 * section); /* LC_SEGMENT_64 */
+    memcpy(p + 8, name, strlen(name));
+    put64(p + 24, address);
+    put64(p + 32, vmsize);
+    put64(p + 40, off);
+    put64(p + 48, size);
+    put32(p + 56, prot);
+    put32(p + 60, prot);
+    put32(p + 64, section);
+}
+
+static void section(unsigned char *seg, const char *name, unsigned off, unsigned size,
+                    unsigned alignment, unsigned flags) {
+    unsigned char *s = seg + 72;
+    memcpy(s, name, strlen(name));
+    memcpy(s + 16, seg + 8, 16);
+    put64(s + 32, IMAGE_BASE + off);
+    put64(s + 40, size);
+    put32(s + 48, off);
+    put32(s + 52, alignment);
+    put32(s + 64, flags);
+}
+
+/* The GOT is at most 1024 bytes, in the next segment after the stubs.
+ * Even across a page boundary the positive displacements fit both ISAs. */
+static void entry(unsigned char *buf, unsigned pc, unsigned slot, int arm, int data) {
+    unsigned char *p = buf + pc;
+    if (arm) {
+        /* ADRP always uses 4 KiB pages, even for a 16 KiB Mach-O. */
+        unsigned pages = (slot >> 12) - (pc >> 12);
+        put32(p, 0x90000010u | ((pages & 3) << 29) | ((pages >> 2) << 5));
+        /* ldr x0 or x16, [x16, #pageoff]; ret or br x16 */
+        put32(p + 4, (data ? 0xf9400200u : 0xf9400210u) | (((slot & 4095) >> 3) << 10));
+        put32(p + 8, data ? 0xd65f03c0u : 0xd61f0200u);
+        put32(p + 12, 0xd503201fu);
+    } else {
+        memset(p, 0x90, 16);
+        if (data) {
+            /* mov rax, [rip+disp32]; ret: return the address, not *address. */
+            p[0] = 0x48; p[1] = 0x8b; p[2] = 0x05;
+            put32(p + 3, slot - pc - 7);
+            p[7] = 0xc3;
+        } else {
+            p[0] = 0xff; p[1] = 0x25;
+            put32(p + 2, slot - pc - 6);
+        }
+    }
+}
+
+static void fixups(unsigned char *f, unsigned got, unsigned page, int n) {
+    /* dyld_chained_fixups_header, followed by starts, imports and strings. */
+    put32(f + 4, 32);
+    put32(f + 8, 80);
+    put32(f + 12, 80 + 4 * n);
+    put32(f + 16, n);
+    put32(f + 20, 1); /* DYLD_CHAINED_IMPORT */
+    unsigned char *starts = f + 32;
+    put32(starts, 4);
+    put32(starts + 4 + 2 * 4, 24); /* Only segment 2 (__DATA) has a chain. */
+    unsigned char *s = starts + 24;
+    put32(s, 24);
+    put16(s + 4, page);
+    put16(s + 6, 2); /* DYLD_CHAINED_PTR_64, stride 4 */
+    put64(s + 8, got);
+    put16(s + 20, 1); /* one page, first fixup at offset 0 */
+}
+
+static int emit(const char *path, int arm, struct Import *items, int n,
+                unsigned names, FILE *code, unsigned length) {
+    unsigned page = arm ? 16384 : 4096;
+    unsigned text = arm ? 4096 : 1024;
+    unsigned text_size = length + 16 * n;
+    unsigned got = align_up(text + text_size, page);
+    unsigned link = got + page;
+    unsigned fix_size = align_up(80 + 4 * n + names, 8);
+    unsigned exports = link + fix_size;
+    unsigned sym = exports + 16;
+    unsigned indirect = sym + 16 * (n + 1);
+    unsigned str = align_up(indirect + 4 * n, 8);
+    unsigned str_size = align_up(8 + names, 8);
+    unsigned total = str + str_size;
+    if (total > 0x7fffffffu) return 0;
+    unsigned char *buf = calloc(1, total);
+    if (!buf) return 0;
+    if (fread(buf + text, 1, length, code) != length) { free(buf); return 0; }
+
+    put32(buf, 0xfeedfacfu);
+    put32(buf + 4, arm ? 0x0100000c : 0x01000007);
+    put32(buf + 8, arm ? 0 : 3);
+    put32(buf + 12, 2); /* MH_EXECUTE */
+    put32(buf + 16, 12);
+    put32(buf + 24, 0x00200085); /* PIE, two-level namespace, dyld, no undefined refs */
+    unsigned char *p = buf + 32;
+    segment(p, "__PAGEZERO", 0, IMAGE_BASE, 0, 0, 0, 0);
+    p += 72;
+    segment(p, "__TEXT", IMAGE_BASE, got, 0, got, 5, 1);
+    section(p, "__text", text, text_size, 4, 0x80000400u);
+    p += 152;
+    segment(p, "__DATA", IMAGE_BASE + got, page, got, page, 3, 1);
+    section(p, "__got", got, 8 * n, 3, 6); /* S_NON_LAZY_SYMBOL_POINTERS */
+    p += 152;
+    segment(p, "__LINKEDIT", IMAGE_BASE + link, align_up(total - link, page),
+            link, total - link, 1, 0);
+    p += 72;
+    command(p, 0x80000034u, 16); /* LC_DYLD_CHAINED_FIXUPS */
+    put32(p + 8, link); put32(p + 12, fix_size);
+    p += 16;
+    command(p, 0x80000033u, 16); /* LC_DYLD_EXPORTS_TRIE */
+    put32(p + 8, exports); put32(p + 12, 16);
+    p += 16;
+    command(p, 2, 24); /* LC_SYMTAB */
+    put32(p + 8, sym); put32(p + 12, n + 1);
+    put32(p + 16, str); put32(p + 20, str_size);
+    p += 24;
+    command(p, 0xb, 80); /* LC_DYSYMTAB: one definition, then n imports */
+    put32(p + 20, 1); put32(p + 24, 1); put32(p + 28, n);
+    put32(p + 56, indirect); put32(p + 60, n);
+    p += 80;
+    command(p, 0xe, 32); /* LC_LOAD_DYLINKER */
+    put32(p + 8, 12); memcpy(p + 12, "/usr/lib/dyld", 14);
+    p += 32;
+    command(p, 0x32, 24); /* LC_BUILD_VERSION: macOS 11.0, SDK 11.3 */
+    put32(p + 8, 1); put32(p + 12, 0xb0000); put32(p + 16, 0xb0300);
+    p += 24;
+    command(p, 0x80000028u, 24); /* LC_MAIN */
+    put64(p + 8, text);
+    p += 24;
+    command(p, 0xc, 56); /* LC_LOAD_DYLIB: ordinal 1 */
+    put32(p + 8, 24); put32(p + 12, 2);
+    put32(p + 16, 0x05000000); put32(p + 20, 0x10000);
+    memcpy(p + 24, "/usr/lib/libSystem.B.dylib", 27);
+    p += 56;
+    put32(buf + 20, p - buf - 32);
+
+    /* One export edge to a terminal at byte 9: flags=0, two-byte ULEB offset. */
+    unsigned char *trie = buf + exports;
+    trie[1] = 1; memcpy(trie + 2, "_main", 6); trie[8] = 9;
+    trie[9] = 3; trie[11] = 0x80 | (text & 127); trie[12] = text >> 7;
+    memcpy(buf + str + 1, "_main", 6);
+    put32(buf + sym, 1);
+    buf[sym + 4] = 0x0f; buf[sym + 5] = 1; /* N_SECT | N_EXT, __text */
+    put64(buf + sym + 8, IMAGE_BASE + text);
+
+    unsigned char *f = buf + link;
+    fixups(f, got, page, n);
+    unsigned pos = 0;
+    for (int i = 0; i < n; i++) {
+        unsigned slot = got + 8 * i;
+        entry(buf, text + length + 16 * i, slot, arm, items[i].data);
+        /* bind=1, next=2 (8 bytes) except for the final slot, ordinal=i. */
+        put32(buf + slot, i);
+        put32(buf + slot + 4, i + 1 == n ? 0x80000000u : 0x80100000u);
+        put32(f + 80 + 4 * i, (pos << 9) | 1);
+        unsigned char *name = f + 80 + 4 * n + pos;
+        unsigned size = strlen(items[i].name) + 2;
+        name[0] = '_'; memcpy(name + 1, items[i].name, size - 1);
+        memcpy(buf + str + 8 + pos, name, size);
+        unsigned char *nl = buf + sym + 16 * (i + 1);
+        put32(nl, 8 + pos);
+        nl[4] = 1; nl[7] = 1; /* N_UNDF | N_EXT, libSystem ordinal 1 */
+        put32(buf + indirect + 4 * i, i + 1);
+        pos += size;
+    }
+    FILE *out = fopen(path, "wb");
+    int ok = out && fwrite(buf, 1, total, out) == total;
+    if (out && fclose(out)) ok = 0;
+    free(buf);
+    return ok && !chmod(path, 0755);
+}
+
+static long file_size(FILE *file) {
+    if (!file || fseek(file, 0, SEEK_END)) return -1;
+    long n = ftell(file);
+    if (fseek(file, 0, SEEK_SET)) return -1;
+    return n;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 5 || (strcmp(argv[1], "x86_64") && strcmp(argv[1], "arm64"))) {
+        fprintf(stderr, "usage: cx tools/p9-macho.cx -- x86_64|arm64 MANIFEST OUT CODE\n");
+        return 2;
+    }
+    int arm = !strcmp(argv[1], "arm64");
+    FILE *manifest = fopen(argv[2], "rb");
+    long bytes = file_size(manifest);
+    /* Chained import name offsets are 23 bits; the name pool is smaller
+     * than its TSV input. Keep the layout arithmetic below 32-bit wrap. */
+    char *rows = bytes > 0 && bytes <= 0x800000 ? malloc(bytes + 1) : NULL;
+    struct Import items[MAX_IMPORTS];
+    unsigned names = 0;
+    int count = 0;
+    if (rows && fread(rows, 1, bytes, manifest) == bytes && !memchr(rows, 0, bytes)) {
+        rows[bytes] = 0;
+        count = parse(rows, arm, items, &names);
+    }
+    if (manifest) fclose(manifest);
+    if (!count) {
+        fprintf(stderr, "p9-macho: invalid or unreadable manifest: %s\n", argv[2]);
+        free(rows);
+        return 1;
+    }
+    FILE *code = fopen(argv[4], "rb");
+    long length = file_size(code);
+    int ok = 0;
+    if (length <= 0 || length > 0x7fffffff || length % 16) {
+        fprintf(stderr, "p9-macho: expected nonempty 16-byte-aligned code: %s\n", argv[4]);
+    } else {
+        ok = emit(argv[3], arm, items, count, names, code, length);
+        if (!ok) fprintf(stderr, "p9-macho: cannot emit %s\n", argv[3]);
+    }
+    if (code) fclose(code);
+    free(rows);
+    return !ok;
+}

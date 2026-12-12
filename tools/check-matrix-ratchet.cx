@@ -1,8 +1,10 @@
 /* tools/check-matrix-ratchet.cx -- Compare current 432-cell matrix TSV against baseline TSV.
- * Usage: unisacc.com tools/check-matrix-ratchet.cx -- <baseline.tsv> <current.tsv>
+ * Usage: cx tools/check-matrix-ratchet.cx -- BASE CURRENT | --audit CX PKGS SCRATCH
  * Format per line: <cell_id>\t<STATE>\t<detail>  (STATE in OK|WRONG|CRASH|REFUSED|ANON)
  * Refuses if any baseline OK regresses to WRONG/CRASH/REFUSED/ANON, or if current has any WRONG/CRASH.
  */
+#pragma cx use sys.proc
+#pragma cx use sys.time
 
 typedef struct { char id[64]; char st[16]; } Row;
 static Row *B, *C;
@@ -18,7 +20,14 @@ static int load(const char *path, Row **arr, int *n) {
     while (fgets(line, sizeof(line), f)) {
         if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') continue;
         char id[64], st[16];
-        if (sscanf(line, "%63[^\t]\t%15[^\t\r\n]", id, st) == 2) {
+        char *tab = strchr(line,'\t');
+        if (!tab || tab == line || tab-line >= sizeof id) { fclose(f); return 2; }
+        *tab++ = 0;
+        size_t len = strcspn(tab,"\t\r\n");
+        if (!len || len >= sizeof st || !strchr(tab,'\n')) { fclose(f); return 2; }
+        memcpy(id,line,strlen(line)+1);
+        memcpy(st,tab,len); st[len]=0;
+        {
             if ((size_t)*n == cap) {
                 size_t next = cap ? cap * 2 : 64;
                 if (next > 0x7fffffffU || next > (size_t)-1 / sizeof(Row)) {
@@ -50,10 +59,124 @@ static const char *find_st(Row *arr, int n, const char *id) {
     return 0;
 }
 
+/* Run the locked producer unchanged. Each process owns its .bin, .out and
+ * results.tsv. Partition the checked manifest, not the generated C files. */
+enum { SHARDS = 4, PER = MATRIX_CELLS / SHARDS };
+static char dirs[SHARDS][640], runner[640];
+
+static int setup(char *cx, const char *pkgs, const char *root) {
+    if (!pkgs || pkgs[0]!='/' || strlen(pkgs)>480 || root[0]!='/' || strlen(root)>480) return 0;
+    char tables[640], gen[640], src[640], path[704], line[512];
+    snprintf(tables,sizeof tables,"%s/tests/matrix",pkgs);
+    snprintf(gen,sizeof gen,"%s/gen",root);
+    snprintf(runner,sizeof runner,"%s/run",root);
+    char *build[]={cx,src,"-o",gen,0};
+    snprintf(src,sizeof src,"%s/tests/matrix/gen-matrix.cx",pkgs);
+    if (cx_runv_timeout(build,8,0,0)) return 0;
+    snprintf(src,sizeof src,"%s/tests/matrix/run-matrix.cx",pkgs);
+    build[3]=runner;
+    if (cx_runv_timeout(build,8,0,0)) return 0;
+    for (int i=0;i<SHARDS;i++) {
+        char *dir=dirs[i];
+        snprintf(dir,640,"%s/part%d",root,i);
+        if (mkdir(dir,0700)) return 0;
+        char *generate[]={gen,"--tables",tables,dir,0};
+        char *check[]={gen,"--tables",tables,"--check",dir,0};
+        if (cx_runv_timeout(generate,8,0,0) || cx_runv_timeout(check,8,0,0)) return 0;
+        snprintf(path,sizeof path,"%s/cells.tsv",dir);
+        FILE *in=fopen(path,"r");
+        if (!in) return 0;
+        char subset[PER*512];
+        int n=0, bytes=0;
+        while (fgets(line,sizeof line,in)) {
+            if (line[0]=='#') continue;
+            if (n/PER==i) {
+                int len=strlen(line);
+                memcpy(subset+bytes,line,len);
+                bytes+=len;
+            }
+            n++;
+        }
+        if (ferror(in) || fclose(in) || n!=MATRIX_CELLS) return 0;
+        FILE *out=fopen(path,"w");
+        if (!out || fwrite(subset,1,bytes,out)!=bytes || fclose(out)) return 0;
+    }
+    return 1;
+}
+
+static int collect(char *cx, const char *root) {
+    sy_child_t children[SHARDS];
+    long start[SHARDS];
+    int launched=0;
+    for (int i=0;i<SHARDS;i++) {
+        char *cmd[]={runner,"--dir",dirs[i],"--cx",cx,"--budget-ms","70000",0};
+        sy_spawn_t opts;
+        sy_spawn_init(&opts);
+        opts.argv=cmd;
+        opts.deadline_ms=75000;
+        start[i]=sy_now_ms();
+        if (sy_proc_spawn(&opts,&children[i])) break;
+        launched++;
+    }
+    int ok=launched==SHARDS;
+    int pending=(1<<launched)-1;
+    while (pending) {
+        for (int i=0;i<launched;i++) {
+            if (!(pending & (1<<i))) continue;
+            sy_exit_t st;
+            int rc=sy_proc_try_wait(&children[i],&st);
+            if (!rc) {
+                if (sy_now_ms()<children[i].deadline_at_ms) continue;
+                rc=sy_proc_wait(&children[i],&st) ? -1 : 1;
+            }
+            pending &= ~(1<<i);
+            if (rc<0 || !st.exited || st.code || st.timed_out) ok=0;
+            printf("MATRIX_PART id=%d elapsed_ms=%ld\n",i,sy_now_ms()-start[i]);
+        }
+        if (pending) sy_sleep_ms(10);
+    }
+    if (!ok) return 0;
+    char path[704], line[512];
+    snprintf(path,sizeof path,"%s/current.tsv",root);
+    FILE *out=fopen(path,"w");
+    if (!out) return 0;
+    for (int i=0;i<SHARDS && ok;i++) {
+        snprintf(path,sizeof path,"%s/results.tsv",dirs[i]);
+        FILE *in=fopen(path,"r");
+        if (!in) { ok=0; break; }
+        int n=0;
+        while (fgets(line,sizeof line,in)) {
+            char *id=line+4;
+            char *sep=strchr(line,'\t');
+            if (strncmp(line,"RES\t",4) || !sep || !(sep=strchr(id,'\t')) ||
+                strncmp(sep,"\tAGREE\t",7)) { ok=0; break; }
+            *sep=0;
+            char *st=sep+7;
+            char *tail=strchr(st,'\t');
+            if (!tail || strcmp(tail,"\t-\n")) { ok=0; break; }
+            *tail=0;
+            if (!valid_state(st) || fprintf(out,"%s\t%s\tAGREE\n",id,st)<0) { ok=0; break; }
+            n++;
+        }
+        if (ferror(in) || fclose(in) || n!=PER) ok=0;
+    }
+    return !fclose(out) && ok;
+}
+
 int main(int argc, char **argv) {
-    if (argc != 3) { fprintf(stderr, "usage: check-matrix-ratchet.cx <baseline.tsv> <current.tsv>\n"); return 2; }
-    int rc = load(argv[1], &B, &NB);
-    if (!rc) rc = load(argv[2], &C, &NC);
+    const char *base="tests/matrix-ratchet-linux-x86_64.tsv";
+    char path[640];
+    const char *current=path;
+    if (argc==5 && !strcmp(argv[1],"--audit")) {
+        if (!setup(argv[2],argv[3],argv[4]) || !collect(argv[2],argv[4])) {
+            fputs("REFUSE matrix collection incomplete or reference disagreement\n",stderr);
+            return 2;
+        }
+        snprintf(path,sizeof path,"%s/current.tsv",argv[4]);
+    } else if (argc==3) { base=argv[1]; current=argv[2]; }
+    else { fputs("usage: check-matrix-ratchet BASE CURRENT | --audit CX PKGS SCRATCH\n",stderr); return 2; }
+    int rc = load(base, &B, &NB);
+    if (!rc) rc = load(current, &C, &NC);
     if (rc == 2) return 2;
     if (rc) return 1;
     if (NB != MATRIX_CELLS || NC != MATRIX_CELLS) {

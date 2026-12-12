@@ -68,6 +68,14 @@ cx -E file.c                 # 只做预处理
 | [`facts/prepush-gates.tsv`](facts/prepush-gates.tsv) | 推送前必须通过的全部检查 |
 | [`release/`](release/) | 各版本的发布说明与记分板 |
 
+<a id="windows-signing"></a>
+## Windows 签名
+
+所有者须为 `release-signing` 环境配置必需的审批人和自定义部署策略，
+只允许受保护的发布标签（`v*`），不允许分支。仓库规则集须保护这些标签。
+公司签名前检查环境策略和当前标签。签名后的同一份 APE 通过六个平台
+原生检查和 Defender 扫描前，发布保持草稿。资格检查不授权发布。
+
 <a id="license"></a>
 ## 开源许可
 

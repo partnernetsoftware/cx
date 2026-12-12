@@ -65,3 +65,13 @@ Opcodes `0..71` are frozen and never renumbered. Operand shape characters:
 - Any unknown magic, major/minor/opset/flags/target, SHA-256 mismatch, out-of-bounds offset,
   non-zero padding, unknown opcode (`>71`), invalid register (`>7`), out-of-range index,
   truncated record, missing `.end`, or trailing bytes MUST be rejected with non-zero exit code.
+
+## 5. Execution modes
+
+On Linux x86_64 and arm64, `cx --via-tape` uses the C runtime. Exceeding
+the 256-frame Tape stack prints `cx: Tape stack limit exceeded` to stderr
+and exits with status 125.
+
+`tape_compile` and `tape_c_to_asm` are for prototype protocol tests only.
+They use 16 unguarded frames without the runtime. Without `.stdio`, native
+lowerers also write the eight-byte value of r0 to stdout on return.

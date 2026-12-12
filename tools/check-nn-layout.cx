@@ -1,0 +1,333 @@
+/* Structural N1 audit. --record writes a candidate to stdout only. The
+ * independent execution oracle is check-nn-behavior, not this layout diff. */
+#pragma cx use nn.tools.regen_host
+#pragma cx use compiler.cx_tape
+#pragma cx use compiler.cx_tape_codec
+#pragma cx use compiler.cx_tape_wire
+
+#define NCASES 491
+static char *keys[NCASES];
+static int total, checked, controls;
+static char dir[4096], raw[4120], pp[4120], wire[4120], bin[4120], decoded[4120], again[4120];
+static const char *current;
+static const char *receipt = "facts/nn-layout.tsv";
+static const char *heading = "case\tstatus\tnn\tt2\n";
+
+static void stop(const char *why) {
+    fprintf(stderr,"NN_LAYOUT FAIL %s case=%s\n",why,current ? current : "-");
+    if (*dir) cx_rmtree(dir);
+    exit(1);
+}
+
+static int order(const void *a, const void *b) {
+    return strcmp(*(char *const *)a,*(char *const *)b);
+}
+
+static void collect(const char *suite) {
+    DIR *d = opendir(suite);
+    if (!d) stop("suite-open");
+    int start = total;
+    for (;;) {
+        errno = 0;
+        struct dirent *e = readdir(d);
+        if (!e) { if (errno) stop("suite-read"); break; }
+        size_t len = strlen(e->d_name);
+        if (len<=2 || strcmp(e->d_name+len-2,".c")) continue;
+        if (total==NCASES) stop("extra-key");
+        size_t cap = len + strlen(suite) + 2;
+        char *key = malloc(cap);
+        if (!key || cx_path_join(key,cap,suite,e->d_name)) stop("key-path");
+        keys[total++] = key;
+    }
+    if (closedir(d) || total==start) stop("empty-suite");
+}
+
+/* Standard v1.2 has zero reserved fields. Also round-trip the older NN
+ * required-bit/count directory without touching any section payload. */
+static uint64_t le(const unsigned char *p, int bytes) {
+    uint64_t v = 0;
+    for (int i=0;i<bytes;i++) v |= (uint64_t)p[i] << (8*i);
+    return v;
+}
+
+static int count(const unsigned char *p, size_t n) {
+    int v = 0;
+    for (int i=0;i<3 && i<n;i++) {
+        v |= (p[i]&127) << (7*i);
+        if (!(p[i]&128)) return i && !p[i] ? -1 : v;
+    }
+    return -1;
+}
+
+static void digest(unsigned char *p, size_t n) {
+    tape_sha256(p+64,n-64,p+28);
+}
+
+enum { VALID, HEADER, DIGEST, DIRECTORY, COUNT, PADDING };
+static int validate(unsigned char *p, size_t n, int counted, size_t *pad) {
+    if (n<136 || memcmp(p,"UTAPEBIN",8) || le(p+8,2)!=1 || le(p+10,2)!=2 ||
+        le(p+12,2)!=1 || le(p+14,2) || le(p+16,4) || le(p+20,4)!=3 ||
+        le(p+24,4)!=64 || le(p+60,4)>6) return HEADER;
+    unsigned char hash[32];
+    tape_sha256(p+64,n-64,hash);
+    if (memcmp(hash,p+28,32)) return DIGEST;
+    size_t end = 136;
+    for (int i=0;i<3;i++) {
+        unsigned char *e = p+64+24*i;
+        uint64_t off = le(e+4,8), size = le(e+12,8);
+        if (le(e,2)!=i+1 || le(e+2,2)!=counted || off!=((end+7)&~(size_t)7) ||
+            off>n || size>n-off || !size) return DIRECTORY;
+        int c = count(p+off,size);
+        if (c<0 || le(e+20,4)!=(counted ? c : 0)) return COUNT;
+        while (end<off) {
+            if (pad) *pad=end;
+            if (p[end++]) return PADDING;
+        }
+        end=off+size;
+    }
+    if (n!=(counted ? end : ((end+7)&~(size_t)7))) return DIRECTORY;
+    while (end<n) if (p[end++]) return PADDING;
+    return VALID;
+}
+
+static void counted_roundtrip(unsigned char *p, size_t n, int self) {
+    size_t pad=0;
+    if (validate(p,n,0,&pad)) stop("invalid-wire");
+    size_t used = le(p+116,8)+le(p+124,8);
+    unsigned char header[136];
+    memcpy(header,p,sizeof header);
+    for (int i=0;i<3;i++) {
+        unsigned char *e = p+64+24*i;
+        int c = count(p+le(e+4,8),le(e+12,8));
+        e[2]=1;
+        tape_put_u32(e+20,c);
+    }
+    digest(p,used);
+    if (validate(p,used,1,NULL)) stop("invalid-counted");
+    if (self && !controls && pad) {
+        p[84]^=1; digest(p,used);
+        if (validate(p,used,1,NULL)!=COUNT) stop("count-control");
+        p[84]^=1; p[pad]=1; digest(p,used);
+        if (validate(p,used,1,NULL)!=PADDING) stop("padding-control");
+        p[pad]=0; digest(p,used); p[28]^=1;
+        if (validate(p,used,1,NULL)!=DIGEST) stop("digest-control");
+        p[28]^=1; p[68]^=1; digest(p,used);
+        if (validate(p,used,1,NULL)!=DIRECTORY) stop("offset-control");
+        p[68]^=1;
+        controls=4;
+    }
+    for (int i=0;i<3;i++) {
+        unsigned char *e=p+64+24*i;
+        e[2]=0; tape_put_u32(e+20,0);
+    }
+    digest(p,n);
+    if (memcmp(header,p,sizeof header)) stop("directory-roundtrip");
+}
+
+/* The NN text emitter has no .end. Frame it once. Preserve .stdio in
+ * place through the reserved unit, never drop or reorder a record. */
+static int adapt(const char *from, const char *to, int restore, int trailer) {
+    const char *tag = ".unit 127 6:2e737464696f\n";
+    const char *stdio_line = ".stdio\n";
+    size_t n;
+    char *text = nn_read(from,&n);
+    FILE *f = fopen(to,"wb");
+    if (!text || !n || !f) stop("marker-input");
+    int markers=0;
+    for (size_t i=0;i<n;) {
+        char *line=text+i, *nl=memchr(line,'\n',n-i);
+        if (!nl) stop("unterminated-line");
+        size_t len=nl-line+1;
+        i+=len;
+        const char *match=restore ? tag : stdio_line;
+        if (len==strlen(match) && !memcmp(line,match,len)) {
+            fputs(restore ? stdio_line : tag,f);
+            markers++;
+        } else {
+            if (!strncmp(line,".unit",5) || (restore && !strncmp(line,".stdio",6))) stop("marker-collision");
+            if (fwrite(line,1,len,f)!=len) stop("wire-write");
+        }
+    }
+    if (trailer) fputs(".end\n",f);
+    free(text);
+    if (ferror(f) || fclose(f)) stop("wire-close");
+    return markers;
+}
+
+static char *canonical(int nn, int self) {
+    int marks=adapt(raw,wire,0,nn);
+    if ((nn && marks!=1) || tape_asm_to_bin(wire,bin)) stop("encode");
+    size_t n,m;
+    unsigned char *p=(unsigned char *)nn_read(bin,&n);
+    if (!p) stop("bin-read");
+    counted_roundtrip(p,n,self);
+    if (tape_read_bin(bin,decoded)) stop("decode");
+    if (adapt(decoded,raw,1,0)!=marks || adapt(raw,wire,0,0)!=marks ||
+        tape_asm_to_bin(wire,again)) stop("normalize");
+    char *b=nn_read(again,&m);
+    if (!b || n!=m || memcmp(p,b,n)) stop("non-reversible");
+    free(p); free(b);
+    char *result=nn_read(raw,&m);
+    if (!result || !m || strlen(result)!=m) stop("canonical-text");
+    checked++;
+    return result;
+}
+
+static int invoke(char **av, const char *path, int nn) {
+    unlink(path);
+    char *log=NULL;
+    size_t n=0;
+    int rc=cx_runv_timeout(av,8,&log,&n);
+    if (rc && (rc!=1 || !log || !n || (nn && !strstr(log,"reject: NN frontend")) ||
+               !access(path,F_OK) || errno!=ENOENT)) {
+        fprintf(stderr,"NN_LAYOUT process rc=%d %s\n",rc,log ? log : "");
+        stop("process");
+    }
+    free(log);
+    return rc;
+}
+
+static void excerpt(const char *p) {
+    if (!*p) { fputs("<EOF>",stderr); return; }
+    if (*p=='\n') fputs("<EOL>",stderr);
+    for (int i=0;i<40 && p[i] && p[i]!='\n';i++) {
+        unsigned char c=p[i];
+        if (c>=32 && c<127 && c!='\\' && c!='|') fputc(c,stderr);
+        else fprintf(stderr,"\\x%02x",(unsigned)c);
+    }
+}
+
+static int equal(const char *a,size_t n,const char *b,size_t m) {
+    return a && b && n==m && !memcmp(a,b,n);
+}
+
+static void excerpt_digest(const char *p,char hex[65]) {
+    size_t n=0;
+    while (n<40 && p[n] && p[n]!='\n') n++;
+    if (n) nn_sha256(p,n,hex);
+    else nn_sha256(*p ? "<EOL>" : "<EOF>",5,hex);
+}
+
+static void check_layout(const char *path,int propose,int self) {
+    size_t n,m;
+    char *got=nn_read(path,&n);
+    if (!got) stop("layout-read");
+    if (propose) {
+        if (fwrite(got,1,n,stdout)!=n || fflush(stdout)) stop("layout-write");
+    } else {
+        char *want=nn_read("facts/nn-layout-differences.tsv",&m);
+        if (!want || !equal(want,m,got,n)) stop("layout-drift");
+        if (self) {
+            char *kind=strstr(got,"\tBOTH_DIFF\t");
+            if (!kind) stop("no-difference-control");
+            kind++;
+            char *byte=kind+10;
+            char *hash=strchr(byte,'\t');
+            if (!hash || !hash[1]) stop("layout-format");
+            *byte^=1;
+            if (equal(want,m,got,n)) stop("first-byte-control");
+            *byte^=1;
+            memcpy(kind,"BOTH_SAME",9);
+            if (equal(want,m,got,n)) stop("verdict-control");
+            memcpy(kind,"BOTH_DIFF",9);
+            hash[1]=hash[1]=='0' ? '1' : '0';
+            if (equal(want,m,got,n)) stop("excerpt-control");
+            controls+=3;
+        }
+        free(want);
+    }
+    free(got);
+}
+
+int main(int argc,char **argv) {
+    int record=argc==4 && !strcmp(argv[3],"--record");
+    int layout=argc==4 && !strcmp(argv[3],"--record-layout");
+    int self=argc==4 && !strcmp(argv[3],"--self-test");
+    const char *tmp=getenv("TMPDIR");
+    if ((argc!=3 && !record && !layout && !self) || !tmp || *tmp!='/' || *argv[1]!='/' || *argv[2]!='/' ||
+        access(argv[1],X_OK) || access(argv[2],X_OK) || tape_opset_init() ||
+        cx_path_join(dir,sizeof dir,tmp,"nn-layout.XXXXXX") || !mkdtemp(dir)) return 2;
+    char table[4120], changes[4120];
+    if (cx_path_join(changes,sizeof changes,dir,"layout")) stop("layout-path");
+    if (cx_path_join(table,sizeof table,dir,"observed") || cx_path_join(raw,sizeof raw,dir,"raw") ||
+        cx_path_join(pp,sizeof pp,dir,"merged") || cx_path_join(wire,sizeof wire,dir,"wire") ||
+        cx_path_join(bin,sizeof bin,dir,"bin") || cx_path_join(decoded,sizeof decoded,dir,"decoded") ||
+        cx_path_join(again,sizeof again,dir,"again")) stop("paths");
+    collect("tests/c99-conform"); collect("tests/oracle");
+    if (total!=NCASES) stop("missing-key");
+    qsort(keys,total,sizeof keys[0],order);
+    FILE *out=fopen(table,"wb"), *cases=fopen("facts/nn-behavior-cases.tsv","rb");
+    FILE *drift=fopen(changes,"wb");
+    if (!out || !cases || !drift) stop("table-open");
+    fputs("case\tverdict\tbyte\tnn_excerpt_sha256\tt2_excerpt_sha256\n",drift);
+    fputs(heading,out);
+    int both=0,diff=0,left=0,right=0,neither=0;
+    for (int i=0;i<total;i++) {
+        current=keys[i];
+        char *a[]={argv[1],"--emit-tape","-b","lnx/x86_64",keys[i],"-o",raw,NULL};
+        char *b[]={argv[2],"-E","-b","lnx/x86_64",keys[i],"-o",pp,NULL};
+        char *x=invoke(a,raw,1) ? NULL : canonical(1,self);
+        char *y=NULL;
+        const char *reason="PREPROCESS_REFUSED";
+        if (!invoke(b,pp,0)) {
+            size_t n;
+            char *src=nn_read(pp,&n);
+            if (!src) stop("missing-merged");
+            unlink(raw);
+            if (!tape_compile(src,raw)) y=canonical(0,self);
+            free(src);
+            reason="FRONTEND_REFUSED";
+        }
+        const char *state=x ? (y ? "BOTH" : "NN_ONLY") : (y ? "T2_ONLY" : "BOTH_REFUSED");
+        fprintf(out,"%s\t%s\t%s\t%s\n",current,state,x ? "CANONICAL" : "FRONTEND_REFUSED",y ? "CANONICAL" : reason);
+        if (x && y) {
+            char key[512];
+            if (!fgets(key,sizeof key,cases) || !strchr(key,'\n')) stop("missing-behavior-key");
+            key[strcspn(key,"\n")]=0;
+            if (strcmp(key,current)) stop("behavior-key");
+            both++;
+            size_t at=0;
+            while (x[at] && x[at]==y[at]) at++;
+            if (x[at]!=y[at]) {
+                diff++;
+                char hx[65],hy[65];
+                excerpt_digest(x+at,hx); excerpt_digest(y+at,hy);
+                fprintf(drift,"%s\tBOTH_DIFF\t%zu\t%s\t%s\n",current,at,hx,hy);
+                fprintf(stderr,"%s\tBOTH_DIFF\tbyte=%zu nn=",current,at); excerpt(x+at);
+                fputs(" | t2=",stderr); excerpt(y+at); fputc('\n',stderr);
+            } else {
+                fprintf(drift,"%s\tBOTH_SAME\t-\t-\t-\n",current);
+                fprintf(stderr,"%s\tBOTH_SAME\n",current);
+            }
+        } else if (x) left++;
+        else if (y) right++;
+        else neither++;
+        free(x); free(y);
+    }
+    if (fgetc(cases)!=EOF || ferror(cases) || fclose(cases) || ferror(out) || fclose(out) ||
+        both!=362 || checked!=both*2+left+right) stop("denominator");
+    if (ferror(drift) || fclose(drift)) stop("layout-close");
+    size_t n,m;
+    char *data=nn_read(table,&n);
+    if (!data) stop("read-receipt");
+    if (record) {
+        if (fwrite(data,1,n,stdout)!=n || fflush(stdout)) stop("write-receipt");
+    } else {
+        char *want=nn_read(receipt,&m);
+        if (!want || !equal(want,m,data,n)) stop("paired-status-drift");
+        if (self) {
+            char *last=strrchr(data,'\n');
+            if (!last || last!=data+n-1) stop("receipt-format");
+            while (last>data && last[-1]!='\n') last--;
+            if (controls!=4 || equal(data,last-data,want,m)) stop("deleted-row-control");
+            controls++;
+        }
+        free(want);
+    }
+    free(data);
+    check_layout(changes,layout,self);
+    if (cx_rmtree(dir)) return 2;
+    fprintf(record || layout ? stderr : stdout,"NN_LAYOUT %s keys=%d both=%d nn_only=%d t2_only=%d both_refused=%d checked=%d both_diff=%d controls=%d\n",
+            record || layout ? "CANDIDATE" : "PASS",total,both,left,right,neither,checked,diff,controls);
+    return 0;
+}
