@@ -220,9 +220,9 @@ const char *tape_opset_rows(void);
 
 #if !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_codec src-sha256 0f7955fdc27582a9 -- generated, do not edit */
-#ifndef CXIF_cx_tape_codec_0f7955fdc27582a9
-#define CXIF_cx_tape_codec_0f7955fdc27582a9
+/* CXIF v0 module cx_tape_codec src-sha256 f0c85ae7f56fa05a -- generated, do not edit */
+#ifndef CXIF_cx_tape_codec_f0c85ae7f56fa05a
+#define CXIF_cx_tape_codec_f0c85ae7f56fa05a
 enum { TAPE_LOWER_DATA_CAP = 16 << 20, TAPE_LOWER_SYM_CAP = 8192 };
 struct TapeLowerSym { char name[64]; int offset; };
 struct TapeLowerData { unsigned char *bytes; struct TapeLowerSym *symbols; char *long_line; int length, capacity, bss, count, symbol_capacity; int line_capacity; };
@@ -233,9 +233,9 @@ struct TapeLowerFixes { struct TapeLowerFix *entries; int count, capacity; };
 struct X64Emit { unsigned char *code; int len, cap; struct TapeLowerData data; struct TapeLowerLabels labels; struct TapeLowerFixes fixes; };
 struct A64Emit { uint32_t *code; int nwords, capacity; int overflow; struct TapeLowerData data; struct TapeLowerLabels labels; struct TapeLowerFixes fixes; };
 struct TapeLowerInput { char scratch[1024]; int line_no, is_stdio, saw_entry; const char *item, *reason; int regs[4]; int64_t imm[2]; const char *sym; };
-void tape_sha256(const unsigned char *data, size_t len, unsigned char out[32]);
 int tape_opset_init(void);
 int tape_find_op(const char *name, const char **shape);
+const char *tape_op_by_id(unsigned int op, const char **shape);
 void tape_put_u16(unsigned char *p, uint16_t v);
 void tape_put_u32(unsigned char *p, uint32_t v);
 void tape_put_u64(unsigned char *p, uint64_t v);
@@ -249,44 +249,24 @@ int tape_lower_label_add(struct TapeLowerLabels *l, const char *name, int offset
 int tape_lower_label_find(const struct TapeLowerLabels *l, const char *name);
 int tape_lower_fix_add(struct TapeLowerFixes *f, const char *name, int offset, int kind, int reg);
 int tape_parse_reg(const char *tok);
+int tape_split(char *p, char **toks, int cap, int a64);
+int tape_record(char *line);
 int tape_lower_next(struct TapeLowerInput *in, struct TapeLowerData *data, struct TapeLowerLabels *labels, FILE *f, int offset, const int *reg_map, int *opcode);
 void tape_lower_refuse(const struct TapeLowerInput *in, const char *arch);
 int tape_lower_linux_refs(const struct TapeLowerFixes *f);
 void tape_lower_free(struct TapeLowerData *data, struct TapeLowerLabels *labels, struct TapeLowerFixes *fixes);
-int tape_asm_to_bin(const char *in_path, const char *out_path);
-int tape_read_bin(const char *in_path, const char *out_path);
-int tape_validate(const char *in_path);
 #endif
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_asm_arm64)
-/* CXIF v0 module cx_asm_arm64 src-sha256 97709c8d54933e9d -- generated, do not edit */
-#ifndef CXIF_cx_asm_arm64_97709c8d54933e9d
-#define CXIF_cx_asm_arm64_97709c8d54933e9d
-enum { CX_A64_X0 = 0, CX_A64_X1 = 1, CX_A64_X2 = 2, CX_A64_X3 = 3, CX_A64_X4 = 4, CX_A64_X5 = 5, CX_A64_X6 = 6, CX_A64_X7 = 7, CX_A64_X8 = 8, CX_A64_X9 = 9, CX_A64_X10 = 10, CX_A64_X11 = 11, CX_A64_X12 = 12, CX_A64_X13 = 13, CX_A64_X14 = 14, CX_A64_X15 = 15, CX_A64_X16 = 16, CX_A64_X17 = 17, CX_A64_X18 = 18, CX_A64_X19 = 19, CX_A64_X20 = 20, CX_A64_X21 = 21, CX_A64_X22 = 22, CX_A64_X23 = 23, CX_A64_X24 = 24, CX_A64_X25 = 25, CX_A64_X26 = 26, CX_A64_X27 = 27, CX_A64_X28 = 28, CX_A64_X29 = 29, CX_A64_X30 = 30, CX_A64_SP = 31, CX_A64_XZR = 31 };
-typedef struct { unsigned char *buf; size_t len; size_t cap; int err; } CxA64Buf;
+/* CXIF v0 module cx_asm_arm64 src-sha256 3a944cb1d5b160ef -- generated, do not edit */
+#ifndef CXIF_cx_asm_arm64_3a944cb1d5b160ef
+#define CXIF_cx_asm_arm64_3a944cb1d5b160ef
 int a64_encode_const(uint32_t *out, int rd, uint64_t v);
 uint32_t a64_encode_add_offset(int rd, int rn, int off);
 uint32_t a64_encode_mem_offset(uint32_t op, int rt, int rn, int off);
 uint32_t a64_encode_rhs_x1(uint32_t w);
 uint32_t a64_encode_cbz(int rt, int disp_words);
-void asm_a64_buf_init(CxA64Buf *b, unsigned char *storage, size_t cap);
-void asm_a64_movz(CxA64Buf *b, int rd, unsigned int imm16, int shift16);
-void asm_a64_movk(CxA64Buf *b, int rd, unsigned int imm16, int shift16);
-void asm_a64_add_imm(CxA64Buf *b, int rd, int rn, unsigned int imm12);
-void asm_a64_sub_imm(CxA64Buf *b, int rd, int rn, unsigned int imm12);
-void asm_a64_adrp(CxA64Buf *b, int rd, int page_imm21);
-void asm_a64_add_lo12(CxA64Buf *b, int rd, int rn, unsigned int lo12);
-void asm_a64_ldr_imm(CxA64Buf *b, int rt, int rn, unsigned int imm_bytes);
-void asm_a64_str_imm(CxA64Buf *b, int rt, int rn, unsigned int imm_bytes);
-void asm_a64_bl(CxA64Buf *b, int disp_bytes);
-void asm_a64_b(CxA64Buf *b, int disp_bytes);
-void asm_a64_ret(CxA64Buf *b);
-void asm_a64_svc(CxA64Buf *b, unsigned int imm16);
-void asm_a64_str_pre16(CxA64Buf *b, int rt);
-void asm_a64_ldr_post16(CxA64Buf *b, int rt);
-void asm_a64_mov_rr(CxA64Buf *b, int rd, int rm);
-int asm_a64_peephole_sp_push_pop(CxA64Buf *b);
 #endif
 #endif
 
