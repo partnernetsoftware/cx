@@ -124,9 +124,9 @@ const char *tape_stdio_text(int part);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_builtin_abi)
-/* CXIF v0 module cx_builtin_abi src-sha256 50862b4c2e8f3529 -- generated, do not edit */
-#ifndef CXIF_cx_builtin_abi_50862b4c2e8f3529
-#define CXIF_cx_builtin_abi_50862b4c2e8f3529
+/* CXIF v0 module cx_builtin_abi src-sha256 d45d99a9e4295d45 -- generated, do not edit */
+#ifndef CXIF_cx_builtin_abi_d45d99a9e4295d45
+#define CXIF_cx_builtin_abi_d45d99a9e4295d45
 int builtin_abi_result(const char *name);
 int builtin_abi_imported(const char *table, const char *name);
 int builtin_abi_undeclared(const char *name);
