@@ -151,9 +151,9 @@ int fe_abi_return_extend(int width, int is_unsigned);
     !defined(CX_SEED_SKIP_cx_builtin_abi) && \
     !defined(CX_SEED_SKIP_cx_abi_return) && \
     !defined(CX_SEED_SKIP_cx_tape_front)
-/* CXIF v0 module cx_tape_front src-sha256 7cc1d31e194205d2 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_7cc1d31e194205d2
-#define CXIF_cx_tape_front_7cc1d31e194205d2
+/* CXIF v0 module cx_tape_front src-sha256 3db914e5cf24cfd8 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_3db914e5cf24cfd8
+#define CXIF_cx_tape_front_3db914e5cf24cfd8
 struct FeAttrs { int align, packed, layout, priority[2]; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
 enum { FE_SYMBOL_CAP = 8192, FE_NAME_CAP = 128, FE_FIELD_CAP = 1024, FE_MAX_LOOPS = 16 };
