@@ -7,45 +7,71 @@ maintenance: keep README.md and README_zh.md in lockstep: same section ids in th
 <a id="what"></a>
 # cx
 
-**`partnernetsoftware/cx` is the source and distribution repository for `cx`, the single-file native C99 and `.cx` toolchain.**
+**`cx` is a single-file C99 compiler that runs your program by default.** One portable `cx.com`
+compiles C99 and the `.cx` dialect in memory and runs it, or writes native ELF, Mach-O and PE
+executables for six targets (Linux, macOS, Windows x x86_64, arm64). It carries its own startup
+code and standard library, needs no external toolchain, and builds itself.
 
-Source version: [`v0.5.102`](VERSION). See the [release notes](release/notes-v0.5.102.md) for changes and known issues, and [GitHub Releases](https://github.com/partnernetsoftware/cx/releases) for published downloads.
+Source version: [`VERSION`](VERSION). Changes and known issues for each release are in
+[`release/`](release/); downloads are on [GitHub Releases](https://github.com/partnernetsoftware/cx/releases).
+Before relying on a release, read its **Known issues** section. When a wrong-value bug is found
+later, it is added there with the measured versions and targets.
 
-Use `cx run examples/hello.cx a b`, `cx build examples/hello.cx -o hello`, or
-`cx check examples/hello.cx`. `cx test [PATH]` runs files ending in `_test.cx`
-or `_test.c` without arguments (default: `tests/`). Run `cx help` for usage.
+<a id="start"></a>
+## Install and use
 
-Arm distribution: download `cx.com` and run `./cx.com --install` (extracts and SHA256-verifies the native binary into `~/.local/share/cx-lgc/v<VER>/cx` and symlinks `~/.local/bin/cx`, keeping previous versions for rollback; zero external interpreters). `cx-nn.com` is the experimental NN arm (`~/.local/share/cx-nn/<tag>/cx-nn.com`).
+```sh
+curl -fsSL https://github.com/partnernetsoftware/cx/releases/latest/download/cx.com -o cx.com
+sh cx.com --install          # verifies SHA256, installs to ~/.local/share/cx-lgc/v<VER>/, links ~/.local/bin/cx
+```
 
-<a id="positioning"></a>
-## Brand Positioning: Why `cx` (Not a Raw `unisacc` Dump)
+Without a command word, `cx` takes the usual C compiler options; the one difference is that the
+default action is compile-and-run:
 
-`cx` is a single-file native C99/`.cx` toolchain and script runner for `{Linux, macOS, Windows} × {x86_64, arm64}`, built by [PARTNERNET SOFTWARE](https://partnernetsoftware.com/):
+```sh
+cx hello.c                   # compile in memory and run (like tcc -run)
+cx hello.c -- arg1 arg2      # program arguments go after --
+cx -DDEBUG=1 -I include app.c -- --verbose
+cx -o hello hello.c          # write an executable for this host
+cx -b win/arm64 -o hello.exe hello.c   # cross-compile
+cx -E file.c                 # preprocess only
+```
 
-- **One ~10 MB file, six native targets, zero external toolchain:** `cx.com` compiles and executes `.cx` directly in memory (~7 ms warm run-cache startup) or emits standalone ELF, Mach-O, and PE binaries with built-in C99/POSIX libraries.
-- **Rust-inspired modularity without the toolchain tax:** `#pragma cx module / use / dock` enforces acyclic module graphs, symbol-level imports, and strict host-docking boundaries—paired with runtime handle/bounds checks in `v0.2.0` and staged `CXIF` static ownership contracts in `v0.3.0+`.
-- **Three-Pillar Architecture:**
-  1. **[partnernetsoftware/unisacc](https://github.com/partnernetsoftware/unisacc) (Compiler Foundry):** Self-hosting bootstrap trains, NN/tape compiler tables, `opt-ledger` optimization loops, and 1,000+ internal verification batches.
-  2. **`partnernetsoftware/cx` (This Repo — Flagship Storefront):** Signed `cx.com` releases, unified `cx` CLI (`run`, `build`, `test`, `pkg`, `check`, `self-update`), curated source snapshots, formal `.cx` spec, bilingual docs, and runnable examples.
-  3. **`partnernetsoftware/cx-pkgs` (Library & Package Registry):** Unified home for `std/` (`STD-1`..`STD-8` core libraries pinned via [`std.lock.tsv`](std.lock.tsv)) and `pkgs/` (37+ SHA256-locked, offline-verified L1 standard extension packages).
+Meaning-changing options (`-D -U -I -E -o`, and `-x c`) behave as in gcc; options cx does not implement are
+refused with exit code 2, never ignored. `-O0 -O1 -O2 -O3 -Os -Og`, `-g`, warning options `-W...`,
+`-std=c99`, `-pedantic` and `-pipe` are accepted and have no effect; `-Ofast`, `-Wl,...` and others are refused.
+Subcommands are also available: `cx run`, `cx build`, `cx check`, `cx test`, `cx fmt`, `cx pkg`.
+`cx --help` lists everything.
 
-<a id="layout"></a>
-## Repository Scaffold Layout
+<a id="arms"></a>
+## Two arms, one library
 
-| Path | Role | Pre-v0.2.0 State |
+| Product | What | Install path |
 |---|---|---|
-| [`install.sh`](install.sh) / [`install.ps1`](install.ps1) | One-line verified installers (`SHA256SUMS` checked) | Ready (guards cleanly until `v0.2.0` release is published) |
-| [`std.lock.tsv`](std.lock.tsv) | Single commit for the external `cx-pkgs` checkout | Set `CX_PKGS` or use `~/repos/cx-pkgs`; development gates require an exact, clean checkout |
-| [`cli/`](cli/) / [`compiler/`](compiler/) / [`include/`](include/) / [`spec/`](spec/) | Product CLI, clean compiler/encoder snapshot, headers, and `.cx` spec | Slot boundaries defined for automated `release-exec` export |
-| [`examples/`](examples/) / [`tests/conform/`](tests/conform/) | Runnable `.cx` samples (`hello.cx`, `cx.toml.example`) & `<30s` smoke suite | Starter examples & conformance scope ready |
-| [`release/`](release/) | Public release notes, `SHA256SUMS`, and build receipts | Ready for `v0.2.0` |
+| `cx.com` (logic arm, to be renamed `cx-lgc.com`) | hand-written compiler in [`src/`](src/); the default | `~/.local/share/cx-lgc/<tag>/` |
+| `cx-nn.com` (nn arm, experimental) | compiler generated from fact tables | `~/.local/share/cx-nn/<tag>/` |
 
-<a id="docs"></a>
-## Documentation & Handshake Specs
+Both arms share the libraries and the tests; whichever is better at a task is used for it.
+The libraries live in [partnernetsoftware/cx-pkgs](https://github.com/partnernetsoftware/cx-pkgs)
+(`std/` and `pkgs/`), pinned to one commit by [`std.lock.tsv`](std.lock.tsv). The earlier
+`unisacc` repository, where the nn arm started, is archived and read-only.
 
-- **Architecture & Brand Blueprint:** [English (`docs/BLUEPRINT.md`)](docs/BLUEPRINT.md)
-- **GCC and Clang host drivers:** [English (`docs/HOST-DRIVERS.md`)](docs/HOST-DRIVERS.md) · [Chinese (`docs/HOST-DRIVERS_zh.md`)](docs/HOST-DRIVERS_zh.md)
-- **`cx` CLI & `cx.toml` / `cx.lock` Spec:** [English (`docs/CLI-AND-PKG-SPEC.md`)](docs/CLI-AND-PKG-SPEC.md) · [Chinese (`docs/CLI-AND-PKG-SPEC_zh.md`)](docs/CLI-AND-PKG-SPEC_zh.md)
+<a id="index"></a>
+## Where to read next
+
+| Document | For |
+|---|---|
+| [`prd.md`](prd.md) | what cx is, repository map, test suite, current status, roadmap summary |
+| [`AGENTS.md`](AGENTS.md) | rules for anyone changing this repository (people and agents) |
+| [`plans/north-star.md`](plans/north-star.md) | goals D1-D12 and how they are measured |
+| [`plans/roadmap.md`](plans/roadmap.md) | the next releases |
+| [`plans/`](plans/) | one design per file (P2 CLI ... P9 libc bridge, quality, reuse, tests) |
+| [`docs/CLI-AND-PKG-SPEC.md`](docs/CLI-AND-PKG-SPEC.md) | command line, `cx.toml` and `cx.lock` |
+| [`docs/HOST-DRIVERS.md`](docs/HOST-DRIVERS.md) | using gcc or clang as the host compiler for `.cx` |
+| [`docs/BLUEPRINT.md`](docs/BLUEPRINT.md) | product positioning |
+| [`spec/`](spec/) | `.cx` language, safety model, tape format |
+| [`facts/prepush-gates.tsv`](facts/prepush-gates.tsv) | every check that must pass before a push |
+| [`release/`](release/) | release notes and scoreboards per version |
 
 <a id="license"></a>
 ## License

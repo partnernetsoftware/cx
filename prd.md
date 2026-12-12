@@ -13,17 +13,25 @@ history here (history lives in git and `release/`).
   current default, `~/.local/share/cx-lgc/<tag>/cx.com`, this repository's `src/`) and the nn arm
   (`cx-nn.com`, experimental after N0+N1, `~/.local/share/cx-nn/<tag>/cx-nn.com`); the
   `~/.local/bin/cx` symlink decides the default arm.
-- Goals in priority order (North Star D1-D11, see `plans/north-star.md`): C99 and POSIX/libc
-  conformance proven on all six targets (D1-D2), zero known silent wrong values backed by
-  differential/fuzz/mutation evidence (D3), competitive `-run`/compile/codegen speed (D4-D6),
-  Rust-grade safety and better design (D7), single-APE portability and byte-identical
-  reproducibility (D8-D9), and cargo/go-class developer and agent experience (D10-D11).
-- Real users: agy2 `bbt-zgrid` production (since v0.5.101), moltbaby tools, cx's own tools.
+- Goals (North Star D1-D12, see `plans/north-star.md`). Zero silent wrong values (D3) always
+  comes first. Then C99 and POSIX/libc conformance proven on all six targets (D1-D2),
+  competitive `-run`/compile/codegen speed (D4-D6), Rust-grade safety and better design (D7),
+  single-APE portability and byte-identical reproducibility (D8-D9), cargo/go-class developer and
+  agent experience (D10-D11), and a small compiler binary (D12).
+- Design rules: small, fast, modular, memory-safe; asm only for measured hot spots in cx-pkgs/std
+  with a portable C twin; no `#include` outside std; libc reaches the system libc through a thin
+  forwarding layer (P9); every script is written in cx.
+- Command line: without a command word `cx` accepts the usual C compiler options and runs the
+  program by default (`plans/p2-cli-design.md`). Meaning-changing options take the gcc meaning or
+  are refused with exit code 2; they are never ignored.
+- Real users: agy2 `bbt-zgrid` production (since v0.5.101), moltbaby tools, cx's own tools, and
+  cx-pkgs checks. A wrong value found later is written into the Known issues of every affected
+  public release, with the measured versions and targets.
 - Authoritative active documents (all historical plans/docs live under `archive/`):
   `prd.md`, `AGENTS.md`, `docs/BLUEPRINT.md`, `docs/CLI-AND-PKG-SPEC.md`, `docs/HOST-DRIVERS.md`,
   `plans/north-star.md`, `plans/roadmap.md`, `plans/test-strategy.md`,
   `plans/p2-cli-design.md`, `plans/p3-workspace-design.md`, `plans/p4-spec-design.md`,
-  `plans/p5-tape-ir-design.md`, `plans/p6-nn-arm-design.md`, `plans/p7-safety-design.md`,
+  `plans/p5-tape-ir-design.md`, `plans/p7-safety-design.md`,
   `plans/p8-cxc-container.md`, `plans/p9-libc-bridge.md`, `plans/quality-next.md`, `plans/reuse-design.md`,
   `plans/unisacc-tools-triage.md`, `plans/devsvc-eval.md`, and `spec/`.
 
@@ -31,8 +39,8 @@ history here (history lives in git and `release/`).
 
 | Path | What | Notes |
 |---|---|---|
-| `src/` | compiler (24 files, about 28k lines) | `cx_main.cx` driver, `cxmod.c` module system, `cx_codegen_x86_64.cx` (parser+sema+codegen, 15k lines), `cx_codegen_arm64.cx`, `cx_libc_gen.cx` built-in libc, `cx_elf64/macho/pe64.cx`, math runtimes |
-| `cli/` | subcommand CLI (P2, in progress) | design `plans/p2-cli-design.md` |
+| `src/` | compiler (43 files, about 48.6k lines) | `cx_main.cx` driver, `cxmod.c` module system, `cx_codegen_x86_64.cx` (parser+sema+codegen, 16.5k lines), `cx_codegen_arm64.cx`, `cx_libc_gen.cx` built-in libc, `cx_elf64/macho/pe64.cx`, math runtimes |
+| `cli/` | command line: cc-compatible options plus subcommands (P2) | design `plans/p2-cli-design.md` |
 | `spec/` | language spec clauses (P4, placeholder) | |
 | `tools/` | `check-*.cx` gates, generators, build tools | every tool has a check and a gate row |
 | `facts/` | fact tables, e.g. `prepush-gates.tsv` | table -> generator -> table |
@@ -52,12 +60,12 @@ history here (history lives in git and `release/`).
 
 ## 4. Test suite
 
-Counts below are the inventory at `766b9329e57d` unless a published release is named. Inventory
+Counts below are the inventory at the v0.5.116 freeze candidate unless a published release is named. Inventory
 counts do not imply a runtime pass. The [gate table](facts/prepush-gates.tsv) defines what runs.
 
 | Suite | Size | Evidence |
 |---|---:|---|
-| Differential oracle | 226 programs | Top-level `tests/oracle/*.c`; outcomes use target-specific baselines |
+| Differential oracle | 229 programs | Top-level `tests/oracle/*.c`; outcomes use target-specific baselines |
 | Syntax matrix | Generated per target | `SYNTAX_MATRIX_PARITY` accounts for every generated case |
 | TCC oracle | 137 programs | Top-level `tests/tcc-oracle/*.c` |
 | C99 conformance | 262 programs | `tests/c99-conform`; v0.5.115 published 259 SAME, 3 refusals and no differences |
@@ -89,22 +97,29 @@ counts do not imply a runtime pass. The [gate table](facts/prepush-gates.tsv) de
   The published `cx.com` is 4,883,200 B (asset length and re-downloaded file); the
   [release notes](release/notes-v0.5.115.md) record six native cells, 202/202 Linux x86_64
   differential-oracle cases and 259/262 C99 conform cases. The APE size is not the native ELF budget.
-- In flight: v0.5.116. Its freeze candidate includes Wave 2 pointer and oracle work, native spec
-  receipts, and the first x64 Tape T4 lowering slice. See section 4 for the branch inventory; do
-  not report candidate counts as public release results.
-- cx-pkgs is already pinned by `std.lock.tsv`. `tools/check-workspace.cx` exists for patrols;
-  adding a prepush gate entry is a separate decision.
+- In flight: v0.5.116. Besides Wave 2 (pointer and oracle work, native spec receipts, the first
+  x64 Tape T4 slice, hierarchical module lookup, implicit declarations refused), the freeze
+  release must fix the wrong values found during the freeze: 64-bit pointers cut to 32 bits on
+  macOS (#691), unextended narrow integer returns on Windows (#692), octal and hex escapes not
+  decoded in static initializers, and `-D`/`-U` ignored on the command line. Each gets a native
+  history probe and a Known issue in every affected public release (#691 and #692 are posted; the
+  other two at release). Do not report candidate counts
+  as public release results.
+- Open quality debts (see `plans/roadmap.md`, v0.5.117): eleven `full`-scope gates run only
+  locally; cx-pkgs CI does not run `check-all` (37 of 84 checks fail on main at 40a7918 with
+  v0.5.115; triage in progress); README and help text lagged behind the product.
+- cx-pkgs is pinned by `std.lock.tsv` (86ba8860 for v0.5.116).
 
 ## 6. Roadmap (priority order)
 
 | P | Item | State |
 |---|---|---|
 | P1 | correctness on 6 targets + agy2 production | ongoing |
-| P2 | subcommand CLI `cx run/build/check/test/help/version` | design done, v0.5.103 |
+| P2 | command line: cc-compatible options with `-run` as default, plus subcommands `cx run/build/check/test/fmt/pkg` | subcommands since v0.5.103; `-D/-U/-x` and refusals in v0.5.116; option fact table, generated help and `cli-compat` gate in v0.5.117 |
 | P3 | workspace `cx.toml` + `cx.lock`, single-file scripts resolve std and cached cx-pkgs | design next |
 | P4 | `spec/` clauses as checkable fact tables; std API spec (`api.tsv`) complete; conform cases map to clause ids | design after P2 |
 | P5 | one IR on tape for both arms, phases T0-T5, see plans/p5-tape-ir-design.md | after P2/P3 |
 | P6 | nn arm rejoins via tape cross-check (T1/T4), then speed vs bun/python on bench/ | needs owner priority |
 | P7 | Rust-grade safety and beyond (annotations/checked subsets, static proof + runtime fallback, see plans/p7-safety-design.md) | design done, v0.5.104 |
 | P8 | CXC executable container, see `plans/p8-cxc-container.md` | design only at the v0.5.116 freeze base; S1 remains pending |
-| P9 | System libc bridge, see `plans/p9-libc-bridge.md` | S1 Linux and macOS held for v0.5.117; not in v0.5.116 |
+| P9 | System libc bridge, see `plans/p9-libc-bridge.md` | S1 schema r3 signed, step 1 sealed; lands in v0.5.117 after native Linux and macOS evidence |
