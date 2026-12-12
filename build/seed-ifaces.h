@@ -268,13 +268,14 @@ void tape_lower_free(struct TapeLowerData *data, struct TapeLowerLabels *labels,
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_asm_arm64)
-/* CXIF v0 module cx_asm_arm64 src-sha256 3a944cb1d5b160ef -- generated, do not edit */
-#ifndef CXIF_cx_asm_arm64_3a944cb1d5b160ef
-#define CXIF_cx_asm_arm64_3a944cb1d5b160ef
+/* CXIF v0 module cx_asm_arm64 src-sha256 a9a994dfc645747c -- generated, do not edit */
+#ifndef CXIF_cx_asm_arm64_a9a994dfc645747c
+#define CXIF_cx_asm_arm64_a9a994dfc645747c
 int a64_encode_const(uint32_t *out, int rd, uint64_t v);
 uint32_t a64_encode_add_offset(int rd, int rn, int off);
 uint32_t a64_encode_mem_offset(uint32_t op, int rt, int rn, int off);
 uint32_t a64_encode_rhs_x1(uint32_t w);
+uint32_t a64_encode_branch(uint32_t op, int words, int bits);
 uint32_t a64_encode_cbz(int rt, int disp_words);
 #endif
 #endif
@@ -306,9 +307,9 @@ int tape_lower_x64_elf(const char *tape_path, const char *elf_path);
     !defined(CX_SEED_SKIP_cx_tape_codec) && \
     !defined(CX_SEED_SKIP_cx_asm_arm64) && \
     !defined(CX_SEED_SKIP_cx_lower_a64)
-/* CXIF v0 module cx_lower_a64 src-sha256 e223cdde61877065 -- generated, do not edit */
-#ifndef CXIF_cx_lower_a64_e223cdde61877065
-#define CXIF_cx_lower_a64_e223cdde61877065
+/* CXIF v0 module cx_lower_a64 src-sha256 e6c119bebf69993b -- generated, do not edit */
+#ifndef CXIF_cx_lower_a64_e6c119bebf69993b
+#define CXIF_cx_lower_a64_e6c119bebf69993b
 enum { A64_MAX_WORDS = 1 << 22 };
 int tape_lower_a64_elf(const char *tape_path, const char *elf_path);
 #endif
