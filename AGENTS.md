@@ -20,9 +20,9 @@ file in English. No emoji, no circled numbers, arrows written as `->`.
 - `main` receives only version merges at release and release-note fixes under `release/`.
 - On the shared checkout never use `git stash`, `git reset`, `git clean`, `git checkout -- PATH`
   on paths you did not change.
-- Checked by: `tools/check-workspace.cx` (to build): `git worktree list` has only `main` and
-  `.claude/worktrees/v*`; zero cx git repositories under `/tmp` and `~/.cache`; run in every
-  orchestrator patrol.
+- Patrol tool: `tools/check-workspace.cx` checks that version worktrees stay under
+  `.claude/worktrees/v*` and detects stray cx repositories under `/tmp` and `~/.cache`.
+  Run it in every orchestrator patrol; registration in the prepush gate table is separate.
 
 ## 2. Libraries live in cx-pkgs, never in cx (hard rule)
 
@@ -104,8 +104,8 @@ For every silent wrong value or crash, the same round also:
 - Orchestrator (agy-pm): splits designs into tasks with five-part briefs (goal, write paths,
   acceptance command with expected values, deadline, forbidden actions); keeps everyone busy;
   verifies every report by command before forwarding; runs `tools/check-workspace.cx` each patrol.
-- Verifier (agy0 or as assigned): independent sign-off on every wave and release.
-- Integrator (agy1): the only one who pushes to the version branch.
+- Verifier (`2:ompcdx2`): independent sign-off on every wave and release.
+- Integrator (`2:ompcdx1`): the only one who pushes to the version branch.
 - Messages to the owner or cc only for rulings, release requests, P0 and hourly summaries.
 
 Process guides: [dispatch](plans/process/orch-dispatch.md), [review](plans/process/orch-review.md), [release train](plans/process/orch-release-train.md), [supervision](plans/process/orch-supervise.md), and [pipeline lessons](plans/process/pipeline-lessons.md).

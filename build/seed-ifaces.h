@@ -4,16 +4,19 @@
 #ifndef CX_HOST_SEED_IFACES
 #define CX_HOST_SEED_IFACES
 
-#ifndef CX_SEED_SKIP_cx_module_io
-/* CXIF v0 module cx_module_io src-sha256 f5651f4e8d3799e8 -- generated, do not edit */
-#ifndef CXIF_cx_module_io_f5651f4e8d3799e8
-#define CXIF_cx_module_io_f5651f4e8d3799e8
+#if !defined(CX_SEED_SKIP_cx_module_io)
+/* CXIF v0 module cx_module_io src-sha256 68d5bb12bb624a45 -- generated, do not edit */
+#ifndef CXIF_cx_module_io_68d5bb12bb624a45
+#define CXIF_cx_module_io_68d5bb12bb624a45
 int module_read(char *path, char *buf, int cap);
 int module_write(char *path, char *buf, int n);
+void module_output_set_cli_path(const char *path, int (*replace)(const char *, const char *));
+int module_write_file_parts(const char *path, const unsigned char *p1, size_t n1, const unsigned char *p2, size_t n2, size_t zero_pad, const unsigned char *p3, size_t n3);
+int module_write_text(const char *path, const char *text, size_t n);
 #endif
 #endif
 
-#ifndef CX_SEED_SKIP_cx_commands
+#if !defined(CX_SEED_SKIP_cx_commands)
 /* CXIF v0 module cx_commands src-sha256 1048a434ec74b59e -- generated, do not edit */
 #ifndef CXIF_cx_commands_1048a434ec74b59e
 #define CXIF_cx_commands_1048a434ec74b59e
@@ -36,7 +39,9 @@ int cli_action_pkg(void);
 #endif
 #endif
 
-#ifndef CX_SEED_SKIP_cx_pkg
+#if !defined(CX_SEED_SKIP_cx_module_io) && \
+    !defined(CX_SEED_SKIP_cx_commands) && \
+    !defined(CX_SEED_SKIP_cx_pkg)
 /* CXIF v0 module cx_pkg src-sha256 21dcc0637fc25ec2 -- generated, do not edit */
 #ifndef CXIF_cx_pkg_21dcc0637fc25ec2
 #define CXIF_cx_pkg_21dcc0637fc25ec2
@@ -44,29 +49,23 @@ int cli_pkg_main(int argc, char **argv);
 #endif
 #endif
 
-#ifndef CX_SEED_SKIP_cx_test
-/* CXIF v0 module cx_test src-sha256 6f21124d0afa2e15 -- generated, do not edit */
-#ifndef CXIF_cx_test_6f21124d0afa2e15
-#define CXIF_cx_test_6f21124d0afa2e15
-typedef struct { char **items; size_t count; size_t capacity; } CxTestCatalog;
-int cli_test(int argc, char **argv);
-#endif
-#endif
-
-#ifndef CX_SEED_SKIP_cx_cli_host
-/* CXIF v0 module cx_cli_host src-sha256 d29eeebf68cd48f2 -- generated, do not edit */
-#ifndef CXIF_cx_cli_host_d29eeebf68cd48f2
-#define CXIF_cx_cli_host_d29eeebf68cd48f2
+#if !defined(CX_SEED_SKIP_cx_cli_host)
+/* CXIF v0 module cx_cli_host src-sha256 37a2001e8e79234d -- generated, do not edit */
+#ifndef CXIF_cx_cli_host_37a2001e8e79234d
+#define CXIF_cx_cli_host_37a2001e8e79234d
 const char *cli_host_path(const char *self, char *path, int cap);
 int cli_host_kind(const char *path);
 int cli_host_run(const char *exe, const char *file, int seconds, int timeout);
 #endif
 #endif
 
-#ifndef CX_SEED_SKIP_cx_cli
-/* CXIF v0 module cx_cli src-sha256 bc3faac1cd87f056 -- generated, do not edit */
-#ifndef CXIF_cx_cli_bc3faac1cd87f056
-#define CXIF_cx_cli_bc3faac1cd87f056
+#if !defined(CX_SEED_SKIP_cx_module_io) && \
+    !defined(CX_SEED_SKIP_cx_commands) && \
+    !defined(CX_SEED_SKIP_cx_pkg) && \
+    !defined(CX_SEED_SKIP_cx_cli)
+/* CXIF v0 module cx_cli src-sha256 6e80b937fe680ea5 -- generated, do not edit */
+#ifndef CXIF_cx_cli_6e80b937fe680ea5
+#define CXIF_cx_cli_6e80b937fe680ea5
 struct CliCommand { const char *name, *usage, *refusal; int action, min_args; };
 void cli_put(int error, const char *s);
 int cli_exists(const char *path);
@@ -76,33 +75,186 @@ int cli_dispatch(int argc, char **argv, int *action, const char *version);
 #endif
 #endif
 
-#ifndef CX_SEED_SKIP_cx_tape_front
-/* CXIF v0 module cx_tape_front src-sha256 45d0ace344be0927 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_45d0ace344be0927
-#define CXIF_cx_tape_front_45d0ace344be0927
-enum { FE_MAX_LOCS = 32, FE_MAX_GLOBS = 32, FE_MAX_STRUCTS = 16, FE_MAX_FIELDS = 16, FE_MAX_LOOPS = 16 };
-typedef struct { char name[32]; char fname[FE_MAX_FIELDS][32]; int foff[FE_MAX_FIELDS]; int nfields; int size; } FeStruct;
-typedef struct { const char *src; const char *p; FILE *out; char loc_name[FE_MAX_LOCS][32]; int loc_off[FE_MAX_LOCS]; int loc_is_arr[FE_MAX_LOCS]; int loc_is_dbl[FE_MAX_LOCS]; int loc_sid[FE_MAX_LOCS]; int nlocs; int next_off; char glob_name[FE_MAX_GLOBS][32]; int glob_is_arr[FE_MAX_GLOBS]; int loc_sz[FE_MAX_LOCS]; int loc_uns[FE_MAX_LOCS]; int glob_sz[FE_MAX_GLOBS]; int glob_uns[FE_MAX_GLOBS]; int last_uns; int glob_is_dbl[FE_MAX_GLOBS]; int nglobs; FeStruct structs[FE_MAX_STRUCTS]; int nstructs; int brk_lbl[FE_MAX_LOOPS]; int cont_lbl[FE_MAX_LOOPS]; int nloops; int last_dbl; int lbl_id; int str_id; int has_stdio; char *str_buf[128]; int str_len[128]; int nstrs; char enum_name[64][32]; int64_t enum_val[64]; int nenums; char td_name[64][32]; int td_sz[64]; int td_uns[64]; int last_u32; int ginit_gid[128]; int ginit_off[128]; int64_t ginit_val[128]; int nginit; int ntds; char fn_name[32][32]; int fn_ret_dbl[32]; uint32_t fn_pdbl[32]; int nfuncs; int cur_ret_dbl; int err; } Fe;
+#if !defined(CX_SEED_SKIP_cx_module_io) && \
+    !defined(CX_SEED_SKIP_cx_commands) && \
+    !defined(CX_SEED_SKIP_cx_pkg) && \
+    !defined(CX_SEED_SKIP_cx_test) && \
+    !defined(CX_SEED_SKIP_cx_cli_host) && \
+    !defined(CX_SEED_SKIP_cx_cli)
+/* CXIF v0 module cx_test src-sha256 6f21124d0afa2e15 -- generated, do not edit */
+#ifndef CXIF_cx_test_6f21124d0afa2e15
+#define CXIF_cx_test_6f21124d0afa2e15
+typedef struct { char **items; size_t count; size_t capacity; } CxTestCatalog;
+int cli_test(int argc, char **argv);
+#endif
+#endif
+
+#if !defined(CX_SEED_SKIP_cx_fp_literal)
+/* CXIF v0 module cx_fp_literal src-sha256 2dc12ebb08e49c7a -- generated, do not edit */
+#ifndef CXIF_cx_fp_literal_2dc12ebb08e49c7a
+#define CXIF_cx_fp_literal_2dc12ebb08e49c7a
+long fp_decimal_literal_bits(const char *s, const char **end);
+long fp_decimal_x87(const char *s, const char **end, unsigned long *m);
+int fp_radix_float(const char *p);
+int fp_hex_literal_bits(const char **cursor, unsigned long long out[2]);
+int fp_hex_literal_bits_ld64(const char **cursor, unsigned long long out[2]);
+const char *fp_long_literal_end(const char *p);
+void fp_binary128_literal(const char *p, unsigned long long out[2]);
+void fp_wide_literal_words(const char *token, int arm64, unsigned long long bits[2]);
+#endif
+#endif
+
+#if !defined(CX_SEED_SKIP_cx_string_literal)
+/* CXIF v0 module cx_string_literal src-sha256 3fe24d0f1c90332c -- generated, do not edit */
+#ifndef CXIF_cx_string_literal_3fe24d0f1c90332c
+#define CXIF_cx_string_literal_3fe24d0f1c90332c
+const char *sl_gap(const char *p);
+int sl_is_wide(const char *p);
+int sl_wide_char(const char **pp, uint32_t *out);
+int sl_read(const char **pp, unsigned char *out, int cap, int width);
+#endif
+#endif
+
+#if !defined(CX_SEED_SKIP_cx_tape_stdio_gen)
+/* CXIF v0 module cx_tape_stdio_gen src-sha256 8f9eab0234705dbe -- generated, do not edit */
+#ifndef CXIF_cx_tape_stdio_gen_8f9eab0234705dbe
+#define CXIF_cx_tape_stdio_gen_8f9eab0234705dbe
+const char *tape_stdio_text(int part);
+#endif
+#endif
+
+#if !defined(CX_SEED_SKIP_cx_builtin_abi)
+/* CXIF v0 module cx_builtin_abi src-sha256 d45d99a9e4295d45 -- generated, do not edit */
+#ifndef CXIF_cx_builtin_abi_d45d99a9e4295d45
+#define CXIF_cx_builtin_abi_d45d99a9e4295d45
+int builtin_abi_result(const char *name);
+int builtin_abi_imported(const char *table, const char *name);
+int builtin_abi_undeclared(const char *name);
+#endif
+#endif
+
+#if !defined(CX_SEED_SKIP_cx_abi_return)
+/* CXIF v0 module cx_abi_return src-sha256 bf73cca30a0a2265 -- generated, do not edit */
+#ifndef CXIF_cx_abi_return_bf73cca30a0a2265
+#define CXIF_cx_abi_return_bf73cca30a0a2265
+int fe_abi_return_extend(int width, int is_unsigned);
+#endif
+#endif
+
+#if !defined(CX_SEED_SKIP_cx_fp_literal) && \
+    !defined(CX_SEED_SKIP_cx_string_literal) && \
+    !defined(CX_SEED_SKIP_cx_tape_stdio_gen) && \
+    !defined(CX_SEED_SKIP_cx_builtin_abi) && \
+    !defined(CX_SEED_SKIP_cx_abi_return) && \
+    !defined(CX_SEED_SKIP_cx_tape_front)
+/* CXIF v0 module cx_tape_front src-sha256 3655a5d5682058f7 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_3655a5d5682058f7
+#define CXIF_cx_tape_front_3655a5d5682058f7
+struct FeAttrs { int align, packed, layout, priority[2]; };
+enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
+enum { FE_SYMBOL_CAP = 8192, FE_NAME_CAP = 128, FE_FIELD_CAP = 1024, FE_MAX_LOOPS = 16 };
+enum { FE_STACK_DEPTH = 256, FE_STACK_RESERVE = 4 };
+enum { FE_MAX_ARGS = 32 };
+enum { FE_MAX_VM = 128, FE_MAX_JUMPS = 128 };
+enum { FE_INIT_UNEVALUATED = -2, FE_INIT_STRING = -1 };
+enum { FE_IN_FRAME, FE_IN_FIXED_ARENA, FE_IN_VLA_ARENA, FE_LINKED_OBJECT, FE_LINKED_FUNCTION, FE_IN_STATIC };
+enum { FT_CHAR = 1, FT_SCHAR, FT_SHORT, FT_INT, FT_LONG, FT_LLONG, FT_FLOAT, FT_DOUBLE, FT_LDOUBLE, FT_VOID, FT_FILE, FT_BOOL, FT_UNSIGNED = 32, FT_CONST = 64, FT_VOLATILE = 128, FT_STRUCT = 256, FT_PTR = 512, FT_ARRAY = 65536, FT_VOID_PTR = FT_PTR + FT_VOID, FT_CHAR_PTR = FT_PTR + FT_CHAR, FT_FILE_PTR = FT_PTR + FT_FILE, FT_ULONG = FT_UNSIGNED + FT_LONG, FT_UINT = FT_UNSIGNED + FT_INT };
+typedef struct { int type; int align; int *arrays; int narrays, array_cap; } FeTypes;
+typedef struct { int va_first; int main_seen; int has_exit; int vformat; int stdio_scan, stdio_perror; int fprintf_addr; int environ_used; FeTypes types; } FeCall;
+typedef struct { char name[FE_NAME_CAP]; int off, fp, type, align, sid, ptr, cb, width, uns, bits, shift; } FeField;
+typedef struct { char name[FE_NAME_CAP]; FeField *fields; int field_cap; int align, is_union; int nfields; int size; int incomplete; } FeStruct;
+enum { FE_F64 = 1, FE_F32 = 2, FE_FWIDE = 3 };
+typedef struct { uint32_t pdbl, pflt; int nargs, variadic, ret_type, ret_dbl, ret_cb; int params[2 * FE_MAX_ARGS]; } FeCallback;
+typedef struct { int type_cb, last_cb; FeCallback *cb; int ncbs, cap; } FeCallbacks;
+struct FeFunction { char name[FE_NAME_CAP]; int record[FE_MAX_ARGS]; int has_record, priority[2], definition, cb, unit; };
+struct FeGlobal { char name[FE_NAME_CAP]; int type, align, defined, initialized, cb; };
+struct FeLocal { char name[FE_NAME_CAP]; int type, align, order, cb, off, va, storage; };
+struct FeString { char *bytes; int len; };
+struct FeStore { int gid, off, type, field, string, reloc; int64_t value; const char *src, *end; };
+struct FeBlockSymbol { char name[FE_NAME_CAP]; int used; };
+struct FeTypedef { char name[FE_NAME_CAP]; int type, order, cb; };
+struct FeEnumerator { char name[FE_NAME_CAP]; int64_t val; int order; };
+struct FeEnumTag { char name[FE_NAME_CAP]; };
+struct FeSymbols { struct FeLocal *locals; int nlocs, local_cap; struct FeGlobal *globals; int nglobs, global_cap; struct FeBlockSymbol *block_symbols; int nblock_symbols, block_symbol_cap; FeStruct **structs; int nstructs, struct_cap, struct_slots; struct FeEnumerator *enums; int nenums, enum_cap; struct FeEnumTag *enum_tags; int nenum_tags, enum_tag_cap; struct FeTypedef *typedefs; int ntds, td_cap, binding_order; struct FeFunction *functions; int nfuncs, fn_cap, ndefinitions; };
+struct TapeRuntime { const char *(*decimal)(void); const char *(*reduce)(void); const char *(*trig)(void); const char *(*math)(void); const char *(*perror_source)(void); const char *(*time_fmt)(void); const char *(*time_helpers)(void); const char *(*qsort_source)(void); int arm64; const char *(*wide_math)(void); const char *(*wide_format)(void); int (*abi_const)(const char *, int, int64_t *); const char *(*directory)(void); const char *(*hash_source)(void); const char *(*runv_source)(void); };
+typedef struct { char name[FE_NAME_CAP]; int vm; } FeJump;
+typedef struct { int parent, end_off; } FeVariablyModified;
+typedef struct { const char *expr; int locals; } FeParamBound;
+typedef struct { int entry_off, start_off, fixed_bytes, used, needed; int vm, nvms, ngotos, nlabels; FeVariablyModified vms[FE_MAX_VM]; FeJump gotos[FE_MAX_JUMPS], labels[FE_MAX_JUMPS]; struct FeSwitch *active_switch; FeParamBound *param_bounds; int nparam_bounds; } FeArena;
+struct FeSwitch { int type, vm, ncases, fallback; int64_t values[64]; int labels[64]; };
+typedef struct { const char *p; const char *posix_limit; FILE *out; struct FeSymbols symbols; int audit_calls; int next_off; int last_uns; int pack, unit; int brk_lbl[FE_MAX_LOOPS]; int cont_lbl[FE_MAX_LOOPS]; int loop_vm[FE_MAX_LOOPS]; int nloops; int last_dbl; int lbl_id; int has_stdio; unsigned posix_pending, posix_emitted; struct FeString *strings; int nstrs, str_cap; int last_u32; struct FeStore *stores; int in_const_init, nginit, store_cap; FeCallbacks callbacks; int last_type, place, place_sid, place_field; int cur_ret_type; int cur_ret_record, cur_result_off; int fn_scope; FeArena arena; FeCall call; const char *cur_name; int err; int pending_record; unsigned numeric_need; const struct TapeRuntime *runtime; } Fe;
+enum { FE_WIDE_MATH = 32, FE_WIDE_FORMAT = 64 };
+enum { FB_NONE, FB_ADD, FB_SUB, FB_MUL, FB_DIV, FB_MOD, FB_SHL, FB_SHR, FB_AND, FB_XOR, FB_OR, FB_LT, FB_LE, FB_GT, FB_GE, FB_EQ, FB_NE, FB_LAND, FB_LOR };
+enum { FE_DECL_OPTIONAL = 1, FE_DECL_PARAM = 2, FE_DECL_PROTO = 4 };
+enum { FE_FN_CALL = 2 };
+enum { FE_FMT_LEFT = 1, FE_FMT_ZERO = 2, FE_FMT_PLUS = 4, FE_FMT_SPACE = 8, FE_FMT_ALT = 16 };
+enum { FE_FMT_FP_PREC = 1074 };
+enum { FE_WIDE_FMT_CAP = 18000 };
+struct FePlace { int type, sid, field, cb; };
+enum { FE_NUM_DEC = 1, FE_NUM_TRIG = 2, FE_NUM_MATH = 4, FE_NUM_EXTRA = 8, FE_NUM_HYP = 16, FE_NUM_HYP_MATH = 20 };
+enum { FPX_ALLOC = 1, FPX_ENV = 2, FPX_FILE = 4, FPX_POLL = 8, FPX_CWD = 16, FPX_DUP2 = 32, FPX_TTY = 64, FPX_TEMP = 128, FPX_QSORT = 256, FPX_TIME = 512, FPX_TIME_HELPERS = 1024, FPX_TIME_FORMAT = 2048, FPX_STRCPY = 4096, FPX_FGETS = 8192, FPX_STRING = 16384, FPX_DIR = 32768, FPX_HASH = 65536, FPX_RUNV = 131072, FPX_REALPATH = 262144, FPX_ATEXIT = 524288, FPX_EXECVP = 1048576, FPX_REMOVE = 2097152 };
+struct FeLinuxCall { const char *name; short x64, arm; char min, max, leading_dir, tail_kind, raw, result; };
+struct FePosixCall { const char *name; unsigned runtime; int other_result; };
+struct FeScope { int locals, frame_off, typedefs, enums, tags, structs, vm; };
+struct FeInitUnion { int off, type, member, depth; };
+struct FeInit { int gid, start, high, stride, zero_extent, arena_pos, limit; struct FeInitUnion unions[128]; int nunions; };
+struct FeInitNode { int type, off, index, cb; };
+struct FeBitLayout { int end, pos, ms_unit, ms_end; };
+int tape_c_to_asm_with_runtime(const char *c_src, const char *tape_out_path, const struct TapeRuntime *runtime);
 int tape_c_to_asm(const char *c_src, const char *tape_out_path);
 #endif
 #endif
 
-#ifndef CX_SEED_SKIP_cx_tape_codec
-/* CXIF v0 module cx_tape_codec src-sha256 cd99ab01172d31d7 -- generated, do not edit */
-#ifndef CXIF_cx_tape_codec_cd99ab01172d31d7
-#define CXIF_cx_tape_codec_cd99ab01172d31d7
+#if !defined(CX_SEED_SKIP_cx_tape_opset_gen)
+/* CXIF v0 module cx_tape_opset_gen src-sha256 a7423c133512bebd -- generated, do not edit */
+#ifndef CXIF_cx_tape_opset_gen_a7423c133512bebd
+#define CXIF_cx_tape_opset_gen_a7423c133512bebd
+const char *tape_opset_rows(void);
+#endif
+#endif
+
+#if !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
+    !defined(CX_SEED_SKIP_cx_tape_codec)
+/* CXIF v0 module cx_tape_codec src-sha256 0f7955fdc27582a9 -- generated, do not edit */
+#ifndef CXIF_cx_tape_codec_0f7955fdc27582a9
+#define CXIF_cx_tape_codec_0f7955fdc27582a9
+enum { TAPE_LOWER_DATA_CAP = 16 << 20, TAPE_LOWER_SYM_CAP = 8192 };
+struct TapeLowerSym { char name[64]; int offset; };
+struct TapeLowerData { unsigned char *bytes; struct TapeLowerSym *symbols; char *long_line; int length, capacity, bss, count, symbol_capacity; int line_capacity; };
+enum { TAPE_LOWER_LABEL_SLOTS = 1 << 19, TAPE_LOWER_FIX_CAP = 1 << 20 };
+struct TapeLowerLabels { struct TapeLowerSym *slots; unsigned count, capacity; };
+struct TapeLowerFix { char name[64]; int offset, kind, reg; };
+struct TapeLowerFixes { struct TapeLowerFix *entries; int count, capacity; };
+struct X64Emit { unsigned char *code; int len, cap; struct TapeLowerData data; struct TapeLowerLabels labels; struct TapeLowerFixes fixes; };
+struct A64Emit { uint32_t *code; int nwords, capacity; int overflow; struct TapeLowerData data; struct TapeLowerLabels labels; struct TapeLowerFixes fixes; };
+struct TapeLowerInput { char scratch[1024]; int line_no, is_stdio, saw_entry; const char *item, *reason; int regs[4]; int64_t imm[2]; const char *sym; };
 void tape_sha256(const unsigned char *data, size_t len, unsigned char out[32]);
 int tape_opset_init(void);
 int tape_find_op(const char *name, const char **shape);
+void tape_put_u16(unsigned char *p, uint16_t v);
+void tape_put_u32(unsigned char *p, uint32_t v);
+void tape_put_u64(unsigned char *p, uint64_t v);
 int tape_parse_hex(const char *s, size_t expect_bytes, unsigned char *out);
+int tape_lower_read_line(struct TapeLowerData *d, FILE *f, char *scratch, int size, char **line);
+int tape_lower_data_add(struct TapeLowerData *d, const char *name, const char *text, int bss);
+int tape_lower_data_find(const struct TapeLowerData *d, const char *name, int prefer_initialized);
+void tape_lower_data_free(struct TapeLowerData *d);
+int tape_lower_write_elf(const char *path, int machine, uint64_t base, size_t code_off, const void *code, size_t code_size, size_t data_off, const struct TapeLowerData *data);
+int tape_lower_label_add(struct TapeLowerLabels *l, const char *name, int offset);
+int tape_lower_label_find(const struct TapeLowerLabels *l, const char *name);
+int tape_lower_fix_add(struct TapeLowerFixes *f, const char *name, int offset, int kind, int reg);
 int tape_parse_reg(const char *tok);
+int tape_lower_next(struct TapeLowerInput *in, struct TapeLowerData *data, struct TapeLowerLabels *labels, FILE *f, int offset, const int *reg_map, int *opcode);
+void tape_lower_refuse(const struct TapeLowerInput *in, const char *arch);
+int tape_lower_linux_refs(const struct TapeLowerFixes *f);
+void tape_lower_free(struct TapeLowerData *data, struct TapeLowerLabels *labels, struct TapeLowerFixes *fixes);
 int tape_asm_to_bin(const char *in_path, const char *out_path);
 int tape_read_bin(const char *in_path, const char *out_path);
 int tape_validate(const char *in_path);
 #endif
 #endif
 
-#ifndef CX_SEED_SKIP_cx_asm_arm64
+#if !defined(CX_SEED_SKIP_cx_asm_arm64)
 /* CXIF v0 module cx_asm_arm64 src-sha256 97709c8d54933e9d -- generated, do not edit */
 #ifndef CXIF_cx_asm_arm64_97709c8d54933e9d
 #define CXIF_cx_asm_arm64_97709c8d54933e9d
@@ -133,7 +285,7 @@ int asm_a64_peephole_sp_push_pop(CxA64Buf *b);
 #endif
 #endif
 
-#ifndef CX_SEED_SKIP_cx_asm_x86_64
+#if !defined(CX_SEED_SKIP_cx_asm_x86_64)
 /* CXIF v0 module cx_asm_x86_64 src-sha256 a22ac6383546dabd -- generated, do not edit */
 #ifndef CXIF_cx_asm_x86_64_a22ac6383546dabd
 #define CXIF_cx_asm_x86_64_a22ac6383546dabd
@@ -145,30 +297,43 @@ void asm_x64_load_rbp_s32(unsigned char *buf, int *len, int cap, int reg, int of
 #endif
 #endif
 
-#ifndef CX_SEED_SKIP_cx_lower_x64
-/* CXIF v0 module cx_lower_x64 src-sha256 8ded2922860475a2 -- generated, do not edit */
-#ifndef CXIF_cx_lower_x64_8ded2922860475a2
-#define CXIF_cx_lower_x64_8ded2922860475a2
-typedef struct { unsigned char code[65536]; int len; unsigned char data[16384]; int dlen; char lbl_name[256][64]; int lbl_off[256]; int nlbls; char sym_name[256][64]; int sym_off[256]; int nsyms; int fix_off[512]; int fix_kind[512]; char fix_sym[512][64]; int nfix; } X64Emit;
+#if !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
+    !defined(CX_SEED_SKIP_cx_tape_codec) && \
+    !defined(CX_SEED_SKIP_cx_asm_x86_64) && \
+    !defined(CX_SEED_SKIP_cx_lower_x64)
+/* CXIF v0 module cx_lower_x64 src-sha256 b3bc9a785a9f9262 -- generated, do not edit */
+#ifndef CXIF_cx_lower_x64_b3bc9a785a9f9262
+#define CXIF_cx_lower_x64_b3bc9a785a9f9262
 int tape_lower_x64_elf(const char *tape_path, const char *elf_path);
 #endif
 #endif
 
-#ifndef CX_SEED_SKIP_cx_lower_a64
-/* CXIF v0 module cx_lower_a64 src-sha256 242bc43088702c2a -- generated, do not edit */
-#ifndef CXIF_cx_lower_a64_242bc43088702c2a
-#define CXIF_cx_lower_a64_242bc43088702c2a
-enum { A64_MAX_CODE = 65536, A64_MAX_DATA = 16384, A64_MAX_SYMS = 128, TAPE_A64_MAX_PATCH = 512 };
-typedef struct { uint32_t code[A64_MAX_CODE / 4]; int nwords; uint8_t data[A64_MAX_DATA]; int dlen; char lbl_name[A64_MAX_SYMS][64]; int lbl_word[A64_MAX_SYMS]; int nlbls; char sym_name[A64_MAX_SYMS][64]; int sym_off[A64_MAX_SYMS]; int nsyms; int patch_word[TAPE_A64_MAX_PATCH]; char patch_lbl[TAPE_A64_MAX_PATCH][64]; int patch_kind[TAPE_A64_MAX_PATCH]; int patch_reg[TAPE_A64_MAX_PATCH]; int npatches; } A64Emit;
+#if !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
+    !defined(CX_SEED_SKIP_cx_tape_codec) && \
+    !defined(CX_SEED_SKIP_cx_asm_arm64) && \
+    !defined(CX_SEED_SKIP_cx_lower_a64)
+/* CXIF v0 module cx_lower_a64 src-sha256 e223cdde61877065 -- generated, do not edit */
+#ifndef CXIF_cx_lower_a64_e223cdde61877065
+#define CXIF_cx_lower_a64_e223cdde61877065
+enum { A64_MAX_WORDS = 1 << 22 };
 int tape_lower_a64_elf(const char *tape_path, const char *elf_path);
 #endif
 #endif
 
-#ifndef CX_SEED_SKIP_cx_tape
-/* CXIF v0 module cx_tape src-sha256 aff4ecada6c4aee4 -- generated, do not edit */
-#ifndef CXIF_cx_tape_aff4ecada6c4aee4
-#define CXIF_cx_tape_aff4ecada6c4aee4
+#if !defined(CX_SEED_SKIP_cx_fp_literal) && \
+    !defined(CX_SEED_SKIP_cx_string_literal) && \
+    !defined(CX_SEED_SKIP_cx_tape_stdio_gen) && \
+    !defined(CX_SEED_SKIP_cx_builtin_abi) && \
+    !defined(CX_SEED_SKIP_cx_abi_return) && \
+    !defined(CX_SEED_SKIP_cx_tape_front) && \
+    !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
+    !defined(CX_SEED_SKIP_cx_tape_codec) && \
+    !defined(CX_SEED_SKIP_cx_tape)
+/* CXIF v0 module cx_tape src-sha256 d63b3888d9a9c69e -- generated, do not edit */
+#ifndef CXIF_cx_tape_d63b3888d9a9c69e
+#define CXIF_cx_tape_d63b3888d9a9c69e
 int tape_compile(const char *src, const char *tape_path);
+int tape_compile_with_runtime(const char *src, const char *tape_path, const struct TapeRuntime *runtime);
 #endif
 #endif
 #endif

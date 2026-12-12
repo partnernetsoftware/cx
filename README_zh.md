@@ -7,43 +7,66 @@
 <a id="what"></a>
 # cx
 
-**`partnernetsoftware/cx` 是 `cx` 的源码和分发仓库。`cx` 是单文件原生 C99 与 `.cx` 工具链。**
+**`cx` 是单文件 C99 编译器，默认直接运行你的程序。** 一个可移植的 `cx.com` 在内存中编译 C99
+和 `.cx` 方言并运行，也能为六个目标（Linux、macOS、Windows x x86_64、arm64）写出原生 ELF、
+Mach-O 和 PE 可执行文件。它自带启动代码和标准库，不需要外部工具链，并能编译自身。
 
-源码版本：[`v0.5.101`](VERSION)。变更和已知问题见[发布说明](release/notes-v0.5.101.md)，已公开的下载见 [GitHub Releases](https://github.com/partnernetsoftware/cx/releases)。
+源码版本：[`VERSION`](VERSION)。每个版本的变更和已知问题在 [`release/`](release/)；下载见
+[GitHub Releases](https://github.com/partnernetsoftware/cx/releases)。使用某个版本前请读它的
+**Known issues** 一节。之后发现的错值问题会补进去，并写明实测的受影响版本和目标。
 
-用 `cx run examples/hello.cx a b` 运行，`cx build examples/hello.cx -o hello`
-构建，或 `cx check examples/hello.cx` 检查。`cx test [PATH]` 无参运行以
-`_test.cx` 或 `_test.c` 结尾的文件（默认目录 `tests/`）。用 `cx help` 查看用法。
+<a id="start"></a>
+## 安装与使用
 
-<a id="positioning"></a>
-## 品牌与三仓解耦定位
+```sh
+curl -fsSL https://github.com/partnernetsoftware/cx/releases/latest/download/cx.com -o cx.com
+sh cx.com --install          # 校验 SHA256，装到 ~/.local/share/cx-lgc/v<VER>/，并链接 ~/.local/bin/cx
+```
 
-`cx` 是由 [PARTNERNET SOFTWARE](https://partnernetsoftware.com/) 自研的面向 `{Linux, macOS, Windows} × {x86_64, arm64}` 六目标的单文件原生 C99/`.cx` 工具链与脚本运行器：
+没有子命令时，`cx` 接受常见 C 编译器的选项；唯一的区别是默认动作为编译后运行：
 
-- **单个 ~10 MB 文件、六目标原生直出、零外部工具链：** `cx.com` 支持内存直接编译运行 `.cx`（热缓存启动约 7 ms），也可免外部链接器直出内置 C99/POSIX 库的 ELF、Mach-O 与 PE 原生可执行文件。
-- **借鉴 Rust 的模块化与渐进式安全，免除重型工具链负担：** 以 `#pragma cx module / use / dock` 强制无环模块、符号级导入与宿主对接隔离；`v0.2.0` 默认开启运行期句柄与带界检查，`v0.3.0+` 渐进引入 `CXIF` 模块边界静态所有权契约。
-- **三仓解耦架构（告别单仓膨胀）：**
-  1. **[partnernetsoftware/unisacc](https://github.com/partnernetsoftware/unisacc)（编译器重工母机）：** 承载自举流水线、NN/tape 模型网表、`opt-ledger` 自优化循环与 1000+ 内部验证批次。
-  2. **`partnernetsoftware/cx`（本仓 — 旗舰产品门面）：** 承载签名版 `cx.com` 发行包、统一 `cx` CLI（`run`、`build`、`test`、`pkg`、`check`、`self-update`）、纯净源码快照、正式 `.cx` 语言规范、双语文档与可运行示例。
-  3. **`partnernetsoftware/cx-pkgs`（统一库包中心）：** 统一托管 `std/`（由 [`std.lock.tsv`](std.lock.tsv) 精确锁定编入 `cx.com` 的核心标准库）与 `pkgs/`（37+ 个 SHA256 锁定且离线自证的 L1 官方扩展包）。
+```sh
+cx hello.c                   # 在内存中编译并运行（同 tcc -run）
+cx hello.c -- arg1 arg2      # 程序参数写在 -- 之后
+cx -DDEBUG=1 -I include app.c -- --verbose
+cx -o hello hello.c          # 为本机写出可执行文件
+cx -b win/arm64 -o hello.exe hello.c   # 交叉编译
+cx -E file.c                 # 只做预处理
+```
 
-<a id="layout"></a>
-## 仓库雏形目录结构
+会改变程序含义的选项（`-D -U -I -E -o` 与 `-x c`）与 gcc 相同；cx 尚未实现的选项以退出码 2 拒绝，
+绝不忽略。`-O0 -O1 -O2 -O3 -Os -Og`、`-g`、警告选项 `-W...`、`-std=c99`、`-pedantic`、`-pipe` 接受但不起作用；
+`-Ofast`、`-Wl,...` 等会被拒绝。也可以用子命令：`cx run`、`cx build`、
+`cx check`、`cx test`、`cx fmt`、`cx pkg`。`cx --help` 列出全部。
 
-| 路径 | 职责说明 | v0.2.0 发布前状态 |
+<a id="arms"></a>
+## 两臂一库
+
+| 产品 | 是什么 | 安装位置 |
 |---|---|---|
-| [`install.sh`](install.sh) / [`install.ps1`](install.ps1) | 跨平台单行安装脚本（强制核验 `SHA256SUMS`） | 已就绪（`v0.2.0` 发布前友好提示并指向过渡源） |
-| [`std.lock.tsv`](std.lock.tsv) | 外部 `cx-pkgs` 仓的唯一提交钉选 | 默认 `~/repos/cx-pkgs`，也可设 `CX_PKGS`；开发门拒绝脏工作树和不同提交 |
-| [`cli/`](cli/) / [`compiler/`](compiler/) / [`include/`](include/) / [`spec/`](spec/) | 统一 CLI 前端、脱敏编译器/编码器快照、内置头与正式语言规范槽位 | 目录边界与准入红线已定义 |
-| [`examples/`](examples/) / [`tests/conform/`](tests/conform/) | 开箱即跑示例（`hello.cx`、`cx.toml.example`）与 `<30s` 公开冒烟测试集 | 示例与测试范围已就绪 |
-| [`release/`](release/) | 历次 `v0.2.x` 发行说明、`SHA256SUMS` 与可复现核验回执 | 已就绪 |
+| `cx.com`（逻辑臂，日后改名 `cx-lgc.com`） | [`src/`](src/) 中手写的编译器；默认使用 | `~/.local/share/cx-lgc/<tag>/` |
+| `cx-nn.com`（nn 臂，实验） | 由事实表生成的编译器 | `~/.local/share/cx-nn/<tag>/` |
 
-<a id="docs"></a>
-## 核心规划与交接文档索引
+两臂共享库和测试，哪一臂在某件事上更好就用哪一臂。库在
+[partnernetsoftware/cx-pkgs](https://github.com/partnernetsoftware/cx-pkgs)（`std/` 与 `pkgs/`），
+由 [`std.lock.tsv`](std.lock.tsv) 钉在一个提交上。nn 臂起源的 `unisacc` 仓已封存，只读。
 
-- **产品定位与生态架构蓝图：** [English (`docs/BLUEPRINT.md`)](docs/BLUEPRINT.md)
-- **GCC 与 Clang 的 CX 宿主驱动：** [English (`docs/HOST-DRIVERS.md`)](docs/HOST-DRIVERS.md) · [中文 (`docs/HOST-DRIVERS_zh.md`)](docs/HOST-DRIVERS_zh.md)
-- **`cx` CLI 与 `cx.toml` / `cx.lock` 规范：** [中文 (`docs/CLI-AND-PKG-SPEC_zh.md`)](docs/CLI-AND-PKG-SPEC_zh.md) · [English (`docs/CLI-AND-PKG-SPEC.md`)](docs/CLI-AND-PKG-SPEC.md)
+<a id="index"></a>
+## 接下来读什么
+
+| 文档 | 用途 |
+|---|---|
+| [`prd.md`](prd.md) | cx 是什么、仓库地图、测试集、当前状态、路线摘要 |
+| [`AGENTS.md`](AGENTS.md) | 修改本仓的所有人（人和代理）须遵守的规则 |
+| [`plans/north-star.md`](plans/north-star.md) | 目标 D1-D12 及其度量 |
+| [`plans/roadmap.md`](plans/roadmap.md) | 接下来几个版本 |
+| [`plans/`](plans/) | 每份设计一个文件（P2 命令行 ... P9 libc 转发、质量、复用、测试） |
+| [`docs/CLI-AND-PKG-SPEC.md`](docs/CLI-AND-PKG-SPEC.md) | 命令行、`cx.toml` 与 `cx.lock` |
+| [`docs/HOST-DRIVERS.md`](docs/HOST-DRIVERS.md) | 用 gcc 或 clang 作为 `.cx` 的宿主编译器 |
+| [`docs/BLUEPRINT.md`](docs/BLUEPRINT.md) | 产品定位 |
+| [`spec/`](spec/) | `.cx` 语言、安全模型、tape 格式 |
+| [`facts/prepush-gates.tsv`](facts/prepush-gates.tsv) | 推送前必须通过的全部检查 |
+| [`release/`](release/) | 各版本的发布说明与记分板 |
 
 <a id="license"></a>
 ## 开源许可

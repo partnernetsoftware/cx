@@ -20,15 +20,28 @@ section 1 with section 1 of this file. Every P-plan states which dimension below
 | D11 | Agent friendliness | all | machine-readable diagnostics, `--fix`, deterministic outputs, fast feedback | P2, P7 |
 | D12 | Compiler binary size | tcc, zig cc | measure first; no more than 1% unjustified file-size growth per release | release size budget, P5 |
 
-## 2. Honest position today (v0.5.103)
+## 2. Honest position today (v0.5.115)
 
-- Ahead or level: D8, D9; D3 process is strong and growing.
-- Behind: D1 (TCC 104/137, refusal baselines still non-empty on arm64), D2 (partial libc, POSIX subset
-  not yet listed), D4/D5/D6 (no measurement yet; no IR, no optimisation), D7 (two static checks,
-  x86_64-only bounds checks).
-- Not started: published comparison table.
-- D12: measure the release artifact before choosing a size optimization; do not infer component
-  sizes from source or from the difference between builds.
+The [published receipts](../release/notes-v0.5.115.md) are the baseline; the v0.5.116
+branch inventory is not a public result.
+
+- D1/D3: C99 conformance is 259/262 SAME, with 3 explicit refusals and no differences.
+  The Linux x86_64 differential oracle is 202/202. The
+  [Windows oracle baseline](../tests/oracle-diff-baseline.tsv) lists two differences per target:
+  both retain `pF_double_format.c` (UCRT NaN formatting); x86_64 also retains
+  `pT_unsigned_format_perror.c` (UCRT error text), while ARM64 retains `pT_alignof.c`
+  (MinGW long double alignment versus cx binary64 alignment). These results do not prove
+  full C99 or POSIX conformance (D2).
+- D4/D5/D6: the release reports 0.6 ms native ELF cold `-run`, a 7.9% faster self-compile,
+  and an 11.6% faster `matmul` than its previous baseline. These are measured workloads,
+  not a general ranking against other compilers.
+- D7: keep the static and runtime safety gates; complete dogfooding and module-boundary
+  coverage before claiming Rust-level safety.
+- D8/D9: the release records six native cells and byte-identical self-hosting from independent
+  C seeds. D10/D11 remain ongoing.
+- D12: the [published APE](https://github.com/partnernetsoftware/cx/releases/tag/v0.5.115)
+  measures 4,883,200 B. Its size is separate from the native ELF cap in the release notes;
+  neither measurement attributes bytes to particular compiler components.
 
 ## 3. Scoreboard (generated each release)
 

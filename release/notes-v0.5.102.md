@@ -34,3 +34,7 @@ Bootstrap compiler: `cx v0.5.101` (`cx.com` SHA256 `3a0843124e43f3c313252c4d5325
 - **`137_funcall_struct_args.c`**: stdout is byte-identical to `cc`; `cx` exits `0` per C99/C11 `main()` implicit `return 0` (system `cc` in C89 mode returns `26`).
 - **Syntax matrix**: `ret_f80_direct_return` (80-bit `long double` return) remains `COMPILE_REFUSE` on non-`lnx/x86_64` targets (5 rows total across all 6 targets).
 - **x86_64 `++`/`--` on `float`/`double`**: prefix/postfix `++`/`--` on `float`/`double` variables falls through to integer add/sub (fixed in v0.5.103 #278; zero `bbt-zgrid` impact).
+
+## Known Issue
+- **x86_64 16-bit & 32-bit pointer stride miscalculation**: `x86_64` codegen miscalculates element stride on 16-bit pointers (`short *`/`unsigned short *` `++`/`--`/`+=`, with `+=` fixed in `v0.5.115`) and statement-level prefix `++p`/`--p` on 32-bit pointers (`int *`/`unsigned int *`), which can cause out-of-bounds reads or writes. Minimal repro: `short b[4]={100,-300,500}; short *p=b; p++; printf("%d\n",(int)p[0]);` (expected `-300`) and `int b[4]={10,20,30}; int *p=b; ++p; printf("%d\n",*p);` (expected `20`). **Fixed in v0.5.116.**
+- **x86_64 parenthesized dereference write width**: `*(p) = v` (e.g. via macro `#define SETP(p,v) (*(p)=(v))`) on 8/16/32-bit pointers writes 8 bytes, clobbering adjacent memory. Minimal repro: `static int *gi; int b[4]={0,77,0,0}; gi=b; (*(gi))=7; printf("%d %d\n",b[0],b[1]);` (expected `7 77`, observed `7 0`). **Fixed in v0.5.116.**

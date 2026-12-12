@@ -1,36 +1,62 @@
-# cx Release Roadmap (v0.5.115 -> v0.5.120)
+# cx Release Roadmap (v0.5.116 -> v0.5.120)
 
-Maintained by: `2:agy-pm` (updated after every release; aligned with `plans/north-star.md` D1-D12, `plans/p5-tape-ir-design.md`, `plans/p7-safety-design.md`, `plans/p8-cxc-container.md`, `plans/quality-next.md`, `plans/reuse-design.md`, and `plans/test-strategy.md`).
+Maintained by `2:agy-pm`. See [North Star](north-star.md), [P5](p5-tape-ir-design.md),
+[P7](p7-safety-design.md), [P8](p8-cxc-container.md), [P9](p9-libc-bridge.md),
+[Quality](quality-next.md), [Reuse](reuse-design.md), and [Test strategy](test-strategy.md).
 
-Last updated: 2026-12-11 (v0.5.115 in flight; post-v0.5.114 release).
+Latest public release: [v0.5.115](../release/notes-v0.5.115.md). A held draft or a successful
+prototype is not a release deliverable; a milestone depends on its acceptance evidence, not on
+the version number.
 
-## 1. Horizon Overview (v0.5.115 -> v0.5.120)
+## v0.5.116: freeze with the wrong values found during the freeze fixed
 
-| Track | v0.5.115 | v0.5.116 | v0.5.117 | v0.5.118 -> v0.5.120 |
-|---|---|---|---|---|
-| **Theme A / Tooling & CI** | 5/5 workflows 0 violations (genuine `.cx`), `cx.com --install` native ELF, `RULE_GATES 9/9` (0 gaps), Gate #38 `cx-lint` + Gate #39 devtools, Windows LP64 `DIFF_ORACLE` `18->2`, `C99_CONFORM 262=242+20+0` | Maintain 0-gap rules & 0-interpreter ratchet | Ongoing | Ongoing |
-| **nn-arm (P6)** | N1 expanded audit (C99 262 + `DIFF_ORACLE` full) | `cx-nn.com` experimental independent asset (installs to `~/.local/share/cx-nn/vX/`, owner: `2:agy0`) | N2/N3 parity expansion | Neural lower integration |
-| **P5 Tape IR** | Prepare T2/T4 parity prerequisites | T2 `>= 80%` `DIFF_ORACLE` + T4 SSA regalloc pilot | T3 default backend switch gate (`100%` 6-target parity + `<= 10%` bench medians) | Retire legacy x64/ARM64 codegen (D12 size reclamation) |
-| **P7 Safety** | `plans/p7-safety-design.md` Sec 9 (module boundaries) | `S3-REGION`/`S3-CLEANUP` + compiler self-dogfooding (`--check`) | Full S3 static safety suite | Formal safety audit |
-| **P8 CXC Container** | Design frozen (`plans/p8-cxc-container.md`) | S1 container MVP (parallel with Q1/Q2) | S2 + R6 reuse | Production container runtime |
-| **Quality Q1-Q7 (`plans/quality-next.md`)** | Design frozen | Q1/Q2 (parallel with P8 S1), Q4 scoreboard, Q5 ongoing | Q5 ongoing | Q3/Q7/Q6 after P5 T3 |
-| **Reuse R1-R7 (`plans/reuse-design.md`)** | Design frozen + R1 interim rule effective immediately | R1 metrics & R3 | R2 & R4 | R5 w/ P5 T4, R6 w/ P8 S2, R7 w/ Q7 |
-| **P9 libc Bridge (`plans/p9-libc-bridge.md`)** | Design frozen (Sec 1-8) | S1 Linux + macOS system libc bridge (`--libc=cx-mini` reserved) | S2 Windows + `-run` `dlsym` | S3 retire `cx_libc_gen`; backlog: `--libc=cx-mini` embedded after P5 T4 & P9 S3 |
+- Landed: Wave 2 (native x64 pointer fixes, four-lane pointer matrix, stage-diff and
+  cross-compile gates, native spec receipts), the first x64 Tape T4 slice (default backend
+  unchanged), hierarchical module lookup (#677-r2) with real-corpus 28/28, implicit function
+  declarations refused.
+- Must be fixed before release (each with new commit evidence): #691 (pointers cut to 32 bits on macOS), #692 (narrow integer returns on
+  Windows), octal and hex escapes in static initializers, `-D`/`-U` ignored, a 2x compile-time
+  slowdown (embedded libc decompression), and unaligned static arrays on x86_64 (unreleased).
+- Known issues for the public wrong values go into every affected release from native
+  history probes. P8 is design-only; P9 S1 is not in this release.
 
-## 2. Per-Release Key Slices
+## v0.5.117: find wrong values before the freeze, then P9 S1
 
-### v0.5.115 (In Flight)
-- **Theme**: Zero-Shell Genuine `.cx` CI & Tooling + `RULE_GATES 9/9` + `cx.com --install` Native ELF + Windows `DIFF_ORACLE 18->2` + `C99_CONFORM 262`
-- **Key Slices**: 5/5 workflows `<= 3` lines & 0 shell/control-flow violations; Gate #38 `cx-lint` + Gate #39 devtools; N1 expanded audit; doc archival plan; C99 varargs/macro-paste fixes.
+Tonight's late findings share one cause: the checks existed but did not run on every push.
 
-### v0.5.116
-- **Theme**: `cx-nn.com` Experimental Asset + P8 CXC Container (S1) + Quality Q1/Q2/Q4 + Reuse R1/R3 + P5 T2/T4 Pilot
-- **Key Slices**: Ship `cx-nn.com` experimental asset (`~/.local/share/cx-nn/vX/`, owner `2:agy0`); P8 S1 (`plans/p8-cxc-container.md`); Q1/Q2 + Q4 scoreboard (`plans/quality-next.md`); R1 metrics & R3 (`plans/reuse-design.md`); P7 S3 compiler self-dogfooding.
+1. **Wave 0, nets first.** Compile-time instruction counts in CI (fail at +5% against the last
+   release); a nightly workflow that runs every `full`-scope gate; cx-pkgs CI runs `check-all`
+   (37 failures on main at 40a7918, triaged, baselined with reasons, only shrinking); cx-pkgs `check-all` with
+   the candidate compiler is a cx release gate; a backend-parity gate (x86_64, arm64 and Tape give
+   byte-identical output for every case).
+2. **Wave 1, sealed patches.** #693 (x64 refusals), #695 (Windows long double), ARM64 far
+   branches, the Win32 directory-scan exception, tool declarations.
+3. **Families, red first, both backends and Tape.** Static initializers (function-local static
+   arrays, address constants, record arrays sized by initializer, `sizeof` extents in typedefs);
+   object alignment; identifier and macro-name length; command-line options in every mode.
+4. **Command line.** One option fact table drives parsing and `--help` for `cx.com`, `cx-nn.com`
+   and the host drivers; `cli-compat` gate against gcc and the previous release.
+5. **P9 S1.** Table-driven Linux and macOS imports per the signed schema; step 2 (std/sys
+   migration) only after native evidence on four targets. Linux default unchanged until S3.
+6. **Honesty.** README version from `VERSION`; std `api.tsv` test column states real coverage;
+   NO_TEST_SHRINK compares case keys; release workflow publishes only after sign-off.
 
-### v0.5.117
-- **Theme**: P5 T3 Default Backend Switch Gate + Reuse R2/R4 + P8 S2
-- **Key Slices**: Prove `--via-tape` `100%` 6-target parity + `<= 10%` bench medians; R2 & R4 shared parser/helper consolidation; P8 S2.
+Release gates added: nightly full run green on the freeze commit; no new cx-pkgs `check-all`
+failures; compile instruction count within 5% of v0.5.116; backend parity green on six targets.
 
-### v0.5.118 -> v0.5.120
-- **Theme**: Legacy Codegen Retirement (D12 Reclamation) + Q3/Q6/Q7 + R5/R6/R7
-- **Key Slices**: Retire legacy x64/ARM64 codegen after P5 T3; land Q3/Q6/Q7 and R5/R6/R7; full C99/POSIX scoreboard push.
+## v0.5.118: expand after S1 acceptance
+
+- P9 S2: Windows UCRT forwarding, in-process `-run` binding and D4/D5 measurements.
+- P8 S1 Linux CXC packer and loader; S2 (macOS) only after S1 is accepted.
+- Remove the Win32 directory-scan exception (expires in this release).
+
+## v0.5.119: Linux default decision
+
+- P9 S3: switch Linux to the system libc only after cross-target behaviour and fallback checks;
+  retire `cx_libc_gen.cx` when its callers and embedded inputs are gone.
+- P5 T3 (Tape as the default path) when its parity and performance gates pass.
+
+## v0.5.120: architecture follow-through
+
+- Retire the legacy code generator only after P5 T3; continue Q3/Q6/Q7 and R5/R6/R7.
+- P8 S3 needs native coverage and real-user evidence before CXC replaces APE.

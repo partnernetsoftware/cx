@@ -20,8 +20,10 @@
    (bytes to fd 1 or 2).  Inspection: -cx-interface M.cx prints the CXIF, -cx-plan prints the units as TSV:
    index, compile path, forced includes. */
 #include "../include/unisa_sha256.h"
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #if !defined(_WIN32)
 #include <unistd.h>
 #endif
@@ -395,21 +397,69 @@ int cxm_goodname(char *w, int n) {
     }
     return st == 0;
 }
-/* Same file when the two normalised texts match. sy_path has no device number
-   and this unit must not pull sys.fs in (-funit would copy it and the link
-   would report sy_fstat twice), so both sides are compared as text: every
-   path in cxm_path is already lexically normalised by cxm_norm, and the
-   caller hands absolute paths. */
-int cxm_samefile(char *a, char *b) {
-#ifdef CXM_HOST_REALPATH
-    char ra[512], rb[512];
-    extern char *realpath(const char *, char *);
+#if defined(_WIN32)
+int *_ux_errno(void);
+#define CXM_STAT_ERRNO (*_ux_errno())
+static DIR *cxm_opendir(char *dir) {
+    /* Temporary seed compatibility (rule-gates: win32-seed-opendir, expires v0.5.118).
+       Remove this preflight and its UCRT mode-byte access when the pinned seed
+       includes the shared Win32 opendir errno fix and both Windows native lanes
+       still refuse non-directory/access errors. _stat64 needs no trailing slash
+       except at a volume root. */
+    int n = cxm_len(dir);
+    if (n > 1 && dir[n - 1] == '/' && !(n == 3 && dir[1] == ':')) dir[n - 1] = 0;
+    struct stat st;
+    if (stat(dir, &st) != 0) { errno = CXM_STAT_ERRNO; return 0; }
+    /* UCRT _stat64 stores the 16-bit mode at byte 6. */
+    const unsigned char *raw = (const unsigned char *)&st;
+    if ((raw[7] & 0xf0) != 0x40) { errno = ENOTDIR; return 0; }
+    errno = 0;
+    return opendir(dir);
+}
+#else
+#define CXM_STAT_ERRNO errno
+#define cxm_opendir opendir
 #endif
-    if (cxm_eq(a, b)) return 1;
-#ifdef CXM_HOST_REALPATH
-    if (realpath(a, ra) && realpath(b, rb) && cxm_eq(ra, rb)) return 1;
+
+#if defined(__CX_WIN_FILEID__)
+long _get_osfhandle(int fd);
+int GetFileInformationByHandle(long handle, unsigned int *info);
+static int cxm_fileid(const char *path, unsigned int *info) {
+    int fd = open(path, O_RDONLY, 0);
+    if (fd < 0) return 0;
+    long h = _get_osfhandle(fd);
+    int ok = h != -1 && GetFileInformationByHandle(h, info);
+    close(fd);
+    return ok;
+}
 #endif
+static int cxm_sameid(const char *pa, const char *pb, const struct stat *a, const struct stat *b) {
+#if defined(__CX_WIN_FILEID__)
+    /* UCRT stat supplies no inode. BY_HANDLE_FILE_INFORMATION identifies
+       an open file by its volume serial number and 64-bit file index. */
+    unsigned int x[13], y[13];
+    return cxm_fileid(pa, x) && cxm_fileid(pb, y) &&
+           (x[11] || x[12]) && x[7] == y[7] && x[11] == y[11] && x[12] == y[12];
+#elif defined(_WIN32)
+    /* The legacy bootstrap cannot import file IDs; never guess equality. */
     return 0;
+#else
+    (void)pa; (void)pb;
+    return a->st_ino && a->st_dev == b->st_dev && a->st_ino == b->st_ino;
+#endif
+}
+
+/* A lexical alias can still have different relative use dependencies. The
+   caller checks those before merging units. An absent identity isn't equal. */
+int cxm_samefile(char *a, char *b) {
+    if (cxm_eq(a, b)) return 1;
+    /* Avoid stat calls for unrelated basenames during the unit scan. */
+    int i = cxm_len(a), j = cxm_len(b);
+    while (i && a[i - 1] != '/') i--;
+    while (j && b[j - 1] != '/') j--;
+    if (!cxm_eq(a + i, b + j)) return 0;
+    struct stat x, y;
+    return stat(a, &x) == 0 && stat(b, &y) == 0 && cxm_sameid(a, b, &x, &y);
 }
 /* Two lexical entries of one physical module resolve their `use` names
    beside their own directories.  Equal resolved targets may merge; any
@@ -464,10 +514,13 @@ int cxm_deps_same(char *a, char *b) {
    are refused by name; rows are never skipped.
    cxm_rootrow and cxm_rootfind return 0 with out set, 1 when no root or no row covers NAME, and -1 after
    the refusal was reported. */
+static int cxm_shadow_scan;
 int cxm_rootbad(int u, int line, char *file, char *why) {
+    if (cxm_shadow_scan) return -1;
     cxm_start(u, line); cxm_m(file); cxm_m(": "); cxm_m(why); cxm_fail(); return 0 - 1;
 }
 int cxm_rootbad_line(int u, int line, char *file, int fline, char *why) {
+    if (cxm_shadow_scan) return -1;
     char lbuf[32]; int k = 0; int t = fline; char rev[32]; int r = 0;
     if (t <= 0) rev[r++] = '0';
     else { while (t > 0 && r < 30) { rev[r++] = '0' + (t % 10); t = t / 10; } }
@@ -518,7 +571,7 @@ int cxm_is_hex64(char *s, int n) {
     }
     return 1;
 }
-int cxm_toml_root(int u, int line, char *w, int n, char *dir, int dl, int len, char *file, char *out) {
+int cxm_toml_root(int u, int line, char *w, int n, char *dir, int dl, int len, char *file, char *out, int locked) {
     char cand[CXM_PATHW]; char lockfile[CXM_PATHW]; char pkg[CXM_PATHW];
     char *s = cxm_cmp; int i = 0; int fline = 0; int sec = 0;
     int bl = 0 - 1; int bdb = 0; int bde = 0; int k; int p;
@@ -659,7 +712,7 @@ int cxm_toml_root(int u, int line, char *w, int n, char *dir, int dl, int len, c
         if (cxm_norm(cand, out)) return cxm_rootbad(u, line, file, "module path too long");
         return 0;
     }
-    if (bl >= 0) {
+    if (!locked && bl >= 0) {
         int bdl = bde - bdb;
         if (dl + bdl + 1 + (n - bl) + 4 >= CXM_PATHW) return cxm_rootbad(u, line, file, "module path too long");
         p = 0; for (k = 0; k < dl; k++) cand[p++] = dir[k];
@@ -672,7 +725,7 @@ int cxm_toml_root(int u, int line, char *w, int n, char *dir, int dl, int len, c
         if (cxm_norm(cand, out)) return cxm_rootbad(u, line, file, "module path too long");
         return 0;
     }
-    if (lock_matched) {
+    if (locked && lock_matched) {
         char *root = getenv("CX_PKGS");
         int default_path = !root || !*root;
         if (default_path) { root = getenv("HOME"); if (!root || !*root) root = getenv("USERPROFILE"); }
@@ -758,7 +811,7 @@ int cxm_rootrow(int u, int line, char *w, int n, char *dir, int dl, int len, cha
     if (cxm_norm(cand, out)) return cxm_rootbad(u, line, file, "module path too long");
     return 0;
 }
-int cxm_rootfind(int u, int line, char *w, int n, char *out) {
+static int cxm_rootfind(int u, int line, char *w, int n, char *out, int tier) {
     char dir[CXM_PATHW]; char file[CXM_PATHW]; int dl; int k; int r; int depth;
     dl = cxm_len(cxm_path[u]);
     while (dl > 0 && cxm_path[u][dl - 1] != '/') dl = dl - 1;
@@ -767,16 +820,14 @@ int cxm_rootfind(int u, int line, char *w, int n, char *out) {
     while (depth < 64) {                                   /* a relative unit path walks up with "../" */
         if (dl + 11 >= CXM_PATHW) return 1;
         k = 0; while (k < dl) { file[k] = dir[k]; k = k + 1; }
-        cxm_cpy(file + dl, "cx.toml", CXM_PATHW - dl);
+        cxm_cpy(file + dl, tier == 2 ? "cxroot.tsv" : "cx.toml", CXM_PATHW - dl);
         r = cxm_rd(file, cxm_cmp, CXM_IFMAX);
-        if (r >= 0) return cxm_toml_root(u, line, w, n, dir, dl, r, file, out);
+        if (r >= 0) {
+            if (tier == 2) return cxm_rootrow(u, line, w, n, dir, dl, r, file, out);
+            return cxm_toml_root(u, line, w, n, dir, dl, r, file, out, tier == 1);
+        }
         if (r == 0 - 2) return cxm_rootbad(u, line, file, "too large");
-        if (r != 0 - 1) return cxm_rootbad(u, line, file, "read error");
-        cxm_cpy(file + dl, "cxroot.tsv", CXM_PATHW - dl);
-        r = cxm_rd(file, cxm_cmp, CXM_IFMAX);
-        if (r >= 0) return cxm_rootrow(u, line, w, n, dir, dl, r, file, out);
-        if (r == 0 - 2) return cxm_rootbad(u, line, file, "too large");
-        if (r != 0 - 1) return cxm_rootbad(u, line, file, "read error");
+        if (r != 0 - 1 || errno != ENOENT) return cxm_rootbad(u, line, file, "read error");
         if (dl == 1 && dir[0] == '/') return 1;            /* "/" searched */
         if (dir[0] != '/' && (dl == 0 || (dl >= 3 && dir[dl - 3] == '.' && dir[dl - 2] == '.' && (dl == 3 || dir[dl - 4] == '/')))) {
             dir[dl] = '.'; dir[dl + 1] = '.'; dir[dl + 2] = '/'; dl = dl + 3;
@@ -787,11 +838,64 @@ int cxm_rootfind(int u, int line, char *w, int n, char *out) {
     }
     return 1;
 }
+static int cxm_candidates(int u, int line, char *w, int n, char *path, char *pick, int hint, int found) {
+    int len = cxm_len(path), slash = len;
+    while (slash && path[slash - 1] != '/') slash--;
+    char dir[CXM_PATHW];
+    if (slash) cxm_cpyn(dir, path, slash, CXM_PATHW);
+    else cxm_cpy(dir, ".", CXM_PATHW);
+    DIR *dp = cxm_opendir(dir);
+    if (!dp) {
+        if (hint || errno == ENOENT) return found;
+        return cxm_rootbad(u, line, dir, "cannot read module candidate directory");
+    }
+    struct dirent *de;
+    char full[CXM_PATHW];
+    cxm_cpyn(full, path, slash, CXM_PATHW);
+    while ((errno = 0, de = readdir(dp))) {
+        char *name = de->d_name;
+        if (cxm_len(name) != len - slash) continue;
+        int i = 0;
+        while (name[i] && (name[i] == path[slash + i] ||
+               ((name[i] == '-' || name[i] == '_') && (path[slash + i] == '-' || path[slash + i] == '_')))) i++;
+        if (name[i]) continue;
+        cxm_cpy(full + slash, name, CXM_PATHW - slash);
+        struct stat st;
+        if (stat(full, &st) != 0) {
+            if (hint || CXM_STAT_ERRNO == ENOENT) continue;
+            closedir(dp);
+            return cxm_rootbad(u, line, full, "cannot stat module candidate");
+        }
+        if (hint || found) {
+            /* Candidate aliases can have unrelated basenames (e.g. cx.lock). */
+            struct stat selected;
+            if (cxm_eq(pick, full) ||
+                (stat(pick, &selected) == 0 && cxm_sameid(pick, full, &selected, &st))) continue;
+        }
+        if (!hint && !found) cxm_cpy(pick, full, CXM_PATHW);
+        else {
+            if (found == (hint ? 0 : 1)) {
+                cxm_start(u, line); cxm_m("module "); cxm_mn(w, n);
+                cxm_m(hint ? " selected " : " is ambiguous (hyphen/underscore collision): ");
+                cxm_m(pick);
+                cxm_m(hint ? "; shadows: " : ", ");
+                cxm_say(2, cxm_msg, cxm_nmsg);
+            } else cxm_say(2, ", ", 2);
+            cxm_say(2, full, cxm_len(full));
+        }
+        found++;
+    }
+    int failed = errno;
+    closedir(dp);
+    if (failed && !hint) return cxm_rootbad(u, line, dir, "cannot list module candidates");
+    return found;
+}
+
 /* `#pragma unisa use NAME` in unit u at line: resolve beside the using file and add the module */
 /* `#pragma unisa use NAME` (optionally `NAME::sym as alias`) in unit u at line */
 int cxm_adduse(int u, char *w, int n, int line, char *sym, int sn, char *alias, int an) {
     char cand[CXM_PATHW]; char norm[CXM_PATHW]; int dl; int k; int v; int p;
-    int rr = -1; char rroot[CXM_PATHW]; rroot[0] = 0;
+    int rr = -1;
     if (!cxm_goodname(w, n)) { cxm_start(u, line); cxm_m("bad module name \""); cxm_mn(w, n); cxm_m("\""); return cxm_fail(); }
     if (cxm_eqn(w, n, "std") || cxm_eqn(w, n, "std.cx")) return 0;        /* the prelude: always there */
     if (n > 4 && w[0] == 's' && w[1] == 't' && w[2] == 'd' && w[3] == '.') {
@@ -807,12 +911,36 @@ int cxm_adduse(int u, char *w, int n, int line, char *sym, int sn, char *alias, 
     k = 0; while (k < n) { cand[p] = w[k] == '.' ? '/' : w[k]; p = p + 1; k = k + 1; }
     cand[p] = '.'; cand[p + 1] = 'c'; cand[p + 2] = 'x'; cand[p + 3] = 0;
     if (cxm_norm(cand, norm)) { cxm_start(u, line); cxm_m("module path too long"); return cxm_fail(); }
-    v = 0; while (v < cxm_n && !cxm_samefile(cxm_path[v], norm)) v = v + 1;
-    if (v == cxm_n && cxm_rd(norm, cxm_cmp, 1) == 0 - 1) {     /* nothing beside the unit: the package root */
-        char rnorm[CXM_PATHW];
-        rr = cxm_rootfind(u, line, w, n, rnorm);
-        if (rr < 0) return 1;
-        if (rr == 0) { cxm_cpy(rroot, rnorm, CXM_PATHW); cxm_cpy(norm, rnorm, CXM_PATHW); v = 0; while (v < cxm_n && !cxm_samefile(cxm_path[v], norm)) v = v + 1; }
+    {
+        int chosen = 0, shadows = 0, package = 0;
+        int hint = u < cxm_rootn && getenv("CX_LINT_LOOKUP") != 0;
+        char path[CXM_PATHW], pick[CXM_PATHW];
+        cxm_cpy(path, norm, CXM_PATHW);
+        for (int t = -1; t < 3; t++) {
+            if (chosen && !hint) break;
+            if (t >= 0) {
+                cxm_shadow_scan = chosen != 0;
+                rr = cxm_rootfind(u, line, w, n, path, t);
+                cxm_shadow_scan = 0;
+                if (rr < 0 && !chosen) return 1;
+                if (rr != 0) continue;
+            }
+            int count = cxm_candidates(u, line, w, n, path, chosen ? norm : pick, chosen,
+                                       chosen ? shadows : t == 2 ? package : 0);
+            if (count < 0) return 1;
+            if (chosen) { shadows = count; continue; }
+            if (t == 1) { package = count; continue; } /* lock and cxroot share a tier */
+            if (t == 2) package = 0;
+            if (count > 1) { cxm_say(2, "\n", 1); return 1; }
+            if (count == 1) {
+                cxm_cpy(norm, pick, CXM_PATHW);
+                chosen = 1;
+            }
+        }
+        if (package > 1) { cxm_say(2, "\n", 1); return 1; }
+        if (package == 1) cxm_cpy(norm, pick, CXM_PATHW);
+        if (shadows) cxm_say(2, "\n", 1);
+        v = 0; while (v < cxm_n && !cxm_samefile(cxm_path[v], norm)) v = v + 1;
     }
     if (v < cxm_n && !cxm_eq(cxm_path[v], norm) && !cxm_deps_same(cxm_path[v], norm)) {
         cxm_start(u, line); cxm_m("module "); cxm_mn(w, n); cxm_m(" has two lexical entries: ");
@@ -822,8 +950,7 @@ int cxm_adduse(int u, char *w, int n, int line, char *sym, int sn, char *alias, 
         if (cxm_rd(norm, cxm_cmp, 1) == 0 - 1) {
             cxm_start(u, line); cxm_m("module "); cxm_mn(w, n); cxm_m(": no file "); cxm_m(norm);
             cxm_m("; searched "); cxm_m(norm);
-            if (rr == 0) { cxm_m(" and package root "); cxm_m(rroot); }
-            else cxm_m("; no cxroot.tsv in any ancestor directory");
+            if (rr != 0) cxm_m("; no cxroot.tsv in any ancestor directory resolving this module");
             k = 0; while (k < n && w[k] != '.') k = k + 1;
             if (k == n) cxm_m("; the package table matches leading segments only: for a single-segment name add a whole-name row R<TAB>NAME<TAB>DIR to cxroot.tsv or use a two-segment prefix");
             return cxm_fail();
