@@ -73,6 +73,16 @@ The libraries live in [partnernetsoftware/cx-pkgs](https://github.com/partnernet
 | [`facts/prepush-gates.tsv`](facts/prepush-gates.tsv) | every check that must pass before a push |
 | [`release/`](release/) | release notes and scoreboards per version |
 
+<a id="windows-signing"></a>
+## Windows signing
+
+The owner must configure the `release-signing` environment with required
+reviewers and a custom deployment policy limited to protected release tags
+(`v*`, no branches). Protect those tags in the repository ruleset. Company
+signing checks the policy and the current tag before requesting a signature.
+The draft stays private until the signed APE passes all six native checks
+and Defender. Qualification alone never authorizes publication.
+
 <a id="license"></a>
 ## License
 
