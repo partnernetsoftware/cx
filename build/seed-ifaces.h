@@ -120,13 +120,31 @@ const char *tape_stdio_text(int part);
 #endif
 #endif
 
+#if !defined(CX_SEED_SKIP_cx_builtin_abi)
+/* CXIF v0 module cx_builtin_abi src-sha256 866e49468ac81e5c -- generated, do not edit */
+#ifndef CXIF_cx_builtin_abi_866e49468ac81e5c
+#define CXIF_cx_builtin_abi_866e49468ac81e5c
+int builtin_abi_result(const char *name);
+#endif
+#endif
+
+#if !defined(CX_SEED_SKIP_cx_abi_return)
+/* CXIF v0 module cx_abi_return src-sha256 bf73cca30a0a2265 -- generated, do not edit */
+#ifndef CXIF_cx_abi_return_bf73cca30a0a2265
+#define CXIF_cx_abi_return_bf73cca30a0a2265
+int fe_abi_return_extend(int width, int is_unsigned);
+#endif
+#endif
+
 #if !defined(CX_SEED_SKIP_cx_fp_literal) && \
     !defined(CX_SEED_SKIP_cx_string_literal) && \
     !defined(CX_SEED_SKIP_cx_tape_stdio_gen) && \
+    !defined(CX_SEED_SKIP_cx_builtin_abi) && \
+    !defined(CX_SEED_SKIP_cx_abi_return) && \
     !defined(CX_SEED_SKIP_cx_tape_front)
-/* CXIF v0 module cx_tape_front src-sha256 d8c8a7ba7878c260 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_d8c8a7ba7878c260
-#define CXIF_cx_tape_front_d8c8a7ba7878c260
+/* CXIF v0 module cx_tape_front src-sha256 30c373d1246f94ad -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_30c373d1246f94ad
+#define CXIF_cx_tape_front_30c373d1246f94ad
 struct FeAttrs { int align, packed, layout, priority[2]; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
 enum { FE_SYMBOL_CAP = 8192, FE_NAME_CAP = 128, FE_FIELD_CAP = 1024, FE_MAX_LOOPS = 16 };
@@ -170,7 +188,7 @@ struct FePlace { int type, sid, field, cb; };
 enum { FE_NUM_DEC = 1, FE_NUM_TRIG = 2, FE_NUM_MATH = 4, FE_NUM_EXTRA = 8, FE_NUM_HYP = 16, FE_NUM_HYP_MATH = 20 };
 enum { FPX_ALLOC = 1, FPX_ENV = 2, FPX_FILE = 4, FPX_POLL = 8, FPX_CWD = 16, FPX_DUP2 = 32, FPX_TTY = 64, FPX_TEMP = 128, FPX_QSORT = 256, FPX_TIME = 512, FPX_TIME_HELPERS = 1024, FPX_TIME_FORMAT = 2048, FPX_STRCPY = 4096, FPX_FGETS = 8192, FPX_STRING = 16384, FPX_DIR = 32768, FPX_HASH = 65536, FPX_RUNV = 131072, FPX_REALPATH = 262144, FPX_ATEXIT = 524288, FPX_EXECVP = 1048576, FPX_REMOVE = 2097152 };
 struct FeLinuxCall { const char *name; short x64, arm; char min, max, leading_dir, tail_kind, raw, result; };
-struct FePosixCall { const char *name; unsigned runtime; int result; };
+struct FePosixCall { const char *name; unsigned runtime; int other_result; };
 struct FeScope { int locals, frame_off, typedefs, enums, tags, structs, vm; };
 struct FeInitUnion { int off, type, member, depth; };
 struct FeInit { int gid, start, high, stride, zero_extent, arena_pos, limit; struct FeInitUnion unions[128]; int nunions; };
@@ -299,6 +317,8 @@ int tape_lower_a64_elf(const char *tape_path, const char *elf_path);
 #if !defined(CX_SEED_SKIP_cx_fp_literal) && \
     !defined(CX_SEED_SKIP_cx_string_literal) && \
     !defined(CX_SEED_SKIP_cx_tape_stdio_gen) && \
+    !defined(CX_SEED_SKIP_cx_builtin_abi) && \
+    !defined(CX_SEED_SKIP_cx_abi_return) && \
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec) && \

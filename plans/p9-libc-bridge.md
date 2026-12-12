@@ -19,6 +19,7 @@ tiny.
 ### B1. One forwarding table, generated
 - `facts/libc-bridge.tsv` has one row per bridged function: the std L0 symbol, the system symbol per
   target (glibc/musl, libSystem, ucrt/kernel32), the calling convention class and the variadic flag.
+- `abi_sig` 的返回值部分沿用 `src/cx_builtin_abi.cx`：`c` 表示 `char *`，`p` 表示 `void *`，`i` 表示 `int`。桥表生成时从同一来源读取，不另写返回类型。
 - A generator with `--check` emits, for each target:
   - the import records;
   - one stub per function: on x86_64 `jmp *[rip+GOT]` (6 bytes); on arm64 `adrp/ldr/br` (12 bytes).
