@@ -4,10 +4,10 @@ Owner idea, learned from tinycc: do not carry or recompile a C library. Forward 
 system's own libc through minimal machine-code stubs, and keep the forwarding layer table-driven and
 tiny.
 
-## Today (evidence, origin/v0.5.115)
-- `src/cx_libc_gen.cx` embeds 140 KB of std/libc C source as string literals. Every user compile
-  parses and compiles the parts it needs, which costs D5 compile time and D4 `-run` cold start.
-- Each of the four APE slices carries the whole libc source again.
+## Current implementation
+- At `766b9329e57d`, `wc -c src/cx_libc_gen.cx` measures 204,706 B of source-file bytes.
+  The file contains generated libc source strings that cx compiles on demand. The file length
+  is not the embedded payload size per slice, nor a prediction of compiler binary savings.
 - macOS output uses raw syscalls (`svc 0x80`, `0x2000000|n` class numbers, `SYS_gettimeofday`).
   Apple does not guarantee the syscall ABI; only libSystem is stable. This is a correctness risk on
   every macOS update, and it is why `clock_gettime` and `environ` broke today.
@@ -69,22 +69,22 @@ No special effort for agy2 or containers: they run on hosts with a system libc.
 | Measure | Today | Target |
 |---|---|---|
 | hello binary bytes | 22,889 (static, Linux) | <= 4 KB bridged; static unchanged or smaller |
-| D4 `-run` cold, native ELF | about 2.6 ms | below bun (1.0 ms) |
+| D4 `-run` cold, native ELF | 0.6 ms in the [v0.5.115 release benchmark](../release/notes-v0.5.115.md) | compare again on the same host with the same workload |
 | D5 compile (`fib.c`) | 18.6-23.2 ms | -30% |
-| compiler slice bytes | about 2.42 MB | -140 KB or more (embedded libc source gone) |
+| compiler slice bytes | measure the comparable artifact using `tools/size-breakdown.cx` | report the measured delta after retiring the embedded libc source |
 | macOS raw syscall sites in src | > 0 | 0 |
 
 ## Slices
-- **S1 (v0.5.116):**
-  - the bridge table and generator;
+- **S1 (v0.5.117, held out of v0.5.116):**
+  - the bridge table, generator, and Linux ELF + macOS Mach-O import emission;
+  - Linux x86_64 and ARM64 behavior checks while the Linux default remains unchanged;
   - macOS libSystem bridge for the functions the std L0 uses today;
-  - raw syscall sites on macOS ratcheted to 0;
-  - native CI on both macOS cells.
-- **S2 (v0.5.117):**
-  - Windows ucrt bridge;
+  - ratchet macOS raw syscall sites to zero after both native macOS cells pass.
+- **S2 (v0.5.118, after S1):**
+  - Windows UCRT bridge;
   - `-run` dlsym binding;
   - the D4/D5 measurement.
-- **S3 (v0.5.118):**
+- **S3 (v0.5.119, after S2):**
   - Linux default switches to the system libc bridge; `--libc=static` kept as a reserved slot;
   - std/libc precompiled blobs replacing the source strings (R4);
   - `cx_libc_gen.cx` retired.
@@ -95,7 +95,7 @@ This is an input to the future `facts/libc-bridge.tsv`, not a claim that
 the bridge or these imports are live. A dash means there is no direct import
 with the required ABI. Do not generate a stub for a dash.
 
-| cx spelling | Linux glibc/musl (S3) | macOS libSystem (S1) | Windows UCRT (S2) | ABI and disposition |
+| cx spelling | Linux glibc/musl (default in S3) | macOS libSystem (S1) | Windows UCRT (S2) | ABI and disposition |
 |---|---|---|---|---|
 | `cx_path_join` | - | - | - | Private cx helper, not a system libc function. Keep it in cx; share the bounded join helper when needed. Do not invent a symbol or export it as std API. |
 | `mkstemp` | `mkstemp` | `mkstemp` | - | Fixed ABI, `int (char *)`. On Windows leave refused until an L0 shim can atomically create the file and return an open descriptor. `_mktemp_s` only chooses a name, so it is not a compatible redirect. |
@@ -113,8 +113,8 @@ records those five compiler refusals without adding fake public exports.
   - fs 68 KB, proc 64 KB, sysnums 44 KB, net 40 KB, posix 37 KB;
   - time 18 KB, sig 17 KB, cx_time_fmt 16 KB.
 - Per-OS files: `cx_darwin_dirent`, `cx_perror_linux`, `cx_stdout_linux`, `netwin`.
-- Compiler-side generated tables: `cx_libc_gen` 144 KB, `cx_syscalls_gen` 5.7 KB, `cx_posix_abi_gen`
-  4.7 KB.
+- At the v0.5.116 freeze base, the generated `src/cx_libc_gen.cx` source file is 204,706 B.
+  Measure binary impact separately for each target.
 - Most of this re-implements what every system libc already does: syscall numbers per OS, dirent
   layouts, errno text, stdio buffering, time formatting.
 
@@ -144,7 +144,7 @@ records those five compiler refusals without adding fake public exports.
 | std/sys + std/libc bytes | 475 KB | <= 64 KB (owner 2026-12-12), stretch <= 32 KB |
 | per-OS std files | 4 | 0 (shims are per-function rows, not per-OS files) |
 | sysnums / syscall-number rows | 44 KB of tables | 0 on bridged targets |
-| compiler embedded libc source | 144 KB | 0 (`cx_libc_gen.cx` retired) |
+| generated libc source file | 204,706 B (`src/cx_libc_gen.cx` at `766b9329e57d`) | 0 (`cx_libc_gen.cx` retired) |
 | shims | n/a | listed, each with a reason and an oracle test |
 | per-call overhead vs gcc | n/a | equal: one indirect jump (bench: 10M calls of strlen/memcpy/write) |
 

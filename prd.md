@@ -7,7 +7,7 @@ history here (history lives in git and `release/`).
 
 ## 1. What cx is
 
-- `cx.com`: one Actually Portable Executable (about 10 MB) that compiles and runs C99 and the `.cx`
+- `cx.com`: one Actually Portable Executable that compiles and runs C99 and the `.cx`
   dialect, emits native ELF / Mach-O / PE for six targets (linux/macos/windows x x86_64/arm64),
   carries its own libc and std. Two arms share libraries and tests: the logic arm (`cx.com`,
   current default, `~/.local/share/cx-lgc/<tag>/cx.com`, this repository's `src/`) and the nn arm
@@ -39,7 +39,7 @@ history here (history lives in git and `release/`).
 | `tests/` | oracle, tcc-oracle, conform, baselines | see section 4 |
 | `release/` | English release notes per version | Known issues kept current |
 | `plans/` | designs from cc | one file per design |
-| `std.lock.tsv` | pin to cx-pkgs | becomes a single cx-pkgs commit pin |
+| `std.lock.tsv` | single cx-pkgs commit pin | build and CI use that exact revision |
 | external `~/repos/cx-pkgs` | `std/` and `pkgs/` | the only place libraries change |
 
 ## 3. Workflow
@@ -50,46 +50,50 @@ history here (history lives in git and `release/`).
   integrator pushes -> native CI -> verifier sign-off -> freeze -> release -> next branch.
 - Libraries: cx-pkgs commit -> cx pin bump -> gates.
 
-## 4. Test suite (all compare against host cc; no hand-written expected values)
+## 4. Test suite
 
-| Suite | Size | Purpose |
-|---|---|---|
-| diff oracle `tests/oracle` | about 141 + 4 known-diff | one minimal repro per fixed bug |
-| syntax matrix (generated) | about 108 per target | construct x context families |
-| TCC oracle `tests/tcc-oracle` | 137 (104 same) | third-party tests2 |
-| conform `tests/conform` | 49 cases, 6 suites | libc / syscall / errno / signal behaviour per target |
-| real corpus | 28 programs | agy2, moltbaby, cx tools |
-| moltbaby sweep | 56 files | compile only |
-| self-host, C-bootstrap, cross-gen | 6 targets | compiler identity |
-| ratchet tables | 4 tables | skips / refusals / expected diffs |
+Counts below are the inventory at `766b9329e57d` unless a published release is named. Inventory
+counts do not imply a runtime pass. The [gate table](facts/prepush-gates.tsv) defines what runs.
 
-Known gaps: no systematic C99 conformance suite; unisacc test import in progress
-(`tests/unisacc-import.tsv`); oracle not yet run on linux-arm64/macos cells; no long-run, thread
-or performance tests.
+| Suite | Size | Evidence |
+|---|---:|---|
+| Differential oracle | 226 programs | Top-level `tests/oracle/*.c`; outcomes use target-specific baselines |
+| Syntax matrix | Generated per target | `SYNTAX_MATRIX_PARITY` accounts for every generated case |
+| TCC oracle | 137 programs | Top-level `tests/tcc-oracle/*.c` |
+| C99 conformance | 262 programs | `tests/c99-conform`; v0.5.115 published 259 SAME, 3 refusals and no differences |
+| Runtime conformance | 49 on macOS ARM64 | v0.5.115 native receipt in [release notes](release/notes-v0.5.115.md); suite comes from locked cx-pkgs |
+| Pointer matrix | 70 programs, 280 lanes | `tools/check-pointer-matrix.cx` and `tests/pointer-matrix-refuse.tsv`; 22 listed x86_64 refusals at this revision |
+| Real-user corpus | 28 programs | `REAL_CORPUS_PARITY`; v0.5.116 Wave 2e (`71d52df`) |
+| Self-host, C-bootstrap, cross-gen | Six cross-gen targets | Byte identity and stage agreement; cross-gen is not native CI |
 
 ### Test-suite targets (see `plans/test-strategy.md`)
 
 | Layer | What it proves | Today | Target |
 |---|---|---|---|
-| Differential oracle vs cc | behaviour equals cc on defined C | 146 cases | 400 by v0.5.108 (unisacc imports, every fixed bug) |
-| Syntax matrix (generated families) | construct x context x target | 111 per target | 300 per target by v0.5.108 |
-| Feature map (P4) | which C99/CX parts are proven where | ch.6 48 rows | ch.6 and ch.7 complete, 0 rows without tests |
-| Third-party suites | independent tests | TCC 137 (104 same) | TCC same rising each release; add one more C suite (e.g. c-testsuite) |
-| Conform (libc/syscalls/errno/signals) | runtime library per OS | 49 | every std API row (P4 S5) has a conform case |
-| Generated programs (fuzz) | finds bugs nobody wrote a test for | none | `tools/gen-cprog.cx`: random well-defined C programs (no UB by construction), compared vs cc on six targets; every finding becomes a matrix family |
-| Metamorphic | consistency inside cx | none | same program via `-run`, `build`, `--via-tape` (P5), and per target must agree |
-| Real users (sandboxed) | what production relies on | 28 | all agy2 and moltbaby programs compile; offline self-tests run; empty HOME, no network |
+| Differential oracle vs cc | behaviour equals cc on defined C | 226 programs | every fixed wrong value adds a regression family |
+| Syntax matrix (generated families) | construct x context x target | generated with a parity receipt | expand underrepresented contexts |
+| Feature map (P4) | which C99/CX parts are proven where | fact tables and native receipts | chapters 6 and 7 complete, no supported row without tests |
+| Third-party suites | independent tests | 137 TCC programs | increase SAME coverage and add another independent suite |
+| Conform (libc/syscalls/errno/signals) | runtime library per OS | per-target receipts | every std API row (P4 S5) has a conform case |
+| Generated programs (fuzz) | finds bugs nobody wrote a test for | `tools/gen-cprog.cx`, including the pointer matrix | every finding becomes a regression family |
+| Metamorphic | consistency inside cx | native and Tape lanes in the pointer matrix | same program via `-run`, `build`, and `--via-tape` agrees per target |
+| Real users (sandboxed) | what production relies on | 28 programs | compile and run offline self-tests with an empty HOME and no network |
 | Shadow before switch | production behaviour | per release | every agy2 upgrade gated by byte-identical shadow cycles |
 | Self-host and bootstrap | compiler identity | g2==g3, C bootstrap, 6-target cross gen | unchanged |
-| Mutation | the tests can fail | 6 mutants | 30 mutants spread over parser, typing, codegen, ABI, libc; all killed |
-| Performance | no speed regressions | none | `bench/` timed every release; a slowdown over 5 percent blocks unless justified |
+| Mutation | the tests can fail | `tools/check-mutation.cx` | grow coverage across parser, typing, codegen, ABI and libc |
+| Performance | no speed regressions | `perf-ratchet` and published benchmark receipts | measure against the same workload and host before claiming a gain |
 
 ## 5. Status (update in place)
 
-- Latest public: v0.5.101 (all 6 native cells green). agy2 production runs on it.
-- In progress: v0.5.102 (refusal baselines down to about 5 rows, oracle ratchet on 6 targets).
-- Open structural fixes: remove `vendor/` and pin cx-pkgs directly; all work back in version
-  worktrees, zero `/tmp` repos; `tools/check-workspace.cx`.
+- Latest public: [v0.5.115](https://github.com/partnernetsoftware/cx/releases/tag/v0.5.115).
+  The published `cx.com` is 4,883,200 B (asset length and re-downloaded file); the
+  [release notes](release/notes-v0.5.115.md) record six native cells, 202/202 Linux x86_64
+  differential-oracle cases and 259/262 C99 conform cases. The APE size is not the native ELF budget.
+- In flight: v0.5.116. Its freeze candidate includes Wave 2 pointer and oracle work, native spec
+  receipts, and the first x64 Tape T4 lowering slice. See section 4 for the branch inventory; do
+  not report candidate counts as public release results.
+- cx-pkgs is already pinned by `std.lock.tsv`. `tools/check-workspace.cx` exists for patrols;
+  adding a prepush gate entry is a separate decision.
 
 ## 6. Roadmap (priority order)
 
@@ -102,3 +106,5 @@ or performance tests.
 | P5 | one IR on tape for both arms, phases T0-T5, see plans/p5-tape-ir-design.md | after P2/P3 |
 | P6 | nn arm rejoins via tape cross-check (T1/T4), then speed vs bun/python on bench/ | needs owner priority |
 | P7 | Rust-grade safety and beyond (annotations/checked subsets, static proof + runtime fallback, see plans/p7-safety-design.md) | design done, v0.5.104 |
+| P8 | CXC executable container, see `plans/p8-cxc-container.md` | design only at the v0.5.116 freeze base; S1 remains pending |
+| P9 | System libc bridge, see `plans/p9-libc-bridge.md` | S1 Linux and macOS held for v0.5.117; not in v0.5.116 |
