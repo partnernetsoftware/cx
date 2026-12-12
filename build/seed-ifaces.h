@@ -17,15 +17,16 @@ int module_write_text(const char *path, const char *text, size_t n);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_commands)
-/* CXIF v0 module cx_commands src-sha256 1048a434ec74b59e -- generated, do not edit */
-#ifndef CXIF_cx_commands_1048a434ec74b59e
-#define CXIF_cx_commands_1048a434ec74b59e
+/* CXIF v0 module cx_commands src-sha256 ff6fcb36f6db8221 -- generated, do not edit */
+#ifndef CXIF_cx_commands_ff6fcb36f6db8221
+#define CXIF_cx_commands_ff6fcb36f6db8221
 int cli_command_at(int i, const char **name, const char **usage, const char **refusal, int *action, int *min_args);
 const char *cli_exit_help(void);
 int cli_exit_ok(void);
 int cli_exit_failure(void);
 int cli_exit_usage(void);
 int cli_exit_timeout(void);
+int cli_exit_tapestack(void);
 const char *cli_test_default(void);
 int cli_test_seconds(void);
 const char *cli_test_suffix(int i);
@@ -152,9 +153,9 @@ int fe_abi_return_extend(int width, int is_unsigned);
     !defined(CX_SEED_SKIP_cx_builtin_abi) && \
     !defined(CX_SEED_SKIP_cx_abi_return) && \
     !defined(CX_SEED_SKIP_cx_tape_front)
-/* CXIF v0 module cx_tape_front src-sha256 7c706b50ae468228 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_7c706b50ae468228
-#define CXIF_cx_tape_front_7c706b50ae468228
+/* CXIF v0 module cx_tape_front src-sha256 94937d798690d2f2 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_94937d798690d2f2
+#define CXIF_cx_tape_front_94937d798690d2f2
 struct FeAttrs { int align, packed, layout, priority[2]; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
 enum { FE_SYMBOL_CAP = 8192, FE_NAME_CAP = 128, FE_FIELD_CAP = 1024, FE_MAX_LOOPS = 16 };
@@ -314,9 +315,9 @@ int tape_lower_a64_elf(const char *tape_path, const char *elf_path);
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec) && \
     !defined(CX_SEED_SKIP_cx_tape)
-/* CXIF v0 module cx_tape src-sha256 d63b3888d9a9c69e -- generated, do not edit */
-#ifndef CXIF_cx_tape_d63b3888d9a9c69e
-#define CXIF_cx_tape_d63b3888d9a9c69e
+/* CXIF v0 module cx_tape src-sha256 63212e2069cfcb65 -- generated, do not edit */
+#ifndef CXIF_cx_tape_63212e2069cfcb65
+#define CXIF_cx_tape_63212e2069cfcb65
 int tape_compile(const char *src, const char *tape_path);
 int tape_compile_with_runtime(const char *src, const char *tape_path, const struct TapeRuntime *runtime);
 #endif
