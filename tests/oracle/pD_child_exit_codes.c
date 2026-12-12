@@ -8,9 +8,11 @@ int TerminateProcess(void *process, unsigned int code);
 int GetExitCodeProcess(void *process, unsigned int *code);
 int CloseHandle(void *handle);
 #define WIN_PROCESS void *
+typedef unsigned int WinExitCode;
 #else
 #include <windows.h>
 #define WIN_PROCESS HANDLE
+typedef DWORD WinExitCode;
 #endif
 
 static int run(char *cmd, int terminate) {
@@ -30,10 +32,10 @@ static int run(char *cmd, int terminate) {
 #endif
     /* Windows has no POSIX wait signal status: terminate a suspended child. */
     int ok = terminate ? TerminateProcess(child, 128) : ResumeThread(thread) == 1;
-    unsigned int code = 0;
+    WinExitCode code = 0;
     if (!ok || WaitForSingleObject(child, 5000) != 0 || !GetExitCodeProcess(child, &code)) {
         TerminateProcess(child, 128);
-        code = (unsigned int)-1;
+        code = (WinExitCode)-1;
     }
     CloseHandle(thread);
     CloseHandle(child);
