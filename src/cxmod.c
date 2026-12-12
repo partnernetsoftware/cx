@@ -397,8 +397,53 @@ int cxm_goodname(char *w, int n) {
     }
     return st == 0;
 }
-static int cxm_sameid(const struct stat *a, const struct stat *b) {
+#if defined(_WIN32)
+int *_ux_errno(void);
+#define CXM_STAT_ERRNO (*_ux_errno())
+static DIR *cxm_opendir(char *dir) {
+    /* The pinned seed's opendir leaves errno unset. Check the UCRT path
+       first; _stat64 requires no trailing slash except at a volume root. */
+    int n = cxm_len(dir);
+    if (n > 1 && dir[n - 1] == '/' && !(n == 3 && dir[1] == ':')) dir[n - 1] = 0;
+    struct stat st;
+    if (stat(dir, &st) != 0) { errno = CXM_STAT_ERRNO; return 0; }
+    /* UCRT _stat64 stores the 16-bit mode at byte 6. */
+    const unsigned char *raw = (const unsigned char *)&st;
+    if ((raw[7] & 0xf0) != 0x40) { errno = ENOTDIR; return 0; }
+    errno = 0;
+    return opendir(dir);
+}
+#else
+#define CXM_STAT_ERRNO errno
+#define cxm_opendir opendir
+#endif
+
+#if defined(__CX_WIN_FILEID__)
+long _get_osfhandle(int fd);
+int GetFileInformationByHandle(long handle, unsigned int *info);
+static int cxm_fileid(const char *path, unsigned int *info) {
+    int fd = open(path, O_RDONLY, 0);
+    if (fd < 0) return 0;
+    long h = _get_osfhandle(fd);
+    int ok = h != -1 && GetFileInformationByHandle(h, info);
+    close(fd);
+    return ok;
+}
+#endif
+static int cxm_sameid(const char *pa, const char *pb, const struct stat *a, const struct stat *b) {
+#if defined(__CX_WIN_FILEID__)
+    /* UCRT stat supplies no inode. BY_HANDLE_FILE_INFORMATION identifies
+       an open file by its volume serial number and 64-bit file index. */
+    unsigned int x[13], y[13];
+    return cxm_fileid(pa, x) && cxm_fileid(pb, y) &&
+           (x[11] || x[12]) && x[7] == y[7] && x[11] == y[11] && x[12] == y[12];
+#elif defined(_WIN32)
+    /* The legacy bootstrap cannot import file IDs; never guess equality. */
+    return 0;
+#else
+    (void)pa; (void)pb;
     return a->st_ino && a->st_dev == b->st_dev && a->st_ino == b->st_ino;
+#endif
 }
 
 /* A lexical alias can still have different relative use dependencies. The
@@ -411,7 +456,7 @@ int cxm_samefile(char *a, char *b) {
     while (j && b[j - 1] != '/') j--;
     if (!cxm_eq(a + i, b + j)) return 0;
     struct stat x, y;
-    return stat(a, &x) == 0 && stat(b, &y) == 0 && cxm_sameid(&x, &y);
+    return stat(a, &x) == 0 && stat(b, &y) == 0 && cxm_sameid(a, b, &x, &y);
 }
 /* Two lexical entries of one physical module resolve their `use` names
    beside their own directories.  Equal resolved targets may merge; any
@@ -796,7 +841,7 @@ static int cxm_candidates(int u, int line, char *w, int n, char *path, char *pic
     char dir[CXM_PATHW];
     if (slash) cxm_cpyn(dir, path, slash, CXM_PATHW);
     else cxm_cpy(dir, ".", CXM_PATHW);
-    DIR *dp = opendir(dir);
+    DIR *dp = cxm_opendir(dir);
     if (!dp) {
         if (hint || errno == ENOENT) return found;
         return cxm_rootbad(u, line, dir, "cannot read module candidate directory");
@@ -814,14 +859,15 @@ static int cxm_candidates(int u, int line, char *w, int n, char *path, char *pic
         cxm_cpy(full + slash, name, CXM_PATHW - slash);
         struct stat st;
         if (stat(full, &st) != 0) {
-            if (hint || errno == ENOENT) continue;
+            if (hint || CXM_STAT_ERRNO == ENOENT) continue;
             closedir(dp);
             return cxm_rootbad(u, line, full, "cannot stat module candidate");
         }
         if (hint || found) {
             /* Candidate aliases can have unrelated basenames (e.g. cx.lock). */
             struct stat selected;
-            if (cxm_eq(pick, full) || (stat(pick, &selected) == 0 && cxm_sameid(&selected, &st))) continue;
+            if (cxm_eq(pick, full) ||
+                (stat(pick, &selected) == 0 && cxm_sameid(pick, full, &selected, &st))) continue;
         }
         if (!hint && !found) cxm_cpy(pick, full, CXM_PATHW);
         else {
