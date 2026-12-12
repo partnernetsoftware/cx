@@ -13,6 +13,7 @@
  */
 #pragma cx use cx_pkgs_lock::pkgs_check
 #pragma cx use sys.time::sy_mono_ns
+#pragma cx use sys.time::sy_wall_s
 
 #define MAX_PATH 4096
 #define MAX_ARGV 64
@@ -31,6 +32,7 @@ typedef struct {
     int full_only;
     int audit_only;
     int pid;
+    long started, mono;
 } GateRow;
 
 static GateRow rows[EXPECTED_GATES];
@@ -54,34 +56,104 @@ static int path_join(char *out, const char *a, const char *b) {
     return n > 0 && n < MAX_PATH;
 }
 
+/* Keep verdict and child termination separate: a receipt may reject rc=0.
+ * GNU timeout and the command can both return 124. Only the supervisor's
+ * private --verbose channel witnesses deadline delivery. */
+typedef struct { int rc, sig, timed, limit; } Termination;
+static Termination ended;
+static int tracking;
+
+static void begin_gate(GateRow *r) {
+    r->started = sy_wall_s();
+    r->mono = sy_mono_ns();
+    memset(&ended,0,sizeof ended);
+    ended.rc = -1;
+    tracking = 1;
+}
+
+static int finish_command(int rc, int sig, int timed, int limit) {
+    if (tracking && (timed || (!ended.timed && ended.rc <= 0 && !ended.sig))) {
+        ended.rc = sig ? -1 : rc;
+        ended.sig = sig;
+        ended.timed = timed;
+        ended.limit = limit;
+    }
+    return rc;
+}
+
+/* Atomic per-gate publication, including for a worker reaped before it
+ * could publish. No dependency on the gate's stdout, stderr or last LF. */
+static int result(GateRow *r, const char *log, int ok, int worker_status) {
+    long elapsed = sy_mono_ns() - r->mono;
+    long end = sy_wall_s();
+    tracking = 0;
+    char path[MAX_PATH+16], tmp[MAX_PATH+24];
+    snprintf(path,sizeof path,"%s.result",log);
+    snprintf(tmp,sizeof tmp,"%s.tmp",path);
+    if (worker_status >= 0) {
+        if (!(worker_status & 127) && !access(path,F_OK)) return 1;
+        ended.sig = worker_status & 127;
+        ended.rc = ended.sig ? -1 : (worker_status >> 8) & 255;
+        ended.timed = 0;
+        ended.limit = 0;
+    }
+    int setup = ended.rc<0 && ended.sig==0;
+    if (setup) ended.rc=125;
+    FILE *f = fopen(tmp,"w");
+    if (!f) return 0;
+    int n = fprintf(f,"gate=%s status=%s rc=%d signal=%d timeout=%d start_unix_s=%ld end_unix_s=%ld elapsed_s=%ld.%09ld limit_s=%d command_limit_s=%d source=%s\n",
+                    r->id,ok ? "PASS" : "FAIL",ended.rc,ended.sig,ended.timed,r->started,end,
+                    elapsed/1000000000L,elapsed%1000000000L,r->seconds,ended.limit,
+                    worker_status>=0 ? "worker" : setup ? "setup" : "command");
+    return !fclose(f) && n>0 && !rename(tmp,path);
+}
+
+static int start_worker(GateRow *r) {
+    begin_gate(r);
+    return fork();
+}
+
 static int run(const char *cwd, const char *log, int seconds, char **cmd) {
     long long tick = now();
-    if (tick < 0 || tick >= deadline) return 124;
+    if (tick < 0 || tick >= deadline) return finish_command(124,0,1,0);
     if (seconds > deadline - tick) seconds = (int)(deadline - tick);
     char time_arg[16];
     snprintf(time_arg, sizeof time_arg, "%ds", seconds);
-    char *av[MAX_ARGV + 5];
-    av[0] = "timeout"; av[1] = "--kill-after=1s"; av[2] = time_arg;
+    char monitor[MAX_PATH+48], self[64];
+    snprintf(monitor,sizeof monitor,"%s/timeout.%d",scratch,(int)getpid());
+    snprintf(self,sizeof self,"/proc/%d/exe",(int)getpid());
+    char *av[MAX_ARGV + 7];
+    av[0] = "timeout"; av[1] = "--kill-after=1s"; av[2] = "--verbose";
+    av[3] = time_arg; av[4] = self; av[5] = "--gate-exec";
     int i = 0;
-    while (cmd[i] && i < MAX_ARGV) { av[i + 3] = cmd[i]; i++; }
-    if (cmd[i]) return 2;
-    av[i + 3] = 0;
+    while (cmd[i] && i < MAX_ARGV) { av[i + 6] = cmd[i]; i++; }
+    if (cmd[i]) return finish_command(2,0,0,seconds);
+    av[i + 6] = 0;
     int pid = fork();
     if (pid == 0) {
         int fd = open(log, O_WRONLY | O_CREAT | O_APPEND, 0600);
-        if (fd < 0 || dup2(fd, 1) < 0 || dup2(fd, 2) < 0) _exit(125);
+        if (fd < 0 || dup2(fd, 1) < 0) _exit(125);
         if (fd > 2) close(fd);
+        fd = open(monitor,O_WRONLY|O_CREAT|O_TRUNC,0600);
+        if (fd<0 || dup2(fd,2)<0) _exit(125);
+        if (fd>2) close(fd);
         if (cwd && chdir(cwd) != 0) _exit(125);
         execvp(av[0], av);
         _exit(127);
     }
-    if (pid < 0) return 125;
+    if (pid < 0) return finish_command(125,0,0,seconds);
     int status = 0;
     int got;
     do { got = waitpid(pid, &status, 0); } while (got < 0 && errno == EINTR);
-    if (got != pid) return 125;
-    if (status & 127) return 128 + (status & 127);
-    return (status >> 8) & 255;
+    if (got != pid) return finish_command(125,0,0,seconds);
+    int sig = status & 127;
+    int rc = sig ? 128+sig : (status >> 8) & 255;
+    struct stat st;
+    int note = !stat(monitor,&st) && st.st_size>0;
+    int timed = note && (rc==124 || sig==9);
+    if (note && !timed) fprintf(stderr,"PREPUSH timeout diagnostic: %s\n",monitor);
+    else unlink(monitor);
+    return finish_command(rc,sig,timed,seconds);
 }
 
 static int load_seed_facts(void) {
@@ -169,7 +241,7 @@ static int build_seed(const char *log, int sec) {
         av[n++] = "-c"; av[n++] = seed_sources[i];
         av[n++] = "-o"; av[n++] = objects[i]; av[n] = 0;
         long long tick = now();
-        if (tick < 0 || tick >= stop) return 124;
+        if (tick < 0 || tick >= stop) return finish_command(124,0,1,0);
         int rc = run(0, log, (int)(stop - tick), av);
         if (rc) return rc;
     }
@@ -179,7 +251,7 @@ static int build_seed(const char *log, int sec) {
     for (int i = 0; i < seed_count; i++) av[n++] = objects[i];
     av[n++] = "-o"; av[n++] = cboot; av[n] = 0;
     long long tick = now();
-    if (tick < 0 || tick >= stop) return 124;
+    if (tick < 0 || tick >= stop) return finish_command(124,0,1,0);
     return run(0, log, (int)(stop - tick), av);
 }
 
@@ -258,7 +330,7 @@ static int compile_dir(const char *dir, int recursive) {
             if (recursive && !compile_dir(file, 1)) { ok = 0; break; }
         } else if ((st.st_mode & 0170000) == 0100000 && cx_file(ent->d_name)) {
             long long tick = now();
-            if (tick < 0 || tick >= corpus_deadline) { ok = 0; break; }
+            if (tick < 0 || tick >= corpus_deadline) { finish_command(124,0,1,0); ok = 0; break; }
             int left = (int)(corpus_deadline - tick);
             corpus_total++;
             char *av[] = {g3, file, "-o", trial, 0};
@@ -438,6 +510,7 @@ static int gate(char *recipe, const char *receipt, const char *log, int sec) {
             build_native(g2, g3, log, sec)) return 0;
         int rc = run(0, log, sec, cmpv);
         if (rc != 1 || !ci_mode) return rc == 0;
+        ended.rc = 0; /* A differing first pair is not a failed CI command. */
         char g4[MAX_PATH];
         if (!path_join(g4, scratch, "g4") || build_native(g3, g4, log, sec)) return 0;
         cmpv[2] = g3; cmpv[3] = g4;
@@ -493,7 +566,7 @@ static int gate(char *recipe, const char *receipt, const char *log, int sec) {
         char *build[] = {g3, "-O2", "-b", "lnx/x86_64", "-o", nn, "nn/driver/nn_main.cx", 0};
         if (started < 0 || run(0, log, sec, build)) return 0;
         long long elapsed = now() - started;
-        if (elapsed < 0 || elapsed >= sec) return 0;
+        if (elapsed < 0 || elapsed >= sec) { finish_command(124,0,1,0); return 0; }
         sec -= (int)elapsed;
     }
     if (!strcmp(receipt, "VERSION_CHECK")) {
@@ -585,7 +658,7 @@ static int run_gates(void) {
             if (!gate_paths(rows[next].id, dir, log, report) || mkdir(dir, 0700) != 0) { failed = 1; break; }
             fflush(stdout);
             fflush(stderr);
-            int pid = fork();
+            int pid = start_worker(&rows[next]);
             if (pid == 0) {
                 int fd = open(report, O_WRONLY | O_CREAT | O_EXCL, 0600);
                 if (fd < 0 || dup2(fd, 1) < 0 || dup2(fd, 2) < 0) _exit(125);
@@ -595,11 +668,13 @@ static int run_gates(void) {
                 /* Concurrent recipes must not rewrite each other's CXIFs or run images. */
                 if (setenv("TMPDIR", worker_dir, 1) || setenv("CX_RUN_CACHE_DIR", worker_dir, 1)) _exit(125);
                 int ok = gate(rows[next].recipe, rows[next].receipt, log, rows[next].seconds);
+                if (!result(&rows[next],log,ok,-1)) fprintf(stderr,"PREPUSH result write failed %s\n",log);
                 fflush(stdout);
                 fflush(stderr);
                 _exit(ok ? 0 : 1);
             }
-            if (pid < 0) { failed = 1; break; }
+            tracking = 0;
+            if (pid < 0) { result(&rows[next],log,0,125<<8); failed = 1; break; }
             rows[next].pid = pid;
             running++;
         }
@@ -616,6 +691,7 @@ static int run_gates(void) {
         if (!gate_paths(rows[i].id, dir, log, report)) return 0;
         FILE *f = fopen(report, "r");
         int ok = status == 0 && f != 0;
+        if (!result(&rows[i],log,ok,status)) fprintf(stderr,"PREPUSH result write failed %s\n",log);
         if (f) {
             char buf[1024];
             while (fgets(buf, sizeof buf, f)) fputs(buf, stdout);
@@ -640,8 +716,11 @@ static int run_single(const char *id, const char *candidate, int nightly) {
             !candidate_digest(before, g3, "audit.before")) return 2;
         if (nightly && (setenv("TMPDIR", worker_dir, 1) ||
                         setenv("CX_RUN_CACHE_DIR", worker_dir, 1))) return 2;
+        begin_gate(&rows[i]);
         int ok = gate(rows[i].recipe, rows[i].receipt, log, rows[i].seconds);
+        tracking = 0;
         if (!candidate_digest(after, g3, "audit.after") || strcmp(before, after)) ok = 0;
+        if (!result(&rows[i],log,ok,-1)) fprintf(stderr,"PREPUSH result write failed %s\n",log);
         if (ok && nightly && !strcmp(rows[i].receipt, "NN_BEHAVIOR")) {
             FILE *f = fopen(log, "r");
             char line[640];
@@ -659,8 +738,112 @@ static int run_single(const char *id, const char *candidate, int nightly) {
     return 2;
 }
 
+static int worker_control(void) {
+    GateRow *r=&rows[5];
+    strcpy(r->id,"killed-worker");
+    r->seconds=5;
+    char log[MAX_PATH], path[MAX_PATH+16], line[512];
+    if (!path_join(log,scratch,r->id)) return 2;
+    int pid=start_worker(r);
+    if (pid==0) {
+        char *av[]={"/bin/sleep","5",0};
+        execv(av[0],av);
+        _exit(127);
+    }
+    if (pid<0) return 2;
+    int sent=kill(pid,9), status=0, got;
+    do { got=waitpid(pid,&status,0); } while (got<0 && errno==EINTR);
+    if (sent || got!=pid || !result(r,log,0,status)) return 2;
+    snprintf(path,sizeof path,"%s.result",log);
+    FILE *f=fopen(path,"r");
+    if (!f || !fgets(line,sizeof line,f) || fgetc(f)!=EOF || fclose(f)) return 2;
+    fputs(line,stdout);
+    return !strstr(line,"gate=killed-worker status=FAIL rc=-1 signal=9 timeout=0 ") ||
+           !strstr(line," source=worker\n");
+}
+
+static int exec_control(const char *exe, const char *ape) {
+    char path[MAX_PATH];
+    if (!path_join(path,scratch,"no-header")) return 2;
+    FILE *f=fopen(path,"w");
+    if (!f) return 2;
+    fputs("test \"$#\" = 2 && test \"$1\" = 'a b' && test -z \"$2\"\n",f);
+    if (fclose(f) || chmod(path,0700)) return 2;
+    char *plain[]={(char *)exe,"--gate-exec",path,"a b","",0};
+    if (cx_runv_timeout(plain,5,NULL,NULL)) return 1;
+    if (ape) {
+        char *version[]={(char *)exe,"--gate-exec",(char *)ape,"--version",0};
+        char *out=NULL;
+        size_t len=0;
+        int rc=cx_runv_timeout(version,10,&out,&len);
+        int ok=!rc && len>=3 && !strncmp(out,"cx ",3) && strstr(out,"APE");
+        free(out);
+        if (!ok) return 1;
+    }
+    printf("PREPUSH_EXEC PASS no_header=1 ape=%d\n",ape!=NULL);
+    return 0;
+}
+
+static int result_test(const char *exe, const char *ape) {
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || *tmp!='/' || !path_join(scratch,tmp,"cx-results.XXXXXX") || !mkdtemp(scratch)) return 2;
+    deadline = now()+15;
+    const char *ids[] = {"normal","nonzero","timeout","external","own124"};
+    const char *want[] = {"PASS rc=0 signal=0 timeout=0 ","FAIL rc=1 signal=0 timeout=0 ",
+                          "FAIL rc=124 signal=0 timeout=1 ","FAIL rc=-1 signal=15 timeout=0 ",
+                          "FAIL rc=124 signal=0 timeout=0 "};
+    for (int i=0;i<5;i++) {
+        GateRow *r=&rows[i];
+        strcpy(r->id,ids[i]);
+        r->seconds=i==2 ? 1 : 5;
+        char log[MAX_PATH], path[MAX_PATH+16], line[512], recipe[MAX_PATH+64];
+        if (!path_join(log,scratch,ids[i])) return 2;
+        if (i<3) strcpy(recipe,i==0 ? "/bin/true" : i==1 ? "/bin/false" : "/bin/sleep 5");
+        else snprintf(recipe,sizeof recipe,"%s %s",exe,i==3 ? "--test-signal" : "--test-124");
+        begin_gate(r);
+        int ok=gate(recipe,"-",log,r->seconds);
+        if (!result(r,log,ok,-1)) return 2;
+        snprintf(path,sizeof path,"%s.result",log);
+        FILE *f=fopen(path,"r");
+        if (!f || !fgets(line,sizeof line,f) || fgetc(f)!=EOF || fclose(f)) return 2;
+        fputs(line,stdout);
+        if (ok!=(i==0) || !strstr(line,want[i]) || !strstr(line,ids[i]) ||
+            !strstr(line," start_unix_s=") || !strstr(line," end_unix_s=") ||
+            !strstr(line," elapsed_s=") || !strstr(line,i==2 ? " limit_s=1 " : " limit_s=5 ")) return 1;
+    }
+    if (worker_control()) return 1;
+    int rc=exec_control(exe,ape);
+    if (rc) return rc;
+    printf("PREPUSH_RESULTS PASS dir=%s\n",scratch);
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc>=3 && !strcmp(argv[1],"--gate-exec")) {
+        if (dup2(1,2)<0) return 125;
+        execvp(argv[2],argv+2);
+        if (errno==ENOEXEC) {
+            /* The native runtime's execvp lacks the shell fallback. Reuse
+               the wrapper slot so sh receives the path and argv verbatim. */
+            argv[1]="sh";
+            execvp(argv[1],argv+1);
+        }
+        return errno==ENOENT ? 127 : 126;
+    }
+    if (argc==2 && !strcmp(argv[1],"--test-124")) return 124;
+    if (argc==2 && !strcmp(argv[1],"--test-signal")) {
+        char pid[32];
+        snprintf(pid,sizeof pid,"%d",(int)getpid());
+        char *send[]={"/bin/kill","-TERM",pid,0};
+        cx_runv_timeout(send,2,NULL,NULL);
+        return 2;
+    }
     setenv("PATH", "/usr/bin:/bin", 1);
+    if ((argc==2 || argc==3) && !strcmp(argv[1],"--self-test-results")) {
+        char exe[64];
+        snprintf(exe,sizeof exe,"/proc/%d/exe",(int)getpid());
+        return result_test(exe,argc==3 ? argv[2] : NULL);
+    }
     int first = 1;
     const char *audit = 0;
     const char *nightly = 0;
@@ -755,12 +938,15 @@ int main(int argc, char **argv) {
     if (audit || nightly) return run_single(audit ? audit : nightly, argv[first], nightly != 0);
     char selflog[MAX_PATH];
     if (!path_join(selflog, scratch, "selfhost")) return 2;
+    begin_gate(&rows[0]);
     ok = gate(rows[0].recipe, rows[0].receipt, selflog, rows[0].seconds);
+    tracking = 0;
     char seed_digest[65], fixed_digest[65], after[65];
     if (ok) ok = candidate_digest(fixed_digest, g3, "g3.before");
     if (ok && ci_mode)
         ok = candidate_version(g1, "g1.version") && candidate_version(g3, "g3.version") &&
             candidate_digest(seed_digest, g1, "g1.before");
+    if (!result(&rows[0],selflog,ok,-1)) fprintf(stderr,"PREPUSH result write failed %s\n",selflog);
     printf("PREPUSH_GATE id=selfhost status=%s log=%s\n", ok ? "PASS" : "FAIL", selflog);
     fflush(stdout);
     if (!ok) show_log_tail(selflog);
