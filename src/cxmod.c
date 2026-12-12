@@ -401,8 +401,11 @@ int cxm_goodname(char *w, int n) {
 int *_ux_errno(void);
 #define CXM_STAT_ERRNO (*_ux_errno())
 static DIR *cxm_opendir(char *dir) {
-    /* The pinned seed's opendir leaves errno unset. Check the UCRT path
-       first; _stat64 requires no trailing slash except at a volume root. */
+    /* Temporary seed compatibility (rule-gates: win32-seed-opendir, expires v0.5.118).
+       Remove this preflight and its UCRT mode-byte access when the pinned seed
+       includes the shared Win32 opendir errno fix and both Windows native lanes
+       still refuse non-directory/access errors. _stat64 needs no trailing slash
+       except at a volume root. */
     int n = cxm_len(dir);
     if (n > 1 && dir[n - 1] == '/' && !(n == 3 && dir[1] == ':')) dir[n - 1] = 0;
     struct stat st;
