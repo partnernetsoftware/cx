@@ -147,9 +147,9 @@ int fe_abi_return_extend(int width, int is_unsigned);
     !defined(CX_SEED_SKIP_cx_builtin_abi) && \
     !defined(CX_SEED_SKIP_cx_abi_return) && \
     !defined(CX_SEED_SKIP_cx_tape_front)
-/* CXIF v0 module cx_tape_front src-sha256 3655a5d5682058f7 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_3655a5d5682058f7
-#define CXIF_cx_tape_front_3655a5d5682058f7
+/* CXIF v0 module cx_tape_front src-sha256 bcfe6ac0ad1d28ad -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_bcfe6ac0ad1d28ad
+#define CXIF_cx_tape_front_bcfe6ac0ad1d28ad
 struct FeAttrs { int align, packed, layout, priority[2]; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
 enum { FE_SYMBOL_CAP = 8192, FE_NAME_CAP = 128, FE_FIELD_CAP = 1024, FE_MAX_LOOPS = 16 };
@@ -159,7 +159,7 @@ enum { FE_MAX_VM = 128, FE_MAX_JUMPS = 128 };
 enum { FE_INIT_UNEVALUATED = -2, FE_INIT_STRING = -1 };
 enum { FE_IN_FRAME, FE_IN_FIXED_ARENA, FE_IN_VLA_ARENA, FE_LINKED_OBJECT, FE_LINKED_FUNCTION, FE_IN_STATIC };
 enum { FT_CHAR = 1, FT_SCHAR, FT_SHORT, FT_INT, FT_LONG, FT_LLONG, FT_FLOAT, FT_DOUBLE, FT_LDOUBLE, FT_VOID, FT_FILE, FT_BOOL, FT_UNSIGNED = 32, FT_CONST = 64, FT_VOLATILE = 128, FT_STRUCT = 256, FT_PTR = 512, FT_ARRAY = 65536, FT_VOID_PTR = FT_PTR + FT_VOID, FT_CHAR_PTR = FT_PTR + FT_CHAR, FT_FILE_PTR = FT_PTR + FT_FILE, FT_ULONG = FT_UNSIGNED + FT_LONG, FT_UINT = FT_UNSIGNED + FT_INT };
-typedef struct { int type; int align; int *arrays; int narrays, array_cap; } FeTypes;
+typedef struct { int align; int *arrays; int narrays, array_cap; } FeTypes;
 typedef struct { int va_first; int main_seen; int has_exit; int vformat; int stdio_scan, stdio_perror; int fprintf_addr; int environ_used; FeTypes types; } FeCall;
 typedef struct { char name[FE_NAME_CAP]; int off, fp, type, align, sid, ptr, cb, width, uns, bits, shift; } FeField;
 typedef struct { char name[FE_NAME_CAP]; FeField *fields; int field_cap; int align, is_union; int nfields; int size; int incomplete; } FeStruct;
