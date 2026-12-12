@@ -110,7 +110,7 @@ After the static alignment, compiler performance and documentation changes, `2:o
 
 `cx.com` (5,206,224 bytes, SHA256 `7cfe4fb6ba801aa445ee54c2af38387e0070e30cebe33ecc3f4386decc866c31`) is the single executable verified on [six native CI cells](https://github.com/partnernetsoftware/cx/actions/runs/48984084096). The downloaded file matches the CI artifact byte for byte. `SHA256SUMS.txt` and `cx.com.prov.tsv` accompany it.
 
-The download grew by 323,024 bytes (+6.6%) from v0.5.115. The Linux x86_64 compiler itself shrank by 248 bytes. The larger download comes mainly from the five gzip members, not the launcher. The compiler now embeds precompressed runtime data inside the slices, leaving less repetition for the outer compressor. There is no separate shared-data section. We plan to reduce this overhead in v0.5.117.
+The download grew by 323,024 bytes (+6.6%). The launcher and headers stayed the same size. The uncompressed Windows x86_64 payload grew by 1,536 bytes and the five gzip members, including alignment, grew by 321,488 bytes. The largest increase was Linux ARM64 (+65,424 stored bytes). Its code prefix grew by 102,860 bytes before compression while the remaining data shrank by 58,274 bytes. The increase cannot be attributed mainly to precompressing embedded libc data. We plan to reduce the package size in v0.5.117.
 
 | APE region (stored bytes, including alignment) | v0.5.115 | v0.5.116 |
 |---|---:|---:|
