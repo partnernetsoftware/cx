@@ -1,5 +1,5 @@
-/* Same dirty return bits and observations as ../external-narrow-returns.
- * The separate stub replaces runtime-generated Linux machine code. */
+/* The separate stub supplies raw return-register bits. Poison only bits
+ * that the platform ABI allows a callee to leave unspecified. */
 #include <stdio.h>
 
 void *history_return_entry(void);
@@ -13,7 +13,16 @@ typedef signed char (*ReturnSC)(Bits);
 typedef unsigned char (*ReturnUC)(Bits);
 
 #define WIDTH_MASK(width) ((1ULL << (width)) - 1ULL)
-#define DIRTY(width, value) ((0x5931cdef55018100ULL & ~WIDTH_MASK(width)) | ((Bits)(value) & WIDTH_MASK(width)))
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+/* Darwin requires sign/zero extension to 32 bits for 8/16-bit returns.
+ * Casting the signed or unsigned test value and keeping its low 32 bits
+ * supplies that extension, while bits 63:32 remain deliberately dirty. */
+#define RETURN_LANES(width) 32
+#else
+#define RETURN_LANES(width) width
+#endif
+#define DIRTY(width, value) ((0x5931cdef55018100ULL & ~WIDTH_MASK(RETURN_LANES(width))) | \
+                            ((Bits)(value) & WIDTH_MASK(RETURN_LANES(width))))
 
 #define PROBE(tag, Fn, width, expected, slot) do { \
     Fn call = (Fn)entry; \
