@@ -1,5 +1,5 @@
 /* Pure-logic macOS 15 executable Mach-O 64-bit emitter for cx.com (osx/x86_64 & osx/arm64).
- * Exact 4-segment layout (__PAGEZERO, __TEXT, __DATA, __LINKEDIT) + LC_SYMTAB (8B NUL strtab)
+ * Four segments (__PAGEZERO, __TEXT, __DATA, __LINKEDIT) + LC_SYMTAB
  * + LC_DYSYMTAB + LC_DYLD_INFO_ONLY + LC_LOAD_DYLINKER + LC_MAIN + LC_LOAD_DYLIB + LC_BUILD_VERSION.
  * Zero external assembler/linker dependencies. */
 
@@ -14,6 +14,105 @@ static void m_put32(unsigned char *p, uint32_t v) {
 static void m_put64(unsigned char *p, uint64_t v) {
     m_put32(p, (uint32_t)(v & 0xffffffffu));
     m_put32(p + 4, (uint32_t)((v >> 32) & 0xffffffffu));
+}
+
+/* Copy libSystem's thread-local errno into the runtime only on failure. */
+const char *cx_darwin_time_source(const char *name) {
+    if (!strcmp(name, "clock_gettime"))
+        return "int *__cx_d_err(void); int __cx_d_get(unsigned,struct timespec *);"
+               "int clock_gettime(unsigned id,struct timespec *p){int r=__cx_d_get(id,p);"
+               "if(r<0)errno=*__cx_d_err();return r;}";
+    if (!strcmp(name, "nanosleep"))
+        return "int *__cx_d_err(void); int __cx_d_sleep(const struct timespec *,struct timespec *);"
+               "int nanosleep(const struct timespec *p,struct timespec *rem){int r=__cx_d_sleep(p,rem);"
+               "if(r<0)errno=*__cx_d_err();return r;}";
+    if (!strcmp(name, "time"))
+        return "int *__cx_d_err(void); long __cx_d_time(long *);"
+               "long time(long *p){long r=__cx_d_time(p);if(r==-1)errno=*__cx_d_err();return r;}";
+    if (!strcmp(name, "clock"))
+        return "int *__cx_d_err(void); unsigned long __cx_d_clock(void);"
+               "unsigned long clock(void){unsigned long r=__cx_d_clock();"
+               "if(r==(unsigned long)-1)errno=*__cx_d_err();return r;}";
+    if (!strcmp(name, "system"))
+        return "int *__cx_d_err(void); int __cx_d_system(const char *);"
+               "int system(const char *s){int r=__cx_d_system(s);if(r<0)errno=*__cx_d_err();return r;}";
+    return 0;
+}
+
+/* Only referenced functions acquire a slot at the start of __DATA.
+ * Both backends reserve this aligned prefix before zero-fill objects. */
+static int m_import_count;
+static int m_thunk[7];
+static const char *m_symbol[7];
+
+void cx_macho_begin(void) { m_import_count = 0; }
+int cx_macho_prefix(void) { return m_import_count ? 64 : 0; }
+
+int cx_macho_thunk(const char *name, int offset) {
+    static const char keys[] = "__cx_d_get\0__cx_d_sleep\0__cx_d_time\0__cx_d_clock\0__cx_d_system\0__cx_d_err\0signal\0";
+    static const char names[] = "_clock_gettime\0_nanosleep\0_time\0_clock\0_system\0___error\0_signal\0";
+    const char *key = keys, *sym = names;
+    while (*key && strcmp(key, name)) {
+        key += strlen(key) + 1;
+        sym += strlen(sym) + 1;
+    }
+    if (!*key) return -1;
+    for (int i = 0; i < m_import_count; i++)
+        if (!strcmp(m_symbol[i], sym)) return m_thunk[i];
+    m_symbol[m_import_count] = sym;
+    m_thunk[m_import_count++] = offset;
+    return offset;
+}
+
+/* LC_DYLD_INFO_ONLY non-lazy pointer bindings, ordinal 1 = libSystem.
+ * The stream, nlist_64 entries and strings fit in one __LINKEDIT page. */
+static void m_bind(unsigned char *buf, unsigned off, unsigned data, unsigned le, int arm) {
+    int n = m_import_count;
+    unsigned char *bind = buf + le;
+    unsigned cursor = 0;
+    bind[cursor++] = 0x11; /* SET_DYLIB_ORDINAL_IMM */
+    bind[cursor++] = 0x51; /* SET_TYPE_IMM pointer */
+    bind[cursor++] = 0x72; /* SET_SEGMENT_AND_OFFSET_ULEB __DATA */
+    bind[cursor++] = 0;
+    for (int i = 0; i < n; i++) {
+        unsigned pc = 4096 + m_thunk[i], slot = data + 8 * i;
+        unsigned char *p = buf + pc;
+        if (arm) {
+            unsigned pages = (slot >> 12) - (pc >> 12);
+            m_put32(p, 0x90000010u | ((pages & 3) << 29) | ((pages >> 2) << 5));
+            m_put32(p + 4, 0xf9400210u | (((slot & 4095) >> 3) << 10));
+            m_put32(p + 8, 0xd61f0200u); /* br x16 */
+        } else {
+            /* Realign after any expression temporaries on the cx stack. */
+            memcpy(p, "\x55\x48\x89\xe5\x48\x83\xe4\xf0\xff\x15", 10);
+            m_put32(p + 10, slot - pc - 14);
+            p[14] = 0xc9; p[15] = 0xc3;
+        }
+        bind[cursor++] = 0x40; /* SET_SYMBOL_TRAILING_FLAGS_IMM */
+        unsigned len = strlen(m_symbol[i]) + 1;
+        memcpy(bind + cursor, m_symbol[i], len);
+        cursor += len;
+        bind[cursor++] = 0x90; /* DO_BIND and advance one pointer */
+    }
+    unsigned bsize = (cursor + 8) & ~7u; /* zero-filled DONE and padding */
+    unsigned symoff = le + bsize, stroff = symoff + n * 16;
+    unsigned strsize = 1;
+    for (int i = 0; i < n; i++) {
+        unsigned char *entry = buf + symoff + 16 * i;
+        m_put32(entry, strsize);
+        m_put32(entry + 4, 0x01000001u); /* N_UNDF | N_EXT, ordinal 1 */
+        unsigned len = strlen(m_symbol[i]) + 1;
+        memcpy(buf + stroff + strsize, m_symbol[i], len);
+        strsize += len;
+    }
+    m_put32(buf + off + 16, le);
+    m_put32(buf + off + 20, bsize);
+    off += 48; /* LC_SYMTAB */
+    m_put32(buf + off + 8, symoff);
+    m_put32(buf + off + 12, n);
+    m_put32(buf + off + 16, stroff);
+    m_put32(buf + off + 20, (strsize + 7) & ~7u);
+    m_put32(buf + off + 24 + 28, n); /* LC_DYSYMTAB.nundefsym */
 }
 
 static int emit_macho64_common(const char *out_path, uint32_t cputype, uint32_t cpusubtype,
@@ -68,9 +167,9 @@ static int emit_macho64_common(const char *out_path, uint32_t cputype, uint32_t 
     }
     off += 152; ncmds++;
 
-    /* 3. LC_SEGMENT_64 __DATA (72) */
+    /* 3. LC_SEGMENT_64 __DATA, with optional pointer slots. */
     m_put32(buf + off + 0, 0x19);
-    m_put32(buf + off + 4, 72);
+    m_put32(buf + off + 4, m_import_count ? 152 : 72);
     memcpy(buf + off + 8, "__DATA", 6);
     m_put64(buf + off + 24, vmaddr + data_off);
     m_put64(buf + off + 32, data_vmsz);
@@ -78,6 +177,17 @@ static int emit_macho64_common(const char *out_path, uint32_t cputype, uint32_t 
     m_put64(buf + off + 48, data_seg_sz);
     m_put32(buf + off + 56, 3); /* maxprot R|W */
     m_put32(buf + off + 60, 3); /* initprot R|W */
+    if (m_import_count) {
+        m_put32(buf + off + 64, 1);
+        unsigned char *got = buf + off + 72;
+        memcpy(got, "__got", 5);
+        memcpy(got + 16, "__DATA", 6);
+        m_put64(got + 32, vmaddr + data_off);
+        m_put64(got + 40, 8 * m_import_count);
+        m_put32(got + 48, (unsigned)data_off);
+        m_put32(got + 52, 3);
+        off += 80;
+    }
     off += 72; ncmds++;
 
     /* 4. LC_SEGMENT_64 __LINKEDIT (72) */
@@ -92,7 +202,8 @@ static int emit_macho64_common(const char *out_path, uint32_t cputype, uint32_t 
     m_put32(buf + off + 60, 1); /* initprot R */
     off += 72; ncmds++;
 
-    /* 5. LC_DYLD_INFO_ONLY (48, empty) */
+    uint32_t dyld_info = off;
+    /* 5. LC_DYLD_INFO_ONLY */
     m_put32(buf + off + 0, 0x80000022u);
     m_put32(buf + off + 4, 48);
     off += 48; ncmds++;
@@ -154,6 +265,7 @@ static int emit_macho64_common(const char *out_path, uint32_t cputype, uint32_t 
     m_put32(buf + 24, (cputype == 0x01000007u) ? 0x00000085u : 0x00200085u); /* x86_64 fixed-base; arm64 MH_PIE */
 
     if (code_len) memcpy(buf + text_off, code, code_len);
+    if (m_import_count) m_bind(buf, dyld_info, (unsigned)data_off, (unsigned)le_off, cputype == 0x0100000cu);
 
     int wr = module_write_file_parts(out_path, buf, (size_t)total_sz, 0, 0, 0, 0, 0);
     free(buf);
