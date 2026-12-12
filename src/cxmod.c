@@ -20,6 +20,7 @@
    (bytes to fd 1 or 2).  Inspection: -cx-interface M.cx prints the CXIF, -cx-plan prints the units as TSV:
    index, compile path, forced includes. */
 #include "../include/unisa_sha256.h"
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #if !defined(_WIN32)
