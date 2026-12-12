@@ -12,6 +12,7 @@
 #include <termios.h>
 
 #ifdef APPLE_REFERENCE
+#include <netdb.h>
 #define OFFSET(t,f) ((int)offsetof(struct t, f))
 #else
 #define OFFSET(t,f) ((int)((char *)&p->f - (char *)p))
@@ -43,6 +44,29 @@ static int lock_read(int fd) {
     int rc = fcntl(fd, 7, p); /* F_GETLK */
     printf("flock F_GETLK %d %d\n", rc, (int)p->l_type);
     return rc != 0;
+}
+static int resolve(const char *name, int family) {
+    struct addrinfo hints;
+    struct addrinfo *ai = 0;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = family;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_NUMERICHOST;
+    int rc = getaddrinfo(name, "12345", &hints, &ai);
+    if (rc || !ai || !ai->ai_addr) {
+        printf("getaddrinfo %s failed %d\n", name, rc);
+        return 1;
+    }
+    struct sockaddr *sa = ai->ai_addr;
+    unsigned char *bytes = (unsigned char *)sa;
+    int port = bytes[2] * 256 + bytes[3];
+    int len = family == 2 ? 16 : 28;
+    printf("getaddrinfo %s %d %d %d %d %d canon_null=%d\n", name, ai->ai_family, (int)sa->sa_family,
+           (int)ai->ai_addrlen, (int)sa->sa_len, port, ai->ai_canonname == 0);
+    int bad = ai->ai_family != family || sa->sa_family != family || sa->sa_len != len ||
+              ai->ai_addrlen != len || port != 12345 || bytes[len == 16 ? 7 : 23] != 1;
+    freeaddrinfo(ai);
+    return bad;
 }
 static int name_read(int fd) {
     memset(space, 0, sizeof space);
@@ -126,6 +150,8 @@ int main(int argc, char **argv) {
     if (argc != 6) return 2;
     int bad = lock_read(atoi(argv[1]));
     bad += addr_read(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]));
+    bad += resolve("127.0.0.1", AF_INET);
+    bad += resolve("::1", AF_INET6);
     bad += timeout_read(atoi(argv[2]));
     bad += tty_read(atoi(argv[5]));
     RECORD(cmsghdr);

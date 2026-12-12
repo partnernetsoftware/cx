@@ -128,12 +128,12 @@ const char *tape_stdio_text(int part);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_builtin_abi)
-/* CXIF v0 module cx_builtin_abi src-sha256 abef6824a16d2650 -- generated, do not edit */
-#ifndef CXIF_cx_builtin_abi_abef6824a16d2650
-#define CXIF_cx_builtin_abi_abef6824a16d2650
+/* CXIF v0 module cx_builtin_abi src-sha256 c7dc6c92c9c919f2 -- generated, do not edit */
+#ifndef CXIF_cx_builtin_abi_c7dc6c92c9c919f2
+#define CXIF_cx_builtin_abi_c7dc6c92c9c919f2
 int builtin_unsigned_char(int os_kind, int arm64);
-int builtin_abi_scalar(const char *name);
-const char *builtin_abi_records(void);
+int builtin_abi_scalar(const char *name, int os_kind);
+const char *builtin_abi_records(int os_kind);
 int builtin_abi_result(const char *name);
 const char *builtin_fmt_source(void);
 const char *builtin_rmtree_source(void);
@@ -156,9 +156,9 @@ int fe_abi_return_extend(int width, int is_unsigned);
     !defined(CX_SEED_SKIP_cx_builtin_abi) && \
     !defined(CX_SEED_SKIP_cx_abi_return) && \
     !defined(CX_SEED_SKIP_cx_tape_front)
-/* CXIF v0 module cx_tape_front src-sha256 94937d798690d2f2 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_94937d798690d2f2
-#define CXIF_cx_tape_front_94937d798690d2f2
+/* CXIF v0 module cx_tape_front src-sha256 20255184b2fd716d -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_20255184b2fd716d
+#define CXIF_cx_tape_front_20255184b2fd716d
 struct FeAttrs { int align, packed, layout, priority[2]; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
 enum { FE_SYMBOL_CAP = 8192, FE_NAME_CAP = 128, FE_FIELD_CAP = 1024, FE_MAX_LOOPS = 16 };
