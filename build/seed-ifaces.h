@@ -124,9 +124,10 @@ const char *tape_stdio_text(int part);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_builtin_abi)
-/* CXIF v0 module cx_builtin_abi src-sha256 b57df43c2f20f567 -- generated, do not edit */
-#ifndef CXIF_cx_builtin_abi_b57df43c2f20f567
-#define CXIF_cx_builtin_abi_b57df43c2f20f567
+/* CXIF v0 module cx_builtin_abi src-sha256 36e815800972bb9e -- generated, do not edit */
+#ifndef CXIF_cx_builtin_abi_36e815800972bb9e
+#define CXIF_cx_builtin_abi_36e815800972bb9e
+int builtin_unsigned_char(int os_kind, int arm64);
 int builtin_abi_scalar(const char *name);
 const char *builtin_abi_records(void);
 int builtin_abi_result(const char *name);
@@ -151,9 +152,9 @@ int fe_abi_return_extend(int width, int is_unsigned);
     !defined(CX_SEED_SKIP_cx_builtin_abi) && \
     !defined(CX_SEED_SKIP_cx_abi_return) && \
     !defined(CX_SEED_SKIP_cx_tape_front)
-/* CXIF v0 module cx_tape_front src-sha256 3db914e5cf24cfd8 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_3db914e5cf24cfd8
-#define CXIF_cx_tape_front_3db914e5cf24cfd8
+/* CXIF v0 module cx_tape_front src-sha256 e58fcfefaa48c3fd -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_e58fcfefaa48c3fd
+#define CXIF_cx_tape_front_e58fcfefaa48c3fd
 struct FeAttrs { int align, packed, layout, priority[2]; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
 enum { FE_SYMBOL_CAP = 8192, FE_NAME_CAP = 128, FE_FIELD_CAP = 1024, FE_MAX_LOOPS = 16 };
@@ -162,7 +163,7 @@ enum { FE_MAX_ARGS = 32 };
 enum { FE_MAX_VM = 128, FE_MAX_JUMPS = 128 };
 enum { FE_INIT_UNEVALUATED = -2, FE_INIT_STRING = -1 };
 enum { FE_IN_FRAME, FE_IN_FIXED_ARENA, FE_IN_VLA_ARENA, FE_LINKED_OBJECT, FE_LINKED_FUNCTION, FE_IN_STATIC };
-enum { FT_CHAR = 1, FT_SCHAR, FT_SHORT, FT_INT, FT_LONG, FT_LLONG, FT_FLOAT, FT_DOUBLE, FT_LDOUBLE, FT_VOID, FT_FILE, FT_BOOL, FT_UNSIGNED = 32, FT_CONST = 64, FT_VOLATILE = 128, FT_STRUCT = 256, FT_PTR = 512, FT_ARRAY = 65536, FT_VOID_PTR = FT_PTR + FT_VOID, FT_CHAR_PTR = FT_PTR + FT_CHAR, FT_FILE_PTR = FT_PTR + FT_FILE, FT_ULONG = FT_UNSIGNED + FT_LONG, FT_UINT = FT_UNSIGNED + FT_INT };
+enum { FT_CHAR = 1, FT_SCHAR, FT_SHORT, FT_INT, FT_LONG, FT_LLONG, FT_FLOAT, FT_DOUBLE, FT_LDOUBLE, FT_VOID, FT_FILE, FT_BOOL, FT_UNSIGNED = 32, FT_CONST = 64, FT_VOLATILE = 128, FT_STRUCT = 256, FT_PTR = 512, FT_ARRAY = 65536, FT_VOID_PTR = FT_PTR + FT_VOID, FT_FILE_PTR = FT_PTR + FT_FILE, FT_ULONG = FT_UNSIGNED + FT_LONG, FT_UINT = FT_UNSIGNED + FT_INT };
 typedef struct { int align; int *arrays; int narrays, array_cap; } FeTypes;
 typedef struct { int va_first; int main_seen; int has_exit; int vformat; int stdio_scan, stdio_perror; int fprintf_addr; int environ_used; FeTypes types; } FeCall;
 typedef struct { char name[FE_NAME_CAP]; int off, fp, type, align, sid, ptr, cb, width, uns, bits, shift; } FeField;
