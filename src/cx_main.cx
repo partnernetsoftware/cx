@@ -3275,7 +3275,11 @@ static int cx_cli_native_windows(void) { return 1; }
 
 /* The Windows cache lives under the user's profile or the supplied root.
  * UCRT stat does not expose POSIX uid or permission bits. */
-static int run_cache_dir(const char *path) {
+static int run_cache_dir(char *path, size_t root_len) {
+    if (root_len) {
+        if (!run_cache_dir(path, 0)) return 0;
+        memcpy(path + root_len + 3, "/runcache", 10);
+    }
     mkdir(path, 0700);
     return cli_host_kind(path) == 2;
 }
@@ -3286,22 +3290,42 @@ static int cx_cli_launch(const char *path, char **args) {
 }
 static int cx_cli_native_windows(void) { return 0; }
 
-static int run_cache_dir(const char *path) {
-    mkdir(path, 0700);
-    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+static int run_cache_dir(char *path, size_t root_len) {
+    unsigned int uid = geteuid();
+    if (root_len) {
+        /* lstat checks cx itself, not a symlink's destination. Never
+         * create a child below an unverified parent. */
+        struct stat parent;
+        if (lstat(path, &parent)) {
+            if (errno != ENOENT) return 0;
+            path[root_len] = 0;
+            mkdir(path, 0700);
+            path[root_len] = '/';
+            mkdir(path, 0700);
+            if (lstat(path, &parent)) return 0;
+        }
+        if ((parent.st_mode & 0170777) != 0040700 || parent.st_uid != uid) return 0;
+        memcpy(path + root_len + 3, "/runcache", 10);
+    }
+    int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW;
+    int fd = open(path, flags);
+    if (fd < 0 && errno == ENOENT) {
+        mkdir(path, 0700);
+        fd = open(path, flags);
+    }
     if (fd < 0) return 0;
     struct stat st;
     int ok = !fstat(fd, &st) && (st.st_mode & 0170777) == 0040700 &&
-             st.st_uid == geteuid();
+             st.st_uid == uid;
     close(fd);
     return ok;
 }
 #endif
 
 static const char *run_cache_root(void) {
-    const char *dir = getenv("CX_RUN_CACHE_DIR");
+    char *dir = getenv("CX_RUN_CACHE_DIR");
     if (!dir || !*dir) dir = getenv("CX_RUN_CACHE");
-    if (dir && *dir) return run_cache_dir(dir) ? dir : 0;
+    if (dir && *dir) return run_cache_dir(dir, 0) ? dir : 0;
     int win = cx_cli_native_windows();
     const char *root = getenv(win ? "LOCALAPPDATA" : "XDG_CACHE_HOME");
     static char path[512];
@@ -3309,16 +3333,13 @@ static const char *run_cache_root(void) {
         const char *home = getenv("HOME");
         if (!home || *home != '/' || strlen(home) + 32 >= sizeof path) return 0;
         snprintf(path, sizeof path, "%s/.cache", home);
-        mkdir(path, 0700);
     } else {
         if (!root || !*root || strlen(root) + 32 >= sizeof path) return 0;
         memcpy(path, root, strlen(root) + 1);
-        if (!win) mkdir(path, 0700);
     }
-    memcpy(path + strlen(path), "/cx", 4);
-    if (!run_cache_dir(path)) return 0;
-    memcpy(path + strlen(path), "/runcache", 10);
-    return run_cache_dir(path) ? path : 0;
+    size_t root_len = strlen(path);
+    memcpy(path + root_len, "/cx", 4);
+    return run_cache_dir(path, root_len) ? path : 0;
 }
 
 static int run_env_on(const char *name) {
@@ -3335,12 +3356,23 @@ static void run_cache_key(char *path, size_t cap, const char *self, const char *
     const char *exe = cli_host_path(self, resolved, sizeof resolved);
     struct stat st;
     if (!exe || stat(exe, &st)) return;
-    cx_sha256_hex(merged, strlen(merged), digest);
     int n = snprintf(text, sizeof text,
-                     "%s%lld:%lld:%lld:%s:%s:%d:%d:%d:%d:%s",
+                     "%s%lld:%lld:%lld:%s:%s:%d:%d:%d:%d:",
                      driver_version, (long long)st.st_ino, (long long)st.st_size,
-                     (long long)st.st_mtime, target, engine, tape, bounds, count, dynamic, digest);
-    if (n < 0 || n >= (int)sizeof text) return;
+                     (long long)st.st_mtime, target, engine, tape, bounds, count, dynamic);
+    if (n < 0 || n + 65 >= (int)sizeof text) return;
+    /* Domain-separate inline source from its digest. Avoid a second SHA
+     * pass for short units without allocating a source-sized buffer. */
+    size_t len = strlen(merged);
+    if (len <= sizeof text - n - 1) {
+        text[n++] = 0;
+        memcpy(text + n, merged, len);
+        n += len;
+    } else {
+        text[n++] = 1;
+        cx_sha256_hex(merged, len, text + n);
+        n += 64;
+    }
     cx_sha256_hex(text, n, digest);
     n = snprintf(path, cap, "%s/rc-%s.%s", dir, digest, cx_cli_native_windows() ? "exe" : "bin");
     if (n < 0 || n >= (int)cap) path[0] = 0;
@@ -3700,10 +3732,25 @@ int main(int argc, char **argv) {
     }
 
     char *merged = merge_planned_units(g_planbuf, via_tape);
+    /* A successful POSIX exec replaces the whole address space. Defer
+     * cleanup until a miss, a failed exec, or a returning Windows launch. */
+    char cache_exe[512];
+    cache_exe[0] = 0;
+    int cache_hit = 0, cached_rc = 0;
+    count = count || run_env_on("CX_COUNT");
+    dynamic = dynamic || run_env_on("CX_COUNT_L4_DYN");
+    if (run_mode && !g_check_only && !pp_error && merged) {
+        run_cache_key(cache_exe, sizeof cache_exe, argv[0], merged, target, engine,
+                      via_tape, no_bounds, count, dynamic);
+        cache_hit = *cache_exe && access(cache_exe, cx_cli_native_windows() ? 0 : 1) == 0;
+        if (cache_hit)
+            cached_rc = cx_cli_execute(cache_exe, modern_run, run_arg_start, argc, argv);
+    }
     cx_plan_clear();
     free(g_planbuf);
     g_planbuf = 0;
     free(pp_macros);
+    if (cache_hit) { free(merged); return cached_rc; }
     if (pp_error) { free(merged); return 1; }
     if (!merged) {
         fprintf(stderr, "cx: failed to read planned units\n");
@@ -3717,20 +3764,6 @@ int main(int argc, char **argv) {
         free(code);
         free(merged);
         return rc != 0;
-    }
-
-    /* Hash the preprocessed bytes, including the headers actually consumed. */
-    char cache_exe[512];
-    cache_exe[0] = 0;
-    count = count || run_env_on("CX_COUNT");
-    dynamic = dynamic || run_env_on("CX_COUNT_L4_DYN");
-    if (run_mode) {
-        run_cache_key(cache_exe, sizeof cache_exe, argv[0], merged, target, engine,
-                      via_tape, no_bounds, count, dynamic);
-        if (*cache_exe && access(cache_exe, cx_cli_native_windows() ? 0 : 1) == 0) {
-            free(merged);
-            return cx_cli_execute(cache_exe, modern_run, run_arg_start, argc, argv);
-        }
     }
 
     if (preproc_mode) {
