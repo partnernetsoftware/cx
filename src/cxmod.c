@@ -2675,6 +2675,12 @@ int cxm_plan_memory(char **paths, int n) {
 /* the k-th interface file unit u is compiled with (after cx.h and the -include list) */
 char *cxm_incpath(int u, int k) { int x; x = cxm_inc[u][k]; if (x < 0) return cxm_renpool[0 - x - 1]; return (x & 1) ? cxm_full[x / 2] : cxm_typ[x / 2]; }
 int cxm_nincof(char *path) { int u; u = cxm_find(path); return u >= 0 ? cxm_ninc[u] : 0; }
+/* On the checked DAG every direct dependency has a strictly smaller closure. */
+int cxm_dependency_count(int u) {
+    int n = 0, v = 0;
+    while (v < cxm_n) { if (cxm_reach[u][v]) n = n + 1; v = v + 1; }
+    return n;
+}
 /* -cx-plan: index, path, forced includes (cx.h for a .cx unit, the -include list, the interfaces), one unit a line */
 int cxm_planprint(char **opt, int nopt) {
     int u; int k;
