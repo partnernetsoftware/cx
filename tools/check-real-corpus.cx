@@ -23,9 +23,22 @@
  *
  * Usage:
  *   cx tools/check-real-corpus.cx -- <cx_bin> [prev_bin] [bbt_dir] [moltbaby_dir] [cx_root]
+ *   cx -run tools/check-real-corpus.cx -- --compile-only [--via-tape] CX_BIN BBT_DIR MOLTBABY_DIR [CX_ROOT]
+ * Compile-only uses the same corpus without a previous compiler or any guest execution.
+ * CX_PKGS (or HOME/repos/cx-pkgs) supplies local modules to the isolated compiler.
  */
 
 #pragma cx use sys.proc
+#pragma cx use sys.env::sy_env
+#pragma cx use sys.env::sy_tmpdir
+#pragma cx use sys.fs
+#pragma cx use sys.time::sy_mono_ns
+#pragma cx use sys.env::sy_setenv
+#pragma cx use sys.env::sy_unsetenv
+#pragma cx use sys.env::sy_cwd
+#pragma cx use corpus_stage
+#pragma cx use corpus_status
+#pragma cx use cx_pkgs_lock::pkgs_check
 
 static int file_exists(const char *p) {
     struct stat st;
@@ -140,7 +153,113 @@ static int compare_safe_check(const char *cx_bin, const char *prev_bin, const ch
     return 1;
 }
 
-int main(int argc, char **argv) {
+typedef struct {
+    const char *label;
+    const char *dir;
+    const char **files;
+} CompileGroup;
+
+static int sandbox_compile_command(char *const cmd[5], const char *dir, char *home_env,
+                                   char *tmp_env, char *pkgs_env, long long deadline) {
+    long long now = sy_mono_ns();
+    if (now < 0) return 125;
+    long long ms = (deadline - now) / 1000000;
+    if (ms <= 0) return 124;
+    char duration[16];
+    snprintf(duration, sizeof duration, "%d.%03ds", (int)(ms / 1000), (int)(ms % 1000));
+    /* No nested process group: the prepush timeout must still reach this child.
+       unshare does not fork the command, and sh changes cwd then execs it. */
+    char *av[] = {
+        "/usr/bin/timeout", "--foreground", "-s", "KILL", duration,
+        "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", home_env, tmp_env, pkgs_env,
+        "/usr/bin/unshare", "-r", "-n", "--",
+        "/bin/sh", "-c", "cd -- \"$1\" && shift && exec \"$@\" </dev/null",
+        "real-corpus", (char *)dir, cmd[0], cmd[1], cmd[2], cmd[3], cmd[4], 0
+    };
+    int pid = sy_spawn_inherit(av, -1);
+    if (pid < 0) return 125;
+    int rc = sy_wait(pid, 0);
+    return rc < 0 ? 125 : rc;
+}
+
+static int compile_only(const char *compiler, int tape, const char *cx_root, const CompileGroup *groups,
+                        int group_count, const char *stage, const char *pkgs, long long deadline) {
+    char bin[4096], scratch[4096], home[4096], artifact[4096], source[4096], root[4096];
+    char home_env[sizeof home + sizeof "HOME="], tmp_env[sizeof scratch + sizeof "TMPDIR="];
+    char pkgs_env[sizeof root + sizeof "CX_PKGS="];
+    const char *lane = tape ? "tape" : "native";
+    if (sy_realpath(compiler, bin, sizeof bin) < 0 || sy_access(bin, X_OK)) {
+        fprintf(stderr, "REFUSE REAL_CORPUS_COMPILE compiler-or-clock lane=%s compiler=%s\n", lane, compiler);
+        return 2;
+    }
+    sy_stat_t st;
+    snprintf(pkgs_env, sizeof pkgs_env, "CX_PKGS=%s", pkgs);
+    if (cx_path_join(scratch, sizeof scratch, stage, "build") || sy_mkdir(scratch, 0700)) return 2;
+    int rc = 2;
+    if (cx_path_join(home, sizeof home, scratch, "empty-home") ||
+        cx_path_join(artifact, sizeof artifact, scratch, "corpus.bin") || sy_mkdir(home, 0700)) {
+        fprintf(stderr, "REFUSE REAL_CORPUS_COMPILE empty-home lane=%s\n", lane);
+    } else {
+        snprintf(home_env, sizeof home_env, "HOME=%s", home);
+        snprintf(tmp_env, sizeof tmp_env, "TMPDIR=%s", scratch);
+        char *probe[5] = {"/usr/bin/true", 0};
+        if (sandbox_compile_command(probe, tape ? cx_root : ".", home_env, tmp_env, pkgs_env, deadline)) {
+            fprintf(stderr, "REFUSE REAL_CORPUS_COMPILE sandbox-unavailable lane=%s\n", lane);
+        } else {
+            int expected = 0, attempted = 0, passed = 0, unavailable = 0, deadline_reached = 0;
+            for (int g = 0; g < group_count; g++) {
+                if (!groups[g].files[0]) continue;
+                int root_rc = sy_realpath(groups[g].dir, root, sizeof root);
+                for (int i = 0; groups[g].files[i]; i++) {
+                    const char *rel = groups[g].files[i];
+                    const char *label = groups[g].label;
+                    expected++;
+                    if (deadline_reached) continue;
+                    int valid = root_rc < 0 ? root_rc : cx_path_join(source, sizeof source, root, rel) ?
+                                -ENAMETOOLONG : sy_stat(source, &st);
+                    if (!valid) valid = st.kind == 'f' ? sy_access(source, R_OK) : -EINVAL;
+                    if (valid) {
+                        fprintf(stderr, "%s %s/%s root=%s rc=%d\n",
+                                valid == -ENOENT ? "MISSING_SOURCE" : "UNAVAILABLE_SOURCE",
+                                label, rel, groups[g].dir, valid);
+                        unavailable++;
+                        continue;
+                    }
+                    /* The binary path is only an output operand, never a command. */
+                    /* Tape backends may load facts relative to the compiler tree. */
+                    char *build[5] = {bin, "-o", artifact, tape ? source : (char *)rel, tape ? "--via-tape" : 0};
+                    int build_rc = sandbox_compile_command(build, tape ? cx_root : root, home_env,
+                                                           tmp_env, pkgs_env, deadline);
+                    if (build_rc == 124) {
+                        fprintf(stderr, "COMPILE_TIMEOUT lane=%s item=%s/%s\n", lane, label, rel);
+                        deadline_reached = 1;
+                        continue;
+                    }
+                    attempted++;
+                    int built = build_rc == 0 && sy_lstat(artifact, &st) == 0 && st.kind == 'f' && st.size > 0;
+                    int removed = sy_unlink(artifact);
+                    if (removed && removed != -ENOENT) {
+                        fprintf(stderr, "REFUSE REAL_CORPUS_COMPILE remove-output rc=%d\n", removed);
+                        goto done;
+                    }
+                    if (built) passed++;
+                    printf("%s lane=%s item=%s/%s rc=%d\n",
+                           built ? "COMPILE_OK" : "COMPILE_FAIL", lane, label, rel, build_rc);
+                }
+            }
+            printf("REAL_CORPUS_COMPILE_SUMMARY lane=%s pass=%d fail=%d unavailable=%d expected=%d attempted=%d\n",
+                   lane, passed, attempted - passed, unavailable, expected, attempted);
+            if (unavailable) fprintf(stderr, "REFUSE REAL_CORPUS_COMPILE source-unavailable lane=%s\n", lane);
+            if (deadline_reached || expected != attempted + unavailable)
+                fprintf(stderr, "FAIL REAL_CORPUS_COMPILE deadline lane=%s\n", lane);
+            rc = unavailable ? 2 : expected == 28 && passed == expected ? 0 : 1;
+        }
+    }
+done:
+    return rc;
+}
+
+static int run_gate(int argc, char **argv, const char *stage, const char *pkgs, long long deadline) {
     const char *cx_bin;
     const char *prev_bin;
     const char *bbt_dir;
@@ -198,6 +317,24 @@ int main(int argc, char **argv) {
         "tools/check-cross-gen.cx",
         0
     };
+
+    if (argc > 1 && !strcmp(argv[1], "--compile-only")) {
+        int tape = argc > 2 && !strcmp(argv[2], "--via-tape");
+        int first = 2 + tape;
+        if (argc != first + 3 && argc != first + 4) {
+            fprintf(stderr, "usage: check-real-corpus --compile-only [--via-tape] CX_BIN BBT_DIR MOLTBABY_DIR [CX_ROOT]\n");
+            return 2;
+        }
+        bbt_dir = argv[first + 1];
+        molt_dir = argv[first + 2];
+        cx_root = argc == first + 4 ? argv[first + 3] : ".";
+        CompileGroup groups[] = {
+            {"bbt", bbt_dir, bbt_compile_only}, {"bbt", bbt_dir, bbt_safe_checks},
+            {"moltbaby", molt_dir, molt_compile_ok}, {"moltbaby", molt_dir, molt_xfail},
+            {"cx", cx_root, cx_tools_ok}
+        };
+        return compile_only(argv[first], tape, cx_root, groups, sizeof groups / sizeof groups[0], stage, pkgs, deadline);
+    }
 
     if (argc < 2) {
         fprintf(stderr, "usage: check-real-corpus <cx_bin> [prev_bin] [bbt_dir] [moltbaby_dir] [cx_root]\n");
@@ -363,4 +500,111 @@ int main(int argc, char **argv) {
         return 2;
     }
     return (fails > 0 || xpasses > 0) ? 1 : 0;
+}
+
+int main(int argc, char **argv) {
+    long long start = sy_mono_ns();
+    if (start < 0) return 2;
+    if (argc == 2 && !strcmp(argv[1], "--selftest-input-guards")) {
+        char scratch[4096], modules[4096], alias[4096];
+        if (sy_mkdtemp(sy_tmpdir(), "real-corpus-neg-", scratch, sizeof scratch) < 0) return 2;
+        int rc = 2;
+        if (!cx_path_join(modules, sizeof modules, scratch, "std") && !sy_mkdir(modules, 0700) &&
+            !cx_path_join(alias, sizeof alias, modules, "module") &&
+            !sy_symlink("/", alias) && corpus_stage_check(scratch) == 1 && !sy_unlink(alias) &&
+            !sy_symlink("missing", alias) && corpus_stage_check(scratch) == 1 &&
+            corpus_status_selftest() == 0) rc = 0;
+        if (cx_rmtree(scratch)) return 2;
+        if (!rc) puts("REAL_CORPUS_INPUT_GUARDS PASS");
+        return rc;
+    }
+    int only = argc > 1 && !strcmp(argv[1], "--compile-only");
+    int tape = only && argc > 2 && !strcmp(argv[2], "--via-tape");
+    int first = only ? 2 + tape : 1;
+    if (only && (argc < first + 3 || argc > first + 4)) {
+        fprintf(stderr, "usage: check-real-corpus --compile-only [--via-tape] CX_BIN BBT_DIR MOLTBABY_DIR [CX_ROOT]\n");
+        return 2;
+    }
+    if (!only && argc < 2) return 2;
+    const char *bbt = only ? argv[first + 1] : argc > 3 ? argv[3] : "/home/devali/repos/moltbaby/products/bbt-zgrid";
+    const char *molt = only ? argv[first + 2] : argc > 4 ? argv[4] : "/home/devali/repos/moltbaby";
+    const char *cx = only ? (argc == first + 4 ? argv[first + 3] : ".") : argc > 5 ? argv[5] : ".";
+    const char *home = sy_env("HOME"), *pkgs = sy_env("CX_PKGS");
+    const char *archive = sy_env("CX_PKGS_ARCHIVE_SOURCE");
+    char u[4096], p[4096], unorm[4096], pnorm[4096], scratch[4096], stage[4096];
+    char b[4096], m[4096], c[4096], compiler[4096], previous[4096];
+    char archive_root[4096];
+    if (!home || cx_path_join(u, sizeof u, home, "repos/unisacc")) return 2;
+    if (!pkgs || !*pkgs) {
+        if (cx_path_join(p, sizeof p, home, "repos/cx-pkgs")) return 2;
+        pkgs = p;
+    }
+    /* Only a lock-verified archive may replace an input checkout or its p alias. */
+    if (archive && (!pkgs_check() || sy_realpath(archive, archive_root, sizeof archive_root) < 0))
+        return 2;
+    if (sy_realpath(u, unorm, sizeof unorm) < 0 || sy_realpath(pkgs, pnorm, sizeof pnorm) < 0 ||
+        sy_realpath(argv[first], compiler, sizeof compiler) < 0) {
+        fprintf(stderr, "REFUSE REAL_CORPUS_INPUT compiler-or-libraries-unavailable\n");
+        return 2;
+    }
+    const char *dirs[] = {unorm, pnorm, bbt, molt, cx};
+    const char *tmp = sy_tmpdir();
+    char tmp_root[4096], input[4096], cwd[4096];
+    if (tmp[0] != '/' || sy_realpath(tmp, tmp_root, sizeof tmp_root) < 0 ||
+        sy_cwd(cwd, sizeof cwd) < 0) return 2;
+    for (int i = 0; i < 6; i++) {
+        const char *dir = i == 5 ? cwd : dirs[i];
+        if (!strcmp(dir, ".")) dir = cwd;
+        if (sy_realpath(dir, input, sizeof input) < 0) {
+            fprintf(stderr, "REFUSE REAL_CORPUS_INPUT directory=%s\n", dir);
+            return 2;
+        }
+        size_t n = strlen(input);
+        if (!strncmp(tmp_root, input, n) && (!tmp_root[n] || tmp_root[n] == '/')) {
+            fprintf(stderr, "REFUSE REAL_CORPUS_TEMP inside-input=%s\n", input);
+            return 2;
+        }
+    }
+    if (sy_mkdtemp(tmp_root, "real-corpus-", scratch, sizeof scratch) < 0 ||
+        sy_realpath(scratch, stage, sizeof stage) < 0) return 2;
+    char *before[5] = {0};
+    size_t lengths[5];
+    int rc = 2, ready = 0;
+    if (only) {
+        for (; ready < 5; ready++) {
+            int snap = corpus_status(dirs[ready], &before[ready], &lengths[ready]);
+            if (snap && (snap != 1 || ready == 0 || (ready == 1 && !archive))) goto done_stage;
+        }
+    }
+    rc = corpus_stage(stage, bbt, molt, cx, unorm, pnorm, archive ? archive_root : 0);
+    if (rc) goto done_stage;
+    rc = 2;
+    if (cx_path_join(b, sizeof b, stage, "bbt") || cx_path_join(m, sizeof m, stage, "molt") ||
+        cx_path_join(c, sizeof c, stage, "cx") || cx_path_join(p, sizeof p, stage, "pkgs")) goto done_stage;
+    if (only) {
+        char *av[] = {argv[0], argv[1], tape ? argv[2] : compiler, tape ? compiler : b,
+                      tape ? b : m, tape ? m : c, tape ? c : 0, 0};
+        rc = run_gate(first + 4, av, stage, p, start + 82000000000LL);
+    } else {
+        const char *prev = argc > 2 && argv[2][0] ? argv[2] : "/home/devali/.local/bin/cx-prev.com";
+        if (sy_realpath(prev, previous, sizeof previous) < 0 ||
+            sy_setenv("TMPDIR", stage, 1) || sy_setenv("CX_PKGS", p, 1) ||
+            (archive && sy_unsetenv("CX_PKGS_ARCHIVE_SOURCE"))) goto done_stage;
+        char *av[] = {argv[0], compiler, previous, b, m, c, 0};
+        rc = run_gate(6, av, stage, p, 0);
+    }
+done_stage:
+    for (int i = 0; i < ready; i++) {
+        if (!before[i]) continue;
+        char *after = 0;
+        size_t n = 0;
+        if (corpus_status(dirs[i], &after, &n)) {
+            if (!rc) rc = 2;
+        } else if (corpus_status_changed(dirs[i], before[i], lengths[i], after, n)) rc = 1;
+        free(after);
+        free(before[i]);
+    }
+    if (cx_rmtree(stage)) return 2;
+    if (only && !rc) printf("REAL_CORPUS_COMPILE PASS lane=%s accounted=28 expected=28\n", tape ? "tape" : "native");
+    return rc;
 }

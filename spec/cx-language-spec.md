@@ -44,11 +44,24 @@ The cx data model is LP64 on Linux, macOS and Windows, for x86_64 and arm64: `in
 
 Use the `cx` spelling. Historical `unisa` pragmas are compatibility syntax, not the style for new source. The frozen example for a symbol alias used `text.text::tx_len as slen`; the source tested it on Linux only. Import by symbol when a whole-module dependency is not required.
 
-### CX-M-2 Resolution and root format
+### CX-M-2 模块查找与根表格式
 
-For a dotted name, try its hierarchical path beside the consuming unit, then use the nearest ancestor `cxroot.tsv`. That root alone decides; an uncovered name does not search through more distant roots. Its first line is `CXROOT1`. Subsequent rows are `R<TAB>PREFIX<TAB>DIR`, `P<TAB>PREFIX<TAB>DIR`, comments starting with `#`, or empty lines. An `R` directory is relative to the root file; a `P` directory is relative to `CX_PKGS`, which defaults to `$HOME/repos/cx-pkgs` when unset or empty. In both forms, use the longest matching prefix on a dot boundary and convert the remaining segments to a path ending in `.cx`. For an exact alias, the mapped path identifies the file stem. The directory may not have an absolute path, trailing slash, empty segment, `.` or `..`. A malformed row or duplicate applicable prefix is an error, not a skipped line. This is the historical CX-U-7 contract; the resolver is in [`src/cxmod.c`](../src/cxmod.c).
+模块名按下列层级查找，点分名称在文件层映射成分级路径：
 
-A script outside a mapped tree needs its own root and a materialized dependency layout. For example, with `deps/sys/fs.cx` and `deps/text/text.cx` placed under the script directory:
+1. 使用单元旁的匹配模块（beside）。
+2. 工作区 `cx.toml` 的模块映射。
+3. 包层：`cx.lock` 锁定的 `cx-pkgs` 模块和 `cxroot.tsv` 的包映射同属一层。
+4. 标准库模块（`std`）。
+
+只在当前层没有命中时继续。当前层唯一命中即选择并停止；较低层的同名模块不构成编译歧义。候选文件名比较将连字符 `-` 和下划线 `_` 视为等价。同一层有两个或更多不同的匹配文件时，拒绝并列出该层全部候选路径，不能用目录枚举顺序选一个，也不能降级到下一层。lint 对真正的跨层遮蔽只给一条提示，列出获选路径和全部被遮蔽路径。能确认是同一物理文件的路径别名不构成遮蔽；合并词法别名仍须保持相对依赖相同。
+
+保留 `std` 命名空间：`std` 和 `std.cx` 指已载入的隐式前导，不查找文件；未知 `std.*` 子模块拒绝。普通模块名在前三层都没有命中即报找不到模块，不以隐式前导兜底。
+
+以下是 `cxroot.tsv` 包映射的格式和范围：
+
+只使用最近祖先的 `cxroot.tsv`；该表未覆盖的名称不会再走访更远的根表。首行为 `CXROOT1`，其后允许 `R<TAB>PREFIX<TAB>DIR`、`P<TAB>PREFIX<TAB>DIR`、以 `#` 起始的注释和空行。`R` 的目录相对根表文件，`P` 的目录相对 `CX_PKGS`（未设置或为空时默认 `$HOME/repos/cx-pkgs`）。两种映射都取点边界上最长匹配的前缀，并将剩余段映射为以 `.cx` 结尾的路径。精确别名的映射路径直接给出文件名主干。目录不得使用绝对路径、末尾斜杠、空段、`.` 或 `..`。错误行或重复的适用前缀应报错，不能静默跳过。实现入口为 [`src/cxmod.c`](../src/cxmod.c)。
+
+映射树之外的脚本需要自己的根表和实际存在的依赖文件。例如，脚本目录下有 `deps/sys/fs.cx` 和 `deps/text/text.cx` 时：
 
 ```text
 CXROOT1
@@ -56,7 +69,7 @@ R	sys	deps/sys
 R	text	deps/text
 ```
 
-See the repository's [`cxroot.tsv`](../cxroot.tsv) for actual prefixes. Do not embed a personal checkout location into a published root. Dependency selection and distribution move to `cx.toml` under P3; the root format above describes the current resolver.
+实际前缀见仓库的 [`cxroot.tsv`](../cxroot.tsv)。已发布的根表不得嵌入个人检出路径。
 
 ### CX-M-3 Host docking and layering
 
