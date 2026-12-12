@@ -88,6 +88,23 @@ No special effort for agy2 or containers: they run on hosts with a system libc.
   - std/libc precompiled blobs replacing the source strings (R4);
   - `cx_libc_gen.cx` retired.
 
+### Bridge schedule for three ARM64 symbol gaps
+
+This is an input to the future `facts/libc-bridge.tsv`, not a claim that
+the bridge or these imports are live. A dash means there is no direct import
+with the required ABI. Do not generate a stub for a dash.
+
+| cx spelling | Linux glibc/musl (S3) | macOS libSystem (S1) | Windows UCRT (S2) | ABI and disposition |
+|---|---|---|---|---|
+| `cx_path_join` | - | - | - | Private cx helper, not a system libc function. Keep it in cx; share the bounded join helper when needed. Do not invent a symbol or export it as std API. |
+| `mkstemp` | `mkstemp` | `mkstemp` | - | Fixed ABI, `int (char *)`. On Windows leave refused until an L0 shim can atomically create the file and return an open descriptor. `_mktemp_s` only chooses a name, so it is not a compatible redirect. |
+| `perror` | `perror` | `perror` | `perror` | Fixed ABI, `void (const char *)`. Use the same system libc's `errno` and stderr; verify the binding and error text before removing the cx fallback. |
+
+On `2ab05eadc058`, the Linux and macOS ARM64 backends already link
+`perror` and `mkstemp`; only Windows ARM64 rejects those two. `cx_path_join`
+is refused on all three ARM64 backends. The package-side unsupported matrix
+records those five compiler refusals without adding fake public exports.
+
 ## 7. Thin std over the bridge (cc, 2026-12-12; owner: std + libc should become very thin, with no performance loss)
 
 ### Today, measured (cx-pkgs origin/main, cx origin/v0.5.115)
