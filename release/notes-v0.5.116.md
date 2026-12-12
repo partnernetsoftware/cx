@@ -1,9 +1,8 @@
 # cx v0.5.116
 
-Release date: Pending freeze
-Release tag: Pending
-Freeze authorization: Pending
-Freeze candidate: `28004fa07d8432440837d598aade4f3aa324c5ce`
+Release date: 2026-12-12
+Release tag: `v0.5.116`
+Freeze authorization: `2:cc`; independently signed by `2:ompcdx2` at `5cf48daf002d4f379146c35080fa8ae47888887a`.
 `cx-pkgs` lock (`std.lock.tsv`): `86ba8860c8848c21b81708f09e90a70f89a5453f`
 
 ## North Star 4-Dimension Comparison (`v0.5.115` -> `v0.5.116`)
@@ -12,9 +11,9 @@ Freeze candidate: `28004fa07d8432440837d598aade4f3aa324c5ce`
 |---|---|---:|---:|---|
 | **Quality** | `C99_CONFORM` (262-case expanded corpus) | 259/262 SAME, 3 refused, 0 DIFF | **262/262 SAME, 0 refused, 0 DIFF** | +3 SAME; the Tape path also reached 262/262 on the corpus |
 | **Quality** | x86_64 pointer stride and write width | Known silent wrong values and adjacent-memory clobber | **Fixed**; 70 generated cases / 280 arms | 258 SAME, 22 registered native x86_64 refusals, 0 DIFF |
-| **Performance** | Release runtime and self-compile wall time | See `notes-v0.5.115.md` | Pending freeze measurements | T4 size reduction is not a runtime speedup claim |
+| **Performance** | Linux x86_64 compile instructions, `fib.c` | 38,624,773 | 27,712,312 | -28.25%; two larger inputs regressed (see Known issues) |
 | **Size** | T4 Slice 1 x86_64 Tape self-host image | Not measured here | **-405,408 B (-9.11%)** | Slice 1 change against its immediate pre-slice baseline, not a platform asset size |
-| **Size** | Linux x86_64 Logic fixed-point ELF | Same 2,438,608 B cumulative cap | **2,438,580 B** | 28 B below the unchanged cap; not a packaged asset size |
+| **Size** | Linux x86_64 Logic fixed-point ELF | 2,438,608 B cumulative cap | See Size Budget | Not a packaged asset size |
 | **Engineering** | P5 Tape bootstrap | Prior release used the Logic bootstrap fixed point | **`g1_tape == g2_tape == g3_tape`** | Byte-identical generations on the recorded Tape self-host run |
 | **Engineering** | Pinned dependency staging | Clean checkout of the pinned `cx-pkgs` commit | **`archive-cx-pkgs.cx`** can stage the pin with `git archive` | No new Git worktree or change to the source checkout |
 
@@ -38,7 +37,7 @@ Freeze candidate: `28004fa07d8432440837d598aade4f3aa324c5ce`
 - **Implicit Function Declarations Are Rejected**:
   - x86_64, ARM64, and Tape reject calls without a declaration, target import, or shared builtin ABI signature. The check uses the complete declarations rather than their order in backend input.
   - A declared but undefined `extern` function still passes `cx check`; `cx build` reports an unresolved symbol and produces no output. The CLI gate covers declarations both before and after the call.
-  - The freeze candidate recorded zero implicit-declaration diagnostics in self-hosting, six-target cross-builds, C99 (262 cases), the native Linux x86_64 oracle (229 cases), and both locked real-corpus modes (28 cases each). The undeclared-call negative control exits 1 with a named diagnostic and no artifact.
+  - The `28004fa0` checkpoint recorded zero implicit-declaration diagnostics in self-hosting, six-target cross-builds, C99 (262 cases), the native Linux x86_64 oracle (229 cases), and both locked real-corpus modes (28 cases each). The undeclared-call negative control exits 1 with a named diagnostic and no artifact.
 - **`nn-arm` Lowering Progress**:
   - The Wave 2j NN Tape emitter checkpoint reached 294/488 SAME across its recorded suite, with 84.7% on the C99 subset (`cb60080`, `#670` / `#673`). These are NN checkpoint results, not release qualification for Linux arm64 or a replacement for the 262-case Logic/Tape results.
 
@@ -85,11 +84,18 @@ These sign-offs cover the listed commits or patches, not the release freeze.
 | Initial implicit-declaration rejection | `3bdb61410d3a4e65769f4896304160f46d2dc4b4` | Patch verification passed, but [native CI was 5/6](https://github.com/partnernetsoftware/cx/actions/runs/48944184396) and the commit did not receive native sign-off. Linux x86_64 incorrectly rejected a declared but undefined `extern` at check time. [Modsys](https://github.com/partnernetsoftware/cx/actions/runs/48944184480) passed. |
 | `extern` follow-up and Darwin historical fixture | `acab3737b746b6b3dbe3dd3b6864719ebbc204ed` -> `28004fa07d8432440837d598aade4f3aa324c5ce` | `2:ompcdx2` signed [6/6 product](https://github.com/partnernetsoftware/cx/actions/runs/48945807403) and [Modsys](https://github.com/partnernetsoftware/cx/actions/runs/48945807411) on the final SHA. The [historical probes](https://github.com/partnernetsoftware/cx/actions/runs/48945807393) were separately signed at 6/6 plus merge. Neither sign-off authorizes the release. |
 
+The [six native jobs](https://github.com/partnernetsoftware/cx/actions/runs/48977630033) and [Modsys](https://github.com/partnernetsoftware/cx/actions/runs/48977629963) passed on `e9d91bb`. That preparation commit was not released: testing found the static pointer initializer defect described below.
+
+`2:ompcdx2` verified the x86_64 escape fix `4f73064d` ([six native jobs](https://github.com/partnernetsoftware/cx/actions/runs/48981317408), [Modsys](https://github.com/partnernetsoftware/cx/actions/runs/48981317375)) and the macro fix `56e2df2` ([six native jobs](https://github.com/partnernetsoftware/cx/actions/runs/48981710445), [Modsys](https://github.com/partnernetsoftware/cx/actions/runs/48981710447)). The latter passed all 206 CLI macro checks.
+
 ### Size Budget
 
-`SIZE_BUDGET` was not raised in v0.5.116. At `28004fa07d84`, the measured Linux x86_64 Logic fixed-point ELF (`g2 == g3`) was **2,438,580 B** against the unchanged **2,438,608 B** limit, leaving **28 B**. Its SHA256 is `52dda7139dbb16f27f5de3d88c09984dd1721f950d61b06d66639d21f64d220b`. This is not the size of the combined `cx.com` or a platform release asset.
+At `5cf48daf`, the Linux x86_64 Logic fixed-point ELF (`g2 == g3`) measured **2,437,555 B** against the unchanged **2,438,608 B** limit, leaving **1,053 B**. Its SHA256 is `9da9f17bb64389a9498907bfd8e3bdbe899db4dbc8dffbda56cf168f3d051f0e`. This is not the size or digest of `cx.com`.
 
-## Verification Matrix (Candidate Signed, Release Freeze Pending)
+## Verification Matrix
+
+After the static alignment, compiler performance and documentation changes, `2:ompcdx2` verified the [six native jobs](https://github.com/partnernetsoftware/cx/actions/runs/48983573965) and [Modsys bootstrap](https://github.com/partnernetsoftware/cx/actions/runs/48983574016) on the release commit.
+
 | Target | Candidate verification | Status |
 |---|---|---|
 | `linux-x86_64` | Native behavior, clause receipts, 66/66 CI gates | Signed |
@@ -100,25 +106,76 @@ These sign-offs cover the listed commits or patches, not the release freeze.
 | `windows-arm64` | Native behavior and clause receipts | Signed |
 | `modsys-p0-bootstrap` | GCC and Clang fixed points and cross-seed equality | Signed |
 
-Both real-corpus modes passed 28/28 against fresh archives of the exact lock. Candidate verification does not populate the platform asset slots or the release tag.
+### Release asset
 
-### Platform Asset Checksums (Pending)
-| Platform slice | Bytes | SHA256 |
-|---|---:|---|
-| `lnx/x86_64` | Pending | Pending |
-| `lnx/arm64` | Pending | Pending |
-| `osx/x86_64` | Pending | Pending |
-| `osx/arm64` | Pending | Pending |
-| `win/x86_64` | Pending | Pending |
-| `win/arm64` | Pending | Pending |
+`cx.com` (5,206,224 bytes, SHA256 `7cfe4fb6ba801aa445ee54c2af38387e0070e30cebe33ecc3f4386decc866c31`) is the single executable verified on [six native CI cells](https://github.com/partnernetsoftware/cx/actions/runs/48984084096). The downloaded file matches the CI artifact byte for byte. `SHA256SUMS.txt` and `cx.com.prov.tsv` accompany it.
 
-Populate these slots from the freeze artifacts and their recorded digests, not from local cross-emission. Verify the combined `cx.com` separately against the release checksum manifest.
+The download grew by 323,024 bytes (+6.6%) from v0.5.115. The Linux x86_64 compiler itself shrank by 248 bytes. The larger download comes mainly from the five gzip members, not the launcher. The compiler now embeds precompressed runtime data inside the slices, leaving less repetition for the outer compressor. There is no separate shared-data section. We plan to reduce this overhead in v0.5.117.
+
+| APE region (stored bytes, including alignment) | v0.5.115 | v0.5.116 |
+|---|---:|---:|
+| Launcher and PE headers | 3,584 | 3,584 |
+| Windows x86_64 payload | 2,437,632 | 2,439,168 |
+| Linux x86_64 | 490,128 | 552,944 |
+| Linux ARM64 | 486,304 | 551,728 |
+| macOS x86_64 | 490,544 | 553,488 |
+| macOS ARM64 | 487,696 | 552,592 |
+| Windows ARM64 | 487,312 | 552,720 |
 
 ## Known Limitations
 - The expanded C99 corpus has no remaining refusals, but language, library, and environment/Annex F rows marked partial or refused in `facts/c99-features.tsv` remain outside that claim.
 - The pointer matrix still records 22 native x86_64 refusals in `tests/pointer-matrix-refuse.tsv`. They are not counted as SAME.
 - `CX-S-3` uses a POSIX process fixture and is `NOT_RUN` on the Windows targets. The `CX-S-6` shrink self-test is only collected on `lnx/x86_64`. `NOT_RUN` is not a passing receipt.
-- The six candidate jobs passed and were signed. Final release qualification, tag, and platform artifact hashes remain pending.
+
+### Known issue: compile-time regressions on two larger inputs
+
+Linux x86_64 Callgrind counts below measure instructions executed by the compiler, not the runtime of the generated program or elapsed time. The smaller `fib.c` input improved by about 28%, but compiling the two checks below still incurs the cost of decoding the full embedded libc bundle. Further work is planned for v0.5.117.
+
+| Compiler build | Input | v0.5.115 | v0.5.116 | Change |
+|---|---|---:|---:|---:|
+| Native x86_64 | `fib.c` | 38,624,773 | 27,712,312 | -28.25% |
+| Native x86_64 | `refuse-ratchet` | 49,517,198 | 70,374,208 | +42.12% |
+| Native x86_64 | `libc-parity` | 47,633,303 | 68,864,748 | +44.57% |
+| Same sources built with GCC `-O2 -g` | `refuse-ratchet` | 18,436,547 | 20,979,758 | +13.79% |
+| Same sources built with GCC `-O2 -g` | `libc-parity` | 17,733,461 | 20,401,605 | +15.05% |
+
+### Known issue: record arrays with inferred lengths
+
+The moltbaby compile-only check built 55 of 56 programs. `bin/balance.cx` imports `balancereg.cx`, whose array of records relies on its initializer to determine the array length. Both v0.5.115 and v0.5.116 rejected it with `CXM-aggregate-init record array extent`. This is a compile-time refusal, not a successful build. The exception covers only this unchanged refusal. Compiler support is targeted for v0.5.117.
+
+### Known issue in earlier releases: numeric escapes in static pointer initializers
+
+The x86_64 backend could silently emit incorrect bytes when a pointer with static storage duration was initialized from a string literal containing octal or hexadecimal escapes. In the Linux x86_64 probe, `static const char *octal = "\101!";` produced `101!` instead of `A!`, and `static const char *hexadecimal = "\x42!";` produced `x42!` instead of `B!`. The plain `"A!"` control was unchanged. All 21 checksum-verified public releases tested on Linux x86_64 reproduced both errors (v0.5.91 and v0.5.96 through v0.5.115). This is not a general claim about ordinary function arguments or inline character arrays.
+
+[Native historical probe 48979891950](https://github.com/partnernetsoftware/cx/actions/runs/48979891950) verified all 21 public assets on each platform. Hit means both numeric escapes produced the wrong bytes while the plain string matched. No hit applies only to this probe. NT means the probe did not compile or run.
+
+| Public versions | Linux x86_64 | macOS x86_64 | Windows x86_64 | Linux ARM64 | macOS ARM64 | Windows ARM64 |
+|---|---|---|---|---|---|---|
+| v0.5.91, v0.5.96-97 | Hit | Hit | Hit | NT | NT | NT |
+| v0.5.98-99 | Hit | Hit | Hit | Hit | Hit | NT |
+| v0.5.100-101 | Hit | Hit | Hit | Hit | Hit | Hit |
+| v0.5.102-115 | Hit | Hit | Hit | No hit | No hit | No hit |
+
+The first three ARM64 builds were rejected on each OS. On Windows ARM64, the v0.5.98 and v0.5.99 probe executables failed to run. The v0.5.116 change (`4f73064d`) is confined to the x86_64 backend, not a new ARM64 fix.
+
+### Known issue in earlier releases: command-line macros
+
+All 21 tested public releases (v0.5.91 and v0.5.96 through v0.5.115) accepted `-DCX_HISTORY_VALUE=37` and `-U__UNISA__` but did not apply them on Linux, macOS or Windows, on both x86_64 and ARM64. [Native probe 48981852304](https://github.com/partnernetsoftware/cx/actions/runs/48981852304) confirmed 126 of 126 hits for each option, with no inconclusive runs. Builds relying on these options could silently select the wrong code.
+
+In v0.5.91 and v0.5.96 through v0.5.98, before `9daee36`, both `#ifdef` and `#ifndef` selected their true branches for the same unknown macro. Checking only `#ifdef` could make `-D` appear to work. The probe compared both conditions against a no-option build and checked the predefined macro independently. The fix (`56e2df2`) applies command-line definitions and undefinitions in argument order before processing includes.
+
+A source review of the tracked build scripts in moltbaby (including bbt-zgrid) at `279ec162` found no calls passing `-D` or `-U` to cx. This does not cover ad hoc commands or other users' builds.
+
+### Rebuild guidance
+
+Rebuild affected binaries from source with the corrected compiler. For moltbaby users, in priority order:
+
+1. `scripts/looper-utils/bot-health-checker.cx`: three localized lookup keys contained incorrect bytes. This can bypass specific process and tmux patterns. The ASCII keys `bot-00j`, `bot-008` and `bot-00x` do not use numeric escapes.
+2. `scripts/agent-dashboard/index.cx`: rebuild for group names, agent names and roles. The matching keys are ASCII.
+3. `bin/balance.cx`: rebuild once the separate record-array refusal is resolved. The isolated list module contained incorrect display text.
+4. `scripts/tg-relay-to-runbook.cx`: recheck owner selection when rebuilding. The local static map contained the expected UTF-8 strings in both inspected binaries; this is not a confirmed instance of bad emission.
+
+These observations come from source review and compile-only inspection of Linux x86_64 binaries, not from running the tools or observing production failures.
 
 ### Known issues in earlier releases: Call result ABI
 
