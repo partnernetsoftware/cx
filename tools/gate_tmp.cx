@@ -41,7 +41,6 @@ static int gate_invoke(const char *stage, char **av) {
     char *text = 0;
     size_t n = 0;
     int rc = cx_runv_timeout(av, 10, &text, &n);
-    if (rc && text) fwrite(text, 1, n, stderr);
     if (rc) gate_refuse(stage, rc);
     free(text);
     return rc;
@@ -72,6 +71,77 @@ static int gate_user(char *program, char *sid, int cap) {
     return ok;
 }
 
+static int gate_same_user(const char *trustee, const char *sid) {
+    return !strcmp(trustee, sid) ||
+        (!strcmp(sid, "S-1-5-18") && !strcmp(trustee, "SY")) ||
+        (!strcmp(sid, "S-1-5-19") && !strcmp(trustee, "LS")) ||
+        (!strcmp(sid, "S-1-5-20") && !strcmp(trustee, "NS"));
+}
+
+/* FILE_ALL_ACCESS is 0x001f01ff. Compare the entire hex spelling, not
+ * a numeric prefix, and never treat generic or partial rights as FA. */
+static int gate_full_access(const char *s) {
+    if (!strcmp(s, "FA")) return 1;
+    if (s[0] != '0' || (s[1] != 'x' && s[1] != 'X')) return 0;
+    s += 2;
+    if (strlen(s) > 8) return 0;
+    while (*s == '0') s++;
+    return s[0] == '1' && (s[1] == 'f' || s[1] == 'F') &&
+           s[2] == '0' && s[3] == '1' && (s[4] == 'f' || s[4] == 'F') &&
+           (s[5] == 'f' || s[5] == 'F') && !s[6];
+}
+
+/* Log only known tokens and booleans. Never echo SDDL, user names or SIDs. */
+static int gate_dacl(char *acl, const char *sid) {
+    int count = 0;
+    for (char *s = acl; *s; s++) if (*s == '(') count++;
+    char *p = strchr(acl, '(');
+    if (p) *p++ = 0;
+    int protect = !strcmp(acl, "D:P") || !strcmp(acl, "D:PAI");
+    int valid = protect && count == 1;
+    int parsed = 0;
+    while (p) {
+        char *end = strchr(p, ')');
+        if (!end) break;
+        *end = 0;
+        char *field[6];
+        field[0] = p;
+        int i = 1;
+        for (; i < 6; i++) {
+            char *sep = strchr(field[i-1], ';');
+            if (!sep) break;
+            *sep = 0;
+            field[i] = sep + 1;
+        }
+        if (i != 6 || strchr(field[5], ';')) break;
+        int allow = !strcmp(field[0], "A");
+        int oi = !strcmp(field[1], "OICI"), ci = !strcmp(field[1], "CIOI");
+        int full = gate_full_access(field[2]);
+        int plain = !*field[3] && !*field[4];
+        int same = gate_same_user(field[5], sid);
+        parsed++;
+        if (!allow || (!oi && !ci) || !full || !plain || !same) valid = 0;
+        if (!valid || end[1]) {
+            const char *type = allow ? "A" : !strcmp(field[0], "D") ? "D" : "other";
+            const char *flags = oi ? "OICI" : ci ? "CIOI" : !*field[1] ? "none" :
+                !strcmp(field[1], "OI") ? "OI" : !strcmp(field[1], "CI") ? "CI" : "other";
+            const char *rights = full ? (!strcmp(field[2], "FA") ? "FA" : "hex-full") :
+                !strcmp(field[2], "FR") ? "FR" : !strcmp(field[2], "GA") ? "GA" : "other";
+            fprintf(stderr, "ACL ace=%d type=%s flags=%s rights=%s plain=%d sid_match=%d\n",
+                    parsed, type, flags, rights, plain, same);
+        }
+        if (!end[1]) {
+            if (valid && parsed == 1) return 1;
+            break;
+        }
+        if (end[1] != '(') break;
+        p = end + 2;
+    }
+    fprintf(stderr, "REFUSE private ACL stage=ace-mismatch protected=%d auto_inherited=%d aces=%d parsed=%d\n",
+            protect, !strcmp(acl, "D:PAI"), count, parsed);
+    return 0;
+}
+
 /* icacls /save emits UTF-16LE filename and SDDL lines. Require a protected
  * DACL with exactly the inheritable full-control ACE we asked for. */
 static int gate_saved_acl(const char *file, const char *sid) {
@@ -93,7 +163,7 @@ static int gate_saved_acl(const char *file, const char *sid) {
     }
     if (close(fd)) return gate_refuse("save-close", errno);
     if (!used || used == sizeof data || (used & 1)) return gate_refuse("save-size", used);
-    char acl[512], ace[256];
+    char acl[512];
     int line = 0, n = 0;
     for (int i = 0; i < used; i += 2) {
         int ch = data[i] + 256 * data[i+1];
@@ -106,19 +176,7 @@ static int gate_saved_acl(const char *file, const char *sid) {
     }
     if (line != 2 || !n) return gate_refuse("save-lines", line);
     acl[n] = 0;
-    if (strncmp(acl, "D:P", 3)) return gate_refuse("unprotected-dacl", n);
-    const char *p = acl + 3;
-    if (!strncmp(p, "AI", 2)) p += 2;
-    snprintf(ace, sizeof ace, "(A;OICI;FA;;;%s)", sid);
-    if (!strcmp(p, ace)) return 1;
-    /* SDDL abbreviates well-known service SIDs. */
-    if (!strcmp(sid, "S-1-5-18")) sid = "SY";
-    else if (!strcmp(sid, "S-1-5-19")) sid = "LS";
-    else if (!strcmp(sid, "S-1-5-20")) sid = "NS";
-    else return gate_refuse("ace-mismatch", n);
-    snprintf(ace, sizeof ace, "(A;OICI;FA;;;%s)", sid);
-    if (strcmp(p, ace)) return gate_refuse("ace-mismatch", n);
-    return 1;
+    return gate_dacl(acl, sid);
 }
 
 /* Nothing may have been placed in the directory while its ACL was inherited.
@@ -153,9 +211,11 @@ static int gate_secure(char *dir) {
     if (n < 0 || n >= (int)sizeof file) return gate_refuse("save-path", n);
     if (!gate_user(who, sid, sizeof sid)) return 0;
     snprintf(grant, sizeof grant, "*%s:(OI)(CI)F", sid);
-    char *set[] = {tool, dir, "/grant:r", grant, "/inheritance:r", "/q", 0};
+    /* Establish our explicit ACE before removing inherited access. */
+    char *set[] = {tool, dir, "/grant:r", grant, "/q", 0};
+    char *protect[] = {tool, dir, "/inheritance:r", "/q", 0};
     char *save[] = {tool, dir, "/save", file, "/q", 0};
-    if (gate_invoke("grant", set) || !gate_empty(dir)) return 0;
+    if (gate_invoke("grant", set) || gate_invoke("protect", protect) || !gate_empty(dir)) return 0;
     int ok = !gate_invoke("save", save) && gate_saved_acl(file, sid);
     if (unlink(file)) return gate_refuse("save-unlink", errno);
     return ok;
@@ -183,8 +243,7 @@ static int gate_create(char *out, int cap, const char *root, const char *prefix)
     if (!mkdtemp(out)) return -1;
 #ifdef _WIN32
     if (!gate_secure(out)) {
-        fprintf(stderr, "REFUSE private ACL %s\n", out);
-        if (rmdir(out)) fprintf(stderr, "REFUSE cleanup %s\n", out);
+        if (rmdir(out)) gate_refuse("cleanup", errno);
         return -1;
     }
     for (int i = 0; i < n; i++) if (out[i] == '\\') out[i] = '/';
