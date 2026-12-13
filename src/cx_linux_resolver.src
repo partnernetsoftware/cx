@@ -1,0 +1,832 @@
+# Linux DNS resolver fragments (core __cx_resolve_v1 + getaddrinfo/freeaddrinfo adapter)
+@fragment	cx_shared_linux_resolver
+static int __cx_dns_tolower(int c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
+static int __cx_dns_isspace(int c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
+static long long __cx_dns_now_ms(void) {
+  struct timespec ts;
+  ts.tv_sec = 0; ts.tv_nsec = 0;
+  clock_gettime(1, &ts);
+  return (long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000L);
+}
+static unsigned short __cx_dns_rand16(void) {
+  unsigned char b[2];
+  b[0] = 0; b[1] = 0;
+  int fd = open("/dev/urandom", 0, 0);
+  if (fd >= 0) {
+    long n = read(fd, b, 2);
+    close(fd);
+    if (n == 2) return (unsigned short)(((unsigned int)b[0] << 8) | (unsigned int)b[1]);
+  }
+  long long t = __cx_dns_now_ms();
+  return (unsigned short)((t ^ (t >> 16) ^ (long long)getpid()) & 0xffff);
+}
+static int __cx_dns_eq_ci(const char *a, const char *b) {
+  while (*a && *b) {
+    if (__cx_dns_tolower((unsigned char)*a) != __cx_dns_tolower((unsigned char)*b)) return 0;
+    a++; b++;
+  }
+  return *a == 0 && *b == 0;
+}
+static int __cx_dns_valid_name(const char *name, int *out_dots, int *out_trailing_dot) {
+  int len = 0, label = 0, dots = 0, trailing = 0;
+  if (!name || !name[0]) return 0;
+  while (name[len]) {
+    unsigned char c = (unsigned char)name[len];
+    if (c <= 32 || c >= 127) return 0;
+    if (c == '.') {
+      if (label == 0) return 0;
+      if (name[len + 1] == 0) { trailing = 1; len++; break; }
+      dots++; label = 0;
+    } else {
+      if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_')) return 0;
+      label++;
+      if (label > 63) return 0;
+    }
+    len++;
+    if (len > 253) return 0;
+  }
+  if (len == 0 || (!trailing && label == 0)) return 0;
+  int wire = len + (trailing ? 1 : 2);
+  if (wire > 255) return 0;
+  /* Reject .local multicast suffix */
+  int end = trailing ? len - 1 : len;
+  if (end >= 6 && name[end - 6] == '.' &&
+      __cx_dns_tolower((unsigned char)name[end - 5]) == 'l' &&
+      __cx_dns_tolower((unsigned char)name[end - 4]) == 'o' &&
+      __cx_dns_tolower((unsigned char)name[end - 3]) == 'c' &&
+      __cx_dns_tolower((unsigned char)name[end - 2]) == 'a' &&
+      __cx_dns_tolower((unsigned char)name[end - 1]) == 'l') return 0;
+  if (out_dots) *out_dots = dots;
+  if (out_trailing_dot) *out_trailing_dot = trailing;
+  return 1;
+}
+static void __cx_dns_strip_dot(const char *in, char *out, int cap) {
+  int n = 0;
+  while (in[n] && n + 1 < cap) { out[n] = in[n]; n++; }
+  if (n > 0 && out[n - 1] == '.') n--;
+  out[n] = 0;
+}
+static int __cx_dns_add_rec(unsigned char *recs, int *count, int max_recs, int fam, unsigned int scope, const unsigned char *ip) {
+  int i, n = *count;
+  for (i = 0; i < n; i++) {
+    unsigned char *r = recs + i * 24;
+    if (r[0] != (unsigned char)fam) continue;
+    unsigned int sc = (unsigned int)r[4] | ((unsigned int)r[5] << 8) | ((unsigned int)r[6] << 16) | ((unsigned int)r[7] << 24);
+    if (sc != scope) continue;
+    int cmp_len = fam == 4 ? 4 : 16;
+    if (memcmp(r + 8, ip, (size_t)cmp_len) == 0) return 0;
+  }
+  if (n >= max_recs) return 0;
+  unsigned char *dst = recs + n * 24;
+  memset(dst, 0, 24);
+  dst[0] = (unsigned char)fam;
+  dst[4] = (unsigned char)(scope & 255u);
+  dst[5] = (unsigned char)((scope >> 8) & 255u);
+  dst[6] = (unsigned char)((scope >> 16) & 255u);
+  dst[7] = (unsigned char)((scope >> 24) & 255u);
+  memcpy(dst + 8, ip, fam == 4 ? 4 : 16);
+  *count = n + 1;
+  return 1;
+}
+static int __cx_dns_parse_numeric(const char *host, int *out_fam, unsigned int *out_scope, unsigned char *out_ip) {
+  unsigned char ip[16];
+  memset(ip, 0, 16);
+  if (inet_pton(2, host, ip) == 1) {
+    *out_fam = 4; *out_scope = 0; memcpy(out_ip, ip, 16);
+    return 1;
+  }
+  const char *pct = strchr(host, '%');
+  if (pct) {
+    char base[128];
+    long blen = pct - host;
+    if (blen <= 0 || blen >= 127) return 0;
+    memcpy(base, host, (size_t)blen);
+    base[blen] = 0;
+    if (!__cx_parse6(base, ip)) return 0;
+    unsigned int sc = 0;
+    const char *sp = pct + 1;
+    if (!*sp) return 0;
+    while (*sp) {
+      if (*sp < '0' || *sp > '9') return 0;
+      sc = sc * 10u + (unsigned int)(*sp - '0');
+      sp++;
+    }
+    *out_fam = 6; *out_scope = sc; memcpy(out_ip, ip, 16);
+    return 1;
+  }
+  if (__cx_parse6(host, ip)) {
+    *out_fam = 6; *out_scope = 0; memcpy(out_ip, ip, 16);
+    return 1;
+  }
+  return 0;
+}
+static int __cx_dns_read_file(const char *path, char *buf, int cap, int *out_len) {
+  int fd = open(path, 0, 0);
+  if (fd < 0) return -1;
+  int total = 0;
+  for (;;) {
+    int want = cap - 1 - total;
+    if (want <= 0) {
+      char extra;
+      long r = read(fd, &extra, 1);
+      close(fd);
+      return r > 0 ? -2 : 0;
+    }
+    long r = read(fd, buf + total, (size_t)want);
+    if (r < 0) { close(fd); return -3; }
+    if (r == 0) break;
+    total += (int)r;
+  }
+  close(fd);
+  buf[total] = 0;
+  if (out_len) *out_len = total;
+  return 0;
+}
+static int __cx_dns_lookup_hosts_buf(const char *buf, int len, const char *cand, int family, unsigned char *recs, int *count, int max_recs) {
+  char want[260];
+  __cx_dns_strip_dot(cand, want, 260);
+  int pos = 0, matched_any = 0;
+  while (pos < len) {
+    int ls = pos;
+    while (pos < len && buf[pos] != '\n') pos++;
+    int le = pos;
+    if (pos < len && buf[pos] == '\n') pos++;
+    if (le - ls > 4096) continue;
+    int p = ls;
+    while (p < le && __cx_dns_isspace((unsigned char)buf[p])) p++;
+    if (p >= le || buf[p] == '#') continue;
+    int as = p;
+    while (p < le && !__cx_dns_isspace((unsigned char)buf[p]) && buf[p] != '#') p++;
+    int alen = p - as;
+    if (alen <= 0 || alen >= 127) continue;
+    char addr[128];
+    memcpy(addr, buf + as, (size_t)alen);
+    addr[alen] = 0;
+    int af = 0; unsigned int sc = 0; unsigned char ip[16];
+    if (!__cx_dns_parse_numeric(addr, &af, &sc, ip)) continue;
+    while (p < le) {
+      while (p < le && __cx_dns_isspace((unsigned char)buf[p])) p++;
+      if (p >= le || buf[p] == '#') break;
+      int ns = p;
+      while (p < le && !__cx_dns_isspace((unsigned char)buf[p]) && buf[p] != '#') p++;
+      int nlen = p - ns;
+      if (nlen <= 0 || nlen >= 258) continue;
+      char hname[260];
+      memcpy(hname, buf + ns, (size_t)nlen);
+      hname[nlen] = 0;
+      if (nlen > 0 && hname[nlen - 1] == '.') hname[nlen - 1] = 0;
+      if (__cx_dns_eq_ci(hname, want)) {
+        matched_any = 1;
+        if (family == 0 || family == af)
+          __cx_dns_add_rec(recs, count, max_recs, af, sc, ip);
+        break;
+      }
+    }
+  }
+  return matched_any;
+}
+typedef struct {
+  int n_ns;
+  int ns_fam[3];
+  unsigned char ns_ip[3][16];
+  int n_search;
+  char search[6][256];
+  int ndots;
+  int timeout_s;
+  int attempts;
+  int port;
+} __CxDnsCfg;
+static int __cx_dns_parse_uint(const char *s, int *out) {
+  if (!s || !*s) return 0;
+  int v = 0;
+  while (*s) {
+    if (*s < '0' || *s > '9') return 0;
+    if (v > 100000) return 0;
+    v = v * 10 + (*s - '0');
+    s++;
+  }
+  *out = v;
+  return 1;
+}
+static int __cx_dns_parse_resolv(const char *buf, int len, __CxDnsCfg *cfg) {
+  memset(cfg, 0, sizeof(*cfg));
+  cfg->ndots = 1; cfg->timeout_s = 2; cfg->attempts = 2; cfg->port = 53;
+  int pos = 0;
+  while (pos < len) {
+    int ls = pos;
+    while (pos < len && buf[pos] != '\n') pos++;
+    int le = pos;
+    if (pos < len && buf[pos] == '\n') pos++;
+    if (le - ls > 4096) return -1;
+    int p = ls;
+    while (p < le && __cx_dns_isspace((unsigned char)buf[p])) p++;
+    if (p >= le || buf[p] == '#' || buf[p] == ';') continue;
+    int ks = p;
+    while (p < le && !__cx_dns_isspace((unsigned char)buf[p]) && buf[p] != '#' && buf[p] != ';') p++;
+    int klen = p - ks;
+    if (klen == 10 && memcmp(buf + ks, "nameserver", 10) == 0) {
+      while (p < le && __cx_dns_isspace((unsigned char)buf[p])) p++;
+      int vs = p;
+      while (p < le && !__cx_dns_isspace((unsigned char)buf[p]) && buf[p] != '#' && buf[p] != ';') p++;
+      int vlen = p - vs;
+      if (vlen <= 0 || vlen >= 127) continue;
+      if (cfg->n_ns >= 3) continue;
+      char addr[128];
+      memcpy(addr, buf + vs, (size_t)vlen);
+      addr[vlen] = 0;
+      int af = 0; unsigned int sc = 0; unsigned char ip[16];
+      if (__cx_dns_parse_numeric(addr, &af, &sc, ip)) {
+        cfg->ns_fam[cfg->n_ns] = af;
+        memcpy(cfg->ns_ip[cfg->n_ns], ip, 16);
+        cfg->n_ns++;
+      }
+    } else if ((klen == 6 && memcmp(buf + ks, "search", 6) == 0) ||
+               (klen == 6 && memcmp(buf + ks, "domain", 6) == 0)) {
+      int is_dom = (buf[ks] == 'd');
+      cfg->n_search = 0;
+      while (p < le) {
+        while (p < le && __cx_dns_isspace((unsigned char)buf[p])) p++;
+        if (p >= le || buf[p] == '#' || buf[p] == ';') break;
+        int vs = p;
+        while (p < le && !__cx_dns_isspace((unsigned char)buf[p]) && buf[p] != '#' && buf[p] != ';') p++;
+        int vlen = p - vs;
+        if (vlen <= 0 || vlen >= 254) continue;
+        if (cfg->n_search >= 6) return -1;
+        memcpy(cfg->search[cfg->n_search], buf + vs, (size_t)vlen);
+        cfg->search[cfg->n_search][vlen] = 0;
+        cfg->n_search++;
+        if (is_dom) break;
+      }
+    } else if (klen == 7 && memcmp(buf + ks, "options", 7) == 0) {
+      while (p < le) {
+        while (p < le && __cx_dns_isspace((unsigned char)buf[p])) p++;
+        if (p >= le || buf[p] == '#' || buf[p] == ';') break;
+        int vs = p;
+        while (p < le && !__cx_dns_isspace((unsigned char)buf[p]) && buf[p] != '#' && buf[p] != ';') p++;
+        int vlen = p - vs;
+        if (vlen > 6 && memcmp(buf + vs, "ndots:", 6) == 0 && vlen < 20) {
+          char tmp[16]; memcpy(tmp, buf + vs + 6, (size_t)(vlen - 6)); tmp[vlen - 6] = 0;
+          int v = 0;
+          if (__cx_dns_parse_uint(tmp, &v)) cfg->ndots = v > 15 ? 15 : v;
+        } else if (vlen > 8 && memcmp(buf + vs, "timeout:", 8) == 0 && vlen < 24) {
+          char tmp[16]; memcpy(tmp, buf + vs + 8, (size_t)(vlen - 8)); tmp[vlen - 8] = 0;
+          int v = 0;
+          if (__cx_dns_parse_uint(tmp, &v)) cfg->timeout_s = v < 1 ? 1 : (v > 5 ? 5 : v);
+        } else if (vlen > 9 && memcmp(buf + vs, "attempts:", 9) == 0 && vlen < 24) {
+          char tmp[16]; memcpy(tmp, buf + vs + 9, (size_t)(vlen - 9)); tmp[vlen - 9] = 0;
+          int v = 0;
+          if (__cx_dns_parse_uint(tmp, &v)) cfg->attempts = v < 1 ? 1 : (v > 3 ? 3 : v);
+        }
+      }
+    }
+  }
+  return 0;
+}
+static int __cx_dns_encode_qname(const char *name, unsigned char *out, int cap) {
+  int pos = 0, i = 0;
+  while (name[i]) {
+    int ls = i;
+    while (name[i] && name[i] != '.') i++;
+    int llen = i - ls;
+    if (llen <= 0 || llen > 63 || pos + 1 + llen + 1 > cap) return -1;
+    out[pos++] = (unsigned char)llen;
+    int k;
+    for (k = 0; k < llen; k++) out[pos++] = (unsigned char)name[ls + k];
+    if (name[i] == '.') i++;
+  }
+  if (pos + 1 > cap) return -1;
+  out[pos++] = 0;
+  return pos;
+}
+static int __cx_dns_decode_name(const unsigned char *pkt, int pkt_len, int off, int *next_off, char *out, int cap) {
+  int pos = off, out_len = 0, jumped = 0, jumps = 0;
+  int seen[16];
+  while (pos < pkt_len) {
+    unsigned char b = pkt[pos];
+    if (b == 0) {
+      if (!jumped && next_off) *next_off = pos + 1;
+      if (out_len >= cap) return -1;
+      out[out_len] = 0;
+      return out_len;
+    }
+    if ((b & 0xc0u) == 0xc0u) {
+      if (pos + 1 >= pkt_len) return -1;
+      int ptr = ((int)(b & 0x3fu) << 8) | (int)pkt[pos + 1];
+      if (ptr >= pkt_len || ptr >= pos) {
+        /* Allow forward/backward within packet, but check cycle */
+        if (ptr >= pkt_len) return -1;
+      }
+      int k;
+      for (k = 0; k < jumps; k++) if (seen[k] == ptr) return -1;
+      if (jumps >= 16) return -1;
+      seen[jumps++] = ptr;
+      if (!jumped) { if (next_off) *next_off = pos + 2; jumped = 1; }
+      pos = ptr;
+      continue;
+    }
+    if ((b & 0xc0u) != 0) return -1;
+    int llen = (int)b;
+    if (pos + 1 + llen > pkt_len) return -1;
+    if (out_len > 0) {
+      if (out_len + 1 >= cap) return -1;
+      out[out_len++] = '.';
+    }
+    if (out_len + llen >= cap || out_len + llen > 253) return -1;
+    memcpy(out + out_len, pkt + pos + 1, (size_t)llen);
+    out_len += llen;
+    pos += 1 + llen;
+  }
+  return -1;
+}
+static int __cx_dns_build_query(unsigned short txid, const char *qname, int qtype, unsigned char *pkt, int cap) {
+  if (cap < 18) return -1;
+  memset(pkt, 0, 12);
+  pkt[0] = (unsigned char)(txid >> 8);
+  pkt[1] = (unsigned char)(txid & 255);
+  pkt[2] = 1; /* RD=1 */
+  pkt[5] = 1; /* QDCOUNT=1 */
+  int qn = __cx_dns_encode_qname(qname, pkt + 12, cap - 16);
+  if (qn < 0) return -1;
+  int p = 12 + qn;
+  pkt[p++] = (unsigned char)(qtype >> 8);
+  pkt[p++] = (unsigned char)(qtype & 255);
+  pkt[p++] = 0; pkt[p++] = 1; /* IN */
+  return p;
+}
+static int __cx_dns_make_sa(int af, const unsigned char *ip, int port, unsigned char *sa) {
+  memset(sa, 0, 28);
+  if (af == 4) {
+    sa[0] = 2; sa[1] = 0;
+    sa[2] = (unsigned char)((port >> 8) & 255);
+    sa[3] = (unsigned char)(port & 255);
+    memcpy(sa + 4, ip, 4);
+    return 16;
+  }
+  sa[0] = 10; sa[1] = 0;
+  sa[2] = (unsigned char)((port >> 8) & 255);
+  sa[3] = (unsigned char)(port & 255);
+  memcpy(sa + 8, ip, 16);
+  return 28;
+}
+/* Parse DNS reply. Returns:
+ * >0: added records, 0: NODATA, -1: ignore/mismatch, -2: NXDOMAIN,
+ * -3: SERVFAIL/REFUSED/temp, -4: TC truncated, -5: CNAME-only (target in cname_out) */
+static int __cx_dns_parse_reply(const unsigned char *pkt, int len, unsigned short txid, const char *qname, int qtype,
+                                unsigned char *recs, int *count, int max_recs, char *cname_out) {
+  if (len < 12) return -1;
+  unsigned short rid = (unsigned short)(((unsigned int)pkt[0] << 8) | (unsigned int)pkt[1]);
+  if (rid != txid) return -1;
+  if ((pkt[2] & 0x80u) == 0) return -1; /* QR must be 1 */
+  if ((pkt[2] & 0x78u) != 0) return -1; /* opcode must be 0 */
+  int tc = (pkt[2] & 0x02u) != 0;
+  int rcode = pkt[3] & 0x0fu;
+  int qd = ((int)pkt[4] << 8) | (int)pkt[5];
+  int an = ((int)pkt[6] << 8) | (int)pkt[7];
+  if (qd != 1) return -1;
+  int pos = 12;
+  char rqn[260];
+  if (__cx_dns_decode_name(pkt, len, pos, &pos, rqn, 260) < 0) return -1;
+  if (pos + 4 > len) return -1;
+  int rqt = ((int)pkt[pos] << 8) | (int)pkt[pos + 1];
+  int rqc = ((int)pkt[pos + 2] << 8) | (int)pkt[pos + 3];
+  pos += 4;
+  char want_q[260];
+  __cx_dns_strip_dot(qname, want_q, 260);
+  if (!__cx_dns_eq_ci(rqn, want_q) || rqt != qtype || rqc != 1) return -1;
+  if (tc) return -4;
+  if (rcode == 3) return -2; /* NXDOMAIN */
+  if (rcode == 2 || rcode == 5 || rcode == 4 || rcode == 1) return -3; /* SERVFAIL/REFUSED/etc */
+  if (rcode != 0) return -3;
+  /* Collect Answer RRs; resolve CNAME chain (up to 8 hops, supports out-of-order) */
+  int rr_start = pos;
+  char cur_owner[260];
+  memcpy(cur_owner, want_q, 260);
+  int hop;
+  for (hop = 0; hop < 8; hop++) {
+    int p = rr_start, i, advanced = 0;
+    for (i = 0; i < an; i++) {
+      char owner[260];
+      if (__cx_dns_decode_name(pkt, len, p, &p, owner, 260) < 0) return -3;
+      if (p + 10 > len) return -3;
+      int rt = ((int)pkt[p] << 8) | (int)pkt[p + 1];
+      int rc = ((int)pkt[p + 2] << 8) | (int)pkt[p + 3];
+      int rdl = ((int)pkt[p + 8] << 8) | (int)pkt[p + 9];
+      p += 10;
+      if (p + rdl > len) return -3;
+      if (rc == 1 && rt == 5 && __cx_dns_eq_ci(owner, cur_owner)) {
+        char tgt[260];
+        int tend = 0;
+        if (__cx_dns_decode_name(pkt, len, p, &tend, tgt, 260) < 0 || tend != p + rdl) return -3;
+        if (__cx_dns_eq_ci(tgt, cur_owner)) return -3; /* CNAME self-loop */
+        memcpy(cur_owner, tgt, 260);
+        advanced = 1;
+        break;
+      }
+      p += rdl;
+    }
+    if (!advanced) break;
+  }
+  int p = rr_start, i, added = 0;
+  for (i = 0; i < an; i++) {
+    char owner[260];
+    if (__cx_dns_decode_name(pkt, len, p, &p, owner, 260) < 0) return -3;
+    if (p + 10 > len) return -3;
+    int rt = ((int)pkt[p] << 8) | (int)pkt[p + 1];
+    int rc = ((int)pkt[p + 2] << 8) | (int)pkt[p + 3];
+    int rdl = ((int)pkt[p + 8] << 8) | (int)pkt[p + 9];
+    p += 10;
+    if (p + rdl > len) return -3;
+    if (rc == 1 && rt == qtype && __cx_dns_eq_ci(owner, cur_owner)) {
+      if (qtype == 1) {
+        if (rdl != 4) return -3;
+        unsigned char ip[16]; memset(ip, 0, 16); memcpy(ip, pkt + p, 4);
+        __cx_dns_add_rec(recs, count, max_recs, 4, 0, ip);
+        added++;
+      } else if (qtype == 28) {
+        if (rdl != 16) return -3;
+        __cx_dns_add_rec(recs, count, max_recs, 6, 0, pkt + p);
+        added++;
+      }
+    }
+    p += rdl;
+  }
+  if (added > 0) return added;
+  if (!__cx_dns_eq_ci(cur_owner, want_q) && cname_out) {
+    memcpy(cname_out, cur_owner, 260);
+    return -5;
+  }
+  return 0;
+}
+static int __cx_dns_tcp_query(const __CxDnsCfg *cfg, int ns_idx, unsigned short txid, const char *qname, int qtype,
+                              long long deadline_ms, unsigned char *recs, int *count, int max_recs, char *cname_out) {
+  unsigned char qpkt[512];
+  int qlen = __cx_dns_build_query(txid, qname, qtype, qpkt + 2, 500);
+  if (qlen < 0) return -3;
+  qpkt[0] = (unsigned char)(qlen >> 8);
+  qpkt[1] = (unsigned char)(qlen & 255);
+  int af = cfg->ns_fam[ns_idx];
+  int fd = socket(af == 4 ? 2 : 10, 1 | 2048, 6); /* SOCK_STREAM | SOCK_NONBLOCK */
+  if (fd < 0) return -3;
+  unsigned char sa[28];
+  int salen = __cx_dns_make_sa(af, cfg->ns_ip[ns_idx], cfg->port, sa);
+  int cr = connect(fd, (struct sockaddr *)sa, salen);
+  if (cr < 0) {
+    struct pollfd pfd; pfd.fd = fd; pfd.events = 4; pfd.revents = 0; /* POLLOUT */
+    for (;;) {
+      long long rem = deadline_ms - __cx_dns_now_ms();
+      if (rem <= 0) { close(fd); return -3; }
+      int pr = poll(&pfd, 1, (int)(rem > 60000 ? 60000 : rem));
+      if (pr < 0) continue;
+      if (pr == 0 || (pfd.revents & (8 | 16))) { close(fd); return -3; }
+      break;
+    }
+  }
+  int sent = 0, total_w = qlen + 2;
+  while (sent < total_w) {
+    long long rem = deadline_ms - __cx_dns_now_ms();
+    if (rem <= 0) { close(fd); return -3; }
+    struct pollfd pfd; pfd.fd = fd; pfd.events = 4; pfd.revents = 0;
+    int pr = poll(&pfd, 1, (int)(rem > 60000 ? 60000 : rem));
+    if (pr <= 0) { close(fd); return -3; }
+    long w = sendto(fd, qpkt + sent, (size_t)(total_w - sent), 0, 0, 0);
+    if (w <= 0) { close(fd); return -3; }
+    sent += (int)w;
+  }
+  unsigned char hdr[2];
+  int got = 0;
+  while (got < 2) {
+    long long rem = deadline_ms - __cx_dns_now_ms();
+    if (rem <= 0) { close(fd); return -3; }
+    struct pollfd pfd; pfd.fd = fd; pfd.events = 1; pfd.revents = 0;
+    int pr = poll(&pfd, 1, (int)(rem > 60000 ? 60000 : rem));
+    if (pr <= 0) { close(fd); return -3; }
+    long r = recvfrom(fd, hdr + got, (size_t)(2 - got), 0, 0, 0);
+    if (r <= 0) { close(fd); return -3; }
+    got += (int)r;
+  }
+  int rlen = ((int)hdr[0] << 8) | (int)hdr[1];
+  if (rlen < 12 || rlen > 65535) { close(fd); return -3; }
+  unsigned char *rbuf = (unsigned char *)malloc((size_t)rlen);
+  if (!rbuf) { close(fd); return -3; }
+  got = 0;
+  while (got < rlen) {
+    long long rem = deadline_ms - __cx_dns_now_ms();
+    if (rem <= 0) { free(rbuf); close(fd); return -3; }
+    struct pollfd pfd; pfd.fd = fd; pfd.events = 1; pfd.revents = 0;
+    int pr = poll(&pfd, 1, (int)(rem > 60000 ? 60000 : rem));
+    if (pr <= 0) { free(rbuf); close(fd); return -3; }
+    long r = recvfrom(fd, rbuf + got, (size_t)(rlen - got), 0, 0, 0);
+    if (r <= 0) { free(rbuf); close(fd); return -3; }
+    got += (int)r;
+  }
+  close(fd);
+  int res = __cx_dns_parse_reply(rbuf, rlen, txid, qname, qtype, recs, count, max_recs, cname_out);
+  free(rbuf);
+  return res;
+}
+/* Query one candidate against configured nameservers.
+ * Returns: >0 records added, -2 NXDOMAIN/NODATA, -3 temp/timeout */
+static int __cx_dns_query_name(const __CxDnsCfg *cfg, const char *name, int family, long long deadline_ms,
+                               unsigned char *recs, int *count, int max_recs) {
+  int want_v4 = (family == 0 || family == 4);
+  int want_v6 = (family == 0 || family == 6);
+  int n_ns = cfg->n_ns;
+  if (n_ns <= 0) return -3;
+  int round, ns;
+  int saw_nx = 0, saw_nodata = 0;
+  for (round = 0; round < cfg->attempts; round++) {
+    for (ns = 0; ns < n_ns; ns++) {
+      long long now = __cx_dns_now_ms();
+      long long rem_total = deadline_ms - now;
+      if (rem_total <= 0) return -3;
+      int rem_srv = n_ns - ns;
+      long long win = rem_total / rem_srv;
+      if (win > (long long)cfg->timeout_s * 1000LL) win = (long long)cfg->timeout_s * 1000LL;
+      if (win < 50) win = rem_total;
+      long long win_end = now + win;
+      int af = cfg->ns_fam[ns];
+      unsigned char sa[28];
+      int salen = __cx_dns_make_sa(af, cfg->ns_ip[ns], cfg->port, sa);
+      int fd4 = -1, fd6 = -1;
+      unsigned short id4 = 0, id6 = 0;
+      unsigned char q4[512], q6[512];
+      int ql4 = 0, ql6 = 0;
+      int st4 = want_v4 ? 0 : 2; /* 0=pending, 1=done_ok, 2=done_empty, -2=nx, -3=err, -4=tc */
+      int st6 = want_v6 ? 0 : 2;
+      char cn4[260], cn6[260];
+      cn4[0] = 0; cn6[0] = 0;
+      if (want_v4) {
+        fd4 = socket(af == 4 ? 2 : 10, 2 | 2048, 17);
+        if (fd4 >= 0 && connect(fd4, (struct sockaddr *)sa, salen) == 0) {
+          id4 = __cx_dns_rand16();
+          ql4 = __cx_dns_build_query(id4, name, 1, q4, 512);
+          if (ql4 > 0) sendto(fd4, q4, (size_t)ql4, 0, 0, 0);
+          else st4 = -3;
+        } else st4 = -3;
+      }
+      if (want_v6) {
+        fd6 = socket(af == 4 ? 2 : 10, 2 | 2048, 17);
+        if (fd6 >= 0 && connect(fd6, (struct sockaddr *)sa, salen) == 0) {
+          id6 = __cx_dns_rand16();
+          if (id6 == id4) id6 ^= 1;
+          ql6 = __cx_dns_build_query(id6, name, 28, q6, 512);
+          if (ql6 > 0) sendto(fd6, q6, (size_t)ql6, 0, 0, 0);
+          else st6 = -3;
+        } else st6 = -3;
+      }
+      unsigned char recs4[32 * 24], recs6[32 * 24];
+      int c4 = 0, c6 = 0;
+      long long grace_end = 0;
+      while (st4 == 0 || st6 == 0) {
+        now = __cx_dns_now_ms();
+        long long stop_at = win_end;
+        if (grace_end > 0 && grace_end < stop_at) stop_at = grace_end;
+        if (deadline_ms < stop_at) stop_at = deadline_ms;
+        long long rem = stop_at - now;
+        if (rem <= 0) break;
+        struct pollfd pfds[2];
+        int nf = 0, idx4 = -1, idx6 = -1;
+        if (st4 == 0 && fd4 >= 0) { idx4 = nf; pfds[nf].fd = fd4; pfds[nf].events = 1; pfds[nf].revents = 0; nf++; }
+        if (st6 == 0 && fd6 >= 0) { idx6 = nf; pfds[nf].fd = fd6; pfds[nf].events = 1; pfds[nf].revents = 0; nf++; }
+        if (nf == 0) break;
+        int pr = poll(pfds, (unsigned int)nf, (int)(rem > 60000 ? 60000 : rem));
+        if (pr < 0) continue;
+        if (pr == 0) break;
+        unsigned char rbuf[1500];
+        if (idx4 >= 0 && (pfds[idx4].revents & 1)) {
+          long r = recvfrom(fd4, rbuf, sizeof(rbuf), 0, 0, 0);
+          if (r > 0) {
+            int pr4 = __cx_dns_parse_reply(rbuf, (int)r, id4, name, 1, recs4, &c4, 32, cn4);
+            if (pr4 != -1) {
+              st4 = pr4 > 0 ? 1 : (pr4 == 0 ? 2 : pr4);
+              if (st4 == 1 && st6 == 0 && grace_end == 0) grace_end = __cx_dns_now_ms() + 100;
+            }
+          } else st4 = -3;
+        }
+        if (idx4 >= 0 && (pfds[idx4].revents & (8 | 16))) st4 = -3;
+        if (idx6 >= 0 && (pfds[idx6].revents & 1)) {
+          long r = recvfrom(fd6, rbuf, sizeof(rbuf), 0, 0, 0);
+          if (r > 0) {
+            int pr6 = __cx_dns_parse_reply(rbuf, (int)r, id6, name, 28, recs6, &c6, 32, cn6);
+            if (pr6 != -1) {
+              st6 = pr6 > 0 ? 1 : (pr6 == 0 ? 2 : pr6);
+              if (st6 == 1 && st4 == 0 && grace_end == 0) grace_end = __cx_dns_now_ms() + 100;
+            }
+          } else st6 = -3;
+        }
+        if (idx6 >= 0 && (pfds[idx6].revents & (8 | 16))) st6 = -3;
+      }
+      if (fd4 >= 0) close(fd4);
+      if (fd6 >= 0) close(fd6);
+      if (st4 == -4) {
+        int tr = __cx_dns_tcp_query(cfg, ns, __cx_dns_rand16(), name, 1, deadline_ms, recs4, &c4, 32, cn4);
+        st4 = tr > 0 ? 1 : (tr == 0 ? 2 : tr);
+      }
+      if (st6 == -4) {
+        int tr = __cx_dns_tcp_query(cfg, ns, __cx_dns_rand16(), name, 28, deadline_ms, recs6, &c6, 32, cn6);
+        st6 = tr > 0 ? 1 : (tr == 0 ? 2 : tr);
+      }
+      if (c4 > 0 || c6 > 0) {
+        int i;
+        for (i = 0; i < c4; i++) __cx_dns_add_rec(recs, count, max_recs, 4, 0, recs4 + i * 24 + 8);
+        for (i = 0; i < c6; i++) __cx_dns_add_rec(recs, count, max_recs, 6, 0, recs6 + i * 24 + 8);
+        return *count;
+      }
+      if ((want_v4 && st4 == -2) || (want_v6 && st6 == -2)) saw_nx = 1;
+      if ((!want_v4 || st4 == 2 || st4 == -2) && (!want_v6 || st6 == 2 || st6 == -2)) {
+        saw_nodata = 1;
+        return -2;
+      }
+    }
+  }
+  if (saw_nx || saw_nodata) return -2;
+  return -3;
+}
+static int __cx_resolve_v1_impl(const char *host, int family, unsigned char *records, int capacity, long long deadline_ms,
+                                const char *hosts_override, int hosts_len, const char *resolv_override, int resolv_len, int port_override) {
+  if (!records || capacity <= 0) return -22;
+  if (family != 0 && family != 4 && family != 6) return -22;
+  if (!host || !host[0]) return -2;
+  int max_recs = capacity < 32 ? capacity : 32;
+  unsigned char out[32 * 24];
+  int count = 0;
+  /* 1. Numeric IPv4/IPv6 */
+  int naf = 0; unsigned int nsc = 0; unsigned char nip[16];
+  if (__cx_dns_parse_numeric(host, &naf, &nsc, nip)) {
+    if (family != 0 && family != naf) return -2;
+    __cx_dns_add_rec(out, &count, max_recs, naf, nsc, nip);
+    memcpy(records, out, (size_t)count * 24);
+    return count;
+  }
+  /* 2. localhost / localhost. */
+  char stripped[260];
+  __cx_dns_strip_dot(host, stripped, 260);
+  if (__cx_dns_eq_ci(stripped, "localhost")) {
+    unsigned char ip4[16], ip6[16];
+    memset(ip4, 0, 16); ip4[0] = 127; ip4[3] = 1;
+    memset(ip6, 0, 16); ip6[15] = 1;
+    if (family == 0 || family == 4) __cx_dns_add_rec(out, &count, max_recs, 4, 0, ip4);
+    if (family == 0 || family == 6) __cx_dns_add_rec(out, &count, max_recs, 6, 0, ip6);
+    memcpy(records, out, (size_t)count * 24);
+    return count;
+  }
+  /* 3. Validate hostname */
+  int dots = 0, trailing = 0;
+  if (!__cx_dns_valid_name(host, &dots, &trailing)) return -2;
+  /* 4. Load /etc/hosts and /etc/resolv.conf */
+  char *hbuf = 0; int hlen = 0;
+  if (hosts_override) { hbuf = (char *)hosts_override; hlen = hosts_len; }
+  else {
+    hbuf = (char *)malloc(65536);
+    if (hbuf) {
+      if (__cx_dns_read_file("/etc/hosts", hbuf, 65536, &hlen) != 0) hlen = 0;
+    }
+  }
+  __CxDnsCfg cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.ndots = 1; cfg.timeout_s = 2; cfg.attempts = 2; cfg.port = port_override > 0 ? port_override : 53;
+  int cfg_ok = 0;
+  if (resolv_override) {
+    cfg_ok = (__cx_dns_parse_resolv(resolv_override, resolv_len, &cfg) == 0);
+    if (port_override > 0) cfg.port = port_override;
+  } else {
+    char *rbuf = (char *)malloc(65536);
+    int rlen = 0;
+    if (rbuf) {
+      if (__cx_dns_read_file("/etc/resolv.conf", rbuf, 65536, &rlen) == 0)
+        cfg_ok = (__cx_dns_parse_resolv(rbuf, rlen, &cfg) == 0);
+      free(rbuf);
+    }
+  }
+  /* 5. Build candidate list */
+  char cands[8][260];
+  int ncands = 0;
+  if (trailing || dots >= cfg.ndots) {
+    memcpy(cands[ncands++], stripped, 260);
+  }
+  if (!trailing) {
+    int s;
+    for (s = 0; s < cfg.n_search && ncands < 7; s++) {
+      int hl = (int)strlen(stripped), sl = (int)strlen(cfg.search[s]);
+      if (hl + 1 + sl >= 254) continue;
+      memcpy(cands[ncands], stripped, (size_t)hl);
+      cands[ncands][hl] = '.';
+      memcpy(cands[ncands] + hl + 1, cfg.search[s], (size_t)sl + 1);
+      ncands++;
+    }
+    if (dots < cfg.ndots && ncands < 8) memcpy(cands[ncands++], stripped, 260);
+  }
+  long long dl = deadline_ms > 0 ? deadline_ms : (__cx_dns_now_ms() + 5000LL);
+  int ci, last_err = -2;
+  for (ci = 0; ci < ncands; ci++) {
+    if (hbuf && hlen > 0) {
+      int hm = __cx_dns_lookup_hosts_buf(hbuf, hlen, cands[ci], family, out, &count, max_recs);
+      if (count > 0) {
+        if (!hosts_override && hbuf) free(hbuf);
+        memcpy(records, out, (size_t)count * 24);
+        return count;
+      }
+      if (hm) { last_err = -2; continue; }
+    }
+    if (!cfg_ok || cfg.n_ns <= 0) { last_err = -3; break; }
+    int qr = __cx_dns_query_name(&cfg, cands[ci], family, dl, out, &count, max_recs);
+    if (qr > 0) {
+      if (!hosts_override && hbuf) free(hbuf);
+      memcpy(records, out, (size_t)count * 24);
+      return count;
+    }
+    last_err = qr;
+    if (qr == -3) break;
+  }
+  if (!hosts_override && hbuf) free(hbuf);
+  return last_err;
+}
+static int __cx_resolve_v1(const char *host, int family, unsigned char *records, int capacity, long long deadline_ms) {
+  return __cx_resolve_v1_impl(host, family, records, capacity, deadline_ms, 0, 0, 0, 0, 0);
+}
+@fragment	cx_shared_linux_gai
+static void freeaddrinfo(struct addrinfo *ai) {
+  while (ai) {
+    struct addrinfo *next = ai->ai_next;
+    free(ai);
+    ai = next;
+  }
+}
+static int getaddrinfo(const char *node, const char *serv, const struct addrinfo *hints, struct addrinfo **res) {
+  if (!res) return -1;
+  *res = 0;
+  if (!node && !serv) return -2;
+  int hfam = hints ? hints->ai_family : 0;
+  int htype = hints ? hints->ai_socktype : 0;
+  int hproto = hints ? hints->ai_protocol : 0;
+  int hflags = hints ? hints->ai_flags : 0;
+  if (hfam != 0 && hfam != 2 && hfam != 10) return -6; /* EAI_FAMILY */
+  if (htype != 0 && htype != 1 && htype != 2) return -7; /* EAI_SOCKTYPE */
+  if (hproto != 0 && hproto != 6 && hproto != 17) return -7;
+  if (htype == 1 && hproto == 17) return -7;
+  if (htype == 2 && hproto == 6) return -7;
+  if (hflags & ~(1 | 2 | 4 | 8 | 16 | 32 | 1024)) return -1; /* EAI_BADFLAGS */
+  int port = 0;
+  if (serv) {
+    if (!*serv) return -8; /* EAI_SERVICE */
+    const char *sp = serv;
+    while (*sp) {
+      if (*sp < '0' || *sp > '9') return -8;
+      port = port * 10 + (*sp - '0');
+      if (port > 65535) return -8;
+      sp++;
+    }
+  }
+  int fam = hfam == 2 ? 4 : (hfam == 10 ? 6 : 0);
+  unsigned char recs[32 * 24];
+  int n = 0;
+  if (!node || !node[0]) {
+    unsigned char z[16]; memset(z, 0, 16);
+    if (!(hflags & 1)) { /* loopback */
+      if (fam == 0 || fam == 4) { z[0] = 127; z[3] = 1; __cx_dns_add_rec(recs, &n, 32, 4, 0, z); }
+      if (fam == 0 || fam == 6) { memset(z, 0, 16); z[15] = 1; __cx_dns_add_rec(recs, &n, 32, 6, 0, z); }
+    } else { /* AI_PASSIVE wildcard */
+      if (fam == 0 || fam == 4) __cx_dns_add_rec(recs, &n, 32, 4, 0, z);
+      if (fam == 0 || fam == 6) __cx_dns_add_rec(recs, &n, 32, 6, 0, z);
+    }
+  } else if (hflags & 4) { /* AI_NUMERICHOST */
+    int naf = 0; unsigned int nsc = 0; unsigned char nip[16];
+    if (!__cx_dns_parse_numeric(node, &naf, &nsc, nip)) return -2;
+    if (fam != 0 && fam != naf) return -2;
+    __cx_dns_add_rec(recs, &n, 32, naf, nsc, nip);
+  } else {
+    n = __cx_resolve_v1(node, fam, recs, 32, 0);
+    if (n <= 0) return n == -3 ? -3 : -2;
+  }
+  int socktype = htype ? htype : (hproto == 17 ? 2 : 1);
+  int proto = hproto ? hproto : (socktype == 2 ? 17 : 6);
+  struct addrinfo *head = 0, *tail = 0;
+  int i;
+  for (i = 0; i < n; i++) {
+    unsigned char *r = recs + i * 24;
+    int af = r[0] == 6 ? 10 : 2;
+    int salen = af == 10 ? 28 : 16;
+    struct addrinfo *ai = (struct addrinfo *)calloc(1, sizeof(struct addrinfo) + (size_t)salen);
+    if (!ai) { freeaddrinfo(head); return -10; }
+    unsigned char *sa = (unsigned char *)ai + sizeof(struct addrinfo);
+    sa[0] = (unsigned char)af; sa[1] = 0;
+    sa[2] = (unsigned char)((port >> 8) & 255);
+    sa[3] = (unsigned char)(port & 255);
+    if (af == 2) {
+      memcpy(sa + 4, r + 8, 4);
+    } else {
+      memcpy(sa + 8, r + 8, 16);
+      memcpy(sa + 24, r + 4, 4); /* scope_id little-endian */
+    }
+    ai->ai_family = af;
+    ai->ai_socktype = socktype;
+    ai->ai_protocol = proto;
+    ai->ai_addrlen = (unsigned int)salen;
+    ai->ai_addr = (struct sockaddr *)sa;
+    ai->ai_next = 0;
+    if (!head) head = ai; else tail->ai_next = ai;
+    tail = ai;
+  }
+  *res = head;
+  return 0;
+}
