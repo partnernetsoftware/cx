@@ -31,8 +31,9 @@ int cx_sys_lnx_x64_no(int i);
 int cx_sys_osx_a64_count(void);
 const char *cx_sys_osx_a64_name(int i);
 int cx_sys_osx_a64_no(int i);
-uint32_t cx_pe64_layout(size_t text, size_t data);
+uint32_t cx_pe64_layout(size_t text, size_t rdata, size_t data);
 int cx_pe64_reloc(uint32_t slot);
+uint32_t cx_pe64_data_rva(void);
 uint32_t cx_pe64_bss_rva(void);
 void cx_pe64_set_imports(int nk32, const char **k32, int ncrt, const char **crt);
 const char *cx_pe64_time_import(int index, const char **entry, int *kernel);
@@ -338,6 +339,7 @@ typedef struct {
 typedef struct {
     Cg cg;
     X64LiteralPool literals;
+    unsigned char ro_ro[MAX_RODATA];
 } X64CgStorage;
 
 static int g_cnt_on = 0;
@@ -526,12 +528,18 @@ static void e64(Cg *g, uint64_t v) {
     e32(g, (uint32_t)(v & 0xffffffffu));
     e32(g, (uint32_t)((v >> 32) & 0xffffffffu));
 }
+static void x64_mark_ro(Cg *g, int off, int n, int val) {
+    if (off < 0) { n += off; off = 0; }
+    if (off + n > MAX_RODATA) n = MAX_RODATA - off;
+    if (n > 0) memset(((X64CgStorage *)g)->ro_ro + off, val ? 1 : 0, (size_t)n);
+}
 static int add_rodata(Cg *g, const char *s, int n) {
     if (g->rolen + n + 1 > MAX_RODATA) { g->err = 1; return 0; }
     int off = g->rolen;
     if (n > 0) memcpy(g->rodata + g->rolen, s, (size_t)n);
     g->rolen += n;
     g->rodata[g->rolen++] = 0;
+    x64_mark_ro(g, off, n + 1, 1);
     return off;
 }
 
@@ -539,8 +547,10 @@ static int add_rodata(Cg *g, const char *s, int n) {
  * A speculative rollback invalidates the index before the byte range can be reused. */
 static void x64_truncate_rodata(Cg *g, int size) {
     X64LiteralPool *pool = &((X64CgStorage *)g)->literals;
-    if (size < g->rolen && !++pool->epoch)
-        memset(pool->entries, 0, sizeof pool->entries);
+    if (size < g->rolen) {
+        x64_mark_ro(g, size, g->rolen - size, 0);
+        if (!++pool->epoch) memset(pool->entries, 0, sizeof pool->entries);
+    }
     g->rolen = size;
 }
 
@@ -4823,6 +4833,7 @@ static int x64_static_address(Cg *g, int *target) {
     if (n > cap) return cg_refuse(g, "static-local", "literal-capacity");
     g->rodata[str + n] = 0;
     g->rolen += n + 1;
+    x64_mark_ro(g, str, n + 1, 1);
     int64_t index = 0;
     if (eat_ch(g, '+') && (!parse_const_int(g, &index) || index < 0 || index > n + 1))
         return cg_refuse(g, "static-address", "literal offset");
@@ -14068,6 +14079,7 @@ static void parse_func(Cg *g) {
         g->globals[gidx_new].access_ty = x64_scalar_ty(gbt == 3 ? 0 : g_elem_sz, g_is_uns, gbt != 2 ? g_is_flt : 0, gptr);
         g->globals[gidx_new].dim2 = dim2;
         g->globals[gidx_new].dim3 = dim3;
+        g->globals[gidx_new].generic_qual = generic_qual;
         g->globals[gidx_new].value_is_f64 = gptr ? 0 : scalar_fp;
         g->globals[gidx_new].f32_decl = scalar_fp == 2;
         g->globals[gidx_new].object_align = object_align;
@@ -15021,21 +15033,73 @@ static int x64_va_order(const void *a, const void *b) {
     return x->slot_rva - y->slot_rva;
 }
 
-static int x64_write_va64(Cg *g, X64Va64 *book, int count, int data_rva, uint64_t image_base) {
+static int x64_write_va64(Cg *g, X64Va64 *book, int count, int data_rva, uint64_t image_base,
+                          unsigned char *data_buf, int data_len) {
     if (count > 1) qsort(book, count, sizeof(X64Va64), x64_va_order);
     for (int i = 0; i < count; i++) {
         int slot = book[i].slot_rva;
         int off = slot - data_rva;
-        if (off < 0 || off > g->rolen - 8) return cg_refuse(g, "static-address", "slot");
+        if (off < 0 || off > data_len - 8) return cg_refuse(g, "static-address", "slot");
         if (i && slot < book[i-1].slot_rva + 8) {
             /* A deferred fn_init also has a fixup to pull in its import thunk. */
             if (slot == book[i-1].slot_rva && book[i].target_rva == book[i-1].target_rva) continue;
             return cg_refuse(g, "static-address", "overlapping slots");
         }
         uint64_t target = image_base + book[i].target_rva;
-        memcpy(g->rodata + off, &target, 8);
+        memcpy(data_buf + off, &target, 8);
         if (image_base == 0x140000000ULL && !cx_pe64_reloc(slot)) return 0;
     }
+    return 1;
+}
+
+static int x64_pe_partition(Cg *g, unsigned char **out_rd, size_t *out_rd_len,
+                            unsigned char **out_da, size_t *out_da_len,
+                            uint32_t **out_map, uint32_t *out_idata) {
+    unsigned char *bm = ((X64CgStorage *)g)->ro_ro;
+    for (int i = 0; i < g->nglobals; i++) {
+        GlobalInfo *v = &g->globals[i];
+        if (v->data_off >= 0 && v->data_off < g->rolen) {
+            int sz = v->byte_size > 0 ? v->byte_size : x64_object_width(g, v->access_ty);
+            if (sz < 8) sz = 8;
+            int ro = !v->fn_init[0] && (v->generic_qual & 1u) && cx_ty_ptr(v->access_ty) == 0;
+            int lo = v->data_off, hi = lo + sz;
+            for (int k = 0; k < g->nfixups && ro; k++) {
+                int p = -1 - g->fixups[k].patch_pos;
+                if (p >= lo && p < hi) ro = 0;
+            }
+            for (int k = 0; k < g->nstrfix && ro; k++) {
+                int p = -1 - g->strfix[k].patch_pos;
+                if (p >= lo && p < hi) ro = 0;
+            }
+            x64_mark_ro(g, lo, sz, ro);
+        }
+    }
+    for (int i = 0; i < g->nfixups; i++)
+        if (g->fixups[i].patch_pos < 0) x64_mark_ro(g, -1 - g->fixups[i].patch_pos, 8, 0);
+    for (int i = 0; i < g->nstrfix; i++)
+        if (g->strfix[i].patch_pos < 0) x64_mark_ro(g, -1 - g->strfix[i].patch_pos, 8, 0);
+    unsigned char *rd = (unsigned char *)calloc((size_t)g->rolen + 64, 1);
+    unsigned char *da = (unsigned char *)calloc((size_t)g->rolen + 64, 1);
+    uint32_t *mp = (uint32_t *)calloc((size_t)g->rolen + 1, sizeof(uint32_t));
+    if (!rd || !da || !mp) { free(rd); free(da); free(mp); return 0; }
+    size_t rlen = 0, dlen = 0;
+    for (int pos = 0; pos < g->rolen; ) {
+        int ro = bm[pos], end = pos + 1;
+        while (end < g->rolen && bm[end] == ro) end++;
+        unsigned char *dst = ro ? rd : da;
+        size_t *lp = ro ? &rlen : &dlen;
+        uint32_t base = ro ? 16u : 0u, tag = ro ? 0x80000000u : 0u;
+        while (((base + (uint32_t)*lp) & 15u) != ((uint32_t)pos & 15u)) dst[(*lp)++] = 0;
+        for (int k = pos; k < end; k++) { mp[k] = tag | (base + (uint32_t)*lp); dst[(*lp)++] = g->rodata[k]; }
+        pos = end;
+    }
+    *out_idata = cx_pe64_layout(g->len, rlen, dlen);
+    uint32_t rd_rva = 4096u + (((uint32_t)g->len + 4095u) & ~4095u);
+    uint32_t da_rva = cx_pe64_data_rva();
+    for (int k = 0; k < g->rolen; k++)
+        mp[k] = (mp[k] & 0x80000000u) ? (rd_rva + (mp[k] & 0x7fffffffu)) : (da_rva + mp[k]);
+    mp[g->rolen] = da_rva + (uint32_t)dlen;
+    *out_rd = rd; *out_rd_len = rlen; *out_da = da; *out_da_len = dlen; *out_map = mp;
     return 1;
 }
 
@@ -16058,6 +16122,11 @@ int cx_compile_x86_64(const char *src, unsigned char *out_code, size_t cap,
     }
     const char *imports = 0;
     /* Windows x86_64 (os_kind == 2): emit on-demand SysV->Win64 IAT thunks */
+    unsigned char *pe_rdata_buf = 0;
+    unsigned char *pe_data_buf = 0;
+    uint32_t *pe_ro_map = 0;
+    size_t pe_rdata_len = 0, pe_data_len = 0;
+    uint32_t pe_rdata_rva = 0, pe_data_rva = 0;
     if (g->os_kind == 2) {
         /* GetProcAddress returns a native entry, not a CX callback. Bridge
          * up to three integer/pointer slots; keep ordinary indirect calls CX. */
@@ -16354,9 +16423,14 @@ int cx_compile_x86_64(const char *src, unsigned char *out_code, size_t cap,
             }
         }
         cx_pe64_set_imports(nk32, used_k32, ncrt, used_crt);
-        /* PE aligns data in memory independently of the file padding. */
+        /* PE aligns .rdata and .data in memory independently of file padding. */
         if (g->err || (uint32_t)g->bss_len > 0x02000000u) { free(g); return -1; }
-        uint32_t win_idata_rva = cx_pe64_layout(g->len, g->rolen);
+        uint32_t win_idata_rva = 0;
+        if (!x64_pe_partition(g, &pe_rdata_buf, &pe_rdata_len, &pe_data_buf, &pe_data_len, &pe_ro_map, &win_idata_rva)) {
+            free(g); return -1;
+        }
+        pe_rdata_rva = 4096u + (((uint32_t)g->len + 4095u) & ~4095u);
+        pe_data_rva = cx_pe64_data_rva();
         if (n_wt > 0) {
             int crt_base_slot = (nk32 > 0) ? (nk32 + 1) : 0;
             for (i = 0; i < n_wt; i++) {
@@ -16395,13 +16469,15 @@ int cx_compile_x86_64(const char *src, unsigned char *out_code, size_t cap,
         if (x64_function_offset(g, name) < 0 &&
             !builtin_abi_imported(imports, name)) implicit |= builtin_abi_undeclared(name);
     }
-    if (check_only || implicit) { *out_len = 0; free(g); return -implicit; }
+    if (check_only || implicit) {
+        *out_len = 0; free(pe_rdata_buf); free(pe_data_buf); free(pe_ro_map); free(g); return -implicit;
+    }
     if (g->os_kind != 2) x64_align_data_base(g);
     patch32(g, main_call_pos, main_off - (main_call_pos + 4));
 
     uint64_t image_base = os_kind == 2 ? 0x140000000ULL : os_kind == 1 ? 0x100000000ULL : 0x400000ULL;
     int text_rva = os_kind ? 4096 : 0x78;
-    int data_rva = text_rva + (os_kind == 2 ? ((g->len + 4095) & ~4095) : g->len);
+    int data_rva = os_kind == 2 ? (int)pe_data_rva : (text_rva + g->len);
     uint32_t bss_rva;
     if (os_kind == 2) bss_rva = cx_pe64_bss_rva();
     else {
@@ -16442,7 +16518,8 @@ int cx_compile_x86_64(const char *src, unsigned char *out_code, size_t cap,
         if (g->fixups[i].patch_pos >= 0) {
             patch32(g, g->fixups[i].patch_pos, found - (g->fixups[i].patch_pos + 4));
         } else {
-            book[nva].slot_rva = data_rva - 1 - g->fixups[i].patch_pos;
+            int slot_off = -1 - g->fixups[i].patch_pos;
+            book[nva].slot_rva = os_kind == 2 ? (int)pe_ro_map[slot_off] : (data_rva + slot_off);
             book[nva++].target_rva = text_rva + found;
         }
     }
@@ -16453,7 +16530,7 @@ int cx_compile_x86_64(const char *src, unsigned char *out_code, size_t cap,
         if (!v->fn_init[0]) continue;
         int found = x64_function_offset(g, v->fn_init);
         if (found < 0) goto va_done;
-        book[nva].slot_rva = data_rva + v->data_off;
+        book[nva].slot_rva = os_kind == 2 ? (int)pe_ro_map[v->data_off] : (data_rva + v->data_off);
         book[nva++].target_rva = text_rva + found;
     }
     for (i = 0; i < g->nstrfix; i++) {
@@ -16473,27 +16550,43 @@ int cx_compile_x86_64(const char *src, unsigned char *out_code, size_t cap,
             cg_refuse(g, "static-address", "target");
             goto va_done;
         }
-        uint32_t target = off >= 0 ? (uint32_t)(data_rva + off) : bss_rva + (uint32_t)(-1 - off);
+        uint32_t target = off >= 0
+            ? (os_kind == 2 ? pe_ro_map[off] : (uint32_t)(data_rva + off))
+            : (bss_rva + (uint32_t)(-1 - off));
         if (g->strfix[i].patch_pos >= 0) {
             int next_rip = text_rva + g->strfix[i].patch_pos + 4;
             patch32(g, g->strfix[i].patch_pos, (int32_t)(target - next_rip));
         } else {
-            book[nva].slot_rva = data_rva - 1 - g->strfix[i].patch_pos;
+            int slot_off = -1 - g->strfix[i].patch_pos;
+            book[nva].slot_rva = os_kind == 2 ? (int)pe_ro_map[slot_off] : (data_rva + slot_off);
             book[nva++].target_rva = target;
         }
     }
 
-    if (!x64_write_va64(g, book, nva, data_rva, image_base)) goto va_done;
-    int raw_text = g->len;
-    if (os_kind == 2 && g->rolen) raw_text = (raw_text + 511) & ~511;
-    size_t need = (size_t)raw_text + (size_t)g->rolen;
+    if (!x64_write_va64(g, book, nva, data_rva, image_base,
+                        os_kind == 2 ? pe_data_buf : g->rodata,
+                        os_kind == 2 ? (int)pe_data_len : g->rolen)) goto va_done;
+    size_t text_raw = (os_kind == 2 && (pe_rdata_len || pe_data_len)) ? (((size_t)g->len + 511u) & ~511u) : (size_t)g->len;
+    size_t rdata_pad = (os_kind == 2 && pe_rdata_len && pe_data_len) ? ((pe_rdata_len + 511u) & ~511u) : pe_rdata_len;
+    size_t need = os_kind == 2 ? (text_raw + rdata_pad + pe_data_len) : ((size_t)g->len + (size_t)g->rolen);
     *out_len = need;
     if (need > cap) { result = -2; goto va_done; }
     memcpy(out_code, g->code, (size_t)g->len);
-    if (raw_text > g->len) memset(out_code + g->len, 0, raw_text - g->len);
-    if (g->rolen > 0) memcpy(out_code + raw_text, g->rodata, (size_t)g->rolen);
+    if (os_kind == 2) {
+        if (text_raw > (size_t)g->len) memset(out_code + g->len, 0, text_raw - (size_t)g->len);
+        if (pe_rdata_len) {
+            memcpy(out_code + text_raw, pe_rdata_buf, pe_rdata_len);
+            if (rdata_pad > pe_rdata_len) memset(out_code + text_raw + pe_rdata_len, 0, rdata_pad - pe_rdata_len);
+        }
+        if (pe_data_len) memcpy(out_code + text_raw + rdata_pad, pe_data_buf, pe_data_len);
+    } else {
+        if (g->rolen > 0) memcpy(out_code + g->len, g->rodata, (size_t)g->rolen);
+    }
     result = 0;
 va_done:
+    free(pe_rdata_buf);
+    free(pe_data_buf);
+    free(pe_ro_map);
     free(book);
     free(g);
     return result;
