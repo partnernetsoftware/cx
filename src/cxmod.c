@@ -397,7 +397,7 @@ int cxm_goodname(char *w, int n) {
     }
     return st == 0;
 }
-#if defined(_WIN32)
+#if defined(_WIN32) && !defined(__MINGW32__)
 int *_ux_errno(void);
 #define CXM_STAT_ERRNO (*_ux_errno())
 #else

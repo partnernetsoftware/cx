@@ -53,9 +53,9 @@ int cli_pkg_main(int argc, char **argv);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_cli_host)
-/* CXIF v0 module cx_cli_host src-sha256 4d718514c04f4008 -- generated, do not edit */
-#ifndef CXIF_cx_cli_host_4d718514c04f4008
-#define CXIF_cx_cli_host_4d718514c04f4008
+/* CXIF v0 module cx_cli_host src-sha256 3f3c9bde11c6018f -- generated, do not edit */
+#ifndef CXIF_cx_cli_host_3f3c9bde11c6018f
+#define CXIF_cx_cli_host_3f3c9bde11c6018f
 const char *cli_host_path(const char *self, char *path, int cap);
 int cli_host_kind(const char *path);
 int cli_host_exec_wait(const char *path, char **args);
@@ -94,11 +94,11 @@ int cli_test(int argc, char **argv);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_fp_literal)
-/* CXIF v0 module cx_fp_literal src-sha256 2dc12ebb08e49c7a -- generated, do not edit */
-#ifndef CXIF_cx_fp_literal_2dc12ebb08e49c7a
-#define CXIF_cx_fp_literal_2dc12ebb08e49c7a
-long fp_decimal_literal_bits(const char *s, const char **end);
-long fp_decimal_x87(const char *s, const char **end, unsigned long *m);
+/* CXIF v0 module cx_fp_literal src-sha256 1da2dbfee2d80dcf -- generated, do not edit */
+#ifndef CXIF_cx_fp_literal_1da2dbfee2d80dcf
+#define CXIF_cx_fp_literal_1da2dbfee2d80dcf
+int64_t fp_decimal_literal_bits(const char *s, const char **end);
+int64_t fp_decimal_x87(const char *s, const char **end, uint64_t *m);
 int fp_radix_float(const char *p);
 int fp_hex_literal_bits(const char **cursor, unsigned long long out[2]);
 int fp_hex_literal_bits_ld64(const char **cursor, unsigned long long out[2]);
