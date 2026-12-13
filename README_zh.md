@@ -71,10 +71,16 @@ cx -E file.c                 # 只做预处理
 <a id="windows-signing"></a>
 ## Windows 签名
 
-所有者须为 `release-signing` 环境配置必需的审批人和自定义部署策略，
-只允许受保护的发布标签（`v*`），不允许分支。仓库规则集须保护这些标签。
-公司签名前检查环境策略和当前标签。签名后的同一份 APE 通过六个平台
-原生检查和 Defender 扫描前，发布保持草稿。资格检查不授权发布。
+在 `main` 上手动触发 `release-sign-publish.yml`，输入 `tag` 和 `candidate_run_id`。
+控制器按标签对应的提交和未签名文件摘要，核验标签上的 APE Matrix 构建、
+六份原生测试收据和发布门。后续草稿步骤失败不影响这些检查。发布标签仍由
+`release-tags` 规则集保护。
+
+`release-signing` 环境只允许 `main` 分支，不允许标签。代理使用专用应用
+`cx-release-signing` 和证书配置 `minicon-public` 自主签名，无需人工审批。
+同一份签名文件通过 Authenticode、Defender 和六端原生检查后，控制器自动新建
+或更新草稿，核验远端资产后公开发布，拒绝覆盖已公开版本。仅通过资格检查不会发布；
+`release_eligible` 不是发布开关。
 
 <a id="license"></a>
 ## 开源许可
