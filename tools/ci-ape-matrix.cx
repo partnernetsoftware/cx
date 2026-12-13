@@ -9,10 +9,15 @@ static int ends_with(const char *s, const char *sfx) {
     return sl >= xl && strcmp(s + sl - xl, sfx) == 0;
 }
 
-static int run_direct(char **av) {
+static int run_to(char **av, const char *path_out) {
     int pid = fork();
     if (pid < 0) return -1;
     if (pid == 0) {
+        if (path_out) {
+            int fd = open(path_out, 577, 0600);
+            if (fd < 0 || dup2(fd, 1) < 0) _exit(126);
+            close(fd);
+        }
         const char *prog = av[0];
         if (strchr(prog, '/')) { execve(prog, av, environ); _exit(127); }
         const char *path = getenv("PATH");
@@ -37,6 +42,8 @@ static int run_direct(char **av) {
     if (waitpid(pid, &st, 0) < 0) return -1;
     return (st & 0x7f) == 0 ? ((st >> 8) & 0xff) : 128 + (st & 0x7f);
 }
+
+static int run_direct(char **av) { return run_to(av, 0); }
 
 static int run_capture(char **av, char *out, int cap) {
     int pfd[2];
@@ -442,11 +449,13 @@ static int trust_court(const char *sha) {
     return bad;
 }
 
-static int draft_only(const char *tag) {
-    char buf[256];
-    char *av[]={"gh","release","view",(char *)tag,"--json","isDraft,assets","--jq",
-        ".isDraft and ([.assets[].name]|sort == [\"SHA256SUMS.txt\",\"cx.com\",\"cx.com.prov.tsv\"])",0};
-    return run_capture(av,buf,sizeof buf) || strcmp(buf,"true\n");
+static int draft_only(const char *tag, const char *source, int complete) {
+    char buf[256], expected[128];
+    snprintf(expected,sizeof expected,"%s\t%s\n",tag,source);
+    char *av[]={"gh","release","view",(char *)tag,"--json","isDraft,tagName,targetCommitish,assets","--jq",
+        complete ? "select(.isDraft and ([.assets[].name]|sort == [\"SHA256SUMS.txt\",\"cx.com\",\"cx.com.prov.tsv\"])) | [.tagName,.targetCommitish] | @tsv"
+                 : "select(.isDraft and (([.assets[].name] - [\"SHA256SUMS.txt\",\"cx.com\",\"cx.com.prov.tsv\"]) == [])) | [.tagName,.targetCommitish] | @tsv",0};
+    return run_capture(av,buf,sizeof buf) || strcmp(buf,expected);
 }
 
 static int signed_assets(char *ape, char *sums, char *prov) {
@@ -583,9 +592,10 @@ static int pinned_step(const char *line) {
 }
 
 static int release_actions(void) {
-    static const char *paths[]={".github/workflows/cx-ape-matrix.yml",".github/workflows/windows-signing.yml"};
+    static const char *paths[]={".github/workflows/cx-ape-matrix.yml",".github/workflows/windows-signing.yml",
+                                ".github/workflows/release-sign-publish.yml"};
     if (pinned_step("      - uses: actions/checkout@v4\n")) return 1;
-    for (int i=0;i<2;i++) {
+    for (int i=0;i<3;i++) {
         void *f=fopen(paths[i],"rb");
         if (!f) return 1;
         char line[4096];
@@ -600,7 +610,7 @@ static int release_actions(void) {
         }
         if (fclose(f) || !n) return 1;
     }
-    puts("RELEASE_ACTIONS PASS workflows=2 floating_ref=REFUSED");
+    puts("RELEASE_ACTIONS PASS workflows=3 floating_ref=REFUSED");
     return 0;
 }
 
@@ -637,12 +647,178 @@ static int cmd_check_wf_env(void) {
     return 0;
 }
 
+/* Run from the main controller, never from the downloaded candidate. */
+static int exact_file(const char *path, const char *expected) {
+    char bytes[1024];
+    void *f = fopen(path,"rb");
+    if (!f) return 0;
+    size_t n = fread(bytes,1,sizeof bytes,f);
+    int ok = !ferror(f) && n == strlen(expected) && !memcmp(bytes,expected,n);
+    fclose(f);
+    return ok;
+}
+
+static int tag_matches(const char *tag, const char *source, const char *oid) {
+    char ref[128], api[192], got[128];
+    snprintf(ref,sizeof ref,"refs/tags/%s^{commit}",tag);
+    snprintf(api,sizeof api,"repos/partnernetsoftware/cx/git/ref/tags/%s",tag);
+    char *local[]={"git","rev-parse",ref,0};
+    char *remote[]={"gh","api",api,"--jq",".object.sha",0};
+    if (run_capture(local,got,sizeof got) || strlen(got)!=41 || memcmp(got,source,40)) return 0;
+    snprintf(ref,sizeof ref,"refs/tags/%s",tag);
+    return !run_capture(local,got,sizeof got) && strlen(got)==41 && !memcmp(got,oid,40) &&
+           !run_capture(remote,got,sizeof got) && strlen(got)==41 && !memcmp(got,oid,40);
+}
+
+static int ensure_draft(const char *tag, const char *source, int create) {
+    char *list[]={"gh","api","repos/partnernetsoftware/cx/releases?per_page=100","--paginate",0};
+    char *query[]={"jq","-ser","--arg","tag",(char *)tag,"--arg","sha",(char *)source,
+        "[.[][] | select(.tag_name==$tag)] | if length<=1 and all(.draft==true and .target_commitish==$sha) "
+        "then length else error(\"public, ambiguous or mismatched release\") end","releases.json",0};
+    char n[8];
+    if (run_to(list,"releases.json") || run_capture(query,n,sizeof n)) return 1;
+    if (!strcmp(n,"1\n")) return draft_only(tag,source,0);
+    if (strcmp(n,"0\n")) return 1;
+    if (!create) return 0;
+    char notes[160];
+    snprintf(notes,sizeof notes,"release/notes-%s.md",tag);
+    char *new_draft[]={"gh","release","create",(char *)tag,"--draft","--verify-tag","--target",
+                       (char *)source,"--title",(char *)tag,"--notes-file",notes,0};
+    return run_direct(new_draft);
+}
+
+static int fetch_artifact(const char *name, const char *file) {
+    char meta[160], url[192], sha[65], inventory[256];
+    char *find[]={"jq","-er","--arg","name",(char *)name,
+        ".artifacts[] | select(.name==$name) | \"\\(.id) \\(.digest[7:])\"","artifacts.json",0};
+    if (run_capture(find,meta,sizeof meta)) return 1;
+    char *hash = strchr(meta,' ');
+    if (!hash || strlen(hash)!=66) return 1;
+    *hash++=0;
+    hash[64]=0;
+    snprintf(url,sizeof url,"repos/partnernetsoftware/cx/actions/artifacts/%s/zip",meta);
+    char *get[]={"gh","api",url,0};
+    char *ls[]={"unzip","-Z1","artifact.zip",0};
+    if (run_to(get,"artifact.zip") || sha256_file_hex("artifact.zip",sha) || strcmp(sha,hash) ||
+        run_capture(ls,inventory,sizeof inventory) || strlen(inventory)>=sizeof inventory-1) {
+        fprintf(stderr,"CANDIDATE REFUSE artifact=%s id=%s\n",name,meta);
+        return 1;
+    }
+    const char *files[3] = {"cx.com","SHA256SUMS.txt","cx.com.prov.tsv"};
+    if (file) files[0]=file;
+    int count=file ? 1 : 3;
+    for (int i=0;i<count;i++) {
+        char *entry=strtok(i ? 0 : inventory,"\n");
+        if (!entry) return 1;
+        int j=0;
+        while (j<count && (!files[j] || strcmp(entry,files[j]))) j++;
+        if (j==count) return 1;
+        files[j]=0;
+        char dest[160];
+        snprintf(dest,sizeof dest,"verified/%s",entry);
+        char *extract[]={"unzip","-p","artifact.zip",entry,0};
+        if (run_to(extract,dest)) return 1;
+    }
+    return strtok(0,"\n") != 0;
+}
+
+static int checked_out_tag(const char *tag) {
+    char want[192], line[2048];
+    snprintf(want,sizeof want,"[command]/usr/bin/git checkout --progress --force refs/tags/%s",tag);
+    void *log=fopen("build.log","rb");
+    if (!log) return 0;
+    int found=0;
+    while (fgets(line,sizeof line,log)) {
+        line[strcspn(line,"\r\n")]=0;
+        char *cmd=strstr(line,"[command]/usr/bin/git checkout --progress --force ");
+        if (cmd) { found=!strcmp(cmd,want); break; }
+    }
+    fclose(log);
+    return found;
+}
+
+static int valid_provenance(const char *tag, const char *source, const char *ape) {
+    char header[128], row[512], prefix[160];
+    void *f=fopen("verified/cx.com.prov.tsv","rb");
+    if (!f) return 0;
+    int ok=fgets(header,sizeof header,f) && fgets(row,sizeof row,f) && fgetc(f)==-1;
+    fclose(f);
+    if (!ok || strcmp(header,"tag\tsource_commit\tstd_lock\tg3_sha256\tape_sha256\n")) return 0;
+    snprintf(prefix,sizeof prefix,"%s\t%s\t",tag,source);
+    char *last=strrchr(row,'\t');
+    return !strncmp(row,prefix,strlen(prefix)) && last && strlen(last+1)==65 &&
+           !memcmp(last+1,ape,64) && last[65]=='\n';
+}
+
+static int bind_candidate(const char *tag, const char *run, const char *source, const char *oid) {
+    if (!valid_tag(tag) || strlen(tag)>60 || !*run || strlen(run)>18 ||
+        strspn(run,"0123456789")!=strlen(run) || strlen(source)!=40 || strlen(oid)!=40 ||
+        !tag_matches(tag,source,oid) || ensure_draft(tag,source,0)) return 1;
+    char *meta[]={"jq","-e","--arg","tag",(char *)tag,"--arg","sha",(char *)source,"--arg","id",(char *)run,
+        "(.id|tostring)==$id and .repository.full_name==\"partnernetsoftware/cx\" and "
+        ".head_repository.full_name==.repository.full_name and .path==\".github/workflows/cx-ape-matrix.yml\" and "
+        ".event==\"workflow_dispatch\" and .status==\"completed\" and .head_branch==$tag and .head_sha==$sha","run.json",0};
+    char *jobs[]={"jq","-er","--arg","sha",(char *)source,"--slurpfile","r","run.json",
+        "select(.total_count==(.jobs|length)) | [.jobs[] | select(.name==\"build-ape\" or .name==\"release-gate\" or (.name|startswith(\"probe\")))] | "
+        "select(all(.head_sha==$sha and .conclusion==\"success\" and .run_id==$r[0].id and .run_attempt==$r[0].run_attempt)) | "
+        "select(([.[].name | split(\" (\") | last | split(\",\")[0]]|sort)=="
+        "[\"build-ape\",\"linux-arm64\",\"linux-x86_64\",\"macos-arm64\",\"macos-x86_64\",\"release-gate\",\"windows-arm64\",\"windows-x86_64\"]) | "
+        ".[] | select(.name==\"build-ape\") | .id","jobs.json",0};
+    char *art[]={"jq","-e","--arg","sha",(char *)source,"--arg","id",(char *)run,"--arg","tag",(char *)tag,
+        ".total_count==9 and (.artifacts|length)==9 and ([.artifacts[].name]|unique|length)==9 and "
+        "all(.artifacts[]; .expired==false and .workflow_run.head_sha==$sha and .workflow_run.head_branch==$tag and "
+        "(.workflow_run.id|tostring)==$id and (.digest|test(\"^sha256:[0-9a-f]{64}$\")))","artifacts.json",0};
+    char build[64], url[192];
+    if (run_direct(meta) || run_capture(jobs,build,sizeof build) || run_direct(art)) {
+        fprintf(stderr,"CANDIDATE REFUSE run=%s stage=run-jobs-artifacts\n",run);
+        return 1;
+    }
+    build[strcspn(build,"\n")]=0;
+    snprintf(url,sizeof url,"repos/partnernetsoftware/cx/actions/jobs/%s/logs",build);
+    char *logs[]={"gh","api",url,0};
+    /* head_branch cannot distinguish a branch from a same-named tag. */
+    if (run_to(logs,"build.log") || !checked_out_tag(tag) || mkdir("verified",0700)) {
+        fprintf(stderr,"CANDIDATE REFUSE run=%s stage=tag-checkout\n",run);
+        return 1;
+    }
+    if (fetch_artifact("cx-ape-candidate",0) || fetch_artifact("cx-ape-functions","cx.com.functions.tsv") ||
+        fetch_artifact("release-gate-verified","release-gate-verified.tsv")) return 1;
+    char ape[65],sums[65],prov[65],expected[512],name[96],file[128],path[160];
+    if (sha256_file_hex("verified/cx.com",ape) || sha256_file_hex("verified/SHA256SUMS.txt",sums) ||
+        sha256_file_hex("verified/cx.com.prov.tsv",prov)) return 1;
+    snprintf(expected,sizeof expected,"%s  cx.com\n",ape);
+    if (!exact_file("verified/SHA256SUMS.txt",expected)) return 1;
+    snprintf(expected,sizeof expected,"tag\tsource_commit\tape_sha256\tsums_sha256\tprov_sha256\tstatus\n%s\t%s\t%s\t%s\t%s\tPASS\n",
+             tag,source,ape,sums,prov);
+    if (!exact_file("verified/release-gate-verified.tsv",expected) || !valid_provenance(tag,source,ape)) {
+        fprintf(stderr,"CANDIDATE REFUSE run=%s stage=gate-provenance\n",run);
+        return 1;
+    }
+    static const char *labels[]={"linux-x86_64","linux-arm64","macos-x86_64","macos-arm64","windows-x86_64","windows-arm64"};
+    for (int i=0;i<6;i++) {
+        snprintf(name,sizeof name,"tested-receipt-%s",labels[i]);
+        snprintf(file,sizeof file,"%s.tsv",name);
+        snprintf(path,sizeof path,"verified/%s",file);
+        snprintf(expected,sizeof expected,"label\tsha256\tstatus\n%s\t%s\tPASS\n",labels[i],ape);
+        if (fetch_artifact(name,file) || !exact_file(path,expected)) {
+            fprintf(stderr,"CANDIDATE REFUSE receipt=%s\n",name);
+            return 1;
+        }
+    }
+    printf("CANDIDATE PASS run=%s tag=%s source=%s sha256=%s artifacts=9 receipts=6\n",run,tag,source,ape);
+    void *out=fopen(getenv("GITHUB_OUTPUT"),"a");
+    if (!out) return 1;
+    fprintf(out,"source=%s\noid=%s\ndigest=%s\n",source,oid,ape);
+    return fclose(out)!=0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: ci-ape-matrix <subcmd> [args...]\n");
         return 2;
     }
     const char *sub = argv[1];
+    if (!strcmp(sub,"bind-candidate")) return argc==6 ? bind_candidate(argv[2],argv[3],argv[4],argv[5]) : 2;
     if (!strcmp(sub,"check-trust")) return argc==3 && strlen(argv[2])==64 ? trust_court(argv[2]) : 2;
     if (!strcmp(sub,"check-release-actions")) return release_actions();
     if (strcmp(sub, "check-wf-env") == 0) return cmd_check_wf_env();
@@ -707,8 +883,9 @@ int main(int argc, char **argv) {
         const char *tag = argv[2];
         char commit[65], e_ape[65], e_sums[65], e_prov[65];
         if (parse_verified_receipt(tag, commit, e_ape, e_sums, e_prov) != 0) return 1;
-        char tag_rev[128];
-        char *tr[6]; tr[0]="git"; tr[1]="rev-list"; tr[2]="-n"; tr[3]="1"; tr[4]=(char *)tag; tr[5]=0;
+        char tag_rev[128], ref[128];
+        if (snprintf(ref, sizeof ref, "refs/tags/%s", tag) >= (int)sizeof ref) return 1;
+        char *tr[]={"git","rev-list","-n","1",ref,0};
         if (run_capture(tr, tag_rev, sizeof tag_rev) != 0) return 1;
         size_t trn = strlen(tag_rev);
         while (trn > 0 && (tag_rev[trn-1]=='\n' || tag_rev[trn-1]=='\r')) tag_rev[--trn] = 0;
@@ -716,12 +893,14 @@ int main(int argc, char **argv) {
             fprintf(stderr, "PUBLISH REFUSE tag %s commit %s != frozen %s\n", tag, tag_rev, commit);
             return 1;
         }
-        if (signed_assets(e_ape,e_sums,e_prov) || draft_only(tag)) {
+        const char *oid=getenv("RELEASE_TAG_OID");
+        if (!oid || strlen(oid)!=40 || !tag_matches(tag,commit,oid) ||
+            signed_assets(e_ape,e_sums,e_prov) || ensure_draft(tag,commit,1) || draft_only(tag,commit,0)) {
             fprintf(stderr,"PUBLISH REFUSE signed asset, court receipts or draft inventory invalid\n");
             return 1;
         }
         char *replace[]={"gh","release","upload",(char *)tag,"cx.com","SHA256SUMS.txt","cx.com.prov.tsv","--clobber",0};
-        if (run_direct(replace) || draft_only(tag)) return 1;
+        if (run_direct(replace) || draft_only(tag,commit,1)) return 1;
         static const char *pats[3] = { "cx.com", "SHA256SUMS.txt", "cx.com.prov.tsv" };
         const char *exps[3] = { e_ape, e_sums, e_prov };
         for (int i = 0; i < 3; i++) {
@@ -737,6 +916,7 @@ int main(int argc, char **argv) {
         }
         char notes_path[256];
         snprintf(notes_path, sizeof notes_path, "release/notes-%s.md", tag);
+        if (draft_only(tag,commit,1) || !tag_matches(tag,commit,oid)) return 1;
         char *av[8];
         av[0]="gh"; av[1]="release"; av[2]="edit"; av[3]=(char *)tag;
         av[4]="--notes-file"; av[5]=notes_path; av[6]="--draft=false"; av[7]=0;
