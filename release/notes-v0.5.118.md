@@ -24,6 +24,11 @@
 
 ## Verification
 
+- The uncompressed Linux ARM64 ELF size baseline is now 2,221,968 bytes, mainly reflecting the new time bindings; the 1% tolerance, cumulative cap and all six APE slice limits are unchanged.
 - The [native product run](https://github.com/partnernetsoftware/cx/actions/runs/49047183374) passed on all six targets. The time suite passed **48/48** checks: ABI, time, clock, monotonic time, real time, sleep, system and the differential oracle on each target.
 - Unix CI runs two differential oracle workers in parallel (`f51ba64c`). Both must succeed. Cases and expectations are assigned by the same file name after validation, with the native 40-second budget unchanged. Each Mac accounted for 229 cases. On x86_64 there were 220 matches, 7 expected differences and 2 planned skips. On ARM64 there were 217 matches, 4 expected differences, 6 expected rejections and 2 planned skips.
 - The deletion audit checks the base tag, path, count, original line numbers and exact deleted text against closed reviews (`6620b21`). Native specification evidence must match the six expected jobs (`f1efcc2`). These checks do not establish that release assets have been signed or published.
+
+## Known issue
+
+- On Windows ARM64, the embedded runtime `getenv` implementation (`cx_libc_src_a64_win_env`) reuses a single static buffer across calls; callers that need to retain a value across subsequent `getenv` calls must copy it first (tracked for v0.5.119).
