@@ -1,6 +1,6 @@
 /* cx -run tools/check-pe-hygiene.cx -- CANDIDATE
  * cx -run tools/check-pe-hygiene.cx -- --file PATH x86_64|arm64
- * Read the delivered bytes, not compiler layout records. This is the cx P1
+ * Read the delivered bytes, not compiler layout records. This is the cx P1/P4
  * image contract, not a general Windows loader or a signature verifier. */
 typedef unsigned char Byte;
 typedef struct {
@@ -65,25 +65,131 @@ static int imports_ok(const Byte *file, const Byte *opt, Layout *m) {
     return used == size;
 }
 
-/* The packer currently writes RT_VERSION -> 1 -> en-US. Directory offsets
- * are root-relative; only the final data entry contains an RVA. */
-static int resource_ok(const Byte *file, const Byte *opt, Section *s) {
-    if (u32(opt + 128) != s->rva || u32(opt + 132) != s->size) return 0;
-    if (!s->size) return 1;
-    const Byte *p = file + s->raw;
-    long off = 0;
-    for (int depth = 0; depth < 3; depth++) {
-        long id = depth == 0 ? 16 : depth == 1 ? 1 : 0x409;
-        if (off + 24 > s->size || u32(p + off + 12) != 65536 || u32(p + off + 16) != id) return 0;
-        long child = u32(p + off + 20);
-        if ((child >> 31) != (depth < 2)) return 0;
-        long next = child & 0x7fffffff;
-        if (next < off + 24 || next % 4) return 0;
-        off = next;
+/* VERSIONINFO lengths exclude the padding before the next sibling. Bound
+ * each read by its immediate parent, including the UTF-16 terminator. */
+static int wide(const Byte *p, long *at, long end, const char *text) {
+    do {
+        if (*at + 2 > end || u16(p + *at) != *text) return 0;
+        *at += 2;
+    } while (*text++);
+    return 1;
+}
+
+static int padding(const Byte *p, long *at, long end) {
+    while (*at % 4) {
+        if (*at >= end || p[*at]) return 0;
+        (*at)++;
     }
-    if (off + 16 > s->size) return 0;
-    long data = u32(p + off), size = u32(p + off + 4);
-    return data >= s->rva + off + 16 && contains(s, data, size);
+    return 1;
+}
+
+/* Return the block end and leave the cursor at its value or first child. */
+static long block(const Byte *p, long *at, long limit, const char *key, int text, long len) {
+    if (!padding(p, at, limit) || *at + 6 > limit) return -1;
+    long end = *at + u16(p + *at);
+    if (end > limit || u16(p + *at + 2) != len || u16(p + *at + 4) != text) return -1;
+    *at += 6;
+    if (!wide(p, at, end, key) || !padding(p, at, end)) return -1;
+    return end;
+}
+
+static int string_ok(const Byte *p, long *at, long limit, const char *key, const char *value) {
+    long end = block(p, at, limit, key, 1, strlen(value) + 1);
+    return wide(p, at, end, value) && *at == end;
+}
+
+/* The signing controller provides the qualified version without checking
+ * out the candidate's sources. Ordinary builds use the repository VERSION. */
+static const char *product_version(char *buf, size_t cap) {
+    const char *v = getenv("CX_PE_VERSION");
+    if (v && *v) return v;
+    FILE *f = fopen("VERSION", "rb");
+    if (!f) return 0;
+    size_t n = fread(buf, 1, cap, f);
+    int ok = n < cap && !ferror(f) && !memchr(buf, 0, n);
+    if (fclose(f) || !ok) return 0;
+    while (n && (buf[n-1] == '\r' || buf[n-1] == '\n')) n--;
+    buf[n] = 0;
+    return buf;
+}
+
+static int version_ok(const Byte *p, long n, int official) {
+    char buf[64];
+    const char *v = official ? product_version(buf, sizeof buf) : "0.0.0";
+    if (!v) return 0;
+    long part[3], pos = 0;
+    for (int i = 0; i < 3; i++) {
+        long begin = pos;
+        part[i] = 0;
+        while (v[pos] >= '0' && v[pos] <= '9') {
+            part[i] = part[i] * 10 + v[pos++] - '0';
+            if (part[i] > 65535 || pos - begin > 5) return 0;
+        }
+        if (pos == begin || v[pos++] != (i < 2 ? '.' : 0)) return 0;
+    }
+    long at = 0;
+    if (block(p, &at, n, "VS_VERSION_INFO", 0, 52) != n || at + 52 > n) return 0;
+    const Byte *fixed = p + at;
+    long ms = (part[0] << 16) | part[1], ls = part[2] << 16;
+    if (u32(fixed) != 0xfeef04bdL || u32(fixed + 4) != 0x10000 ||
+        u32(fixed + 8) != ms || u32(fixed + 12) != ls ||
+        u32(fixed + 16) != ms || u32(fixed + 20) != ls ||
+        u32(fixed + 24) != 0x3f || u32(fixed + 28) ||
+        u32(fixed + 32) != 0x40004 || u32(fixed + 36) != 1 ||
+        u32(fixed + 40) || u64(fixed + 44)) return 0;
+    at += 52;
+    long strings = block(p, &at, n, "StringFileInfo", 1, 0);
+    long table = block(p, &at, strings, "040904B0", 1, 0);
+    if (table < 0 || table != strings) return 0;
+    if (official && !string_ok(p, &at, table, "CompanyName", "PARTNERNET SOFTWARE PTY LTD")) return 0;
+    if (!string_ok(p, &at, table, "ProductName", official ? "cx" : "Application") ||
+        !string_ok(p, &at, table, "ProductVersion", v) ||
+        !string_ok(p, &at, table, "FileVersion", v) || at != table) return 0;
+    return block(p, &at, n, "VarFileInfo", 1, 0) == n &&
+           block(p, &at, n, "Translation", 0, 4) == n && at + 4 == n && u32(p + at) == 0x04b00409;
+}
+
+static const char manifest[] =
+    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+    "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">"
+    "<trustInfo xmlns=\"urn:schemas-microsoft-com:asm.v3\"><security><requestedPrivileges>"
+    "<requestedExecutionLevel level=\"asInvoker\" uiAccess=\"false\"/>"
+    "</requestedPrivileges></security></trustInfo></assembly>";
+
+static int directory(const Byte *p, int count) {
+    return !u64(p) && !u32(p + 8) && u32(p + 12) == (count << 16);
+}
+
+static const char *resources(const Byte *file, const Byte *opt, Layout *m) {
+    Section *s = &m->s[RSRC];
+    if (u32(opt + 128) != s->rva || u32(opt + 132) != s->size || s->size < 160) return "format:resources";
+    const Byte *p = file + s->raw;
+    if (!directory(p, 2)) return "format:resources";
+    /* Root-relative offsets, except for the two leaf data RVAs. */
+    for (int i = 0; i < 2; i++) {
+        long child = 32 + i * 48;
+        const Byte *d = p + child;
+        if (u32(p + 16 + i * 8) != (i ? 24 : 16) || u32(p + 20 + i * 8) != 0x80000000L + child ||
+            !directory(d, 1) || u32(d + 16) != 1 || u32(d + 20) != 0x80000000L + child + 24 ||
+            !directory(d + 24, 1) || u32(d + 40) != 0x409 || u32(d + 44) != 128 + i * 16)
+            return "format:resources";
+    }
+    long len = sizeof manifest - 1, at = 160 + len, ver = align_up(at, 4);
+    if (s->size <= ver || u32(p + 128) != s->rva + ver || u32(p + 132) != s->size - ver ||
+        u32(p + 136) != 1200 || u32(p + 140) || u32(p + 144) != s->rva + 160 ||
+        u32(p + 148) != len || u32(p + 152) != 65001 || u32(p + 156) || !padding(p, &at, ver))
+        return "format:resources";
+    if (memcmp(p + 160, manifest, len)) return "policy:manifest";
+    /* Identify the packed tool from its DOS script, not the file name or
+     * the version fields under test. Other --tool images stay neutral. */
+    int official = 0;
+    static const char cx_tool[] = "\nt=\"$d/cx-$k\"\n";
+    for (long i = 64; i + (long)sizeof cx_tool - 1 <= m->pe; i++) {
+        if (!memcmp(file + i, cx_tool, sizeof cx_tool - 1)) { official = 1; break; }
+    }
+    if (!version_ok(p + ver, s->size - ver, official)) return "policy:version";
+    for (long i = s->size; i < align_up(s->size, 512); i++) if (p[i]) return "format:resources";
+    return 0;
 }
 
 static int cert_ok(const Byte *file, long n, const Byte *opt, Layout *m) {
@@ -180,7 +286,45 @@ static const char *sample_ok(const Byte *file, int arm, Layout *m) {
     return "sample:probe-call";
 }
 
-static const char *inspect(const Byte *file, long n, int arm, int sample, Layout *m) {
+/* The maximum input is a DWORD long, so we can fold just once at the end. */
+static long checksum(const Byte *p, long n) {
+    long sum = 0;
+    for (long i = 0; i + 1 < n; i += 2) sum += p[i] | (p[i+1] << 8);
+    if (n % 2) sum += p[n-1];
+    while (sum >> 16) sum = (sum & 65535) + (sum >> 16);
+    return (sum + n) & 0xffffffffL;
+}
+
+/* Work in the private read buffer. Hash the unsigned extent, then restore
+ * the timestamp and security directory for the full-file PE checksum. */
+static const char *integrity(Byte *p, long n, Layout *m) {
+    Byte *pe = p + m->pe;
+    Byte saved[16];
+    memcpy(saved, pe + 8, 4);
+    memcpy(saved + 4, pe + 88, 4);
+    memcpy(saved + 8, pe + 168, 8);
+    memset(pe + 8, 0, 4);
+    memset(pe + 88, 0, 4);
+    memset(pe + 168, 0, 8);
+    char digest[65];
+    cx_sha256_hex(p, n - m->cert, digest);
+    memcpy(pe + 8, saved, 4);
+    memcpy(pe + 168, saved + 8, 8);
+    long stamp = 0;
+    for (int i = 0; i < 8; i++) {
+        int c = digest[i];
+        long digit = c <= '9' ? c - '0' : c - 'a' + 10;
+        stamp |= digit << ((i ^ 1) * 4);
+    }
+    if (!stamp || stamp == 0xffffffffL) stamp = 1;
+    int matches = stamp == u32(saved);
+    long sum = matches ? checksum(p, n) : 0;
+    memcpy(pe + 88, saved + 4, 4);
+    if (!matches) return "policy:timestamp";
+    return sum == u32(saved + 4) ? 0 : "policy:checksum";
+}
+
+static const char *inspect(Byte *file, long n, int arm, int sample, Layout *m) {
     memset(m, 0, sizeof *m);
     if (n < 64 || memcmp(file, "MZ", 2)) return "format:dos";
     long pe = u32(file + 60);
@@ -227,28 +371,72 @@ static const char *inspect(const Byte *file, long n, int arm, int sample, Layout
         if (i != 1 && i != 2 && i != 4 && i != 12 && u64(opt + 112 + i * 8)) return "policy:directory";
     }
     if (!imports_ok(file, opt, m)) return "format:imports";
-    if (!resource_ok(file, opt, &m->s[RSRC])) return "format:resources";
+    const char *reason = resources(file, opt, m);
+    if (reason) return reason;
     if (!cert_ok(file, n, opt, m)) return "format:certificate";
     if (!overlay_ok(file, n - m->cert, m)) return "format:overlay";
-    if (sample) return sample_ok(file, arm, m);
-    return 0;
+    if (sample) {
+        reason = sample_ok(file, arm, m);
+        if (reason) return reason;
+    }
+    return integrity(file, n, m);
+}
+
+static void put32(Byte *p, long value) {
+    for (int i = 0; i < 4; i++) p[i] = value >> (i * 8);
+}
+
+/* Add a structural WIN_CERTIFICATE to an unsigned sample in memory. It must
+ * not affect the timestamp, but changing its payload must break CheckSum. */
+static int certificate_control(Byte *p, long n, int arm, Layout *m) {
+    Layout bad;
+    Byte *opt = p + m->pe + 24;
+    long before = u32(opt + 64);
+    put32(opt + 144, n);
+    put32(opt + 148, 16);
+    put32(p + n, 9);
+    put32(p + n + 4, 0x00020200);
+    memset(p + n + 8, 0, 8);
+    put32(opt + 64, 0);
+    put32(opt + 64, checksum(p, n + 16));
+    const char *err = inspect(p, n + 16, arm, 1, &bad);
+    int ok = !err;
+    if (ok) {
+        p[n + 8] ^= 1;
+        err = inspect(p, n + 16, arm, 1, &bad);
+        ok = err && !strcmp(err, "policy:checksum");
+    }
+    put32(opt + 64, before);
+    memset(opt + 144, 0, 8);
+    return ok;
 }
 
 /* Mutate only the private copy of a validated compiler output. Check the
  * specific rejection so that a broken positive path cannot kill mutants. */
 static int controls(Byte *p, long n, int arm, Layout *m) {
     Layout bad;
+    static const Byte odd[] = {255, 255, 1, 0, 2};
+    if (checksum(odd, sizeof odd) != 8) return 0;
     long sec = m->pe + 264, opt = m->pe + 24;
+    long r = m->s[RSRC].raw, ver = r + align_up(160 + sizeof manifest - 1, 4);
     long at[] = {m->pe + 4, sec + 39, sec + 40 + 12, sec + 40 + 20, opt + 17,
         opt + 120, opt + 212, m->s[IDATA].raw + m->iat - 8,
         m->s[IDATA].raw + m->iat + u32(p + opt + 124) - 1, opt + 144,
+        opt + 128, r + 4, r + 20, r + 24, r + 96, r + 120, r + 124, r + 128,
+        r + 132, r + 144, r + 148, r + 160, ver, ver + 40, ver + 48, ver + 184,
+        r + m->s[RSRC].size - 4, m->pe + 8, 2, opt + 64,
         m->marker + 8, m->marker + 24, m->marker + 32};
     const char *why[] = {"policy:machine", "policy:w+x", "format:section-rva", "format:section-raw",
         "format:entry", "format:imports", "format:imports", "format:imports", "format:imports",
-        "format:certificate", "sample:fn_init", "sample:fixup", "sample:strfix"};
+        "format:certificate", "format:resources", "format:resources", "format:resources",
+        "format:resources", "format:resources", "format:resources", "format:resources",
+        "format:resources", "format:resources", "format:resources", "format:resources",
+        "policy:manifest", "policy:version", "policy:version", "policy:version", "policy:version",
+        "policy:version", "policy:timestamp", "policy:timestamp", "policy:checksum",
+        "sample:fn_init", "sample:fixup", "sample:strfix"};
     const char *err = inspect(p, n - 1, arm, 1, &bad);
     if (!err || strcmp(err, "format:section-raw")) return 0;
-    int count = arm ? 10 : 13;
+    int count = sizeof at / sizeof at[0] - (arm ? 3 : 0);
     for (int i = 0; i < count; i++) {
         Byte mask = i == 1 || i == 4 ? 128 : 1;
         p[at[i]] ^= mask;
@@ -259,16 +447,18 @@ static int controls(Byte *p, long n, int arm, Layout *m) {
             return 0;
         }
     }
-    return count + 1;
+    if (!certificate_control(p, n, arm, m)) return 0;
+    return count + 2; /* truncation and the certificate payload */
 }
 
-static Byte *load(const char *path, long *n) {
+static Byte *load(const char *path, long *n, int sample) {
     FILE *f = fopen(path, "rb");
     if (!f) return 0;
     Byte *p = 0;
     if (!fseek(f, 0, SEEK_END)) {
         *n = ftell(f);
-        if (*n > 0 && *n <= 0xffffffffL && !fseek(f, 0, SEEK_SET)) p = malloc(*n);
+        long extra = sample ? 16 : 0; /* certificate_control */
+        if (*n > 0 && *n <= 0xffffffffL - extra && !fseek(f, 0, SEEK_SET)) p = malloc(*n + extra);
     }
     int ok = p && fread(p, 1, *n, f) == (size_t)*n && fgetc(f) == EOF && !ferror(f);
     if (fclose(f) || !ok) { free(p); return 0; }
@@ -277,7 +467,7 @@ static Byte *load(const char *path, long *n) {
 
 static int check(const char *path, int arm, int sample) {
     long n = 0;
-    Byte *p = load(path, &n);
+    Byte *p = load(path, &n, sample);
     Layout m;
     const char *reason = p ? inspect(p, n, arm, sample, &m) : "io:read";
     int killed = 0;

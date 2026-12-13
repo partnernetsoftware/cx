@@ -1,7 +1,8 @@
 /* Self-contained APE packer for cx (.cx, zero external deps, zero FILE*).
  * Usage:
  *   ape-pack [--tool NAME] [--shared NAME=FILE]... OUT WIN_X86_64 LNX_X86_64 LNX_ARM64 OSX_X86_64 OSX_ARM64 [WIN_ARM64]
- * For cx, read VERSION from the project root and embed it in the host PE's RT_VERSION.
+ * Windows slices are complete unsigned cx images. Only the outer cx PE replaces
+ * the neutral RT_VERSION with VERSION; its manifest and resource tree stay put.
  * Layout: PE64 DOS stub holds POSIX shell polyglot; POSIX/extra slices stored as RFC 1951 deflate gzip members;
  *         optional CXSH0001 16-byte aligned shared tail segment + 32-byte TOC entries + 64-byte footer at EOF.
  */
@@ -298,6 +299,10 @@ static void slice_key16(const unsigned char *p, long n, char *out16) {
     snprintf(out16, 17, "%08lx%08lx", c1 & 0xFFFFFFFFUL, c2 & 0xFFFFFFFFUL);
 }
 
+static unsigned long rd16(const unsigned char *p) {
+    return p[0] | (p[1] << 8);
+}
+
 static unsigned long rd32(const unsigned char *p) {
     return (unsigned long)p[0] | ((unsigned long)p[1] << 8) | ((unsigned long)p[2] << 16) | ((unsigned long)p[3] << 24);
 }
@@ -441,13 +446,12 @@ static void ver_string(Buf *b, const char *key, const char *value) {
     ver_end(b, start);
 }
 
-static void version_info(Buf *b) {
+static char *read_version(unsigned long *part) {
     Buf version;
     slurp("VERSION", &version);
     while (version.n && (version.p[version.n-1] == '\n' || version.p[version.n-1] == '\r')) version.n--;
     putc1(&version, 0);
     const char *v = (const char *)version.p;
-    unsigned long part[3];
     long pos = 0;
     for (int i = 0; i < 3; i++) {
         long start = pos;
@@ -463,6 +467,12 @@ static void version_info(Buf *b) {
         }
         pos++;
     }
+    return (char *)version.p;
+}
+
+static void version_info(Buf *b, int product) {
+    unsigned long part[3] = {0, 0, 0};
+    char *v = product ? read_version(part) : "0.0.0";
 
     long root = ver_begin(b, "VS_VERSION_INFO", 0, 52);
     put32(b, 0xFEEF04BDUL); /* VS_FIXEDFILEINFO */
@@ -477,8 +487,8 @@ static void version_info(Buf *b) {
 
     long strings = ver_begin(b, "StringFileInfo", 1, 0);
     long table = ver_begin(b, "040904B0", 1, 0);
-    ver_string(b, "CompanyName", "PARTNERNET SOFTWARE PTY LTD");
-    ver_string(b, "ProductName", "cx");
+    if (product) ver_string(b, "CompanyName", "PARTNERNET SOFTWARE PTY LTD");
+    ver_string(b, "ProductName", product ? "cx" : "Application");
     ver_string(b, "ProductVersion", v);
     ver_string(b, "FileVersion", v);
     ver_end(b, table);
@@ -489,92 +499,151 @@ static void version_info(Buf *b) {
     ver_end(b, translation);
     ver_end(b, vars);
     ver_end(b, root);
-    free(version.p);
+    if (product) free(v);
 }
 
-/* A single-entry resource tree: RT_VERSION -> ID 1 -> en-US. Directory
- * offsets are relative to .rsrc; only the data entry uses an image RVA. */
-static void add_version(Buf *o, long ph, long section) {
-    unsigned long rva = rd32(o->p + ph + 24 + 56); /* old SizeOfImage */
-    long raw = o->n;
-    static const int ids[3] = {16, 1, 0x0409};
-    for (int i = 0; i < 3; i++) {
-        put64(o, 0); put32(o, 0);
-        put32(o, 1UL << 16); /* no named entries, one ID */
-        put32(o, ids[i]);
-        put32(o, (i < 2 ? 0x80000000UL : 0) | (24 * (i + 1)));
+/* Inputs and output are unsigned (directory 4 is already zero). Recomputing
+ * both fields on input must leave the exact bytes to be compressed intact. */
+static void finish_pe(Buf *b, int verify) {
+    if (b->n > 0xffffffffL) {
+        fprintf(stderr, "ape-pack: PE file length exceeds DWORD\n");
+        exit(1);
     }
-    long entry = o->n;
-    put32(o, rva + (entry - raw) + 16);
-    put32(o, 0); put32(o, 1200); put32(o, 0);
-    version_info(o);
-    wr32(o->p + entry + 4, o->n - entry - 16);
-    long size = o->n - raw;
-    while (o->n % 512) putc1(o, 0);
-    long padded = o->n - raw;
+    unsigned char *ph = b->p + rd32(b->p + 60);
+    unsigned char *check = ph + 24 + 64;
+    unsigned long old_stamp = rd32(ph + 8), old_sum = rd32(check);
+    wr32(ph + 8, 0);
+    wr32(check, 0);
+    unsigned char digest[32];
+    ape_sha256(b->p, b->n, digest);
+    unsigned long stamp = rd32(digest);
+    if (!stamp || stamp == 0xffffffffUL) stamp = 1;
+    wr32(ph + 8, stamp);
 
+    /* A DWORD-sized file's sum fits in 64 bits before folding carries. */
+    unsigned long sum = 0;
+    long i;
+    for (i = 0; i + 1 < b->n; i += 2) sum += rd16(b->p + i);
+    if (i < b->n) sum += b->p[i];
+    while (sum >> 16) sum = (sum & 65535) + (sum >> 16);
+    sum = (sum + b->n) & 0xffffffffUL;
+    wr32(check, sum);
+    if (verify && (old_stamp != stamp || old_sum != sum)) {
+        fprintf(stderr, "ape-pack: invalid Windows slice timestamp or checksum\n");
+        exit(1);
+    }
+}
+
+/* All offsets in the tree are root-relative. Only the two data entries
+ * contain image RVAs. Validate the complete layout before using any offset
+ * as a cut point, including for products which keep the neutral version. */
+static long version_offset(Buf *pe, unsigned long machine, Buf *neutral) {
+    static const unsigned int tree[] = {
+        0, 0, 0, 0x20000, 16, 0x80000020u, 24, 0x80000050u,
+        0, 0, 0, 0x10000, 1, 0x80000038u,
+        0, 0, 0, 0x10000, 0x409, 128,
+        0, 0, 0, 0x10000, 1, 0x80000068u,
+        0, 0, 0, 0x10000, 0x409, 144
+    };
+    static const char xml[] = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+        "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">"
+        "<trustInfo xmlns=\"urn:schemas-microsoft-com:asm.v3\"><security><requestedPrivileges>"
+        "<requestedExecutionLevel level=\"asInvoker\" uiAccess=\"false\"/>"
+        "</requestedPrivileges></security></trustInfo></assembly>";
+    if (pe->n < 512 || pe->n > 0xffffffffL || memcmp(pe->p, "MZ", 2) ||
+        rd32(pe->p + 60) != 64 || memcmp(pe->p + 64, "PE\0\0", 4)) return 0;
+    const unsigned char *ph = pe->p + 64;
+    const unsigned char *opt = ph + 24;
+    long count = rd16(ph + 6), headers = rd32(opt + 60);
+    if (rd16(ph + 4) != machine || rd16(ph + 20) != 240 || rd16(opt) != 0x20b ||
+        rd32(opt + 32) != 4096 || rd32(opt + 36) != 512 || rd32(opt + 108) != 16 ||
+        rd32(opt + 144) || rd32(opt + 148) || count < 2 ||
+        headers != ((328 + 40 * count + 511) / 512) * 512 ||
+        headers > 4096 || headers > pe->n) return 0;
+
+    long raw = headers, rva = 4096, initialized = 0;
+    const unsigned char *s = opt + 240;
+    for (long i = 0; i < count - 1; i++, s += 40) {
+        long size = rd32(s + 8), padded = rd32(s + 16);
+        unsigned long flags = rd32(s + 36);
+        if (!size || rd32(s + 12) != rva || rd32(s + 20) != (padded ? raw : 0) ||
+            padded != ((flags & 0x80) ? 0 : ((size + 511) / 512) * 512)) return 0;
+        if (!i && (flags != 0x60000020 || rd32(opt + 16) != rva || rd32(opt + 4) != padded)) return 0;
+        if (!memcmp(s, ".rsrc", 5) || (i && (flags & 0x20000000))) return 0;
+        if (flags & 0x40) initialized += padded;
+        raw += padded;
+        rva += ((size + 4095) / 4096) * 4096;
+    }
+    long len = sizeof xml - 1;
+    long voff = ((160 + len + 3) / 4) * 4;
+    long size = voff + neutral->n, padded = ((size + 511) / 512) * 512;
+    if (memcmp(s, ".rsrc\0\0", 8) || rd32(s + 36) != 0x40000040 ||
+        rd32(s + 8) != size || rd32(s + 12) != rva || rd32(s + 16) != padded ||
+        rd32(s + 20) != raw || raw + padded != pe->n || rd32(opt + 8) != initialized + padded ||
+        rd32(opt + 56) != rva + ((size + 4095) / 4096) * 4096 ||
+        rd32(opt + 128) != rva || rd32(opt + 132) != size) return 0;
+    const unsigned char *r = pe->p + raw;
+    for (int i = 0; i < 32; i++) if (rd32(r + 4 * i) != tree[i]) return 0;
+    if (rd32(r + 128) != rva + voff || rd32(r + 132) != neutral->n ||
+        rd32(r + 136) != 1200 || rd32(r + 140) || rd32(r + 144) != rva + 160 ||
+        rd32(r + 148) != len || rd32(r + 152) != 65001 || rd32(r + 156) ||
+        memcmp(r + 160, xml, len) || memcmp(r + voff, neutral->p, neutral->n)) return 0;
+    for (long i = 160 + len; i < voff; i++) if (r[i]) return 0;
+    for (long i = size; i < padded; i++) if (r[i]) return 0;
+    return raw + voff;
+}
+
+static long load_pe(const char *path, Buf *pe, unsigned long machine, Buf *neutral) {
+    slurp(path, pe);
+    long offset = version_offset(pe, machine, neutral);
+    if (!offset) {
+        fprintf(stderr, "ape-pack: expected unsigned cx PE with version and manifest: %s\n", path);
+        exit(1);
+    }
+    finish_pe(pe, 1);
+    return offset;
+}
+
+static void replace_version(Buf *o, long ph, long section) {
+    long start = o->n;
+    version_info(o, 1);
+    long end = o->n;
+    while (o->n % 512) putc1(o, 0);
     unsigned char *s = o->p + section;
-    memcpy(s, ".rsrc", 5);
+    long raw = rd32(s + 20), old_padded = rd32(s + 16);
+    long size = end - raw, padded = o->n - raw;
+    wr32(o->p + raw + 132, end - start);
     wr32(s + 8, size);
-    wr32(s + 12, rva);
     wr32(s + 16, padded);
-    wr32(s + 20, raw);
-    wr32(s + 36, 0x40000040); /* read-only initialized data */
     unsigned char *opt = o->p + ph + 24;
-    wr32(opt + 8, rd32(opt + 8) + padded);
-    wr32(opt + 56, rva + ((size + 4095) / 4096) * 4096);
-    wr32(opt + 128, rva); /* IMAGE_DIRECTORY_ENTRY_RESOURCE */
+    wr32(opt + 8, rd32(opt + 8) - old_padded + padded);
+    wr32(opt + 56, rd32(s + 12) + ((size + 4095) / 4096) * 4096);
     wr32(opt + 132, size);
 }
 
-static void pe_with_stub(Buf *pe, Buf *stub, Buf *o, int with_version) {
+static void pe_with_stub(Buf *pe, Buf *stub, Buf *o, long replace_at) {
     o->p = 0; o->n = 0; o->cap = 0;
-    if (pe->n < 1024 || pe->p[0] != 'M' || pe->p[1] != 'Z' || rd32(pe->p + 0x3C) != 64 ||
-        memcmp(pe->p + 64, "PE\0\0", 4) != 0) {
-        fprintf(stderr, "ape-pack: win slice is not a plain PE64\n");
+    long hdr = 24 + 240 + 40 * rd16(pe->p + 64 + 6);
+    long soh = rd32(pe->p + 64 + 24 + 60);
+    long ph = 2 + stub->n;
+    long hf = ((ph + hdr + 511) / 512) * 512;
+    long delta = hf - soh;
+    if (hf > 4096 || pe->n + delta > 0xffffffffL) {
+        fprintf(stderr, "ape-pack: PE header or section offsets out of range\n");
         exit(1);
     }
-    unsigned long nsect = (unsigned long)pe->p[64 + 6] | ((unsigned long)pe->p[64 + 7] << 8);
-    unsigned long opt = (unsigned long)pe->p[64 + 20] | ((unsigned long)pe->p[64 + 21] << 8);
-    unsigned long hdr = 4 + 20 + opt + 40 * nsect;
-    unsigned long soh = rd32(pe->p + 64 + 24 + 60);
-    unsigned char *optional = pe->p + 64 + 24;
-    if (!nsect || 64 + hdr > soh || soh > (unsigned long)pe->n ||
-        (with_version && (opt != 240 || (rd32(optional) & 65535) != 0x20B ||
-            rd32(optional + 32) != 4096 || rd32(optional + 36) != 512 ||
-            rd32(optional + 108) < 3 || rd32(optional + 128) || pe->n % 512))) {
-        fprintf(stderr, "ape-pack: unsupported PE header or resource layout\n");
-        exit(1);
-    }
-    unsigned long want = 2 + (unsigned long)stub->n + hdr + (with_version ? 40 : 0);
-    unsigned long hf = ((want + 511) / 512) * 512;
-    if (hf < soh) hf = soh;
-    if (hf > rd32(optional + opt + 12)) {
-        fprintf(stderr, "ape-pack: PE headers overlap first section\n");
-        exit(1);
-    }
-    unsigned long delta = hf - soh;
-    unsigned char dos[64];
-    memset(dos, 0, 64);
-    dos[0] = 'M'; dos[1] = 'Z';
-    memcpy(dos + 2, stub->p, 62);
-    wr32(dos + 0x3C, (unsigned long)stub->n + 2);
-    put(o, dos, 64);
-    put(o, stub->p + 62, stub->n - 62);
-    long ph = o->n;
-    put(o, pe->p + 64, (long)hdr);
-    wr32(o->p + ph + 24 + 60, soh + delta);
-    unsigned long i;
-    for (i = 0; i < nsect; i++) {
-        unsigned char *s = o->p + ph + 24 + opt + 40 * i;
+    put(o, "MZ", 2);
+    put(o, stub->p, stub->n);
+    wr32(o->p + 60, ph);
+    put(o, pe->p + 64, hdr);
+    wr32(o->p + ph + 24 + 60, hf);
+    for (long i = 24 + 240; i < hdr; i += 40) {
+        unsigned char *s = o->p + ph + i;
         if (rd32(s + 20)) wr32(s + 20, rd32(s + 20) + delta);
     }
-    while (o->n < (long)(soh + delta)) putc1(o, 0);
-    put(o, pe->p + soh, pe->n - (long)soh);
-    if (with_version) {
-        wr16(o->p + ph + 6, nsect + 1);
-        add_version(o, ph, ph + hdr);
-    }
+    while (o->n < hf) putc1(o, 0);
+    put(o, pe->p + soh, (replace_at ? replace_at : pe->n) - soh);
+    if (replace_at) replace_version(o, ph, ph + hdr - 40);
 }
 
 typedef struct {
@@ -623,7 +692,9 @@ int main(int argc, char **argv) {
     int has_win_a64 = (argc - argi == 7);
     const char *out_path = argv[argi];
     Buf win;
-    slurp(argv[argi + 1], &win);
+    Buf neutral = {0};
+    version_info(&neutral, 0);
+    long version = load_pe(argv[argi + 1], &win, 0x8664, &neutral);
     Buf img[4];
     long off[4];
     long len[4];
@@ -648,7 +719,7 @@ int main(int argc, char **argv) {
     want += (8 - (n0 + want) % 8) % 8;
     mkstub(&st, &sc, want);
     Buf out;
-    pe_with_stub(&win, &st, &out, strcmp(tool, "cx") == 0);
+    pe_with_stub(&win, &st, &out, strcmp(tool, "cx") == 0 ? version : 0);
     free(win.p);
     long base = ((out.n + 15) / 16) * 16;
     long at = base;
@@ -670,13 +741,14 @@ int main(int argc, char **argv) {
     if (has_win_a64) {
         Buf raw6;
         Buf img6;
-        slurp(argv[argi + 6], &raw6);
+        load_pe(argv[argi + 6], &raw6, 0xaa64, &neutral);
         gz_deflate(&raw6, &img6);
         free(raw6.p);
         put(&out, img6.p, img6.n);
         while (out.n % 16) putc1(&out, 0);
         free(img6.p);
     }
+    free(neutral.p);
     if (nshared > 0) {
         while (out.n % 16) putc1(&out, 0);
         long sh_start = out.n;
@@ -706,6 +778,7 @@ int main(int argc, char **argv) {
         ape_sha256(out.p + sh_start, out.n - sh_start, digest);
         put(&out, digest, 32);
     }
+    finish_pe(&out, 0);
     int fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
     if (fd < 0 || write(fd, out.p, (size_t)out.n) != (ssize_t)out.n || close(fd) != 0) {
         fprintf(stderr, "ape-pack: write failed %s\n", out_path);
