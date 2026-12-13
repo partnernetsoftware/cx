@@ -10,6 +10,9 @@
 #include <sys/un.h>
 #include <netinet/in.h>
 #include <termios.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #ifdef APPLE_REFERENCE
 #include <netdb.h>
@@ -146,6 +149,42 @@ static int msg_read(int fd) {
     printf("cmsghdr rights %d %d %d\n", (int)c->cmsg_len, c->cmsg_level, c->cmsg_type);
     return rc != 1 || ch != 'K' || !p->msg_controllen;
 }
+static int dir_read(void) {
+    RECORD(dirent);
+    F(dirent,d_ino); F(dirent,d_seekoff); F(dirent,d_reclen);
+    F(dirent,d_namlen); F(dirent,d_type); F(dirent,d_name);
+    char root[] = "./abi-dir-XXXXXX";
+    if (!mkdtemp(root)) return 1;
+    char file[64], sub[64], linkpath[64];
+    snprintf(file, sizeof file, "%s/plain", root);
+    snprintf(sub, sizeof sub, "%s/sub", root);
+    snprintf(linkpath, sizeof linkpath, "%s/alias", root);
+    int fd = open(file, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    int bad = fd < 0 || close(fd) || mkdir(sub, 0700) || symlink("plain", linkpath);
+    DIR *dir = opendir(root);
+    int types[3] = {0}, lengths[3] = {0};
+    if (dir) {
+        struct dirent *entry;
+        while ((entry = readdir(dir)) != 0) {
+            int i;
+            if (!strcmp(entry->d_name, "plain")) i = 0;
+            else if (!strcmp(entry->d_name, "sub")) i = 1;
+            else if (!strcmp(entry->d_name, "alias")) i = 2;
+            else continue;
+            types[i] = entry->d_type;
+            lengths[i] = entry->d_namlen;
+        }
+        if (closedir(dir)) bad = 1;
+    } else bad = 1;
+    if (unlink(linkpath)) bad = 1;
+    if (rmdir(sub)) bad = 1;
+    if (unlink(file)) bad = 1;
+    if (rmdir(root)) bad = 1;
+    printf("dirent file dir link %d %d %d %d %d %d\n",
+           types[0], lengths[0], types[1], lengths[1], types[2], lengths[2]);
+    return bad || types[0] != 8 || types[1] != 4 || types[2] != 10 ||
+           lengths[0] != 5 || lengths[1] != 3 || lengths[2] != 5;
+}
 int main(int argc, char **argv) {
     if (argc != 6) return 2;
     int bad = lock_read(atoi(argv[1]));
@@ -157,6 +196,7 @@ int main(int argc, char **argv) {
     RECORD(cmsghdr);
     F(cmsghdr,cmsg_len); F(cmsghdr,cmsg_level); F(cmsghdr,cmsg_type);
     bad += msg_read(atoi(argv[4]));
+    bad += dir_read();
     return bad != 0;
 }
 #endif

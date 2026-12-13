@@ -108,6 +108,7 @@ struct FeFunction {
     char name[FE_NAME_CAP];
     int record[FE_MAX_ARGS]; /* sid + 1 for by-value parameters */
     int has_record, priority[2], definition, cb, unit;
+    int referenced;
 };
 
 struct FeGlobal {
@@ -181,6 +182,9 @@ struct TapeRuntime {
     const char *(*hash_source)(void);
     const char *(*runv_source)(void);
     const char *(*string_extra)(void);
+    const char *(*linux_time)(void);
+    const char *(*linux_clock)(void);
+    const char *(*linux_system)(void);
 };
 
 typedef struct {
@@ -231,6 +235,7 @@ typedef struct {
     int lbl_id;
     int has_stdio;
     unsigned posix_pending, posix_emitted;
+    int time_decls;
     /* String pool emitted at top of .data */
     struct FeString *strings;
     int nstrs, str_cap;
@@ -955,8 +960,20 @@ static int fe_eat_type_attrs(Fe *f, struct FeAttrs *attrs, int context) {
 }
 
 static int fe_simple_type(Fe *f, int *cb) {
+    /* Preserve the qualifiers of a record pointee in prototypes, e.g.
+     * nanosleep(const struct timespec *, struct timespec *). */
+    const char *start = f->p;
+    int qual = 0;
+    while (fe_eat(f, "const") || fe_eat(f, "volatile"))
+        qual |= f->p[-1] == 't' ? FT_CONST : FT_VOLATILE;
     int sid = fe_record_type(f);
-    if (sid >= 0) { *cb = 0; return fe_record_shape(sid); }
+    if (sid >= 0) {
+        while (fe_eat(f, "const") || fe_eat(f, "volatile"))
+            qual |= f->p[-1] == 't' ? FT_CONST : FT_VOLATILE;
+        *cb = 0;
+        return fe_record_shape(sid) | qual;
+    }
+    f->p = start;
     int type = fe_eat_type_attrs(f, 0, FE_ATTR_OBJECT);
     *cb = f->callbacks.type_cb;
     return type;
@@ -1055,6 +1072,10 @@ static int fe_callback_params(Fe *f, int ret_type, int ret_cb);
 static int fe_note_alias_fn(Fe *f, const char *name, int cb, int is_static) {
     int fi = fe_declare_fn(f, name, is_static);
     if (fi < 0) return -1;
+    if (fi < f->time_decls && !fe_callback_compatible(f, f->symbols.functions[fi].cb, cb)) {
+        f->err = 1;
+        return -1;
+    }
     f->symbols.functions[fi].cb = cb;
     return fi;
 }
@@ -2777,7 +2798,7 @@ static void fe_call(Fe *f, const char *name, int cb, int member) {
     if (sig_id) sig = &f->callbacks.cb[sig_id];
     if ((sig->variadic && nargs < sig->nargs) ||
         (!sig->variadic && sig->nargs >= 0 &&
-         (!name || (fi >= 0 && (ret >= 0 || f->symbols.functions[fi].has_record))) &&
+         (!name || (fi >= 0 && (fi < f->time_decls || ret >= 0 || f->symbols.functions[fi].has_record))) &&
          sig->nargs != nargs)) f->err = 1;
     if (f->err) return;
     if (nargs >= 1) tf_ld64(f->out, arg_off[0]);
@@ -3396,7 +3417,8 @@ enum {
     FPX_TIME = 512, FPX_TIME_HELPERS = 1024, FPX_TIME_FORMAT = 2048, FPX_STRCPY = 4096,
     FPX_FGETS = 8192, FPX_STRING = 16384, FPX_DIR = 32768,
     FPX_HASH = 65536, FPX_RUNV = 131072, FPX_REALPATH = 262144, FPX_ATEXIT = 524288,
-    FPX_EXECVP = 1048576, FPX_REMOVE = 2097152, FPX_PATH_JOIN = 4194304
+    FPX_EXECVP = 1048576, FPX_REMOVE = 2097152, FPX_PATH_JOIN = 4194304,
+    FPX_LINUX_TIME = 8388608, FPX_LINUX_CLOCK = 16777216, FPX_LINUX_SYSTEM = 33554432
 };
 
 struct FeLinuxCall {
@@ -3461,6 +3483,7 @@ static const struct FeLinuxCall fe_linux_calls[] = {
     {"__mmap",     9,222, 6, 6, 0, 0, 1, FT_LONG},
     {"__mprotect",10,226, 3, 3, 0, 0, 1, FT_LONG},
     {"__munmap",  11,215, 2, 2, 0, 0, 1, FT_LONG},
+    {"__cx_system_sc", 0, 0, 6, 6, 0, 0, 3, FT_LONG},
     {"__syscall6", 0,  0, 6, 7, 0, 0, 2, FT_LONG}
 };
 
@@ -3502,6 +3525,46 @@ static const struct FePosixCall fe_posix_calls[] = {
     {"cx_path_join", FPX_PATH_JOIN, FT_INT}
 };
 
+static void fe_linux_number(Fe *f, const struct FeLinuxCall *p) {
+    uint64_t pair = ((uint64_t)p->arm << 32) | (unsigned)p->x64;
+    fprintf(f->out, "imm r6 %lld\n", (long long)pair);
+}
+
+static void fe_linux_invoke(Fe *f, const struct FeLinuxCall *p, int argc) {
+    for (int i = argc; i < 6; i++) fprintf(f->out, "imm r%d 0\n", i);
+    fprintf(f->out, "call __tape_linux_call\n");
+    if (!p->raw) {
+        int ok = f->lbl_id++;
+        fprintf(f->out, "imm r1 -4095\nult64 r1 r0 r1\njumpz r1 __px_error%d\njump L%d\n"
+                "__px_error%d:\nimm r1 0\nsub64 r0 r1 r0\n.lea r1 __cx_errno\n"
+                ".st r1 0 r0 4\nimm r0 -1\nL%d:\n", ok, ok, ok, ok);
+    }
+}
+
+/* Bind only referenced external declarations, after any user definitions.
+ * The two syscall wrappers receive both C arguments in r0 and r1. */
+static void fe_linux_time_bind(Fe *f) {
+    for (int i = 0; i < f->time_decls; i++) {
+        struct FeFunction *fn = &f->symbols.functions[i];
+        if (!fn->referenced || fn->definition) continue;
+        f->has_stdio = 1;
+        if (!strcmp(fn->name, "time")) f->posix_pending |= FPX_LINUX_TIME;
+        else if (!strcmp(fn->name, "clock")) f->posix_pending |= FPX_LINUX_CLOCK;
+        else if (!strcmp(fn->name, "system")) f->posix_pending |= FPX_LINUX_SYSTEM;
+        else {
+            const struct FeLinuxCall *p = 0;
+            for (unsigned j = 0; j < sizeof(fe_linux_calls) / sizeof(fe_linux_calls[0]); j++)
+                if (!strcmp(fe_linux_calls[j].name, fn->name)) { p = &fe_linux_calls[j]; break; }
+            if (!p || p->min != 2 || p->max != 2) { f->err = 1; return; }
+            fprintf(f->out, "%s:\n", fn->name);
+            fe_linux_number(f, p);
+            fe_linux_invoke(f, p, 2);
+            fputs("ret\n", f->out);
+        }
+    }
+    f->time_decls = 0;
+}
+
 static int fe_posix_builtin(Fe *f, const char *name) {
     /* Linux syscall numbers carry no platform class prefix. */
     if (!strcmp(name, "_UNISA_SC")) {
@@ -3539,13 +3602,14 @@ static int fe_posix_builtin(Fe *f, const char *name) {
         if (p->raw == 2) {
             fprintf(f->out, "load64 r6 r7 %d\nimm r0 4294967295\nand64 r6 r6 r0\n"
                     "imm r0 32\nshl64 r0 r6 r0\nor64 r6 r6 r0\n", offsets[0]);
-        } else {
-            uint64_t pair = ((uint64_t)p->arm << 32) | (unsigned)p->x64;
-            fprintf(f->out, "imm r6 %lld\n", (long long)pair);
-        }
+        } else if (p->raw == 3) {
+            /* The shared system fragment supplies both Linux syscall numbers. */
+            fprintf(f->out, "load64 r6 r7 %d\nload64 r0 r7 %d\nimm r1 32\n"
+                    "shl64 r0 r0 r1\nor64 r6 r6 r0\n", offsets[0], offsets[1]);
+        } else fe_linux_number(f, p);
         int a = 0;
         if (p->leading_dir) fprintf(f->out, "imm r%d -100\n", a++);
-        for (int k = p->raw == 2; k < n; k++) {
+        for (int k = p->raw >= 2 ? p->raw - 1 : 0; k < n; k++) {
             if (p->tail_kind == 4 && k == 1) fprintf(f->out, "imm r%d -100\n", a++);
             fprintf(f->out, "load64 r%d r7 %d\n", a++, offsets[k]);
         }
@@ -3554,14 +3618,7 @@ static int fe_posix_builtin(Fe *f, const char *name) {
         if (p->tail_kind == 3)
             fprintf(f->out, "imm r3 4095\nand64 r2 r2 r3\nimm r3 4096\nor64 r2 r2 r3\n");
         if (p->tail_kind == 5) fprintf(f->out, "imm r%d 17\n", a++);
-        for (; a < 6; a++) fprintf(f->out, "imm r%d 0\n", a);
-        fprintf(f->out, "call __tape_linux_call\n");
-        if (!p->raw) {
-            int ok = f->lbl_id++;
-            fprintf(f->out, "imm r1 -4095\nult64 r1 r0 r1\njumpz r1 __px_error%d\njump L%d\n"
-                    "__px_error%d:\nimm r1 0\nsub64 r0 r1 r0\n.lea r1 __cx_errno\n"
-                    ".st r1 0 r0 4\nimm r0 -1\nL%d:\n", ok, ok, ok, ok);
-        }
+        fe_linux_invoke(f, p, a);
         fe_tag(f, p->result);
         return 1;
     }
@@ -3702,6 +3759,9 @@ static int fe_emit_posix(Fe *f) {
         const struct TapeRuntime *rt = f->runtime;
         if (!rt) { f->err = 1; return 0; }
         if (group == FPX_TIME_HELPERS) f->p = rt->time_helpers();
+        else if (group == FPX_LINUX_TIME) f->p = rt->linux_time();
+        else if (group == FPX_LINUX_CLOCK) f->p = rt->linux_clock();
+        else if (group == FPX_LINUX_SYSTEM) f->p = rt->linux_system();
         else if (group == FPX_QSORT) f->p = rt->qsort_source();
         else if (group == FPX_DIR) f->p = rt->directory();
         else if (group == FPX_HASH) f->p = rt->hash_source();
@@ -3916,6 +3976,7 @@ static void fe_primary(Fe *f) {
     int fi = linked_fn ? f->symbols.locals[id].off : fe_find_fn(f, name);
     int private_fn = fi >= 0 && f->symbols.functions[fi].unit;
     if (fi >= 0 && !private_fn) {
+        if (fi < f->time_decls) f->symbols.functions[fi].referenced = 1;
         if (!strcmp(name, "gmtime") || !strcmp(name, "localtime") ||
             !strcmp(name, "difftime") || !strcmp(name, "asctime") || !strcmp(name, "ctime"))
             f->posix_pending |= FPX_TIME | FPX_TIME_HELPERS | FPX_ENV | FPX_ALLOC;
@@ -5369,6 +5430,10 @@ static int fe_file_address(Fe *f, int i, int type, int cb) {
             s->reloc = fi + 2;
             return FT_VOID_PTR;
         }
+        if (fi >= 0 && fi < f->time_decls) {
+            if (cb && !fe_callback_compatible(f, cb, f->symbols.functions[fi].cb)) f->err = 1;
+            f->symbols.functions[fi].referenced = 1;
+        }
         s->reloc = 1;
         s->src = name_start;
         s->end = f->p;
@@ -5729,8 +5794,9 @@ int tape_c_to_asm_with_runtime(const char *c_src, const char *tape_out_path, con
     f.out = out; f.runtime = runtime;
     f.p = builtin_abi_records(0);
     while (!f.err && *f.p) if (!fe_struct_def(&f, 0)) f.err = 1;
-    f.p = c_src;
-    f.audit_calls = 1;
+    f.p = builtin_abi_time_constants(0);
+    if (!fe_file_decl(&f)) f.err = 1;
+    f.p = builtin_abi_time_decls();
     unsigned numeric_done = 0;
     char *numeric_source[7] = {0};
     int numeric_count = 0;
@@ -5755,6 +5821,12 @@ int tape_c_to_asm_with_runtime(const char *c_src, const char *tape_out_path, con
             f.p = "";
         }
         if (!*f.p) {
+            if (!f.audit_calls && !user_done) {
+                f.time_decls = f.symbols.nfuncs;
+                f.p = c_src;
+                f.audit_calls = 1;
+                continue;
+            }
             if (!user_done) {
                 for (int i = 0; i < f.symbols.nfuncs; i++) {
                     struct FeFunction *fn = &f.symbols.functions[i];
@@ -5762,6 +5834,7 @@ int tape_c_to_asm_with_runtime(const char *c_src, const char *tape_out_path, con
                     f.unit = fn->unit;
                     if (fe_find_fn(&f, fn->name) < 0) f.err |= builtin_abi_undeclared(fn->name);
                 }
+                fe_linux_time_bind(&f);
                 if (f.err) break;
                 f.audit_calls = 0;
                 /* Runtime fragments reuse the function and signature slots. */
@@ -5858,7 +5931,12 @@ int tape_c_to_asm_with_runtime(const char *c_src, const char *tape_out_path, con
         if ((f.symbols.functions[fi].priority[0] || f.symbols.functions[fi].priority[1]) &&
             (ret_type != FT_VOID || nparams || variadic)) f.err = 1;
         if (f.err) break;
-        f.symbols.functions[fi].cb = fe_callback_fp(&f, nparams, variadic, pdbl_mask, pflt_mask, ret_type, ret_cb, params);
+        int sig = fe_callback_fp(&f, nparams, variadic, pdbl_mask, pflt_mask, ret_type, ret_cb, params);
+        if (fi < f.time_decls && !fe_callback_compatible(&f, f.symbols.functions[fi].cb, sig)) {
+            f.err = 1;
+            break;
+        }
+        f.symbols.functions[fi].cb = sig;
         f.symbols.functions[fi].has_record = has_record;
         for (int a = 0; a < FE_MAX_ARGS; a++) f.symbols.functions[fi].record[a] = param_record[a];
         if (fe_eat(&f, ";")) continue;
