@@ -1,21 +1,25 @@
 /* cx -run tools/check-pe-hygiene.cx -- CANDIDATE
  * cx -run tools/check-pe-hygiene.cx -- --file PATH x86_64|arm64
- * Read the delivered bytes, not compiler layout records. This is the cx P1/P4
+ * Read the delivered bytes, not compiler layout records. This is the cx PE
  * image contract, not a general Windows loader or a signature verifier. */
 typedef unsigned char Byte;
 typedef struct {
     long rva, size, raw;
 } Section;
-enum { TEXT, DATA, IDATA, BSS, RSRC, SECTIONS };
+enum { TEXT, DATA, IDATA, BSS, RDATA, RELOC, RSRC, SECTIONS };
 typedef struct {
     Section s[SECTIONS];
-    long pe, image, end, cert, iat, imports, marker;
+    long pe, image, end, cert, iat, imports, entry, pages, slots;
+    long marker, probe, tail;
 } Layout;
 
 static long u16(const Byte *p) { return p[0] | (p[1] << 8); }
 static long u32(const Byte *p) { return u16(p) | (u16(p + 2) << 16); }
 static unsigned long u64(const Byte *p) { return u32(p) | ((unsigned long)u32(p + 4) << 32); }
 static long align_up(long n, long a) { return (n + a - 1) & -a; }
+static void put64(Byte *p, unsigned long value) {
+    for (int i = 0; i < 8; i++) p[i] = value >> (i * 8);
+}
 
 /* All file sizes and on-disk fields used for arithmetic fit in a DWORD.
  * Do not narrow a sum or form a pointer before checking its whole span. */
@@ -257,9 +261,22 @@ static int overlay_ok(const Byte *p, long end, Layout *m) {
     return members == 4 && (pos == end || (end >= pos + 18 && !memcmp(p + pos, "\x1f\x8b\x08", 3)));
 }
 
-/* Test layout: marker, independent top-level fn_init, then a tagged record
- * with a negative function fixup and a negative object strfix. Use a direct
- * rel32 call to the same function as an independent VA reference. */
+/* The expected addresses must not come from the relocation directory. */
+static const char *addresses(const Byte *file, Layout *m, unsigned long base) {
+    if (u64(file + m->s[RDATA].raw) != base + m->entry) return "policy:entry-va";
+    if (!m->probe) return 0;
+    unsigned long marker = base + m->s[DATA].rva + (m->marker - m->s[DATA].raw);
+    unsigned long fn = base + m->probe;
+    if (u64(file + m->marker + 32) != marker) return "sample:strfix";
+    if (u64(file + m->marker + 8) != fn) return "sample:fn_init";
+    if (u64(file + m->marker + 24) != fn) return "sample:fixup";
+    if (u64(file + m->tail + 8) != fn || u64(file + m->tail + 16) != marker) return "sample:tail";
+    return 0;
+}
+
+/* Test layout: marker, independent top-level fn_init, then tagged records
+ * with negative function fixups and negative object strfixes on distinct
+ * pages. Use a direct rel32 call as an independent function reference. */
 static const char *sample_ok(const Byte *file, int arm, Layout *m) {
     Section *d = &m->s[DATA], *t = &m->s[TEXT];
     if (!m->imports || !d->size) return "sample:missing-data-or-imports";
@@ -270,20 +287,83 @@ static const char *sample_ok(const Byte *file, int arm, Layout *m) {
     m->marker = d->raw + i;
     if (arm) return 0;
     if (i + 40 > d->size || u64(p + i + 16) != 0x6b01110244cdabcdUL) return "sample:record";
-    unsigned long base = u64(file + m->pe + 48);
-    if (u64(p + i + 32) != base + d->rva + i) return "sample:strfix";
+    long j = i + 40 + 4096;
+    while (j + 24 <= d->size && u64(p + j) != 0x431abdc975310246UL) j++;
+    if (j + 24 > d->size) return "sample:tail-record";
+    m->tail = d->raw + j;
     const Byte *code = file + t->raw;
     for (long k = 0; k + 5 <= t->size; k++) {
         if (code[k] != 0xe8) continue;
         long rel = u32(code + k + 1);
         long dst = k + 5 + rel - ((rel >> 31) ? 0x100000000L : 0);
         if (dst < 0 || dst + 16 > t->size || code[dst + 11] != 0xb8 || u32(code + dst + 12) != 0x72be925) continue;
-        unsigned long fn = base + t->rva + dst;
-        if (u64(p + i + 8) != fn) return "sample:fn_init";
-        if (u64(p + i + 24) != fn) return "sample:fixup";
+        m->probe = t->rva + dst;
         return 0;
     }
     return "sample:probe-call";
+}
+
+/* Only called after validating every block and slot. Neither the table nor
+ * the headers are writable sources. Apply the loader's delta to the private
+ * bytes, including unaligned words that straddle two pages. */
+static void rebase(Byte *file, const Byte *table, long len, Layout *m, unsigned long delta) {
+    for (long at = 0; at < len;) {
+        long page = u32(table + at), end = at + u32(table + at + 4);
+        for (at += 8; at < end; at += 2) {
+            long word = u16(table + at);
+            if (!word) continue;
+            long rva = page + (word & 4095);
+            Section *s = &m->s[rva == m->s[RDATA].rva ? RDATA : DATA];
+            Byte *p = file + s->raw + (rva - s->rva);
+            put64(p, u64(p) + delta);
+        }
+    }
+}
+
+static const char *relocations(Byte *file, const Byte *table, long len, int arm, Layout *m) {
+    unsigned long base = 0x140000000UL;
+    const char *err = addresses(file, m, base);
+    if (err) return err;
+    long last_page = -1, last = -8;
+    m->pages = m->slots = 0;
+    for (long at = 0; at < len;) {
+        if (len - at < 8) return "format:reloc-header";
+        long page = u32(table + at), size = u32(table + at + 4);
+        if (page % 4096 || page <= last_page) return "format:reloc-page";
+        if (size < 12 || size % 4 || size > len - at) return "format:reloc-size";
+        last_page = page;
+        m->pages++;
+        long end = at + size;
+        for (at += 8; at < end; at += 2) {
+            long word = u16(table + at);
+            /* An even word count permits exactly one zero after odd DIR64s. */
+            if (!word && at + 2 == end) continue;
+            if (word >> 12 != 10) return "format:reloc-type";
+            long rva = page + (word & 4095);
+            if (rva < last + 8) return "format:reloc-order";
+            Section *s = &m->s[RDATA];
+            if (rva != s->rva) {
+                s = &m->s[DATA];
+                if (arm || !contains(s, rva, 8)) return "policy:reloc-source";
+            }
+            unsigned long va = u64(file + s->raw + (rva - s->rva));
+            if (va < base || va - base >= (unsigned long)m->image) return "policy:reloc-target";
+            last = rva;
+            m->slots++;
+        }
+    }
+    if (last != m->s[RDATA].rva) return "policy:reloc-entry";
+    /* Cross the 32-bit boundary in both directions. Always restore the
+     * original bytes, including on a missing sample slot, before hashing. */
+    unsigned long high = 0x7f0100000000UL, low = 0x18000000UL;
+    rebase(file, table, len, m, high - base);
+    err = addresses(file, m, high);
+    rebase(file, table, len, m, low - high);
+    if (!err) err = addresses(file, m, low);
+    rebase(file, table, len, m, base - low);
+    if (err) return err;
+    if (m->probe && (m->slots != 6 || m->pages < 3)) return "sample:reloc-count";
+    return 0;
 }
 
 /* The maximum input is a DWORD long, so we can fold just once at the end. */
@@ -333,13 +413,14 @@ static const char *inspect(Byte *file, long n, int arm, int sample, Layout *m) {
     const Byte *coff = file + pe, *opt = coff + 24;
     if (u16(coff + 4) != (arm ? 0xaa64 : 0x8664)) return "policy:machine";
     if (u16(coff + 20) != 240 || u16(opt) != 0x20b || u32(opt + 108) != 16) return "format:optional-header";
-    if (!(u16(coff + 22) & 2) || (u16(coff + 22) & 0x2000) || !(u16(opt + 70) & 0x100) ||
+    if (u16(coff + 22) != 0x22 || u16(opt + 70) != 0x160 ||
         u64(opt + 24) != 0x140000000UL) return "policy:executable";
     long count = u16(coff + 6), headers = u32(opt + 60);
     if (count < 2 || count > SECTIONS || headers != align_up(pe + 264 + count * 40, 512) ||
         headers > n || headers > 4096 || u32(opt + 32) != 4096 || u32(opt + 36) != 512) return "format:headers";
-    static const char *names[SECTIONS] = {".text", ".data", ".idata", ".bss", ".rsrc"};
-    static const long flags[SECTIONS] = {0x60000020L, 0xc0000040L, 0xc0000040L, 0xc0000080L, 0x40000040L};
+    static const char *names[SECTIONS] = {".text", ".data", ".idata", ".bss", ".rdata", ".reloc", ".rsrc"};
+    static const long flags[SECTIONS] = {0x60000020L, 0xc0000040L, 0xc0000040L, 0xc0000080L,
+                                         0x40000040L, 0x42000040L, 0x40000040L};
     long page = 4096, raw = headers, init = 0;
     int next = 0;
     for (int i = 0; i < count; i++) {
@@ -363,12 +444,20 @@ static const char *inspect(Byte *file, long n, int arm, int sample, Layout *m) {
         }
     }
     m->image = page; m->end = raw;
-    if (!contains(&m->s[TEXT], u32(opt + 16), arm ? 4 : 1) || (arm && u32(opt + 16) % 4) ||
+    m->entry = u32(opt + 16);
+    if (!contains(&m->s[TEXT], m->entry, arm ? 4 : 1) || (arm && m->entry % 4) ||
         u32(opt + 20) != m->s[TEXT].rva) return "format:entry";
     if (!m->s[BSS].size || u32(opt + 56) != page || u32(opt + 4) != align_up(m->s[TEXT].size, 512) ||
         u32(opt + 8) != init || u32(opt + 12) != m->s[BSS].size) return "format:image-sizes";
     for (int i = 0; i < 16; i++) {
-        if (i != 1 && i != 2 && i != 4 && i != 12 && u64(opt + 112 + i * 8)) return "policy:directory";
+        if (i != 1 && i != 2 && i != 4 && i != 5 && i != 12 && u64(opt + 112 + i * 8)) return "policy:directory";
+    }
+    Section *rel = &m->s[RELOC];
+    if (m->s[RDATA].size != 8) return "format:rdata";
+    if (!rel->size || u32(opt + 152) != rel->rva || u32(opt + 156) != rel->size) return "format:reloc-directory";
+    for (int id = RDATA; id <= RELOC; id++) {
+        Section *s = &m->s[id];
+        for (long i = s->size; i < align_up(s->size, 512); i++) if (file[s->raw + i]) return "format:reloc-padding";
     }
     if (!imports_ok(file, opt, m)) return "format:imports";
     const char *reason = resources(file, opt, m);
@@ -379,6 +468,8 @@ static const char *inspect(Byte *file, long n, int arm, int sample, Layout *m) {
         reason = sample_ok(file, arm, m);
         if (reason) return reason;
     }
+    reason = relocations(file, file + rel->raw, rel->size, arm, m);
+    if (reason) return reason;
     return integrity(file, n, m);
 }
 
@@ -411,6 +502,88 @@ static int certificate_control(Byte *p, long n, int arm, Layout *m) {
     return ok;
 }
 
+/* Exercise the block grammar independently of the compiler's incidental
+ * data alignment. The third unaligned DIR64 starts at page offset 4093.
+ * The next block has even cardinality and therefore no ABSOLUTE. */
+static int relocation_controls(void) {
+    Byte data[4136] = {0};
+    Byte table[] = {
+        0,16,0,0, 16,0,0,0, 0xe5,0xaf, 0xf5,0xaf, 0xfd,0xaf, 0,0,
+        0,32,0,0, 12,0,0,0, 13,0xa0, 21,0xa0,
+        0,48,0,0, 12,0,0,0, 0,0xa0, 0,0
+    };
+    Layout m;
+    memset(&m, 0, sizeof m);
+    m.image = 0x5000;
+    m.s[DATA].rva = 4096; m.s[DATA].size = 4128;
+    m.s[RDATA].rva = 0x3000; m.s[RDATA].raw = 4128; m.s[RDATA].size = 8;
+    m.marker = 4061; m.tail = 4101; m.probe = 0x200; m.entry = 0x100;
+    put64(data + 4069, 0x140000200UL);
+    put64(data + 4085, 0x140000200UL);
+    put64(data + 4093, 0x140001fddUL);
+    put64(data + 4109, 0x140000200UL);
+    put64(data + 4117, 0x140001fddUL);
+    put64(data + 4128, 0x140000100UL);
+    long len = sizeof table;
+    const char *err = relocations(data, table, len, 0, &m);
+    if (err || m.pages != 3 || m.slots != 6) return 0;
+    /* Duplicate, overlap within/across pages, misplaced or nonzero pad,
+     * repeated or descending page, truncated slot, wrong page, bad size. */
+    int at[] = {10, 10, 24, 12, 14, 16, 28, 26, 28, 4, 4};
+    int value[] = {0xafe5, 0xafec, 0xa004, 0, 1, 0x1000, 0x1000, 0xa019, 0x4000, 8, 14};
+    const char *why[] = {"format:reloc-order", "format:reloc-order", "format:reloc-order",
+        "format:reloc-type", "format:reloc-type", "format:reloc-page", "format:reloc-page",
+        "policy:reloc-source", "policy:reloc-source", "format:reloc-size", "format:reloc-size"};
+    int count = sizeof at / sizeof at[0];
+    for (int i = 0; i < count; i++) {
+        int off = at[i];
+        long saved = u16(table + off);
+        table[off] = value[i];
+        table[off + 1] = value[i] >> 8;
+        err = relocations(data, table, len, 0, &m);
+        table[off] = saved;
+        table[off + 1] = saved >> 8;
+        if (!err || strcmp(err, why[i])) {
+            fprintf(stderr, "PE_HYGIENE reloc_mutant=%d expected=%s actual=%s\n", i, why[i], err ? err : "accepted");
+            return 0;
+        }
+    }
+    err = relocations(data, table, len, 1, &m);
+    if (!err || strcmp(err, "policy:reloc-source")) return 0;
+    err = relocations(data, table, 28, 0, &m);
+    if (!err || strcmp(err, "policy:reloc-entry")) return 0;
+    err = relocations(data, table, 35, 0, &m);
+    if (!err || strcmp(err, "format:reloc-header")) return 0;
+    err = relocations(data, table, len - 1, 0, &m);
+    if (!err || strcmp(err, "format:reloc-size")) return 0;
+    /* Remove each VA route separately, keeping a well-formed even block.
+     * Failure must be the relocated reference, not the directory length. */
+    const char *missing[] = {"sample:fn_init", "sample:fixup", "sample:strfix"};
+    for (int i = 0; i < 3; i++) {
+        Byte cut[sizeof table - 4];
+        memcpy(cut, table, 8);
+        cut[4] = 12;
+        long pos = 8;
+        for (int j = 0; j < 3; j++) {
+            if (j == i) continue;
+            memcpy(cut + pos, table + 8 + 2*j, 2);
+            pos += 2;
+        }
+        memcpy(cut + pos, table + 16, len - 16);
+        err = relocations(data, cut, sizeof cut, 0, &m);
+        if (!err || strcmp(err, missing[i])) return 0;
+    }
+    /* Without the sample oracle, both ends of the image still matter. */
+    m.probe = 0;
+    put64(data + 4069, 0x13fffffffUL);
+    err = relocations(data, table, len, 0, &m);
+    if (!err || strcmp(err, "policy:reloc-target")) return 0;
+    put64(data + 4069, 0x140005000UL);
+    err = relocations(data, table, len, 0, &m);
+    if (!err || strcmp(err, "policy:reloc-target")) return 0;
+    return count + 4 + 3 + 2;
+}
+
 /* Mutate only the private copy of a validated compiler output. Check the
  * specific rejection so that a broken positive path cannot kill mutants. */
 static int controls(Byte *p, long n, int arm, Layout *m) {
@@ -419,12 +592,16 @@ static int controls(Byte *p, long n, int arm, Layout *m) {
     if (checksum(odd, sizeof odd) != 8) return 0;
     long sec = m->pe + 264, opt = m->pe + 24;
     long r = m->s[RSRC].raw, ver = r + align_up(160 + sizeof manifest - 1, 4);
+    long rel = m->s[RELOC].raw, last = rel + m->s[RELOC].size - 12;
     long at[] = {m->pe + 4, sec + 39, sec + 40 + 12, sec + 40 + 20, opt + 17,
         opt + 120, opt + 212, m->s[IDATA].raw + m->iat - 8,
         m->s[IDATA].raw + m->iat + u32(p + opt + 124) - 1, opt + 144,
         opt + 128, r + 4, r + 20, r + 24, r + 96, r + 120, r + 124, r + 128,
         r + 132, r + 144, r + 148, r + 160, ver, ver + 40, ver + 48, ver + 184,
         r + m->s[RSRC].size - 4, m->pe + 8, 2, opt + 64,
+        m->pe + 22, opt + 70, opt + 70, opt + 71, opt + 152, opt + 156,
+        sec + 40*RDATA + 39, sec + 40*RELOC + 39, sec + 40*RDATA + 8,
+        m->s[RDATA].raw, m->s[RDATA].raw + 8, last, last + 4, last + 9, last + 10, last + 12,
         m->marker + 8, m->marker + 24, m->marker + 32};
     const char *why[] = {"policy:machine", "policy:w+x", "format:section-rva", "format:section-raw",
         "format:entry", "format:imports", "format:imports", "format:imports", "format:imports",
@@ -433,12 +610,18 @@ static int controls(Byte *p, long n, int arm, Layout *m) {
         "format:resources", "format:resources", "format:resources", "format:resources",
         "policy:manifest", "policy:version", "policy:version", "policy:version", "policy:version",
         "policy:version", "policy:timestamp", "policy:timestamp", "policy:checksum",
+        "policy:executable", "policy:executable", "policy:executable", "policy:executable",
+        "format:reloc-directory", "format:reloc-directory", "policy:permissions", "policy:permissions",
+        "format:rdata", "policy:entry-va", "format:reloc-padding", "format:reloc-page",
+        "format:reloc-size", "format:reloc-type", "format:reloc-type", "format:reloc-padding",
         "sample:fn_init", "sample:fixup", "sample:strfix"};
     const char *err = inspect(p, n - 1, arm, 1, &bad);
     if (!err || strcmp(err, "format:section-raw")) return 0;
     int count = sizeof at / sizeof at[0] - (arm ? 3 : 0);
     for (int i = 0; i < count; i++) {
-        Byte mask = i == 1 || i == 4 ? 128 : 1;
+        Byte mask = at[i] == sec + 39 || at[i] == opt + 17 ? 128 : 1;
+        if (at[i] == opt + 70) mask = at[i-1] == at[i] ? 64 : 32;
+        if (at[i] == last + 9) mask = 16;
         p[at[i]] ^= mask;
         err = inspect(p, n, arm, 1, &bad);
         p[at[i]] ^= mask;
@@ -485,12 +668,14 @@ static int check(const char *path, int arm, int sample) {
         fprintf(stderr, "PE_HYGIENE FAIL target=win/%s file=%s build=%s bytes=%ld sha256=%s reason=%s\n", target, path, build, n, sha, reason);
     } else {
         printf("%s PASS target=win/%s role=%s file=%s build=%s sha256=%s bytes=%ld image=%ld "
-               "text_rx=%ld data_rw=%ld idata_rw=%ld bss_rw=%ld rsrc_r=%ld imports=%ld overlay=%ld "
-               "stage=%s certificate=%ld timestamp=%ld checksum=%ld dll_flags=0x%lx reloc_pages=0 reloc_slots=0 va_checks=%d negatives=%d\n",
-               sample ? "PE_SAMPLE" : "PE_HYGIENE", target, sample ? "sample" : m.pe == 64 ? "pe" : "ape", path, build, sha, n, m.image,
-               m.s[TEXT].size, m.s[DATA].size, m.s[IDATA].size, m.s[BSS].size, m.s[RSRC].size,
-               m.imports, n - m.end - m.cert, m.cert ? "certificate-present" : "unsigned", m.cert, u32(p + m.pe + 8), u32(p + m.pe + 88),
-               u16(p + m.pe + 94), sample && !arm ? 3 : 0, killed);
+               "text_rx=%ld data_rw=%ld idata_rw=%ld bss_rw=%ld rdata_r=%ld reloc_r=%ld rsrc_r=%ld imports=%ld overlay=%ld "
+               , sample ? "PE_SAMPLE" : "PE_HYGIENE", target, sample ? "sample" : m.pe == 64 ? "pe" : "ape",
+               path, build, sha, n, m.image, m.s[TEXT].size, m.s[DATA].size, m.s[IDATA].size, m.s[BSS].size,
+               m.s[RDATA].size, m.s[RELOC].size, m.s[RSRC].size, m.imports, n - m.end - m.cert);
+        printf("stage=%s certificate=%ld timestamp=%ld checksum=%ld coff_flags=0x%lx dll_flags=0x%lx "
+               "reloc_pages=%ld reloc_slots=%ld va_checks=%d rebase_deltas=2 negatives=%d\n",
+               m.cert ? "certificate-present" : "unsigned", m.cert, u32(p + m.pe + 8), u32(p + m.pe + 88),
+               u16(p + m.pe + 22), u16(p + m.pe + 94), m.pages, m.slots, sample && !arm ? 6 : 1, killed);
     }
     free(p);
     return !reason;
@@ -510,7 +695,9 @@ static int probe(char *cx, char *dir, int arm) {
         fputs("int (*direct)(void) = probe;\n"
               "struct P {unsigned long tag; int (*fn)(void); unsigned long *data;};\n"
               "struct P row = {0x6b01110244cdabcdUL,probe,&marker};\n"
-              "int main(void){ (*row.data)++; return row.fn()!=direct() || probe()!=direct() || marker!=0x67543210bcdef982UL; }\n", f);
+              "unsigned long gap[512] = {1};\n"
+              "struct P tail = {0x431abdc975310246UL,probe,&marker};\n"
+              "int main(void){ (*row.data)++; return row.fn()!=direct() || probe()!=direct() || marker!=0x67543210bcdef982UL || tail.fn()!=direct() || tail.data!=&marker || !gap[0]; }\n", f);
     }
     int bad = ferror(f);
     if (fclose(f) || bad) return 0;
@@ -539,6 +726,8 @@ int main(int argc, char **argv) {
     int x = probe(argv[1], dir, 0);
     int a = probe(argv[1], dir, 1);
     if (cx_rmtree(dir)) { fprintf(stderr, "PE_HYGIENE FAIL reason=cleanup\n"); return 2; }
-    printf("PE_HYGIENE %s samples=%d/2\n", x && a ? "PASS" : "FAIL", x + a);
-    return x && a ? 0 : 1;
+    int negative = relocation_controls();
+    int ok = x && a && negative;
+    printf("PE_HYGIENE %s samples=%d/2 reloc_fixture=%d/1 reloc_negatives=%d\n", ok ? "PASS" : "FAIL", x + a, !!negative, negative);
+    return ok ? 0 : 1;
 }
