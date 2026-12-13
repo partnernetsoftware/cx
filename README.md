@@ -76,12 +76,18 @@ The libraries live in [partnernetsoftware/cx-pkgs](https://github.com/partnernet
 <a id="windows-signing"></a>
 ## Windows signing
 
-The owner must configure the `release-signing` environment with required
-reviewers and a custom deployment policy limited to protected release tags
-(`v*`, no branches). Protect those tags in the repository ruleset. Company
-signing checks the policy and the current tag before requesting a signature.
-The draft stays private until the signed APE passes all six native checks
-and Defender. Qualification alone never authorizes publication.
+Dispatch `release-sign-publish.yml` on `main` with `tag` and `candidate_run_id`.
+The controller verifies the tagged APE Matrix build, six native receipts and
+release gate against the tag commit and unsigned bytes. A failed draft step
+does not invalidate those checks. Keep release tags protected by `release-tags`.
+
+The `release-signing` environment admits only the `main` branch, not tags.
+The agent uses `cx-release-signing` and the `minicon-public` certificate
+profile without a human reviewer. After Authenticode, Defender and six native
+checks pass for the same signed bytes, the controller automatically creates
+or updates a draft, verifies its remote assets and publishes it. It refuses
+published releases. Qualification alone does not publish; `release_eligible`
+is not a publication switch.
 
 <a id="license"></a>
 ## License
