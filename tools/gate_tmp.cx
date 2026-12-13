@@ -32,11 +32,17 @@ static const char *gate_root(void) {
     return dir;
 }
 
-static int gate_invoke(char **av) {
+static int gate_refuse(const char *stage, int code) {
+    fprintf(stderr, "REFUSE private ACL stage=%s code=%d\n", stage, code);
+    return 0;
+}
+
+static int gate_invoke(const char *stage, char **av) {
     char *text = 0;
     size_t n = 0;
     int rc = cx_runv_timeout(av, 10, &text, &n);
     if (rc && text) fwrite(text, 1, n, stderr);
+    if (rc) gate_refuse(stage, rc);
     free(text);
     return rc;
 }
@@ -61,6 +67,7 @@ static int gate_user(char *program, char *sid, int cap) {
             }
         }
     }
+    if (!ok) gate_refuse(rc ? "whoami" : "sid-parse", rc ? rc : (int)n);
     free(text);
     return ok;
 }
@@ -68,61 +75,90 @@ static int gate_user(char *program, char *sid, int cap) {
 /* icacls /save emits UTF-16LE filename and SDDL lines. Require a protected
  * DACL with exactly the inheritable full-control ACE we asked for. */
 static int gate_saved_acl(const char *file, const char *sid) {
-    FILE *f = fopen(file, "rb");
-    if (!f) return 0;
+    /* CX fopen ignores 'b' on PE. Use UCRT _O_BINARY explicitly; don't
+     * conflate a short UTF-16 code unit or a read error with EOF. */
+    int fd = open(file, 0x8000, 0);
+    if (fd < 0) return gate_refuse("save-open", errno);
+    unsigned char data[4096];
+    int used = 0;
+    while (used < (int)sizeof data) {
+        int got = read(fd, data + used, sizeof data - used);
+        if (got < 0) {
+            int err = errno;
+            close(fd);
+            return gate_refuse("save-read", err);
+        }
+        if (!got) break;
+        used += got;
+    }
+    if (close(fd)) return gate_refuse("save-close", errno);
+    if (!used || used == sizeof data || (used & 1)) return gate_refuse("save-size", used);
     char acl[512], ace[256];
     int line = 0, n = 0;
-    unsigned char c[2];
-    while (fread(c, 1, 2, f) == 2) {
-        if (c[0] == '\n' && !c[1]) { line++; continue; }
-        if (!line || (c[0] == '\r' && !c[1])) continue;
-        if (line != 1 || c[1] || !c[0] || n == (int)sizeof acl - 1) { line = -1; break; }
-        acl[n++] = c[0];
+    for (int i = 0; i < used; i += 2) {
+        int ch = data[i] + 256 * data[i+1];
+        if (ch == '\r' && i + 3 < used && data[i+2] == '\n' && !data[i+3]) continue;
+        if (ch == '\n') { line++; continue; }
+        if (!line) continue;
+        if (line != 1 || ch < 32 || ch > 126 || n == (int)sizeof acl - 1)
+            return gate_refuse("save-format", i);
+        acl[n++] = (char)ch;
     }
-    int ok = !ferror(f) && line == 2;
-    if (fclose(f) || !ok) return 0;
+    if (line != 2 || !n) return gate_refuse("save-lines", line);
     acl[n] = 0;
-    if (strncmp(acl, "D:P", 3)) return 0;
+    if (strncmp(acl, "D:P", 3)) return gate_refuse("unprotected-dacl", n);
     const char *p = acl + 3;
     if (!strncmp(p, "AI", 2)) p += 2;
+    snprintf(ace, sizeof ace, "(A;OICI;FA;;;%s)", sid);
+    if (!strcmp(p, ace)) return 1;
     /* SDDL abbreviates well-known service SIDs. */
     if (!strcmp(sid, "S-1-5-18")) sid = "SY";
     else if (!strcmp(sid, "S-1-5-19")) sid = "LS";
     else if (!strcmp(sid, "S-1-5-20")) sid = "NS";
+    else return gate_refuse("ace-mismatch", n);
     snprintf(ace, sizeof ace, "(A;OICI;FA;;;%s)", sid);
-    return !strcmp(p, ace);
+    if (strcmp(p, ace)) return gate_refuse("ace-mismatch", n);
+    return 1;
 }
 
 /* Nothing may have been placed in the directory while its ACL was inherited.
  * In particular, do not let /save follow an existing gate.acl. */
 static int gate_empty(const char *dir) {
     void *dp = opendir(dir);
-    if (!dp) return 0;
+    if (!dp) return gate_refuse("empty-open", errno);
     struct dirent *de;
     errno = 0;
     while ((de = readdir(dp))) {
         if (strcmp(de->d_name, ".") && strcmp(de->d_name, "..")) break;
     }
-    int ok = !de && !errno;
-    return closedir(dp) == 0 && ok;
+    int err = errno;
+    int found = de != 0;
+    if (closedir(dp)) return gate_refuse("empty-close", errno);
+    if (found) return gate_refuse("not-empty", 1);
+    if (err) return gate_refuse("empty-read", err);
+    return 1;
 }
 
 static int gate_secure(char *dir) {
     const char *system = getenv("SystemRoot");
-    if (!system || !gate_absolute(system)) return 0;
-    char tool[1024], sid[192], grant[224], file[2048];
-    int n = snprintf(tool, sizeof tool, "%s\\System32\\whoami.exe", system);
-    if (n < 0 || n >= (int)sizeof tool || !gate_user(tool, sid, sizeof sid)) return 0;
+    if (!system || !gate_absolute(system)) return gate_refuse("system-root", 0);
+    /* PE ARM64 getenv reuses one buffer. cx_runv_timeout reads TEMP, so
+     * materialize both absolute names before launching the first child. */
+    char who[1024], tool[1024], sid[192], grant[224], file[2048];
+    int n = snprintf(who, sizeof who, "%s\\System32\\whoami.exe", system);
+    if (n < 0 || n >= (int)sizeof who) return gate_refuse("whoami-path", n);
     n = snprintf(tool, sizeof tool, "%s\\System32\\icacls.exe", system);
-    if (n < 0 || n >= (int)sizeof tool) return 0;
+    if (n < 0 || n >= (int)sizeof tool) return gate_refuse("icacls-path", n);
     n = snprintf(file, sizeof file, "%s\\gate.acl", dir);
-    if (n < 0 || n >= (int)sizeof file) return 0;
+    if (n < 0 || n >= (int)sizeof file) return gate_refuse("save-path", n);
+    if (!gate_user(who, sid, sizeof sid)) return 0;
     snprintf(grant, sizeof grant, "*%s:(OI)(CI)F", sid);
     char *set[] = {tool, dir, "/grant:r", grant, "/inheritance:r", "/q", 0};
     char *save[] = {tool, dir, "/save", file, "/q", 0};
-    if (gate_invoke(set) || !gate_empty(dir)) return 0;
-    int ok = !gate_invoke(save) && gate_saved_acl(file, sid);
-    return !unlink(file) && ok;
+    if (gate_invoke("grant", set) || !gate_empty(dir)) return 0;
+    int ok = !gate_invoke("save", save) && gate_saved_acl(file, sid);
+    if (unlink(file)) return gate_refuse("save-unlink", errno);
+    return ok;
 }
 #else
 static int gate_sep(char c) { return c == '/'; }
@@ -168,7 +204,8 @@ int gate_tmp(char *out, int cap, const char *prefix) {
     }
     if (gate_create(out, cap, dir, prefix)) {
         out[0] = 0;
-        fprintf(stderr, "REFUSE %s private scratch under %s\n", prefix, dir);
+        /* Environment lookups during setup may invalidate dir. */
+        fprintf(stderr, "REFUSE %s private scratch\n", prefix);
         return -1;
     }
     return 0;
