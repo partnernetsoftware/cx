@@ -1,0 +1,695 @@
+/* tools/pe-shape.cx -- Read-only PE32+ structural shape inspector & oracle differ.
+ * Usage:
+ *   pe-shape <pe.exe>
+ *   pe-shape --diff <cx.exe> <ref.exe>
+ *   pe-shape --diff-tsv <cx.exe> <baseline.tsv> <target>
+ */
+
+enum {
+    PE_MAX_SECS = 64,
+    PE_MAX_DLLS = 64,
+    PE_NUM_DIRS = 16
+};
+
+typedef struct {
+    char name[16];
+    unsigned int vsize;
+    unsigned int vaddr;
+    unsigned int rsize;
+    unsigned int roff;
+    unsigned int chars;
+} PeSec;
+
+typedef struct {
+    int ok;
+    int nsec;
+    PeSec secs[PE_MAX_SECS];
+    unsigned int e_lfanew;
+    unsigned char link_maj, link_min;
+    unsigned long stack_reserve, stack_commit;
+    unsigned int entry_rva;
+    int entry_at_text_start;
+    char entry_sec[16];
+    unsigned short dll_chars;
+    unsigned short subsystem;
+    unsigned short os_maj, os_min;
+    unsigned short sub_maj, sub_min;
+    unsigned int dir_rva[PE_NUM_DIRS];
+    unsigned int dir_sz[PE_NUM_DIRS];
+    int ndlls;
+    char dlls[PE_MAX_DLLS][64];
+    int nimports;
+    unsigned long writable_bytes;
+    unsigned long raw_writable_bytes;
+    unsigned long zero_run_4k_bytes;
+    int has_zero_run_4k;
+    int idata_writable;
+    int pdata_cov_pct;
+    int pdata_covered;
+    int has_wx;
+    int has_pdata;
+    int has_reloc;
+    int has_tls;
+    int has_debug;
+    int import_policy_ok;
+    int debug_rsds_ok;
+    char sec_summary[512];
+    char dll_summary[512];
+    char dir_summary[256];
+} PeShape;
+
+static int is_allowed_import_dll(const char *name) {
+    if (strcmp(name, "kernel32.dll") == 0) return 1;
+    const char *pfx = "api-ms-win-crt-";
+    const char *sfx = "-l1-1-0.dll";
+    size_t plen = strlen(pfx), slen = strlen(sfx), nlen = strlen(name);
+    if (nlen <= plen + slen) return 0;
+    if (memcmp(name, pfx, plen) != 0 || memcmp(name + nlen - slen, sfx, slen) != 0) return 0;
+    for (size_t i = plen; i < nlen - slen; i++) {
+        char c = name[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) return 0;
+    }
+    return 1;
+}
+
+static unsigned short rd16(const unsigned char *b, size_t off) {
+    return (unsigned short)((unsigned int)b[off] | ((unsigned int)b[off + 1] << 8));
+}
+
+static unsigned int rd32(const unsigned char *b, size_t off) {
+    return (unsigned int)b[off] | ((unsigned int)b[off + 1] << 8) |
+           ((unsigned int)b[off + 2] << 16) | ((unsigned int)b[off + 3] << 24);
+}
+
+static unsigned long rd64(const unsigned char *b, size_t off) {
+    return (unsigned long)rd32(b, off) | ((unsigned long)rd32(b, off + 4) << 32);
+}
+
+static long rva_to_off(const PeShape *p, unsigned int rva) {
+    for (int i = 0; i < p->nsec; i++) {
+        unsigned int start = p->secs[i].vaddr;
+        unsigned int span = p->secs[i].vsize > p->secs[i].rsize ? p->secs[i].vsize : p->secs[i].rsize;
+        if (rva >= start && rva < start + span) {
+            unsigned int delta = rva - start;
+            if (delta < p->secs[i].rsize) return (long)(p->secs[i].roff + delta);
+        }
+    }
+    return -1;
+}
+
+static void str_lower(char *dst, size_t cap, const char *src) {
+    size_t i = 0;
+    while (src[i] && i + 1 < cap) {
+        char c = src[i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c + ('a' - 'A'));
+        dst[i++] = c;
+    }
+    dst[i] = 0;
+}
+
+static int parse_pe(const char *path, PeShape *out) {
+    memset(out, 0, sizeof(*out));
+    FILE *f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "PE_SHAPE REFUSE open %s\n", path); return 0; }
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return 0; }
+    long fsz = ftell(f);
+    if (fsz < 128 || fsz > 64 * 1024 * 1024) { fclose(f); return 0; }
+    rewind(f);
+    unsigned char *buf = malloc((size_t)fsz);
+    if (!buf) { fclose(f); return 0; }
+    size_t got = fread(buf, 1, (size_t)fsz, f);
+    fclose(f);
+    if (got != (size_t)fsz) { free(buf); return 0; }
+
+    if (buf[0] != 'M' || buf[1] != 'Z') { free(buf); return 0; }
+    unsigned int pe_off = rd32(buf, 0x3c);
+    if (pe_off + 24 + 112 > (unsigned int)fsz) { free(buf); return 0; }
+    if (buf[pe_off] != 'P' || buf[pe_off + 1] != 'E' || buf[pe_off + 2] != 0 || buf[pe_off + 3] != 0) {
+        free(buf); return 0;
+    }
+
+    int nsec = (int)rd16(buf, pe_off + 6);
+    unsigned short opt_sz = rd16(buf, pe_off + 20);
+    unsigned int opt_off = pe_off + 24;
+    if (opt_off + opt_sz > (unsigned int)fsz) { free(buf); return 0; }
+    unsigned short magic = rd16(buf, opt_off);
+    if (magic != 0x20b) { free(buf); return 0; } /* PE32+ only */
+
+    out->e_lfanew = pe_off;
+    out->link_maj = buf[opt_off + 2];
+    out->link_min = buf[opt_off + 3];
+    out->entry_rva = rd32(buf, opt_off + 16);
+    out->os_maj = rd16(buf, opt_off + 40);
+    out->os_min = rd16(buf, opt_off + 42);
+    out->sub_maj = rd16(buf, opt_off + 48);
+    out->sub_min = rd16(buf, opt_off + 50);
+    out->subsystem = rd16(buf, opt_off + 68);
+    out->dll_chars = rd16(buf, opt_off + 70);
+    out->stack_reserve = rd64(buf, opt_off + 72);
+    out->stack_commit = rd64(buf, opt_off + 80);
+    unsigned int ndirs = rd32(buf, opt_off + 108);
+    if (ndirs > PE_NUM_DIRS) ndirs = PE_NUM_DIRS;
+    for (unsigned int i = 0; i < ndirs; i++) {
+        unsigned int doff = opt_off + 112 + i * 8;
+        if (doff + 8 <= (unsigned int)fsz) {
+            out->dir_rva[i] = rd32(buf, doff);
+            out->dir_sz[i] = rd32(buf, doff + 4);
+        }
+    }
+
+    unsigned int sec_off = opt_off + opt_sz;
+    if (nsec > PE_MAX_SECS) nsec = PE_MAX_SECS;
+    out->nsec = nsec;
+    strcpy(out->entry_sec, "NONE");
+    for (int i = 0; i < nsec; i++) {
+        unsigned int o = sec_off + (unsigned int)i * 40;
+        if (o + 40 > (unsigned int)fsz) { out->nsec = i; break; }
+        PeSec *s = &out->secs[i];
+        int nl = 0;
+        while (nl < 8 && buf[o + nl] != 0) { s->name[nl] = (char)buf[o + nl]; nl++; }
+        s->name[nl] = 0;
+        s->vsize = rd32(buf, o + 8);
+        s->vaddr = rd32(buf, o + 12);
+        s->rsize = rd32(buf, o + 16);
+        s->roff = rd32(buf, o + 20);
+        s->chars = rd32(buf, o + 36);
+        if ((s->chars & 0x80000000u) != 0) {
+            out->writable_bytes += (unsigned long)(s->vsize > s->rsize ? s->vsize : s->rsize);
+            out->raw_writable_bytes += (unsigned long)s->rsize;
+            if (s->roff > 0 && s->rsize >= 4096 && (unsigned long)s->roff + s->rsize <= (unsigned long)fsz) {
+                unsigned int run = 0;
+                for (unsigned int b = 0; b < s->rsize; b++) {
+                    if (buf[s->roff + b] == 0) {
+                        run++;
+                    } else {
+                        if (run >= 4096) out->zero_run_4k_bytes += (unsigned long)run;
+                        run = 0;
+                    }
+                }
+                if (run >= 4096) out->zero_run_4k_bytes += (unsigned long)run;
+            }
+        }
+        if ((s->chars & 0x80000000u) != 0 && (s->chars & 0x20000000u) != 0) {
+            out->has_wx = 1;
+        }
+        unsigned int span = s->vsize > s->rsize ? s->vsize : s->rsize;
+        if (out->entry_rva >= s->vaddr && out->entry_rva < s->vaddr + span) {
+            snprintf(out->entry_sec, sizeof(out->entry_sec), "%s", s->name);
+        }
+        if (strcmp(s->name, ".text") == 0 && out->entry_rva == s->vaddr) out->entry_at_text_start = 1;
+        if (out->dir_rva[1] != 0 && out->dir_rva[1] >= s->vaddr && out->dir_rva[1] < s->vaddr + span) {
+            if ((s->chars & 0x80000000u) != 0) out->idata_writable = 1;
+        }
+        if (strcmp(s->name, ".pdata") == 0) out->has_pdata = 1;
+        if (strcmp(s->name, ".reloc") == 0) out->has_reloc = 1;
+        if (strcmp(s->name, ".tls") == 0) out->has_tls = 1;
+    }
+    out->has_zero_run_4k = out->zero_run_4k_bytes > 0 ? 1 : 0;
+    if (out->dir_rva[3] != 0 && out->dir_sz[3] >= 12u && (out->dir_sz[3] % 12u) == 0) {
+        long poff = rva_to_off(out, out->dir_rva[3]);
+        unsigned int text_rva = 0, text_vsz = 0;
+        for (int i = 0; i < out->nsec; i++) {
+            if (strcmp(out->secs[i].name, ".text") == 0) {
+                text_rva = out->secs[i].vaddr;
+                text_vsz = out->secs[i].vsize;
+                break;
+            }
+        }
+        if (poff >= 0 && text_vsz > 0 && (unsigned long)poff + (unsigned long)out->dir_sz[3] <= (unsigned long)fsz) {
+            unsigned long covered = 0;
+            unsigned int nent = out->dir_sz[3] / 12u;
+            unsigned int prev_end = text_rva;
+            int valid = 1;
+            for (unsigned int e = 0; e < nent; e++) {
+                unsigned long eo = (unsigned long)poff + (unsigned long)e * 12u;
+                unsigned int beg = rd32(buf, (size_t)eo);
+                unsigned int end = rd32(buf, (size_t)eo + 4u);
+                unsigned int uwr = rd32(buf, (size_t)eo + 8u);
+                if (end <= beg || beg < text_rva || end > text_rva + text_vsz || beg < prev_end) {
+                    valid = 0;
+                    break;
+                }
+                long uwoff = rva_to_off(out, uwr);
+                if (uwoff < 0 || (unsigned long)uwoff + 4u > (unsigned long)fsz || (buf[uwoff] & 7u) != 1u) {
+                    valid = 0;
+                    break;
+                }
+                unsigned int prolog = buf[uwoff + 1], ncodes = buf[uwoff + 2];
+                if ((unsigned long)uwoff + 4u + (unsigned long)ncodes * 2u > (unsigned long)fsz) {
+                    valid = 0;
+                    break;
+                }
+                long coff = rva_to_off(out, beg);
+                if (coff >= 0 && (unsigned long)coff + 4u <= (unsigned long)fsz) {
+                    if (buf[coff] == 0x55 && buf[coff + 1] == 0x48 && buf[coff + 2] == 0x89 && buf[coff + 3] == 0xe5) {
+                        if (prolog != 4u || ncodes != 2u || buf[uwoff + 3] != 0x05u ||
+                            buf[uwoff + 4] != 4u || buf[uwoff + 5] != 0x03u ||
+                            buf[uwoff + 6] != 1u || buf[uwoff + 7] != 0x50u) {
+                            valid = 0;
+                            break;
+                        }
+                    } else if (buf[coff] == 0x48 && buf[coff + 1] == 0x83 && buf[coff + 2] == 0xec) {
+                        unsigned int imm = buf[coff + 3];
+                        unsigned int want_op = (imm >= 8u && (imm & 7u) == 0u && imm <= 128u)
+                            ? (((imm / 8u - 1u) << 4) | 2u) : 0xffu;
+                        if (prolog != 4u || ncodes != 1u || buf[uwoff + 3] != 0u ||
+                            buf[uwoff + 4] != 4u || buf[uwoff + 5] != want_op) {
+                            valid = 0;
+                            break;
+                        }
+                    } else if ((buf[coff] == 0xff && buf[coff + 1] == 0x25) || buf[coff] == 0xc3) {
+                        if (prolog != 0u || ncodes != 0u || buf[uwoff + 3] != 0u) {
+                            valid = 0;
+                            break;
+                        }
+                    }
+                }
+                covered += (unsigned long)(end - beg);
+                prev_end = end;
+            }
+            if (valid) {
+                unsigned long pct = (covered * 100u) / (unsigned long)text_vsz;
+                if (pct > 100u) pct = 100u;
+                out->pdata_cov_pct = (int)pct;
+                out->pdata_covered = (covered * 100u >= (unsigned long)text_vsz * 80u) ? 1 : 0;
+            }
+        }
+    }
+    if (out->dir_rva[3] != 0 && out->dir_sz[3] != 0) out->has_pdata = 1;
+    if (out->dir_rva[5] != 0 && out->dir_sz[5] != 0) out->has_reloc = 1;
+    if (out->dir_rva[6] != 0 || out->dir_sz[6] != 0) {
+        out->has_debug = 1;
+        long doff = rva_to_off(out, out->dir_rva[6]);
+        if (out->dir_sz[6] == 28u && doff >= 0 && (size_t)doff + 28u <= (size_t)fsz) {
+            unsigned int dtype = rd32(buf, (size_t)doff + 12u);
+            unsigned int dlen = rd32(buf, (size_t)doff + 16u);
+            unsigned int drva = rd32(buf, (size_t)doff + 20u);
+            unsigned int dptr = rd32(buf, (size_t)doff + 24u);
+            if (dtype == 2u && dlen > 24u && drva != 0u && rva_to_off(out, drva) == (long)dptr &&
+                (size_t)dptr + (size_t)dlen <= (size_t)fsz &&
+                memcmp(buf + dptr, "RSDS", 4) == 0 && rd32(buf, (size_t)dptr + 20u) != 0u &&
+                buf[dptr + 24u] != 0) {
+                int has_nul = 0;
+                for (unsigned int pi = 24u; pi < dlen; pi++) {
+                    if (buf[dptr + pi] == 0) { has_nul = 1; break; }
+                }
+                if (has_nul) {
+                    for (int si = 0; si < out->nsec; si++) {
+                        if (strcmp(out->secs[si].name, ".text") == 0 &&
+                            (size_t)out->secs[si].roff + (size_t)out->secs[si].vsize <= (size_t)fsz) {
+                            char gh[65];
+                            unsigned char want[16];
+                            memset(want, 0, 16);
+                            cx_sha256_hex(buf + out->secs[si].roff, out->secs[si].vsize, gh);
+                            for (int gi = 0; gi < 32; gi++) {
+                                int v = gh[gi] <= '9' ? gh[gi] - '0' : gh[gi] - 'a' + 10;
+                                want[gi >> 1] |= (unsigned char)(gi & 1 ? v : v << 4);
+                            }
+                            if (memcmp(buf + dptr + 4u, want, 16) == 0) out->debug_rsds_ok = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (out->dir_rva[9] != 0 || out->dir_sz[9] != 0) out->has_tls = 1;
+
+    /* Parse Import Directory Table (dir[1]) and validate each raw descriptor */
+    out->import_policy_ok = 1;
+    if (out->dir_rva[1] != 0 && out->dir_sz[1] != 0) {
+        long imp_off = rva_to_off(out, out->dir_rva[1]);
+        if (imp_off >= 0) {
+            for (int d = 0; d < PE_MAX_DLLS; d++) {
+                size_t desc = (size_t)imp_off + (size_t)d * 20;
+                if (desc + 20 > (size_t)fsz) { out->import_policy_ok = 0; break; }
+                unsigned int ilt_rva = rd32(buf, desc);
+                unsigned int name_rva = rd32(buf, desc + 12);
+                unsigned int iat_rva = rd32(buf, desc + 16);
+                if (ilt_rva == 0 && name_rva == 0 && iat_rva == 0) break;
+                long noff = rva_to_off(out, name_rva);
+                if (noff >= 0 && (size_t)noff < (size_t)fsz) {
+                    char tmp[64];
+                    size_t k = 0;
+                    while ((size_t)noff + k < (size_t)fsz && buf[noff + k] != 0 && k < 63) {
+                        tmp[k] = (char)buf[noff + k]; k++;
+                    }
+                    tmp[k] = 0;
+                    int truncated = ((size_t)noff + k >= (size_t)fsz || buf[noff + k] != 0);
+                    char low[64];
+                    str_lower(low, sizeof(low), tmp);
+                    if (truncated || k == 0 || !is_allowed_import_dll(low)) out->import_policy_ok = 0;
+                    int dup = 0;
+                    for (int j = 0; j < out->ndlls; j++) {
+                        if (strcmp(out->dlls[j], low) == 0) { dup = 1; break; }
+                    }
+                    if (!dup && out->ndlls < PE_MAX_DLLS) {
+                        snprintf(out->dlls[out->ndlls], 64, "%s", low);
+                        out->ndlls++;
+                    }
+                } else {
+                    out->import_policy_ok = 0;
+                }
+                unsigned int thunk_rva = ilt_rva ? ilt_rva : iat_rva;
+                long toff = rva_to_off(out, thunk_rva);
+                if (toff >= 0) {
+                    for (int t = 0; t < 4096; t++) {
+                        size_t to = (size_t)toff + (size_t)t * 8;
+                        if (to + 8 > (size_t)fsz) break;
+                        unsigned long entry = rd64(buf, to);
+                        if (entry == 0) break;
+                        out->nimports++;
+                    }
+                }
+            }
+        }
+    }
+    if (out->ndlls <= 0 || out->nimports <= 0) out->import_policy_ok = 0;
+    /* Sort DLL names */
+    for (int i = 0; i < out->ndlls; i++) {
+        for (int j = i + 1; j < out->ndlls; j++) {
+            if (strcmp(out->dlls[i], out->dlls[j]) > 0) {
+                char tmp[64];
+                strcpy(tmp, out->dlls[i]);
+                strcpy(out->dlls[i], out->dlls[j]);
+                strcpy(out->dlls[j], tmp);
+            }
+        }
+    }
+
+    /* Build summaries */
+    size_t sp = 0;
+    out->sec_summary[0] = 0;
+    for (int i = 0; i < out->nsec; i++) {
+        const PeSec *s = &out->secs[i];
+        char fl[8]; int fn = 0;
+        if (s->chars & 0x40000000u) fl[fn++] = 'R';
+        if (s->chars & 0x80000000u) fl[fn++] = 'W';
+        if (s->chars & 0x20000000u) fl[fn++] = 'X';
+        fl[fn] = 0;
+        int w = snprintf(out->sec_summary + sp, sizeof(out->sec_summary) - sp,
+                         "%s%s:%s", i ? "," : "", s->name, fl);
+        if (w > 0 && sp + (size_t)w < sizeof(out->sec_summary)) sp += (size_t)w;
+    }
+
+    size_t dp = 0;
+    out->dll_summary[0] = 0;
+    for (int i = 0; i < out->ndlls; i++) {
+        int w = snprintf(out->dll_summary + dp, sizeof(out->dll_summary) - dp,
+                         "%s%s", i ? "," : "", out->dlls[i]);
+        if (w > 0 && dp + (size_t)w < sizeof(out->dll_summary)) dp += (size_t)w;
+    }
+    if (out->ndlls == 0) strcpy(out->dll_summary, "NONE");
+
+    static const int key_dirs[8] = {0, 1, 2, 3, 5, 6, 9, 12};
+    static const char *key_names[8] = {"exp", "imp", "rsrc", "exc", "reloc", "dbg", "tls", "iat"};
+    size_t kp = 0;
+    out->dir_summary[0] = 0;
+    for (int i = 0; i < 8; i++) {
+        int id = key_dirs[i];
+        int pres = (out->dir_rva[id] != 0 && out->dir_sz[id] != 0) ? 1 : 0;
+        int w = snprintf(out->dir_summary + kp, sizeof(out->dir_summary) - kp,
+                         "%s%s=%d", i ? "," : "", key_names[i], pres);
+        if (w > 0 && kp + (size_t)w < sizeof(out->dir_summary)) kp += (size_t)w;
+    }
+
+    free(buf);
+    out->ok = 1;
+    return 1;
+}
+
+static void print_shape(const PeShape *p) {
+    printf("e_lfanew=0x%x\n", p->e_lfanew);
+    printf("linker_ver=%u.%u\n", (unsigned int)p->link_maj, (unsigned int)p->link_min);
+    printf("stack_reserve=%lu\n", p->stack_reserve);
+    printf("stack_commit=%lu\n", p->stack_commit);
+    printf("entry_at_text_start=%d\n", p->entry_at_text_start);
+    printf("sections=%d\n", p->nsec);
+    printf("sec_layout=%s\n", p->sec_summary);
+    printf("entry_sec=%s\n", p->entry_sec);
+    printf("dll_chars=0x%04x\n", (unsigned int)p->dll_chars);
+    printf("subsystem=%u\n", (unsigned int)p->subsystem);
+    printf("os_ver=%u.%u\n", (unsigned int)p->os_maj, (unsigned int)p->os_min);
+    printf("sub_ver=%u.%u\n", (unsigned int)p->sub_maj, (unsigned int)p->sub_min);
+    printf("import_dlls=%s\n", p->dll_summary);
+    printf("import_dll_count=%d\n", p->ndlls);
+    printf("import_fn_count=%d\n", p->nimports);
+    printf("data_dirs=%s\n", p->dir_summary);
+    printf("idata_writable=%d\n", p->idata_writable);
+    printf("writable_bytes=%lu\n", p->writable_bytes);
+    printf("raw_writable_bytes=%lu\n", p->raw_writable_bytes);
+    printf("zero_run_4k_bytes=%lu\n", p->zero_run_4k_bytes);
+    printf("has_zero_run_4k=%d\n", p->has_zero_run_4k);
+    printf("pdata_cov_pct=%d\n", p->pdata_cov_pct);
+    printf("pdata_covered=%d\n", p->pdata_covered);
+    printf("has_wx=%d\n", p->has_wx);
+    printf("has_pdata=%d\n", p->has_pdata);
+    printf("has_reloc=%d\n", p->has_reloc);
+    printf("has_tls=%d\n", p->has_tls);
+    printf("has_debug=%d\n", p->has_debug);
+}
+
+static int cmp_str_metric(const char *name, const char *a, const char *b) {
+    if (strcmp(a, b) != 0) {
+        printf("PE_SHAPE_DIFF %s cx=%s ref=%s\n", name, a, b);
+        return 1;
+    }
+    return 0;
+}
+
+static int cmp_int_metric(const char *name, long a, long b) {
+    if (a != b) {
+        printf("PE_SHAPE_DIFF %s cx=%ld ref=%ld\n", name, a, b);
+        return 1;
+    }
+    return 0;
+}
+
+static int cmp_hex_metric(const char *name, unsigned int a, unsigned int b) {
+    if (a != b) {
+        printf("PE_SHAPE_DIFF %s cx=0x%04x ref=0x%04x\n", name, a, b);
+        return 1;
+    }
+    return 0;
+}
+
+static int diff_shapes(const PeShape *cx, const PeShape *ref) {
+    int diffs = 0;
+    char v1[32], v2[32];
+    diffs += cmp_int_metric("sections", cx->nsec, ref->nsec);
+    diffs += cmp_str_metric("sec_layout", cx->sec_summary, ref->sec_summary);
+    diffs += cmp_str_metric("entry_sec", cx->entry_sec, ref->entry_sec);
+    diffs += cmp_hex_metric("dll_chars", cx->dll_chars, ref->dll_chars);
+    diffs += cmp_int_metric("subsystem", cx->subsystem, ref->subsystem);
+    snprintf(v1, sizeof(v1), "%u.%u", cx->os_maj, cx->os_min);
+    snprintf(v2, sizeof(v2), "%u.%u", ref->os_maj, ref->os_min);
+    diffs += cmp_str_metric("os_ver", v1, v2);
+    snprintf(v1, sizeof(v1), "%u.%u", cx->sub_maj, cx->sub_min);
+    snprintf(v2, sizeof(v2), "%u.%u", ref->sub_maj, ref->sub_min);
+    diffs += cmp_str_metric("sub_ver", v1, v2);
+    diffs += cmp_str_metric("import_dlls", cx->dll_summary, ref->dll_summary);
+    diffs += cmp_int_metric("import_dll_count", cx->ndlls, ref->ndlls);
+    diffs += cmp_int_metric("import_fn_count", cx->nimports, ref->nimports);
+    diffs += cmp_str_metric("data_dirs", cx->dir_summary, ref->dir_summary);
+    diffs += cmp_int_metric("has_wx", cx->has_wx, ref->has_wx);
+    diffs += cmp_int_metric("has_pdata", cx->has_pdata, ref->has_pdata);
+    diffs += cmp_int_metric("has_reloc", cx->has_reloc, ref->has_reloc);
+    diffs += cmp_int_metric("has_tls", cx->has_tls, ref->has_tls);
+    diffs += cmp_int_metric("has_debug", cx->has_debug, ref->has_debug);
+    diffs += cmp_hex_metric("e_lfanew", cx->e_lfanew, ref->e_lfanew);
+    snprintf(v1, sizeof(v1), "%u.%u", (unsigned int)cx->link_maj, (unsigned int)cx->link_min);
+    snprintf(v2, sizeof(v2), "%u.%u", (unsigned int)ref->link_maj, (unsigned int)ref->link_min);
+    diffs += cmp_str_metric("linker_ver", v1, v2);
+    diffs += cmp_int_metric("stack_commit", (long)cx->stack_commit, (long)ref->stack_commit);
+    diffs += cmp_int_metric("entry_at_text_start", cx->entry_at_text_start, ref->entry_at_text_start);
+    diffs += cmp_int_metric("idata_writable", cx->idata_writable, ref->idata_writable);
+    diffs += cmp_int_metric("has_zero_run_4k", cx->has_zero_run_4k, ref->has_zero_run_4k);
+    diffs += cmp_int_metric("pdata_covered", cx->pdata_covered, ref->pdata_covered);
+    printf("PE_SHAPE_SUMMARY diffs=%d total=23 writable_cx=%lu raw_writable_cx=%lu zero_4k_cx=%lu pdata_cov_cx=%d\n",
+           diffs, cx->writable_bytes, cx->raw_writable_bytes, cx->zero_run_4k_bytes, cx->pdata_cov_pct);
+    return diffs;
+}
+
+static int parse_strict_long(const char *s, long lo, long hi, long *out) {
+    if (!s || !s[0]) return 0;
+    long v = 0;
+    for (size_t i = 0; s[i]; i++) {
+        if (s[i] < '0' || s[i] > '9') return 0;
+        if (v > 100000000L) return 0;
+        v = v * 10 + (s[i] - '0');
+    }
+    if (v < lo || v > hi) return 0;
+    *out = v;
+    return 1;
+}
+
+
+static void norm_data_dirs(const char *in, char *out, size_t n) {
+    /* Explicit policy: no-TLS (tls=0) and deterministic RSDS debug (dbg=1) are allowed. */
+    size_t j = 0;
+    const char *p = in;
+    while (*p && j + 1 < n) {
+        const char *c = strchr(p, ',');
+        size_t len = c ? (size_t)(c - p) : strlen(p);
+        int skip = (len >= 4 && (memcmp(p, "tls=", 4) == 0 || memcmp(p, "dbg=", 4) == 0));
+        if (!skip) {
+            if (j > 0 && j + 1 < n) out[j++] = ',';
+            for (size_t k = 0; k < len && j + 1 < n; k++) out[j++] = p[k];
+        }
+        if (!c) break;
+        p = c + 1;
+    }
+    out[j] = 0;
+}
+
+static int diff_against_baseline(const char *exe_path, const char *tsv_path, const char *target) {
+    PeShape cx;
+    if (!parse_pe(exe_path, &cx)) {
+        fprintf(stderr, "PE_SHAPE REFUSE parse %s\n", exe_path);
+        return 2;
+    }
+    FILE *f = fopen(tsv_path, "rb");
+    if (!f) { fprintf(stderr, "PE_SHAPE REFUSE open %s\n", tsv_path); return 2; }
+    char line[2048];
+    char seen_keys[32][64];
+    int n_seen = 0;
+    int found = 0;
+    long max_diffs = -1;
+    int diffs = 0;
+    int lno = 0;
+    while (fgets(line, sizeof(line), f)) {
+        lno++;
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = 0;
+        if (len == 0 || line[0] == '#' || (lno == 1 && strncmp(line, "target\t", 7) == 0)) continue;
+        char *cols[27];
+        int nc = 0;
+        char *p = line;
+        while (nc < 27) {
+            cols[nc++] = p;
+            char *tab = strchr(p, '\t');
+            if (!tab) break;
+            *tab = 0;
+            p = tab + 1;
+        }
+        if (nc != 25 || !cols[0][0]) {
+            fprintf(stderr, "PE_SHAPE REFUSE malformed row %s:%d cols=%d\n", tsv_path, lno, nc);
+            fclose(f); return 2;
+        }
+        for (int k = 0; k < n_seen; k++) {
+            if (strcmp(seen_keys[k], cols[0]) == 0) {
+                fprintf(stderr, "PE_SHAPE REFUSE duplicate target %s at %s:%d\n", cols[0], tsv_path, lno);
+                fclose(f); return 2;
+            }
+        }
+        if (strlen(cols[0]) >= 64) {
+            fprintf(stderr, "PE_SHAPE REFUSE key too long at %s:%d\n", tsv_path, lno);
+            fclose(f); return 2;
+        }
+        if (n_seen >= 32) {
+            fprintf(stderr, "PE_SHAPE REFUSE too many rows (>32) at %s:%d\n", tsv_path, lno);
+            fclose(f); return 2;
+        }
+        snprintf(seen_keys[n_seen++], 64, "%s", cols[0]);
+        long v_max, v_sec, v_sub, v_ndll, v_nfn, v_wx, v_pd, v_rl, v_tl, v_db;
+        long v_scom, v_ent0, v_idw, v_z4k, v_pcov;
+        if (!parse_strict_long(cols[1], 0, 23, &v_max) ||
+            !parse_strict_long(cols[2], 1, 64, &v_sec) ||
+            !parse_strict_long(cols[6], 0, 65535, &v_sub) ||
+            !parse_strict_long(cols[10], 0, 64, &v_ndll) ||
+            !parse_strict_long(cols[11], 0, 65535, &v_nfn) ||
+            !parse_strict_long(cols[13], 0, 1, &v_wx) ||
+            !parse_strict_long(cols[14], 0, 1, &v_pd) ||
+            !parse_strict_long(cols[15], 0, 1, &v_rl) ||
+            !parse_strict_long(cols[16], 0, 1, &v_tl) ||
+            !parse_strict_long(cols[17], 0, 1, &v_db) ||
+            !parse_strict_long(cols[20], 4096, 67108864, &v_scom) ||
+            !parse_strict_long(cols[21], 0, 1, &v_ent0) ||
+            !parse_strict_long(cols[22], 0, 1, &v_idw) ||
+            !parse_strict_long(cols[23], 0, 1, &v_z4k) ||
+            !parse_strict_long(cols[24], 0, 1, &v_pcov)) {
+            fprintf(stderr, "PE_SHAPE REFUSE invalid integer in %s:%d\n", tsv_path, lno);
+            fclose(f); return 2;
+        }
+        if (strcmp(cols[0], target) != 0) continue;
+        found = 1;
+        max_diffs = v_max;
+        char v1[32];
+        diffs += cmp_int_metric("sections", cx.nsec, v_sec);
+        diffs += cmp_str_metric("sec_layout", cx.sec_summary, cols[3]);
+        diffs += cmp_str_metric("entry_sec", cx.entry_sec, cols[4]);
+        snprintf(v1, sizeof(v1), "0x%04x", (unsigned int)cx.dll_chars);
+        diffs += cmp_str_metric("dll_chars", v1, cols[5]);
+        diffs += cmp_int_metric("subsystem", cx.subsystem, v_sub);
+        snprintf(v1, sizeof(v1), "%u.%u", cx.os_maj, cx.os_min);
+        diffs += cmp_str_metric("os_ver", v1, cols[7]);
+        snprintf(v1, sizeof(v1), "%u.%u", cx.sub_maj, cx.sub_min);
+        diffs += cmp_str_metric("sub_ver", v1, cols[8]);
+        if (!cx.import_policy_ok) {
+            printf("PE_SHAPE_DIFF import_dll_policy cx=%s policy=kernel32+api-ms-win-crt-*-l1-1-0.dll\n", cx.dll_summary);
+            diffs++;
+        }
+        char d_cx[128], d_ref[128];
+        norm_data_dirs(cx.dir_summary, d_cx, sizeof(d_cx));
+        norm_data_dirs(cols[12], d_ref, sizeof(d_ref));
+        diffs += cmp_str_metric("data_dirs", d_cx, d_ref);
+        diffs += cmp_int_metric("has_wx", cx.has_wx, v_wx);
+        diffs += cmp_int_metric("has_pdata", cx.has_pdata, v_pd);
+        diffs += cmp_int_metric("has_reloc", cx.has_reloc, v_rl);
+        if (cx.has_tls != 0) diffs += cmp_int_metric("has_tls", cx.has_tls, 0);
+        if (cx.has_debug != 1 || !cx.debug_rsds_ok) {
+            printf("PE_SHAPE_DIFF debug_rsds_policy cx_has_debug=%d rsds_ok=%d\n", cx.has_debug, cx.debug_rsds_ok);
+            diffs++;
+        }
+        snprintf(v1, sizeof(v1), "0x%04x", cx.e_lfanew);
+        diffs += cmp_str_metric("e_lfanew", v1, cols[18]);
+        snprintf(v1, sizeof(v1), "%u.%u", (unsigned int)cx.link_maj, (unsigned int)cx.link_min);
+        diffs += cmp_str_metric("linker_ver", v1, cols[19]);
+        diffs += cmp_int_metric("stack_commit", (long)cx.stack_commit, v_scom);
+        diffs += cmp_int_metric("entry_at_text_start", cx.entry_at_text_start, v_ent0);
+        diffs += cmp_int_metric("idata_writable", cx.idata_writable, v_idw);
+        diffs += cmp_int_metric("has_zero_run_4k", cx.has_zero_run_4k, v_z4k);
+        diffs += cmp_int_metric("pdata_covered", cx.pdata_covered, v_pcov);
+    }
+    fclose(f);
+    if (!found) { fprintf(stderr, "PE_SHAPE REFUSE target %s not in %s\n", target, tsv_path); return 2; }
+    printf("PE_SHAPE_RATCHET target=%s diffs=%d max_diffs=%ld writable_cx=%lu raw_writable_cx=%lu zero_4k_cx=%lu pdata_cov_cx=%d\n",
+           target, diffs, max_diffs, cx.writable_bytes, cx.raw_writable_bytes, cx.zero_run_4k_bytes, cx.pdata_cov_pct);
+    if (!cx.import_policy_ok || cx.has_tls != 0 || cx.has_debug != 1 || !cx.debug_rsds_ok) {
+        fprintf(stderr, "PE_SHAPE REFUSE policy violation target=%s import_ok=%d tls=%d debug=%d rsds_ok=%d\n",
+                target, cx.import_policy_ok, cx.has_tls, cx.has_debug, cx.debug_rsds_ok);
+        return 1;
+    }
+    if (diffs > max_diffs) {
+        fprintf(stderr, "PE_SHAPE REFUSE ratchet regression target=%s diffs=%d > max_diffs=%ld\n",
+                target, diffs, max_diffs);
+        return 1;
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2) {
+        PeShape s;
+        if (!parse_pe(argv[1], &s)) {
+            fprintf(stderr, "PE_SHAPE REFUSE parse %s\n", argv[1]);
+            return 2;
+        }
+        print_shape(&s);
+        return 0;
+    }
+    if (argc == 4 && strcmp(argv[1], "--diff") == 0) {
+        PeShape a, b;
+        if (!parse_pe(argv[2], &a) || !parse_pe(argv[3], &b)) {
+            fprintf(stderr, "PE_SHAPE REFUSE parse diff inputs\n");
+            return 2;
+        }
+        diff_shapes(&a, &b);
+        return 0;
+    }
+    if (argc == 5 && strcmp(argv[1], "--diff-baseline") == 0) {
+        return diff_against_baseline(argv[2], argv[3], argv[4]);
+    }
+    fprintf(stderr, "usage: pe-shape <pe.exe> | --diff <cx.exe> <ref.exe> | --diff-baseline <cx.exe> <tsv> <target>\n");
+    return 2;
+}
