@@ -1,6 +1,7 @@
 /* Inspect disk bytes, not virtual address space. Supports little-endian ELF64
  * and the cx APE DOS/PE stub, including its raw or gzip POSIX slices.
- * Usage: size-breakdown BINARY [--check-budget BASELINE.tsv]
+ * Usage: size-breakdown BINARY [--check-budget BASELINE.tsv | --check-release BASELINE.tsv]
+ * Only --check-release qualifies an unsigned five-slice release candidate.
  */
 
 typedef unsigned long long U64;
@@ -11,7 +12,7 @@ typedef struct {
     Range *ranges;
     size_t used, cap;
     U64 memory, packed, mixed;
-    U64 ape_slices[6];
+    U64 ape_slices[5];
     int has_ape_slices;
 } Breakdown;
 
@@ -142,30 +143,118 @@ static int number(const char **p, U64 *out) {
     return *p != start;
 }
 
-/* The sixth stream is not in the shell directory. Match its gzip ISIZE to
- * the replayed PE, excluding only the packer's 0..15 zero padding bytes. */
-static U64 win_stream(Image im, U64 off, const char *raw) {
-    struct stat st;
-    unsigned char h[3], tail[19];
-    if (stat(raw,&st) || st.st_size<=0 || st.st_size>0xffffffffLL ||
-        (im.size & 15) || !inside(im.size,off,32) || !at(im,off,h,3) ||
-        memcmp(h,"\037\213\010",3) || !at(im,im.size-19,tail,19)) return 0;
-    U64 size=0;
-    for (int pad=0;pad<16;pad++) {
-        if (little(tail+15-pad,4)==(U64)st.st_size) {
-            if (size) return 0;
-            size=im.size-off-pad;
-        }
-        if (tail[18-pad]) break;
-    }
-    return size;
+/* Compare by subtraction: neither a wrapped end+15 nor a whole extra
+ * alignment unit is padding. This also checks the gap after the PE. */
+static int padding(Image im, U64 end, U64 next) {
+    unsigned char pad[15];
+    if (next < end || next - end > sizeof pad || (next & 15)) return 0;
+    size_t n = next - end;
+    if (n && !at(im, end, pad, n)) return 0;
+    for (size_t i = 0; i < n; i++) if (pad[i]) return 0;
+    return 1;
 }
 
-static int ape(Image im, Breakdown *b, const char *raw) {
+/* ape-pack writes one final fixed-Huffman block per gzip. Check its actual
+ * end, CRC and ISIZE: magic alone lets a forged n= hide another member.
+ * Keep only the RFC 1951 history window, never allocate from n or ISIZE. */
+typedef struct {
+    FILE *f;
+    U64 left;
+    unsigned bits;
+    int count;
+    size_t pos, len;
+    unsigned char buf[4096];
+} BitReader;
+
+static int take(BitReader *r, int n) {
+    while (r->count < n) {
+        if (r->pos == r->len) {
+            size_t len = r->left < sizeof r->buf ? (size_t)r->left : sizeof r->buf;
+            if (!len || fread(r->buf, 1, len, r->f) != len) return -1;
+            r->left -= len;
+            r->len = len;
+            r->pos = 0;
+        }
+        r->bits |= (unsigned)r->buf[r->pos++] << r->count;
+        r->count += 8;
+    }
+    int value = r->bits & ((1u << n) - 1);
+    r->bits >>= n;
+    r->count -= n;
+    return value;
+}
+
+static int code(BitReader *r, int n) {
+    int bits = take(r, n), v = 0;
+    if (bits < 0) return -1;
+    while (n--) { v = 2 * v + (bits & 1); bits >>= 1; }
+    return v;
+}
+
+static int litlen(BitReader *r) {
+    int v = code(r, 7);
+    if (v < 0) return -1;
+    if (v < 24) return 256 + v;
+    int bit = take(r, 1);
+    if (bit < 0) return -1;
+    v = 2 * v + bit;
+    if (v < 192) return v - 48;
+    if (v < 200) return v + 88;
+    bit = take(r, 1);
+    return bit < 0 ? -1 : 2 * v + bit - 256;
+}
+
+static int gzip_member(Image im, U64 off, U64 size) {
+    unsigned char h[10], trailer[8], window[32768];
+    if (size < 20 || !at(im, off + size - 8, trailer, 8) ||
+        !at(im, off, h, 10) || memcmp(h, "\037\213\010\000", 4)) return 0;
+    BitReader r = {0};
+    r.f = im.f;
+    r.left = size - 18;
+    if (take(&r, 3) != 3) return 0;
+    unsigned table[256], crc = 0xffffffffu;
+    for (unsigned i = 0; i < 256; i++) {
+        unsigned c = i;
+        for (int j = 0; j < 8; j++) c = (c >> 1) ^ ((c & 1) ? 0xedb88320u : 0);
+        table[i] = c;
+    }
+    U64 produced = 0, expected = little(trailer + 4, 4);
+    for (;;) {
+        int sym = litlen(&r), len = 1, dist = 0;
+        if (sym < 0 || sym > 285) return 0;
+        if (sym == 256) break;
+        if (sym > 256) {
+            int index = sym - 257;
+            int shift = index < 8 || index == 28 ? 0 : index / 4 - 1;
+            int extra = take(&r, shift);
+            if (extra < 0) return 0;
+            len = index == 28 ? 258 : index < 8 ? index + 3 : 3 + ((4 + index % 4) << shift) + extra;
+            int d = code(&r, 5);
+            if (d < 0 || d > 29) return 0;
+            shift = d < 4 ? 0 : d / 2 - 1;
+            extra = take(&r, shift);
+            if (extra < 0) return 0;
+            dist = d < 4 ? d + 1 : 1 + ((2 + d % 2) << shift) + extra;
+            if ((U64)dist > produced) return 0;
+        }
+        if (produced + len > expected) return 0;
+        while (len--) {
+            unsigned char c = dist ? window[(produced - dist) & 32767] : (unsigned char)sym;
+            window[produced & 32767] = c;
+            produced++;
+            crc = table[(crc ^ c) & 255] ^ (crc >> 8);
+        }
+    }
+    return !r.left && r.pos == r.len && !r.bits && produced == expected &&
+           (crc ^ 0xffffffffu) == little(trailer, 4);
+}
+
+static int ape(Image im, Breakdown *b, int strict) {
     unsigned char dos[64], h[24], s[40];
     if (!at(im, 0, dos, sizeof dos) || memcmp(dos, "MZqFpD=", 7)) return 0;
     U64 pe = little(dos + 60, 4);
     if (pe < sizeof dos || !at(im, pe, h, sizeof h) || memcmp(h, "PE\0\0", 4)) return 0;
+    if (strict && little(h + 4, 2) != 0x8664) return 0;
     U64 count = little(h + 6, 2), opt = little(h + 20, 2);
     U64 table = pe + sizeof h + opt, pe_end = table + count * sizeof s;
     U64 first_raw = im.size;
@@ -187,31 +276,41 @@ static int ape(Image im, Breakdown *b, const char *raw) {
         if (!add(b, im, off, n, kind)) return 0;
     }
     static const char *lanes[] = {
-        "Linuxx86_64) o=", "Linuxaarch64|Linuxarm64) o=", "Darwinx86_64) o=", "Darwinarm64) o="
+        "Linuxx86_64", "Linuxaarch64|Linuxarm64", "Darwinx86_64", "Darwinarm64"
     };
     /* The release packer puts its shell script in the raw PE header gap. */
-    if (first_raw <= sizeof dos || first_raw > 65536) return 0;
+    if (first_raw <= sizeof dos || first_raw > 65536 || first_raw >= pe_end) return 0;
     char *stub = malloc((size_t)first_raw + 1);
     if (!stub) return 0;
     int ok = at(im, 0, stub, (size_t)first_raw);
     stub[first_raw] = 0;
-    U64 last = pe_end;
-    U64 pe_payload = pe_end - first_raw;
-    U64 unix_sum = 0;
-    for (int i = 0; ok && i < 4; i++) {
-        size_t n = strlen(lanes[i]);
-        const char *found = 0;
-        for (U64 j = sizeof dos; j + n < first_raw; j++) {
-            if (!memcmp(stub + j, lanes[i], n)) { found = stub + j + n; break; }
+    const char *rows[4] = {0};
+    int entries = 0;
+    for (U64 j = sizeof dos; ok && j + 4 <= first_raw; j++) {
+        if (memcmp(stub + j, ") o=", 4)) continue;
+        int i = 0;
+        for (; i < 4; i++) {
+            size_t n = strlen(lanes[i]);
+            if (j < sizeof dos + n || memcmp(stub + j - n, lanes[i], n)) continue;
+            if (strict && j > sizeof dos + n && !strchr(" \t\n", stub[j - n - 1])) continue;
+            break;
         }
+        if (strict && (i == 4 || i != entries)) { ok = 0; break; }
+        if (i < 4 && !rows[i]) rows[i] = stub + j + 4;
+        entries++;
+    }
+    U64 last = pe_end;
+    for (int i = 0; ok && i < 4; i++) {
+        const char *found = rows[i];
         U64 off, size;
         if (!found || !number(&found, &off) || !off || strncmp(found, " n=", 3)) { ok = 0; break; }
         found += 3;
         if (!number(&found, &size) || size < 4 || --off < last || !inside(im.size, off, size)) { ok = 0; break; }
-        if (raw && off!=((last+15)&~15ULL)) { ok=0; break; }
+        if (strict && ((*found != ' ' && *found != ';') || !padding(im, last, off) ||
+                       !gzip_member(im, off, size))) { ok = 0; break; }
         last = off + size;
         b->ape_slices[1 + i] = size;
-        unix_sum += size;
+        if (strict) { b->packed += size; continue; }
         unsigned char magic[4];
         if (!at(im, off, magic, sizeof magic)) { ok = 0; break; }
         if (magic[0] == 0x7f && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F') {
@@ -223,13 +322,9 @@ static int ape(Image im, Breakdown *b, const char *raw) {
     }
     free(stub);
     if (!ok) return 0;
-    b->ape_slices[0] = pe_payload;
-    if (raw) {
-        b->ape_slices[5]=win_stream(im,(last+15)&~15ULL,raw);
-        if (!b->ape_slices[5] || pe_payload+unix_sum+b->ape_slices[5]>im.size) return 0;
-        b->packed+=b->ape_slices[5];
-    }
+    b->ape_slices[0] = pe_end - first_raw;
     b->has_ape_slices = 1;
+    if (strict) return padding(im, last, im.size);
     unsigned char footer[64];
     if (!at(im, im.size - sizeof footer, footer, sizeof footer)) return 0;
     if (memcmp(footer, "CXSH0001", 8)) return 1;
@@ -304,9 +399,9 @@ static int budget(const char *path, const char *key, U64 size) {
 }
 
 int main(int argc, char **argv) {
-    int release=argc==5 && !strcmp(argv[2],"--check-release");
+    int release = argc == 4 && !strcmp(argv[2], "--check-release");
     if (!release && argc != 2 && !(argc == 4 && !strcmp(argv[2], "--check-budget"))) {
-        fputs("usage: size-breakdown BINARY [--check-budget BASELINE.tsv | --check-release BASELINE.tsv WIN_ARM64]\n", stderr);
+        fputs("usage: size-breakdown BINARY [--check-budget BASELINE.tsv | --check-release BASELINE.tsv]\n", stderr);
         return 2;
     }
     FILE *f = fopen(argv[1], "rb");
@@ -318,7 +413,7 @@ int main(int argc, char **argv) {
     unsigned char magic[4];
     const char *format = "elf", *key = "ape";
     int ok = at(im, 0, magic, sizeof magic);
-    if (ok && !memcmp(magic, "MZqF", 4)) { format = "ape"; ok = ape(im, &b, release ? argv[4] : NULL); }
+    if (ok && !memcmp(magic, "MZqF", 4)) { format = "ape"; ok = ape(im, &b, release); }
     else if (release) ok=0;
     else if (ok) ok = elf(im, &b, &key);
     if (ok) ok = totals(&b, im.size, bytes);
@@ -342,10 +437,10 @@ int main(int argc, char **argv) {
     printf("%-15s %12llu   100.00%%\n", "total", im.size);
     if (b.has_ape_slices) {
         U64 rest=im.size;
-        for (int i=0;i<6;i++) rest-=b.ape_slices[i];
+        for (int i=0;i<5;i++) rest-=b.ape_slices[i];
         printf("APE_SLICES pe_win_x64=%llu lnx_x64=%llu lnx_arm64=%llu osx_x64=%llu osx_arm64=%llu",
                b.ape_slices[0], b.ape_slices[1], b.ape_slices[2], b.ape_slices[3], b.ape_slices[4]);
-        if (release) printf(" win_arm64=%llu stub_pad=%llu",b.ape_slices[5],rest);
+        if (release) printf(" stub_pad=%llu",rest);
         else printf(" unindexed_tail_and_stub=%llu",rest);
         printf(" total=%llu\n",im.size);
     }
@@ -353,8 +448,8 @@ int main(int argc, char **argv) {
     int rc=budget(argv[3],key,im.size);
     if (release) {
         static const char *keys[]={"slice-win-x86_64","slice-lnx-x86_64","slice-lnx-arm64",
-                                   "slice-osx-x86_64","slice-osx-arm64","slice-win-arm64"};
-        for (int i=0;i<6;i++) {
+                                   "slice-osx-x86_64","slice-osx-arm64"};
+        for (int i=0;i<5;i++) {
             int r=budget(argv[3],keys[i],b.ape_slices[i]);
             if (r>rc) rc=r;
         }
