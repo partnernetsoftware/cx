@@ -46,6 +46,19 @@ static int gate_invoke(const char *stage, char **av) {
     return rc;
 }
 
+/* A revision-1 SID has an authority and 1..15 subauthorities. */
+static int gate_numeric_sid(const char *s) {
+    if (strncmp(s, "S-1-", 4)) return 0;
+    s += 4;
+    int parts = 0;
+    for (;;) {
+        if (*s < '0' || *s > '9' || ++parts > 16) return 0;
+        while (*s >= '0' && *s <= '9') s++;
+        if (!*s) return parts >= 2;
+        if (*s++ != '-') return 0;
+    }
+}
+
 /* whoami /USER /FO CSV /NH ends in a quoted numeric SID. Do not depend on
  * localized names, nor pass arbitrary account text back to icacls. */
 static int gate_user(char *program, char *sid, int cap) {
@@ -54,14 +67,15 @@ static int gate_user(char *program, char *sid, int cap) {
     size_t n = 0;
     int rc = cx_runv_timeout(av, 10, &text, &n);
     int ok = 0;
-    if (!rc && text) {
-        while (n && (text[n-1] == '\r' || text[n-1] == '\n')) n--;
+    if (!rc && text && n == strlen(text)) {
+        while (n && (text[n-1] == '\r' || text[n-1] == '\n' ||
+                     text[n-1] == ' ' || text[n-1] == '\t')) n--;
         if (n && text[n-1] == '"') {
-            size_t end = --n;
-            while (n && ((text[n-1] >= '0' && text[n-1] <= '9') || text[n-1] == '-')) n--;
-            if (n >= 2 && end > n && text[n-2] == '"' && text[n-1] == 'S' && text[n] == '-' && end-n+1 < (size_t)cap) {
-                memcpy(sid, text+n-1, end-n+1);
-                sid[end-n+1] = 0;
+            text[n-1] = 0;
+            char *comma = strrchr(text, ',');
+            if (comma && comma[1] == '"' && strlen(comma+2) < (size_t)cap &&
+                !strchr(text, '\n') && !strchr(text, '\r') && gate_numeric_sid(comma+2)) {
+                strcpy(sid, comma+2);
                 ok = 1;
             }
         }
@@ -76,6 +90,19 @@ static int gate_same_user(const char *trustee, const char *sid) {
         (!strcmp(sid, "S-1-5-18") && !strcmp(trustee, "SY")) ||
         (!strcmp(sid, "S-1-5-19") && !strcmp(trustee, "LS")) ||
         (!strcmp(sid, "S-1-5-20") && !strcmp(trustee, "NS"));
+}
+
+/* Aliases are diagnostics only, never proof of token identity. */
+static const char *gate_trustee(const char *s) {
+    if (!strcmp(s, "BA")) return "admins";
+    if (!strcmp(s, "LA")) return "local-admin";
+    if (!strcmp(s, "SY")) return "system";
+    if (!strcmp(s, "OW")) return "owner-rights";
+    if (!strcmp(s, "CO")) return "creator-owner";
+    if (!strcmp(s, "BU")) return "users";
+    if (!strcmp(s, "WD")) return "everyone";
+    if (gate_numeric_sid(s)) return "numeric";
+    return "other";
 }
 
 /* FILE_ALL_ACCESS is 0x001f01ff. Compare the entire hex spelling, not
@@ -127,8 +154,8 @@ static int gate_dacl(char *acl, const char *sid) {
                 !strcmp(field[1], "OI") ? "OI" : !strcmp(field[1], "CI") ? "CI" : "other";
             const char *rights = full ? (!strcmp(field[2], "FA") ? "FA" : "hex-full") :
                 !strcmp(field[2], "FR") ? "FR" : !strcmp(field[2], "GA") ? "GA" : "other";
-            fprintf(stderr, "ACL ace=%d type=%s flags=%s rights=%s plain=%d sid_match=%d\n",
-                    parsed, type, flags, rights, plain, same);
+            fprintf(stderr, "ACL ace=%d type=%s flags=%s rights=%s plain=%d sid_match=%d trustee=%s\n",
+                    parsed, type, flags, rights, plain, same, gate_trustee(field[5]));
         }
         if (!end[1]) {
             if (valid && parsed == 1) return 1;
@@ -182,6 +209,10 @@ static int gate_saved_acl(const char *file, const char *sid) {
 /* Nothing may have been placed in the directory while its ACL was inherited.
  * In particular, do not let /save follow an existing gate.acl. */
 static int gate_empty(const char *dir) {
+    extern unsigned int GetFileAttributesA(const char *path);
+    unsigned int attr = GetFileAttributesA(dir);
+    if (attr == 0xffffffffu || !(attr & 0x10) || (attr & 0x400))
+        return gate_refuse("scratch-not-directory", 0);
     void *dp = opendir(dir);
     if (!dp) return gate_refuse("empty-open", errno);
     struct dirent *de;
@@ -210,12 +241,17 @@ static int gate_secure(char *dir) {
     n = snprintf(file, sizeof file, "%s\\gate.acl", dir);
     if (n < 0 || n >= (int)sizeof file) return gate_refuse("save-path", n);
     if (!gate_user(who, sid, sizeof sid)) return 0;
-    snprintf(grant, sizeof grant, "*%s:(OI)(CI)F", sid);
-    /* Establish our explicit ACE before removing inherited access. */
-    char *set[] = {tool, dir, "/grant:r", grant, "/q", 0};
-    char *protect[] = {tool, dir, "/inheritance:r", "/q", 0};
-    char *save[] = {tool, dir, "/save", file, "/q", 0};
-    if (gate_invoke("grant", set) || gate_invoke("protect", protect) || !gate_empty(dir)) return 0;
+    n = snprintf(grant, sizeof grant, "*%s:(OI)(CI)F", sid);
+    if (n < 0 || n >= (int)sizeof grant) return gate_refuse("grant-format", n);
+    /* /grant:r replaces only this SID's grants; /inheritance:r removes
+     * inherited ACEs only. Discard pre-existing explicit entries first,
+     * on the newly created empty directory only (never its parent). */
+    char *reset[] = {tool, dir, "/reset", "/L", "/q", 0};
+    char *set[] = {tool, dir, "/grant:r", grant, "/L", "/q", 0};
+    char *protect[] = {tool, dir, "/inheritance:r", "/L", "/q", 0};
+    char *save[] = {tool, dir, "/save", file, "/L", "/q", 0};
+    if (!gate_empty(dir) || gate_invoke("reset", reset) || gate_invoke("grant", set) ||
+        gate_invoke("protect", protect) || !gate_empty(dir)) return 0;
     int ok = !gate_invoke("save", save) && gate_saved_acl(file, sid);
     if (unlink(file)) return gate_refuse("save-unlink", errno);
     return ok;
