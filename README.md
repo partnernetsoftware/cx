@@ -75,18 +75,24 @@ The libraries live in [partnernetsoftware/cx-pkgs](https://github.com/partnernet
 <a id="windows-signing"></a>
 ## Windows signing
 
-Dispatch `release-sign-publish.yml` on `main` with `tag` and `candidate_run_id`.
-The controller verifies the tagged APE Matrix build, six native receipts and
-release gate against the tag commit and unsigned bytes. A failed draft step
-does not invalidate those checks. Keep release tags protected by `release-tags`.
+Dispatch `release-sign-publish.yml` on `main`. The default `mode=sign-only`
+requires the version `branch` (vX.Y.Z), its full head `source_sha` and the
+`candidate_run_id` of its successful APE Matrix push. Leave `tag` empty.
+The controller verifies the build and six native receipts before signing.
 
 The `release-signing` environment admits only the `main` branch, not tags.
 The agent uses `cx-release-signing` and the `minicon-public` certificate
 profile without a human reviewer. After Authenticode, Defender and six native
-checks pass for the same signed bytes, the controller automatically creates
-or updates a draft, verifies its remote assets and publishes it. It refuses
-published releases. Qualification alone does not publish; `release_eligible`
-is not a publication switch.
+checks pass for the same signed bytes, download `cx.com` from
+`reviewed-rc-<source_sha>-<attempt>` for offline review. No release is created.
+
+To publish, dispatch `mode=publish` on the same `main` SHA with the same
+inputs plus the protected annotated `tag` (same name as the branch, peeling
+to `source_sha`), `rc_run_id` and the reviewed file's `approved_sha256`.
+Keep the original artifacts available. The controller runs the release gate,
+checks the signed bytes and receipts, and verifies the draft assets before
+publication. It never re-signs or overwrites a public release. Qualification
+alone does not publish; `release_eligible` is not a publication switch.
 
 <a id="license"></a>
 ## License
