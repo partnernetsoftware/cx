@@ -110,14 +110,23 @@ release is named. Inventory counts do not imply a runtime pass. The
 
 ## 5. Status (update in place)
 
-- Latest public: [v0.5.121](https://github.com/partnernetsoftware/cx/releases/tag/v0.5.121),
-  published 2026-12-13 19:51:29 UTC (2026-12-14 UTC+8). `cx.com` 4,641,696 B, SHA-256
-  `46715002...0a46`. Two-stage controller: `mode=sign-only` run 49155251227, `mode=publish` run
-  49155767190, both first-round green; the published bytes are the signed candidate's bytes.
-- v0.5.118 (first signed), v0.5.119 (call-arity fix) and v0.5.120 are public and signed. v0.5.116
-  stays public (unsigned). v0.5.117 is a draft only and will never be published.
-- `bootstrap-pin`: fixed seed is the signed v0.5.120 (`69022181...2353`), moved at `03f3e42c`;
-  `max_behind=2` unchanged.
+- Latest public: [v0.5.122](https://github.com/partnernetsoftware/cx/releases/tag/v0.5.122),
+  published 2026-12-13 21:11:43 UTC (2026-12-14 UTC+8). `cx.com` 4,150,064 B, SHA-256
+  `27cf0a17...5d09` (491,632 B smaller than the signed v0.5.121). Two-stage controller:
+  `mode=sign-only` run 49163856228, `mode=publish` run 49164338816, both first-round green; the
+  published bytes are the signed candidate's bytes.
+- v0.5.118 (first signed), v0.5.119 (call-arity fix), v0.5.120 and v0.5.121 (PE shape) are public
+  and signed. v0.5.116 stays public (unsigned). v0.5.117 is a draft only and will never be
+  published.
+- `bootstrap-pin`: the first v0.5.123 commit moves the fixed seed to the signed v0.5.121
+  (`46715002...0a46`); `max_behind=2` unchanged.
+- Package (v0.5.122): five slices. No native Windows ARM64 slice; on Windows ARM64 the compiler
+  runs under x64 emulation and still emits native `win/arm64` programs (six compiler targets).
+- DNS (v0.5.122): Linux x64 and ARM64 use cx's own resolver for `getaddrinfo`; macOS and Windows
+  unchanged.
+- Tape (v0.5.122): `tape-selfhost`, `tape-conform`, `tape-libc-surface`, `tape-depth`,
+  `tape-real-corpus` and `tape-bench` gates are wired; they record progress, the libc gaps are
+  still open.
 - Windows PE shape (v0.5.121): S0-S5 landed under the `pe-shape` ratchet against the zig/lld
   reference (`company-dev-hub/docs/products/cx-windows-pe-reference-anatomy.md`): `.rdata`/`.data`
   split, UCRT API-set imports and CRT entry (x86_64), `.pdata`/`.xdata` with unwind checks
@@ -144,9 +153,8 @@ Product priority (owner): features and speed first; size follows from reuse and 
 
 | Version | Scope | Exit evidence |
 |---|---|---|
-| v0.5.118-v0.5.121 | signed releases; call-arity fix; PE W^X, deterministic timestamp, checksum, resources, `.reloc`/ASLR; x86_64 zero objects to BSS; assembly listing tool `tools/cx-asm.cx` (from `ape-attribution --asm-map`; the compiler option `-cx-asm` is not shipped); two-stage signing controller; v0.5.121 PE shape S0-S5 and P3 (uninitialised data sized to use) | done (see section 5) |
-| v0.5.122 | Tape track, gates only (D6): `tape-selfhost`, `tape-conform`, `tape-libc-surface` against `std/api.tsv`, `tape-depth`, `tape-real-corpus`, `tape-bench` rows; fix the libc gaps (`strcspn`, `strspn`, `atol`, ...). In parallel, separate tracks and separate patches: Windows in-process `cx run` (no image written to disk); network N1 (Linux DNS); Win64 native function pointers; five-slice package (Windows ARM64 inner slice removed). Each legacy-codegen optimisation records a port-to-lowerer todo | every gate wired into prepush and green or ratcheted; tape self-host builds; in-process run on double Windows native CI; N1 receipts; five branch runs green |
-| v0.5.123 | native stack frames (no 255-frame cap); ARM64 branch relaxation; macOS lowering; AOT cache on Linux (D9) | bench geomean <=1.6x, self-compile <=3x; `tape-tri-parity` on Linux incl. cached load |
+| v0.5.118-v0.5.122 | signed releases; call-arity fix; PE W^X, deterministic timestamp, checksum, resources, `.reloc`/ASLR; x86_64 zero objects to BSS; assembly listing tool `tools/cx-asm.cx` (from `ape-attribution --asm-map`; the compiler option `-cx-asm` is not shipped); two-stage signing controller; v0.5.121 PE shape S0-S5 and P3 (uninitialised data sized to use); v0.5.122 five-slice package, `tape-*` gates (D6), N1 Linux DNS | done (see section 5) |
+| v0.5.123 | Tape track: native stack frames (no 255-frame cap); ARM64 branch relaxation; macOS lowering; AOT cache on Linux (D9); the libc gaps left from v0.5.122 (`strcspn`, `strspn`, `atol`, ...). In parallel, separate tracks and separate patches: Windows in-process `cx run` (no image written to disk); Win64 native function pointers. The first commit moves `bootstrap-pin` to the signed v0.5.121 | bench geomean <=1.6x, self-compile <=3x; `tape-tri-parity` on Linux incl. cached load; `tape-libc-surface` gaps closed; in-process run on double Windows native CI; five branch runs green |
 | v0.5.124 | Windows lowering with the oracle-shaped PE sink (reuses the v0.5.121 PE writer); AOT cache on Windows (machine-code blob as a data file, mapped RX in memory, never a DLL/EXE on disk) and macOS | `tape-tri-parity` on all six targets |
 | v0.5.125-v0.5.126 | tape2 performance: virtual registers and allocation, operand widths, register call ABI; thin slices and shared AOT cache (D9 extension) | v0.5.125 bench <=1.3x, self-compile <=1.6x; v0.5.126 bench <=1.05x (single case <=1.15x), self-compile <=1.25x; G2-d..G2-g |
 | v0.5.127 | T3a: Tape is the default backend, `--legacy-codegen` keeps the old path | all P5 gates green; fallback D3 is available if v0.5.126 misses performance |
@@ -157,11 +165,11 @@ Product priority (owner): features and speed first; size follows from reuse and 
 | P | Track | State |
 |---|---|---|
 | P1 | correctness on 6 targets + agy2 production | ongoing |
-| R | signed releases on the two-stage controller | since v0.5.120 (v0.5.121 first-round green) |
-| P5 | one IR on tape as the default backend; plan `company-dev-hub/docs/products/cx-tape-default-backend-plan.md` (company-dev-hub PR #4, branch `claude/project-thread-g6m5ce` at `baa4119`; decisions D1-D9) | figures reported by the plan (sections 1-2; no archived receipts yet, the v0.5.122 `tape-*` gates record them): v0.5.120 on lnx/x86_64, oracle 234/234 and conform 262/262 identical via `--via-tape`; bench geomean 1.89x slower, self-compile 4.5x slower, image 2.3x larger; tape self-host broken; recursion capped at 255 frames; only Linux lowered |
+| R | signed releases on the two-stage controller | since v0.5.120 (v0.5.121 and v0.5.122 first-round green) |
+| P5 | one IR on tape as the default backend; plan `company-dev-hub/docs/products/cx-tape-default-backend-plan.md` (company-dev-hub PR #4, branch `claude/project-thread-g6m5ce` at `baa4119`; decisions D1-D9) | figures reported by the plan (sections 1-2), plan-reported figures only; the v0.5.122 gates track a subset and do not reproduce these ratios: v0.5.120 on lnx/x86_64, oracle 234/234 and conform 262/262 identical via `--via-tape`; bench geomean 1.89x slower, self-compile 4.5x slower, image 2.3x larger; tape self-host broken; recursion capped at 255 frames; only Linux lowered |
 | S | codegen speed, measured by assembly and benchmarks; size follows | from v0.5.122 the speed work moves to the tape lowerers (`src/cx_lower_*.cx`, D1); the legacy code generator gets wrong-value and safety fixes only |
-| W | Windows: PE shape convergence, in-process run, Win64 function pointers | PE shape done in v0.5.121; in-process run and function pointers in v0.5.122 |
-| N | network: DNS (N1) -> TLS (N2) -> HTTP/SMTP (N3) -> ports/curl (N4) -> replace curl call sites (N5) | N1 Linux in v0.5.122 |
+| W | Windows: PE shape convergence, in-process run, Win64 function pointers | PE shape done in v0.5.121; in-process run and function pointers in v0.5.123 |
+| N | network: DNS (N1) -> TLS (N2) -> HTTP/SMTP (N3) -> ports/curl (N4) -> replace curl call sites (N5) | N1 Linux done in v0.5.122; N2 (TLS) next |
 | P2 | command line: cc-compatible options with `-run` as default, subcommands `cx run/build/check/test/fmt/pkg` | done; `-S` and `-c` stay refused until real assembler input and object output exist |
 | P3 | workspace `cx.toml` + `cx.lock`, single-file scripts resolve std and cached cx-pkgs | design next |
 | P4 | `spec/` clauses as checkable fact tables; std API spec (`api.tsv`) complete; conform cases map to clause ids | after P2; `tape-libc-surface` (v0.5.122) uses `api.tsv` |
@@ -179,7 +187,7 @@ Product priority (owner): features and speed first; size follows from reuse and 
 | D3 | If performance misses at v0.5.126 but all G1 gates pass, Windows may switch first; Linux and macOS keep the legacy default. |
 | D4 | No DWARF or PDB in tape2 for now. |
 | D5 | P6 nn rejoin starts after T3a. |
-| D6 | On the Tape track, v0.5.122 is gates only (listed in 6.1); the other tracks in v0.5.122 do not change the tape or lowerer paths. |
+| D6 | On the Tape track, v0.5.122 was gates only (done: six `tape-*` gates); the libc gap fixes moved to v0.5.123. |
 | D7 | AOT, JIT and FFI share one design: one tape, one lowering core that emits a code image (sections, symbols, relocations, imports), two sinks (in-memory W^X load for `cx run`; ELF, Mach-O, PE or object file for `cx build`), one FFI calling convention from `facts/tape-lower-abi.tsv`. Gate `tape-tri-parity`: JIT, AOT, FFI to the system library and own libc give equal output. |
 | D8 | FFI links only OS libraries and cx.com host functions, never a third-party toolchain; `cx run` links the system libraries by default, `cx build` still embeds its own libc by default (system libraries are an explicit option). |
 | D9 | AOT cache: a missing native library is lowered from tape once and cached. Linux writes a `.so` and `dlopen`s it; macOS writes an ad-hoc signed `.dylib` (native CI decides whether the in-memory sink is needed); Windows never writes a DLL or EXE, it caches the relocated machine code as a data file and maps it RX. Key: tape version, opset, target, cx version, source and dependency hash, codegen options; SHA-256 checked before load; atomic writes; run-cache directory rules; size cap. Extension: thin artifacts reference shared std/pkgs/runtime slices from the same cache; `cx run` thin by default, `cx build` self-contained by default (`--thin` opt in). Gates G2-d (self-contained size <=1.0x default), G2-e (thin <=15% of self-contained), G2-f (cold first run <=2x full compile, half-warm <=50%, warm <=+10 ms over today's cache hit), G2-g (thin vs self-contained bench <=1.03x). |
