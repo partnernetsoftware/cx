@@ -116,8 +116,8 @@ typedef struct {
     int arity;
     int variadic;
     int has_prototype;
-    uint64_t p0;
-    uint64_t p1;
+    int ms, callbacks;
+    uint64_t params[24];
 } A64Fn;
 typedef struct {
     char name[64];
@@ -586,6 +586,12 @@ static int a64_promoted_conflict(A64 *g, int outer, int inner) {
 #define A64_LVALUE (1ull << 60)
 #define A64_WIDE_D1 (1ull << 61)
 #define A64_CODEPTR (1ull << 62)
+/* A scalar code pointer has no inner extent. Its top nine extent bits
+ * encode arity + 1 and a mask of native callback arguments, never address bits. */
+#define A64_MS (1ull << 51)
+#define A64_MS_MASK (511 * A64_MS)
+#define A64_FAR 8
+#define A64_PROC 16
 /* Rank three keeps the outer extent and splits the inner extent word. */
 #define A64_RANK3 (1ull << 63)
 #define A64_INNER_EXTENT 1023
@@ -705,7 +711,7 @@ static int a64_runtime_array(uint64_t t) {
     return 0;
 }
 static uint64_t a64_pointer(A64 *g, uint64_t t) {
-    uint64_t step = a64_dim(t) ? A64_LEAD : A64_PTR;
+    uint64_t step = a64_dim(t) || ((t & A64_CODEPTR) && (t & A64_MS_MASK)) ? A64_LEAD : A64_PTR;
     if ((t & (15 * step)) == 15 * step) { g->err = 1; return 0; }
     return t + step;
 }
@@ -735,6 +741,22 @@ static int a64_aggregate(uint64_t t) {
 static int a64_is_fp(uint64_t t) {
     t &= ~A64_LVALUE;
     return t == A64_F64 || t == A64_F32;
+}
+static int a64_ms(uint64_t t) {
+    return (t & A64_CODEPTR) && !a64_dim(t) ? (int)((t & A64_MS_MASK) >> 51) : 0;
+}
+static void a64_ms_error(A64 *g) {
+    fprintf(stderr, "cx: Windows ms_abi requires a compatible fixed prototype\n");
+    g->err = 1;
+}
+static void a64_ms_convert(A64 *g, uint64_t dst, uint64_t src, int cast) {
+    if (!(dst & src & A64_CODEPTR)) return;
+    int d = a64_ms(dst), s = a64_ms(src);
+    if (d == A64_FAR || (!d && !s)) return;
+    if (!d && s == A64_FAR && !cast)
+        fprintf(stderr, "cx: warning: cast FARPROC to an ms_abi prototype\n");
+    else if (!(cast && d && (s == A64_FAR || s == A64_PROC)) &&
+             ((dst ^ src) & ~A64_LVALUE)) a64_ms_error(g);
 }
 static uint64_t a64_common_fp(uint64_t a, uint64_t b) {
     if (a == A64_F64 || b == A64_F64) return A64_F64;
@@ -921,6 +943,7 @@ static void a64_store_field(A64 *g, uint64_t t, int addr) {
     a64_extract_bits(g, 0, 0, width, t);
 }
 static void a64_convert_field(A64 *g, uint64_t dst, uint64_t src) {
+    a64_ms_convert(g, dst, src, 0);
     if (a64_is_bool(dst)) {
         a64_test_fp(g, src);
     } else a64_convert_fp(g, dst, src);
@@ -1151,6 +1174,7 @@ static uint64_t a64_initialized_array(A64 *g, uint64_t t, int automatic);
 #define A64_VOID (1ull << 61)
 /* A function typedef, distinct from its return type. */
 #define A64_MFUNC0 8
+#define A64_MMS 32
 
 static uint64_t a64_named_scalar(const char *n, int os_kind) {
     if (a64_eq(n, "bool") || a64_eq(n, "_Bool")) return A64_BOOL;
@@ -1330,7 +1354,7 @@ static int a64_extent(A64 *g) {
 }
 /* Prepend an extent to the dimensions already present in an array typedef. */
 static uint64_t a64_array_wrap(A64 *g, uint64_t t, int extent) {
-    if ((t & (15 * A64_LEAD)) || a64_has_array_node(t)) return a64_intern_array(g, t, extent);
+    if ((t & (15 * A64_LEAD)) || a64_has_array_node(t) || a64_ms(t)) return a64_intern_array(g, t, extent);
     int outer = a64_dim(t), inner = a64_dim2(t);
     if ((t & A64_RANK3) || (outer && (extent > A64_EXTENT || outer > A64_EXTENT))) {
         g->err = 1;
@@ -1369,15 +1393,61 @@ static uint64_t a64_rewrap_arrays(A64 *g, uint64_t shape, uint64_t old_leaf, uin
 }
 static uint64_t a64_type_spec(A64 *g, int can_define);
 static uint64_t a64_local_dimensions(A64 *g, uint64_t t, const char *name);
+typedef struct A64Attrs {
+    int align;
+    int packed;
+    int ms_layout;
+} A64Attrs;
+static int a64_read_params(A64 *g, A64Fn *sig, int frame);
+static int a64_attrs(A64 *g, A64Attrs *attrs, int read_align);
+static int a64_ms_signature(A64 *g, A64Fn *sig) {
+    if (g->os_kind != 2 || sig->variadic || sig->arity > 6 || sig->callbacks < 0 ||
+        sig->fp_params || a64_aggregate(sig->type) || a64_is_array(sig->type) ||
+        a64_is_fp(sig->type) || sig->type == A64_WIDE_FLOAT || (sig->type & A64_CODEPTR)) {
+        a64_ms_error(g);
+        return 0;
+    }
+    return (sig->arity + 1) | (sig->callbacks << 3);
+}
+static int a64_prototype(A64 *g, A64Fn *sig, uint64_t ret) {
+    int meta = g->tmeta, align = g->decl_align, tags = g->nstructs, enums = g->nenums;
+    int floor = g->scope_floor.tag;
+    g->scope_floor.tag = tags;
+    sig->type = ret;
+    sig->ms = (meta & A64_MMS) != 0;
+    if (!a64_read_params(g, sig, 0)) { g->err = 1; return 0; }
+    g->nstructs = tags;
+    g->nenums = enums;
+    g->scope_floor.tag = floor;
+    g->decl_align = align;
+    g->tmeta = meta & ~A64_MMS;
+    g->decl.args = 0;
+    g->decl.fnp0 = sig->arity ? sig->params[0] : A64_VOID;
+    return 1;
+}
+static uint64_t a64_ms_pointer(A64 *g, uint64_t ret, uint64_t pt, uint64_t direct) {
+    A64Fn sig = {0};
+    if (!a64_prototype(g, &sig, ret)) return 0;
+    /* Stars outside the callable belong to the object, not its return type. */
+    uint64_t fn = ret + A64_PTR + ((pt - ret - A64_PTR) << 4);
+    return a64_rewrap_arrays(g, direct, pt, fn | A64_CODEPTR | A64_MS * a64_ms_signature(g, &sig));
+}
 static uint64_t a64_parse_declarator(A64 *g, uint64_t t, char name[64], int allow_abstract, int local) {
     name[0] = 0;
     t = a64_stars(g, t);
+    if (!a64_attrs(g, 0, -1)) return 0;
     if (!a64_eat_ch(g, '(')) {
         if (!a64_ident(g, name) && !allow_abstract) g->err = 1;
+        if (g->tmeta & A64_MMS) {
+            a64_skip(g);
+            if (allow_abstract || *g->p != '(') a64_ms_error(g);
+        }
         return t;
     }
+    if (!a64_attrs(g, 0, -1)) return 0;
     uint64_t pt = a64_stars(g, t);
     if (pt == t && allow_abstract) {
+        if (g->tmeta & A64_MMS) { a64_ms_error(g); return 0; }
         int depth = 1;
         while (*g->p && depth) {
             if (*g->p == '(') depth++;
@@ -1391,6 +1461,7 @@ static uint64_t a64_parse_declarator(A64 *g, uint64_t t, char name[64], int allo
     uint64_t direct = a64_dimensions(g, pt);
     if (!a64_eat_ch(g, ')')) { g->err = 1; return 0; }
     if (a64_eat_ch(g, '(')) {
+        if (g->tmeta & A64_MMS) return a64_ms_pointer(g, t, pt, direct);
         const char *args = g->p, *ellipsis = 0;
         int saved_tm = g->tmeta;
         uint64_t fp0 = a64_type_spec(g, 0);
@@ -1408,6 +1479,7 @@ static uint64_t a64_parse_declarator(A64 *g, uint64_t t, char name[64], int allo
         g->decl.args = ellipsis ? args : 0;
         return direct | A64_CODEPTR;
     }
+    if (g->tmeta & A64_MMS) { a64_ms_error(g); return 0; }
     uint64_t array = local ? a64_local_dimensions(g, t, name) : a64_dimensions(g, t);
     if (array == t) { g->err = 1; return 0; }
     for (uint64_t p = pt; p != t && !g->err; p = a64_element(p)) array = a64_pointer(g, array);
@@ -1457,11 +1529,6 @@ static int a64_skip_delimited(A64 *g, int open, int close) {
     return !depth;
 }
 
-typedef struct A64Attrs {
-    int align;
-    int packed;
-    int ms_layout;
-} A64Attrs;
 
 static int a64_attrs(A64 *g, A64Attrs *attrs, int read_align) {
     while (a64_eat_kw(g, "__attribute__")) {
@@ -1483,6 +1550,7 @@ static int a64_attrs(A64 *g, A64Attrs *attrs, int read_align) {
                     g->err = 1; return 0;
                 }
             } else if (have_arg) { g->err = 1; return 0; }
+            else if (read_align < 0 && a64_eq(name, "ms_abi")) g->tmeta |= A64_MMS;
             else if (attrs && (a64_eq(name, "packed") || a64_eq(name, "__packed__"))) attrs->packed = 1;
             /* GCC ignores the x86 layout attributes on Linux AArch64. */
             else if (attrs && (a64_eq(name, "ms_struct") || a64_eq(name, "__ms_struct__")))
@@ -1503,7 +1571,7 @@ static int a64_attrs(A64 *g, A64Attrs *attrs, int read_align) {
 static uint64_t a64_abstract_fn_pointer(A64 *g, uint64_t ret) {
     if (!a64_eat_ch(g, '(')) return ret;
     const char *start = g->p - 1;
-    if (!a64_attrs(g, 0, 0)) return 0;
+    if (!a64_attrs(g, 0, -1)) return 0;
     uint64_t t = a64_stars(g, ret);
     uint64_t direct = a64_dimensions(g, t);
     if (t == ret || !a64_attrs(g, 0, 0) || !a64_eat_ch(g, ')')) {
@@ -1512,10 +1580,12 @@ static uint64_t a64_abstract_fn_pointer(A64 *g, uint64_t ret) {
     }
     uint64_t arr = a64_dimensions(g, ret);
     if (arr != ret) {
+        if (g->tmeta & A64_MMS) { a64_ms_error(g); return 0; }
         for (uint64_t p = t; p != ret && !g->err; p = a64_element(p)) arr = a64_pointer(g, arr);
         return a64_rewrap_arrays(g, direct, t, arr);
     }
     if (!a64_eat_ch(g, '(')) { g->p = start; return ret; }
+    if (g->tmeta & A64_MMS) return a64_ms_pointer(g, ret, t, direct);
     if (!a64_skip_delimited(g, '(', ')')) { g->err = 1; return 0; }
     return direct | A64_CODEPTR;
 }
@@ -1833,6 +1903,10 @@ static int a64_find_func(A64 *g, const char *name) {
     int i = a64_find_slot(g, name);
     return i >= 0 && g->funcs[i].insn_idx != -2 ? i : -1;
 }
+static uint64_t a64_function_pointer(A64 *g, int i) {
+    A64Fn *f = &g->funcs[i].sig;
+    return a64_pointer(g, f->type) | A64_CODEPTR | f->ms * A64_MS;
+}
 enum { A64_FN_DEF, A64_FN_DECL, A64_FN_BLOCK };
 static int a64_register_func(A64 *g, const char *name, A64Fn *sig, int kind);
 /* Pack the raw reversed variadic values in the existing staging area. */
@@ -1959,6 +2033,8 @@ static uint64_t a64_runtime_call_type(A64 *g, const char *name) {
     if (result == 'l') return 8;
     if (result == 'h') return 2 | A64_U;
     if (result == 'u') return 4 | A64_U;
+    if (g->os_kind == 2 && a64_eq(name, "GetProcAddress"))
+        return A64_VOID | A64_PTR | A64_CODEPTR | A64_PROC * A64_MS;
     if (result == 'v') return A64_VOID;
     return a64_time_type(g, name);
 }
@@ -2023,6 +2099,11 @@ static void a64_update(A64 *g, int inc, int post) {
     a64_store_field(g, t, 2);
     if (post) ei(g, 0xaa0103e0u);
     a64_root(g, a64_value_type(t), -1);
+}
+static void a64_ms_arg(A64 *g, int ms, int i) {
+    if (a64_aggregate(g->value) || a64_is_fp(g->value) ||
+        ((ms & (8 << i)) && (g->value & A64_CODEPTR) && !(a64_ms(g->value) & 7)))
+        a64_ms_error(g);
 }
 static void a64_postfix(A64 *g) {
     while (!g->err) {
@@ -2099,13 +2180,15 @@ static void a64_postfix(A64 *g) {
         if (a64_eat_ch(g, '(')) {
             if (!(t & A64_CODEPTR)) { g->err = 1; return; }
             a64_rvalue(g);
-            uint64_t ret_t = a64_element(g->value & ~A64_CODEPTR);
+            int ms = a64_ms(g->value);
+            uint64_t ret_t = a64_element(g->value & ~(A64_CODEPTR | A64_MS_MASK));
             a64_push_x0(g);
             int nargs = 0;
             if (!a64_eat_ch(g, ')')) {
                 for (;;) {
                     if (nargs >= 8) { g->err = 1; return; }
                     a64_expr(g);
+                    if (ms) a64_ms_arg(g, ms, nargs);
                     a64_push_x0(g);
                     nargs++;
                     if (a64_eat_ch(g, ',')) continue;
@@ -2113,6 +2196,7 @@ static void a64_postfix(A64 *g) {
                     g->err = 1; return;
                 }
             }
+            if (ms && ((ms & 7) != nargs + 1 || (t & (15 * A64_LEAD)))) { a64_ms_error(g); return; }
             for (int i = nargs - 1; i >= 0; i--) a64_pop_x(g, i);
             a64_pop_x(g, 9);
             ei(g, 0xd63f0120u); /* blr x9 */
@@ -2487,6 +2571,11 @@ named_call:
                 a64_cpy(name, g->funcs[fn].name, 64);
                 local = -1;
             } else {
+                int fg = local >= 0 ? -1 : a64_find_glob(g, name);
+                if (a64_ms(local >= 0 ? g->locals[local].type : fg >= 0 ? g->globs[fg].type : 0)) {
+                    g->p--;
+                    goto object;
+                }
                 fn = local >= 0 ? -1 : a64_find_func(g, name);
                 direct = fn >= 0 ? &g->funcs[fn].sig : 0;
             }
@@ -2576,6 +2665,12 @@ named_call:
                     g->p = arg_start;
                     a64_expr(g);
                     if (g->err) return;
+                    if (fn >= 0) {
+                        A64Fn *f = &g->funcs[fn].sig;
+                        if (f->ms && nargs < 6) a64_ms_arg(g, f->ms, nargs);
+                        if (nargs < f->arity)
+                            a64_ms_convert(g, f->params[nargs], g->value, 0);
+                    }
                     if ((fp >> nargs) & 1u) {
                         uint64_t t = (singles >> nargs) & 1u ? A64_F32 : A64_F64;
                         a64_convert_fp(g, t, g->value);
@@ -3498,6 +3593,7 @@ named_call:
             else if (fn < 0 || g->funcs[fn].insn_idx < 0) a64_abi_return(g, g->value);
             return;
         }
+object:
         if (a64_eq(name, "errno")) {
             if (g->os_kind == 2) {
                 a64_call_named(g, "_ux_errno");
@@ -3553,9 +3649,9 @@ named_call:
             g->fixups[g->nfixups].is_adr = 1;
             g->nfixups++;
             a64_emit_page_addr(g, 0);
-            a64_root(g, (sig ? sig->type : A64_VOID) | A64_PTR | A64_CODEPTR, -1);
+            a64_root(g, sig ? a64_pointer(g, sig->type) | A64_CODEPTR | sig->ms * A64_MS : A64_VOID | A64_PTR | A64_CODEPTR, -1);
             g->vmeta = 0;
-            g->vfnp0 = sig ? sig->p0 : 0;
+            g->vfnp0 = sig ? sig->params[0] : 0;
             return;
         }
         g->err = 1;
@@ -3592,7 +3688,8 @@ static void a64_unary(A64 *g) {
         a64_rvalue(g);
         uint64_t t = a64_element(g->value);
         if ((g->value & A64_CODEPTR) &&
-            (!a64_is_ptr(t) || (local >= 0 && g->locals[local].adjusted_fn)))
+            (!a64_is_ptr(t) || (a64_ms(g->value) && !(g->value & (15 * A64_LEAD))) ||
+             (local >= 0 && g->locals[local].adjusted_fn)))
             return; /* function designator */
         if (!a64_is_ptr(g->value)) { g->err = 1; return; }
         /* GNU C permits dereferencing void * in discarded expressions. */
@@ -3670,6 +3767,7 @@ static void a64_unary(A64 *g) {
                     a64_unary(g);
                     a64_rvalue(g);
                     if (a64_aggregate(t) || a64_is_array(t)) { g->err = 1; return; }
+                    a64_ms_convert(g, t, g->value, 1);
                     if (a64_is_bool(t)) a64_to_bool(g);
                     else {
                         a64_convert_fp(g, t, g->value);
@@ -3903,9 +4001,11 @@ static uint64_t a64_constant_operand(A64 *g, int64_t *out, A64Address *addr) {
             int link = g->locals[li].link;
             if (link >= 0) return 0;
             function = g->funcs[-link - 1].name;
-        } else if (!addr->code && a64_find_func(g, name) < 0) return 0;
+        }
+        int fn = li >= 0 ? -g->locals[li].link - 1 : a64_find_func(g, name);
+        if (!addr->code && fn < 0) return 0;
         addr->function = function;
-        return A64_PTR | A64_CODEPTR | A64_VOID;
+        return fn >= 0 ? a64_function_pointer(g, fn) : A64_PTR | A64_CODEPTR | A64_VOID;
     }
     if (!address && !a64_is_array(t)) return 0;
     return a64_pointer(g, address ? t : a64_element(t));
@@ -4238,6 +4338,7 @@ static void a64_ternary(A64 *g) {
     }
     a64_patch_b(g, b_end, g->len);
     uint64_t other = g->value;
+    a64_ms_convert(g, first, other, 0);
     int m2 = g->vmeta;
     if (first == other || (a64_is_ptr(first) && !other)) a64_root(g, first, -1);
     else if (a64_is_ptr(first) && a64_is_ptr(other) &&
@@ -4848,15 +4949,7 @@ static void a64_local_decls(A64 *g, uint64_t base, int storage) {
         if (function) {
             if (storage == A64_LOCAL_STATIC) { g->err = 1; return; }
             if (alias_prototype) sig = g->tdfn[type_fn];
-            else {
-                int tags = g->nstructs, enums = g->nenums, floor = g->scope_floor.tag;
-                g->scope_floor.tag = tags;
-                sig.type = t;
-                if (!a64_read_params(g, &sig, 0)) return;
-                g->nstructs = tags;
-                g->nenums = enums;
-                g->scope_floor.tag = floor;
-            }
+            else if (!a64_prototype(g, &sig, t)) return;
             g->tmeta = meta & ~A64_MFUNC0;
         } else {
             t = a64_local_dimensions(g, t, name);
@@ -4954,18 +5047,13 @@ static void a64_typedef_decl(A64 *g, int local) {
         if (g->err) return;
         A64Fn sig = {0};
         if (a64_eat_ch(g, '(')) {
+            if (g->tmeta & A64_MMS) { a64_ms_error(g); return; }
             if (a64_is_array(t) || (g->tmeta & A64_MFUNC0)) { g->err = 1; return; }
-            int tags = g->nstructs, enums = g->nenums, floor = g->scope_floor.tag;
-            int return_meta = g->tmeta;
-            g->scope_floor.tag = tags;
-            sig.type = t;
-            if (!a64_read_params(g, &sig, 0)) return;
-            g->nstructs = tags;
-            g->nenums = enums;
-            g->scope_floor.tag = floor;
-            g->tmeta = return_meta | A64_MFUNC0;
-            g->decl.fnp0 = sig.arity ? sig.p0 : A64_VOID;
+            if (!a64_prototype(g, &sig, t)) return;
+            g->tmeta |= A64_MFUNC0;
         } else if (g->tmeta & A64_MFUNC0) sig = g->tdfn[type_fn];
+        if (a64_ms(t) == 1 && a64_eq(name, "FARPROC"))
+            t = (t & ~A64_MS_MASK) | A64_FAR * A64_MS;
         a64_alias(g, name, t, (g->tmeta & A64_MFUNC0) ? &sig : 0);
     } while (a64_eat_ch(g, ','));
     if (!a64_eat_ch(g, ';')) g->err = 1;
@@ -5057,6 +5145,7 @@ static void a64_init_global_value(A64 *g, uint64_t t, int image, int dst) {
     uint64_t source = a64_arithmetic_constant(g, 0, &value, pointer ? &addr : 0);
     if (!source || g->err || (a64_is_fp(source) && !a64_is_fp(t))) { g->err = 1; return; }
     if (a64_is_ptr(source)) {
+        a64_ms_convert(g, t, source, 0);
         a64_add_init(g, dst, (int)value, 0, addr.symbol);
         if (!g->err) g->inits[g->ninits - 1].function = addr.function;
         return;
@@ -5367,6 +5456,7 @@ static void a64_stmt(A64 *g) {
             }
             g->p = rsv;
             a64_comma_expr(g);
+            a64_ms_convert(g, g->return_type, g->value, 0);
             if (a64_is_bool(g->return_type)) a64_to_bool(g);
             else a64_convert_fp(g, g->return_type, g->value);
             if (a64_is_fp(g->return_type)) a64_fp_in(g, g->return_type, g->return_type, 0, 0);
@@ -5667,6 +5757,10 @@ static int a64_function_attrs(A64 *g, int *priority) {
         char name[64];
         if (!a64_ident(g, name)) { g->err = 1; return 1; }
         int kind = a64_eq(name, "constructor") ? 0 : a64_eq(name, "destructor") ? 1 : -1;
+        if (a64_eq(name, "ms_abi")) {
+            priority[2] = 1;
+            if (g->os_kind != 2 || *g->p == '(') { a64_ms_error(g); return 1; }
+        }
         int64_t value = 65535;
         if (a64_eat_ch(g, '(')) {
             if (kind < 0) {
@@ -5789,8 +5883,9 @@ static int a64_read_params(A64 *g, A64Fn *sig, int frame) {
             }
         }
         int i = sig->arity++;
-        if (i == 0) sig->p0 = t;
-        if (i == 1) sig->p1 = t;
+        if (t == A64_VOID || t == A64_WIDE_FLOAT || a64_aggregate(t)) sig->callbacks = -1;
+        if (i < 6 && (a64_ms(t) & 7)) sig->callbacks |= 1 << i;
+        sig->params[i] = t;
         if (a64_is_fp(t)) sig->fp_params |= 1u << i;
         if (t == A64_F32) sig->single_params |= 1u << i;
         int width = a64_aggregate(t) ? 8 : a64_type_size(g, t);
@@ -5804,10 +5899,15 @@ static int a64_read_params(A64 *g, A64Fn *sig, int frame) {
 }
 static int a64_register_func(A64 *g, const char *name, A64Fn *sig, int kind) {
     int fi = a64_find_slot(g, name);
-    if (sig && fi >= 0 && fi < g->decl.builtin_funcs && g->decl.audit_calls) {
+    if (sig && sig->ms) sig->ms = a64_ms_signature(g, sig);
+    if (g->err) return -1;
+    if (sig && fi >= 0) {
         A64Fn *prev = &g->funcs[fi].sig;
-        if (prev->type != sig->type || prev->arity != sig->arity || sig->variadic ||
-            prev->p0 != sig->p0 || prev->p1 != sig->p1) {
+        int ms = g->funcs[fi].insn_idx != -2 && (sig->ms || prev->ms);
+        if ((ms || (fi < g->decl.builtin_funcs && g->decl.audit_calls)) &&
+            (prev->type != sig->type || prev->arity != sig->arity || sig->variadic ||
+             prev->params[0] != sig->params[0] || prev->params[1] != sig->params[1] || prev->ms != sig->ms ||
+             (ms && (prev->arg_widths != sig->arg_widths || prev->unsigned_params != sig->unsigned_params)))) {
             fprintf(stderr, "cx: conflicting declaration: %s\n", name);
             g->err = 1;
             return -1;
@@ -5842,7 +5942,7 @@ static void a64_func(A64 *g) {
         a64_typedef_decl(g, 0);
         return;
     }
-    int storage_extern = 0, priority[2] = {-1, -1};
+    int storage_extern = 0, priority[3] = {-1, -1, 0};
     while (!g->err) {
         if (a64_eat_kw(g, "extern")) storage_extern = 1;
         else if (!a64_eat_kw(g, "static") && !a64_eat_kw(g, "inline") && !a64_function_attrs(g, priority)) break;
@@ -5850,7 +5950,7 @@ static void a64_func(A64 *g) {
     uint64_t base = a64_type_spec(g, 1);
     if (!base || g->err) { g->err = 1; return; }
     while (!g->err && a64_function_attrs(g, priority)) {}
-    if (a64_eat_ch(g, ';')) return;
+    if (a64_eat_ch(g, ';')) { if (priority[2]) a64_ms_error(g); return; }
     char name[64];
     uint64_t declared = a64_declarator(g, base, name);
     if (g->err) return;
@@ -5860,7 +5960,7 @@ static void a64_func(A64 *g) {
     int explicit_params = a64_eat_ch(g, '(');
     if (alias_function && explicit_params) { g->err = 1; return; }
     if (!alias_function && !explicit_params) {
-        if (lifecycle) { g->err = 1; return; }
+        if (lifecycle || priority[2]) { g->err = 1; return; }
         for (;;) {
             a64_global_decl(g, name, declared, storage_extern);
             if (g->err || !a64_eat_ch(g, ',')) break;
@@ -5878,12 +5978,14 @@ static void a64_func(A64 *g) {
     g->vlas.control = 0;
     A64Fn sig = {0};
     sig.type = declared;
+    if (g->tmeta & A64_MMS) priority[2] = 1;
     if (alias_function) sig = g->tdfn[type_fn];
     g->va.stack = 0;
     g->va.win_home = 0;
     if (explicit_params && !a64_read_params(g, &sig, 1)) return;
     int nparams = sig.arity, is_variadic = sig.variadic;
     while (!g->err && a64_function_attrs(g, priority)) {}
+    sig.ms = priority[2];
     if (g->err) return;
     if (priority[0] >= 0 || priority[1] >= 0) {
         if (nparams || is_variadic || declared != A64_VOID || a64_eq(name, "main")) { g->err = 1; return; }
