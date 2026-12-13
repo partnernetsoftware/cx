@@ -1,0 +1,337 @@
+#pragma cx module gate_tmp
+#pragma cx export gate_tmp
+
+/* The pinned sys.env/sys.fs modules require imports not available to the
+ * native PE tools. Use the carried mkdtemp, then verify Windows permissions
+ * before handing any path to a compiler. Never treat the suffix as a secret. */
+#ifdef _WIN32
+static int gate_sep(char c) { return c == '/' || c == '\\'; }
+
+static int gate_absolute(const char *dir) {
+    if ((dir[0] >= 'A' && dir[0] <= 'Z') || (dir[0] >= 'a' && dir[0] <= 'z'))
+        return dir[1] == ':' && gate_sep(dir[2]);
+    if (!gate_sep(dir[0]) || !gate_sep(dir[1])) return 0;
+    const char *p = dir + 2;
+    for (int i = 0; i < 2; i++) {
+        const char *start = p;
+        while (*p && !gate_sep(*p)) {
+            if ((unsigned char)*p < 32 || strchr(":*?\"<>|", *p)) return 0;
+            p++;
+        }
+        if (p == start || p[-1] == '.' || p[-1] == ' ') return 0;
+        if (!i && !*p) return 0;
+        if (*p) p++;
+    }
+    return 1;
+}
+
+static const char *gate_root(void) {
+    const char *dir = getenv("TEMP");
+    if (!dir || !*dir) dir = getenv("TMP");
+    if (!dir || !*dir) dir = getenv("TMPDIR");
+    return dir;
+}
+
+static int gate_refuse(const char *stage, int code) {
+    fprintf(stderr, "REFUSE private ACL stage=%s code=%d\n", stage, code);
+    return 0;
+}
+
+static int gate_invoke(const char *stage, char **av) {
+    char *text = 0;
+    size_t n = 0;
+    int rc = cx_runv_timeout(av, 10, &text, &n);
+    if (rc) gate_refuse(stage, rc);
+    free(text);
+    return rc;
+}
+
+/* A revision-1 SID has an authority and 1..15 subauthorities. */
+static int gate_numeric_sid(const char *s) {
+    if (strncmp(s, "S-1-", 4)) return 0;
+    s += 4;
+    int parts = 0;
+    for (;;) {
+        if (*s < '0' || *s > '9' || ++parts > 16) return 0;
+        while (*s >= '0' && *s <= '9') s++;
+        if (!*s) return parts >= 2;
+        if (*s++ != '-') return 0;
+    }
+}
+
+/* whoami /USER /FO CSV /NH ends in a quoted numeric SID. Do not depend on
+ * localized names, nor pass arbitrary account text back to icacls. */
+static int gate_user(char *program, char *sid, int cap) {
+    char *av[] = {program, "/user", "/fo", "csv", "/nh", 0};
+    char *text = 0;
+    size_t n = 0;
+    int rc = cx_runv_timeout(av, 10, &text, &n);
+    int ok = 0;
+    if (!rc && text && n == strlen(text)) {
+        while (n && (text[n-1] == '\r' || text[n-1] == '\n' ||
+                     text[n-1] == ' ' || text[n-1] == '\t')) n--;
+        if (n && text[n-1] == '"') {
+            text[n-1] = 0;
+            char *comma = strrchr(text, ',');
+            if (comma && comma[1] == '"' && strlen(comma+2) < (size_t)cap &&
+                !strchr(text, '\n') && !strchr(text, '\r') && gate_numeric_sid(comma+2)) {
+                strcpy(sid, comma+2);
+                ok = 1;
+            }
+        }
+    }
+    if (!ok) gate_refuse(rc ? "whoami" : "sid-parse", rc ? rc : (int)n);
+    free(text);
+    return ok;
+}
+
+/* RID 500 also exists in domains. Compare the full local SAM SID, not
+ * just the suffix or the account name (which can be renamed). */
+static int gate_admin_sid(const unsigned int *domain, const char *sid) {
+    if (!domain || domain[0] != 0x401 || domain[1] != 0x05000000 || domain[2] != 21) return 0;
+    char admin[64];
+    int n = snprintf(admin, sizeof admin, "S-1-5-21-%u-%u-%u-500", domain[3], domain[4], domain[5]);
+    return n > 0 && n < (int)sizeof admin && !strcmp(admin, sid);
+}
+
+static int gate_local_admin(const char *sid) {
+    extern void *LoadLibraryA(const char *);
+    extern void *GetProcAddress(void *, const char *);
+    static void *lib;
+    if (!lib) {
+        const char *root = getenv("SystemRoot");
+        if (!root || !gate_absolute(root)) return 0;
+        char path[1024];
+        int n = snprintf(path, sizeof path, "%s\\System32\\netapi32.dll", root);
+        if (n < 0 || n >= (int)sizeof path) return 0;
+        lib = LoadLibraryA(path);
+        if (!lib) return gate_refuse("netapi-load", 0);
+    }
+    int (*get)(void *, unsigned int, void **) = GetProcAddress(lib, "NetUserModalsGet");
+    int (*release)(void *) = GetProcAddress(lib, "NetApiBufferFree");
+    if (!get || !release) return gate_refuse("netapi-symbol", 0);
+    /* USER_MODALS_INFO_2 contains a name pointer and a domain SID pointer. */
+    void *info = 0;
+    int rc = get(0, 2, &info);
+    if (rc || !info) return gate_refuse("local-domain", rc);
+    int same = gate_admin_sid(((void **)info)[1], sid);
+    return !release(info) && same;
+}
+
+static int gate_same_user(const char *trustee, const char *sid) {
+    if (!strcmp(trustee, "LA")) return gate_local_admin(sid);
+    return !strcmp(trustee, sid);
+}
+
+static const char *gate_trustee(const char *s) {
+    if (!strcmp(s, "BA")) return "admins";
+    if (!strcmp(s, "LA")) return "local-admin";
+    if (!strcmp(s, "SY")) return "system";
+    if (!strcmp(s, "OW")) return "owner-rights";
+    if (!strcmp(s, "CO")) return "creator-owner";
+    if (!strcmp(s, "BU")) return "users";
+    if (!strcmp(s, "WD")) return "everyone";
+    if (gate_numeric_sid(s)) return "numeric";
+    return "other";
+}
+
+/* FILE_ALL_ACCESS is 0x001f01ff. Compare the entire hex spelling, not
+ * a numeric prefix, and never treat generic or partial rights as FA. */
+static int gate_full_access(const char *s) {
+    if (!strcmp(s, "FA")) return 1;
+    if (s[0] != '0' || (s[1] != 'x' && s[1] != 'X')) return 0;
+    s += 2;
+    if (strlen(s) > 8) return 0;
+    while (*s == '0') s++;
+    return s[0] == '1' && (s[1] == 'f' || s[1] == 'F') &&
+           s[2] == '0' && s[3] == '1' && (s[4] == 'f' || s[4] == 'F') &&
+           (s[5] == 'f' || s[5] == 'F') && !s[6];
+}
+
+/* Log only known tokens and booleans. Never echo SDDL, user names or SIDs. */
+static int gate_dacl(char *acl, const char *sid) {
+    int count = 0;
+    for (char *s = acl; *s; s++) if (*s == '(') count++;
+    char *p = strchr(acl, '(');
+    if (p) *p++ = 0;
+    int protect = !strcmp(acl, "D:P") || !strcmp(acl, "D:PAI");
+    int valid = protect && count == 1;
+    int parsed = 0;
+    while (p) {
+        char *end = strchr(p, ')');
+        if (!end) break;
+        *end = 0;
+        char *field[6];
+        field[0] = p;
+        int i = 1;
+        for (; i < 6; i++) {
+            char *sep = strchr(field[i-1], ';');
+            if (!sep) break;
+            *sep = 0;
+            field[i] = sep + 1;
+        }
+        if (i != 6 || strchr(field[5], ';')) break;
+        int allow = !strcmp(field[0], "A");
+        int oi = !strcmp(field[1], "OICI"), ci = !strcmp(field[1], "CIOI");
+        int full = gate_full_access(field[2]);
+        int plain = !*field[3] && !*field[4];
+        int same = gate_same_user(field[5], sid);
+        parsed++;
+        if (!allow || (!oi && !ci) || !full || !plain || !same) valid = 0;
+        if (!valid || end[1]) {
+            const char *type = allow ? "A" : !strcmp(field[0], "D") ? "D" : "other";
+            const char *flags = oi ? "OICI" : ci ? "CIOI" : !*field[1] ? "none" :
+                !strcmp(field[1], "OI") ? "OI" : !strcmp(field[1], "CI") ? "CI" : "other";
+            const char *rights = full ? (!strcmp(field[2], "FA") ? "FA" : "hex-full") :
+                !strcmp(field[2], "FR") ? "FR" : !strcmp(field[2], "GA") ? "GA" : "other";
+            fprintf(stderr, "ACL ace=%d type=%s flags=%s rights=%s plain=%d sid_match=%d trustee=%s\n",
+                    parsed, type, flags, rights, plain, same, gate_trustee(field[5]));
+        }
+        if (!end[1]) {
+            if (valid && parsed == 1) return 1;
+            break;
+        }
+        if (end[1] != '(') break;
+        p = end + 2;
+    }
+    fprintf(stderr, "REFUSE private ACL stage=ace-mismatch protected=%d auto_inherited=%d aces=%d parsed=%d\n",
+            protect, !strcmp(acl, "D:PAI"), count, parsed);
+    return 0;
+}
+
+/* icacls /save emits UTF-16LE filename and SDDL lines. Require a protected
+ * DACL with exactly the inheritable full-control ACE we asked for. */
+static int gate_saved_acl(const char *file, const char *sid) {
+    /* CX fopen ignores 'b' on PE. Use UCRT _O_BINARY explicitly; don't
+     * conflate a short UTF-16 code unit or a read error with EOF. */
+    int fd = open(file, 0x8000, 0);
+    if (fd < 0) return gate_refuse("save-open", errno);
+    unsigned char data[4096];
+    int used = 0;
+    while (used < (int)sizeof data) {
+        int got = read(fd, data + used, sizeof data - used);
+        if (got < 0) {
+            int err = errno;
+            close(fd);
+            return gate_refuse("save-read", err);
+        }
+        if (!got) break;
+        used += got;
+    }
+    if (close(fd)) return gate_refuse("save-close", errno);
+    if (!used || used == sizeof data || (used & 1)) return gate_refuse("save-size", used);
+    char acl[512];
+    int line = 0, n = 0;
+    for (int i = 0; i < used; i += 2) {
+        int ch = data[i] + 256 * data[i+1];
+        if (ch == '\r' && i + 3 < used && data[i+2] == '\n' && !data[i+3]) continue;
+        if (ch == '\n') { line++; continue; }
+        if (!line) continue;
+        if (line != 1 || ch < 32 || ch > 126 || n == (int)sizeof acl - 1)
+            return gate_refuse("save-format", i);
+        acl[n++] = (char)ch;
+    }
+    if (line != 2 || !n) return gate_refuse("save-lines", line);
+    acl[n] = 0;
+    return gate_dacl(acl, sid);
+}
+
+/* Nothing may have been placed in the directory while its ACL was inherited.
+ * In particular, do not let /save follow an existing gate.acl. */
+static int gate_empty(const char *dir) {
+    extern unsigned int GetFileAttributesA(const char *path);
+    unsigned int attr = GetFileAttributesA(dir);
+    if (attr == 0xffffffffu || !(attr & 0x10) || (attr & 0x400))
+        return gate_refuse("scratch-not-directory", 0);
+    void *dp = opendir(dir);
+    if (!dp) return gate_refuse("empty-open", errno);
+    struct dirent *de;
+    errno = 0;
+    while ((de = readdir(dp))) {
+        if (strcmp(de->d_name, ".") && strcmp(de->d_name, "..")) break;
+    }
+    int err = errno;
+    int found = de != 0;
+    if (closedir(dp)) return gate_refuse("empty-close", errno);
+    if (found) return gate_refuse("not-empty", 1);
+    if (err) return gate_refuse("empty-read", err);
+    return 1;
+}
+
+static int gate_secure(char *dir) {
+    const char *system = getenv("SystemRoot");
+    if (!system || !gate_absolute(system)) return gate_refuse("system-root", 0);
+    /* Child launch can read environment variables. Materialize both
+     * absolute names before launching the first child. */
+    char who[1024], tool[1024], sid[192], grant[224], file[2048];
+    int n = snprintf(who, sizeof who, "%s\\System32\\whoami.exe", system);
+    if (n < 0 || n >= (int)sizeof who) return gate_refuse("whoami-path", n);
+    n = snprintf(tool, sizeof tool, "%s\\System32\\icacls.exe", system);
+    if (n < 0 || n >= (int)sizeof tool) return gate_refuse("icacls-path", n);
+    n = snprintf(file, sizeof file, "%s\\gate.acl", dir);
+    if (n < 0 || n >= (int)sizeof file) return gate_refuse("save-path", n);
+    if (!gate_user(who, sid, sizeof sid)) return 0;
+    n = snprintf(grant, sizeof grant, "*%s:(OI)(CI)F", sid);
+    if (n < 0 || n >= (int)sizeof grant) return gate_refuse("grant-format", n);
+    /* /grant:r replaces only this SID's grants; /inheritance:r removes
+     * inherited ACEs only. Discard pre-existing explicit entries first,
+     * on the newly created empty directory only (never its parent). */
+    char *reset[] = {tool, dir, "/reset", "/L", "/q", 0};
+    char *set[] = {tool, dir, "/grant:r", grant, "/L", "/q", 0};
+    char *protect[] = {tool, dir, "/inheritance:r", "/L", "/q", 0};
+    char *save[] = {tool, dir, "/save", file, "/L", "/q", 0};
+    if (!gate_empty(dir) || gate_invoke("reset", reset) || gate_invoke("grant", set) ||
+        gate_invoke("protect", protect) || !gate_empty(dir)) return 0;
+    int ok = !gate_invoke("save", save) && gate_saved_acl(file, sid);
+    if (unlink(file)) return gate_refuse("save-unlink", errno);
+    return ok;
+}
+#else
+static int gate_sep(char c) { return c == '/'; }
+static int gate_absolute(const char *dir) { return dir[0] == '/'; }
+
+static const char *gate_root(void) {
+    const char *dir = getenv("TMPDIR");
+    if (dir && *dir) return dir;
+    dir = getenv("XDG_RUNTIME_DIR");
+    if (!dir || !gate_absolute(dir)) dir = getenv("HOME");
+    return dir;
+}
+#endif
+
+static int gate_create(char *out, int cap, const char *root, const char *prefix) {
+    const char *sep = gate_sep(root[strlen(root)-1]) ? "" : "/";
+    int n = snprintf(out, cap, "%s%s%s-XXXXXX", root, sep, prefix);
+    if (n < 0 || n >= cap) return -1;
+#ifdef _WIN32
+    for (int i = 0; i < n; i++) if (out[i] == '/') out[i] = '\\';
+#endif
+    if (!mkdtemp(out)) return -1;
+#ifdef _WIN32
+    if (!gate_secure(out)) {
+        if (rmdir(out)) gate_refuse("cleanup", errno);
+        return -1;
+    }
+    for (int i = 0; i < n; i++) if (out[i] == '\\') out[i] = '/';
+#endif
+    return 0;
+}
+
+/* On success the caller owns a fresh directory, never the root itself. */
+int gate_tmp(char *out, int cap, const char *prefix) {
+    if (!out || cap < 1) return -1;
+    out[0] = 0;
+    if (!prefix || !*prefix || strchr(prefix, '/') || strchr(prefix, '\\') || strchr(prefix, ':')) return -1;
+    const char *dir = gate_root();
+    if (!dir || !gate_absolute(dir)) {
+        fprintf(stderr, "REFUSE %s requires an absolute temporary root\n", prefix);
+        return -1;
+    }
+    if (gate_create(out, cap, dir, prefix)) {
+        out[0] = 0;
+        /* Environment lookups during setup may invalidate dir. */
+        fprintf(stderr, "REFUSE %s private scratch\n", prefix);
+        return -1;
+    }
+    return 0;
+}
