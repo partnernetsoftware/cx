@@ -3305,6 +3305,36 @@ static int cx_compile_growable(int is_arm64, const char *merged, int os_kind,
 }
 
 #if defined(_WIN32)
+unsigned int GetLastError(void);
+
+static void run_failure(const char *stage, const char *path, const char *op, unsigned int error) {
+    fprintf(stderr, "cx: run failed stage=%s path=[%s] operation=%s GetLastError=%u; security software may have blocked or quarantined the executable\n",
+            stage, path, op, error);
+}
+
+/* Missing on the first run is normal. Do not compile over an unreadable
+ * cache entry or treat a directory as a runnable image. */
+static int run_cache_probe(const char *path) {
+    unsigned int GetFileAttributesA(const char *path);
+    unsigned int attr = GetFileAttributesA(path);
+    if (attr == 0xffffffffu) {
+        unsigned int error = GetLastError();
+        if (error == 2) return 0;
+        run_failure("cache-read", path, "GetFileAttributesA", error);
+        return -1;
+    }
+    if (attr & 0x10) {
+        run_failure("cache-read", path, "expected-file", 0);
+        return -1;
+    }
+    return 1;
+}
+
+#define RUN_COMPILE_ERROR(op) if (run_mode && !g_check_only) run_failure("compile", srcs[0], op, 0)
+#define RUN_WRITE_ERROR(path, op) run_failure("cache-write", path, op, GetLastError())
+#define RUN_SAVE_ERROR(name) unsigned int name = replaced ? 0 : GetLastError()
+#define RUN_PUBLISH_ERROR(path, op, code, message) run_failure("cache-write", path, op, code)
+
 /* UCRT joins the vector with spaces. Encode its quoted command line. */
 static int cx_cli_launch(const char *path, char **args) {
     size_t bytes = 0;
@@ -3312,7 +3342,10 @@ static int cx_cli_launch(const char *path, char **args) {
     while (args[n]) { bytes += 2 * strlen(args[n]) + 3; n++; }
     char *text = (char *)malloc(bytes);
     char **quoted = (char **)malloc(((size_t)n + 1) * sizeof(char *));
-    if (!text || !quoted) { free(text); free(quoted); return 2; }
+    if (!text || !quoted) {
+        run_failure("start", path, "allocate-argv", 0);
+        free(text); free(quoted); return 2;
+    }
     char *out = text;
     for (int i = 0; i < n; i++) {
         quoted[i] = out;
@@ -3351,6 +3384,11 @@ static int cx_cli_launch(const char *path, char **args) {
     return 127;
 }
 static int cx_cli_native_windows(void) { return 0; }
+#define run_cache_probe(path) (access(path, 1) == 0)
+#define RUN_COMPILE_ERROR(op) ((void)0)
+#define RUN_WRITE_ERROR(path, op) ((void)0)
+#define RUN_SAVE_ERROR(name) ((void)0)
+#define RUN_PUBLISH_ERROR(path, op, code, message) fputs(message, stderr)
 
 static int run_cache_dir(char *path, size_t root_len) {
     unsigned int uid = geteuid();
@@ -3464,13 +3502,18 @@ static int run_stage(char *cache) {
         int n = snprintf(run_dir, sizeof run_dir, "%s%s.%d.%u.XXXXXX",
                          *cache ? cache : root, *cache ? "" : "/cx-run", (int)getpid(), salt);
         if (n > 0 && n < (int)sizeof run_dir && mkdtemp(run_dir)) break;
-        if (!*cache) return -1;
+        if (!*cache) {
+            if (cx_cli_native_windows() && (n <= 0 || n >= (int)sizeof run_dir)) {
+                RUN_PUBLISH_ERROR(root, "temporary-path-length", 0, "cx: invalid temporary path\n");
+            } else RUN_WRITE_ERROR(run_dir, "mkdtemp");
+            return -1;
+        }
         cache[0] = 0;
     }
     snprintf(run_image, sizeof run_image, "%s/image.exe", run_dir);
     int fd = open(run_image, O_WRONLY | O_CREAT | O_EXCL, 0600);
-    if (fd < 0) { rmdir(run_dir); return -1; }
-    if (close(fd)) { run_discard(); return -1; }
+    if (fd < 0) { RUN_WRITE_ERROR(run_image, "open"); rmdir(run_dir); return -1; }
+    if (close(fd)) { RUN_WRITE_ERROR(run_image, "close"); run_discard(); return -1; }
     return 0;
 }
 
@@ -3491,18 +3534,23 @@ static int cx_cli_execute(const char *path, int run, int start, int argc, char *
 static int run_publish(char *cache, int run, int start, int argc, char **argv) {
     int fd = open(run_image, O_RDWR);
     int ok = fd >= 0 && fsync(fd) == 0;
-    if (fd >= 0 && close(fd)) ok = 0;
+    if (!ok) RUN_WRITE_ERROR(run_image, fd < 0 ? "open" : "fsync");
+    if (fd >= 0 && close(fd) && ok) {
+        RUN_WRITE_ERROR(run_image, "close");
+        ok = 0;
+    }
     if (!ok) {
         run_discard();
-        fputs("cx: cannot sync run image\n", stderr);
+        if (!cx_cli_native_windows()) fputs("cx: cannot sync run image\n", stderr);
         return 2;
     }
     if (*cache) {
         int replaced = cx_replace_output(run_image, cache) == 0;
+        RUN_SAVE_ERROR(publish_error);
         run_discard();
         /* Windows may deny replacement while another winner is executing. */
         if (!replaced && !(cx_cli_native_windows() && !access(cache, 0))) {
-            fputs("cx: cannot publish run image\n", stderr);
+            RUN_PUBLISH_ERROR(cache, "MoveFileExA", publish_error, "cx: cannot publish run image\n");
             return 2;
         }
         return cx_cli_execute(cache, run, start, argc, argv);
@@ -3752,19 +3800,20 @@ int main(int argc, char **argv) {
     /* Run module planner to resolve #pragma cx module / use closure and enforce visibility */
     g_plancap = 1 << 20;
     g_planbuf = (char *)malloc(g_plancap);
-    if (!g_planbuf) return 2;
+    if (!g_planbuf) { RUN_COMPILE_ERROR("allocate-plan"); return 2; }
     g_plann = 0;
     g_planbuf[0] = 0;
     g_inspect_stdout = 0;
     int plan_rc = g_check_only ? cxm_plan_memory(srcs, nsrc) : cxm_plan(srcs, nsrc);
     if (plan_rc != 0) {
+        RUN_COMPILE_ERROR("module-plan");
         cx_plan_clear();
         free(g_planbuf);
         return 1;
     }
     cxm_planprint(0, 0);
     pp_macros = (CxFnMacro *)calloc(512, sizeof(CxFnMacro));
-    if (!pp_macros) { cx_plan_clear(); free(g_planbuf); return 2; }
+    if (!pp_macros) { RUN_COMPILE_ERROR("allocate-macros"); cx_plan_clear(); free(g_planbuf); return 2; }
     strcpy(pp_macros[0].name, "__STDC__");
     strcpy(pp_macros[0].body, "1");
     strcpy(pp_macros[1].name, "__STDC_VERSION__");
@@ -3805,8 +3854,9 @@ int main(int argc, char **argv) {
     if (run_mode && !g_check_only && !pp_error && merged) {
         run_cache_key(cache_exe, sizeof cache_exe, argv[0], merged, target, engine,
                       via_tape, no_bounds, count, dynamic);
-        cache_hit = *cache_exe && access(cache_exe, cx_cli_native_windows() ? 0 : 1) == 0;
-        if (cache_hit)
+        cache_hit = *cache_exe ? run_cache_probe(cache_exe) : 0;
+        if (cache_hit < 0) cached_rc = 2;
+        else if (cache_hit)
             cached_rc = cx_cli_execute(cache_exe, modern_run, run_arg_start, argc, argv);
     }
     cx_plan_clear();
@@ -3814,8 +3864,9 @@ int main(int argc, char **argv) {
     g_planbuf = 0;
     free(pp_macros);
     if (cache_hit) { free(merged); return cached_rc; }
-    if (pp_error) { free(merged); return 1; }
+    if (pp_error) { RUN_COMPILE_ERROR("preprocess"); free(merged); return 1; }
     if (!merged) {
+        RUN_COMPILE_ERROR("read-units");
         fprintf(stderr, "cx: failed to read planned units\n");
         return g_check_only ? 1 : 2;
     }
@@ -3902,7 +3953,7 @@ int main(int argc, char **argv) {
         size_t mlen = 0;
         int status = cx_compile_growable(arm, merged, os, &mcode, &mlen, target);
         free(merged);
-        if (status != 0) return 1;
+        if (status != 0) { RUN_COMPILE_ERROR("codegen"); return 1; }
 
         if (os && !arm) {
             int win = os == 2;
@@ -3936,6 +3987,7 @@ int main(int argc, char **argv) {
         else if (os == 1) ew = arm ? cx_emit_macho64_arm64(dst, mcode, mlen)
                                    : cx_emit_macho64_x86_64(dst, mcode, mlen);
         else ew = cx_emit_elf64_arm64(dst, mcode, mlen);
+        if (ew != 0 && run_mode) RUN_WRITE_ERROR(dst, "emit");
         free(mcode);
         if (ew != 0) {
             if (run_mode) run_discard();
