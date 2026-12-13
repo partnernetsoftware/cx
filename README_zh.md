@@ -70,15 +70,20 @@ cx -E file.c                 # 只做预处理
 <a id="windows-signing"></a>
 ## Windows 签名
 
-在 `main` 上手动触发 `release-sign-publish.yml`，输入 `tag` 和 `candidate_run_id`。
-控制器按标签对应的提交和未签名文件摘要，核验标签上的 APE Matrix 构建、
-六份原生测试收据和发布门。后续草稿步骤失败不影响这些检查。发布标签仍由
-`release-tags` 规则集保护。
+在 `main` 上手动触发 `release-sign-publish.yml`。默认 `mode=sign-only`，
+输入版本分支 `branch`（vX.Y.Z）、分支头完整提交 `source_sha` 和该次推送
+成功的 APE Matrix 运行 `candidate_run_id`，留空 `tag`。控制器先核验构建
+和六份原生测试收据，再签名。
 
 `release-signing` 环境只允许 `main` 分支，不允许标签。代理使用专用应用
 `cx-release-signing` 和证书配置 `minicon-public` 自主签名，无需人工审批。
-同一份签名文件通过 Authenticode、Defender 和六端原生检查后，控制器自动新建
-或更新草稿，核验远端资产后公开发布，拒绝覆盖已公开版本。仅通过资格检查不会发布；
+同一签名文件通过 Authenticode、Defender 和六端原生检查后，从
+`reviewed-rc-<source_sha>-<attempt>` 下载 `cx.com` 离线验收。此步不创建发布。
+
+公开时在相同 `main` SHA 上再次调度 `mode=publish`，沿用原输入，补充受保护的
+同名附注标签 `tag`（剥离后须为 `source_sha`）、`rc_run_id` 和已验收文件的
+`approved_sha256`。原运行制品须仍可下载。控制器执行发布门，核对签后字节和收据，
+验证远端草稿资产后原样公开，不重签、不覆盖已公开版本。仅通过资格检查不会发布；
 `release_eligible` 不是发布开关。
 
 <a id="license"></a>
