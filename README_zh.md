@@ -56,10 +56,9 @@ cx -E file.c                 # 只做预处理
 
 | 文档 | 用途 |
 |---|---|
-| [`prd.md`](prd.md) | cx 是什么、仓库地图、测试集、当前状态、路线摘要 |
+| [`prd.md`](prd.md) | cx 是什么、仓库地图、测试集、当前状态、路线 |
 | [`AGENTS.md`](AGENTS.md) | 修改本仓的所有人（人和代理）须遵守的规则 |
 | [`plans/north-star.md`](plans/north-star.md) | 目标 D1-D12 及其度量 |
-| [`plans/roadmap.md`](plans/roadmap.md) | 接下来几个版本 |
 | [`plans/`](plans/) | 每份设计一个文件（P2 命令行 ... P9 libc 转发、质量、复用、测试） |
 | [`docs/CLI-AND-PKG-SPEC.md`](docs/CLI-AND-PKG-SPEC.md) | 命令行、`cx.toml` 与 `cx.lock` |
 | [`docs/HOST-DRIVERS.md`](docs/HOST-DRIVERS.md) | 用 gcc 或 clang 作为 `.cx` 的宿主编译器 |

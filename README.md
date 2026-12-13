@@ -61,10 +61,9 @@ The libraries live in [partnernetsoftware/cx-pkgs](https://github.com/partnernet
 
 | Document | For |
 |---|---|
-| [`prd.md`](prd.md) | what cx is, repository map, test suite, current status, roadmap summary |
+| [`prd.md`](prd.md) | what cx is, repository map, test suite, current status, roadmap |
 | [`AGENTS.md`](AGENTS.md) | rules for anyone changing this repository (people and agents) |
 | [`plans/north-star.md`](plans/north-star.md) | goals D1-D12 and how they are measured |
-| [`plans/roadmap.md`](plans/roadmap.md) | the next releases |
 | [`plans/`](plans/) | one design per file (P2 CLI ... P9 libc bridge, quality, reuse, tests) |
 | [`docs/CLI-AND-PKG-SPEC.md`](docs/CLI-AND-PKG-SPEC.md) | command line, `cx.toml` and `cx.lock` |
 | [`docs/HOST-DRIVERS.md`](docs/HOST-DRIVERS.md) | using gcc or clang as the host compiler for `.cx` |
