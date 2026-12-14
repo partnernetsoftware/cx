@@ -38,3 +38,4 @@
 - v0.5.125 passed on a 360 Security Guard host with no alerts; other 360 environments have not been re-tested.
 - File-scope `extern` variable and function declaration `__asm__("label")` bindings remain incomplete (tracked as bug fix A1 in `plans/asm-and-builtins.md` for v0.5.128).
 - Built-in `realpath` on the default x86_64/arm64 backends copies the input path verbatim instead of resolving symlinks/`..` or returning `NULL` + `ENOENT` for nonexistent paths, and built-in `strftime` emits `%a`/`%b` literally (fixed in v0.5.128).
+- Default x86_64 codegen rejects struct-member pointer arithmetic (`run.queue + n`), local struct-array aggregate initialization mixing a struct variable copy with a braced element (`{one, {"[", 1}}`), and `&(*pp)->x` / `&f(x)->m` address-of forms (fixed in v0.5.128).
