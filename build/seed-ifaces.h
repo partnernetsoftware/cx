@@ -128,9 +128,9 @@ const char *tape_stdio_text(int part);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_builtin_abi)
-/* CXIF v0 module cx_builtin_abi src-sha256 4f0851faf1bc0d8e -- generated, do not edit */
-#ifndef CXIF_cx_builtin_abi_4f0851faf1bc0d8e
-#define CXIF_cx_builtin_abi_4f0851faf1bc0d8e
+/* CXIF v0 module cx_builtin_abi src-sha256 255fe442b719df15 -- generated, do not edit */
+#ifndef CXIF_cx_builtin_abi_255fe442b719df15
+#define CXIF_cx_builtin_abi_255fe442b719df15
 int builtin_unsigned_char(int os_kind, int arm64);
 const char *builtin_abi_time_decls(void);
 const char *builtin_abi_header_decls(int stdlib);
