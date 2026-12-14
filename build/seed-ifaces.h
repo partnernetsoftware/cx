@@ -163,9 +163,9 @@ const char *fe_grouped_call(const char *p, char *name, int cap);
     !defined(CX_SEED_SKIP_cx_builtin_abi) && \
     !defined(CX_SEED_SKIP_cx_abi_return) && \
     !defined(CX_SEED_SKIP_cx_tape_front)
-/* CXIF v0 module cx_tape_front src-sha256 e2851c1d99e8681f -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_e2851c1d99e8681f
-#define CXIF_cx_tape_front_e2851c1d99e8681f
+/* CXIF v0 module cx_tape_front src-sha256 e055df2b027915c0 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_e055df2b027915c0
+#define CXIF_cx_tape_front_e055df2b027915c0
 struct FeAttrs { int align, packed, layout, priority[2]; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
 enum { FE_SYMBOL_CAP = 8192, FE_NAME_CAP = 128, FE_FIELD_CAP = 1024, FE_MAX_LOOPS = 16 };
@@ -299,9 +299,9 @@ void asm_x64_load_rbp_s32(unsigned char *buf, int *len, int cap, int reg, int of
     !defined(CX_SEED_SKIP_cx_tape_codec) && \
     !defined(CX_SEED_SKIP_cx_asm_x86_64) && \
     !defined(CX_SEED_SKIP_cx_lower_x64)
-/* CXIF v0 module cx_lower_x64 src-sha256 c16ad6eb816be6bd -- generated, do not edit */
-#ifndef CXIF_cx_lower_x64_c16ad6eb816be6bd
-#define CXIF_cx_lower_x64_c16ad6eb816be6bd
+/* CXIF v0 module cx_lower_x64 src-sha256 c4559879ac6679e5 -- generated, do not edit */
+#ifndef CXIF_cx_lower_x64_c4559879ac6679e5
+#define CXIF_cx_lower_x64_c4559879ac6679e5
 struct X64FpSlot { int w, has_reg, reg, has_base, breg, has_zext32; int32_t off, bdisp; };
 struct CxtbHotRec { uint32_t magic, ver; uint64_t dev, ino, size; int64_t mtime_sec, mtime_nsec; unsigned char key_digest[32]; };
 int tape_lower_x64_elf(const char *tape_path, const char *elf_path);
