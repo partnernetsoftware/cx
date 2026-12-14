@@ -1,0 +1,298 @@
+/* P5 v0.5.126 P3: Verify product CXTB v1 block-level AOT cache on Linux x86_64.
+ * Calls product runtime tape_cxtb_load / tape_cxtb_unload directly (no duplicate loader).
+ * Usage: check-tape-block-cache SCRATCH_DIR SELF_BIN
+ */
+#pragma cx use tape_lower_proto
+#pragma cx use compiler.cx_tape_codec
+#pragma cx use compiler.cx_tape_wire
+#pragma cx use compiler.cx_lower_x64
+#pragma cx use sys.time::sy_mono_ns
+
+static uint32_t chk_uid(void) { return (uint32_t)geteuid(); }
+static int64_t chk_mmap(void *a, size_t l, int p, int f, int fd, long o) { return __mmap(a, l, p, f, fd, o); }
+static int chk_mprotect(void *a, size_t l, int p) { return (int)__mprotect(a, l, p); }
+static int chk_munmap(void *a, size_t l) { return (int)__munmap(a, l); }
+static const struct CxtbHostOps *chk_ops(void) {
+    static const struct CxtbHostOps ops = { chk_uid, chk_mmap, chk_mprotect, chk_munmap };
+    return &ops;
+}
+
+static uint32_t rd_u32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static int hex_nib(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static int is_tmpfs_path(const char *path) {
+    FILE *f = fopen("/proc/mounts", "r");
+    if (!f) return strncmp(path, "/dev/shm", 8) == 0;
+    char line[512];
+    size_t best_len = 0;
+    int best_tmpfs = 0;
+    while (fgets(line, sizeof line, f)) {
+        char *sp1 = strchr(line, ' ');
+        if (!sp1) continue;
+        char *mp = sp1 + 1;
+        char *sp2 = strchr(mp, ' ');
+        if (!sp2) continue;
+        *sp2 = 0;
+        char *fst = sp2 + 1;
+        char *sp3 = strchr(fst, ' ');
+        if (sp3) *sp3 = 0;
+        size_t mplen = strlen(mp);
+        int match = 0;
+        if (mplen == 1 && mp[0] == '/') match = (path[0] == '/');
+        else if (strncmp(path, mp, mplen) == 0 && (path[mplen] == 0 || path[mplen] == '/')) match = 1;
+        if (match && mplen >= best_len) {
+            best_len = mplen;
+            best_tmpfs = (strcmp(fst, "tmpfs") == 0);
+        }
+    }
+    fclose(f);
+    return best_tmpfs;
+}
+
+static int check_smaps_shared(void *addr, int is_tmpfs) {
+    FILE *f = fopen("/proc/self/smaps", "r");
+    if (!f) return -1;
+    char want[32];
+    snprintf(want, sizeof(want), "%lx-", (unsigned long)(uintptr_t)addr);
+    char line[256];
+    int in_vma = 0, shared_clean_kb = 0, shared_dirty_kb = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, want, strlen(want)) == 0) { in_vma = 1; continue; }
+        if (in_vma && strncmp(line, "Shared_Clean:", 13) == 0) shared_clean_kb = atoi(line + 13);
+        else if (in_vma && strncmp(line, "Shared_Dirty:", 13) == 0) shared_dirty_kb = atoi(line + 13);
+        else if (in_vma && strchr(line, '-') &&
+            ((line[0] >= '0' && line[0] <= '9') || (line[0] >= 'a' && line[0] <= 'f'))) break;
+    }
+    fclose(f);
+    return is_tmpfs ? (shared_clean_kb + shared_dirty_kb) : shared_clean_kb;
+}
+
+static int corrupt_and_expect_fail(const char *orig_path, const char *bad_path,
+                                   const unsigned char *key, int mode) {
+    FILE *fi = fopen(orig_path, "rb");
+    if (!fi) return -1;
+    fseek(fi, 0, SEEK_END);
+    long sz = ftell(fi);
+    fseek(fi, 0, SEEK_SET);
+    unsigned char *buf = malloc((size_t)sz);
+    if (!buf) { fclose(fi); return -1; }
+    fread(buf, 1, (size_t)sz, fi);
+    fclose(fi);
+
+    size_t wsz = (size_t)sz;
+    int fmode = 0400;
+    unsigned char alt_key[32];
+    memcpy(alt_key, key, 32);
+    const unsigned char *use_key = key;
+
+    if (mode == 0) buf[0x4000] ^= 0xff;
+    else if (mode == 1) buf[96] ^= 0x01;
+    else if (mode == 2) wsz = (size_t)sz - 7;
+    else if (mode == 3) {
+        uint32_t roff = rd_u32(buf + 56);
+        buf[roff + 4] = 0;
+        unsigned char *hbuf = malloc(wsz - 32u);
+        memcpy(hbuf, buf, 96u); memcpy(hbuf + 96u, buf + 128u, wsz - 128u);
+        char hex[65]; cx_sha256_hex(hbuf, wsz - 32u, hex); free(hbuf);
+        for (int i = 0; i < 32; i++)
+            buf[96 + i] = (unsigned char)((hex_nib(hex[i * 2]) << 4) | hex_nib(hex[i * 2 + 1]));
+    } else if (mode == 4) {
+        alt_key[0] ^= 0x80;
+        use_key = alt_key;
+    } else if (mode == 5) {
+        fmode = 0644;
+    }
+    unlink(bad_path);
+    FILE *fo = fopen(bad_path, "wb");
+    if (!fo) { free(buf); return -1; }
+    fwrite(buf, 1, wsz, fo);
+    fclose(fo);
+    chmod(bad_path, fmode);
+    free(buf);
+
+    struct CxtbLoaded ld;
+    int rc = tape_cxtb_load(bad_path, use_key, 0, 0, chk_ops(), &ld);
+    unlink(bad_path);
+    if (rc == 0) { tape_cxtb_unload(&ld); return -1; }
+    return 0;
+}
+
+static int emit_sized_cxtb(const char *scratch, int pid, const char *tag, int nops,
+                           const unsigned char *key, char *out_cxtb, size_t out_sz) {
+    char pt1[512];
+    if (cx_fmt(pt1, sizeof pt1, "%s/cxtb_%d_%s.tape", scratch, pid, tag) ||
+        cx_fmt(out_cxtb, out_sz, "%s/cxtb_%d_%s.cxtb", scratch, pid, tag)) return -1;
+    FILE *f = fopen(pt1, "wb");
+    if (!f) return -1;
+    fputs(".unit 0 1:61\n.bss slot 16\nhelper:\nimm r2 123456\nret\nmain:\n.lea r1 slot\ncall helper\nstore64 r1 0 r2\n", f);
+    for (int i = 0; i < nops; i++) fputs("imm r3 123456789012345\n", f);
+    fputs("load64 r0 r1 0\nret\n.end\n", f);
+    fclose(f);
+    int rc = tape_lower_x64_cxtb(pt1, out_cxtb, key);
+    unlink(pt1);
+    return rc;
+}
+
+static int query_mod_sha16(const char *cx_bin, const char *mod_path, char *out16) {
+    char *av[4] = { (char *)cx_bin, "-cx-interface", (char *)mod_path, 0 };
+    char *out = 0; size_t n = 0;
+    int rc = cx_runv_timeout(av, 10, &out, &n);
+    if (rc != 0 || !out) { free(out); return -1; }
+    char *p = strstr(out, " src-sha256 ");
+    int ok = 0;
+    if (p && strlen(p + 12) >= 16) {
+        memcpy(out16, p + 12, 16);
+        out16[16] = 0;
+        ok = 1;
+    }
+    free(out);
+    return ok ? 0 : -1;
+}
+
+static int check_build_id_binding(const char *cx_bin) {
+    char s1[17], s2[17], want[128];
+    if (query_mod_sha16(cx_bin, "src/cx_tape_codec.cx", s1) != 0 ||
+        query_mod_sha16(cx_bin, "src/cx_lower_x64.cx", s2) != 0) return -1;
+    snprintf(want, sizeof want, "cx_tape_codec:%s+cx_lower_x64:%s", s1, s2);
+    FILE *f = fopen("src/cx_main.cx", "r");
+    if (!f) return -1;
+    char line[512];
+    int found = 0;
+    while (fgets(line, sizeof line, f)) {
+        if (strstr(line, want)) { found = 1; break; }
+    }
+    fclose(f);
+    return found ? 0 : -1;
+}
+
+int main(int argc, char **argv) {
+    unsigned char key[32];
+    for (int i = 0; i < 32; i++) key[i] = (unsigned char)(0xa5 ^ i);
+
+    if (argc >= 3 && strcmp(argv[1], "--hold-child") == 0) {
+        struct CxtbLoaded ld;
+        if (tape_cxtb_load(argv[2], key, 0, 0, chk_ops(), &ld) != 0 || !ld.used_direct_mmap) return 2;
+        int64_t (*fn)(void) = (int64_t (*)(void))(void *)(ld.base + ld.entry_off);
+        volatile int64_t r = fn();
+        int shared_kb = check_smaps_shared(ld.base, is_tmpfs_path(argv[2]));
+        tape_cxtb_unload(&ld);
+        return (r == 123456 && shared_kb > 0) ? 0 : 3;
+    }
+    if (argc >= 4 && strcmp(argv[1], "--bench-child") == 0) {
+        int64_t t0 = sy_mono_ns();
+        struct CxtbLoaded ld;
+        if (tape_cxtb_load(argv[2], key, 0, argv[3], chk_ops(), &ld) != 0 || !ld.used_direct_mmap) return 2;
+        int64_t lus = (sy_mono_ns() - t0) / 1000;
+        int64_t (*fn)(void) = (int64_t (*)(void))(void *)(ld.base + ld.entry_off);
+        volatile int64_t r = fn();
+        int hot = ld.was_hot_hit;
+        tape_cxtb_unload(&ld);
+        if (r != 123456) return 3;
+        printf("%lld %d\n", (long long)lus, hot);
+        return 0;
+    }
+    if (argc < 2) {
+        fputs("usage: check-tape-block-cache SCRATCH_DIR [CX_BIN]\n", stderr);
+        return 2;
+    }
+    const char *scratch = argv[1];
+    char *self_bin = "/proc/self/exe";
+    if (tape_opset_init() != 0) return 2;
+    if (load_lower_abi("facts/tape-lower-abi.tsv") < 0) return 2;
+    const char *cx_bin = (argc >= 3) ? argv[2] : "cx";
+    if (check_build_id_binding(cx_bin) != 0) { fprintf(stderr, "FAIL build_id mismatch with module sha256\n"); return 1; }
+
+    int pid = (int)getpid();
+    char pcxtb[512], pbad[512], pidx[512];
+    if (cx_fmt(pbad, sizeof pbad, "%s/cxtb_%d.bad.cxtb", scratch, pid) ||
+        cx_fmt(pidx, sizeof pidx, "%s/cxtb_%d.hot.idx", scratch, pid)) return 2;
+
+    if (emit_sized_cxtb(scratch, pid, "small", 0, key, pcxtb, sizeof pcxtb) != 0) {
+        fprintf(stderr, "FAIL lower small cxtb\n"); return 1;
+    }
+    struct stat st;
+    if (stat(pcxtb, &st) != 0 || (st.st_mode & 0777) != 0400) {
+        fprintf(stderr, "FAIL immutable mode=%o\n", (unsigned)(st.st_mode & 0777)); return 1;
+    }
+
+    /* 1. Cold load + multi-export (>=2: helper + main) + cross-process Shared_Clean > 0 */
+    unlink(pidx);
+    struct CxtbLoaded ld;
+    if (tape_cxtb_load(pcxtb, key, 0, pidx, chk_ops(), &ld) != 0 || !ld.used_direct_mmap ||
+        ld.was_hot_hit || ld.export_count < 2) {
+        fprintf(stderr, "FAIL cold direct mmap RX (exports=%u)\n", ld.export_count); return 1;
+    }
+    int64_t (*fn)(void) = (int64_t (*)(void))(void *)(ld.base + ld.entry_off);
+    if (fn() != 123456) { tape_cxtb_unload(&ld); return 1; }
+    char *av_hold[4] = { self_bin, "--hold-child", pcxtb, 0 };
+    char *out = 0; size_t n = 0;
+    int child_rc = cx_runv_timeout(av_hold, 10, &out, &n);
+    free(out);
+    tape_cxtb_unload(&ld);
+    if (child_rc != 0) { fprintf(stderr, "FAIL cross-process Shared_Clean rc=%d\n", child_rc); return 1; }
+
+    /* 2. noexec fallback */
+    struct CxtbLoaded ldf;
+    if (tape_cxtb_load(pcxtb, key, 1, 0, chk_ops(), &ldf) != 0 || ldf.used_direct_mmap) return 1;
+    int64_t (*fnf)(void) = (int64_t (*)(void))(void *)(ldf.base + ldf.entry_off);
+    int64_t r_fb = fnf();
+    tape_cxtb_unload(&ldf);
+    if (r_fb != 123456) return 1;
+
+    /* 3. Six negative controls */
+    for (int m = 0; m < 6; m++) {
+        if (corrupt_and_expect_fail(pcxtb, pbad, key, m) != 0) {
+            fprintf(stderr, "FAIL negative control mode=%d\n", m); return 1;
+        }
+    }
+    unlink(pcxtb); unlink(pidx);
+
+    /* 4. Cross-process persistent hot-index benchmark: 64 KB & 1 MB (3 runs each, median) */
+    const char *tags[2] = { "64k", "1m" };
+    int nop_cnts[2] = { 6500, 105000 };
+    long long cold_med[2] = {0, 0}, warm_med[2] = {0, 0};
+    for (int sz_i = 0; sz_i < 2; sz_i++) {
+        char bpath[512], bidx[512];
+        if (cx_fmt(bidx, sizeof bidx, "%s/cxtb_%d_%s.idx", scratch, pid, tags[sz_i])) return 2;
+        if (emit_sized_cxtb(scratch, pid, tags[sz_i], nop_cnts[sz_i], key, bpath, sizeof bpath) != 0) {
+            fprintf(stderr, "FAIL emit %s\n", tags[sz_i]); return 1;
+        }
+        long long cs[3], ws[3];
+        for (int r = 0; r < 3; r++) {
+            unlink(bidx);
+            char *av_b[5] = { self_bin, "--bench-child", bpath, bidx, 0 };
+            char *o1 = 0, *o2 = 0; size_t n1 = 0, n2 = 0;
+            int rc1 = cx_runv_timeout(av_b, 15, &o1, &n1);
+            int rc2 = cx_runv_timeout(av_b, 15, &o2, &n2);
+            long long cl = 0, wl = 0; int h1 = -1, h2 = -1;
+            if (rc1 != 0 || rc2 != 0 || !o1 || !o2 ||
+                sscanf(o1, "%lld %d", &cl, &h1) != 2 ||
+                sscanf(o2, "%lld %d", &wl, &h2) != 2 || h1 != 0 || h2 != 1) {
+                fprintf(stderr, "FAIL cross-proc bench %s rc=%d/%d h=%d/%d\n", tags[sz_i], rc1, rc2, h1, h2);
+                free(o1); free(o2); unlink(bpath); unlink(bidx); return 1;
+            }
+            free(o1); free(o2);
+            cs[r] = cl; ws[r] = wl;
+        }
+        for (int a = 0; a < 2; a++) for (int b = a + 1; b < 3; b++) {
+            if (cs[a] > cs[b]) { long long t = cs[a]; cs[a] = cs[b]; cs[b] = t; }
+            if (ws[a] > ws[b]) { long long t = ws[a]; ws[a] = ws[b]; ws[b] = t; }
+        }
+        cold_med[sz_i] = cs[1]; warm_med[sz_i] = ws[1];
+        unlink(bpath); unlink(bidx);
+    }
+
+    printf("TAPE_BLOCK_CACHE PASS product_loader=1 multi_export=1 mode=0400 direct_mmap_rx=1 "
+           "fs=%s cross_proc_shared=1 noexec_fallback=1 neg=6/6 "
+           "64k_cold_us=%lld 64k_warm_us=%lld 1m_cold_us=%lld 1m_warm_us=%lld\n",
+           is_tmpfs_path(scratch) ? "tmpfs" : "persistent",
+           cold_med[0], warm_med[0], cold_med[1], warm_med[1]);
+    return 0;
+}
