@@ -299,9 +299,9 @@ void asm_x64_load_rbp_s32(unsigned char *buf, int *len, int cap, int reg, int of
     !defined(CX_SEED_SKIP_cx_tape_codec) && \
     !defined(CX_SEED_SKIP_cx_asm_x86_64) && \
     !defined(CX_SEED_SKIP_cx_lower_x64)
-/* CXIF v0 module cx_lower_x64 src-sha256 f28b0354f1770d0e -- generated, do not edit */
-#ifndef CXIF_cx_lower_x64_f28b0354f1770d0e
-#define CXIF_cx_lower_x64_f28b0354f1770d0e
+/* CXIF v0 module cx_lower_x64 src-sha256 c16ad6eb816be6bd -- generated, do not edit */
+#ifndef CXIF_cx_lower_x64_c16ad6eb816be6bd
+#define CXIF_cx_lower_x64_c16ad6eb816be6bd
 struct X64FpSlot { int w, has_reg, reg, has_base, breg, has_zext32; int32_t off, bdisp; };
 struct CxtbHotRec { uint32_t magic, ver; uint64_t dev, ino, size; int64_t mtime_sec, mtime_nsec; unsigned char key_digest[32]; };
 int tape_lower_x64_elf(const char *tape_path, const char *elf_path);
