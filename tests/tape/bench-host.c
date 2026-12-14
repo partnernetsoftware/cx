@@ -3,9 +3,44 @@
 #include <math.h>
 #include <pthread.h>
 #include <spawn.h>
+#include <stdio.h>
+#include <string.h>
 #include <time.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+/* System-wide counters, not time attributable to the benchmark process. */
+void bench_telemetry(const char *phase) {
+    if (!strcmp(phase, "before")) {
+        char line[512];
+        const char *model = "unavailable";
+        FILE *f = fopen("/proc/cpuinfo", "r");
+        if (f) {
+            while (fgets(line, sizeof line, f)) {
+                if (strncmp(line, "model name", 10)) continue;
+                char *p = strchr(line, ':');
+                if (!p) continue;
+                p++;
+                p += strspn(p, " \t");
+                p[strcspn(p, "\r\n")] = 0;
+                if (*p) { model = p; break; }
+            }
+            fclose(f);
+        }
+        printf("TAPE_CPU online_cpus=%ld ticks_per_s=%ld model_name=\"%s\"\n",
+               sysconf(_SC_NPROCESSORS_ONLN), sysconf(_SC_CLK_TCK), model);
+    }
+    FILE *f = fopen("/proc/stat", "r");
+    char row[512];
+    unsigned long long steal;
+    int ok = f && fgets(row, sizeof row, f) &&
+             sscanf(row, "cpu %*s %*s %*s %*s %*s %*s %*s %llu", &steal) == 1;
+    if (f) fclose(f);
+    printf("TAPE_CPU phase=%s steal_ticks=", phase);
+    if (ok) printf("%llu\n", steal);
+    else puts("unavailable");
+    fflush(stdout);
+}
 
 static long now_ns(void) {
     struct timespec ts;
