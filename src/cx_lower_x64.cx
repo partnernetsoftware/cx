@@ -202,6 +202,89 @@ static void x64_cxtb_put_u16(unsigned char *p, uint16_t v) {
 
 static uint32_t x64_align16k(uint32_t v) { return (v + 0x3fffu) & ~0x3fffu; }
 
+struct X64FpSlot {
+    int w, has_reg, reg, has_base, breg, has_zext32;
+    int32_t off, bdisp;
+};
+
+static void x64_fpslot_clobber_reg(struct X64FpSlot *slots, int *np, int r) {
+    int n = *np;
+    if (!n) return;
+    if (r == 9) { *np = 0; return; }
+    for (int i = 0; i < n; i++) {
+        if (slots[i].has_reg && slots[i].reg == r) slots[i].has_reg = 0;
+        if (slots[i].has_base && slots[i].breg == r) slots[i].has_base = 0;
+    }
+}
+
+static void x64_fpslot_store(struct X64FpSlot *slots, int *np, int32_t off, int w,
+                             int reg, int has_base, int breg, int32_t bdisp, int zext32) {
+    int n = *np, dst = -1;
+    int64_t s0 = off, s1 = (int64_t)off + w;
+    for (int i = 0; i < n; ) {
+        int64_t e0 = slots[i].off, e1 = (int64_t)slots[i].off + slots[i].w;
+        if (e0 < s1 && s0 < e1) {
+            slots[i] = slots[--n];
+        } else {
+            i++;
+        }
+    }
+    if (n < 8) dst = n++;
+    else {
+        for (int i = 0; i < 7; i++) slots[i] = slots[i + 1];
+        dst = 7;
+    }
+    slots[dst].off = off;
+    slots[dst].w = w;
+    slots[dst].has_reg = 1;
+    slots[dst].reg = reg;
+    slots[dst].has_base = has_base;
+    slots[dst].breg = breg;
+    slots[dst].bdisp = bdisp;
+    slots[dst].has_zext32 = zext32;
+    *np = n;
+}
+
+static int x64_fpslot_find(const struct X64FpSlot *slots, int n, int32_t off, int w) {
+    for (int i = 0; i < n; i++) {
+        if (slots[i].off == off && slots[i].w == w) return i;
+    }
+    return -1;
+}
+
+static void x64_emit_imm(struct X64Emit *e, int r, int64_t v) {
+    if (v) x64_mov_ri(e, r, v);
+    else {
+        if (r >= 8) e_rex(e, 0, r, 0, r);
+        e1(e, 0x31); e_modrm(e, 3, r, r); /* xor r32, r32 */
+    }
+}
+
+static void x64_clobber_base(uint32_t *base_mask, const int *base_reg, int dst) {
+    uint32_t m = *base_mask & ~(1u << dst);
+    if (!m) return;
+    for (int r = 0; m; r++, m >>= 1) {
+        if ((m & 1u) && base_reg[r] == dst) *base_mask &= ~(1u << r);
+    }
+}
+
+static void x64_mat_imm(struct X64Emit *e, uint32_t *dirty_mask, const int64_t *imm_val, int r) {
+    uint32_t bit = 1u << r;
+    if (*dirty_mask & bit) {
+        x64_emit_imm(e, r, imm_val[r]);
+        *dirty_mask &= ~bit;
+    }
+}
+
+static void x64_mat_all_imm(struct X64Emit *e, uint32_t *dirty_mask, const int64_t *imm_val) {
+    uint32_t m = *dirty_mask;
+    if (!m) return;
+    for (int r = 0; m; r++, m >>= 1) {
+        if (m & 1u) x64_emit_imm(e, r, imm_val[r]);
+    }
+    *dirty_mask = 0;
+}
+
 static int tape_lower_x64_common(const char *tape_path, const char *out_path, int pic_cxtb,
                                  const unsigned char *key_digest) {
     if (!tape_path || !out_path || tape_opset_init() != 0) return 1;
@@ -257,12 +340,15 @@ static int tape_lower_x64_common(const char *tape_path, const char *out_path, in
     struct TapeLowerInput in = {0};
     int read_rc, op;
     /* Per-basic-block peephole tracking state (cleared on labels/control flow). */
-    int has_imm[16];
+    uint32_t imm_mask = 0, dirty_mask = 0, zext_mask = 0, base_mask = 0;
     int64_t imm_val[16];
-    int has_base[16], base_reg[16];
+    int base_reg[16];
     int32_t base_disp[16];
-    memset(has_imm, 0, sizeof(has_imm));
-    memset(has_base, 0, sizeof(has_base));
+    struct X64FpSlot fp_slots[8];
+    int fp_slot_n = 0;
+    imm_mask = 0;
+    zext_mask = 0;
+    base_mask = 0;
     int last_lea_reg = -1, last_lea_pos = -1;
     /* Strict 3-step state machine for load32 -> imm rK 32 -> shl64 -> shr64:
      * 0=none, 1=just emitted load32, 2=followed by single imm rK 32, 3=followed by shl64. */
@@ -273,13 +359,28 @@ static int tape_lower_x64_common(const char *tape_path, const char *out_path, in
     int last_st_valid = 0, last_st_base = -1, last_st_reg = -1, last_st_w = 0;
     int32_t last_st_off = 0;
     unsigned prev_labels = e->labels.count;
+    int prev_label_len = -1;
     int count_imm = 0;
     while ((read_rc = tape_lower_next(&in, &e->data, &e->labels, f, e->len, X64_REG_ENC, &op)) > 0) {
         if (!x64_code_room(e, 64)) goto invalid_mem;
         if (e->labels.count != prev_labels) {
+            int old_len = e->len;
+            x64_mat_all_imm(e, &dirty_mask, imm_val);
+            if (e->len != old_len) {
+                if (e->labels.count == prev_labels + 1)
+                    e->labels.slots[e->labels.last_slot].offset = e->len;
+                else {
+                    for (unsigned li = 0; li < e->labels.capacity; li++)
+                        if (e->labels.slots[li].name[0] && e->labels.slots[li].offset == old_len)
+                            e->labels.slots[li].offset = e->len;
+                }
+            }
             prev_labels = e->labels.count;
-            memset(has_imm, 0, sizeof(has_imm));
-            memset(has_base, 0, sizeof(has_base));
+            prev_label_len = e->len;
+            imm_mask = 0;
+            zext_mask = 0;
+            base_mask = 0;
+            fp_slot_n = 0;
             last_lea_reg = -1; last_ld32_state = 0; last_ld32_reg = -1;
             last_shl_reg = -1; last_cmp_dst = -1; last_st_valid = 0;
             count_imm = 0;
@@ -302,35 +403,55 @@ static int tape_lower_x64_common(const char *tape_path, const char *out_path, in
         last_ld32_state = 0;
         switch (op) {
         case 0:
-            /* Reuse a live count or mask. Only an actual mov may be
-             * rewound by the following immediate rotate. */
-            if (has_imm[vr[0]] && imm_val[vr[0]] == im[0]) break;
-            if (vr[0] == 1 && im[0] > 0 && im[0] < 32) count_imm = (int)im[0];
-            if (im[0]) x64_mov_ri(e, vr[0], im[0]);
-            else {
-                if (vr[0] >= 8) e_rex(e, 0, vr[0], 0, vr[0]);
-                e1(e, 0x31); e_modrm(e, 3, vr[0], vr[0]); /* xor r32, r32 */
+            /* Lazy immediate materialization: defer emitting mov until r is actually read. */
+            if ((imm_mask & (1u << vr[0])) && imm_val[vr[0]] == im[0]) {
+                if (prev_ld32_state == 1 && im[0] == 32 && vr[0] != prev_ld32_reg && vr[0] != prev_ld32_base) {
+                    last_ld32_state = 2; last_ld32_imm_reg = vr[0];
+                }
+                break;
             }
-            has_imm[vr[0]] = 1; imm_val[vr[0]] = im[0];
-            has_base[vr[0]] = 0;
-            for (int r = 0; r < 16; r++) if (has_base[r] && base_reg[r] == vr[0]) has_base[r] = 0;
+            if (vr[0] == 1 && im[0] > 0 && im[0] < 32) count_imm = (int)im[0];
+            imm_mask |= (1u << vr[0]); imm_val[vr[0]] = im[0];
+            if (e->len == prev_label_len) {
+                x64_emit_imm(e, vr[0], im[0]);
+                dirty_mask &= ~(1u << vr[0]);
+            } else {
+                dirty_mask |= (1u << vr[0]);
+            }
+            if ((uint64_t)im[0] <= 0xffffffffULL) zext_mask |= (1u << vr[0]); else zext_mask &= ~(1u << vr[0]);
+            base_mask &= ~(1u << vr[0]);
+            if (base_mask) x64_clobber_base(&base_mask, base_reg, vr[0]);
+            x64_fpslot_clobber_reg(fp_slots, &fp_slot_n, vr[0]);
             if (prev_ld32_state == 1 && im[0] == 32 && vr[0] != prev_ld32_reg && vr[0] != prev_ld32_base) {
                 last_ld32_state = 2; last_ld32_imm_reg = vr[0];
             }
             if (last_st_valid && (last_st_base == vr[0] || last_st_reg == vr[0])) last_st_valid = 0;
             break;
         case 1: {
+            if ((imm_mask & (1u << vr[1]))) {
+                if (vr[0] != vr[1]) {
+                    imm_mask |= (1u << vr[0]); imm_val[vr[0]] = imm_val[vr[1]]; dirty_mask |= (1u << vr[0]);
+                    if (zext_mask & (1u << vr[1])) zext_mask |= (1u << vr[0]); else zext_mask &= ~(1u << vr[0]);
+                    base_mask &= ~(1u << vr[0]);
+                    if (base_mask) x64_clobber_base(&base_mask, base_reg, vr[0]);
+                    x64_fpslot_clobber_reg(fp_slots, &fp_slot_n, vr[0]);
+                    if (last_st_valid && (last_st_base == vr[0] || last_st_reg == vr[0])) last_st_valid = 0;
+                }
+                break;
+            }
             int pos = e->len;
             x64_mov_rr(e, vr[0], vr[1]);
-            has_imm[vr[0]] = has_imm[vr[1]]; imm_val[vr[0]] = imm_val[vr[1]];
+            imm_mask &= ~(1u << vr[0]); dirty_mask &= ~(1u << vr[0]);
+            if (zext_mask & (1u << vr[1])) zext_mask |= (1u << vr[0]); else zext_mask &= ~(1u << vr[0]);
             if (vr[0] != vr[1]) {
-                if (has_base[vr[1]]) {
-                    has_base[vr[0]] = 1; base_reg[vr[0]] = base_reg[vr[1]]; base_disp[vr[0]] = base_disp[vr[1]];
+                if ((base_mask & (1u << vr[1]))) {
+                    base_mask |= (1u << vr[0]); base_reg[vr[0]] = base_reg[vr[1]]; base_disp[vr[0]] = base_disp[vr[1]];
                 } else {
-                    has_base[vr[0]] = 1; base_reg[vr[0]] = vr[1]; base_disp[vr[0]] = 0;
+                    base_mask |= (1u << vr[0]); base_reg[vr[0]] = vr[1]; base_disp[vr[0]] = 0;
                 }
                 last_lea_reg = vr[0]; last_lea_pos = pos;
-                for (int r = 0; r < 16; r++) if (r != vr[0] && has_base[r] && base_reg[r] == vr[0]) has_base[r] = 0;
+                if (base_mask) x64_clobber_base(&base_mask, base_reg, vr[0]);
+                x64_fpslot_clobber_reg(fp_slots, &fp_slot_n, vr[0]);
             }
             if (last_st_valid && (last_st_base == vr[0] || last_st_reg == vr[0])) last_st_valid = 0;
             break;
@@ -342,27 +463,43 @@ static int tape_lower_x64_common(const char *tape_path, const char *out_path, in
             int pos = e->len;
             int set_base = 0, sb_reg = -1;
             int32_t sb_disp = 0;
-            if (op == 6 && ((has_imm[b] && (uint64_t)imm_val[b] == 0xffffffffULL) ||
-                            (has_imm[a] && (uint64_t)imm_val[a] == 0xffffffffULL))) {
-                int src = (has_imm[b] && (uint64_t)imm_val[b] == 0xffffffffULL) ? a : b;
-                if (dst >= 8 || src >= 8) e_rex(e, 0, src, 0, dst);
-                e1(e, 0x89); e_modrm(e, 3, src, dst); /* mov dst32, src32 (zero-extends to 64-bit) */
-            } else if (has_imm[b] && x64_fits_i32(imm_val[b])) {
+            int zext_out = 0;
+            if (op == 6 && (((imm_mask & (1u << b)) && (uint64_t)imm_val[b] == 0xffffffffULL) ||
+                            ((imm_mask & (1u << a)) && (uint64_t)imm_val[a] == 0xffffffffULL))) {
+                int src = ((imm_mask & (1u << b)) && (uint64_t)imm_val[b] == 0xffffffffULL) ? a : b;
+                x64_mat_imm(e, &dirty_mask, imm_val, src);
+                if (!(dst == src && (zext_mask & (1u << src)))) {
+                    if (dst >= 8 || src >= 8) e_rex(e, 0, src, 0, dst);
+                    e1(e, 0x89); e_modrm(e, 3, src, dst); /* mov dst32, src32 (zero-extends to 64-bit) */
+                }
+                zext_out = 1;
+            } else if ((imm_mask & (1u << b)) && x64_fits_i32(imm_val[b])) {
                 int32_t iv = (int32_t)imm_val[b];
+                x64_mat_imm(e, &dirty_mask, imm_val, a);
+                pos = e->len;
                 if (op == 2) { x64_lea_disp(e, dst, a, iv); set_base = 1; sb_reg = a; sb_disp = iv; }
                 else if (op == 3 && iv != (-2147483647 - 1)) { x64_lea_disp(e, dst, a, -iv); set_base = 1; sb_reg = a; sb_disp = -iv; }
                 else if (op == 4) x64_imul_rri(e, dst, a, iv);
                 else { x64_mov_rr(e, dst, a); x64_alu_ri(e, alu_ext[op - 2], dst, iv); }
-            } else if (op != 3 && has_imm[a] && x64_fits_i32(imm_val[a])) {
+                if ((op == 5 || op == 6 || op == 7) && (zext_mask & (1u << a)) && (uint64_t)imm_val[b] <= 0xffffffffULL) zext_out = 1;
+            } else if (op != 3 && (imm_mask & (1u << a)) && x64_fits_i32(imm_val[a])) {
                 int32_t iv = (int32_t)imm_val[a];
+                x64_mat_imm(e, &dirty_mask, imm_val, b);
+                pos = e->len;
                 if (op == 2) { x64_lea_disp(e, dst, b, iv); set_base = 1; sb_reg = b; sb_disp = iv; }
                 else if (op == 4) x64_imul_rri(e, dst, b, iv);
                 else { x64_mov_rr(e, dst, b); x64_alu_ri(e, alu_ext[op - 2], dst, iv); }
+                if ((op == 5 || op == 6 || op == 7) && (zext_mask & (1u << b)) && (uint64_t)imm_val[a] <= 0xffffffffULL) zext_out = 1;
             } else if (op == 2 && dst != a && dst != b) {
+                x64_mat_imm(e, &dirty_mask, imm_val, a);
+                x64_mat_imm(e, &dirty_mask, imm_val, b);
                 /* Tape's register bank excludes the SIB special bases rsp/rbp. */
                 e_rex(e, 1, dst, b, a); e1(e, 0x8d); e_modrm(e, 0, dst, 4);
                 e1(e, (unsigned char)(((b & 7) << 3) | (a & 7)));
             } else {
+                x64_mat_imm(e, &dirty_mask, imm_val, a);
+                x64_mat_imm(e, &dirty_mask, imm_val, b);
+                if ((op == 5 || op == 6 || op == 7) && (zext_mask & (1u << a)) && (zext_mask & (1u << b))) zext_out = 1;
                 if (dst == b && op != 3) { b = a; a = dst; }
                 int work = dst == b && dst != a ? 10 : dst;
                 x64_mov_rr(e, work, a);
@@ -370,20 +507,22 @@ static int tape_lower_x64_common(const char *tape_path, const char *out_path, in
                 else x64_alu_rr(e, alu[op - 2], work, b);
                 x64_mov_rr(e, dst, work);
             }
-            has_imm[dst] = 0;
+            imm_mask &= ~(1u << dst); dirty_mask &= ~(1u << dst);
+            if (zext_out) zext_mask |= (1u << dst); else zext_mask &= ~(1u << dst);
             if (set_base && dst != sb_reg) {
-                has_base[dst] = 1; base_reg[dst] = sb_reg; base_disp[dst] = sb_disp;
+                base_mask |= (1u << dst); base_reg[dst] = sb_reg; base_disp[dst] = sb_disp;
                 last_lea_reg = dst; last_lea_pos = pos;
             } else {
-                has_base[dst] = 0;
+                base_mask &= ~(1u << dst);
             }
-            for (int r = 0; r < 16; r++) if (r != dst && has_base[r] && base_reg[r] == dst) has_base[r] = 0;
+            if (base_mask) x64_clobber_base(&base_mask, base_reg, dst);
+            x64_fpslot_clobber_reg(fp_slots, &fp_slot_n, dst);
             if (last_st_valid && (last_st_base == dst || last_st_reg == dst)) last_st_valid = 0;
             break;
         }
         case 8: case 9: case 10: {
             int dst = vr[0], a = vr[1], b = vr[2];
-            if (has_imm[b]) {
+            if ((imm_mask & (1u << b))) {
                 int amt = (int)(imm_val[b] & 63);
                 if (op == 9 && dst == a && dst == prev_shl_reg && amt == prev_shl_amt &&
                     (amt == 32 || amt == 48 || amt == 56)) {
@@ -392,7 +531,7 @@ static int tape_lower_x64_common(const char *tape_path, const char *out_path, in
                         prev_ld32_reg == dst && b == prev_ld32_imm_reg && prev_ld32_pos >= 0) {
                         e->len = prev_ld32_pos;
                         x64_movsxd_mem(e, dst, prev_ld32_base, prev_ld32_disp);
-                        if (b != dst) x64_mov_ri(e, b, 32);
+                        if (b != dst) { imm_mask |= (1u << b); imm_val[b] = 32; dirty_mask |= (1u << b); }
                     } else {
                         /* Fuse shl dst, 32/48/56; sar dst, 32/48/56 into movsxd/movsx. */
                         e->len = prev_shl_pos;
@@ -404,6 +543,7 @@ static int tape_lower_x64_common(const char *tape_path, const char *out_path, in
                         }
                     }
                 } else {
+                    x64_mat_imm(e, &dirty_mask, imm_val, a);
                     int pos = e->len;
                     x64_mov_rr(e, dst, a);
                     x64_shift_imm(e, op == 8 ? 4 : (op == 9 ? 7 : 5), dst, amt);
@@ -416,7 +556,10 @@ static int tape_lower_x64_common(const char *tape_path, const char *out_path, in
                     }
                 }
             } else {
+                x64_mat_imm(e, &dirty_mask, imm_val, a);
+                x64_mat_imm(e, &dirty_mask, imm_val, b);
                 int save = b != 1 && dst != 1;
+                if (save) x64_mat_imm(e, &dirty_mask, imm_val, 1);
                 int work = dst == 1 || (dst == b && dst != a) ? 10 : dst;
                 if (save) x64_mov_rr(e, 11, 1);
                 x64_mov_rr(e, work, a);
@@ -426,13 +569,17 @@ static int tape_lower_x64_common(const char *tape_path, const char *out_path, in
                 x64_mov_rr(e, dst, work);
                 last_ld32_reg = -1;
             }
-            has_imm[dst] = 0; has_base[dst] = 0;
-            for (int r = 0; r < 16; r++) if (has_base[r] && base_reg[r] == dst) has_base[r] = 0;
+            imm_mask &= ~(1u << dst); dirty_mask &= ~(1u << dst); base_mask &= ~(1u << dst);
+            zext_mask &= ~(1u << dst);
+            if (base_mask) x64_clobber_base(&base_mask, base_reg, dst);
+            x64_fpslot_clobber_reg(fp_slots, &fp_slot_n, dst);
             if (last_st_valid && (last_st_base == dst || last_st_reg == dst)) last_st_valid = 0;
             break;
         }
         case 11: case 12: case 13: case 14: {
             int signed_op = op <= 12;
+            x64_mat_imm(e, &dirty_mask, imm_val, vr[1]);
+            x64_mat_imm(e, &dirty_mask, imm_val, vr[2]);
             x64_mov_rr(e, 10, vr[2]);
             x64_mov_rr(e, 11, vr[1]);
             e1(e, 0x50); e1(e, 0x52); /* push rax; push rdx */
@@ -446,78 +593,90 @@ static int tape_lower_x64_common(const char *tape_path, const char *out_path, in
             x64_mov_rr(e, 11, (op & 1) ? 0 : 2);
             e1(e, 0x5a); e1(e, 0x58); /* pop rdx; pop rax */
             x64_mov_rr(e, vr[0], 11);
-            has_imm[vr[0]] = 0; has_base[vr[0]] = 0;
-            for (int r = 0; r < 16; r++) if (has_base[r] && base_reg[r] == vr[0]) has_base[r] = 0;
+            imm_mask &= ~(1u << vr[0]); dirty_mask &= ~(1u << vr[0]); base_mask &= ~(1u << vr[0]); zext_mask &= ~(1u << vr[0]);
+            if (base_mask) x64_clobber_base(&base_mask, base_reg, vr[0]);
+            x64_fpslot_clobber_reg(fp_slots, &fp_slot_n, vr[0]);
             if (last_st_valid && (last_st_base == vr[0] || last_st_reg == vr[0])) last_st_valid = 0;
             break;
         }
         case 15: case 16: case 17: case 18: case 19: case 20: {
             static const unsigned char cc[] = {0x9c, 0x9e, 0x92, 0x96, 0x94, 0x95};
-            if (has_imm[vr[2]] && x64_fits_i32(imm_val[vr[2]]))
+            x64_mat_imm(e, &dirty_mask, imm_val, vr[1]);
+            if ((imm_mask & (1u << vr[2])) && x64_fits_i32(imm_val[vr[2]]))
                 x64_alu_ri(e, 7, vr[1], (int32_t)imm_val[vr[2]]);
-            else
+            else {
+                x64_mat_imm(e, &dirty_mask, imm_val, vr[2]);
                 x64_alu_rr(e, 0x39, vr[1], vr[2]);
+            }
             int dst = vr[0];
             last_cmp_dst = dst; last_cmp_op = op; last_cmp_pos = e->len;
             x64_setcc(e, cc[op - 15], dst);
             x64_sse(e, 0, dst == 6 || dst == 7, 0xb6, dst, dst);
-            has_imm[dst] = 0; has_base[dst] = 0;
-            for (int r = 0; r < 16; r++) if (has_base[r] && base_reg[r] == dst) has_base[r] = 0;
+            imm_mask &= ~(1u << dst); dirty_mask &= ~(1u << dst); base_mask &= ~(1u << dst); zext_mask |= (1u << dst);
+            if (base_mask) x64_clobber_base(&base_mask, base_reg, dst);
+            x64_fpslot_clobber_reg(fp_slots, &fp_slot_n, dst);
             if (last_st_valid && (last_st_base == dst || last_st_reg == dst)) last_st_valid = 0;
             break;
         }
-        case 21: {
-            int breg = vr[1];
-            int64_t boff = im[0];
-            if (has_base[breg] && x64_fits_i32((int64_t)base_disp[breg] + boff)) {
-                if (vr[0] == breg && prev_lea_reg == breg && prev_lea_pos >= 0) e->len = prev_lea_pos;
-                boff += base_disp[breg];
-                breg = base_reg[breg];
-            }
-            if (last_st_valid && last_st_w == 8 && last_st_base == breg && last_st_off == (int32_t)boff) {
-                x64_mov_rr(e, vr[0], last_st_reg);
-                has_imm[vr[0]] = has_imm[last_st_reg]; imm_val[vr[0]] = imm_val[last_st_reg];
-                has_base[vr[0]] = 0;
-                for (int r = 0; r < 16; r++) if (has_base[r] && base_reg[r] == vr[0]) has_base[r] = 0;
-                if (last_st_base == vr[0] || last_st_reg == vr[0]) last_st_valid = 0;
-            } else {
-                x64_mem(e, 0, 8, vr[0], breg, (int32_t)boff);
-                has_imm[vr[0]] = 0; has_base[vr[0]] = 0;
-                for (int r = 0; r < 16; r++) if (has_base[r] && base_reg[r] == vr[0]) has_base[r] = 0;
-                if (last_st_valid && (last_st_base == vr[0] || last_st_reg == vr[0])) last_st_valid = 0;
-            }
-            break;
-        }
-        case 22: {
-            int breg = vr[0];
-            int64_t boff = im[0];
-            if (has_base[breg] && x64_fits_i32((int64_t)base_disp[breg] + boff)) {
-                boff += base_disp[breg];
-                breg = base_reg[breg];
-            }
-            x64_mem(e, 1, 8, vr[1], breg, (int32_t)boff);
-            last_st_valid = 1; last_st_base = breg; last_st_off = (int32_t)boff;
-            last_st_reg = vr[1]; last_st_w = 8;
-            break;
-        }
+        case 21: case 22:
+            im[1] = 8;
+            op = (op == 21) ? 23 : 24;
+            /* fallthrough */
         case 23: case 24: {
             if ((im[1] != 1 && im[1] != 2 && im[1] != 4 && im[1] != 8) ||
                 im[0] < (-2147483647LL - 1) || im[0] > 2147483647LL) goto invalid_mem;
             int breg = vr[op == 23];
             int64_t boff = im[0];
-            if (has_base[breg] && x64_fits_i32((int64_t)base_disp[breg] + boff)) {
+            if ((base_mask & (1u << breg)) && x64_fits_i32((int64_t)base_disp[breg] + boff)) {
                 if (op == 23 && vr[0] == breg && prev_lea_reg == breg && prev_lea_pos >= 0) e->len = prev_lea_pos;
                 boff += base_disp[breg];
                 breg = base_reg[breg];
             }
+            int fidx = (op == 23 && breg == 9 && (im[1] == 4 || im[1] == 8))
+                       ? x64_fpslot_find(fp_slots, fp_slot_n, (int32_t)boff, (int)im[1]) : -1;
+            int pos = e->len;
             if (op == 23 && im[1] == 8 && last_st_valid && last_st_w == 8 &&
                 last_st_base == breg && last_st_off == (int32_t)boff) {
+                x64_mat_imm(e, &dirty_mask, imm_val, last_st_reg);
                 x64_mov_rr(e, vr[0], last_st_reg);
-                has_imm[vr[0]] = has_imm[last_st_reg]; imm_val[vr[0]] = imm_val[last_st_reg];
-                has_base[vr[0]] = 0;
-                for (int r = 0; r < 16; r++) if (has_base[r] && base_reg[r] == vr[0]) has_base[r] = 0;
+                if (imm_mask & (1u << last_st_reg)) imm_mask |= (1u << vr[0]); else imm_mask &= ~(1u << vr[0]); imm_val[vr[0]] = imm_val[last_st_reg]; dirty_mask &= ~(1u << vr[0]);
+                if (zext_mask & (1u << last_st_reg)) zext_mask |= (1u << vr[0]); else zext_mask &= ~(1u << vr[0]);
+                base_mask &= ~(1u << vr[0]);
+                if (base_mask) x64_clobber_base(&base_mask, base_reg, vr[0]);
+                x64_fpslot_clobber_reg(fp_slots, &fp_slot_n, vr[0]);
                 if (last_st_base == vr[0] || last_st_reg == vr[0]) last_st_valid = 0;
+            } else if (fidx >= 0 && fp_slots[fidx].has_reg && im[1] == 8) {
+                int sreg = fp_slots[fidx].reg;
+                x64_mat_imm(e, &dirty_mask, imm_val, sreg);
+                pos = e->len;
+                x64_mov_rr(e, vr[0], sreg);
+                if (imm_mask & (1u << sreg)) imm_mask |= (1u << vr[0]); else imm_mask &= ~(1u << vr[0]); imm_val[vr[0]] = imm_val[sreg]; dirty_mask &= ~(1u << vr[0]);
+                if (fp_slots[fidx].has_zext32) zext_mask |= (1u << vr[0]); else zext_mask &= ~(1u << vr[0]);
+                if (fp_slots[fidx].has_base && vr[0] != fp_slots[fidx].breg) {
+                    base_mask |= (1u << vr[0]); base_reg[vr[0]] = fp_slots[fidx].breg; base_disp[vr[0]] = fp_slots[fidx].bdisp;
+                    last_lea_reg = vr[0]; last_lea_pos = pos;
+                } else base_mask &= ~(1u << vr[0]);
+                if (base_mask) x64_clobber_base(&base_mask, base_reg, vr[0]);
+                x64_fpslot_clobber_reg(fp_slots, &fp_slot_n, vr[0]);
+                if (last_st_valid && (last_st_base == vr[0] || last_st_reg == vr[0])) last_st_valid = 0;
+            } else if (fidx >= 0 && fp_slots[fidx].has_base && im[1] == 8) {
+                int sbr = fp_slots[fidx].breg;
+                int32_t sbd = fp_slots[fidx].bdisp;
+                x64_mat_imm(e, &dirty_mask, imm_val, sbr);
+                pos = e->len;
+                if (sbd == 0) x64_mov_rr(e, vr[0], sbr);
+                else x64_lea_disp(e, vr[0], sbr, sbd);
+                imm_mask &= ~(1u << vr[0]); dirty_mask &= ~(1u << vr[0]); zext_mask &= ~(1u << vr[0]);
+                if (vr[0] != sbr) {
+                    base_mask |= (1u << vr[0]); base_reg[vr[0]] = sbr; base_disp[vr[0]] = sbd;
+                    last_lea_reg = vr[0]; last_lea_pos = pos;
+                } else base_mask &= ~(1u << vr[0]);
+                if (base_mask) x64_clobber_base(&base_mask, base_reg, vr[0]);
+                x64_fpslot_clobber_reg(fp_slots, &fp_slot_n, vr[0]);
+                if (last_st_valid && (last_st_base == vr[0] || last_st_reg == vr[0])) last_st_valid = 0;
             } else {
+                x64_mat_imm(e, &dirty_mask, imm_val, breg);
+                if (op == 24) x64_mat_imm(e, &dirty_mask, imm_val, vr[1]);
                 int lpos = e->len;
                 x64_mem(e, op == 24, (int)im[1], vr[op == 24], breg, (int32_t)boff);
                 if (op == 23) {
@@ -525,13 +684,24 @@ static int tape_lower_x64_common(const char *tape_path, const char *out_path, in
                         last_ld32_state = 1; last_ld32_reg = vr[0]; last_ld32_base = breg;
                         last_ld32_disp = (int32_t)boff; last_ld32_pos = lpos;
                     }
-                    has_imm[vr[0]] = 0; has_base[vr[0]] = 0;
-                    for (int r = 0; r < 16; r++) if (has_base[r] && base_reg[r] == vr[0]) has_base[r] = 0;
+                    imm_mask &= ~(1u << vr[0]); dirty_mask &= ~(1u << vr[0]); base_mask &= ~(1u << vr[0]);
+                    if (im[1] <= 4) zext_mask |= (1u << vr[0]); else zext_mask &= ~(1u << vr[0]);
+                    if (base_mask) x64_clobber_base(&base_mask, base_reg, vr[0]);
+                    x64_fpslot_clobber_reg(fp_slots, &fp_slot_n, vr[0]);
                     if (last_st_valid && (last_st_base == vr[0] || last_st_reg == vr[0])) last_st_valid = 0;
                 } else {
                     last_st_valid = (im[1] == 8);
                     last_st_base = breg; last_st_off = (int32_t)boff;
                     last_st_reg = vr[1]; last_st_w = (int)im[1];
+                    if (breg == 9 && (im[1] == 4 || im[1] == 8)) {
+                        int hb = (im[1] == 8) ? (base_mask & (1u << vr[1])) : 0, br = base_reg[vr[1]];
+                        int32_t bd = base_disp[vr[1]];
+                        if (im[1] == 8 && !hb && vr[1] == 9) { hb = 1; br = 9; bd = 0; }
+                        x64_fpslot_store(fp_slots, &fp_slot_n, (int32_t)boff, (int)im[1], vr[1], hb, br, bd,
+                                         im[1] == 4 ? 1 : (int)((zext_mask >> vr[1]) & 1u));
+                    } else {
+                        fp_slot_n = 0;
+                    }
                 }
             }
             break;
@@ -540,13 +710,14 @@ static int tape_lower_x64_common(const char *tape_path, const char *out_path, in
             if (im[1] < 0 || im[1] > 512 || im[0] < (-2147483647LL - 1) ||
                 im[0] > 2147483648LL - im[1] ||
                 !x64_code_room(e, 10 + ((int)im[1] / 8 + (int)im[1] % 8) * 8)) goto invalid_mem;
+            x64_mat_imm(e, &dirty_mask, imm_val, vr[0]);
             x64_mov_ri(e, 10, 0);
             for (int i = 0; i < im[1];) {
                 int width = im[1] - i >= 8 ? 8 : 1;
                 x64_mem(e, 1, width, 10, vr[0], (int32_t)(im[0] + i));
                 i += width;
             }
-            last_st_valid = 0;
+            last_st_valid = 0; fp_slot_n = 0;
             break;
         }
         case 25: /* .lea r s -> movabs r, sym_vaddr (ELF) or mov r, [rip+got] (CXTB PIC) */
@@ -559,61 +730,85 @@ static int tape_lower_x64_common(const char *tape_path, const char *out_path, in
                 if (tape_lower_fix_add(&e->fixes, sym, e->len, 1, 0)) goto invalid_mem;
                 e8(e, 0);
             }
-            has_imm[vr[0]] = 0; has_base[vr[0]] = 0;
-            for (int r = 0; r < 16; r++) if (has_base[r] && base_reg[r] == vr[0]) has_base[r] = 0;
+            imm_mask &= ~(1u << vr[0]); dirty_mask &= ~(1u << vr[0]); base_mask &= ~(1u << vr[0]); zext_mask &= ~(1u << vr[0]);
+            if (base_mask) x64_clobber_base(&base_mask, base_reg, vr[0]);
+            x64_fpslot_clobber_reg(fp_slots, &fp_slot_n, vr[0]);
             if (last_st_valid && (last_st_base == vr[0] || last_st_reg == vr[0])) last_st_valid = 0;
             break;
         case 27: case 28: case 29: /* jump, jumpz, call */
             /* Inline the runtime's SP transfers: an actual call would put
              * its own return address on the stack being switched. */
             if (op == 29 && !strcmp(sym, "__tape_get_sp")) {
-                x64_mov_rr(e, 8, 4); has_imm[8] = 0; has_base[8] = 0;
+                x64_mov_rr(e, 8, 4); imm_mask &= ~(1u << 8); dirty_mask &= ~(1u << 8); base_mask &= ~(1u << 8); zext_mask &= ~(1u << 8);
+                x64_fpslot_clobber_reg(fp_slots, &fp_slot_n, 8);
                 if (last_st_valid && (last_st_base == 8 || last_st_reg == 8)) last_st_valid = 0;
                 break;
             }
             if (op == 29 && !strcmp(sym, "__tape_set_sp")) {
-                x64_mov_rr(e, 4, 8); has_imm[4] = 0; has_base[4] = 0; last_st_valid = 0;
+                x64_mat_imm(e, &dirty_mask, imm_val, 8);
+                x64_mov_rr(e, 4, 8); imm_mask &= ~(1u << 4); dirty_mask &= ~(1u << 4); base_mask &= ~(1u << 4); zext_mask &= ~(1u << 4); last_st_valid = 0; fp_slot_n = 0;
                 break;
             }
             if (op == 29 && (!strcmp(sym, ".ror32") || !strcmp(sym, ".rol32"))) {
-                /* r1 is call-clobbered: consume an adjacent mov ecx, imm32. */
-                if (prev_count) e->len -= 5;
+                /* r1 is call-clobbered: consume deferred imm count in r1 if present. */
+                if (prev_count) dirty_mask &= ~(1u << 1);
+                x64_mat_all_imm(e, &dirty_mask, imm_val);
                 e1(e, prev_count ? 0xc1 : 0xd3);
                 e1(e, sym[3] == 'r' ? 0xc8 : 0xc0); /* ror/rol eax, imm8 or cl */
                 if (prev_count) e1(e, (unsigned char)prev_count);
                 goto call_done;
             }
             if (op == 28 && vr[0] == prev_cmp_dst) {
-                /* Fuse cmp + setcc + movzx + test + jz into cmp + j<inv_cc>. */
+                /* Fuse cmp + setcc + movzx + test + jz into cmp + j<inv_cc>.
+                 * Materialize any pending immediates with mov (never xor) to preserve EFLAGS. */
                 static const unsigned char inv_jcc[] = {0x8d, 0x8f, 0x83, 0x87, 0x85, 0x84};
                 e->len = prev_cmp_pos;
+                for (uint32_t m = dirty_mask, r = 0; m; r++, m >>= 1) if (m & 1u) x64_mov_ri(e, (int)r, imm_val[r]);
+                dirty_mask = 0;
                 e1(e, 0x0f); e1(e, inv_jcc[prev_cmp_op - 15]);
             } else if (op == 28) {
+                x64_mat_all_imm(e, &dirty_mask, imm_val);
                 e_rex(e, 1, vr[0], 0, vr[0]); e1(e, 0x85); e_modrm(e, 3, vr[0], vr[0]);
                 e1(e, 0x0f); e1(e, 0x84); /* jz rel32 */
-            } else e1(e, op == 27 ? 0xe9 : 0xe8);
+            } else {
+                x64_mat_all_imm(e, &dirty_mask, imm_val);
+                e1(e, op == 27 ? 0xe9 : 0xe8);
+            }
             if (tape_lower_fix_add(&e->fixes, sym, e->len, 0, 0)) goto invalid_mem;
             e4(e, 0);
         call_done:
-            memset(has_imm, 0, sizeof(has_imm));
-            memset(has_base, 0, sizeof(has_base));
-            last_st_valid = 0;
+            imm_mask = 0;
+            dirty_mask = 0;
+            zext_mask = 0;
+            base_mask = 0;
+            last_st_valid = 0; fp_slot_n = 0;
             break;
         case 30: /* call r */
+            x64_mat_all_imm(e, &dirty_mask, imm_val);
             e_rex(e, 0, 0, 0, vr[0]); e1(e, 0xff); e_modrm(e, 3, 2, vr[0]);
-            memset(has_imm, 0, sizeof(has_imm)); memset(has_base, 0, sizeof(has_base)); last_st_valid = 0;
+            imm_mask = 0; dirty_mask = 0;
+            zext_mask = 0;
+            base_mask = 0; last_st_valid = 0; fp_slot_n = 0;
             break;
         case 31: /* call [r + disp32] */
+            x64_mat_all_imm(e, &dirty_mask, imm_val);
             e_rex(e, 0, 0, 0, vr[0]); e1(e, 0xff); e_modrm(e, 2, 2, vr[0]);
             if ((vr[0] & 7) == 4) e1(e, 0x24);
             e4(e, (uint32_t)im[0]);
-            memset(has_imm, 0, sizeof(has_imm)); memset(has_base, 0, sizeof(has_base)); last_st_valid = 0;
+            imm_mask = 0; dirty_mask = 0;
+            zext_mask = 0;
+            base_mask = 0; last_st_valid = 0; fp_slot_n = 0;
             break;
         case 37:
+            x64_mat_all_imm(e, &dirty_mask, imm_val);
             e1(e, 0xc3);
-            memset(has_imm, 0, sizeof(has_imm)); memset(has_base, 0, sizeof(has_base)); last_st_valid = 0;
+            imm_mask = 0; dirty_mask = 0;
+            zext_mask = 0;
+            base_mask = 0; last_st_valid = 0; fp_slot_n = 0;
             break; /* ret */
         case 41: /* .write r_buf r_len -> SYS_write(1, buf, len) */
+            x64_mat_imm(e, &dirty_mask, imm_val, vr[0]);
+            x64_mat_imm(e, &dirty_mask, imm_val, vr[1]);
             x64_mov_rr(e, 10, vr[0]); x64_mov_rr(e, 11, vr[1]);
             e1(e, 0x50); e1(e, 0x51); e1(e, 0x52); e1(e, 0x56); e1(e, 0x57); /* push rax,rcx,rdx,rsi,rdi */
             x64_mov_rr(e, 6, 10); x64_mov_rr(e, 2, 11); /* rsi=buf, rdx=len */
@@ -626,15 +821,21 @@ static int tape_lower_x64_common(const char *tape_path, const char *out_path, in
         case 55: case 56: case 57: case 58: {
             int single = op >= 55, arith = op - (single ? 55 : 48);
             int fop = arith == 0 ? 0x58 : arith == 1 ? 0x5c : arith == 2 ? 0x59 : 0x5e;
+            x64_mat_imm(e, &dirty_mask, imm_val, vr[1]);
+            x64_mat_imm(e, &dirty_mask, imm_val, vr[2]);
             x64_sse(e, 0x66, !single, 0x6e, 0, vr[1]);
             x64_sse(e, 0x66, !single, 0x6e, 1, vr[2]);
             x64_sse(e, single ? 0xf3 : 0xf2, 0, fop, 0, 1);
             x64_sse(e, 0x66, !single, 0x7e, 0, vr[0]);
-            has_imm[vr[0]] = 0; if (last_st_valid && (last_st_base == vr[0] || last_st_reg == vr[0])) last_st_valid = 0;
+            imm_mask &= ~(1u << vr[0]); dirty_mask &= ~(1u << vr[0]); base_mask &= ~(1u << vr[0]); zext_mask &= ~(1u << vr[0]);
+            x64_fpslot_clobber_reg(fp_slots, &fp_slot_n, vr[0]);
+            if (last_st_valid && (last_st_base == vr[0] || last_st_reg == vr[0])) last_st_valid = 0;
             break;
         }
         case 52: case 53: case 54: case 59: case 60: case 61: {
             int single = op >= 59, cmp = op - (single ? 59 : 52);
+            x64_mat_imm(e, &dirty_mask, imm_val, vr[1]);
+            x64_mat_imm(e, &dirty_mask, imm_val, vr[2]);
             x64_sse(e, 0x66, !single, 0x6e, 0, vr[1]);
             x64_sse(e, 0x66, !single, 0x6e, 1, vr[2]);
             /* Compare rhs to lhs for ordered less/less-equal; NaN must be false. */
@@ -645,23 +846,34 @@ static int tape_lower_x64_common(const char *tape_path, const char *out_path, in
                 e_rex(e, 0, 11, 0, 10); e1(e, 0x20); e_modrm(e, 3, 11, 10);
             }
             x64_sse(e, 0, 1, 0xb6, vr[0], 10);
-            has_imm[vr[0]] = 0; if (last_st_valid && (last_st_base == vr[0] || last_st_reg == vr[0])) last_st_valid = 0;
+            imm_mask &= ~(1u << vr[0]); dirty_mask &= ~(1u << vr[0]); base_mask &= ~(1u << vr[0]); zext_mask |= (1u << vr[0]);
+            x64_fpslot_clobber_reg(fp_slots, &fp_slot_n, vr[0]);
+            if (last_st_valid && (last_st_base == vr[0] || last_st_reg == vr[0])) last_st_valid = 0;
             break;
         }
         case 62: case 63: case 64: case 65:
+            x64_mat_imm(e, &dirty_mask, imm_val, vr[1]);
             x64_i_to_fp(e, vr[0], vr[1], op >= 64, op & 1);
-            has_imm[vr[0]] = 0; if (last_st_valid && (last_st_base == vr[0] || last_st_reg == vr[0])) last_st_valid = 0;
+            imm_mask &= ~(1u << vr[0]); dirty_mask &= ~(1u << vr[0]); base_mask &= ~(1u << vr[0]); zext_mask &= ~(1u << vr[0]);
+            x64_fpslot_clobber_reg(fp_slots, &fp_slot_n, vr[0]);
+            if (last_st_valid && (last_st_base == vr[0] || last_st_reg == vr[0])) last_st_valid = 0;
             break;
         case 66: case 67:
+            x64_mat_imm(e, &dirty_mask, imm_val, vr[1]);
             x64_fp_to_i(e, vr[0], vr[1], op == 67);
-            has_imm[vr[0]] = 0; if (last_st_valid && (last_st_base == vr[0] || last_st_reg == vr[0])) last_st_valid = 0;
+            imm_mask &= ~(1u << vr[0]); dirty_mask &= ~(1u << vr[0]); base_mask &= ~(1u << vr[0]); zext_mask &= ~(1u << vr[0]);
+            x64_fpslot_clobber_reg(fp_slots, &fp_slot_n, vr[0]);
+            if (last_st_valid && (last_st_base == vr[0] || last_st_reg == vr[0])) last_st_valid = 0;
             break;
         case 68: case 69: case 70: case 71: {
             int src32 = op == 68 || op == 71, dst32 = op == 69 || op == 71;
+            x64_mat_imm(e, &dirty_mask, imm_val, vr[1]);
             x64_sse(e, 0x66, !src32, 0x6e, 0, vr[1]);
             x64_sse(e, src32 ? 0xf3 : 0xf2, 0, op <= 69 ? 0x5a : 0x51, 0, 0);
             x64_sse(e, 0x66, !dst32, 0x7e, 0, vr[0]);
-            has_imm[vr[0]] = 0; if (last_st_valid && (last_st_base == vr[0] || last_st_reg == vr[0])) last_st_valid = 0;
+            imm_mask &= ~(1u << vr[0]); dirty_mask &= ~(1u << vr[0]); base_mask &= ~(1u << vr[0]); zext_mask &= ~(1u << vr[0]);
+            x64_fpslot_clobber_reg(fp_slots, &fp_slot_n, vr[0]);
+            if (last_st_valid && (last_st_base == vr[0] || last_st_reg == vr[0])) last_st_valid = 0;
             break;
         }
         default:
