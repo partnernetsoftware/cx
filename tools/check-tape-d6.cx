@@ -122,6 +122,95 @@ static int reject_drift(char *t1, char *t2, char *t3, const char *dir) {
 
 static int depth_outputs(const char *cx, const char *dir, char *t3);
 
+/* R4/R7: both builds use G3, unlike D2 which changes the host compiler.
+ * Integer thousandths keep threshold decisions independent of rounding. */
+#define BUILD_TABLE "facts/tape-build-ratchet.tsv"
+static int build_history(const char *text, size_t n) {
+    if (access(".git", F_OK)) return errno == ENOENT;
+    char *history[] = {"git", "log", "-2", "--format=%H", "--", BUILD_TABLE, 0};
+    char *ids = 0;
+    size_t len = 0;
+    int ok = !cx_runv_timeout(history, 3, &ids, &len);
+    char *p = ids;
+    while (ok && p && *p) {
+        char *end = strchr(p, '\n');
+        if (!end) { ok = 0; break; }
+        *end = 0;
+        char ref[128], *previous = 0;
+        char *show[] = {"git", "show", ref, 0};
+        size_t bytes = 0;
+        snprintf(ref, sizeof ref, "%s:%s", p, BUILD_TABLE);
+        ok = !cx_runv_timeout(show, 3, &previous, &bytes) && previous &&
+             bytes && bytes <= n && !memcmp(text, previous, bytes);
+        free(previous);
+        p = end + 1;
+    }
+    free(ids);
+    return ok;
+}
+
+static int build_limits(long *time_cap, long *size_cap, long *time_goal, long *size_goal) {
+    size_t n = 0;
+    char *text = cx_read(BUILD_TABLE, &n);
+    const char *header = "compile_max_milli\timage_max_milli\tv0.5.126_compile_goal_milli\tG2-d_image_goal_milli\n";
+    int ok = text && n == strlen(text) && !strncmp(text, header, strlen(header)) && build_history(text, n);
+    int rows = 0;
+    char *p = ok ? text + strlen(header) : 0;
+    while (ok && *p) {
+        long row[4];
+        for (int i = 0; i < 4; i++) {
+            if (*p < '1' || *p > '9') { ok = 0; break; }
+            char *end;
+            row[i] = strtol(p, &end, 10);
+            if (*end != (i == 3 ? '\n' : '\t')) { ok = 0; break; }
+            p = end + 1;
+        }
+        if (!ok) break;
+        if (rows == 0) ok = row[0] == 10500 && row[1] == 1913;
+        else ok = row[0] <= *time_cap && row[1] <= *size_cap &&
+                  (row[0] < *time_cap || row[1] < *size_cap);
+        if (row[2] != 3000 || row[3] != 1000) ok = 0;
+        *time_cap = row[0]; *size_cap = row[1];
+        *time_goal = row[2]; *size_goal = row[3];
+        rows++;
+    }
+    free(text);
+    return ok && rows > 0;
+}
+
+static int within_ratio(long measured, long reference, long milli) {
+    return measured > 0 && reference > 0 && measured * 1000 <= reference * milli;
+}
+
+static int build_ratios(long default_ns, long tape_ns, char *native, char *tape) {
+    long tc, sc, tg, sg;
+    struct stat d, t;
+    if (!build_limits(&tc, &sc, &tg, &sg) || stat(native, &d) || stat(tape, &t) ||
+        d.st_size <= 0 || t.st_size <= 0 || default_ns <= 0 || tape_ns <= 0) {
+        fprintf(stderr, "TAPE_BUILD FAIL invalid ratchet or measurement\n");
+        return 1;
+    }
+    if (!within_ratio(tc, 1000, tc) || within_ratio(tc + 1, 1000, tc) ||
+        !within_ratio(sc, 1000, sc) || within_ratio(sc + 1, 1000, sc)) return 1;
+    size_t n = 0;
+    char *version = cx_read("VERSION", &n);
+    if (!version || !n) { free(version); return 1; }
+    version[strcspn(version, "\r\n")] = 0;
+    char notes[128];
+    int len = snprintf(notes, sizeof notes, "release/notes-v%s.md", version);
+    free(version);
+    if (len <= 0 || len >= (int)sizeof notes) return 1;
+    int freeze = !access(notes, F_OK);
+    if (!freeze && errno != ENOENT) return 1;
+    int time_ok = within_ratio(tape_ns, default_ns, tc) && (!freeze || tc <= tg);
+    int size_ok = within_ratio(t.st_size, d.st_size, sc);
+    printf("TAPE_BUILD %s default_ns=%ld tape_ns=%ld default_bytes=%ld tape_bytes=%ld compile_ratio=%.9f image_ratio=%.9f compile_max_milli=%ld image_max_milli=%ld freeze=%d compile_goal_milli=%ld G2_d_image_goal_milli=%ld R4=%s R7=%s\n",
+           time_ok && size_ok ? "PASS" : "FAIL", default_ns, tape_ns, d.st_size, t.st_size,
+           (double)tape_ns / default_ns, (double)t.st_size / d.st_size, tc, sc, freeze, tg, sg,
+           time_ok ? "PASS" : "FAIL", size_ok ? "PASS" : "FAIL");
+    return time_ok && size_ok ? 0 : 1;
+}
+
 static int run_selfhost(const char *cx, const char *dir) {
     FILE *f = fopen("src/selfhost-sources.txt", "r");
     if (!f) return 2;
@@ -148,6 +237,22 @@ static int run_selfhost(const char *cx, const char *dir) {
     int idx = find_row("tape-selfhost", "src/selfhost-sources.txt");
     if (idx < 0 || strcmp(g_row_stat[idx], "pass")) return 1;
     long ms[3];
+    char native[640];
+    snprintf(native, sizeof native, "%s/default", dir);
+    av[output] = native;
+    av[1] = (char *)cx;
+    char *out = 0;
+    size_t bytes = 0;
+    long start_ns = sy_mono_ns();
+    int status = cx_runv_timeout(av + 1, 30, &out, &bytes);
+    long default_ns = sy_mono_ns() - start_ns;
+    av[1] = "--via-tape";
+    if (status || start_ns < 0 || default_ns <= 0 || compare_images(native, (char *)cx)) {
+        fprintf(stderr, "TAPE_SELFHOST FAIL default rebuild rc=%d\n%s\n", status, out ? out : "");
+        free(out);
+        return 1;
+    }
+    free(out);
     for (int i = 0; i < 3; i++) {
         snprintf(images[i], sizeof images[i], "%s/t%d", dir, i + 1);
         av[output] = images[i];
@@ -164,6 +269,7 @@ static int run_selfhost(const char *cx, const char *dir) {
         }
         ms[i] = (end - start) / 1000000;
         free(log);
+        if (!i && build_ratios(default_ns, end - start, native, images[0])) return 1;
         av[0] = images[i];
     }
     if (fixed_point(images[0], images[1], images[2]) ||
