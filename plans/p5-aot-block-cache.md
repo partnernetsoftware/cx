@@ -21,7 +21,7 @@ Today (`v0.5.125`), `cx run --via-tape` lowers the entire merged program monolit
 
 Every cached block is a single immutable, little-endian, self-contained **data file** (mode `0600`, never `chmod +x`). To support direct file `mmap` on both 4 KiB (x86_64/Linux) and 16 KiB (Apple Silicon / ARM64) hosts, `.text`, `.rodata`, and `.data` file offsets are **16 KiB-aligned** (`0x4000`).
 
-### 1.1 Fixed Header (128 bytes)
+### 1.1 Fixed Header (192 bytes)
 
 | Offset | Size | Field | Description |
 |---:|---:|---|---|
@@ -50,10 +50,14 @@ Every cached block is a single immutable, little-endian, self-contained **data f
 | 88 | 4 | `entry_sym` | Export index of block entry point (`0xffffffff` if library block) |
 | 92 | 4 | `reserved` | Must be `0` |
 | 96 | 32 | `sha256` | SHA-256 of bytes `[0..96)` concatenated with `[128..file_size)` |
+| 128 | 32 | `key_digest` | Binary cache key, included in the content digest |
+| 160 | 32 | reserved | Zero on write |
+
+The v1 writer already emits 192 bytes; this is not a format bump. See src/cx_lower_x64.cx at 3a1f490b:840-865,886-893 for the key and digest. The Linux loader (1044-1065) skips a full rehash on a matching non-forced hot index (device, inode, size, mtime seconds and expected key); this is not a claim of per-hit content verification.
 
 ### 1.2 Position-Independent Layout & GOT Addressing (Zero Text Relocations)
 
-Each block is mapped into a single contiguous virtual address reservation:
+On Linux and Darwin x86_64, reserve contiguous virtual space per block:
 
 ```
 [ .text (RX, page-aligned) | .rodata (R, page-aligned) | .data + .bss + GOT (RW, page-aligned) ]
@@ -64,7 +68,9 @@ Because the relative distance from `.text` to `.rodata` and to the per-block `GO
 - **Cross-block calls & host/OS FFI**: Blocks may be mapped more than 2 GiB (x64) or 128 MiB (arm64) apart, so cross-block calls **never** use direct `REL32` or `BRANCH26`. Instead, all external calls and data references go through the per-block RW GOT:
   - x86_64: `call [rip + got_slot_disp32]` / `mov reg, [rip + got_slot_disp32]`
   - arm64: `ADRP x9, got_slot; LDR x9, [x9, :lo12:got_slot]; BLR x9` (or per-block veneer)
-- **Result**: `.text` has **zero relocations**, can be `mmap`'d directly from the file as `PROT_READ|PROT_EXEC` (`MAP_PRIVATE`), and physical pages are shared across all processes.
+- **Result**: `.text` has **zero relocations**. On the Linux fast path it can be `mmap`'d directly from the file as `PROT_READ|PROT_EXEC` (`MAP_PRIVATE`), and physical pages are shared across all processes.
+
+Darwin arm64 (arch_os=6) instead uses one process MAP_JIT arena for text, a separate read-only constant mapping and ordinary RW data/BSS/GOT. Its block context in x28 supplies section bases and cross-block entry/context pairs; preserve x27 for envp. Include the x28 ABI in canonical options for target 6 only. No MAP_FIXED overlays or linear address assumption. Darwin x86_64 is target 5. The internal bank and native argument bank in facts/tape-lower-abi.tsv are distinct.
 
 ### 1.3 Section Tables
 
@@ -86,8 +92,8 @@ Because the relative distance from `.text` to `.rodata` and to the per-block `GO
 ### 1.4 Structural Validation (Fail-Closed)
 
 Before allocating or mapping any executable memory, the loader verifies:
-1. `file_size >= 128`, `magic == "CXTB"`, `format_ver == 1`, `arch_os == current_host`, `(flags & 2) != 0`, `reserved == 0`.
-2. `text_off`, `rodata_off`, `data_off` are 16 KiB-aligned; every `(off, size)` range is non-overlapping and strictly within `[128, file_size]` (overflow-safe `off <= file_size && size <= file_size - off`).
+1. `file_size >= 192`, `magic == "CXTB"`, `format_ver == 1`, `arch_os == current_host`, `(flags & 2) != 0`, `reserved == 0`.
+2. `text_off`, `rodata_off`, `data_off` are 16 KiB-aligned; every `(off, size)` range is non-overlapping and strictly within `[192, file_size]` (overflow-safe `off <= file_size && size <= file_size - off`).
 3. `strtab_size > 0 && strtab[strtab_size - 1] == '\0'`; all `name_off < strtab_size`.
 4. Every `RelocEntry` has `src_sec == 2 || src_sec == 4` (zero `.text`/`.rodata` relocations) and `offset + 8` stays strictly inside its source section.
 5. `sha256` over `[0..96) || [128..file_size)` matches header `sha256` byte-for-byte.
@@ -135,8 +141,8 @@ key = SHA256(
 1. **Directory & ownership check**: Verify cache root and `blocks/` are owned by `geteuid()`, mode `0700`, not symlinks. Open `<key>.cxtb` with `O_RDONLY | O_NOFOLLOW`; `fstat()` confirms regular file, `st_uid == geteuid()`, `(st_mode & 0077) == 0`.
 2. **Integrity & structural check**: Run Section 1.4 validation + SHA-256 verification. On **any** mismatch: log diagnostic, unlink corrupt entry (if owned), and fall back to fresh lowering.
 3. **Dependency graph resolution**: Recursively load/compile all imported `std` / `pkgs` blocks into a `BlockSet` (deduplicated by `key`, cycle-checked).
-4. **Contiguous VA reservation & three-protection mapping**:
-   - Reserve contiguous VA space (`mmap(NULL, total_span, PROT_NONE, MAP_PRIVATE|MAP_ANON, -1, 0)`).
+4. **Three-protection mapping**:
+   - Reserve contiguous virtual space for the linear layout only. For target 6 use Section 1.2's separate mappings.
    - **Fast path (Linux)**:
      - `.text`: `mmap(base + text_va, text_len, PROT_READ|PROT_EXEC, MAP_PRIVATE|MAP_FIXED, fd, text_off)` -> **RX, zero copy, shared physical pages**.
      - `.rodata`: `mmap(base + ro_va, ro_len, PROT_READ, MAP_PRIVATE|MAP_FIXED, fd, rodata_off)` -> **R only** (matches PE `.rdata`, minimizes gadget surface).
@@ -156,7 +162,9 @@ key = SHA256(
 |---|---|---|---|
 | **v0.5.126** | **Linux x86_64** | Direct file `mmap`: `.text` RX (shared pages), `.rodata` R, `.data`/GOT RW | Automatic copy fallback on `noexec` / SELinux `execmem` denials. |
 | **v0.5.127** | **Windows x64** | Reuse `v0.5.124` CXIMG1 in-process loader: `VirtualAlloc(PAGE_READWRITE)` -> copy verified private buffer -> `VirtualProtect` (`.text` `PAGE_EXECUTE_READ`, `.rodata` `PAGE_READONLY`) + `RtlAddFunctionTable` (`.pdata`) | Strictly **zero DLL/EXE written to disk** (D9); `.cxtb` is a pure data file. |
-| **v0.5.127** | **macOS arm64** | `mmap(..., MAP_PRIVATE\|MAP_ANON\|MAP_JIT)` + `pthread_jit_write_protect_np(0)` during copy -> `pthread_jit_write_protect_np(1)` + `sys_icache_invalidate()`; `.rodata` mapped R-only | Native Apple Silicon hardened-runtime W^X without per-block `codesign`. |
+| **v0.5.127** | **macOS arm64** | One `MAP_PRIVATE\|MAP_ANON\|MAP_JIT` mapping. With per-thread protection, bracket the copy with `pthread_jit_write_protect_np(0)` and `(1)`. Otherwise map RW, copy, then require `mprotect` RX. Invalidate the instruction cache before entry in either case. | Mapping or permission failure refuses execution. No unprotected RWX fallback. |
+
+The current ad-hoc Darwin host does not use Hardened Runtime. Enabling Hardened Runtime requires com.apple.security.cs.allow-jit. Refuse block execution when JIT capability is absent; test this failure without falling back to a disk executable. Report arm64 block vs default timing separately.
 
 (`cx build` continues to use the same lowering IR/image to emit standalone ELF / PE / Mach-O executables.)
 
@@ -191,6 +199,7 @@ Every gate below is written in `.cx` under `tools/` and registered in `facts/pre
    - Measure **cold** (`<= 2.0x` full compile), **half-warm** (`std`/`pkgs` cached, user module changed: `<= 50%` of cold), and **warm** (`<= +10 ms` over today's cache hit).
 9. **Tri-parity (`tape-tri-parity`)**:
    - Assert byte-identical stdout and exit code across: (a) in-memory block cache (`cx run --via-tape`), (b) standalone AOT (`cx build --via-tape`), and (c) default legacy backend, on conform + real-user corpus.
+   - Under the D8 plan, run defaults to system libraries and build to own libc; verify both policies with actual binding receipts. These are planned defaults, not current coverage.
 
 ---
 

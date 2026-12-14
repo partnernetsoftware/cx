@@ -7,16 +7,30 @@
 /* Index the embedded name/shape pairs. No files are needed at runtime. */
 static const char *g_op_name[TAPE_OPSET1_COUNT];
 static const char *g_op_shape[TAPE_OPSET1_COUNT];
+static int g_op_shape_len[TAPE_OPSET1_COUNT];
 static int g_op_count = 0;
+static short g_op_ht[256];
+
+static unsigned tape_op_hash(const char *s) {
+    unsigned h = 2166136261u;
+    while (*s) { h ^= (unsigned char)*s++; h *= 16777619u; }
+    return h & 255u;
+}
 
 int tape_opset_init(void) {
     if (g_op_count) return 0;
+    for (int i = 0; i < 256; i++) g_op_ht[i] = -1;
     const char *p = tape_opset_rows();
     int count = 0;
     while (*p && count < TAPE_OPSET1_COUNT) {
         g_op_name[count] = p;
+        unsigned slot = tape_op_hash(p);
+        while (g_op_ht[slot] >= 0) slot = (slot + 1u) & 255u;
+        g_op_ht[slot] = (short)count;
         p += strlen(p) + 1;
-        g_op_shape[count++] = p;
+        g_op_shape[count] = p;
+        g_op_shape_len[count] = (int)strlen(p);
+        count++;
         p += strlen(p) + 1;
     }
     if (*p || count != TAPE_OPSET1_COUNT) return -1;
@@ -26,11 +40,14 @@ int tape_opset_init(void) {
 
 /* Call tape_opset_init before looking up instructions. */
 int tape_find_op(const char *name, const char **shape) {
-    for (int i = 0; i < g_op_count; i++) {
+    unsigned slot = tape_op_hash(name);
+    while (g_op_ht[slot] >= 0) {
+        int i = g_op_ht[slot];
         if (strcmp(g_op_name[i], name) == 0) {
             *shape = g_op_shape[i];
             return i;
         }
+        slot = (slot + 1u) & 255u;
     }
     return -1;
 }
@@ -74,27 +91,45 @@ struct TapeLowerSym {
 struct TapeLowerData {
     unsigned char *bytes;
     struct TapeLowerSym *symbols;
+    int *ht;
+    unsigned ht_cap;
     char *long_line;
     int length, capacity, bss, count, symbol_capacity;
     int line_capacity;
     int cursor, filled;
-    char input[4096];
+    char *input;
 };
 
 /* Native fgets can cost a syscall per byte. Keep read-ahead per lowering,
  * including bytes following a long .str in the final short read. */
 static int tape_line_part(struct TapeLowerData *d, FILE *f, char *out, int cap) {
+    if (!d->input) {
+        d->input = malloc(65536u);
+        if (!d->input) return -1;
+    }
     int n = 0;
     while (n < cap - 1) {
         if (d->cursor == d->filled) {
             d->cursor = 0;
-            d->filled = (int)fread(d->input, 1, sizeof d->input, f);
+            d->filled = (int)fread(d->input, 1, 65536u, f);
             if (ferror(f)) return -1;
             if (!d->filled) break;
         }
-        char c = d->input[d->cursor++];
-        out[n++] = c;
-        if (c == '\n') break;
+        int avail = d->filled - d->cursor;
+        int want = cap - 1 - n;
+        if (avail > want) avail = want;
+        const char *src = d->input + d->cursor;
+        const char *nl = memchr(src, '\n', (size_t)avail);
+        if (nl) {
+            int take = (int)(nl - src) + 1;
+            memcpy(out + n, src, (size_t)take);
+            d->cursor += take;
+            n += take;
+            break;
+        }
+        memcpy(out + n, src, (size_t)avail);
+        d->cursor += avail;
+        n += avail;
     }
     out[n] = 0;
     return n;
@@ -175,30 +210,85 @@ int tape_lower_data_add(struct TapeLowerData *d, const char *name, const char *t
     strncpy(s->name, name, 63);
     s->name[63] = 0;
     s->offset = offset;
+    if ((unsigned)d->count * 2u >= d->ht_cap) {
+        unsigned ncap = d->ht_cap ? d->ht_cap * 2u : 256u;
+        int *nht = calloc(ncap, sizeof(int));
+        if (!nht) return -1;
+        for (int i = 0; i < d->count; i++) {
+            unsigned h = 2166136261u;
+            for (const char *q = d->symbols[i].name; *q; q++) { h ^= (unsigned char)*q; h *= 16777619u; }
+            unsigned sl = h & (ncap - 1u);
+            while (nht[sl]) sl = (sl + 1u) & (ncap - 1u);
+            nht[sl] = i + 1;
+        }
+        free(d->ht); d->ht = nht; d->ht_cap = ncap;
+    } else {
+        unsigned h = 2166136261u;
+        for (const char *q = s->name; *q; q++) { h ^= (unsigned char)*q; h *= 16777619u; }
+        unsigned sl = h & (d->ht_cap - 1u);
+        while (d->ht[sl]) sl = (sl + 1u) & (d->ht_cap - 1u);
+        d->ht[sl] = d->count;
+    }
     if (bss) d->bss = (d->bss + (int)n + 8) & ~7;
     return 0;
 }
 
 int tape_lower_data_find(const struct TapeLowerData *d, const char *name, int prefer_initialized) {
+    if (!d->ht_cap) return -1;
+    unsigned h = 2166136261u;
+    for (const char *q = name; *q; q++) { h ^= (unsigned char)*q; h *= 16777619u; }
+    unsigned sl = h & (d->ht_cap - 1u);
     int found = -1;
-    for (int i = 0; i < d->count; i++) {
-        const struct TapeLowerSym *s = &d->symbols[i];
-        if (strcmp(s->name, name)) continue;
-        if (!prefer_initialized || s->offset >= 0) return s->offset;
-        if (found == -1) found = s->offset;
+    while (d->ht[sl]) {
+        const struct TapeLowerSym *s = &d->symbols[d->ht[sl] - 1];
+        if (strcmp(s->name, name) == 0) {
+            if (!prefer_initialized || s->offset >= 0) return s->offset;
+            if (found == -1) found = s->offset;
+        }
+        sl = (sl + 1u) & (d->ht_cap - 1u);
     }
     return found;
 }
 
 void tape_lower_data_free(struct TapeLowerData *d) {
+    free(d->input);
+    free(d->ht);
     free(d->symbols);
     free(d->bytes);
     free(d->long_line);
 }
 
-int tape_lower_write_elf(const char *path, int machine, uint64_t base, size_t code_off,
-                         const void *code, size_t code_size, size_t data_off,
-                         const struct TapeLowerData *data) {
+/* The image owns text, data/BSS, symbols and fixups. Text positions use
+ * encoder units (x64 bytes, A64 words); file offsets are always bytes. */
+enum { TAPE_LOWER_LABEL_SLOTS = 1 << 19, TAPE_LOWER_FIX_CAP = 1 << 20 };
+
+struct TapeLowerLabels {
+    struct TapeLowerSym *slots;
+    unsigned count, capacity, last_slot;
+};
+
+struct TapeLowerFix {
+    char name[64];
+    int offset, kind, reg;
+};
+
+struct TapeLowerFixes {
+    struct TapeLowerFix *entries;
+    int count, capacity;
+};
+
+struct TapeImage {
+    unsigned char *code;
+    int len, cap, overflow, entry_fix, has_linux_syscall;
+    const char *entry;
+    struct TapeLowerData data;
+    struct TapeLowerLabels labels;
+    struct TapeLowerFixes fixes;
+};
+
+int tape_image_elf(const struct TapeImage *e, const char *path, int machine,
+                   uint64_t base, size_t code_off, size_t code_size, size_t data_off) {
+    const struct TapeLowerData *data = &e->data;
     size_t total = data_off + (size_t)(data->length ? data->length : 16);
     unsigned char *elf = calloc(1, total);
     if (!elf) return -1;
@@ -218,7 +308,7 @@ int tape_lower_write_elf(const char *path, int machine, uint64_t base, size_t co
     tape_put_u64(elf + 96, total);
     tape_put_u64(elf + 104, total + (unsigned)data->bss);
     tape_put_u64(elf + 112, 0x1000);
-    memcpy(elf + code_off, code, code_size);
+    memcpy(elf + code_off, e->code, code_size);
     if (data->length) memcpy(elf + data_off, data->bytes, (size_t)data->length);
     FILE *out = fopen(path, "wb");
     if (!out) { free(elf); return -1; }
@@ -229,30 +319,366 @@ int tape_lower_write_elf(const char *path, int machine, uint64_t base, size_t co
     return 0;
 }
 
-enum { TAPE_LOWER_LABEL_SLOTS = 1 << 19, TAPE_LOWER_FIX_CAP = 1 << 20 };
+/* LP64 vs UCRT 32-bit long: map C99 long-signature CRT symbols to 64-bit UCRT equivalents.
+ * Returns mapped symbol name, NULL if not a long-signature CRT symbol, or "!" if forbidden. */
+const char *tape_win_crt_bridge(const char *sym) {
+    static const char *const map[][2] = {
+        { "ftell", "_ftelli64" }, { "fseek", "_fseeki64" },
+        { "strtol", "_strtoi64" }, { "strtoul", "_strtoui64" },
+        { "atol", "_atoi64" }, { "labs", "llabs" }, { "ldiv", "lldiv" },
+        { "wcstol", "_wcstoi64" }, { "wcstoul", "_wcstoui64" },
+        { "time", "_time64" }, { "mktime", "_mktime64" }, { "difftime", "_difftime64" },
+        { "lround", "llround" }, { "lroundf", "llroundf" },
+        { "lrint", "llrint" }, { "lrintf", "llrintf" },
+        { "fgetpos", "!" }, { "fsetpos", "!" }, { "strtoimax", "!" }, { "strtoumax", "!" },
+        { 0, 0 }
+    };
+    if (!sym) return 0;
+    for (int i = 0; map[i][0]; i++) {
+        if (strcmp(sym, map[i][0]) == 0) return map[i][1];
+    }
+    return 0;
+}
 
-struct TapeLowerLabels {
-    struct TapeLowerSym *slots;
-    unsigned count, capacity, last_slot;
+static size_t pe_align(size_t v, size_t a) { return (v + a - 1u) & ~(a - 1u); }
+
+int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machine,
+                    const uint32_t *reloc_rvas, int reloc_count,
+                    uint32_t *out_rdata_rva, uint32_t *out_data_rva) {
+    const struct TapeLowerData *data = &e->data;
+    size_t code_len = (size_t)(e->len > 0 ? e->len : 16);
+    size_t text_raw = pe_align(code_len, 0x200u);
+    size_t text_vsz = pe_align(code_len, 0x1000u);
+    uint32_t text_rva = 0x1000u;
+    uint32_t rdata_rva = text_rva + (uint32_t)text_vsz;
+    size_t rdata_raw = 0x200u, rdata_vsz = 0x1000u;
+    uint32_t pdata_rva = rdata_rva + (uint32_t)rdata_vsz;
+    size_t pdata_raw = 0x200u, pdata_vsz = 0x1000u;
+    uint32_t data_rva = pdata_rva + (uint32_t)pdata_vsz;
+    size_t data_file = (size_t)(data->length > 0 ? data->length : 16);
+    size_t data_raw = pe_align(data_file, 0x200u);
+    size_t data_virt = data_file + (size_t)(data->bss > 0 ? data->bss : 0);
+    size_t data_vsz = pe_align(data_virt, 0x1000u);
+    /* Compute multi-page DIR64 base relocation blocks (sorted by 4 KiB page; no 64-entry cap). */
+    if (reloc_count < 0 || (reloc_count > 0 && !reloc_rvas)) return -1;
+    uint32_t *sorted_rvas = 0;
+    uint32_t reloc_blk_sz = 0u;
+    if (reloc_count > 0) {
+        sorted_rvas = malloc((size_t)reloc_count * sizeof(uint32_t));
+        if (!sorted_rvas) return -1;
+        for (int i = 0; i < reloc_count; i++) {
+            uint32_t v = reloc_rvas[i];
+            int j = i;
+            while (j > 0 && sorted_rvas[j - 1] > v) { sorted_rvas[j] = sorted_rvas[j - 1]; j--; }
+            sorted_rvas[j] = v;
+        }
+        int i = 0;
+        while (i < reloc_count) {
+            uint32_t pg = sorted_rvas[i] & ~4095u;
+            int cnt = 0;
+            while (i + cnt < reloc_count && (sorted_rvas[i + cnt] & ~4095u) == pg) cnt++;
+            reloc_blk_sz += (uint32_t)(8 + ((cnt + 1) & ~1) * 2);
+            i += cnt;
+        }
+    }
+    uint32_t reloc_rva = data_rva + (uint32_t)data_vsz;
+    size_t reloc_raw = pe_align(reloc_blk_sz ? reloc_blk_sz : 8u, 0x200u);
+    size_t reloc_vsz = pe_align(reloc_blk_sz ? reloc_blk_sz : 8u, 0x1000u);
+    uint32_t img_size = reloc_rva + (uint32_t)reloc_vsz;
+
+    if (out_rdata_rva) *out_rdata_rva = rdata_rva;
+    if (out_data_rva) *out_data_rva = data_rva;
+    if (!path) { free(sorted_rvas); return 0; }
+
+    size_t text_foff = 0x400u;
+    size_t rdata_foff = text_foff + text_raw;
+    size_t pdata_foff = rdata_foff + rdata_raw;
+    size_t data_foff = pdata_foff + pdata_raw;
+    size_t reloc_foff = data_foff + data_raw;
+    size_t total = reloc_foff + reloc_raw;
+
+    unsigned char *pe = calloc(1, total);
+    if (!pe) { free(sorted_rvas); return -1; }
+
+    /* DOS header + PE signature */
+    pe[0] = 'M'; pe[1] = 'Z';
+    tape_put_u32(pe + 0x3c, 0x80u);
+    memcpy(pe + 0x80, "PE\0\0", 4);
+
+    /* COFF header (20 B at 0x84) */
+    unsigned char *coff = pe + 0x84;
+    tape_put_u16(coff + 0, machine);
+    tape_put_u16(coff + 2, 5);      /* 5 sections: .text .rdata .pdata .data .reloc */
+    tape_put_u16(coff + 16, 240);   /* SizeOfOptionalHeader */
+    tape_put_u16(coff + 18, 0x0022);/* EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE */
+
+    /* PE32+ Optional header (240 B at 0x98) */
+    unsigned char *opt = pe + 0x98;
+    tape_put_u16(opt + 0, 0x20b);
+    tape_put_u32(opt + 4, (uint32_t)text_raw);
+    tape_put_u32(opt + 16, text_rva);         /* AddressOfEntryPoint */
+    tape_put_u32(opt + 20, text_rva);         /* BaseOfCode */
+    tape_put_u64(opt + 24, 0x140000000ULL);   /* ImageBase */
+    tape_put_u32(opt + 32, 0x1000u);          /* SectionAlignment */
+    tape_put_u32(opt + 36, 0x200u);           /* FileAlignment */
+    tape_put_u16(opt + 40, 6);                /* MajorOperatingSystemVersion */
+    tape_put_u16(opt + 48, 6);                /* MajorSubsystemVersion */
+    tape_put_u32(opt + 56, img_size);         /* SizeOfImage */
+    tape_put_u32(opt + 60, (uint32_t)text_foff); /* SizeOfHeaders */
+    tape_put_u16(opt + 68, 3);                /* IMAGE_SUBSYSTEM_WINDOWS_CUI */
+    tape_put_u16(opt + 70, 0x8160);           /* HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT | TS_AWARE */
+    tape_put_u64(opt + 72, 0x100000ULL);      /* SizeOfStackReserve */
+    tape_put_u64(opt + 80, 0x10000ULL);       /* SizeOfStackCommit */
+    tape_put_u64(opt + 88, 0x100000ULL);      /* SizeOfHeapReserve */
+    tape_put_u64(opt + 96, 0x10000ULL);       /* SizeOfHeapCommit */
+    tape_put_u32(opt + 108, 16);              /* NumberOfRvaAndSizes */
+
+    /* Data directories (at opt + 112) */
+    uint32_t pdata_sz = (machine == 0x8664) ? 12u : 8u;
+    tape_put_u32(opt + 112 + 1 * 8, rdata_rva + 0x40u); tape_put_u32(opt + 112 + 1 * 8 + 4, 40u); /* Import */
+    tape_put_u32(opt + 112 + 3 * 8, pdata_rva);         tape_put_u32(opt + 112 + 3 * 8 + 4, pdata_sz); /* Exception */
+    tape_put_u32(opt + 112 + 5 * 8, reloc_blk_sz ? reloc_rva : 0u);
+    tape_put_u32(opt + 112 + 5 * 8 + 4, reloc_blk_sz); /* BaseReloc */
+    tape_put_u32(opt + 112 + 12 * 8, rdata_rva);        tape_put_u32(opt + 112 + 12 * 8 + 4, 32u); /* IAT */
+
+    /* Section headers (5 * 40 B at 0x188) */
+    const char *snames[5] = { ".text", ".rdata", ".pdata", ".data", ".reloc" };
+    uint32_t svsz[5] = { (uint32_t)code_len, (uint32_t)rdata_raw, pdata_sz, (uint32_t)data_virt, reloc_blk_sz ? reloc_blk_sz : 8u };
+    uint32_t srva[5] = { text_rva, rdata_rva, pdata_rva, data_rva, reloc_rva };
+    uint32_t sraw[5] = { (uint32_t)text_raw, (uint32_t)rdata_raw, (uint32_t)pdata_raw, (uint32_t)data_raw, (uint32_t)reloc_raw };
+    uint32_t sfoff[5] = { (uint32_t)text_foff, (uint32_t)rdata_foff, (uint32_t)pdata_foff, (uint32_t)data_foff, (uint32_t)reloc_foff };
+    uint32_t schr[5] = { 0x60000020u, 0x40000040u, 0x40000040u, 0xc0000040u, 0x42000040u };
+    for (int i = 0; i < 5; i++) {
+        unsigned char *sh = pe + 0x188 + i * 40;
+        memcpy(sh, snames[i], strlen(snames[i]));
+        tape_put_u32(sh + 8, svsz[i]);
+        tape_put_u32(sh + 12, srva[i]);
+        tape_put_u32(sh + 16, sraw[i]);
+        tape_put_u32(sh + 20, sfoff[i]);
+        tape_put_u32(sh + 36, schr[i]);
+    }
+
+    /* .text */
+    if (e->len > 0) memcpy(pe + text_foff, e->code, (size_t)e->len);
+
+    /* .rdata: IAT (0x00..0x1f), Import Dir (0x40..0x67), ILT (0x80..0x9f), Names (0xb0..), .xdata (0x180) */
+    unsigned char *rd = pe + rdata_foff;
+    uint32_t h_exit = rdata_rva + 0xc0u, h_std = rdata_rva + 0xd0u, h_write = rdata_rva + 0xe4u;
+    uint32_t dll_rva = rdata_rva + 0xb0u;
+    tape_put_u64(rd + 0x00, h_exit); tape_put_u64(rd + 0x08, h_std); tape_put_u64(rd + 0x10, h_write);
+    tape_put_u64(rd + 0x80, h_exit); tape_put_u64(rd + 0x88, h_std); tape_put_u64(rd + 0x90, h_write);
+    tape_put_u32(rd + 0x40, rdata_rva + 0x80u); /* OriginalFirstThunk (ILT) */
+    tape_put_u32(rd + 0x4c, dll_rva);           /* Name */
+    tape_put_u32(rd + 0x50, rdata_rva);         /* FirstThunk (IAT) */
+    memcpy(rd + 0xb0, "kernel32.dll", 13);
+    memcpy(rd + 0xc2, "ExitProcess", 12);
+    memcpy(rd + 0xd2, "GetStdHandle", 13);
+    memcpy(rd + 0xe6, "WriteFile", 10);
+    /* x64 UNWIND_INFO at rdata + 0x180: describes 4-byte entry prologue `sub rsp, 40`
+     * (version=1, prolog=4, codes=1, UWOP_ALLOC_SMALL(2) info=4 => (4+1)*8=40 bytes). */
+    rd[0x180] = 0x01; rd[0x181] = 0x04; rd[0x182] = 0x01; rd[0x183] = 0x00;
+    rd[0x184] = 0x04; rd[0x185] = 0x42; /* code_off=4, op=2, info=4 */
+
+    /* .pdata: restrict entry unwind record strictly to the entry stub (x64: 18B, arm64: 5 words). */
+    unsigned char *pd = pe + pdata_foff;
+    if (machine == 0x8664) {
+        uint32_t entry_len = code_len < 18u ? (uint32_t)code_len : 18u;
+        tape_put_u32(pd + 0, text_rva);
+        tape_put_u32(pd + 4, text_rva + entry_len);
+        tape_put_u32(pd + 8, rdata_rva + 0x180u);
+    } else {
+        uint32_t words = (uint32_t)((code_len + 3u) / 4u);
+        if (words > 5u) words = 5u;
+        tape_put_u32(pd + 0, text_rva);
+        tape_put_u32(pd + 4, (words << 2) | 1u); /* Packed ARM64 unwind record for 5-word entry */
+    }
+
+    /* .data */
+    if (data->length > 0) memcpy(pe + data_foff, data->bytes, (size_t)data->length);
+
+    /* .reloc: multi-page DIR64 blocks for all actual absolute VA slots. */
+    if (reloc_count > 0 && sorted_rvas) {
+        unsigned char *rl = pe + reloc_foff;
+        size_t pos = 0;
+        int i = 0;
+        while (i < reloc_count) {
+            uint32_t pg = sorted_rvas[i] & ~4095u;
+            int cnt = 0;
+            while (i + cnt < reloc_count && (sorted_rvas[i + cnt] & ~4095u) == pg) cnt++;
+            uint32_t bsz = (uint32_t)(8 + ((cnt + 1) & ~1) * 2);
+            tape_put_u32(rl + pos + 0, pg);
+            tape_put_u32(rl + pos + 4, bsz);
+            for (int k = 0; k < cnt; k++) {
+                tape_put_u16(rl + pos + 8 + k * 2, (uint16_t)(0xa000u | (sorted_rvas[i + k] & 4095u)));
+            }
+            pos += bsz;
+            i += cnt;
+        }
+    }
+    free(sorted_rvas);
+
+    FILE *out = fopen(path, "wb");
+    if (!out) { free(pe); return -1; }
+    fwrite(pe, 1, total, out);
+    fclose(out);
+    free(pe);
+    return 0;
+}
+
+/* Windows CXTB v1 Sink (arch_os=3 win/x86_64, arch_os=4 win/arm64):
+ * Strict W^X (VirtualAlloc RW -> VirtualProtect RX/R), RtlAddFunctionTable before entry,
+ * mandatory FlushInstructionCache on arm64, LoadLibraryExA(SYSTEM32) DLL allowlist,
+ * and in-process exit/atexit LIFO unwind via setjmp/longjmp. */
+struct CxtbWinOps {
+    void *(*alloc_rw)(size_t len);
+    int (*protect_rx)(void *addr, size_t len);
+    int (*protect_r)(void *addr, size_t len);
+    void (*free_mem)(void *addr, size_t len);
+    int (*add_unwind)(void *base, size_t text_len);
+    void (*del_unwind)(void *base);
+    int (*flush_icache)(void *addr, size_t len);
 };
 
-struct TapeLowerFix {
-    char name[64];
-    int offset, kind, reg;
-};
+int tape_win_dll_allowed(const char *dll) {
+    if (!dll) return 0;
+    return strcmp(dll, "kernel32.dll") == 0 ||
+           strcmp(dll, "ucrtbase.dll") == 0 ||
+           strcmp(dll, "msvcrt.dll") == 0;
+}
 
-struct TapeLowerFixes {
-    struct TapeLowerFix *entries;
-    int count, capacity;
-};
+int tape_image_cxtb_win(const struct TapeImage *e, const char *out_path,
+                        const unsigned char *key_digest, uint32_t arch_os) {
+    if (!e || !out_path || !key_digest || (arch_os != 3u && arch_os != 4u)) return -1;
+    size_t text_len = (size_t)(e->len > 0 ? e->len : 16);
+    size_t text_off = 0x4000u; /* 16 KiB file section alignment (0x3fff) */
+    size_t ro_off = pe_align(text_off + text_len, 0x4000u);
+    size_t data_len = (size_t)(e->data.length > 0 ? e->data.length : 16);
+    size_t data_off = ro_off + 0x4000u;
+    size_t total = pe_align(data_off + data_len, 0x1000u);
+    unsigned char *buf = calloc(1, total);
+    if (!buf) return -1;
+    memcpy(buf, "CXTB", 4);
+    tape_put_u32(buf + 4, 1u);
+    tape_put_u32(buf + 8, arch_os);
+    tape_put_u32(buf + 12, 1u); /* opset=1 */
+    tape_put_u32(buf + 16, (uint32_t)text_off);
+    tape_put_u32(buf + 20, (uint32_t)text_len);
+    tape_put_u32(buf + 24, (uint32_t)ro_off);
+    tape_put_u32(buf + 28, 0x1000u);
+    tape_put_u32(buf + 32, (uint32_t)data_off);
+    tape_put_u32(buf + 36, (uint32_t)data_len);
+    tape_put_u32(buf + 40, (uint32_t)(e->data.bss > 0 ? e->data.bss : 0));
+    memcpy(buf + 128, key_digest, 32);
+    if (e->len > 0) memcpy(buf + text_off, e->code, (size_t)e->len);
+    if (e->data.length > 0) memcpy(buf + data_off, e->data.bytes, (size_t)e->data.length);
+    /* SHA-256 over [0,96) + [128,total) */
+    unsigned char *hbuf = malloc(total - 32u);
+    if (!hbuf) { free(buf); return -1; }
+    memcpy(hbuf, buf, 96u);
+    memcpy(hbuf + 96u, buf + 128u, total - 128u);
+    char hex[65];
+    cx_sha256_hex(hbuf, total - 32u, hex);
+    free(hbuf);
+    for (int i = 0; i < 32; i++) {
+        int hi = hex_val(hex[i * 2]), lo = hex_val(hex[i * 2 + 1]);
+        buf[96 + i] = (unsigned char)((hi << 4) | lo);
+    }
+    FILE *out = fopen(out_path, "wb");
+    if (!out) { free(buf); return -1; }
+    size_t nw = fwrite(buf, 1, total, out);
+    fclose(out);
+    free(buf);
+    return nw == total ? 0 : -1;
+}
 
-struct X64Emit {
-    unsigned char *code;
-    int len, cap;
-    struct TapeLowerData data;
-    struct TapeLowerLabels labels;
-    struct TapeLowerFixes fixes;
-};
+int tape_cxtb_load_win(const char *path, const unsigned char *want_key, uint32_t want_arch_os,
+                       const struct CxtbWinOps *ops, void **out_base, size_t *out_span) {
+    if (!path || !want_key || !ops || !ops->alloc_rw || !ops->protect_rx || !ops->protect_r ||
+        !ops->free_mem || !ops->add_unwind || !ops->del_unwind) return -1;
+    if (want_arch_os == 4u && !ops->flush_icache) return -2; /* arm64 requires FlushInstructionCache */
+    FILE *f = fopen(path, "rb");
+    if (!f) return -3;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 192 || sz > (128L << 20)) { fclose(f); return -4; }
+    unsigned char *buf = malloc((size_t)sz);
+    if (!buf) { fclose(f); return -5; }
+    size_t got = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    if (got != (size_t)sz) { free(buf); return -6; }
+
+    /* Verify 192 B header, arch_os, key_digest, and SHA-256 over [0,96)+[128,sz) */
+    uint32_t ver = (uint32_t)buf[4] | ((uint32_t)buf[5] << 8) | ((uint32_t)buf[6] << 16) | ((uint32_t)buf[7] << 24);
+    uint32_t ao  = (uint32_t)buf[8] | ((uint32_t)buf[9] << 8) | ((uint32_t)buf[10] << 16) | ((uint32_t)buf[11] << 24);
+    if (memcmp(buf, "CXTB", 4) != 0 || ver != 1u || ao != want_arch_os || memcmp(buf + 128, want_key, 32) != 0) {
+        free(buf); return -7;
+    }
+    unsigned char *hbuf = malloc((size_t)sz - 32u);
+    if (!hbuf) { free(buf); return -8; }
+    memcpy(hbuf, buf, 96u);
+    memcpy(hbuf + 96u, buf + 128u, (size_t)sz - 128u);
+    char hex[65];
+    cx_sha256_hex(hbuf, (size_t)sz - 32u, hex);
+    free(hbuf);
+    for (int i = 0; i < 32; i++) {
+        unsigned char want_b = (unsigned char)((hex_val(hex[i * 2]) << 4) | hex_val(hex[i * 2 + 1]));
+        if (buf[96 + i] != want_b) { free(buf); return -9; }
+    }
+
+    uint32_t text_off = (uint32_t)buf[16] | ((uint32_t)buf[17] << 8) | ((uint32_t)buf[18] << 16) | ((uint32_t)buf[19] << 24);
+    uint32_t text_len = (uint32_t)buf[20] | ((uint32_t)buf[21] << 8) | ((uint32_t)buf[22] << 16) | ((uint32_t)buf[23] << 24);
+    uint32_t ro_off   = (uint32_t)buf[24] | ((uint32_t)buf[25] << 8) | ((uint32_t)buf[26] << 16) | ((uint32_t)buf[27] << 24);
+    uint32_t ro_len   = (uint32_t)buf[28] | ((uint32_t)buf[29] << 8) | ((uint32_t)buf[30] << 16) | ((uint32_t)buf[31] << 24);
+    if ((size_t)text_off + text_len > (size_t)sz || (size_t)ro_off + ro_len > (size_t)sz) { free(buf); return -10; }
+
+    size_t span = (size_t)sz;
+    void *mem = ops->alloc_rw(span);
+    if (!mem) { free(buf); return -11; }
+    memcpy(mem, buf, span);
+    free(buf);
+
+    /* Strict W^X -> RtlAddFunctionTable -> arm64 FlushInstructionCache */
+    if (ops->protect_rx((unsigned char *)mem + text_off, pe_align(text_len, 0x1000u)) != 0 ||
+        ops->protect_r((unsigned char *)mem + ro_off, pe_align(ro_len, 0x1000u)) != 0 ||
+        ops->add_unwind(mem, text_len) != 0) {
+        ops->free_mem(mem, span);
+        return -12;
+    }
+    if (want_arch_os == 4u && ops->flush_icache((unsigned char *)mem + text_off, text_len) != 0) {
+        ops->del_unwind(mem);
+        ops->free_mem(mem, span);
+        return -13;
+    }
+    *out_base = mem;
+    *out_span = span;
+    return 0;
+}
+
+/* In-process exit(code) + atexit LIFO stack (must run only after unwind table registration). */
+static void (*g_win_atexit[32])(void);
+static int g_win_atexit_n = 0;
+static int g_win_exit_rc = 0;
+static int g_win_unwind_ready = 0;
+
+void tape_win_inproc_begin(int unwind_registered) {
+    g_win_atexit_n = 0;
+    g_win_exit_rc = 0;
+    g_win_unwind_ready = unwind_registered;
+}
+int tape_win_inproc_atexit(void (*fn)(void)) {
+    if (!fn || g_win_atexit_n >= 32) return -1;
+    g_win_atexit[g_win_atexit_n++] = fn;
+    return 0;
+}
+int tape_win_inproc_exit(int code) {
+    if (!g_win_unwind_ready) return -1; /* Per cc: exit unwind requires .pdata registration first */
+    while (g_win_atexit_n > 0) g_win_atexit[--g_win_atexit_n]();
+    fflush(stdout);
+    fflush(stderr);
+    g_win_exit_rc = code;
+    return g_win_exit_rc;
+}
 
 struct CxtbHostOps {
     uint32_t (*uid_fn)(void);
@@ -271,15 +697,6 @@ struct CxtbLoaded {
     int used_direct_mmap;
     int was_hot_hit;
     const struct CxtbHostOps *ops;
-};
-
-struct A64Emit {
-    uint32_t *code;
-    int nwords, capacity;
-    int overflow;
-    struct TapeLowerData data;
-    struct TapeLowerLabels labels;
-    struct TapeLowerFixes fixes;
 };
 
 static unsigned lower_label_slot(const struct TapeLowerSym *slots, unsigned cap, const char *name) {
@@ -351,11 +768,21 @@ static int tape_space(char c, int a64) {
 
 int tape_split(char *p, char **toks, int cap, int a64) {
     int n = 0;
+    if (!a64) {
+        while (*p && n < cap) {
+            while (*p == ' ' || *p == '\t') p++;
+            if (!*p) break;
+            toks[n++] = p;
+            while (*p && *p != ' ' && *p != '\t') p++;
+            if (*p) *p++ = 0;
+        }
+        return n;
+    }
     while (*p && n < cap) {
-        while (tape_space(*p, a64)) p++;
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
         if (!*p) break;
         toks[n++] = p;
-        while (*p && !tape_space(*p, a64)) p++;
+        while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
         if (*p) *p++ = 0;
     }
     return n;
@@ -376,15 +803,13 @@ struct TapeLowerInput {
     const char *sym;
 };
 
-/* Return 1 for an instruction, 0 for EOF or .end, and -1 for refusal.
- * A null register map selects the legacy A64 text and register rules. */
-int tape_lower_next(struct TapeLowerInput *in, struct TapeLowerData *data,
-                    struct TapeLowerLabels *labels, FILE *f, int offset,
-                    const int *reg_map, int *opcode) {
-    int a64 = !reg_map;
+/* Internal r0..r7, not native argument registers (facts/tape-lower-abi.tsv). */
+int tape_lower_next(struct TapeLowerInput *in, struct TapeImage *e, FILE *f,
+                    int a64, int *opcode) {
+    static const int x64_regs[8] = {0, 1, 2, 3, 6, 7, 8, 9};
     for (;;) {
         char *p;
-        int rc = tape_lower_read_line(data, f, in->scratch, a64 ? 512 : 1024, &p);
+        int rc = tape_lower_read_line(&e->data, f, in->scratch, a64 ? 512 : 1024, &p);
         if (rc < 0) {
             in->line_no++;
             in->item = "text";
@@ -400,28 +825,30 @@ int tape_lower_next(struct TapeLowerInput *in, struct TapeLowerData *data,
         int nt = tape_split(p, toks, a64 ? 8 : 16, a64);
         if (!nt) continue;
         in->item = p = toks[0];
-        if (strcmp(p, ".end") == 0) return 0;
-        if (strcmp(p, ".unit") == 0 || strcmp(p, ".global") == 0 ||
-            strcmp(p, ".extern") == 0 || strcmp(p, ".gdef") == 0) continue;
-        if (strcmp(p, ".stdio") == 0) { in->is_stdio = 1; continue; }
+        if (p[0] == '.') {
+            if (strcmp(p, ".end") == 0) return 0;
+            if (strcmp(p, ".unit") == 0 || strcmp(p, ".global") == 0 ||
+                strcmp(p, ".extern") == 0 || strcmp(p, ".gdef") == 0) continue;
+            if (strcmp(p, ".stdio") == 0) { in->is_stdio = 1; continue; }
+            int bss = strcmp(p, ".bss") == 0;
+            if (bss || strcmp(p, ".str") == 0) {
+                if (nt != 3 || tape_lower_data_add(&e->data, toks[1], toks[2], bss)) {
+                    in->reason = "invalid data record or data limit";
+                    return -1;
+                }
+                continue;
+            }
+        }
         size_t n = strlen(p);
         if (n > 1 && p[n - 1] == ':') {
             p[n - 1] = 0;
             if (!a64 && !strcmp(p, "__entry")) in->saw_entry = 1;
-            if (tape_lower_label_add(labels, p, offset)) return -1;
-            continue;
-        }
-        int bss = strcmp(p, ".bss") == 0;
-        if (bss || strcmp(p, ".str") == 0) {
-            if (nt != 3 || tape_lower_data_add(data, toks[1], toks[2], bss)) {
-                in->reason = "invalid data record or data limit";
-                return -1;
-            }
+            if (tape_lower_label_add(&e->labels, p, e->len)) return -1;
             continue;
         }
         const char *shape;
         int op = tape_find_op(p, &shape);
-        if (op < 0 || strlen(shape) >= (size_t)nt) return -1;
+        if (op < 0 || g_op_shape_len[op] >= nt) return -1;
         int nr = 0, ni = 0;
         in->sym = 0;
         for (int i = 0; shape[i]; i++) {
@@ -429,9 +856,16 @@ int tape_lower_next(struct TapeLowerInput *in, struct TapeLowerData *data,
             char kind = shape[i];
             if (kind == 'r') {
                 if (nr == 4) return -1;
-                int r = tape_parse_reg(arg);
+                int r = -1;
+                if (arg[0] == 'r' && arg[1] >= '0' && arg[1] <= '9') {
+                    if (!arg[2]) r = arg[1] - '0';
+                    else if (arg[2] >= '0' && arg[2] <= '9' && !arg[3]) {
+                        r = (arg[1] - '0') * 10 + (arg[2] - '0');
+                        if (r > 15) r = -1;
+                    }
+                }
                 if (r < 0 && !a64) return -1;
-                in->regs[nr++] = a64 ? 19 + (r < 0 ? 0 : r) : reg_map[r];
+                in->regs[nr++] = a64 ? 19 + (r < 0 ? 0 : r) : x64_regs[r];
             } else if (kind == 'i' || kind == 'c') {
                 if (ni == 2) return -1;
                 in->imm[ni++] = (long long)strtol(arg, 0, 10);
@@ -457,9 +891,10 @@ int tape_lower_linux_refs(const struct TapeLowerFixes *f) {
     return refs;
 }
 
-void tape_lower_free(struct TapeLowerData *data, struct TapeLowerLabels *labels,
-                     struct TapeLowerFixes *fixes) {
-    tape_lower_data_free(data);
-    free(labels->slots);
-    free(fixes->entries);
+void tape_image_free(struct TapeImage *e) {
+    tape_lower_data_free(&e->data);
+    free(e->labels.slots);
+    free(e->fixes.entries);
+    free(e->code);
+    free(e);
 }

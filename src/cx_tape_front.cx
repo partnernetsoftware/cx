@@ -17,7 +17,42 @@ static void tf_buf_write(const char *s, size_t n) {
     memcpy(g_tf_buf + g_tf_len, s, n);
     g_tf_len += n;
 }
+static void tf_put_i64(long long v) {
+    char d[24]; int n = 0; unsigned long long uv;
+    if (v < 0) { char m = '-'; tf_buf_write(&m, 1); uv = (unsigned long long)(-(v + 1)) + 1u; }
+    else uv = (unsigned long long)v;
+    do { d[n++] = (char)('0' + (uv % 10u)); uv /= 10u; } while (uv);
+    if (g_tf_len + (size_t)n > sizeof g_tf_buf) tf_buf_flush();
+    while (n > 0) g_tf_buf[g_tf_len++] = d[--n];
+}
 static int tf_fprintf(FILE *fp, const char *fmt, ...) {
+    if (fp == g_tf_fp) {
+        int simple = 1;
+        for (const char *q = fmt; *q; q++) {
+            if (*q != '%') continue;
+            q++;
+            if (*q == 's' || *q == 'd' || *q == 'c') continue;
+            if (*q == 'l' && q[1] == 'l' && q[2] == 'd') { q += 2; continue; }
+            simple = 0; break;
+        }
+        if (simple) {
+            va_list ap; va_start(ap, fmt);
+            for (const char *p = fmt; *p; ) {
+                const char *s = p;
+                while (*p && *p != '%') p++;
+                if (p > s) tf_buf_write(s, (size_t)(p - s));
+                if (!*p) break;
+                p++;
+                if (*p == 's') { const char *str = va_arg(ap, const char *); if (!str) str = "(null)"; tf_buf_write(str, strlen(str)); }
+                else if (*p == 'd') tf_put_i64((long long)va_arg(ap, int));
+                else if (*p == 'c') { char ch = (char)va_arg(ap, int); tf_buf_write(&ch, 1); }
+                else { p += 2; tf_put_i64(va_arg(ap, long long)); }
+                p++;
+            }
+            va_end(ap);
+            return 1;
+        }
+    }
     char tmp[1024];
     va_list ap; va_start(ap, fmt);
     int n = vsnprintf(tmp, sizeof tmp, fmt, ap);
@@ -193,13 +228,19 @@ struct FeSymbols {
     FeStruct **structs;
     int nstructs, struct_cap, struct_slots;
     struct FeEnumerator *enums;
-    int nenums, enum_cap;
+    int nenums, enum_cap, enum_ht_n;
+    int *enum_ht;
+    unsigned enum_ht_cap;
     struct FeEnumTag *enum_tags;
     int nenum_tags, enum_tag_cap;
     struct FeTypedef *typedefs;
-    int ntds, td_cap, binding_order;
+    int ntds, td_cap, binding_order, td_ht_n;
+    int *td_ht;
+    unsigned td_ht_cap;
     struct FeFunction *functions;
-    int nfuncs, fn_cap, ndefinitions;
+    int nfuncs, fn_cap, ndefinitions, fn_ht_n;
+    int *fn_ht;
+    unsigned fn_ht_cap;
 };
 
 struct TapeRuntime {
@@ -222,6 +263,7 @@ struct TapeRuntime {
     const char *(*linux_time)(void);
     const char *(*linux_clock)(void);
     const char *(*linux_system)(void);
+    int darwin;
 };
 
 typedef struct {
@@ -272,6 +314,8 @@ typedef struct {
     int lbl_id;
     int has_stdio;
     unsigned posix_pending, posix_emitted;
+    int darwin;
+    char *file_runtime;
     int time_decls;
     /* String pool emitted at top of .data */
     struct FeString *strings;
@@ -336,19 +380,19 @@ static int fe_record_shape(int id) { return (id + 1) * FT_ARRAY + FT_STRUCT; }
 static int fe_type_sid(Fe *f, int type);
 
 static void fe_ws(Fe *f) {
-    while (*f->p) {
-        if (*f->p == ' ' || (*f->p >= '\t' && *f->p <= '\r')) { f->p++; continue; }
-        if (f->p[0] == '/' && f->p[1] == '/') { while (*f->p && *f->p != '\n') f->p++; continue; }
-        if (f->p[0] == '/' && f->p[1] == '*') {
-            f->p += 2;
-            while (*f->p && !(f->p[0] == '*' && f->p[1] == '/')) f->p++;
-            if (*f->p) f->p += 2;
+    const char *p = f->p;
+    while (*p) {
+        if (*p == ' ' || (*p >= '\t' && *p <= '\r')) { p++; continue; }
+        if (p[0] == '/' && p[1] == '/') { p += 2; while (*p && *p != '\n') p++; continue; }
+        if (p[0] == '/' && p[1] == '*') {
+            p += 2;
+            while (*p && !(p[0] == '*' && p[1] == '/')) p++;
+            if (*p) p += 2;
             continue;
         }
-        if (f->p[0] == '#') {
-            /* The file parser, not speculative token lookahead, enters a unit. */
-            if (!strncmp(f->p, "#pragma cx_tape_unit\n", 21)) break;
-            const char *q = f->p + 1;
+        if (p[0] == '#') {
+            if (!strncmp(p, "#pragma cx_tape_unit\n", 21)) break;
+            const char *q = p + 1;
             while (*q == ' ' || *q == '\t') q++;
             if (strncmp(q, "pragma", 6) == 0 && (q[6] == ' ' || q[6] == '\t')) {
                 q += 6;
@@ -362,27 +406,36 @@ static void fe_ws(Fe *f) {
                     while (*q == ' ' || *q == '\t' || *q == '\r') q++;
                     if ((*q && *q != '\n') ||
                         (val != 0 && val != 1 && val != 2 && val != 4 && val != 8 && val != 16)) {
-                        f->err = 1; return;
+                        f->p = p; f->err = 1; return;
                     }
                     f->pack = val;
                 }
             }
-            if (strncmp(f->p, "#include", 8) == 0) f->has_stdio = 1;
-            while (*f->p && *f->p != '\n') f->p++;
+            if (strncmp(p, "#include", 8) == 0) f->has_stdio = 1;
+            while (*p && *p != '\n') p++;
             continue;
         }
         break;
     }
+    f->p = p;
 }
 
-static int fe_ident_char(int c) { return isalnum((unsigned char)c) || c == '_' || c == '$'; }
+static int fe_ident_char(int c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '$';
+}
 
 static int fe_eat(Fe *f, const char *kw) {
     fe_ws(f);
-    size_t n = strlen(kw);
-    if (strncmp(f->p, kw, n) != 0) return 0;
-    if (fe_ident_char(kw[0]) && fe_ident_char(f->p[n])) return 0;
-    f->p += n;
+    const char *p = f->p;
+    if (p[0] != kw[0]) return 0;
+    size_t n = 1;
+    while (kw[n]) {
+        if (p[n] != kw[n]) return 0;
+        n++;
+    }
+    if (fe_ident_char((unsigned char)kw[0]) && fe_ident_char((unsigned char)p[n])) return 0;
+    f->p = p + n;
     return 1;
 }
 
@@ -405,16 +458,82 @@ static int fe_ident(Fe *f, char *buf, size_t cap) {
     return 1;
 }
 /* C typedefs, objects and enum constants share the ordinary namespace. */
+static unsigned fe_str_hash(const char *s) {
+    unsigned h = 2166136261u;
+    while (*s) { h ^= (unsigned char)*s++; h *= 16777619u; }
+    return h;
+}
+
 static int fe_ordinary(Fe *f, const char *name, int wanted) {
     int best = 0, kind = -1, id = -1;
     char c0 = name[0];
-    for (int family = 0; family < 3; family++) {
-        int count = family == 0 ? f->symbols.nlocs : family == 1 ? f->symbols.ntds : f->symbols.nenums;
-        for (int i = count - 1; i >= 0; i--) {
-            int order = family == 0 ? f->symbols.locals[i].order : family == 1 ? f->symbols.typedefs[i].order : f->symbols.enums[i].order;
-            if (order <= best) break;
-            const char *s = family == 0 ? f->symbols.locals[i].name : family == 1 ? f->symbols.typedefs[i].name : f->symbols.enums[i].name;
-            if (s[0] == c0 && strcmp(s, name) == 0) { best = order; kind = family; id = i; break; }
+    for (int i = f->symbols.nlocs - 1; i >= 0; i--) {
+        int order = f->symbols.locals[i].order;
+        if (order <= best) break;
+        const char *s = f->symbols.locals[i].name;
+        if (s[0] == c0 && strcmp(s, name) == 0) { best = order; kind = 0; id = i; break; }
+    }
+    unsigned h = fe_str_hash(name);
+    if (f->symbols.td_ht_n != f->symbols.ntds) {
+        if (f->symbols.td_ht_n < 0 || f->symbols.td_ht_n > f->symbols.ntds || (unsigned)f->symbols.ntds * 2u >= f->symbols.td_ht_cap) {
+            unsigned ncap = f->symbols.td_ht_cap ? f->symbols.td_ht_cap : 256u;
+            while ((unsigned)f->symbols.ntds * 2u >= ncap) ncap *= 2u;
+            int *nht = calloc(ncap, sizeof(int));
+            if (!nht) { f->err = 1; return -1; }
+            for (int i = 0; i < f->symbols.ntds; i++) {
+                unsigned sl = fe_str_hash(f->symbols.typedefs[i].name) & (ncap - 1u);
+                while (nht[sl]) sl = (sl + 1u) & (ncap - 1u);
+                nht[sl] = i + 1;
+            }
+            free(f->symbols.td_ht); f->symbols.td_ht = nht; f->symbols.td_ht_cap = ncap; f->symbols.td_ht_n = f->symbols.ntds;
+        } else {
+            for (int i = f->symbols.td_ht_n; i < f->symbols.ntds; i++) {
+                unsigned sl = fe_str_hash(f->symbols.typedefs[i].name) & (f->symbols.td_ht_cap - 1u);
+                while (f->symbols.td_ht[sl]) sl = (sl + 1u) & (f->symbols.td_ht_cap - 1u);
+                f->symbols.td_ht[sl] = i + 1;
+            }
+            f->symbols.td_ht_n = f->symbols.ntds;
+        }
+    }
+    if (f->symbols.td_ht_cap) {
+        unsigned sl = h & (f->symbols.td_ht_cap - 1u);
+        while (f->symbols.td_ht[sl]) {
+            int i = f->symbols.td_ht[sl] - 1;
+            if (i < f->symbols.ntds && f->symbols.typedefs[i].order > best && strcmp(f->symbols.typedefs[i].name, name) == 0) {
+                best = f->symbols.typedefs[i].order; kind = 1; id = i;
+            }
+            sl = (sl + 1u) & (f->symbols.td_ht_cap - 1u);
+        }
+    }
+    if (f->symbols.enum_ht_n != f->symbols.nenums) {
+        if (f->symbols.enum_ht_n < 0 || f->symbols.enum_ht_n > f->symbols.nenums || (unsigned)f->symbols.nenums * 2u >= f->symbols.enum_ht_cap) {
+            unsigned ncap = f->symbols.enum_ht_cap ? f->symbols.enum_ht_cap : 256u;
+            while ((unsigned)f->symbols.nenums * 2u >= ncap) ncap *= 2u;
+            int *nht = calloc(ncap, sizeof(int));
+            if (!nht) { f->err = 1; return -1; }
+            for (int i = 0; i < f->symbols.nenums; i++) {
+                unsigned sl = fe_str_hash(f->symbols.enums[i].name) & (ncap - 1u);
+                while (nht[sl]) sl = (sl + 1u) & (ncap - 1u);
+                nht[sl] = i + 1;
+            }
+            free(f->symbols.enum_ht); f->symbols.enum_ht = nht; f->symbols.enum_ht_cap = ncap; f->symbols.enum_ht_n = f->symbols.nenums;
+        } else {
+            for (int i = f->symbols.enum_ht_n; i < f->symbols.nenums; i++) {
+                unsigned sl = fe_str_hash(f->symbols.enums[i].name) & (f->symbols.enum_ht_cap - 1u);
+                while (f->symbols.enum_ht[sl]) sl = (sl + 1u) & (f->symbols.enum_ht_cap - 1u);
+                f->symbols.enum_ht[sl] = i + 1;
+            }
+            f->symbols.enum_ht_n = f->symbols.nenums;
+        }
+    }
+    if (f->symbols.enum_ht_cap) {
+        unsigned sl = h & (f->symbols.enum_ht_cap - 1u);
+        while (f->symbols.enum_ht[sl]) {
+            int i = f->symbols.enum_ht[sl] - 1;
+            if (i < f->symbols.nenums && f->symbols.enums[i].order > best && strcmp(f->symbols.enums[i].name, name) == 0) {
+                best = f->symbols.enums[i].order; kind = 2; id = i;
+            }
+            sl = (sl + 1u) & (f->symbols.enum_ht_cap - 1u);
         }
     }
     return kind == wanted ? id : -1;
@@ -606,12 +725,17 @@ static int fe_is_literal(const char *p, int quote) {
 
 static int fe_plain_char(Fe *f) {
     const struct TapeRuntime *rt = f->runtime;
-    return FT_CHAR | (builtin_unsigned_char(0, rt && rt->arm64) ? FT_UNSIGNED : 0);
+    return FT_CHAR | (builtin_unsigned_char(f->darwin, rt && rt->arm64) ? FT_UNSIGNED : 0);
 }
 
 static int fe_wchar_type(Fe *f) {
     const struct TapeRuntime *rt = f->runtime;
-    return FT_INT | (rt && rt->arm64 ? FT_UNSIGNED : 0);
+    return FT_INT | (rt && rt->arm64 && !f->darwin ? FT_UNSIGNED : 0);
+}
+
+static int fe_long_double(Fe *f) {
+    const struct TapeRuntime *rt = f->runtime;
+    return f->darwin && rt->arm64 ? FT_DOUBLE : FT_LDOUBLE;
 }
 
 static int fe_parse_str_lit(Fe *f, char *out, int cap, int width) {
@@ -936,8 +1060,8 @@ static int fe_pointer_prefix(Fe *f, int type) {
     return type;
 }
 
-static int fe_named_integer(const char *name) {
-    int scalar = builtin_abi_scalar(name, 0);
+static int fe_named_integer(Fe *f, const char *name) {
+    int scalar = builtin_abi_scalar(name, f->darwin);
     if (!scalar) return 0;
     if (!strcmp(name, "FILE")) return FT_FILE;
     int width = scalar & 15;
@@ -988,7 +1112,7 @@ static int fe_eat_type_attrs(Fe *f, struct FeAttrs *attrs, int context) {
             char tn[FE_NAME_CAP];
             int ti;
             if (fe_ident(f, tn, sizeof(tn))) {
-                type = fe_named_integer(tn);
+                type = fe_named_integer(f, tn);
                 if (type && !strcmp(tn, "wchar_t")) type = fe_wchar_type(f);
                 ti = type ? -1 : fe_ordinary(f, tn, 1);
                 if (ti >= 0) {
@@ -1009,7 +1133,7 @@ static int fe_eat_type_attrs(Fe *f, struct FeAttrs *attrs, int context) {
         if (rank == FT_CHAR && (explicit_sign || uns)) rank = FT_SCHAR;
         type = rank == FT_CHAR ? fe_plain_char(f) : rank | (uns ? FT_UNSIGNED : 0);
     }
-    if (seen_long && type == FT_DOUBLE) type = FT_LDOUBLE;
+    if (seen_long && type == FT_DOUBLE) type = fe_long_double(f);
     f->call.types.align = align;
     return fe_type_qualify(f, type, qual);
 }
@@ -1035,12 +1159,38 @@ static int fe_simple_type(Fe *f, int *cb) {
 }
 
 static int fe_find_fn(Fe *f, const char *name) {
+    if (f->symbols.fn_ht_n != f->symbols.nfuncs) {
+        if (f->symbols.fn_ht_n < 0 || f->symbols.fn_ht_n > f->symbols.nfuncs || (unsigned)f->symbols.nfuncs * 2u >= f->symbols.fn_ht_cap) {
+            unsigned ncap = f->symbols.fn_ht_cap ? f->symbols.fn_ht_cap : 512u;
+            while ((unsigned)f->symbols.nfuncs * 2u >= ncap) ncap *= 2u;
+            int *nht = calloc(ncap, sizeof(int));
+            if (!nht) { f->err = 1; return -1; }
+            for (int i = 0; i < f->symbols.nfuncs; i++) {
+                unsigned sl = fe_str_hash(f->symbols.functions[i].name) & (ncap - 1u);
+                while (nht[sl]) sl = (sl + 1u) & (ncap - 1u);
+                nht[sl] = i + 1;
+            }
+            free(f->symbols.fn_ht); f->symbols.fn_ht = nht; f->symbols.fn_ht_cap = ncap; f->symbols.fn_ht_n = f->symbols.nfuncs;
+        } else {
+            for (int i = f->symbols.fn_ht_n; i < f->symbols.nfuncs; i++) {
+                unsigned sl = fe_str_hash(f->symbols.functions[i].name) & (f->symbols.fn_ht_cap - 1u);
+                while (f->symbols.fn_ht[sl]) sl = (sl + 1u) & (f->symbols.fn_ht_cap - 1u);
+                f->symbols.fn_ht[sl] = i + 1;
+            }
+            f->symbols.fn_ht_n = f->symbols.nfuncs;
+        }
+    }
+    if (!f->symbols.fn_ht_cap) return -1;
+    unsigned sl = fe_str_hash(name) & (f->symbols.fn_ht_cap - 1u);
     int external = -1;
-    for (int i = 0; i < f->symbols.nfuncs; i++) {
+    while (f->symbols.fn_ht[sl]) {
+        int i = f->symbols.fn_ht[sl] - 1;
         struct FeFunction *fn = &f->symbols.functions[i];
-        if (fn->definition < 0 || (fn->unit && fn->unit != f->unit) || strcmp(fn->name, name)) continue;
-        if (fn->unit) return i;
-        external = i;
+        if (fn->definition >= 0 && (!fn->unit || fn->unit == f->unit) && strcmp(fn->name, name) == 0) {
+            if (fn->unit) return i;
+            if (i > external) external = i;
+        }
+        sl = (sl + 1u) & (f->symbols.fn_ht_cap - 1u);
     }
     return external;
 }
@@ -1562,7 +1712,7 @@ static int fe_number_type(Fe *f, uint64_t *integer) {
             while (isdigit((unsigned char)*end)) end++;
         }
         if (*end == 'f' || *end == 'F') { type = FT_FLOAT; end++; }
-        else if (*end == 'l' || *end == 'L') { type = FT_LDOUBLE; end++; }
+        else if (*end == 'l' || *end == 'L') { type = fe_long_double(f); end++; }
     } else type = fe_integer_suffix(f->p, &end, value);
     if (!type || end == f->p || isalnum((unsigned char)*end) || *end == '_') return 0;
     f->p = end;
@@ -1658,6 +1808,8 @@ static int fe_named_group(Fe *f, const char *open, char *name) {
 }
 
 static int fe_builtin_type(Fe *f, const char *name);
+static int fe_darwin_result(const char *name);
+static void fe_darwin_refuse(Fe *f, const char *name);
 static int fe_uneval_atom(Fe *f, int *align, int *bits, int *sig) {
     int ty = 0, prototype = 0;
     char name[FE_NAME_CAP];
@@ -1702,6 +1854,8 @@ named_atom: ;
             ty = fe_type_array(f, fe_plain_char(f) | FT_CONST, (int)strlen(f->cur_name) + 1);
         } else if (!strcmp(name, "environ")) {
             ty = fe_type_pointer(f, FT_PTR + fe_plain_char(f));
+        } else if (f->darwin && !strcmp(name, "errno")) {
+            ty = FT_INT;
         } else if (fe_find_enum(f, name, &value) || fe_abi_const(f, name, &value) ||
                    !strcmp(name, "NULL")) ty = FT_INT;
         else {
@@ -2023,15 +2177,73 @@ static void fe_emit_stdio_float(FILE *out) {
     fputs(tape_stdio_text(1), out);
 }
 
-/* Linux stdout is fully buffered except on a terminal. Formatting uses the
- * same buffer as fwrite; stderr and raw POSIX writes do not pass through it. */
-static void fe_emit_stdout(FILE *out) {
-    fputs(tape_stdio_text(2), out);
+/* The shared archive contains both Tape and C fragments. Select checked
+ * target-specific spans in order; never edit the shared, compressed input.
+ * Tape streams straight to the output; C needs a contiguous parser input. */
+struct FeRuntimeSpan { const char *from, *to; };
+
+static void fe_darwin_part(Fe *f, int part, const struct FeRuntimeSpan *spans, int n) {
+    const char *src = tape_stdio_text(part);
+    char *dst = 0;
+    if (part == 14) {
+        size_t size = strlen(src) + 1;
+        for (int i = 0; i < n; i++) size += strlen(spans[i].to);
+        dst = malloc(size);
+        if (!dst) { f->err = 1; return; }
+        f->file_runtime = dst;
+    }
+    for (int i = 0; i < n; i++) {
+        const char *match = strstr(src, spans[i].from);
+        if (!match) {
+            fprintf(stderr, "cx: Darwin Tape: incompatible runtime fragment %d\n", part);
+            f->err = 1;
+            return;
+        }
+        size_t prefix = (size_t)(match - src);
+        if (dst) {
+            memcpy(dst, src, prefix);
+            dst += prefix;
+            size_t len = strlen(spans[i].to);
+            memcpy(dst, spans[i].to, len);
+            dst += len;
+        } else {
+            tf_buf_write(src, prefix);
+            fputs(spans[i].to, f->out);
+        }
+        src = match + strlen(spans[i].from);
+    }
+    if (dst) {
+        strcpy(dst, src);
+        f->p = f->file_runtime;
+    } else fputs(src, f->out);
 }
 
-static void fe_emit_stdio_helpers(FILE *out) {
+/* Keep the Tape FILE layout and buffering. Darwin's errno is a four-byte
+ * lvalue owned by libSystem, not the eight-byte Linux scratch cell. */
+static void fe_emit_stdout(Fe *f) {
+    static const struct FeRuntimeSpan spans[] = {
+        {".lea r6 __cx_errno\nstore64 r6 0 r3\n",
+         ".lea r6 __cx_errno\nload64 r6 r6 0\n.st r6 0 r3 4\n"},
+        {"imm r1 21505\nimm r2 32\nadd64 r2 r7 r2\nimm r6 124554051600\n"
+         "call __tape_linux_call\nimm r1 0\neq r1 r0 r1\n",
+         ".lea r6 __cx_errno\nload64 r6 r6 0\n.ld r1 r6 0 4\nstore64 r7 24 r1\n"
+         "call .d.isatty\n.lea r6 __cx_errno\nload64 r6 r6 0\nload64 r1 r7 24\n.st r6 0 r1 4\n"
+         "imm r1 1\nand64 r1 r0 r1\n"}
+    };
+    if (f->darwin) fe_darwin_part(f, 2, spans, sizeof spans / sizeof spans[0]);
+    else fputs(tape_stdio_text(2), f->out);
+}
+
+static void fe_emit_stdio_helpers(Fe *f) {
+    FILE *out = f->out;
+    static const struct FeRuntimeSpan spans[] = {
+        {".lea r3 __cx_errno\n", ".lea r3 __cx_errno\nload64 r3 r3 0\n"},
+        {".lea r3 __cx_errno\nimm r4 75\nstore64 r3 0 r4\n",
+         ".lea r3 __cx_errno\nload64 r3 r3 0\nimm r4 84\n.st r3 0 r4 4\n"}
+    };
     /* Sink: stream handle (zero for a string), cursor, remaining data bytes, count or -1. */
-    fputs(tape_stdio_text(3), out);
+    if (f->darwin) fe_darwin_part(f, 3, spans, sizeof spans / sizeof spans[0]);
+    else fputs(tape_stdio_text(3), out);
     fprintf(out, "imm r6 %d\nadd64 r7 r7 r6\ncall __tape_stdout_append\n"
                  "imm r6 %d\nsub64 r7 r7 r6\nimm r3 -1\nne r3 r0 r3\n"
                  "jumpz r3 __tem_error\n.lea r6 __tape_sink\nret\n", FE_FRAME_SZ, FE_FRAME_SZ);
@@ -2075,8 +2287,16 @@ static void fe_emit_vformat(FILE *out, int fprintf_addr) {
 
 /* C-locale token helpers. The number parser accepts a bounded field and
  * returns the value, end pointer, and status (no digits, success, range). */
-static void fe_emit_stdio_scan(FILE *out) {
-    fputs(tape_stdio_text(9), out);
+static void fe_emit_stdio_scan(Fe *f) {
+    FILE *out = f->out;
+    static const struct FeRuntimeSpan spans[] = {
+        {".lea r6 __cx_errno\nimm r0 22\nstore64 r6 0 r0\n",
+         ".lea r6 __cx_errno\nload64 r6 r6 0\nimm r0 22\n.st r6 0 r0 4\n"},
+        {".lea r6 __cx_errno\nimm r2 34\nstore64 r6 0 r2\n",
+         ".lea r6 __cx_errno\nload64 r6 r6 0\nimm r2 34\n.st r6 0 r2 4\n"}
+    };
+    if (f->darwin) fe_darwin_part(f, 9, spans, sizeof spans / sizeof spans[0]);
+    else fputs(tape_stdio_text(9), out);
     /* Current cursor, origin, assignment count, and field destination. */
     fputs(tape_stdio_text(10), out);
 }
@@ -2362,6 +2582,15 @@ static void fe_wide_convert(Fe *f, int from, int to, int uns) {
 
 static void fe_wide_literal(Fe *f, const char *end) {
     unsigned long long bits[2];
+    if (fe_long_double(f) == FT_DOUBLE) {
+        if (fp_radix_float(f->p) == 1) {
+            if (fp_hex_literal_bits_ld64(&f->p, bits) != 3) { f->err = 1; return; }
+        } else bits[0] = fp_decimal_literal_bits(f->p, &f->p);
+        f->p = end;
+        fprintf(f->out, "imm r0 %lld\n", (long long)bits[0]);
+        fe_value_type(f, FE_F64, 0, 0);
+        return;
+    }
     fp_wide_literal_words(f->p, fe_wide_mode(f), bits);
     f->p = end;
     int off = fe_wide_slot(f);
@@ -2525,6 +2754,7 @@ static void fe_format(Fe *f, int mode, int checked) {
         } else if (fmt[i] == 'L') mod = fmt[i++];
         if (i >= flen || !fmt[i] || ai >= nargs) { f->err = 1; break; }
         char spec = fmt[i++];
+        if (mod == 'L' && fe_long_double(f) == FT_DOUBLE && strchr("fFeEgG", spec)) mod = 0;
         if (wide[ai] != (mod == 'L')) { f->err = 1; break; }
         tf_ld64(f->out, arg_slots[ai++]);
         if (strchr("diuxXo", spec) && mod != 'L') {
@@ -2706,8 +2936,21 @@ static int fe_stdio_builtin(Fe *f, const char *name) {
         int message = name[0] == 's';
         fe_assign_value(f);
         if (!fe_eat(f, ")")) f->err = 1;
-        fe_stdio_call(f, message ? "strerror" : "__tape_perror");
-        f->has_stdio = f->call.stdio_perror = 1;
+        if (f->darwin && message) fputs("call .d.strerror\n", f->out);
+        else if (f->darwin) {
+            int arg = fe_spill_arg(f);
+            f->has_stdio = 1;
+            fputs(".lea r1 __cx_errno\nload64 r1 r1 0\n.ld r0 r1 0 4\n", f->out);
+            int saved = fe_spill_arg(f);
+            tf_ld64(f->out, arg);
+            fputs("call .d.perror\n.lea r1 __cx_errno\nload64 r1 r1 0\n", f->out);
+            tf_ld64(f->out, saved);
+            fputs(".st r1 0 r0 4\n", f->out);
+            f->next_off = arg;
+        } else {
+            fe_stdio_call(f, message ? "strerror" : "__tape_perror");
+            f->has_stdio = f->call.stdio_perror = 1;
+        }
         fe_tag(f, message ? FT_PTR + fe_plain_char(f) : FT_VOID);
         return 2;
     }
@@ -2743,7 +2986,7 @@ static int fe_stdio_builtin(Fe *f, const char *name) {
             fprintf(f->out, "mov r1 r0\nload64 r0 r7 %d\n", arg);
             fe_stdio_call(f, "__tape_stdout_append");
             f->next_off = arg;
-        } else if (raw_exit) fputs("call __tape_exit\n", f->out);
+        } else if (raw_exit) fputs(f->darwin ? "call .d._exit\n" : "call __tape_exit\n", f->out);
         else {
             f->call.has_exit = 1;
             fe_stdio_call(f, "__c_finish");
@@ -2924,6 +3167,12 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member) {
         return;
     }
     if (!fe_check_arity(f, name, cb, nargs)) return;
+    if (f->darwin && name && sig_id && f->callbacks.cb[sig_id].variadic &&
+        ((!strcmp(name, "openat") && nargs > 4) ||
+         ((!strcmp(name, "open") || !strcmp(name, "ioctl") || !strcmp(name, "fcntl")) && nargs > 3))) {
+        fe_darwin_refuse(f, name);
+        return;
+    }
     if (sig_id) sig = &f->callbacks.cb[sig_id];
     if (nargs >= 1) tf_ld64(f->out, arg_off[0]);
     if (nargs >= 2) fprintf(f->out, "load64 r1 r7 %d\n", arg_off[1]);
@@ -2940,6 +3189,10 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member) {
     } else if (stride) fe_need(f, stride + nargs * 8);
     for (int a = 2; a < nargs; a++)
         fprintf(f->out, "load64 r2 r7 %d\nstore64 r7 %d r2\n", arg_off[a], stride + a * 8);
+    if (f->darwin && sig->variadic && nargs < 4) {
+        /* The optional open/openat/fcntl/ioctl argument may be absent. */
+        fprintf(f->out, "imm r2 0\nstore64 r7 %d r2\n", stride + nargs * 8);
+    }
     if (ret >= 0) fprintf(f->out, "imm r6 %d\nadd64 r4 r7 r6\n", result);
     if (stride) fprintf(f->out, "imm r6 %d\nadd64 r7 r7 r6\n", stride);
     if (name) {
@@ -3447,6 +3700,10 @@ static int fe_builtin_type(Fe *f, const char *name) {
     if (result == 'h') return FT_SHORT | FT_UNSIGNED;
     if (result == 'u') return FT_UINT;
     if (result == 'v') return FT_VOID;
+    if (f->darwin) {
+        int type = fe_darwin_result(name);
+        if (type) return type;
+    }
     return 0;
 }
 
@@ -3661,6 +3918,151 @@ static const struct FePosixCall fe_posix_calls[] = {
     {"cx_path_join", FPX_PATH_JOIN, FT_INT}
 };
 
+/* Only integer/pointer calls cross this bridge. A declared symbol binds
+ * after the user unit, so a user definition still wins. The same allowlist
+ * serves direct builtins, callbacks and the shared C runtime fragments. */
+enum { FD_ALIAS = 1, FD_ERRNO, FD_EXT, FD_INO, FD_MODE, FD_MODEAT, FD_ENV };
+struct FeDarwinCall {
+    const char *name;
+    unsigned char min, max;
+    short result;
+    unsigned char action;
+};
+
+static const struct FeDarwinCall fe_darwin_calls[] = {
+    {"open",2,3,FT_INT,0}, {"openat",3,4,FT_INT,0}, {"fcntl",2,3,FT_INT,0}, {"ioctl",2,3,FT_INT,0},
+    {"read",3,3,FT_LONG,0}, {"write",3,3,FT_LONG,0}, {"close",1,1,FT_INT,0}, {"lseek",3,3,FT_LONG,0},
+    {"dup",1,1,FT_INT,0}, {"dup2",2,2,FT_INT,0}, {"isatty",1,1,FT_INT,0}, {"poll",3,3,FT_INT,0},
+    {"pipe",1,1,FT_INT,0}, {"fsync",1,1,FT_INT,0}, {"ftruncate",2,2,FT_INT,0},
+    {"mkdir",2,2,FT_INT,FD_MODE}, {"mkdirat",3,3,FT_INT,FD_MODEAT}, {"rmdir",1,1,FT_INT,0}, {"mkfifo",2,2,FT_INT,FD_MODE},
+    {"unlink",1,1,FT_INT,0}, {"unlinkat",3,3,FT_INT,0}, {"remove",1,1,FT_INT,0}, {"chdir",1,1,FT_INT,0},
+    {"chmod",2,2,FT_INT,FD_MODE}, {"access",2,2,FT_INT,0}, {"rename",2,2,FT_INT,0}, {"__rename",2,2,FT_INT,FD_ALIAS},
+    {"renameat",4,4,FT_INT,0}, {"readlink",3,3,FT_LONG,0}, {"symlink",2,2,FT_INT,0},
+    {"stat",2,2,FT_INT,FD_INO}, {"lstat",2,2,FT_INT,FD_INO}, {"fstat",2,2,FT_INT,FD_INO}, {"fstatat",4,4,FT_INT,FD_INO},
+    {"statfs",2,2,FT_INT,FD_INO}, {"opendir",1,1,FT_VOID_PTR,FD_INO}, {"readdir",1,1,FT_VOID_PTR,FD_INO},
+    {"closedir",1,1,FT_INT,0}, {"getcwd",2,2,FT_PTR + FT_CHAR,0}, {"realpath",2,2,FT_PTR + FT_CHAR,FD_EXT},
+    {"mkdtemp",1,1,FT_PTR + FT_CHAR,0}, {"mkstemp",1,1,FT_INT,0},
+    {"malloc",1,1,FT_VOID_PTR,0}, {"calloc",2,2,FT_VOID_PTR,0}, {"realloc",2,2,FT_VOID_PTR,0},
+    {"free",1,1,FT_VOID,0}, {"strdup",1,1,FT_PTR + FT_CHAR,0},
+    {"getenv",1,1,FT_PTR + FT_CHAR,0}, {"setenv",3,3,FT_INT,FD_ENV}, {"unsetenv",1,1,FT_INT,FD_ENV},
+    {"fork",0,0,FT_INT,0}, {"waitpid",3,3,FT_INT,0}, {"kill",2,2,FT_INT,0}, {"setpgid",2,2,FT_INT,0},
+    {"execve",3,3,FT_INT,0}, {"execv",2,2,FT_INT,0}, {"execvp",2,2,FT_INT,0}, {"abort",0,0,FT_VOID,0},
+    {"getpid",0,0,FT_INT,0}, {"getppid",0,0,FT_INT,0}, {"getuid",0,0,FT_UINT,0},
+    {"geteuid",0,0,FT_UINT,0}, {"getgid",0,0,FT_UINT,0}, {"getegid",0,0,FT_UINT,0},
+    {"time",1,1,FT_LONG,0}, {"clock",0,0,FT_ULONG,0}, {"system",1,1,FT_INT,0},
+    {"clock_gettime",2,2,FT_INT,0}, {"nanosleep",2,2,FT_INT,0}, {"usleep",1,1,FT_INT,0},
+    {"sleep",1,1,FT_UINT,0}, {"gettimeofday",2,2,FT_INT,0}, {"utimes",2,2,FT_INT,0},
+    {"socket",3,3,FT_INT,0}, {"bind",3,3,FT_INT,0}, {"connect",3,3,FT_INT,0},
+    {"listen",2,2,FT_INT,0}, {"accept",3,3,FT_INT,0}, {"shutdown",2,2,FT_INT,0},
+    {"send",4,4,FT_LONG,0}, {"recv",4,4,FT_LONG,0}, {"getsockname",3,3,FT_INT,0},
+    {"setsockopt",5,5,FT_INT,0}, {"getsockopt",5,5,FT_INT,0},
+    {"mmap",6,6,FT_VOID_PTR,0}, {"munmap",2,2,FT_INT,0}, {"mprotect",3,3,FT_INT,0},
+    {"__mmap",6,6,FT_LONG,FD_ALIAS}, {"__munmap",2,2,FT_INT,FD_ALIAS}, {"__mprotect",3,3,FT_INT,FD_ALIAS},
+    {"__error",0,0,FT_PTR + FT_INT,0}, {"__cx_errno_ptr",0,0,FT_PTR + FT_INT,FD_ERRNO}
+};
+
+static const struct FeDarwinCall *fe_darwin_find(const char *name) {
+    for (unsigned i = 0; i < sizeof fe_darwin_calls / sizeof fe_darwin_calls[0]; i++)
+        if (!strcmp(name, fe_darwin_calls[i].name)) return &fe_darwin_calls[i];
+    return 0;
+}
+
+static int fe_darwin_result(const char *name) {
+    const struct FeDarwinCall *p = fe_darwin_find(name);
+    return p ? p->result : 0;
+}
+
+static void fe_darwin_refuse(Fe *f, const char *name) {
+    const struct TapeRuntime *rt = f->runtime;
+    fprintf(stderr, "cx: CXM-tape-unsupported target=osx/%s symbol=%s (unsupported Darwin operation or ABI)\n",
+            rt->arm64 ? "arm64" : "x86_64", name);
+    f->err = 1;
+}
+
+static void fe_darwin_invoke(Fe *f, const struct FeDarwinCall *p) {
+    const struct TapeRuntime *rt = f->runtime;
+    const char *name = p->name, *suffix = "";
+    int action = p->action;
+    if (action == FD_ALIAS) name += 2;
+    else if (action == FD_ERRNO) name = "__error";
+    else if (action == FD_EXT) suffix = "$DARWIN_EXTSN";
+    else if (action == FD_INO && !rt->arm64) suffix = "$INODE64";
+    else if (action == FD_MODE || action == FD_MODEAT) {
+        int reg = action == FD_MODE ? 1 : 2;
+        fprintf(f->out, "imm r6 65535\nand64 r%d r%d r6\n", reg, reg);
+    }
+    fprintf(f->out, "call .d.%s%s\n", name, suffix);
+    if (p->result == FT_INT || p->result == FT_UINT) fe_trunc_r0(f, 4, p->result == FT_UINT);
+    if (action == FD_ENV) {
+        /* libSystem can replace the environment vector on a successful edit. */
+        int ok = f->lbl_id++, done = f->lbl_id++;
+        f->call.environ_used = 1;
+        fprintf(f->out, "jumpz r0 L%d\njump L%d\nL%d:\ncall .d._NSGetEnviron\n"
+                        "load64 r0 r0 0\n.lea r1 environ\nstore64 r1 0 r0\nimm r0 0\nL%d:\n",
+                ok, done, ok, done);
+    }
+}
+
+static void fe_darwin_direct(Fe *f, const struct FeDarwinCall *p) {
+    int first = f->next_off, n = 0, offsets[6];
+    if (!fe_eat(f, ")")) {
+        do {
+            if (n >= p->max) { fe_darwin_refuse(f, p->name); return; }
+            fe_assign_value(f);
+            if (f->err) return;
+            if (f->last_dbl || f->last_type == FT_VOID || f->callbacks.last_cb) {
+                fe_darwin_refuse(f, p->name);
+                return;
+            }
+            offsets[n++] = fe_spill_arg(f);
+        } while (fe_eat(f, ","));
+        if (!fe_eat(f, ")")) f->err = 1;
+    }
+    f->next_off = first;
+    if (n < p->min || f->err) { fe_darwin_refuse(f, p->name); return; }
+    for (int k = 0; k < n; k++) fprintf(f->out, "load64 r%d r7 %d\n", k, offsets[k]);
+    if (n < p->max) fprintf(f->out, "imm r%d 0\n", n);
+    fe_darwin_invoke(f, p);
+    fe_tag(f, p->result);
+}
+
+static void fe_darwin_bind(Fe *f) {
+    for (int i = 0; i < f->symbols.nfuncs; i++) {
+        struct FeFunction *fn = &f->symbols.functions[i];
+        if (!fn->referenced || fn->definition || fn->unit) continue;
+        const struct FeDarwinCall *p = fe_darwin_find(fn->name);
+        if (!p) {
+            unsigned group = 0;
+            for (unsigned j = 0; j < sizeof fe_posix_calls / sizeof fe_posix_calls[0]; j++)
+                if (!strcmp(fn->name, fe_posix_calls[j].name)) group = fe_posix_calls[j].runtime;
+            if (!group) { fe_darwin_refuse(f, fn->name); return; }
+            f->posix_pending |= group;
+            if (group == FPX_FGETS) f->posix_pending |= FPX_FILE;
+            f->has_stdio = 1;
+            continue;
+        }
+        const FeCallback *sig = &f->callbacks.cb[fn->cb];
+        int n = sig->nargs;
+        if (n < p->min || n > p->max || (sig->variadic && (n != p->min || n == p->max)) ||
+            sig->pdbl || sig->pflt || sig->ret_dbl || sig->ret_cb || fn->has_record ||
+            fe_type_sid(f, sig->ret_type) >= 0 ||
+            (sig->ret_type != p->result && !(fe_type_is_pointer(sig->ret_type) && fe_type_is_pointer(p->result)))) {
+            fe_darwin_refuse(f, fn->name);
+            return;
+        }
+        for (int k = 0; k < n; k++)
+            if (sig->params[2 * k + 1]) { fe_darwin_refuse(f, fn->name); return; }
+        fprintf(f->out, "%s:\n", fn->name);
+        for (int k = 2; k < p->max; k++) {
+            if (k < n || sig->variadic) fprintf(f->out, "load64 r%d r7 %d\n", k, k * 8);
+            else fprintf(f->out, "imm r%d 0\n", k);
+        }
+        fe_darwin_invoke(f, p);
+        fputs("ret\n", f->out);
+    }
+    f->time_decls = 0;
+}
+
 static void fe_linux_number(Fe *f, const struct FeLinuxCall *p) {
     uint64_t pair = ((uint64_t)p->arm << 32) | (unsigned)p->x64;
     fprintf(f->out, "imm r6 %lld\n", (long long)pair);
@@ -3702,8 +4104,12 @@ static void fe_linux_time_bind(Fe *f) {
 }
 
 static int fe_posix_builtin(Fe *f, const char *name) {
+    if (f->darwin) {
+        const struct FeDarwinCall *p = fe_darwin_find(name);
+        if (p) { fe_darwin_direct(f, p); return 1; }
+    }
     /* Linux syscall numbers carry no platform class prefix. */
-    if (!strcmp(name, "_UNISA_SC")) {
+    if (!f->darwin && !strcmp(name, "_UNISA_SC")) {
         fe_assign_value(f);
         if (!fe_eat(f, ")")) f->err = 1;
         return 1;
@@ -3718,6 +4124,16 @@ static int fe_posix_builtin(Fe *f, const char *name) {
         fe_call(f, name, -1, 0, 0);
         fe_tag(f, p->other_result ? p->other_result : fe_builtin_type(f, name));
         return 1;
+    }
+    if (f->darwin) {
+        if (!strcmp(name, "_UNISA_SC") || !strncmp(name, "__syscall", 9) ||
+            !strncmp(name, "__tape_linux_", 13) || !strcmp(name, "syscall")) {
+            fe_darwin_refuse(f, name);
+            return 1;
+        }
+        for (unsigned i = 0; i < sizeof fe_linux_calls / sizeof fe_linux_calls[0]; i++)
+            if (!strcmp(name, fe_linux_calls[i].name)) { fe_darwin_refuse(f, name); return 1; }
+        return 0;
     }
     for (unsigned i = 0; i < sizeof(fe_linux_calls) / sizeof(fe_linux_calls[0]); i++) {
         const struct FeLinuxCall *p = &fe_linux_calls[i];
@@ -3869,6 +4285,17 @@ static int fe_numeric_next(Fe *f, unsigned *done, char **owned) {
  * frontend after the user's translation unit. Each block is emitted once. */
 static int fe_emit_posix(Fe *f) {
     unsigned pending = f->posix_pending & ~f->posix_emitted;
+    if (f->darwin) {
+        /* System-owned buffers from getcwd/realpath share the same heap as
+         * malloc. Calendar and FILE fragments need no Linux heap or env code. */
+        pending &= ~(FPX_ALLOC | FPX_ENV);
+        if (pending & (FPX_POLL | FPX_CWD | FPX_DUP2 | FPX_TTY | FPX_TEMP | FPX_DIR |
+                       FPX_REALPATH | FPX_EXECVP | FPX_REMOVE | FPX_LINUX_TIME |
+                       FPX_LINUX_CLOCK | FPX_LINUX_SYSTEM)) {
+            fe_darwin_refuse(f, "Linux runtime");
+            return 0;
+        }
+    }
     if (!pending) return 0;
     unsigned group = pending & (0u - pending);
     f->posix_emitted |= group;
@@ -3878,7 +4305,17 @@ static int fe_emit_posix(Fe *f) {
     }
     if (group == FPX_ALLOC) f->p = tape_stdio_text(12);
     else if (group == FPX_ENV) f->p = tape_stdio_text(13);
-    else if (group == FPX_FILE) f->p = tape_stdio_text(14);
+    else if (group == FPX_FILE && f->darwin) {
+        static const struct FeRuntimeSpan flags[] = {
+            {":577;", ":(O_WRONLY|O_CREAT|O_TRUNC);"},
+            {"?1025:1089;", "?(O_WRONLY|O_APPEND):(O_WRONLY|O_CREAT|O_APPEND);"},
+            {"|=128;", "|=O_EXCL;"}, {"|=524288;", "|=O_CLOEXEC;"},
+            {"&1024)", "&O_APPEND)"}, {"&1024)", "&O_APPEND)"},
+            {"|1024)", "|O_APPEND)"}, {"errno=75;", "errno=EOVERFLOW;"}
+        };
+        fe_darwin_part(f, 14, flags, sizeof flags / sizeof flags[0]);
+        if (f->err) return 0;
+    } else if (group == FPX_FILE) f->p = tape_stdio_text(14);
     else if (group == FPX_POLL) f->p = tape_stdio_text(15);
     else if (group == FPX_CWD) f->p = tape_stdio_text(16);
     else if (group == FPX_DUP2) f->p = tape_stdio_text(17);
@@ -4091,7 +4528,7 @@ named_call: ;
     }
     if (!strcmp(name, "errno")) {
         f->has_stdio = 1;
-        fprintf(f->out, ".lea r0 __cx_errno\n");
+        fputs(f->darwin ? "call .d.__error\n" : ".lea r0 __cx_errno\n", f->out);
         fe_place(f, FT_INT, -1, -1, 0);
         return;
     }
@@ -4113,16 +4550,19 @@ named_call: ;
     }
     int fi = linked_fn ? f->symbols.locals[id].off : fe_find_fn(f, name);
     int private_fn = fi >= 0 && f->symbols.functions[fi].unit;
+    unsigned calendar = 0;
     if (fi >= 0 && !private_fn) {
         if (fi < f->time_decls) f->symbols.functions[fi].referenced = 1;
         if (!strcmp(name, "gmtime") || !strcmp(name, "localtime") ||
             !strcmp(name, "difftime") || !strcmp(name, "asctime") || !strcmp(name, "ctime"))
-            f->posix_pending |= FPX_TIME | FPX_TIME_HELPERS | FPX_ENV | FPX_ALLOC;
+            calendar = FPX_TIME | FPX_TIME_HELPERS | FPX_ENV | FPX_ALLOC;
         else if (!strcmp(name, "gmtime_r") || !strcmp(name, "localtime_r") ||
                  !strcmp(name, "mktime") || !strcmp(name, "timegm"))
-            f->posix_pending |= FPX_TIME | FPX_ENV | FPX_ALLOC;
-        else if (!strcmp(name, "strftime")) f->posix_pending |= FPX_TIME_FORMAT;
-        else if (!f->symbols.functions[fi].definition &&
+            calendar = FPX_TIME | FPX_ENV | FPX_ALLOC;
+        else if (!strcmp(name, "strftime")) calendar = FPX_TIME_FORMAT;
+        if (calendar) {
+            f->posix_pending |= calendar;
+        } else if (!f->darwin && !f->symbols.functions[fi].definition &&
                  (!strcmp(name, "opendir") || !strcmp(name, "readdir") || !strcmp(name, "closedir")))
             f->posix_pending |= FPX_DIR | FPX_ALLOC;
     }
@@ -4135,6 +4575,14 @@ named_call: ;
             if (stdio == 1) fe_value_type(f, f->last_dbl, f->last_uns, f->last_u32);
             fe_postfix_place(f);
             return;
+        }
+        if (f->darwin && f->audit_calls && fi >= 0 && !private_fn && !f->symbols.functions[fi].definition) {
+            if (fe_memory_builtin(f, name) || fe_numeric_builtin(f, name)) {
+                if (prototype) fe_count_call(f, name, prototype, args);
+                fe_postfix_place(f);
+                return;
+            }
+            if (!calendar) f->symbols.functions[fi].referenced = 1;
         }
         if (fi < 0) {
             if (fe_va_builtin(f, name) || fe_memory_builtin(f, name) ||
@@ -4164,7 +4612,8 @@ named_call: ;
                 fe_value_type(f, fp, 0, 0);
                 return;
             }
-            if (f->audit_calls && !builtin_abi_result(name) && fe_declare_fn(f, name, FE_FN_CALL) < 0) return;
+            if (f->audit_calls && (f->darwin || !builtin_abi_result(name)) &&
+                fe_declare_fn(f, name, FE_FN_CALL) < 0) return;
         }
         fe_call(f, name, fi, prototype, 0);
         fe_postfix_place(f);
@@ -4190,6 +4639,7 @@ named_call: ;
     /* Callback signatures can use the regular record result slot, but cannot
      * describe by-value record parameters. */
     if (fi >= 0 && !f->symbols.functions[fi].has_record) {
+        if (f->darwin && f->audit_calls && !private_fn && !calendar) f->symbols.functions[fi].referenced = 1;
         char label[32];
         fprintf(f->out, ".lea r0 %s\n", fe_fn_label(f, fi, label));
         fe_tag(f, fe_type_pointer(f, FT_VOID));
@@ -4276,6 +4726,37 @@ static void fe_emit_loc_load(Fe *f, int t, int off, int tmp_r) {
     else fprintf(f->out, "load64 r0 r7 %d\n", off);
 }
 
+static int fe_try_rhs_local(Fe *f, int min_prec) {
+    const char *save = f->p;
+    char id[FE_NAME_CAP];
+    if (!fe_ident(f, id, sizeof id)) { f->p = save; return 0; }
+    fe_ws(f);
+    char c = f->p[0];
+    if (c == '(' || c == '[' || c == '.' || (c == '-' && f->p[1] == '>') ||
+        (c == '+' && f->p[1] == '+') || (c == '-' && f->p[1] == '-')) {
+        f->p = save; return 0;
+    }
+    int nlen = 0, nprec = 0, nop = fe_binary_token(f, &nlen, &nprec);
+    if (nop && nprec >= min_prec) { f->p = save; return 0; }
+    int li = fe_find_loc(f, id);
+    if (li < 0) { f->p = save; return 0; }
+    struct FeLocal *lc = &f->symbols.locals[li];
+    if (lc->storage || lc->va || lc->cb ||
+        (lc->type != FT_INT && lc->type != FT_UINT && lc->type != FT_LONG && lc->type != FT_ULONG)) {
+        f->p = save; return 0;
+    }
+    fprintf(f->out, "mov r1 r0\n");
+    if (lc->type == FT_INT || lc->type == FT_UINT) {
+        fprintf(f->out, ".ld r0 r7 %d 4\n", lc->off);
+        if (lc->type == FT_INT) fprintf(f->out, "imm r2 32\nshl64 r0 r0 r2\nshr64 r0 r0 r2\n");
+    } else {
+        fprintf(f->out, "load64 r0 r7 %d\n", lc->off);
+    }
+    f->last_type = lc->type;
+    f->last_dbl = 0;
+    return 1;
+}
+
 static void fe_binary(Fe *f, int min_prec) {
     const char *start = f->p;
     if (min_prec > 3 || f->in_const_init || !fe_rotate(f)) {
@@ -4296,15 +4777,20 @@ static void fe_binary(Fe *f, int min_prec) {
             fe_truth(f, 0);
             fprintf(f->out, "jump L%d\nL%d:\nimm r0 %d\nL%d:\n", end, taken, op == FB_LOR, end);
         } else {
-            int lt = f->last_type, slot = fe_spill_arg(f);
-            fe_binary(f, prec + 1);
-            fe_rvalue(f);
-            if (f->err) return;
-            fprintf(f->out, "load64 r1 r7 %d\n", slot);
-            int wide = fe_type_fp(lt) == FE_FWIDE || f->last_dbl == FE_FWIDE;
-            if (!wide) f->next_off = slot;
-            fe_compute(f, op, lt);
-            if (wide && f->last_dbl != FE_FWIDE) f->next_off = slot;
+            int lt = f->last_type;
+            if (!fe_type_fp(lt) && !fe_type_is_pointer(lt) && fe_try_rhs_local(f, prec + 1)) {
+                fe_compute(f, op, lt);
+            } else {
+                int slot = fe_spill_arg(f);
+                fe_binary(f, prec + 1);
+                fe_rvalue(f);
+                if (f->err) return;
+                fprintf(f->out, "load64 r1 r7 %d\n", slot);
+                int wide = fe_type_fp(lt) == FE_FWIDE || f->last_dbl == FE_FWIDE;
+                if (!wide) f->next_off = slot;
+                fe_compute(f, op, lt);
+                if (wide && f->last_dbl != FE_FWIDE) f->next_off = slot;
+            }
         }
     }
 }
@@ -4581,7 +5067,8 @@ static void fe_restore_scope(Fe *f, const struct FeScope *s) {
     fe_arena_rewind(f, f->arena.vm, s->vm);
     f->arena.vm = s->vm;
     f->symbols.nlocs = s->locals; f->next_off = s->frame_off;
-    f->symbols.ntds = s->typedefs; f->symbols.nenums = s->enums;
+    if (f->symbols.ntds != s->typedefs) { f->symbols.ntds = s->typedefs; f->symbols.td_ht_n = -1; }
+    if (f->symbols.nenums != s->enums) { f->symbols.nenums = s->enums; f->symbols.enum_ht_n = -1; }
     f->symbols.nenum_tags = s->tags; f->symbols.nstructs = s->structs;
 }
 
@@ -5711,7 +6198,7 @@ static int fe_file_address(Fe *f, int i, int type, int cb) {
             s->reloc = fi + 2;
             return FT_VOID_PTR;
         }
-        if (fi >= 0 && fi < f->time_decls) {
+        if (fi >= 0 && (fi < f->time_decls || (f->darwin && f->audit_calls))) {
             if (cb && !fe_callback_compatible(f, cb, f->symbols.functions[fi].cb)) f->err = 1;
             f->symbols.functions[fi].referenced = 1;
         }
@@ -6074,9 +6561,10 @@ int tape_c_to_asm_with_runtime(const char *c_src, const char *tape_out_path, con
     Fe f;
     memset(&f, 0, sizeof(f));
     f.out = out; f.runtime = runtime;
-    f.p = builtin_abi_records(0);
+    f.darwin = runtime && runtime->darwin;
+    f.p = builtin_abi_records(f.darwin);
     while (!f.err && *f.p) if (!fe_struct_def(&f, 0)) f.err = 1;
-    f.p = builtin_abi_time_constants(0);
+    f.p = builtin_abi_time_constants(f.darwin);
     if (!fe_file_decl(&f)) f.err = 1;
     f.p = builtin_abi_time_decls();
     unsigned numeric_done = 0;
@@ -6112,9 +6600,13 @@ int tape_c_to_asm_with_runtime(const char *c_src, const char *tape_out_path, con
                     struct FeFunction *fn = &f.symbols.functions[i];
                     if (fn->definition >= 0) continue;
                     f.unit = fn->unit;
-                    if (fe_find_fn(&f, fn->name) < 0) f.err |= builtin_abi_undeclared(fn->name);
+                    if (fe_find_fn(&f, fn->name) < 0) {
+                        if (f.darwin) fe_darwin_refuse(&f, fn->name);
+                        else f.err |= builtin_abi_undeclared(fn->name);
+                    }
                 }
-                fe_linux_time_bind(&f);
+                if (f.darwin) fe_darwin_bind(&f);
+                else fe_linux_time_bind(&f);
                 if (f.err) break;
                 f.audit_calls = 0;
                 /* Runtime fragments reuse the function and signature slots. */
@@ -6286,7 +6778,18 @@ int tape_c_to_asm_with_runtime(const char *c_src, const char *tape_out_path, con
     f.symbols.nlocs = 0;
     f.next_off = 16;
     fprintf(out, "__c_init:\nstore64 r7 0 r0\nstore64 r7 8 r1\n");
-    if (runtime) {
+    if (f.darwin) {
+        /* pthread reports the high address, not the low stack boundary.
+         * Leave headroom for the diagnostic path and libSystem calls. */
+        fputs(".bss __stk_guard 8\ncall .d.pthread_self\nstore64 r7 16 r0\n"
+              "call .d.pthread_get_stackaddr_np\njumpz r0 __c_stack_fail\nstore64 r7 24 r0\n"
+              "load64 r0 r7 16\ncall .d.pthread_get_stacksize_np\nload64 r1 r7 24\n"
+              "imm r2 16384\nult64 r3 r2 r0\njumpz r3 __c_stack_fail\n"
+              "ule64 r3 r0 r1\njumpz r3 __c_stack_fail\nsub64 r1 r1 r0\nadd64 r1 r1 r2\n"
+              ".lea r3 __stk_guard\nstore64 r3 0 r1\n", out);
+        if (f.has_stdio)
+            fputs("call .d.__error\n.lea r1 __cx_errno\nstore64 r1 0 r0\nimm r1 0\n.st r0 0 r1 4\n", out);
+    } else if (runtime) {
         /* prlimit64(0, RLIMIT_STACK, NULL, &limits). Initial argv/envp can
          * occupy much more than a page. Locate AT_EXECFN above those strings
          * instead of counting from the already consumed entry SP. */
@@ -6304,9 +6807,11 @@ int tape_c_to_asm_with_runtime(const char *c_src, const char *tape_out_path, con
     if (f.call.environ_used) {
         int gid = fe_find_glob(&f, "environ");
         if (gid < 0 || !f.symbols.globals[gid].defined)
-            fputs(".bss environ 8\ncall __tape_linux_envp\n.lea r1 environ\nstore64 r1 0 r0\n", out);
+            fprintf(out, ".bss environ 8\ncall %s\n.lea r1 environ\nstore64 r1 0 r0\n",
+                    f.darwin ? "__tape_darwin_envp" : "__tape_linux_envp");
     }
     if (ctors) fputs("call __c_ctors\n", out);
+    if (f.darwin) fputs("call __tape_darwin_envp\nstore64 r7 16 r0\n", out);
     fprintf(out, "load64 r0 r7 0\nload64 r1 r7 8\n");
     if (f.has_stdio || dtors) {
         fputs("call main\n", out);
@@ -6355,11 +6860,11 @@ int tape_c_to_asm_with_runtime(const char *c_src, const char *tape_out_path, con
                 fprintf(out, "%02x", (unsigned char)s->bytes[k]);
             fprintf(out, "\n");
         }
-        fe_emit_stdio_helpers(out);
-        fe_emit_stdout(out);
+        fe_emit_stdio_helpers(&f);
+        fe_emit_stdout(&f);
         if (f.call.vformat || f.call.fprintf_addr) fe_emit_vformat(out, f.call.fprintf_addr);
         if (f.numeric_need & FE_WIDE_FORMAT) fprintf(out, ".bss __tape_wide_buffer %d\n", FE_WIDE_FMT_CAP);
-        if (f.call.stdio_scan) fe_emit_stdio_scan(out);
+        if (f.call.stdio_scan) fe_emit_stdio_scan(&f);
         if (f.call.stdio_perror &&
             fe_emit_stdio_perror(out, runtime ? runtime->perror_source() : 0) < 0) f.err = 1;
     }
@@ -6376,14 +6881,18 @@ int tape_c_to_asm_with_runtime(const char *c_src, const char *tape_out_path, con
     }
     free(f.symbols.structs);
     free(f.symbols.typedefs);
+    free(f.symbols.td_ht);
     free(f.symbols.enums);
+    free(f.symbols.enum_ht);
     free(f.symbols.enum_tags);
     free(f.symbols.functions);
+    free(f.symbols.fn_ht);
     free(f.callbacks.cb);
     fprintf(out, ".end\n");
     tf_buf_flush(); g_tf_fp = 0;
     fclose(out);
     if (f.err) fprintf(stderr, "cx: Tape parser stopped near %.48s\n", f.p);
+    free(f.file_runtime);
     for (int i = 0; i < numeric_count; i++) free(numeric_source[i]);
     return f.err ? -1 : 0;
 }
