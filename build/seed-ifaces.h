@@ -163,9 +163,9 @@ const char *fe_grouped_call(const char *p, char *name, int cap);
     !defined(CX_SEED_SKIP_cx_builtin_abi) && \
     !defined(CX_SEED_SKIP_cx_abi_return) && \
     !defined(CX_SEED_SKIP_cx_tape_front)
-/* CXIF v0 module cx_tape_front src-sha256 2914e157289a7e4b -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_2914e157289a7e4b
-#define CXIF_cx_tape_front_2914e157289a7e4b
+/* CXIF v0 module cx_tape_front src-sha256 295c4b65a17d235c -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_295c4b65a17d235c
+#define CXIF_cx_tape_front_295c4b65a17d235c
 struct FeAttrs { int align, packed, layout, priority[2]; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
 enum { FE_SYMBOL_CAP = 8192, FE_NAME_CAP = 128, FE_FIELD_CAP = 1024, FE_MAX_LOOPS = 16 };
@@ -233,12 +233,12 @@ const char *tape_opset_rows(void);
 
 #if !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_codec src-sha256 90f382e1cb6c7c21 -- generated, do not edit */
-#ifndef CXIF_cx_tape_codec_90f382e1cb6c7c21
-#define CXIF_cx_tape_codec_90f382e1cb6c7c21
+/* CXIF v0 module cx_tape_codec src-sha256 b1886e08052efb8f -- generated, do not edit */
+#ifndef CXIF_cx_tape_codec_b1886e08052efb8f
+#define CXIF_cx_tape_codec_b1886e08052efb8f
 enum { TAPE_LOWER_DATA_CAP = 16 << 20, TAPE_LOWER_SYM_CAP = 8192 };
 struct TapeLowerSym { char name[64]; int offset; };
-struct TapeLowerData { unsigned char *bytes; struct TapeLowerSym *symbols; int *ht; unsigned ht_cap; char *long_line; int length, capacity, bss, count, symbol_capacity; int line_capacity; int cursor, filled; char input[4096]; };
+struct TapeLowerData { unsigned char *bytes; struct TapeLowerSym *symbols; int *ht; unsigned ht_cap; char *long_line; int length, capacity, bss, count, symbol_capacity; int line_capacity; int cursor, filled; char *input; };
 enum { TAPE_LOWER_LABEL_SLOTS = 1 << 19, TAPE_LOWER_FIX_CAP = 1 << 20 };
 struct TapeLowerLabels { struct TapeLowerSym *slots; unsigned count, capacity, last_slot; };
 struct TapeLowerFix { char name[64]; int offset, kind, reg; };
