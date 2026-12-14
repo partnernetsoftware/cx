@@ -1,6 +1,10 @@
 /* Linux x86_64 release gate; run from the repository root with pinned inputs:
  * cx -run tools/prepush-gates.cx -- [--mode=full] ABS_BOOTSTRAP ABS_PREVIOUS ABS_MOLTBABY ABS_BBT
  * cx -run tools/prepush-gates.cx -- --mode=ci ABS_BOOTSTRAP
+ * cx -run tools/prepush-gates.cx -- --mode=tape-selfhost ABS_BOOTSTRAP
+ * cx -run tools/prepush-gates.cx -- --mode=tape-bench ABS_BOOTSTRAP
+ * cx -run tools/prepush-gates.cx -- --mode=tape-bench --calibrate ABS_COMPILER
+ * cx -run tools/prepush-gates.cx -- --mode=tape-bench --freeze-target vX.Y.Z ABS_BOOTSTRAP
  * cx -run tools/prepush-gates.cx -- --audit ID ABS_CANDIDATE
  * In the table, @host SOURCE... => ARGS... builds a .cx check with host cc.
  * @nn builds the standalone NN compiler in the worker's private directory.
@@ -17,9 +21,9 @@
 
 #define MAX_PATH 4096
 #define MAX_ARGV 64
-#define EXPECTED_GATES 116
-#define MAIN_GATES 101
-#define CI_GATES 82
+#define EXPECTED_GATES 119
+#define MAIN_GATES 102
+#define CI_GATES 83
 #define TOTAL_SECONDS 86
 #define MAX_SOURCES 48
 #define MAX_SEED_FLAGS 16
@@ -36,7 +40,8 @@ typedef struct {
 } GateRow;
 
 static GateRow rows[EXPECTED_GATES];
-static long long deadline;
+static long long deadline, run_start;
+static int budget_seconds = TOTAL_SECONDS;
 static long long now(void);
 
 static char scratch[MAX_PATH];
@@ -106,6 +111,51 @@ static int result(GateRow *r, const char *log, int ok, int worker_status) {
                     elapsed/1000000000L,elapsed%1000000000L,r->seconds,ended.limit,
                     worker_status>=0 ? "worker" : setup ? "setup" : "command");
     return !fclose(f) && n>0 && !rename(tmp,path);
+}
+
+/* True iff supervisor confirmed timeout=1 AND total budget shortened command_limit_s < limit_s. */
+static int was_budget_truncated(const char *log) {
+    char path[MAX_PATH + 16], buf[512];
+    snprintf(path, sizeof path, "%s.result", log);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    if (!strstr(buf, " timeout=1 ")) return 0;
+    const char *lp = strstr(buf, " limit_s=");
+    const char *cp = strstr(buf, " command_limit_s=");
+    if (!lp || !cp) return 0;
+    int lim = atoi(lp + 9), clim = atoi(cp + 17);
+    return lim > 0 && clim >= 0 && clim < lim;
+}
+
+static void report_budget_exhausted(int selfhost_trunc, const int *truncated) {
+    int n_trunc = selfhost_trunc ? 1 : 0, n_undisp = 0;
+    for (int i = 1; i < EXPECTED_GATES; i++) {
+        if (rows[i].audit_only || (ci_mode && rows[i].full_only)) continue;
+        if (truncated && truncated[i]) n_trunc++;
+        else if (rows[i].pid == 0) n_undisp++;
+    }
+    long long el = now() - run_start;
+    printf("BUDGET_EXHAUSTED total_seconds=%d elapsed_seconds=%lld truncated=%d undispatched=%d\n",
+           budget_seconds, el, n_trunc, n_undisp);
+    printf("BUDGET_EXHAUSTED_TRUNCATED ");
+    int first_t = 1;
+    if (selfhost_trunc) { printf("selfhost"); first_t = 0; }
+    for (int i = 1; i < EXPECTED_GATES; i++) {
+        if (truncated && truncated[i]) { printf("%s%s", first_t ? "" : ",", rows[i].id); first_t = 0; }
+    }
+    if (first_t) printf("none");
+    printf("\nBUDGET_EXHAUSTED_UNDISPATCHED ");
+    int first_u = 1;
+    for (int i = 1; i < EXPECTED_GATES; i++) {
+        if (rows[i].audit_only || (ci_mode && rows[i].full_only)) continue;
+        if (rows[i].pid == 0) { printf("%s%s", first_u ? "" : ",", rows[i].id); first_u = 0; }
+    }
+    if (first_u) printf("none");
+    printf("\n");
+    fflush(stdout);
 }
 
 static int start_worker(GateRow *r) {
@@ -645,13 +695,18 @@ static int run_gates(void) {
     if (slots > workers) slots = workers;
 
     int running = 0, done = 0, failed = 0;
+    int truncated[EXPECTED_GATES];
+    memset(truncated, 0, sizeof truncated);
+    int budget_exhausted = 0;
     while (done < workers) {
-        while (!failed && running < slots) {
+        while (!failed && !budget_exhausted && running < slots) {
             int next = 0;
             for (int i = 1; i < EXPECTED_GATES; i++)
                 if (!rows[i].audit_only && (!ci_mode || !rows[i].full_only) && !rows[i].pid &&
                     (!next || rows[i].seconds > rows[next].seconds)) next = i;
             if (!next) break;
+            long long tick = now();
+            if (tick < 0 || tick >= deadline) { budget_exhausted = 1; break; }
             char dir[MAX_PATH], log[MAX_PATH], report[MAX_PATH];
             if (!gate_paths(rows[next].id, dir, log, report) || mkdir(dir, 0700) != 0) { failed = 1; break; }
             fflush(stdout);
@@ -695,9 +750,18 @@ static int run_gates(void) {
             while (fgets(buf, sizeof buf, f)) fputs(buf, stdout);
             fclose(f);
         }
-        printf("PREPUSH_GATE id=%s status=%s log=%s\n", rows[i].id, ok ? "PASS" : "FAIL", log);
+        int is_trunc = !ok && was_budget_truncated(log);
+        if (is_trunc) { truncated[i] = 1; budget_exhausted = 1; }
+        printf("PREPUSH_GATE id=%s status=%s log=%s\n", rows[i].id, ok ? "PASS" : (is_trunc ? "TRUNCATED" : "FAIL"), log);
         fflush(stdout);
-        if (!ok) { show_log_tail(log); failed = 1; }
+        if (!ok) {
+            if (!is_trunc) show_log_tail(log);
+            failed = 1;
+        }
+    }
+    if (budget_exhausted) {
+        report_budget_exhausted(0, truncated);
+        return 0;
     }
     return !failed && done == workers;
 }
@@ -707,7 +771,7 @@ static int run_single(const char *id, const char *candidate, int nightly) {
     for (int i = 1; i < EXPECTED_GATES; i++) {
         if (strcmp(id, rows[i].id) || !(nightly ? rows[i].full_only : rows[i].audit_only)) continue;
         if (strlen(candidate) >= sizeof g3 || access(candidate, X_OK) != 0) return 2;
-        strcpy(g3, candidate);
+        if (candidate != g3) strcpy(g3, candidate);
         char log[MAX_PATH], report[MAX_PATH], before[65], after[65];
         if (!gate_paths(id, worker_dir, log, report) || mkdir(worker_dir, 0700) != 0 ||
             !path_join(trial, worker_dir, "tool.bin") ||
@@ -733,7 +797,7 @@ static int run_single(const char *id, const char *candidate, int nightly) {
                 }
             if (ferror(f) || fclose(f)) return 2;
         }
-        if (!ok && !emitted) show_log_tail(log);
+        if ((!ok && !emitted) || !strcmp(id, "tape-selfhost") || !strcmp(id, "tape-bench-ratchet")) show_log_tail(log);
         printf("PREPUSH_%s id=%s status=%s candidate_sha256=%s log=%s\n",
                nightly ? "NIGHTLY" : "AUDIT", id, ok ? "PASS" : "FAIL", before, log);
         return ok ? 0 : 1;
@@ -851,12 +915,26 @@ int main(int argc, char **argv) {
     int first = 1;
     const char *audit = 0;
     const char *nightly = 0;
-    if (argc > 1 && !strcmp(argv[1], "--mode=ci")) { ci_mode = 1; first++; }
+    const char *tape = 0;
+    if (argc > 1 && !strcmp(argv[1], "--mode=tape-selfhost")) tape = "tape-selfhost";
+    if (argc > 1 && !strcmp(argv[1], "--mode=tape-bench")) {
+        if (argc == 4 && !strcmp(argv[2], "--calibrate")) {
+            audit = "tape-bench-ratchet";
+            first = 3;
+        } else {
+            tape = "tape-bench-ratchet";
+            if (argc == 5 && !strcmp(argv[2], "--freeze-target")) {
+                if (setenv("CX_TAPE_FREEZE_TARGET", argv[3], 1)) return 2;
+                first += 2;
+            }
+        }
+    }
+    if (tape || (argc > 1 && !strcmp(argv[1], "--mode=ci"))) { ci_mode = 1; first++; }
     else if (argc > 1 && !strcmp(argv[1], "--mode=full")) first++;
     else if (argc == 4 && !strcmp(argv[1], "--audit")) { audit = argv[2]; first = 3; }
     else if (argc == 7 && !strcmp(argv[1], "--nightly-gate")) { nightly = argv[2]; first = 3; }
     if (argc - first != (ci_mode || audit ? 1 : 4)) {
-        fprintf(stderr, "usage: prepush-gates [--mode=full] BOOT PREVIOUS MOLTBABY BBT | --mode=ci BOOT | --audit ID CANDIDATE | --nightly-gate ID G3 PREVIOUS MOLTBABY BBT\n");
+        fprintf(stderr, "usage: prepush-gates [--mode=full] BOOT PREVIOUS MOLTBABY BBT | --mode=ci BOOT | --mode=tape-selfhost BOOT | --mode=tape-bench [--calibrate | --freeze-target vX.Y.Z] BOOT | --audit ID CANDIDATE | --nightly-gate ID G3 PREVIOUS MOLTBABY BBT\n");
         return 2;
     }
     /* The legacy real-corpus runner interpolates these paths in single quotes. */
@@ -868,7 +946,14 @@ int main(int argc, char **argv) {
     }
     long long start = now();
     if (start < 0) return 2;
-    deadline = start + TOTAL_SECONDS;
+    run_start = start;
+    budget_seconds = TOTAL_SECONDS;
+    const char *tb = getenv("CX_PREPUSH_TEST_BUDGET_SECONDS");
+    if (tb && tb[0]) {
+        int v = atoi(tb);
+        if (v >= 1 && v < TOTAL_SECONDS) budget_seconds = v;
+    }
+    deadline = start + budget_seconds;
     if (!pkgs_check()) return getenv("CX_PKGS_ARCHIVE_SOURCE") ? 1 : 2;
     bootstrap = argv[first];
     if (!ci_mode && !audit) {
@@ -951,10 +1036,16 @@ int main(int argc, char **argv) {
         ok = candidate_version(g1, "g1.version") && candidate_version(g3, "g3.version") &&
             candidate_digest(seed_digest, g1, "g1.before");
     if (!result(&rows[0],selflog,ok,-1)) fprintf(stderr,"PREPUSH result write failed %s\n",selflog);
-    printf("PREPUSH_GATE id=selfhost status=%s log=%s\n", ok ? "PASS" : "FAIL", selflog);
+    int self_trunc = !ok && was_budget_truncated(selflog);
+    printf("PREPUSH_GATE id=selfhost status=%s log=%s\n", ok ? "PASS" : (self_trunc ? "TRUNCATED" : "FAIL"), selflog);
     fflush(stdout);
-    if (!ok) show_log_tail(selflog);
-    if (!ok || !run_gates()) return 1;
+    if (!ok) {
+        if (self_trunc) report_budget_exhausted(1, 0);
+        else show_log_tail(selflog);
+        return 1;
+    }
+    if (tape) return run_single(tape, g3, 0);
+    if (!run_gates()) return 1;
     if (!candidate_digest(after, g3, "g3.after") || strcmp(after, fixed_digest) ||
         (ci_mode && (!candidate_digest(after, g1, "g1.after") || strcmp(after, seed_digest)))) {
         fprintf(stderr, "REFUSE prepush candidate digest changed or unavailable\n");

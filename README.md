@@ -29,11 +29,13 @@ Without a command word, `cx` takes the usual C compiler options; the one differe
 default action is compile-and-run:
 
 ```sh
-cx hello.c                   # compile in memory and run (like tcc -run)
-cx hello.c -- arg1 arg2      # program arguments go after --
+cx hello.cx arg1 arg2        # .cx script mode: args after hello.cx go to program (except immediate -o/-E; use -b/-o before .cx or cx build for multi-file)
+cx hello.c arg1 arg2         # .c mode: non-source args go to program
+cx a.c b.c arg1              # .c multi-file mode: compile a.c + b.c, pass arg1
+cx a.c -- b.c                # explicit -- when a program argument ends in .c/.cx/.o
 cx -DDEBUG=1 -I include app.c -- --verbose
-cx -o hello hello.c          # write an executable for this host
-cx -b win/arm64 -o hello.exe hello.c   # cross-compile
+cx -o hello hello.c          # write an executable for this host (or: cx hello.cx -o hello)
+cx -b win/arm64 -o hello.exe hello.c   # cross-compile (multi-file .cx/-b also accepts trailing -o)
 cx -E file.c                 # preprocess only
 ```
 

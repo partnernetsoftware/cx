@@ -1,0 +1,163 @@
+#pragma cx use std
+#pragma cx use sys.proc
+/* Verify Linux --via-tape AOT cache: cold/warm reuse, invalidation, corruption & sidecar fallback. */
+
+static int run_cap(char *const argv[], const char *out_path) {
+    int fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return -1;
+    sy_spawn_t opts;
+    sy_exit_t st;
+    sy_spawn_init(&opts);
+    opts.argv = (const char *const *)argv;
+    opts.out_fd = fd;
+    opts.err_fd = fd;
+    opts.deadline_ms = 20000;
+    int rc = sy_proc_run(&opts, &st);
+    close(fd);
+    if (rc != 0) return -1;
+    return sy_exit_code(&st);
+}
+
+static int read_all(const char *path, char *buf, size_t cap) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    size_t n = fread(buf, 1, cap - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    return (int)n;
+}
+
+static int write_text(const char *path, const char *s) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return 0;
+    size_t n = strlen(s);
+    int ok = fwrite(s, 1, n, f) == n;
+    return fclose(f) == 0 && ok;
+}
+
+static int find_bin(const char *dir, char *out, size_t cap) {
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    int count = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != 0) {
+        size_t len = strlen(de->d_name);
+        if (len > 7 && strncmp(de->d_name, "rc-", 3) == 0 && strcmp(de->d_name + len - 4, ".bin") == 0) {
+            if (count == 0) snprintf(out, cap, "%s/%s", dir, de->d_name);
+            count++;
+        }
+    }
+    closedir(d);
+    return count;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3) {
+        fprintf(stderr, "usage: check-linux-aot-cache CX_BIN SCRATCH_DIR\n");
+        return 2;
+    }
+    const char *cx = argv[1];
+    const char *scratch = argv[2];
+    if (scratch[0] != '/') {
+        fprintf(stderr, "LINUX_AOT_CACHE REFUSE scratch must be absolute\n");
+        return 2;
+    }
+    char work[512], cache[544], src[544], out[544], bin1[600], sha1[620], buf[256];
+    snprintf(work, sizeof work, "%s/aot-XXXXXX", scratch);
+    if (!mkdtemp(work)) return 2;
+    snprintf(cache, sizeof cache, "%s/cache", work);
+    if (mkdir(cache, 0700) != 0) return 2;
+    if (setenv("CX_RUN_CACHE_DIR", cache, 1) != 0) return 2;
+    snprintf(src, sizeof src, "%s/prog.c", work);
+    snprintf(out, sizeof out, "%s/out.txt", work);
+
+    if (!write_text(src, "#include <stdio.h>\nint main(void){ puts(\"aot-v1\"); return 0; }\n")) return 2;
+
+    /* 1. Cold run populates rc-*.bin + rc-*.bin.sha256 */
+    char *av1[] = {(char *)cx, "run", "--via-tape", src, 0};
+    if (run_cap(av1, out) != 0 || read_all(out, buf, sizeof buf) < 0 || strcmp(buf, "aot-v1\n") != 0) {
+        fprintf(stderr, "LINUX_AOT_CACHE FAIL cold run: %s\n", buf);
+        return 1;
+    }
+    if (find_bin(cache, bin1, sizeof bin1) != 1) {
+        fprintf(stderr, "LINUX_AOT_CACHE FAIL expected 1 cached bin after cold run\n");
+        return 1;
+    }
+    snprintf(sha1, sizeof sha1, "%s.sha256", bin1);
+    struct stat st1, st2;
+    if (stat(bin1, &st1) != 0 || read_all(sha1, buf, sizeof buf) < 64) {
+        fprintf(stderr, "LINUX_AOT_CACHE FAIL missing bin or sha256 sidecar\n");
+        return 1;
+    }
+
+    /* 2. Warm run reuses exact inode & mtime */
+    if (run_cap(av1, out) != 0 || read_all(out, buf, sizeof buf) < 0 || strcmp(buf, "aot-v1\n") != 0) {
+        fprintf(stderr, "LINUX_AOT_CACHE FAIL warm run\n");
+        return 1;
+    }
+    if (stat(bin1, &st2) != 0 || st1.st_ino != st2.st_ino || st1.st_mtime != st2.st_mtime) {
+        fprintf(stderr, "LINUX_AOT_CACHE FAIL warm run did not reuse cached artifact\n");
+        return 1;
+    }
+
+    /* 3. Negative control 1: corrupt 1 byte of cached binary -> must detect SHA-256 mismatch & recompile */
+    if (chmod(bin1, 0700) != 0) return 2;
+    FILE *bf = fopen(bin1, "r+b");
+    if (!bf) return 2;
+    unsigned char b0 = 0;
+    if (fread(&b0, 1, 1, bf) != 1) { fclose(bf); return 2; }
+    b0 ^= 0xff;
+    fseek(bf, 0, SEEK_SET);
+    fwrite(&b0, 1, 1, bf);
+    fclose(bf);
+    chmod(bin1, 0500);
+    if (run_cap(av1, out) != 0 || read_all(out, buf, sizeof buf) < 0 || strcmp(buf, "aot-v1\n") != 0) {
+        fprintf(stderr, "LINUX_AOT_CACHE FAIL corruption fallback: %s\n", buf);
+        return 1;
+    }
+    FILE *bf2 = fopen(bin1, "rb");
+    unsigned char b0_new = 0;
+    int rd2 = bf2 ? (int)fread(&b0_new, 1, 1, bf2) : 0;
+    if (bf2) fclose(bf2);
+    if (rd2 != 1 || b0_new != 0x7f) {
+        fprintf(stderr, "LINUX_AOT_CACHE FAIL corrupted binary was not replaced (b0=0x%02x)\n", b0_new);
+        return 1;
+    }
+
+    /* 4. Negative control 2: corrupt .sha256 sidecar -> must detect & recompile */
+    if (!write_text(sha1, "0000000000000000000000000000000000000000000000000000000000000000\n")) return 2;
+    if (run_cap(av1, out) != 0 || read_all(out, buf, sizeof buf) < 0 || strcmp(buf, "aot-v1\n") != 0) {
+        fprintf(stderr, "LINUX_AOT_CACHE FAIL bad-sidecar fallback\n");
+        return 1;
+    }
+    if (read_all(sha1, buf, sizeof buf) != 65 || strncmp(buf, "0000000000000000", 16) == 0) {
+        fprintf(stderr, "LINUX_AOT_CACHE FAIL bad-sidecar was not rewritten\n");
+        return 1;
+    }
+    /* 4b. Negative control 3: trailing junk after valid 65-byte .sha256 -> must detect & rewrite to 65B */
+    FILE *sf = fopen(sha1, "ab");
+    if (!sf) return 2;
+    fwrite("junk", 1, 4, sf);
+    fclose(sf);
+    if (run_cap(av1, out) != 0 || read_all(out, buf, sizeof buf) < 0 || strcmp(buf, "aot-v1\n") != 0) {
+        fprintf(stderr, "LINUX_AOT_CACHE FAIL trailing-junk sidecar fallback\n");
+        return 1;
+    }
+    if (read_all(sha1, buf, sizeof buf) != 65) {
+        fprintf(stderr, "LINUX_AOT_CACHE FAIL trailing-junk sidecar was not rewritten to 65B\n");
+        return 1;
+    }
+    /* 5. Source change invalidation -> new cache key & new output */
+    if (!write_text(src, "#include <stdio.h>\nint main(void){ puts(\"aot-v2\"); return 0; }\n")) return 2;
+    if (run_cap(av1, out) != 0 || read_all(out, buf, sizeof buf) < 0 || strcmp(buf, "aot-v2\n") != 0) {
+        fprintf(stderr, "LINUX_AOT_CACHE FAIL source invalidation: %s\n", buf);
+        return 1;
+    }
+    if (find_bin(cache, bin1, sizeof bin1) != 2) {
+        fprintf(stderr, "LINUX_AOT_CACHE FAIL expected 2 cached bins after source edit\n");
+        return 1;
+    }
+
+    printf("LINUX_AOT_CACHE PASS cold_warm=1 corrupt_fallback=1 sidecar_fallback=1 junk_fallback=1 invalidate=1\n");
+    return 0;
+}

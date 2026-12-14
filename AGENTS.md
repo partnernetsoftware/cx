@@ -75,7 +75,22 @@ For every silent wrong value or crash, the same round also:
   table CI uses): self-host g2==g3, C-bootstrap with host cc, 6-target cross gen, diff oracle,
   syntax matrix, TCC oracle, real corpus, moltbaby compile sweep, conform, std pin, ratchets,
   tool caps. One command window is 90 s; split or parallelise, never raise the limit.
-- Release: freeze commit on the version branch; native 6-cell CI green on that exact commit
+- Also required before every push, outside the shared CI/full window:
+  `timeout 90s sh "$BOOT" -run tools/prepush-gates.cx -- --mode=tape-selfhost "$BOOT"`
+  with the absolute pinned bootstrap and locked `CX_PKGS`. Require the 75 s Tape gate,
+  `t1==t2==t3`, per-generation times and matching output on the same tree.
+- In a separate window run `timeout 90s sh "$BOOT" -run tools/prepush-gates.cx -- --mode=tape-bench "$BOOT"`.
+  The 25 s smoke check does not replace the five timed comparisons. Keep all raw samples;
+  append only lower geomean ceilings to `facts/tape-bench-ratchet.tsv`.
+  With `release/notes-v<VERSION>.md` present, the ceiling must also meet the version target
+  in `facts/tape-bench-targets.tsv`. Rehearse with `--mode=tape-bench --freeze-target vX.Y.Z "$BOOT"`.
+- Record two separate self-build ratios on the same host, source manifest and flags.
+  D2 self-compile measures a Tape-built compiler running the default backend divided by
+  default G3 running that same backend (v0.5.125: measured 1.43–1.52x, target <=3x).
+  Tape compilation cost measures G3 compiling cx with `--via-tape` divided by G3
+  compiling cx without it (initial ceiling 10.5x, lower only). Record both separately
+  from the five-program execution geomean; neither substitutes for the other.
+- Release: freeze commit on the version branch; Tape self-host and native 6-cell CI green on that exact commit
   (blocking cells as listed in the workflow); independent verifier sign-off; English notes with a
   fixed-in table and a generated platform section; tag only `vX.Y.Z`; promote; re-download and
   verify the public asset; switch the local `cx`, keeping the previous version for rollback.
