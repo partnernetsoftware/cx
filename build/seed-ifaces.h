@@ -331,9 +331,9 @@ int tape_cxtb_load(const char *path, const unsigned char *expect_key, int force_
     !defined(CX_SEED_SKIP_cx_tape_codec) && \
     !defined(CX_SEED_SKIP_cx_asm_arm64) && \
     !defined(CX_SEED_SKIP_cx_lower_a64)
-/* CXIF v0 module cx_lower_a64 src-sha256 93794966d68ccd8c -- generated, do not edit */
-#ifndef CXIF_cx_lower_a64_93794966d68ccd8c
-#define CXIF_cx_lower_a64_93794966d68ccd8c
+/* CXIF v0 module cx_lower_a64 src-sha256 690ae4c7aa1edc14 -- generated, do not edit */
+#ifndef CXIF_cx_lower_a64_690ae4c7aa1edc14
+#define CXIF_cx_lower_a64_690ae4c7aa1edc14
 enum { A64_MAX_WORDS = 1 << 22 };
 int tape_darwin_a64(struct TapeImage *e, const char *tape_path);
 int tape_lower_a64_elf(const char *tape_path, const char *elf_path);
