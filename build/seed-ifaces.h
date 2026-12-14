@@ -297,9 +297,9 @@ void asm_x64_load_rbp_s32(unsigned char *buf, int *len, int cap, int reg, int of
     !defined(CX_SEED_SKIP_cx_tape_codec) && \
     !defined(CX_SEED_SKIP_cx_asm_x86_64) && \
     !defined(CX_SEED_SKIP_cx_lower_x64)
-/* CXIF v0 module cx_lower_x64 src-sha256 4ce34651314d282a -- generated, do not edit */
-#ifndef CXIF_cx_lower_x64_4ce34651314d282a
-#define CXIF_cx_lower_x64_4ce34651314d282a
+/* CXIF v0 module cx_lower_x64 src-sha256 eab6b27ae281a232 -- generated, do not edit */
+#ifndef CXIF_cx_lower_x64_eab6b27ae281a232
+#define CXIF_cx_lower_x64_eab6b27ae281a232
 int tape_lower_x64_elf(const char *tape_path, const char *elf_path);
 #endif
 #endif
