@@ -890,6 +890,7 @@ static int x64_build_image(struct TapeImage *e, const char *tape_path, int forma
             x64_mov_rr(e, 6, 10); x64_mov_rr(e, 2, 11); /* rsi=buf, rdx=len */
             x64_mov_ri(e, 7, 1); x64_mov_ri(e, 0, 1); /* rdi=1, rax=SYS_write */
             e1(e, 0x0f); e1(e, 0x05); /* syscall */
+            e->has_linux_syscall = 1;
             e4(e, 0x595a5e5fu); e1(e, 0x58); /* pop rdi,rsi,rdx,rcx,rax */
             break;
         case 47: e1(e, 0x90); break; /* nop */
@@ -991,6 +992,7 @@ static int x64_build_image(struct TapeImage *e, const char *tape_path, int forma
     int refs = tape_lower_linux_refs(&e->fixes);
     if (refs && !x64_code_room(e, 64)) goto invalid_mem;
     if (refs & 1) {
+        e->has_linux_syscall = 1;
         if (tape_lower_label_add(&e->labels, "__tape_linux_call", e->len)) goto invalid_mem;
         /* r0..r5 are arguments; the low word of r6 is the x86-64 syscall number. */
         e1(e, 0x41); e1(e, 0x51);  /* push r9 (Tape frame pointer) */
@@ -1235,6 +1237,99 @@ int tape_lower_x64_elf(const char *tape_path, const char *elf_path) {
 
 int tape_lower_x64_cxtb(const char *tape_path, const char *cxtb_path, const unsigned char *key_digest) {
     return tape_lower_x64_common(tape_path, cxtb_path, 1, key_digest);
+}
+
+/* Windows x64 >4 KiB guard-page stack probe (__chkstk equivalent). */
+int tape_x64_emit_chkstk(unsigned char *out, int cap, int frame_bytes) {
+    if (frame_bytes <= 4096) return 0;
+    int pos = 0;
+    for (int rem = frame_bytes; rem > 4096; rem -= 4096) {
+        if (pos + 14 > cap) return -1;
+        /* sub rsp, 4096 (48 81 ec 00 10 00 00) + test dword ptr [rsp], 0 (f7 04 24 00 00 00 00) */
+        out[pos++] = 0x48; out[pos++] = 0x81; out[pos++] = 0xec;
+        out[pos++] = 0x00; out[pos++] = 0x10; out[pos++] = 0x00; out[pos++] = 0x00;
+        out[pos++] = 0xf7; out[pos++] = 0x04; out[pos++] = 0x24;
+        out[pos++] = 0x00; out[pos++] = 0x00; out[pos++] = 0x00; out[pos++] = 0x00;
+    }
+    return pos;
+}
+
+static int x64_write_pe64(struct TapeImage *e, const char *pe_path) {
+    /* Refuse emitting Linux syscall instructions or Linux stdio/syscall helpers into a Windows PE64 binary. */
+    if (e->has_linux_syscall) return -1;
+    for (int i = 0; i < e->fixes.count; i++) {
+        const char *fn = e->fixes.entries[i].name;
+        if (!strcmp(fn, "__tape_write_fd") || !strcmp(fn, "__tape_linux_call")) return -1;
+    }
+    /* Replace Linux _start prologue with Windows x64 ms_abi entry:
+     *   sub rsp, 40 ; call main ; mov rcx, rax ; call [rip + iat_exit] */
+    uint32_t rdata_rva = 0, data_rva = 0;
+    if (tape_image_pe64(e, 0, 0x8664, 0, 0, &rdata_rva, &data_rva) != 0) return -1;
+    uint64_t img_base = 0x140000000ULL;
+    uint32_t *reloc_rvas = e->fixes.count > 0 ? malloc((size_t)e->fixes.count * sizeof(uint32_t)) : 0;
+    if (e->fixes.count > 0 && !reloc_rvas) return -1;
+    int reloc_n = 0;
+    for (int i = 0; i < e->fixes.count; i++) {
+        struct TapeLowerFix *fix = &e->fixes.entries[i];
+        if (fix->kind == 1) {
+            int loff = tape_lower_label_find(&e->labels, fix->name);
+            int doff = loff >= 0 ? -1 : tape_lower_data_find(&e->data, fix->name, 0);
+            if (loff < 0 && doff == -1) { free(reloc_rvas); return -1; }
+            uint64_t addr = loff >= 0 ? (img_base + 0x1000u + (uint64_t)loff) :
+                (doff >= 0 ? (img_base + data_rva + (uint64_t)doff) :
+                 (img_base + data_rva + (uint64_t)(e->data.length ? e->data.length : 16) + (uint64_t)(-doff - 2)));
+            tape_put_u64(e->code + fix->offset, addr);
+            reloc_rvas[reloc_n++] = 0x1000u + (uint32_t)fix->offset;
+        } else {
+            int target = tape_lower_label_find(&e->labels, fix->name);
+            if (target < 0) { free(reloc_rvas); return -1; }
+            int32_t rel = target - (fix->offset + 4);
+            tape_put_u32(e->code + fix->offset, (uint32_t)rel);
+        }
+    }
+    int main_off = e->entry ? tape_lower_label_find(&e->labels, e->entry) : -1;
+    if (main_off < 0) main_off = tape_lower_label_find(&e->labels, "main");
+    if (main_off < 0 || e->len < 24) { free(reloc_rvas); return -1; }
+    /* Emit 18-byte Windows x64 ms_abi entry at offset 0 (32B shadow space + 16B align). */
+    unsigned char stub[18];
+    stub[0] = 0x48; stub[1] = 0x83; stub[2] = 0xec; stub[3] = 0x28; /* sub rsp, 40 */
+    stub[4] = 0xe8;                                                  /* call main */
+    tape_put_u32(stub + 5, (uint32_t)(main_off - 9));
+    stub[9] = 0x48; stub[10] = 0x89; stub[11] = 0xc1;               /* mov rcx, rax */
+    stub[12] = 0xff; stub[13] = 0x15;                               /* call [rip + iat_exit] */
+    tape_put_u32(stub + 14, rdata_rva - (0x1000u + 18u));
+    memcpy(e->code, stub, 18);
+    /* Clear any remaining Linux ELF _start prologue tail (e.g. write/exit syscall) up to first function label. */
+    int first_lbl = main_off;
+    for (unsigned i = 0; i < e->labels.capacity; i++) {
+        if (!e->labels.slots[i].name[0]) continue;
+        int lo = e->labels.slots[i].offset;
+        if (lo >= 18 && lo < first_lbl) first_lbl = lo;
+    }
+    if (first_lbl > 18) memset(e->code + 18, 0x90, (size_t)(first_lbl - 18));
+    int rc = tape_image_pe64(e, pe_path, 0x8664, reloc_rvas, reloc_n, 0, 0);
+    free(reloc_rvas);
+    return rc;
+}
+
+int tape_lower_x64_pe64(const char *tape_path, const char *pe_path) {
+    if (!tape_path || !pe_path || tape_opset_init() != 0) return 1;
+    struct TapeImage *e = calloc(1, sizeof(*e));
+    if (!e) return -1;
+    int rc = x64_build_image(e, tape_path, 0);
+    if (!rc) rc = x64_write_pe64(e, pe_path);
+    tape_image_free(e);
+    return rc;
+}
+
+int tape_lower_x64_cxtb_win(const char *tape_path, const char *cxtb_path, const unsigned char *key_digest) {
+    if (!tape_path || !cxtb_path || !key_digest || tape_opset_init() != 0) return 1;
+    struct TapeImage *e = calloc(1, sizeof(*e));
+    if (!e) return -1;
+    int rc = x64_build_image(e, tape_path, 1);
+    if (!rc) rc = tape_image_cxtb_win(e, cxtb_path, key_digest, 3u);
+    tape_image_free(e);
+    return rc;
 }
 
 /* Product CXTB v1 W^X loader (single implementation shared by cx run and check-tape-block-cache). */

@@ -89,6 +89,7 @@ static int a64_elf_helpers(struct TapeImage *e, int is_stdio, int start_bl_idx) 
     }
     int refs = tape_lower_linux_refs(&e->fixes);
     if (refs & 1) {
+        e->has_linux_syscall = 1;
         if (tape_lower_label_add(&e->labels, "__tape_linux_call", e->len)) return -1;
         for (int i = 0; i < 6; i++) a64_w(e, 0xaa0003e0u | ((uint32_t)(19 + i) << 16) | (uint32_t)i);
         a64_w(e, 0xd360ff28u); /* lsr x8, x25, #32: high word of Tape r6 */
@@ -300,6 +301,7 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
             }
             a64_w(e, 0xd2800808u); /* mov x8, #64 (SYS_write) */
             a64_w(e, 0xd4000001u); /* svc #0 */
+            e->has_linux_syscall = 1;
             break;
         case 47: a64_w(e, 0xd503201fu); break;
         case 48: case 49: case 50: case 51:
@@ -525,6 +527,105 @@ int tape_lower_a64_elf(const char *tape_path, const char *elf_path) {
         rc = a64_patch_image(e, data_off);
         if (!rc) rc = tape_image_elf(e, elf_path, 183, A64_VADDR_BASE, A64_CODE_OFF,
                                      (size_t)e->len * 4, data_off);
+    }
+    tape_image_free(e);
+    return rc;
+}
+
+/* Windows arm64 >4 KiB guard-page stack probe (x18 untouched). */
+int tape_a64_emit_chkstk(uint32_t *out, int cap_words, int frame_bytes) {
+    if (frame_bytes <= 4096) return 0;
+    int n = 0;
+    for (int rem = frame_bytes; rem > 4096; rem -= 4096) {
+        if (n + 2 > cap_words) return -1;
+        out[n++] = 0xd14007ffu; /* sub sp, sp, #4096 (imm12=1, shift=12) */
+        out[n++] = 0xf94003ffu; /* ldr xzr, [sp] */
+    }
+    return n;
+}
+
+static int a64_write_pe64(struct TapeImage *e, const char *pe_path) {
+    /* Refuse emitting Linux svc #0 instructions or Linux stdio/syscall helpers into a Windows PE64 binary. */
+    if (e->has_linux_syscall) return -1;
+    for (int i = 0; i < e->fixes.count; i++) {
+        const char *fn = e->fixes.entries[i].name;
+        if (!strcmp(fn, "__tape_write_fd") || !strcmp(fn, "__tape_linux_call")) return -1;
+    }
+    uint32_t rdata_rva = 0, data_rva = 0;
+    struct TapeImage pe_img = *e;
+    pe_img.len = e->len * 4;
+    if (tape_image_pe64(&pe_img, 0, 0xaa64, 0, 0, &rdata_rva, &data_rva) != 0) return -1;
+    uint32_t *words = (uint32_t *)e->code;
+    for (int i = 0; i < e->fixes.count; i++) {
+        struct TapeLowerFix *fix = &e->fixes.entries[i];
+        if (fix->kind == 3) {
+            int doff = tape_lower_data_find(&e->data, fix->name, 0);
+            if (doff == -1) return -1;
+            uint32_t target_rva = data_rva + (uint32_t)(doff >= 0 ? doff :
+                (e->data.length ? e->data.length : 16) + (-doff - 2));
+            uint32_t pc_rva = 0x1000u + (uint32_t)fix->offset * 4u;
+            int32_t pdiff = (int32_t)((target_rva >> 12) - (pc_rva >> 12));
+            if (pdiff < -1048576 || pdiff > 1048575) return -1;
+            uint32_t r = (uint32_t)fix->reg & 31u;
+            uint32_t ilo = (uint32_t)(pdiff & 3), ihi = (uint32_t)((pdiff >> 2) & 0x7ffff);
+            /* Position-independent ADRP + ADD (rebase-safe without PE relocations). */
+            words[fix->offset]     = 0x90000000u | (ilo << 29) | (ihi << 5) | r;
+            words[fix->offset + 1] = 0x91000000u | ((target_rva & 0xfffu) << 10) | (r << 5) | r;
+            words[fix->offset + 2] = 0xd503201fu;
+            words[fix->offset + 3] = 0xd503201fu;
+            continue;
+        }
+        int target = tape_lower_label_find(&e->labels, fix->name);
+        if (target < 0) return -1;
+        int rel = target - fix->offset;
+        if (fix->kind == 1) words[fix->offset] = a64_encode_branch(0xb4000000u | ((uint32_t)fix->reg & 31u), rel, 19);
+        else if (fix->kind == 4) {
+            words[fix->offset] = 0xb5000040u | ((uint32_t)fix->reg & 31u);
+            words[fix->offset + 1] = a64_encode_branch(0x14000000u, rel - 1, 26);
+        } else words[fix->offset] = a64_encode_branch(fix->kind == 0 ? 0x14000000u : 0x94000000u, rel, 26);
+    }
+    int main_off = e->entry ? tape_lower_label_find(&e->labels, e->entry) : -1;
+    if (main_off < 0) main_off = tape_lower_label_find(&e->labels, "main");
+    if (main_off < 0 || e->len < 6) return -1;
+    /* Windows arm64 entry at word 0 (x18 untouched):
+     *   bl main ; mov x0, x19 ; adrp x16, rdata_rva ; ldr x16, [x16, #0] ; blr x16 */
+    int32_t page_diff = (int32_t)((rdata_rva >> 12) - (0x1000u >> 12));
+    uint32_t immlo = (uint32_t)(page_diff & 3), immhi = (uint32_t)((page_diff >> 2) & 0x7ffff);
+    words[0] = a64_encode_branch(0x94000000u, main_off, 26);         /* bl main */
+    words[1] = 0xaa1303e0u;                                          /* mov x0, x19 */
+    words[2] = 0x90000010u | (immlo << 29) | (immhi << 5);           /* adrp x16, rdata_rva */
+    words[3] = 0xf9400210u;                                          /* ldr x16, [x16, #0] */
+    words[4] = 0xd63f0200u;                                          /* blr x16 (ExitProcess) */
+    /* Clear any remaining Linux ELF _start prologue tail (e.g. svc #0) up to first function label. */
+    int first_lbl = main_off;
+    for (unsigned i = 0; i < e->labels.capacity; i++) {
+        if (!e->labels.slots[i].name[0]) continue;
+        int lo = e->labels.slots[i].offset;
+        if (lo >= 5 && lo < first_lbl) first_lbl = lo;
+    }
+    for (int wi = 5; wi < first_lbl; wi++) words[wi] = 0xd503201fu; /* nop */
+    return tape_image_pe64(&pe_img, pe_path, 0xaa64, 0, 0, 0, 0);
+}
+
+int tape_lower_a64_pe64(const char *tape_path, const char *pe_path) {
+    if (!tape_path || !pe_path || tape_opset_init() != 0) return 1;
+    struct TapeImage *e = calloc(1, sizeof(*e));
+    if (!e) return -1;
+    int rc = a64_build_image(e, tape_path, 0);
+    if (!rc) rc = a64_write_pe64(e, pe_path);
+    tape_image_free(e);
+    return rc;
+}
+
+int tape_lower_a64_cxtb_win(const char *tape_path, const char *cxtb_path, const unsigned char *key_digest) {
+    if (!tape_path || !cxtb_path || !key_digest || tape_opset_init() != 0) return 1;
+    struct TapeImage *e = calloc(1, sizeof(*e));
+    if (!e) return -1;
+    int rc = a64_build_image(e, tape_path, 0);
+    if (!rc) {
+        struct TapeImage pe_img = *e;
+        pe_img.len = e->len * 4;
+        rc = tape_image_cxtb_win(&pe_img, cxtb_path, key_digest, 4u);
     }
     tape_image_free(e);
     return rc;

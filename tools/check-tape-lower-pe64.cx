@@ -1,0 +1,229 @@
+/* v0.5.127 Stage 1: Verify Windows PE64 Tape lowering (x86_64 + arm64),
+ * .pdata/.xdata unwind tables, >4 KiB stack probes, LP64/UCRT CRT bridge, and ABI table.
+ * Usage: check-tape-lower-pe64 SCRATCH_DIR
+ */
+#pragma cx use tape_lower_proto
+#pragma cx use compiler.cx_tape_codec
+#pragma cx use compiler.cx_lower_x64
+#pragma cx use compiler.cx_lower_a64
+
+static int g_sim_uw = 0, g_sim_ic = 0, g_at_seq = 0;
+static void *sim_alloc(size_t n) { return malloc(n); }
+static int sim_rx_ok(void *a, size_t n) { (void)a; (void)n; return 0; }
+static int sim_rx_fail(void *a, size_t n) { (void)a; (void)n; return -1; }
+static int sim_r_ok(void *a, size_t n) { (void)a; (void)n; return 0; }
+static void sim_free(void *a, size_t n) { (void)n; free(a); }
+static int sim_add_uw(void *a, size_t n) { (void)a; (void)n; g_sim_uw++; return 0; }
+static void sim_del_uw(void *a) { (void)a; g_sim_uw--; }
+static int sim_icache(void *a, size_t n) { (void)a; (void)n; g_sim_ic++; return 0; }
+static void at_fn1(void) { g_at_seq = g_at_seq * 10 + 1; }
+static void at_fn2(void) { g_at_seq = g_at_seq * 10 + 2; }
+
+static uint16_t rd16(const unsigned char *p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
+static uint32_t rd32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static int verify_pe64(const char *path, uint16_t want_machine) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 0x400) { fclose(f); return -1; }
+    unsigned char *b = malloc((size_t)sz);
+    if (!b) { fclose(f); return -1; }
+    size_t got = fread(b, 1, (size_t)sz, f);
+    fclose(f);
+    if (got != (size_t)sz) { free(b); return -1; }
+
+    int ok = 1;
+    if (b[0] != 'M' || b[1] != 'Z') ok = 0;
+    uint32_t pe_off = rd32(b + 0x3c);
+    if (pe_off != 0x80u || memcmp(b + pe_off, "PE\0\0", 4) != 0) ok = 0;
+    uint16_t mach = rd16(b + pe_off + 4);
+    uint16_t nsec = rd16(b + pe_off + 6);
+    uint16_t magic = rd16(b + pe_off + 24);
+    uint16_t dllc = rd16(b + pe_off + 24 + 70);
+    uint32_t imp_rva = rd32(b + pe_off + 24 + 112 + 1 * 8);
+    uint32_t exc_rva = rd32(b + pe_off + 24 + 112 + 3 * 8);
+    uint32_t exc_sz  = rd32(b + pe_off + 24 + 112 + 3 * 8 + 4);
+    uint32_t rel_rva = rd32(b + pe_off + 24 + 112 + 5 * 8);
+    if (mach != want_machine || nsec != 5 || magic != 0x20b) ok = 0;
+    if ((dllc & 0x0140u) != 0x0140u) ok = 0; /* DYNAMIC_BASE | NX_COMPAT */
+    if (!imp_rva || !exc_rva || !exc_sz) ok = 0;
+    if (want_machine == 0x8664 && !rel_rva) ok = 0;
+    /* Verify 5 section names */
+    const char *want_s[5] = { ".text", ".rdata", ".pdata", ".data", ".reloc" };
+    for (int i = 0; i < 5; i++) {
+        if (strncmp((const char *)(b + 0x188 + i * 40), want_s[i], strlen(want_s[i])) != 0) ok = 0;
+    }
+    /* On x64: verify real .reloc DIR64 points into .text (0x1000..), .pdata entry is strictly 18B, and .data == "HELLO". */
+    if (ok && want_machine == 0x8664) {
+        uint32_t pdata_foff = rd32(b + 0x188 + 2 * 40 + 20);
+        uint32_t data_foff  = rd32(b + 0x188 + 3 * 40 + 20);
+        uint32_t rel_foff   = rd32(b + 0x188 + 4 * 40 + 20);
+        if (rd32(b + pdata_foff) != 0x1000u || rd32(b + pdata_foff + 4) != 0x1012u) ok = 0;
+        if (memcmp(b + data_foff, "HELLO", 5) != 0) ok = 0;
+        uint32_t page = rd32(b + rel_foff);
+        uint16_t ent  = rd16(b + rel_foff + 8);
+        if (page != 0x1000u || (ent & 0xf000u) != 0xa000u) ok = 0;
+    }
+    /* On arm64: verify .data == "HELLO" and .text uses PC-relative ADRP+ADD (rebase-safe, no hardcoded 0x140000000). */
+    if (ok && want_machine == 0xaa64) {
+        uint32_t text_foff = rd32(b + 0x188 + 0 * 40 + 20);
+        uint32_t text_vsz  = rd32(b + 0x188 + 0 * 40 + 8);
+        uint32_t data_foff = rd32(b + 0x188 + 3 * 40 + 20);
+        if (memcmp(b + data_foff, "HELLO", 5) != 0) ok = 0;
+        int found_adrp_add = 0;
+        for (uint32_t off = 20; off + 8 <= text_vsz; off += 4) {
+            uint32_t w0 = rd32(b + text_foff + off);
+            uint32_t w1 = rd32(b + text_foff + off + 4);
+            if ((w0 & 0x9f000000u) == 0x90000000u && (w1 & 0xffc00000u) == 0x91000000u) found_adrp_add = 1;
+        }
+        if (!found_adrp_add) ok = 0;
+    }
+    free(b);
+    return ok ? 0 : -1;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) { fputs("usage: check-tape-lower-pe64 SCRATCH_DIR\n", stderr); return 2; }
+    const char *scratch = argv[1];
+    if (tape_opset_init() != 0) return 2;
+    int pid = (int)getpid();
+    char pt[512], px64[512], pa64[512];
+    if (cx_fmt(pt, sizeof pt, "%s/pe64_%d.tape", scratch, pid) ||
+        cx_fmt(px64, sizeof px64, "%s/pe64_%d_x64.exe", scratch, pid) ||
+        cx_fmt(pa64, sizeof pa64, "%s/pe64_%d_a64.exe", scratch, pid)) return 2;
+
+    FILE *f = fopen(pt, "wb");
+    if (!f) return 2;
+    fputs(".unit 0 1:61\n.str msg 5:48454c4c4f\n.bss slot 16\nmain:\n.lea r1 msg\nimm r2 42\n.lea r3 slot\nstore64 r3 0 r2\nload64 r0 r3 0\nret\n.end\n", f);
+    fclose(f);
+
+    if (tape_lower_x64_pe64(pt, px64) != 0 || verify_pe64(px64, 0x8664) != 0) {
+        fprintf(stderr, "FAIL win/x86_64 PE64 emit/verify\n"); unlink(pt); return 1;
+    }
+    int rc_a = tape_lower_a64_pe64(pt, pa64);
+    int rc_v = rc_a == 0 ? verify_pe64(pa64, 0xaa64) : -99;
+    if (rc_a != 0 || rc_v != 0) {
+        fprintf(stderr, "FAIL win/arm64 PE64 emit/verify rc_a=%d rc_v=%d\n", rc_a, rc_v); unlink(pt); unlink(px64); return 1;
+    }
+    unlink(pt); unlink(px64); unlink(pa64);
+
+    /* Multi-page + >64 (70-entry) DIR64 base relocation test + null-rvas refusal negative control */
+    {
+        struct TapeImage mi;
+        memset(&mi, 0, sizeof mi);
+        unsigned char dummy_code[64];
+        memset(dummy_code, 0x90, sizeof dummy_code);
+        mi.code = dummy_code;
+        mi.len = 64;
+        if (tape_image_pe64(&mi, px64, 0x8664, 0, 5, 0, 0) == 0) {
+            fprintf(stderr, "FAIL null reloc_rvas neg\n"); return 1;
+        }
+        uint32_t rvas[70];
+        for (int i = 0; i < 35; i++) rvas[i] = 0x1010u + (uint32_t)i * 8u;
+        for (int i = 0; i < 35; i++) rvas[35 + i] = 0x2010u + (uint32_t)i * 8u;
+        if (tape_image_pe64(&mi, px64, 0x8664, rvas, 70, 0, 0) != 0) {
+            fprintf(stderr, "FAIL multipage 70-reloc emit\n"); return 1;
+        }
+        FILE *mf = fopen(px64, "rb");
+        if (!mf) return 1;
+        fseek(mf, 0, SEEK_END);
+        long msz = ftell(mf);
+        fseek(mf, 0, SEEK_SET);
+        unsigned char *mb = malloc((size_t)msz);
+        if (!mb || fread(mb, 1, (size_t)msz, mf) != (size_t)msz) { fclose(mf); free(mb); unlink(px64); return 1; }
+        fclose(mf);
+        uint32_t rdir_sz = rd32(mb + 0x98 + 112 + 5 * 8 + 4);
+        uint32_t r_foff  = rd32(mb + 0x188 + 4 * 40 + 20);
+        uint32_t p1 = rd32(mb + r_foff + 0), sz1 = rd32(mb + r_foff + 4);
+        uint32_t p2 = rd32(mb + r_foff + sz1 + 0), sz2 = rd32(mb + r_foff + sz1 + 4);
+        uint16_t e_last1 = rd16(mb + r_foff + 8 + 34 * 2);
+        uint16_t e_last2 = rd16(mb + r_foff + sz1 + 8 + 34 * 2);
+        free(mb);
+        unlink(px64);
+        if (rdir_sz != 160u || p1 != 0x1000u || sz1 != 80u || p2 != 0x2000u || sz2 != 80u ||
+            e_last1 != (uint16_t)(0xa000u | (0x10u + 34u * 8u)) ||
+            e_last2 != (uint16_t)(0xa000u | (0x10u + 34u * 8u))) {
+            fprintf(stderr, "FAIL multipage 70-reloc verify rdir=%u p1=%x/%u p2=%x/%u\n", rdir_sz, p1, sz1, p2, sz2);
+            return 1;
+        }
+    }
+
+    /* Stack probes (>4 KiB) */
+    unsigned char xbuf[64];
+    uint32_t abuf[16];
+    if (tape_x64_emit_chkstk(xbuf, 64, 4096) != 0 || tape_x64_emit_chkstk(xbuf, 64, 12288) != 28) {
+        fprintf(stderr, "FAIL x64 chkstk\n"); return 1;
+    }
+    if (tape_a64_emit_chkstk(abuf, 16, 4096) != 0 || tape_a64_emit_chkstk(abuf, 16, 12288) != 4) {
+        fprintf(stderr, "FAIL a64 chkstk\n"); return 1;
+    }
+
+    /* LP64 vs UCRT 32-bit long whitelist + negative control */
+    const char *m1 = tape_win_crt_bridge("ftell");
+    const char *m2 = tape_win_crt_bridge("strtol");
+    const char *m3 = tape_win_crt_bridge("fgetpos");
+    if (!m1 || strcmp(m1, "_ftelli64") != 0 || !m2 || strcmp(m2, "_strtoi64") != 0 ||
+        !m3 || strcmp(m3, "!") != 0) {
+        fprintf(stderr, "FAIL win crt bridge\n"); return 1;
+    }
+
+    /* Stage 2: Windows CXTB v1 Sink (arch_os=3 x64, arch_os=4 arm64) + W^X + unwind + icache + exit/atexit + DLL allowlist */
+    if (!tape_win_dll_allowed("kernel32.dll") || !tape_win_dll_allowed("ucrtbase.dll") ||
+        tape_win_dll_allowed("evil.dll")) {
+        fprintf(stderr, "FAIL win dll allowlist\n"); return 1;
+    }
+    char pc3[512], pc4[512];
+    if (cx_fmt(pc3, sizeof pc3, "%s/cxtb_%d_w64.cxtb", scratch, pid) ||
+        cx_fmt(pc4, sizeof pc4, "%s/cxtb_%d_wa64.cxtb", scratch, pid)) return 2;
+    f = fopen(pt, "wb");
+    if (!f) return 2;
+    fputs(".unit 0 1:61\n.bss slot 16\nmain:\n.lea r1 slot\nimm r2 42\nstore64 r1 0 r2\nload64 r0 r1 0\nret\n.end\n", f);
+    fclose(f);
+    unsigned char wkey[32];
+    for (int i = 0; i < 32; i++) wkey[i] = (unsigned char)(0x5a ^ i);
+    if (tape_lower_x64_cxtb_win(pt, pc3, wkey) != 0 || tape_lower_a64_cxtb_win(pt, pc4, wkey) != 0) {
+        fprintf(stderr, "FAIL win cxtb emit\n"); unlink(pt); return 1;
+    }
+    unlink(pt);
+
+    struct CxtbWinOps ops_ok = { sim_alloc, sim_rx_ok, sim_r_ok, sim_free, sim_add_uw, sim_del_uw, sim_icache };
+    struct CxtbWinOps ops_bad_rx = { sim_alloc, sim_rx_fail, sim_r_ok, sim_free, sim_add_uw, sim_del_uw, sim_icache };
+    struct CxtbWinOps ops_no_ic = { sim_alloc, sim_rx_ok, sim_r_ok, sim_free, sim_add_uw, sim_del_uw, 0 };
+    void *base3 = 0, *base4 = 0; size_t span3 = 0, span4 = 0;
+    g_sim_uw = 0; g_sim_ic = 0;
+    if (tape_cxtb_load_win(pc3, wkey, 3u, &ops_ok, &base3, &span3) != 0 || g_sim_uw != 1) {
+        fprintf(stderr, "FAIL win x64 cxtb load\n"); unlink(pc3); unlink(pc4); return 1;
+    }
+    if (tape_cxtb_load_win(pc3, wkey, 3u, &ops_bad_rx, &base4, &span4) == 0) {
+        fprintf(stderr, "FAIL win W^X neg\n"); unlink(pc3); unlink(pc4); return 1;
+    }
+    if (tape_cxtb_load_win(pc4, wkey, 4u, &ops_no_ic, &base4, &span4) == 0) {
+        fprintf(stderr, "FAIL win arm64 missing icache neg\n"); unlink(pc3); unlink(pc4); return 1;
+    }
+    if (tape_cxtb_load_win(pc4, wkey, 4u, &ops_ok, &base4, &span4) != 0 || g_sim_ic != 1) {
+        fprintf(stderr, "FAIL win arm64 cxtb load\n"); unlink(pc3); unlink(pc4); return 1;
+    }
+    sim_del_uw(base3); sim_free(base3, span3);
+    sim_del_uw(base4); sim_free(base4, span4);
+    unlink(pc3); unlink(pc4);
+
+    /* In-process exit + atexit LIFO (rejected before unwind, passes after unwind) */
+    tape_win_inproc_begin(0);
+    if (tape_win_inproc_exit(3) != -1) { fprintf(stderr, "FAIL exit before unwind neg\n"); return 1; }
+    g_at_seq = 0;
+    tape_win_inproc_begin(1);
+    tape_win_inproc_atexit(at_fn1);
+    tape_win_inproc_atexit(at_fn2);
+    if (tape_win_inproc_exit(3) != 3 || g_at_seq != 21) {
+        fprintf(stderr, "FAIL exit atexit lifo seq=%d\n", g_at_seq); return 1;
+    }
+
+    printf("TAPE_LOWER_PE64 PASS x64=0x8664 a64=0xaa64 pdata=1 reloc=DIR64 chkstk=2/2 crt_bridge=ok "
+           "win_cxtb=3,4 wx_neg=1 icache_neg=1 exit_lifo=21\n");
+    return 0;
+}
