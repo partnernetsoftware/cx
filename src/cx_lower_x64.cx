@@ -1,4 +1,4 @@
-/* x64 Tape image: byte offsets for both ELF and CXTB. Scratch: r10/r11, xmm0/xmm1. */
+/* x64 Tape image: byte offsets for ELF, Mach-O and CXTB. Scratch: r10/r11, xmm0/xmm1. */
 #pragma cx module cx_lower_x64
 #pragma cx use cx_tape_codec
 #pragma cx use cx_asm_x86_64
@@ -270,16 +270,71 @@ static void x64_mat_all_imm(struct TapeImage *e, uint32_t *dirty_mask, const int
     *dirty_mask = 0;
 }
 
-static int x64_build_image(struct TapeImage *e, const char *tape_path, int pic_cxtb) {
+static int x64_darwin_import(struct TapeImage *e, const char *name) {
+    e1(e, 0xff); e1(e, 0x15); /* call [rip + disp32] */
+    if (tape_lower_fix_add(&e->fixes, name, e->len, 7, 0)) return -1;
+    e4(e, 0);
+    return 0;
+}
+
+/* Tape calls can arrive with either stack parity. Anchor the unaligned SP
+ * before entering libSystem; r9 is Tape's frame pointer, not SysV scratch.
+ * The two write primitives also keep the live stdio loop state intact. */
+static int x64_darwin_call(struct TapeImage *e, const char *name, int write_fd, const int *raw_write) {
+    if (raw_write) e1(e, 0x50); /* push rax */
+    if (write_fd || raw_write) {
+        e4(e, 0x57565251u); /* push rcx, rdx, rsi, rdi */
+        e1(e, 0x41); e1(e, 0x50); /* r8 */
+    }
+    e1(e, 0x41); e1(e, 0x51); /* push r9 */
+    e1(e, 0x55); x64_mov_rr(e, 5, 4); /* push rbp; mov rbp, rsp */
+    x64_alu_ri(e, 4, 4, -16);
+    if (raw_write) {
+        x64_mov_rr(e, 10, raw_write[0]);
+        x64_mov_rr(e, 2, raw_write[1]);
+        x64_mov_rr(e, 6, 10);
+        x64_mov_ri(e, 7, 1);
+    } else if (write_fd) {
+        x64_mov_rr(e, 7, 2); x64_mov_rr(e, 6, 0); x64_mov_rr(e, 2, 1);
+    } else {
+        /* rax,rcx,rdx,rbx,rsi,rdi -> rdi,rsi,rdx,rcx,r8,r9. */
+        x64_mov_rr(e, 9, 7); x64_mov_rr(e, 7, 0);
+        x64_mov_rr(e, 8, 6); x64_mov_rr(e, 6, 1); x64_mov_rr(e, 1, 3);
+        e1(e, 0x31); e1(e, 0xc0); /* AL = 0 vector arguments for variadic calls */
+    }
+    if (x64_darwin_import(e, name)) return -1;
+    if (write_fd) {
+        /* Tape stdio retries -EINTR and records other negative errno values. */
+        x64_alu_rr(e, 0x85, 0, 0);
+        e1(e, 0x79); /* jns */
+        int done = e->len; e1(e, 0);
+        if (x64_darwin_import(e, "__error")) return -1;
+        x64_mem(e, 0, 4, 0, 0, 0);
+        e1(e, 0x48); e1(e, 0xf7); e1(e, 0xd8); /* neg rax */
+        e->code[done] = (unsigned char)(e->len - done - 1);
+    }
+    e1(e, 0xc9); /* leave */
+    e1(e, 0x41); e1(e, 0x59); /* pop r9 */
+    if (write_fd || raw_write) {
+        e1(e, 0x41); e1(e, 0x58);
+        e4(e, 0x595a5e5fu); /* pop rdi, rsi, rdx, rcx */
+    }
+    if (raw_write) e1(e, 0x58);
+    return 0;
+}
+
+enum { X64_IMAGE_ELF, X64_IMAGE_CXTB, X64_IMAGE_DARWIN };
+
+static int x64_build_image(struct TapeImage *e, const char *tape_path, int format) {
+    int darwin = format == X64_IMAGE_DARWIN;
     if (!x64_code_room(e, 64)) return -1;
 
     int raw_write_off = 0, raw_write_end = 0;
-    if (!pic_cxtb) {
+    if (format == X64_IMAGE_ELF) {
     /* Raw ELF programs write r0 to stdout before exit. Stdio replaces this tail. */
-    e1(e, 0x48); e1(e, 0x8b); e1(e, 0x04); e1(e, 0x24); /* mov rax, [rsp] (argc -> r0) */
-    e1(e, 0x48); e1(e, 0x8d); e1(e, 0x4c); e1(e, 0x24); e1(e, 0x08); /* lea rcx, [rsp+8] (argv -> r1) */
-    /* Preserve envp = argv + argc + 1 in a register outside Tape's register bank. */
-    e1(e, 0x4c); e1(e, 0x8d); e1(e, 0x7c); e1(e, 0xc1); e1(e, 0x08);
+    e4(e, 0x24048b48u); /* mov rax, [rsp] (argc -> r0) */
+    e4(e, 0x244c8d48u); e1(e, 8); /* lea rcx, [rsp+8] (argv -> r1) */
+    e4(e, 0xc17c8d4cu); e1(e, 8); /* lea r15, [rcx+rax*8+8] (envp) */
     e1(e, 0xe8);
     if (tape_lower_fix_add(&e->fixes, "main", e->len, 0, 0)) return -1;
     e4(e, 0);
@@ -296,12 +351,21 @@ static int x64_build_image(struct TapeImage *e, const char *tape_path, int pic_c
     raw_write_end = e->len;
     } else {
         /* C-ABI (rdi=argc, rsi=argv, rdx=envp) -> Tape-ABI (rax=r0, rcx=r1, r15=envp) trampoline. */
-        e1(e, 0x48); e1(e, 0x89); e1(e, 0xf8); /* mov rax, rdi */
-        e1(e, 0x48); e1(e, 0x89); e1(e, 0xf1); /* mov rcx, rsi */
-        e1(e, 0x49); e1(e, 0x89); e1(e, 0xd7); /* mov r15, rdx */
-        e1(e, 0xe9);                           /* jmp entry */
+        if (darwin) {
+            /* Both LC_MAIN and the memory sink return to a SysV caller.
+             * Save every nonvolatile register touched by the Tape bank. */
+            e4(e, 0xe5894855u); /* push rbp; mov rbp, rsp */
+            e4(e, 0x89574153u); e1(e, 0xf8); /* push rbx; push r15; mov eax, edi */
+        } else x64_mov_rr(e, 0, 7);
+        x64_mov_rr(e, 1, 6); /* mov rcx, rsi */
+        x64_mov_rr(e, 15, 2); /* mov r15, rdx */
+        e1(e, darwin ? 0xe8 : 0xe9); /* call or tail-jump to entry */
         e->entry_fix = e->len;
+        if (darwin && tape_lower_fix_add(&e->fixes, "main", e->len, 0, 0)) return -1;
         e4(e, 0);
+        if (darwin) {
+            e4(e, 0x5d5b5f41u); e1(e, 0xc3); /* pop r15, rbx, rbp; ret */
+        }
     }
 
     FILE *f = fopen(tape_path, "r");
@@ -357,6 +421,11 @@ static int x64_build_image(struct TapeImage *e, const char *tape_path, int pic_c
         int *vr = in.regs;
         int64_t *im = in.imm;
         const char *sym = in.sym;
+        if (darwin && sym && !strncmp(sym, "__tape_linux_", 13)) {
+            in.item = sym;
+            in.reason = "Linux helper unavailable on Darwin";
+            goto invalid_mem;
+        }
         int prev_lea_reg = last_lea_reg, prev_lea_pos = last_lea_pos;
         int prev_ld32_state = last_ld32_state, prev_ld32_reg = last_ld32_reg;
         int prev_ld32_base = last_ld32_base, prev_ld32_pos = last_ld32_pos, prev_ld32_imm_reg = last_ld32_imm_reg;
@@ -704,10 +773,10 @@ static int x64_build_image(struct TapeImage *e, const char *tape_path, int pic_c
             last_st_valid = 0; fp_slot_n = 0;
             break;
         }
-        case 25: /* .lea r s -> movabs r, sym_vaddr (ELF) or mov r, [rip+got] (CXTB PIC) */
-            if (pic_cxtb) {
+        case 25: /* .lea r s -> movabs r, sym_vaddr (ELF) or mov r, [rip+got] (PIC) */
+            if (format != X64_IMAGE_ELF) {
                 e_rex(e, 1, vr[0], 0, 0); e1(e, 0x8b); e_modrm(e, 0, vr[0], 5);
-                if (tape_lower_fix_add(&e->fixes, sym, e->len, 2, 0)) goto invalid_mem;
+                if (tape_lower_fix_add(&e->fixes, sym, e->len, darwin ? 6 : 2, 0)) goto invalid_mem;
                 e4(e, 0);
             } else {
                 e_rex(e, 1, 0, 0, vr[0]); e1(e, (unsigned char)(0xb8 + (vr[0] & 7)));
@@ -741,6 +810,25 @@ static int x64_build_image(struct TapeImage *e, const char *tape_path, int pic_c
                 e1(e, sym[3] == 'r' ? 0xc8 : 0xc0); /* ror/rol eax, imm8 or cl */
                 if (prev_count) e1(e, (unsigned char)prev_count);
                 goto call_done;
+            }
+            if (darwin && op == 29) {
+                x64_mat_all_imm(e, &dirty_mask, imm_val);
+                if (!strcmp(sym, "__tape_darwin_envp")) {
+                    x64_mov_rr(e, 0, 15);
+                    goto call_done;
+                }
+                int write_fd = !strcmp(sym, "__tape_write_fd");
+                const char *name = write_fd ? "write" : !strcmp(sym, "__tape_exit") ? "exit" :
+                                   !strncmp(sym, ".d.", 3) ? sym + 3 : 0;
+                if (name) {
+                    if (!*name || strlen(name) >= sizeof(e->fixes.entries[0].name)) {
+                        in.item = sym;
+                        in.reason = "invalid Darwin import name";
+                        goto invalid_mem;
+                    }
+                    if (x64_darwin_call(e, name, write_fd, 0)) goto invalid_mem;
+                    goto call_done;
+                }
             }
             if (op == 28 && vr[0] == prev_cmp_dst) {
                 /* Fuse cmp + setcc + movzx + test + jz into cmp + j<inv_cc>.
@@ -790,15 +878,19 @@ static int x64_build_image(struct TapeImage *e, const char *tape_path, int pic_c
             zext_mask = 0;
             base_mask = 0; last_st_valid = 0; fp_slot_n = 0;
             break; /* ret */
-        case 41: /* .write r_buf r_len -> SYS_write(1, buf, len) */
+        case 41: /* .write r_buf r_len -> write(1, buf, len) */
             x64_mat_imm(e, &dirty_mask, imm_val, vr[0]);
             x64_mat_imm(e, &dirty_mask, imm_val, vr[1]);
+            if (darwin) {
+                if (x64_darwin_call(e, "write", 0, vr)) goto invalid_mem;
+                break;
+            }
             x64_mov_rr(e, 10, vr[0]); x64_mov_rr(e, 11, vr[1]);
-            e1(e, 0x50); e1(e, 0x51); e1(e, 0x52); e1(e, 0x56); e1(e, 0x57); /* push rax,rcx,rdx,rsi,rdi */
+            e1(e, 0x50); e4(e, 0x57565251u); /* push rax,rcx,rdx,rsi,rdi */
             x64_mov_rr(e, 6, 10); x64_mov_rr(e, 2, 11); /* rsi=buf, rdx=len */
             x64_mov_ri(e, 7, 1); x64_mov_ri(e, 0, 1); /* rdi=1, rax=SYS_write */
             e1(e, 0x0f); e1(e, 0x05); /* syscall */
-            e1(e, 0x5f); e1(e, 0x5e); e1(e, 0x5a); e1(e, 0x59); e1(e, 0x58); /* pop rdi,rsi,rdx,rcx,rax */
+            e4(e, 0x595a5e5fu); e1(e, 0x58); /* pop rdi,rsi,rdx,rcx,rax */
             break;
         case 47: e1(e, 0x90); break; /* nop */
         case 48: case 49: case 50: case 51:
@@ -868,27 +960,24 @@ static int x64_build_image(struct TapeImage *e, const char *tape_path, int pic_c
         }
     }
     if (read_rc < 0) goto invalid_mem;
-    if (!pic_cxtb && in.saw_entry) strcpy(e->fixes.entries[0].name, "__entry");
+    e->entry = in.saw_entry ? "__entry" : "main";
+    if (format != X64_IMAGE_CXTB && in.saw_entry) strcpy(e->fixes.entries[0].name, "__entry");
+    if (darwin) { fclose(f); return 0; }
     if (in.is_stdio) {
         if (!x64_code_room(e, 64)) goto invalid_mem;
-        int exit_off = raw_write_off;
-        if (!pic_cxtb) {
-            int save_len = e->len;
-            e->len = raw_write_off;
-            x64_mov_rr(e, 7, 0); /* mov rdi, rax */
-            x64_mov_ri(e, 0, 60); /* mov rax, 60 */
-            e1(e, 0x0f); e1(e, 0x05); /* syscall */
+        int save_len = e->len;
+        if (format == X64_IMAGE_ELF) e->len = raw_write_off;
+        int exit_off = e->len;
+        x64_mov_rr(e, 7, 0); /* mov rdi, rax */
+        x64_mov_ri(e, 0, 60); /* mov rax, 60 */
+        e1(e, 0x0f); e1(e, 0x05); /* syscall */
+        if (format == X64_IMAGE_ELF) {
             while (e->len < save_len && e->len < raw_write_end) e1(e, 0x90);
             e->len = save_len;
-        } else {
-            exit_off = e->len;
-            x64_mov_rr(e, 7, 0); /* mov rdi, rax */
-            x64_mov_ri(e, 0, 60); /* mov rax, 60 */
-            e1(e, 0x0f); e1(e, 0x05); /* syscall */
         }
         if (tape_lower_label_add(&e->labels, "__tape_exit", exit_off) ||
             tape_lower_label_add(&e->labels, "__tape_write_fd", e->len)) goto invalid_mem;
-        e1(e, 0x51); e1(e, 0x52); e1(e, 0x56); e1(e, 0x57);
+        e4(e, 0x57565251u); /* push rcx, rdx, rsi, rdi */
         e1(e, 0x41); e1(e, 0x53);
         x64_mov_rr(e, 6, 0);
         x64_mov_rr(e, 7, 2);
@@ -896,7 +985,7 @@ static int x64_build_image(struct TapeImage *e, const char *tape_path, int pic_c
         x64_mov_ri(e, 0, 1);
         e1(e, 0x0f); e1(e, 0x05);
         e1(e, 0x41); e1(e, 0x5b);
-        e1(e, 0x5f); e1(e, 0x5e); e1(e, 0x5a); e1(e, 0x59);
+        e4(e, 0x595a5e5fu); /* pop rdi, rsi, rdx, rcx */
         e1(e, 0xc3);
     }
     int refs = tape_lower_linux_refs(&e->fixes);
@@ -921,7 +1010,27 @@ static int x64_build_image(struct TapeImage *e, const char *tape_path, int pic_c
         e1(e, 0xc3);
     }
     fclose(f);
-    e->entry = in.saw_entry ? "__entry" : "main";
+    return 0;
+}
+
+/* Both offsets are inside the 16 MiB text limit, so rel32 always fits. */
+static int x64_patch_branch(struct TapeImage *e, const struct TapeLowerFix *fix) {
+    int target = tape_lower_label_find(&e->labels, fix->name);
+    if (target < 0) {
+        fprintf(stderr, "REFUSE x64-lower: unresolved branch target %s\n", fix->name);
+        return -1;
+    }
+    tape_put_u32(e->code + fix->offset, (uint32_t)(target - (fix->offset + 4)));
+    return 0;
+}
+
+int tape_darwin_x64(struct TapeImage *e, const char *tape_path) {
+    if (!e || !tape_path || tape_opset_init() != 0) return -1;
+    if (x64_build_image(e, tape_path, X64_IMAGE_DARWIN)) return -1;
+    for (int i = 0; i < e->fixes.count; i++) {
+        const struct TapeLowerFix *fix = &e->fixes.entries[i];
+        if (fix->kind == 0 && x64_patch_branch(e, fix)) return -1;
+    }
     return 0;
 }
 
@@ -933,13 +1042,7 @@ static int x64_write_elf(struct TapeImage *e, const char *out_path) {
     for (int i = 0; i < e->fixes.count; i++) {
         const struct TapeLowerFix *fix = &e->fixes.entries[i];
         if (fix->kind == 0) {
-            int target = tape_lower_label_find(&e->labels, fix->name);
-            if (target < 0) {
-                fprintf(stderr, "REFUSE x64-lower: unresolved branch target %s\n", fix->name);
-                return -1;
-            }
-            int32_t rel = (int32_t)(target - (fix->offset + 4));
-            tape_put_u32(e->code + fix->offset, (uint32_t)rel);
+            if (x64_patch_branch(e, fix)) return -1;
         } else {
             int soff = tape_lower_data_find(&e->data, fix->name, 0);
             uint64_t vaddr = base_vaddr + data_off + (uint64_t)soff;
@@ -1120,7 +1223,7 @@ static int tape_lower_x64_common(const char *tape_path, const char *out_path, in
     if (!tape_path || !out_path || tape_opset_init() != 0) return 1;
     struct TapeImage *e = calloc(1, sizeof(*e));
     if (!e) return -1;
-    int rc = x64_build_image(e, tape_path, pic_cxtb);
+    int rc = x64_build_image(e, tape_path, pic_cxtb ? X64_IMAGE_CXTB : X64_IMAGE_ELF);
     if (!rc) rc = pic_cxtb ? x64_write_cxtb(e, out_path, key_digest) : x64_write_elf(e, out_path);
     tape_image_free(e);
     return rc;
