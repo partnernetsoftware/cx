@@ -1,6 +1,6 @@
 #include <stdio.h>
 
-typedef struct { long a; long b; } St;
+typedef struct { long long a; long long b; } St;
 typedef struct { int x; } En;
 typedef struct { St *queue; En *table; int cap; } Run;
 typedef struct { const char *p; long n; } Span;
@@ -13,10 +13,10 @@ static Node *get_str(const char *s) { g_node.m = (int)(unsigned char)s[0]; retur
 
 int main(void) {
     /* 1. Member struct-pointer arithmetic */
-    static long work[64];
+    static St work[4];
     Run run;
     int state_cap = 2;
-    run.queue = (St *)work;
+    run.queue = work;
     run.table = (En *)(run.queue + state_cap);
     run.cap = state_cap;
     long d1 = (char *)run.table - (char *)work;
