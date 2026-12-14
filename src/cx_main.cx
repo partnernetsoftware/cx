@@ -80,7 +80,7 @@ static int cx_streq(const char *a, const char *b) {
     return *a == *b;
 }
 
-static const char *driver_version = "cx 0.5.125 (logic, 6 emit targets, APE)\n";
+static const char *driver_version = "cx 0.5.126 (logic, 6 emit targets, APE)\n";
 
 /* Host callbacks required by src/cxmod.c */
 static char *g_planbuf = 0;
@@ -158,29 +158,66 @@ int cxm_planprint(char **opt, int nopt);
 int cxm_dependency_count(int u);
 int cxm_interface(char *path);
 
+static char g_read_err_path[4096];
+static int g_read_err_no;
+static unsigned int g_read_win_err;
+static unsigned int cx_win_last_err(void);
+static const char *cx_win_err_text(const char *path, unsigned int we);
+
+static void record_read_err(const char *path, int e) {
+    size_t n = strlen(path);
+    if (n >= sizeof g_read_err_path) {
+        static const char trunc[] = "...(truncated)";
+        size_t keep = sizeof g_read_err_path - sizeof trunc;
+        memcpy(g_read_err_path, path, keep);
+        memcpy(g_read_err_path + keep, trunc, sizeof trunc);
+    } else {
+        memcpy(g_read_err_path, path, n);
+        g_read_err_path[n] = 0;
+    }
+    g_read_err_no = e;
+    g_read_win_err = cx_win_last_err();
+}
+
+static const char *read_err_text(void) {
+    const char *ws = cx_win_err_text(g_read_err_path, g_read_win_err);
+    if (ws) return ws;
+    if (g_read_err_no == ENOENT) return "No such file or directory";
+    if (g_read_err_no == EISDIR) return "Is a directory";
+    if (g_read_err_no == EACCES || g_read_err_no == EPERM) return "Permission denied";
+    if (g_read_err_no == ENOTDIR) return "Not a directory";
+    if (g_read_err_no == ENOMEM) return "Out of memory";
+    return "I/O error";
+}
+
 static char *read_all(const char *path, int *missing) {
     if (missing) *missing = 0;
+    g_read_err_path[0] = 0;
+    g_read_err_no = 0;
+    g_read_win_err = 0;
     int fd = open(path, O_RDONLY);
     if (fd < 0) {
-        if (missing) *missing = errno == ENOENT;
+        int e = errno;
+        record_read_err(path, e);
+        if (missing) *missing = e == ENOENT;
         return 0;
     }
     size_t cap = 65536, n = 0;
     char *b = (char *)malloc(cap);
-    if (!b) { close(fd); return 0; }
+    if (!b) { int e = errno; record_read_err(path, e); close(fd); return 0; }
     for (;;) {
         if (n + 4096 > cap) {
             cap *= 2;
             char *nb = (char *)realloc(b, cap);
-            if (!nb) { free(b); close(fd); return 0; }
+            if (!nb) { int e = errno; record_read_err(path, e); free(b); close(fd); return 0; }
             b = nb;
         }
         ssize_t r = read(fd, b + n, cap - n - 1);
-        if (r < 0) { free(b); close(fd); return 0; }
+        if (r < 0) { int e = errno; record_read_err(path, e); free(b); close(fd); return 0; }
         if (r == 0) break;
         n += (size_t)r;
     }
-    if (close(fd) != 0) { free(b); return 0; }
+    if (close(fd) != 0) { int e = errno; record_read_err(path, e); free(b); return 0; }
     b[n] = 0;
     return b;
 }
@@ -269,9 +306,12 @@ static char *merge_planned_units(const char *plan_text, int tape_units) {
     return merged;
 }
 
+enum { CX_PP_MAX_ARGS = 256 };
+
 typedef struct {
     char name[64];
-    char params[8][32];
+    char *params;
+    int param_cap;
     int nparams;
     int is_variadic;
     char body[16384];
@@ -892,13 +932,24 @@ static int pp_paste_width(const char *p) {
 }
 
 /* Each top-level comma denotes a slot, even immediately before ')'. */
-static int pp_read_args(const char **pos, CxPpArg *args, int nparams) {
+static int pp_read_args(const char **pos, CxPpArg **out_args, int nparams) {
+    *out_args = 0;
     const char *p = *pos + 1;
     const char *first = pp_skip_space(p);
     if (*first == ')' && nparams == 0) { *pos = first + 1; return 0; }
-    int na = 0;
+    CxPpArg *args = 0;
+    int na = 0, cap = 0;
     for (;;) {
-        if (na == 8) return -1;
+        if (na == CX_PP_MAX_ARGS) { free(args); return -1; }
+        if (na == cap) {
+            int ncap = cap ? cap * 2 : 16;
+            if (ncap > CX_PP_MAX_ARGS) ncap = CX_PP_MAX_ARGS;
+            CxPpArg *next = (CxPpArg *)realloc(args, (size_t)ncap * sizeof(*args));
+            if (!next) { free(args); return -1; }
+            memset(next + cap, 0, (size_t)(ncap - cap) * sizeof(*args));
+            args = next;
+            cap = ncap;
+        }
         p = pp_skip_space(p);
         args[na].start = p;
         const char *end = p;
@@ -918,8 +969,8 @@ static int pp_read_args(const char **pos, CxPpArg *args, int nparams) {
         }
         args[na].end = end;
         na++;
-        if (*p == ')') { *pos = p + 1; return na; }
-        if (*p != ',') return -1;
+        if (*p == ')') { *pos = p + 1; *out_args = args; return na; }
+        if (*p != ',') { free(args); return -1; }
         p++;
     }
 }
@@ -938,8 +989,10 @@ static uint64_t pp_cond_macro(const char *name, const char **pos, int target_os,
     int midx = pp_find_macro(ms, nm, name, len);
     if (midx < 0 || ms[midx].nparams < 0)
         return pp_sym(name, len, target_os, ms, nm, 0, unk, depth, uns, eval);
-    CxPpArg args[8];
-    if (pp_read_args(&end, args, ms[midx].nparams) < 0 ||
+    CxPpArg *args = 0;
+    int na = pp_read_args(&end, &args, ms[midx].nparams);
+    free(args);
+    if (na < 0 ||
         memchr(name, '\n', (size_t)(end - name))) { *unk = 1; return 0; }
     size_t n = (size_t)(end - name);
     char *input = malloc(n + 1), *expanded = 0;
@@ -997,8 +1050,10 @@ static void pp_stringify(CxPpArg *args, int first, int last, char **out, size_t 
 
 static int pp_param(CxFnMacro *m, const char *start, const char *end) {
     size_t n = (size_t)(end - start);
-    for (int k = 0; k < m->nparams; k++)
-        if (strlen(m->params[k]) == n && strncmp(m->params[k], start, n) == 0) return k;
+    for (int k = 0; k < m->nparams; k++) {
+        const char *pk = m->params + (size_t)k * 32;
+        if (strlen(pk) == n && strncmp(pk, start, n) == 0) return k;
+    }
     if (m->is_variadic && n == 11 && strncmp(start, "__VA_ARGS__", 11) == 0) return m->nparams;
     return -1;
 }
@@ -1391,6 +1446,14 @@ static const char *pp_lp64_header(const char *name, int target_os) {
         "#define ULONG_MAX 18446744073709551615UL\n"
         "#define LLONG_MIN (-9223372036854775807LL - 1LL)\n#define LLONG_MAX 9223372036854775807LL\n"
         "#define ULLONG_MAX 18446744073709551615ULL\n"
+        "#ifdef _WIN32\n#define PATH_MAX 260\n"
+        "#elif defined(__APPLE__)\n#define PATH_MAX 1024\n"
+        "#else\n#define PATH_MAX 4096\n#endif\n"
+        "#define NAME_MAX 255\n"
+        "#ifdef __APPLE__\n#define PIPE_BUF 512\n#else\n#define PIPE_BUF 4096\n#endif\n"
+        "#define SSIZE_MAX LONG_MAX\n"
+        "#define IOV_MAX 1024\n"
+        "#define MB_LEN_MAX 16\n"
         "#endif\n";
     if (!strcmp(name, "stddef.h")) return
         "#ifndef __CX_STDDEF_H\n#define __CX_STDDEF_H 1\n"
@@ -1839,7 +1902,21 @@ static void expand_text_rec(const char *src, CxFnMacro *ms, int *nm, int depth,
                             char pn[32]; int pi = 0;
                             while (pp_idch(*q) && pi < 31) pn[pi++] = *q++;
                             pn[pi] = 0;
-                            if (pi > 0 && m->nparams < 8) strcpy(m->params[m->nparams++], pn);
+                            if (pi > 0) {
+                                if (m->nparams >= CX_PP_MAX_ARGS) {
+                                    fprintf(stderr, "cx: CXM-pp-macro-arguments %s\n", mn); pp_error = 1; return;
+                                }
+                                if (m->nparams == m->param_cap) {
+                                    int ncap = m->param_cap ? m->param_cap * 2 : 16;
+                                    if (ncap > CX_PP_MAX_ARGS) ncap = CX_PP_MAX_ARGS;
+                                    char *np = (char *)realloc(m->params, (size_t)ncap * 32);
+                                    if (!np) { pp_refuse_cond("macro-capacity"); return; }
+                                    m->params = np;
+                                    m->param_cap = ncap;
+                                }
+                                strcpy(m->params + (size_t)m->nparams * 32, pn);
+                                m->nparams++;
+                            }
                         }
                         while (*q == ' ' || *q == '\t' || (q[0] == '\\' && (q[1] == '\n' || (q[1] == '\r' && q[2] == '\n')))) {
                         if (*q == '\\') q += (q[1] == '\r' ? 3 : 2); else q++;
@@ -1978,13 +2055,13 @@ static void expand_text_rec(const char *src, CxFnMacro *ms, int *nm, int depth,
                         m->expanding = 0;
                         continue;
                     }
-                    CxPpArg args[8];
-                    memset(args, 0, sizeof args);
+                    CxPpArg *args = 0;
                     int na = 0;
                     if (m->nparams >= 0) {
                         const char *after = open;
-                        na = pp_read_args(&after, args, m->nparams);
+                        na = pp_read_args(&after, &args, m->nparams);
                         if (na < m->nparams || (!m->is_variadic && na != m->nparams)) {
+                            free(args);
                             fprintf(stderr, "cx: CXM-pp-macro-arguments %s\n", id); pp_error = 1; return;
                         }
                         *call->pos = after;
@@ -2073,6 +2150,7 @@ static void expand_text_rec(const char *src, CxFnMacro *ms, int *nm, int depth,
                         paste = 0;
                     }
                     for (int i = 0; i < na; i++) free(args[i].expanded);
+                    free(args);
                     if (sub) {
                         m->expanding = 1;
                         if (!pp_include_operand) sb_append(out, olen, ocap, pp_gap_text, 1);
@@ -3317,6 +3395,7 @@ static int cx_compile_growable(int is_arm64, const char *merged, int os_kind,
 }
 
 #if defined(_WIN32)
+static const struct CxtbHostOps *cx_cxtb_host_ops(void) { return 0; }
 #if defined(__MINGW32__)
 /* Create the directory atomically; only retry name collisions. */
 static char *mkdtemp(char *path) {
@@ -3333,6 +3412,17 @@ static char *mkdtemp(char *path) {
 #else
 unsigned int GetLastError(void);
 #endif
+static unsigned int cx_win_last_err(void) { return GetLastError(); }
+static const char *cx_win_err_text(const char *path, unsigned int we) {
+    if (path && path[0]) {
+        unsigned int attr = GetFileAttributesA(path);
+        if (attr != 0xffffffffu && (attr & 0x10u)) return "Is a directory";
+    }
+    if (we == 2u || we == 3u) return "No such file or directory";
+    if (we == 5u) return "Permission denied";
+    if (we == 267u) return "Is a directory";
+    return 0;
+}
 
 static int run_error_is_exec_block(const char *stage, unsigned int error) {
     if (!cx_streq(stage, "start")) return 0;
@@ -3648,11 +3738,33 @@ static int cx_pe64_run_inproc(const unsigned char *cximg1, size_t len, int argc,
 }
 #endif
 #else
+static uint32_t cx_host_uid(void) { return (uint32_t)geteuid(); }
+#ifndef __UNISA__
+extern void *mmap(void *addr, size_t len, int prot, int flags, int fd, long off);
+extern int mprotect(void *addr, size_t len, int prot);
+extern int munmap(void *addr, size_t len);
+static int64_t cx_host_mmap(void *a, size_t l, int p, int f, int fd, long o) {
+    void *r = mmap(a, l, p, f, fd, o);
+    return r == (void *)-1 ? -1 : (int64_t)(uintptr_t)r;
+}
+static int cx_host_mprotect(void *a, size_t l, int p) { return mprotect(a, l, p); }
+static int cx_host_munmap(void *a, size_t l) { return munmap(a, l); }
+#else
+static int64_t cx_host_mmap(void *a, size_t l, int p, int f, int fd, long o) { return __mmap(a, l, p, f, fd, o); }
+static int cx_host_mprotect(void *a, size_t l, int p) { return (int)__mprotect(a, l, p); }
+static int cx_host_munmap(void *a, size_t l) { return (int)__munmap(a, l); }
+#endif
+static const struct CxtbHostOps *cx_cxtb_host_ops(void) {
+    static const struct CxtbHostOps ops = { cx_host_uid, cx_host_mmap, cx_host_mprotect, cx_host_munmap };
+    return &ops;
+}
 static int cx_cli_launch(const char *path, char **args) {
     execve(path, args, (char **)environ);
     return 127;
 }
 static int cx_cli_native_windows(void) { return 0; }
+static unsigned int cx_win_last_err(void) { return 0; }
+static const char *cx_win_err_text(const char *path, unsigned int we) { (void)path; (void)we; return 0; }
 static int cx_pe64_run_inproc(const unsigned char *cximg1, size_t len, int argc, char **argv) {
     (void)cximg1; (void)len; (void)argc; (void)argv;
     return -1;
@@ -4233,8 +4345,12 @@ int main(int argc, char **argv) {
     if (cache_hit) { free(merged); return cached_rc; }
     if (pp_error) { RUN_COMPILE_ERROR("preprocess"); free(merged); return 1; }
     if (!merged) {
-        RUN_COMPILE_ERROR("read-units");
-        fprintf(stderr, "cx: failed to read planned units\n");
+        if (g_read_err_path[0]) {
+            fprintf(stderr, "cx: %s: %s\n", g_read_err_path, read_err_text());
+        } else {
+            RUN_COMPILE_ERROR("read-units");
+            fprintf(stderr, "cx: failed to read planned units\n");
+        }
         return g_check_only ? 1 : 2;
     }
 
@@ -4272,6 +4388,71 @@ int main(int argc, char **argv) {
             fprintf(stderr, "cx: CXM-tape-unsupported target=%s (only lnx/x86_64 and lnx/arm64 supported)\n", target);
             free(merged);
             return 1;
+        }
+        if (run_mode && is_x64 && getenv("CX_TAPE_BLOCK_CACHE")) {
+            const struct CxtbHostOps *hops = cx_cxtb_host_ops();
+            if (hops && cache_exe[0]) {
+                /* Full cache key: version + lowerer/codec build_id + opset + target + flags + merged.
+                 * CX_TAPE_CACHE_BUILD_ID is a test-only override hook for key-miss negative control. */
+                const char *bid = getenv("CX_TAPE_CACHE_BUILD_ID");
+                if (!bid || !bid[0]) bid = "cx_tape_codec:1de5093b028d9d74+cx_lower_x64:c4559879ac6679e5";
+                size_t mlen_k = strlen(merged);
+                size_t khdr_cap = 256 + strlen(bid) + strlen(target);
+                char *kbuf = malloc(khdr_cap + mlen_k + 1);
+                if (kbuf) {
+                    int kn = snprintf(kbuf, khdr_cap, "CXTB-KEY-v1|%s|%s|opset=1|%s|via_tape=1|",
+                                      driver_version, bid, target);
+                    memcpy(kbuf + kn, merged, mlen_k);
+                    char khex[65];
+                    cx_sha256_hex(kbuf, (size_t)kn + mlen_k, khex);
+                    free(kbuf);
+                    unsigned char kdig[32];
+                    for (int ki = 0; ki < 32; ki++) {
+                        int hi = khex[ki * 2] <= '9' ? khex[ki * 2] - '0' : (khex[ki * 2] | 32) - 'a' + 10;
+                        int lo = khex[ki * 2 + 1] <= '9' ? khex[ki * 2 + 1] - '0' : (khex[ki * 2 + 1] | 32) - 'a' + 10;
+                        kdig[ki] = (unsigned char)((hi << 4) | lo);
+                    }
+                    char cxtb_path[1088], idx_path[1088];
+                    snprintf(cxtb_path, sizeof cxtb_path, "%s.cxtb", cache_exe);
+                    snprintf(idx_path, sizeof idx_path, "%s.hot.idx", cache_exe);
+                    struct CxtbLoaded ld;
+                    int loaded = (tape_cxtb_load(cxtb_path, kdig, 0, idx_path, hops, &ld) == 0);
+                    if (!loaded && run_stage(cache_exe) == 0) {
+                        char tp[1056];
+                        snprintf(tp, sizeof tp, "%s/input.tape", run_dir);
+                        const struct TapeRuntime rt = {cx_libc_src_decimal, cx_libc_src_trig_reduce,
+                                                       cx_libc_src_arm_trig, cx_libc_src_arm_math,
+                                                       cx_libc_src_perror_linux, cx_libc_src_time_fmt,
+                                                       pp_time_helpers, cx_shared_unix_qsort_src, 0,
+                                                       cx_libc_src_tape_wide_math, cx_libc_src_tape_wide_format,
+                                                       cx_tape_abi_const, cx_shared_lnx_dir,
+                                                       cx_shared_sha256_src, cx_shared_unix_runv_src,
+                                                       cx_libc_src_string_extra, cx_shared_linux_time,
+                                                       cx_shared_linux_clock, cx_shared_linux_system};
+                        if (tape_compile_with_runtime(merged, tp, &rt) == 0 &&
+                            tape_lower_x64_cxtb(tp, cxtb_path, kdig) == 0) {
+                            loaded = (tape_cxtb_load(cxtb_path, kdig, 0, idx_path, hops, &ld) == 0);
+                        }
+                        unlink(tp);
+                        run_discard();
+                    }
+                    if (loaded) {
+                        free(merged);
+                        int run_argc = 1 + (run_arg_start > 0 && run_arg_start < argc ? argc - run_arg_start : 0);
+                        char **run_argv = calloc((size_t)run_argc + 1, sizeof(char *));
+                        run_argv[0] = (char *)cache_exe;
+                        for (int ri = 1; ri < run_argc; ri++) run_argv[ri] = argv[run_arg_start + ri - 1];
+                        fflush(stdout);
+                        fflush(stderr);
+                        int64_t (*entry_fn)(int64_t, char **, char **) =
+                            (int64_t (*)(int64_t, char **, char **))(void *)(ld.base + ld.entry_off);
+                        int64_t rv = entry_fn((int64_t)run_argc, run_argv, (char **)environ);
+                        free(run_argv);
+                        tape_cxtb_unload(&ld);
+                        return (int)(rv & 0xff);
+                    }
+                }
+            }
         }
         if (run_stage(cache_exe)) { free(merged); return 2; }
         const char *dst = run_mode ? run_image : (out_path ? out_path : "a.out");

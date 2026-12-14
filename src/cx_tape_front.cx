@@ -5,6 +5,42 @@
 #pragma cx use cx_builtin_abi
 #pragma cx use cx_abi_return
 
+static FILE *g_tf_fp = 0;
+static char g_tf_buf[65536];
+static size_t g_tf_len = 0;
+static void tf_buf_flush(void) {
+    if (g_tf_fp && g_tf_len) { fwrite(g_tf_buf, 1, g_tf_len, g_tf_fp); g_tf_len = 0; }
+}
+static void tf_buf_write(const char *s, size_t n) {
+    if (g_tf_len + n > sizeof g_tf_buf) tf_buf_flush();
+    if (n > sizeof g_tf_buf) { fwrite(s, 1, n, g_tf_fp); return; }
+    memcpy(g_tf_buf + g_tf_len, s, n);
+    g_tf_len += n;
+}
+static int tf_fprintf(FILE *fp, const char *fmt, ...) {
+    char tmp[1024];
+    va_list ap; va_start(ap, fmt);
+    int n = vsnprintf(tmp, sizeof tmp, fmt, ap);
+    va_end(ap);
+    if (n <= 0) return n;
+    size_t len = (size_t)n < sizeof tmp ? (size_t)n : sizeof tmp - 1;
+    if (fp == g_tf_fp) { tf_buf_write(tmp, len); return n; }
+    return (int)fwrite(tmp, 1, len, fp);
+}
+static int tf_fputs(const char *s, FILE *fp) {
+    size_t n = strlen(s);
+    if (fp == g_tf_fp) { tf_buf_write(s, n); return 0; }
+    return fputs(s, fp);
+}
+static int tf_fputc(int c, FILE *fp) {
+    char ch = (char)c;
+    if (fp == g_tf_fp) { tf_buf_write(&ch, 1); return c; }
+    return fputc(c, fp);
+}
+#define fprintf tf_fprintf
+#define fputs tf_fputs
+#define fputc tf_fputc
+
 struct FeAttrs {
     int align, packed, layout, priority[2];
 };
@@ -371,13 +407,14 @@ static int fe_ident(Fe *f, char *buf, size_t cap) {
 /* C typedefs, objects and enum constants share the ordinary namespace. */
 static int fe_ordinary(Fe *f, const char *name, int wanted) {
     int best = 0, kind = -1, id = -1;
+    char c0 = name[0];
     for (int family = 0; family < 3; family++) {
         int count = family == 0 ? f->symbols.nlocs : family == 1 ? f->symbols.ntds : f->symbols.nenums;
         for (int i = count - 1; i >= 0; i--) {
             int order = family == 0 ? f->symbols.locals[i].order : family == 1 ? f->symbols.typedefs[i].order : f->symbols.enums[i].order;
             if (order <= best) break;
             const char *s = family == 0 ? f->symbols.locals[i].name : family == 1 ? f->symbols.typedefs[i].name : f->symbols.enums[i].name;
-            if (strcmp(s, name) == 0) { best = order; kind = family; id = i; break; }
+            if (s[0] == c0 && strcmp(s, name) == 0) { best = order; kind = family; id = i; break; }
         }
     }
     return kind == wanted ? id : -1;
@@ -393,14 +430,20 @@ static int fe_find_enum(Fe *f, const char *name, int64_t *out) {
 static int fe_find_loc(Fe *f, const char *name) { return fe_ordinary(f, name, 0); }
 
 static int fe_find_glob(Fe *f, const char *name) {
-    for (int i = 0; i < f->symbols.nglobs; i++)
-        if (strcmp(f->symbols.globals[i].name, name) == 0) return i;
+    char c0 = name[0];
+    for (int i = 0; i < f->symbols.nglobs; i++) {
+        const char *s = f->symbols.globals[i].name;
+        if (s[0] == c0 && strcmp(s, name) == 0) return i;
+    }
     return -1;
 }
 
 static int fe_find_struct(Fe *f, const char *name, int is_union) {
-    for (int i = f->symbols.nstructs - 1; i >= 0; i--)
-        if (f->symbols.structs[i]->is_union == is_union && !strcmp(f->symbols.structs[i]->name, name)) return i;
+    char c0 = name[0];
+    for (int i = f->symbols.nstructs - 1; i >= 0; i--) {
+        const char *s = f->symbols.structs[i]->name;
+        if (f->symbols.structs[i]->is_union == is_union && s[0] == c0 && !strcmp(s, name)) return i;
+    }
     return -1;
 }
 
@@ -4157,8 +4200,88 @@ named_call: ;
     f->err = 1;
 }
 
+/* A frame slot is stable across two plain, nonvolatile reads. Keep the
+ * count in 1..31 for literals, -1-offset for locals, and 32-n for either
+ * complement, so a sum of 32 also checks variable identity. */
+static int fe_rotate_count(Fe *f, int complement) {
+    int paren = fe_eat_ch(f, '('), n;
+    fe_ws(f);
+    if (isdigit((unsigned char)*f->p)) {
+        uint64_t k;
+        if (!fe_number_type(f, &k) || !k || k > 32) return 0;
+        n = (int)k;
+        if (n == 32) {
+            if (complement || !fe_eat_ch(f, '-')) return 0;
+            n = fe_rotate_count(f, 1);
+        }
+    } else {
+        char name[FE_NAME_CAP];
+        int id = fe_ident(f, name, sizeof name) ? fe_find_loc(f, name) : -1;
+        if (id < 0) return 0;
+        struct FeLocal *v = &f->symbols.locals[id];
+        if (v->storage != FE_IN_FRAME || (v->type & ~(FT_CONST | FT_UNSIGNED)) != FT_INT) return 0;
+        n = -1 - v->off;
+    }
+    if (paren && !fe_eat_ch(f, ')')) return 0;
+    return complement ? 32 - n : n;
+}
+
+static int fe_rotate(Fe *f) {
+    char name[FE_NAME_CAP];
+    int group = fe_eat_ch(f, '(');
+    if (!fe_ident(f, name, sizeof name)) return 0;
+    int right = fe_eat(f, ">>");
+    if (!right && !fe_eat(f, "<<")) return 0;
+    int n = fe_rotate_count(f, 0);
+    if (!n || (group && !fe_eat_ch(f, ')')) || !fe_eat_ch(f, '|')) return 0;
+    group = fe_eat_ch(f, '(');
+    if (!fe_eat(f, name) || !fe_eat(f, right ? "<<" : ">>") ||
+        n + fe_rotate_count(f, 0) != 32 || (group && !fe_eat_ch(f, ')'))) return 0;
+    int len, prec;
+    if (fe_binary_token(f, &len, &prec) && prec > 3) return 0;
+    int id = fe_find_loc(f, name);
+    if (id < 0) return 0;
+    struct FeLocal *v = &f->symbols.locals[id];
+    if (v->storage != FE_IN_FRAME || (v->type & ~FT_CONST) != FT_UINT) return 0;
+    fe_load_width(f, 4, "r0", "r7", v->off);
+    if (n > 32) { n = 32 - n; right = !right; }
+    if (n < 0) fe_load_width(f, 4, "r1", "r7", -1 - n);
+    else fprintf(f->out, "imm r1 %d\n", n);
+    /* Dotted runtime names cannot collide with C identifiers. */
+    fputs(right ? "call .ror32\n" : "call .rol32\n", f->out);
+    fe_tag(f, FT_UINT);
+    return 1;
+}
+
+static int fe_peek_int_lit(Fe *f, uint64_t *out_val, int *out_u) {
+    const char *sp = f->p;
+    while (*sp == ' ' || *sp == '\t' || *sp == '\n' || *sp == '\r') sp++;
+    if (!isdigit((unsigned char)*sp) || *sp == '0') return 0;
+    const char *ep = sp;
+    uint64_t val = 0;
+    while (isdigit((unsigned char)*ep)) { val = val * 10u + (uint64_t)(*ep - '0'); ep++; }
+    int is_u = (*ep == 'u' || *ep == 'U');
+    const char *tp = ep + is_u;
+    while (*tp == ' ' || *tp == '\t' || *tp == '\n' || *tp == '\r') tp++;
+    if ((*tp != ';' && *tp != ')' && *tp != ',' && *tp != ']') || val > 2147483647ULL) return 0;
+    f->p = ep + is_u;
+    *out_val = val;
+    *out_u = is_u;
+    return 1;
+}
+
+static void fe_emit_loc_load(Fe *f, int t, int off, int tmp_r) {
+    if (t == FT_INT) fprintf(f->out, ".ld r0 r7 %d 4\nimm r%d 32\nshl64 r0 r0 r%d\nshr64 r0 r0 r%d\n", off, tmp_r, tmp_r, tmp_r);
+    else if (t == FT_UINT) fprintf(f->out, ".ld r0 r7 %d 4\n", off);
+    else fprintf(f->out, "load64 r0 r7 %d\n", off);
+}
+
 static void fe_binary(Fe *f, int min_prec) {
-    fe_primary(f);
+    const char *start = f->p;
+    if (min_prec > 3 || f->in_const_init || !fe_rotate(f)) {
+        f->p = start;
+        fe_primary(f);
+    }
     while (!f->err) {
         int len = 0, prec = 0, op = fe_binary_token(f, &len, &prec);
         if (!op || prec < min_prec || (op <= FB_OR && f->p[len] == '=')) return;
@@ -4237,6 +4360,46 @@ static void fe_ternary(Fe *f) {
 }
 
 static void fe_assignment(Fe *f) {
+    const char *save_p = f->p;
+    fe_ws(f);
+    if (!f->in_const_init && fe_ident_char(*f->p) && !isdigit((unsigned char)*f->p)) {
+        const char *id_s = f->p;
+        while (fe_ident_char(*f->p)) f->p++;
+        size_t id_n = (size_t)(f->p - id_s);
+        int len = 0, prec = 0, op = id_n < 64 ? fe_binary_token(f, &len, &prec) : 0;
+        if (op && op <= FB_OR && f->p[len] == '=') {
+            char nm[64]; memcpy(nm, id_s, id_n); nm[id_n] = 0;
+            int lid = fe_find_loc(f, nm);
+            if (lid >= 0 && f->symbols.locals[lid].storage == 0) {
+                int lt = f->symbols.locals[lid].type, loff = f->symbols.locals[lid].off;
+                if (lt == FT_INT || lt == FT_UINT || lt == FT_LONG || lt == FT_ULONG) {
+                    f->p += len + 1;
+                    uint64_t val = 0; int is_u = 0;
+                    if (fe_peek_int_lit(f, &val, &is_u)) {
+                        fe_emit_loc_load(f, lt, loff, 1);
+                        fprintf(f->out, "mov r1 r0\nimm r0 %llu\n", (unsigned long long)val);
+                        fe_tag(f, is_u ? FT_UINT : FT_INT);
+                        fe_compute(f, op, lt);
+                    } else {
+                        fe_assign_value(f);
+                        if (f->err) return;
+                        int rt = f->last_type;
+                        fputs("mov r5 r0\n", f->out);
+                        fe_emit_loc_load(f, lt, loff, 1);
+                        fputs("mov r1 r0\nmov r0 r5\n", f->out);
+                        fe_tag(f, rt);
+                        fe_compute(f, op, lt);
+                    }
+                    fe_normalize(f, lt);
+                    fprintf(f->out, (lt == FT_INT || lt == FT_UINT) ? ".st r7 %d r0 4\n" : "store64 r7 %d r0\n", loff);
+                    fe_tag(f, lt);
+                    f->place = 0;
+                    return;
+                }
+            }
+        }
+    }
+    f->p = save_p;
     fe_ternary(f);
     if (f->err) return;
     int len = 0, prec = 0, op = fe_binary_token(f, &len, &prec);
@@ -5906,6 +6069,7 @@ int tape_c_to_asm_with_runtime(const char *c_src, const char *tape_out_path, con
     /* The caller owns the source through emission. */
     FILE *out = fopen(tape_out_path, "w");
     if (!out) return -1;
+    g_tf_fp = out; g_tf_len = 0;
 
     Fe f;
     memset(&f, 0, sizeof(f));
@@ -6217,6 +6381,7 @@ int tape_c_to_asm_with_runtime(const char *c_src, const char *tape_out_path, con
     free(f.symbols.functions);
     free(f.callbacks.cb);
     fprintf(out, ".end\n");
+    tf_buf_flush(); g_tf_fp = 0;
     fclose(out);
     if (f.err) fprintf(stderr, "cx: Tape parser stopped near %.48s\n", f.p);
     for (int i = 0; i < numeric_count; i++) free(numeric_source[i]);
@@ -6228,3 +6393,7 @@ int tape_c_to_asm_with_runtime(const char *c_src, const char *tape_out_path, con
 int tape_c_to_asm(const char *c_src, const char *tape_out_path) {
     return tape_c_to_asm_with_runtime(c_src, tape_out_path, 0);
 }
+
+#undef fprintf
+#undef fputs
+#undef fputc
