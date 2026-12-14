@@ -196,9 +196,37 @@ void tape_lower_data_free(struct TapeLowerData *d) {
     free(d->long_line);
 }
 
-int tape_lower_write_elf(const char *path, int machine, uint64_t base, size_t code_off,
-                         const void *code, size_t code_size, size_t data_off,
-                         const struct TapeLowerData *data) {
+/* The image owns text, data/BSS, symbols and fixups. Text positions use
+ * encoder units (x64 bytes, A64 words); file offsets are always bytes. */
+enum { TAPE_LOWER_LABEL_SLOTS = 1 << 19, TAPE_LOWER_FIX_CAP = 1 << 20 };
+
+struct TapeLowerLabels {
+    struct TapeLowerSym *slots;
+    unsigned count, capacity, last_slot;
+};
+
+struct TapeLowerFix {
+    char name[64];
+    int offset, kind, reg;
+};
+
+struct TapeLowerFixes {
+    struct TapeLowerFix *entries;
+    int count, capacity;
+};
+
+struct TapeImage {
+    unsigned char *code;
+    int len, cap, overflow, entry_fix;
+    const char *entry;
+    struct TapeLowerData data;
+    struct TapeLowerLabels labels;
+    struct TapeLowerFixes fixes;
+};
+
+int tape_image_elf(const struct TapeImage *e, const char *path, int machine,
+                   uint64_t base, size_t code_off, size_t code_size, size_t data_off) {
+    const struct TapeLowerData *data = &e->data;
     size_t total = data_off + (size_t)(data->length ? data->length : 16);
     unsigned char *elf = calloc(1, total);
     if (!elf) return -1;
@@ -218,7 +246,7 @@ int tape_lower_write_elf(const char *path, int machine, uint64_t base, size_t co
     tape_put_u64(elf + 96, total);
     tape_put_u64(elf + 104, total + (unsigned)data->bss);
     tape_put_u64(elf + 112, 0x1000);
-    memcpy(elf + code_off, code, code_size);
+    memcpy(elf + code_off, e->code, code_size);
     if (data->length) memcpy(elf + data_off, data->bytes, (size_t)data->length);
     FILE *out = fopen(path, "wb");
     if (!out) { free(elf); return -1; }
@@ -228,31 +256,6 @@ int tape_lower_write_elf(const char *path, int machine, uint64_t base, size_t co
     free(elf);
     return 0;
 }
-
-enum { TAPE_LOWER_LABEL_SLOTS = 1 << 19, TAPE_LOWER_FIX_CAP = 1 << 20 };
-
-struct TapeLowerLabels {
-    struct TapeLowerSym *slots;
-    unsigned count, capacity, last_slot;
-};
-
-struct TapeLowerFix {
-    char name[64];
-    int offset, kind, reg;
-};
-
-struct TapeLowerFixes {
-    struct TapeLowerFix *entries;
-    int count, capacity;
-};
-
-struct X64Emit {
-    unsigned char *code;
-    int len, cap;
-    struct TapeLowerData data;
-    struct TapeLowerLabels labels;
-    struct TapeLowerFixes fixes;
-};
 
 struct CxtbHostOps {
     uint32_t (*uid_fn)(void);
@@ -271,15 +274,6 @@ struct CxtbLoaded {
     int used_direct_mmap;
     int was_hot_hit;
     const struct CxtbHostOps *ops;
-};
-
-struct A64Emit {
-    uint32_t *code;
-    int nwords, capacity;
-    int overflow;
-    struct TapeLowerData data;
-    struct TapeLowerLabels labels;
-    struct TapeLowerFixes fixes;
 };
 
 static unsigned lower_label_slot(const struct TapeLowerSym *slots, unsigned cap, const char *name) {
@@ -376,15 +370,13 @@ struct TapeLowerInput {
     const char *sym;
 };
 
-/* Return 1 for an instruction, 0 for EOF or .end, and -1 for refusal.
- * A null register map selects the legacy A64 text and register rules. */
-int tape_lower_next(struct TapeLowerInput *in, struct TapeLowerData *data,
-                    struct TapeLowerLabels *labels, FILE *f, int offset,
-                    const int *reg_map, int *opcode) {
-    int a64 = !reg_map;
+/* Internal r0..r7, not native argument registers (facts/tape-lower-abi.tsv). */
+int tape_lower_next(struct TapeLowerInput *in, struct TapeImage *e, FILE *f,
+                    int a64, int *opcode) {
+    static const int x64_regs[8] = {0, 1, 2, 3, 6, 7, 8, 9};
     for (;;) {
         char *p;
-        int rc = tape_lower_read_line(data, f, in->scratch, a64 ? 512 : 1024, &p);
+        int rc = tape_lower_read_line(&e->data, f, in->scratch, a64 ? 512 : 1024, &p);
         if (rc < 0) {
             in->line_no++;
             in->item = "text";
@@ -408,12 +400,12 @@ int tape_lower_next(struct TapeLowerInput *in, struct TapeLowerData *data,
         if (n > 1 && p[n - 1] == ':') {
             p[n - 1] = 0;
             if (!a64 && !strcmp(p, "__entry")) in->saw_entry = 1;
-            if (tape_lower_label_add(labels, p, offset)) return -1;
+            if (tape_lower_label_add(&e->labels, p, e->len)) return -1;
             continue;
         }
         int bss = strcmp(p, ".bss") == 0;
         if (bss || strcmp(p, ".str") == 0) {
-            if (nt != 3 || tape_lower_data_add(data, toks[1], toks[2], bss)) {
+            if (nt != 3 || tape_lower_data_add(&e->data, toks[1], toks[2], bss)) {
                 in->reason = "invalid data record or data limit";
                 return -1;
             }
@@ -431,7 +423,7 @@ int tape_lower_next(struct TapeLowerInput *in, struct TapeLowerData *data,
                 if (nr == 4) return -1;
                 int r = tape_parse_reg(arg);
                 if (r < 0 && !a64) return -1;
-                in->regs[nr++] = a64 ? 19 + (r < 0 ? 0 : r) : reg_map[r];
+                in->regs[nr++] = a64 ? 19 + (r < 0 ? 0 : r) : x64_regs[r];
             } else if (kind == 'i' || kind == 'c') {
                 if (ni == 2) return -1;
                 in->imm[ni++] = (long long)strtol(arg, 0, 10);
@@ -457,9 +449,10 @@ int tape_lower_linux_refs(const struct TapeLowerFixes *f) {
     return refs;
 }
 
-void tape_lower_free(struct TapeLowerData *data, struct TapeLowerLabels *labels,
-                     struct TapeLowerFixes *fixes) {
-    tape_lower_data_free(data);
-    free(labels->slots);
-    free(fixes->entries);
+void tape_image_free(struct TapeImage *e) {
+    tape_lower_data_free(&e->data);
+    free(e->labels.slots);
+    free(e->fixes.entries);
+    free(e->code);
+    free(e);
 }

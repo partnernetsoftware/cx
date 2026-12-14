@@ -230,9 +230,9 @@ const char *tape_opset_rows(void);
 
 #if !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_codec src-sha256 1de5093b028d9d74 -- generated, do not edit */
-#ifndef CXIF_cx_tape_codec_1de5093b028d9d74
-#define CXIF_cx_tape_codec_1de5093b028d9d74
+/* CXIF v0 module cx_tape_codec src-sha256 8f147bc0b525c74d -- generated, do not edit */
+#ifndef CXIF_cx_tape_codec_8f147bc0b525c74d
+#define CXIF_cx_tape_codec_8f147bc0b525c74d
 enum { TAPE_LOWER_DATA_CAP = 16 << 20, TAPE_LOWER_SYM_CAP = 8192 };
 struct TapeLowerSym { char name[64]; int offset; };
 struct TapeLowerData { unsigned char *bytes; struct TapeLowerSym *symbols; char *long_line; int length, capacity, bss, count, symbol_capacity; int line_capacity; int cursor, filled; char input[4096]; };
@@ -240,10 +240,9 @@ enum { TAPE_LOWER_LABEL_SLOTS = 1 << 19, TAPE_LOWER_FIX_CAP = 1 << 20 };
 struct TapeLowerLabels { struct TapeLowerSym *slots; unsigned count, capacity, last_slot; };
 struct TapeLowerFix { char name[64]; int offset, kind, reg; };
 struct TapeLowerFixes { struct TapeLowerFix *entries; int count, capacity; };
-struct X64Emit { unsigned char *code; int len, cap; struct TapeLowerData data; struct TapeLowerLabels labels; struct TapeLowerFixes fixes; };
+struct TapeImage { unsigned char *code; int len, cap, overflow, entry_fix; const char *entry; struct TapeLowerData data; struct TapeLowerLabels labels; struct TapeLowerFixes fixes; };
 struct CxtbHostOps { uint32_t (*uid_fn)(void); int64_t (*mmap_fn)(void *addr, size_t len, int prot, int flags, int fd, long off); int (*mprotect_fn)(void *addr, size_t len, int prot); int (*munmap_fn)(void *addr, size_t len); };
 struct CxtbLoaded { unsigned char *base; size_t span; uint32_t entry_off; uint32_t export_count; int64_t load_ns; int64_t hash_ns; int used_direct_mmap; int was_hot_hit; const struct CxtbHostOps *ops; };
-struct A64Emit { uint32_t *code; int nwords, capacity; int overflow; struct TapeLowerData data; struct TapeLowerLabels labels; struct TapeLowerFixes fixes; };
 struct TapeLowerInput { char scratch[1024]; int line_no, is_stdio, saw_entry; const char *item, *reason; int regs[4]; int64_t imm[2]; const char *sym; };
 int tape_opset_init(void);
 int tape_find_op(const char *name, const char **shape);
@@ -256,17 +255,17 @@ int tape_lower_read_line(struct TapeLowerData *d, FILE *f, char *scratch, int si
 int tape_lower_data_add(struct TapeLowerData *d, const char *name, const char *text, int bss);
 int tape_lower_data_find(const struct TapeLowerData *d, const char *name, int prefer_initialized);
 void tape_lower_data_free(struct TapeLowerData *d);
-int tape_lower_write_elf(const char *path, int machine, uint64_t base, size_t code_off, const void *code, size_t code_size, size_t data_off, const struct TapeLowerData *data);
+int tape_image_elf(const struct TapeImage *e, const char *path, int machine, uint64_t base, size_t code_off, size_t code_size, size_t data_off);
 int tape_lower_label_add(struct TapeLowerLabels *l, const char *name, int offset);
 int tape_lower_label_find(const struct TapeLowerLabels *l, const char *name);
 int tape_lower_fix_add(struct TapeLowerFixes *f, const char *name, int offset, int kind, int reg);
 int tape_parse_reg(const char *tok);
 int tape_split(char *p, char **toks, int cap, int a64);
 int tape_record(char *line);
-int tape_lower_next(struct TapeLowerInput *in, struct TapeLowerData *data, struct TapeLowerLabels *labels, FILE *f, int offset, const int *reg_map, int *opcode);
+int tape_lower_next(struct TapeLowerInput *in, struct TapeImage *e, FILE *f, int a64, int *opcode);
 void tape_lower_refuse(const struct TapeLowerInput *in, const char *arch);
 int tape_lower_linux_refs(const struct TapeLowerFixes *f);
-void tape_lower_free(struct TapeLowerData *data, struct TapeLowerLabels *labels, struct TapeLowerFixes *fixes);
+void tape_image_free(struct TapeImage *e);
 #endif
 #endif
 
@@ -299,9 +298,9 @@ void asm_x64_load_rbp_s32(unsigned char *buf, int *len, int cap, int reg, int of
     !defined(CX_SEED_SKIP_cx_tape_codec) && \
     !defined(CX_SEED_SKIP_cx_asm_x86_64) && \
     !defined(CX_SEED_SKIP_cx_lower_x64)
-/* CXIF v0 module cx_lower_x64 src-sha256 c4559879ac6679e5 -- generated, do not edit */
-#ifndef CXIF_cx_lower_x64_c4559879ac6679e5
-#define CXIF_cx_lower_x64_c4559879ac6679e5
+/* CXIF v0 module cx_lower_x64 src-sha256 46ba277a207b19bd -- generated, do not edit */
+#ifndef CXIF_cx_lower_x64_46ba277a207b19bd
+#define CXIF_cx_lower_x64_46ba277a207b19bd
 struct X64FpSlot { int w, has_reg, reg, has_base, breg, has_zext32; int32_t off, bdisp; };
 struct CxtbHotRec { uint32_t magic, ver; uint64_t dev, ino, size; int64_t mtime_sec, mtime_nsec; unsigned char key_digest[32]; };
 int tape_lower_x64_elf(const char *tape_path, const char *elf_path);
@@ -315,9 +314,9 @@ int tape_cxtb_load(const char *path, const unsigned char *expect_key, int force_
     !defined(CX_SEED_SKIP_cx_tape_codec) && \
     !defined(CX_SEED_SKIP_cx_asm_arm64) && \
     !defined(CX_SEED_SKIP_cx_lower_a64)
-/* CXIF v0 module cx_lower_a64 src-sha256 b4810da1e7df8c3f -- generated, do not edit */
-#ifndef CXIF_cx_lower_a64_b4810da1e7df8c3f
-#define CXIF_cx_lower_a64_b4810da1e7df8c3f
+/* CXIF v0 module cx_lower_a64 src-sha256 9bb32b16be380411 -- generated, do not edit */
+#ifndef CXIF_cx_lower_a64_9bb32b16be380411
+#define CXIF_cx_lower_a64_9bb32b16be380411
 enum { A64_MAX_WORDS = 1 << 22 };
 int tape_lower_a64_elf(const char *tape_path, const char *elf_path);
 #endif
