@@ -162,7 +162,7 @@ key = SHA256(
 |---|---|---|---|
 | **v0.5.126** | **Linux x86_64** | Direct file `mmap`: `.text` RX (shared pages), `.rodata` R, `.data`/GOT RW | Automatic copy fallback on `noexec` / SELinux `execmem` denials. |
 | **v0.5.127** | **Windows x64** | Reuse `v0.5.124` CXIMG1 in-process loader: `VirtualAlloc(PAGE_READWRITE)` -> copy verified private buffer -> `VirtualProtect` (`.text` `PAGE_EXECUTE_READ`, `.rodata` `PAGE_READONLY`) + `RtlAddFunctionTable` (`.pdata`) | Strictly **zero DLL/EXE written to disk** (D9); `.cxtb` is a pure data file. |
-| **v0.5.127** | **macOS arm64** | `mmap(..., MAP_PRIVATE\|MAP_ANON\|MAP_JIT)` + `pthread_jit_write_protect_np(0)` during copy -> `pthread_jit_write_protect_np(1)` + `sys_icache_invalidate()`; `.rodata` mapped R-only | Native Apple Silicon hardened-runtime W^X without per-block `codesign`. |
+| **v0.5.127** | **macOS arm64** | One `MAP_PRIVATE\|MAP_ANON\|MAP_JIT` mapping. With per-thread protection, bracket the copy with `pthread_jit_write_protect_np(0)` and `(1)`. Otherwise map RW, copy, then require `mprotect` RX. Invalidate the instruction cache before entry in either case. | Mapping or permission failure refuses execution. No unprotected RWX fallback. |
 
 The current ad-hoc Darwin host does not use Hardened Runtime. Enabling Hardened Runtime requires com.apple.security.cs.allow-jit. Refuse block execution when JIT capability is absent; test this failure without falling back to a disk executable. Report arm64 block vs default timing separately.
 
