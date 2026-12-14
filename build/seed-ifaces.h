@@ -120,17 +120,17 @@ int sl_read(const char **pp, unsigned char *out, int cap, int width);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_tape_stdio_gen)
-/* CXIF v0 module cx_tape_stdio_gen src-sha256 79785592a9db55ab -- generated, do not edit */
-#ifndef CXIF_cx_tape_stdio_gen_79785592a9db55ab
-#define CXIF_cx_tape_stdio_gen_79785592a9db55ab
+/* CXIF v0 module cx_tape_stdio_gen src-sha256 986c946a1021f924 -- generated, do not edit */
+#ifndef CXIF_cx_tape_stdio_gen_986c946a1021f924
+#define CXIF_cx_tape_stdio_gen_986c946a1021f924
 const char *tape_stdio_text(int part);
 #endif
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_builtin_abi)
-/* CXIF v0 module cx_builtin_abi src-sha256 ba8616e7b5c7db28 -- generated, do not edit */
-#ifndef CXIF_cx_builtin_abi_ba8616e7b5c7db28
-#define CXIF_cx_builtin_abi_ba8616e7b5c7db28
+/* CXIF v0 module cx_builtin_abi src-sha256 4f0851faf1bc0d8e -- generated, do not edit */
+#ifndef CXIF_cx_builtin_abi_4f0851faf1bc0d8e
+#define CXIF_cx_builtin_abi_4f0851faf1bc0d8e
 int builtin_unsigned_char(int os_kind, int arm64);
 const char *builtin_abi_time_decls(void);
 const char *builtin_abi_header_decls(int stdlib);
@@ -163,9 +163,9 @@ const char *fe_grouped_call(const char *p, char *name, int cap);
     !defined(CX_SEED_SKIP_cx_builtin_abi) && \
     !defined(CX_SEED_SKIP_cx_abi_return) && \
     !defined(CX_SEED_SKIP_cx_tape_front)
-/* CXIF v0 module cx_tape_front src-sha256 6d907e7b1ac51d5d -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_6d907e7b1ac51d5d
-#define CXIF_cx_tape_front_6d907e7b1ac51d5d
+/* CXIF v0 module cx_tape_front src-sha256 73eade7052e73519 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_73eade7052e73519
+#define CXIF_cx_tape_front_73eade7052e73519
 struct FeAttrs { int align, packed, layout, priority[2]; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
 enum { FE_SYMBOL_CAP = 8192, FE_NAME_CAP = 128, FE_FIELD_CAP = 1024, FE_MAX_LOOPS = 16 };
