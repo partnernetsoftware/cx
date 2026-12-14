@@ -1,0 +1,188 @@
+/* Linux host check. The 25 s D6 smoke remains separate. Timed samples
+ * exclude compilation and output validation. Each case runs on one lane. */
+#define TABLE "facts/tape-bench-ratchet.tsv"
+enum { CASES = 5, SAMPLES = 3, LANES = 3 };
+static const char *names[] = {"qsort", "sieve", "fib", "hash", "matmul"};
+static const char *answers[] = {"1073967462\n", "3562115\n", "14930352\n", "3782319205\n", "21068600\n"};
+struct Case {
+    char bin[2][PATH_MAX];
+    long ns[2][SAMPLES];
+};
+static struct Case cases[CASES];
+
+/* Exact decimal input, up to nine places. Reject exponents, NaN and junk. */
+static double ratio_value(const char *p) {
+    if (p[0] < '0' || p[0] > '9' || p[1] != '.') return 0;
+    size_t n = strspn(p+2, "0123456789");
+    if (!n || n > 9 || p[2+n] != '\n') return 0;
+    return strtod(p, NULL);
+}
+
+#define INITIAL "metric\tmax_ratio\ngeomean\t1.60\n"
+static double ceiling(const char *text) {
+    if (strncmp(text, INITIAL, sizeof INITIAL - 1)) return 0;
+    double cap = 1.60;
+    for (const char *p = text + sizeof INITIAL - 1; *p; p = strchr(p, '\n') + 1) {
+        if (strncmp(p, "geomean\t", 8)) return 0;
+        double next = ratio_value(p + 8);
+        if (next <= 0 || next >= cap) return 0;
+        cap = next;
+    }
+    return cap;
+}
+
+static double read_limit(void) {
+    size_t n = 0;
+    char *text = cx_read(TABLE, &n);
+    double cap = text && strlen(text) == n ? ceiling(text) : 0;
+    /* In a checkout, also protect already committed reductions against
+     * truncation or rewriting. CI fetches the parent as well as HEAD. */
+    if (cap && access(".git", F_OK) == 0) {
+        char *history[] = {"git", "log", "-2", "--format=%H", "--", TABLE, NULL};
+        char *ids = NULL;
+        size_t len = 0;
+        if (cx_runv_timeout(history, 3, &ids, &len)) cap = 0;
+        char *save = NULL;
+        for (char *id = ids ? strtok_r(ids, "\n", &save) : NULL; id && cap; id = strtok_r(NULL, "\n", &save)) {
+            char ref[128], *previous = NULL;
+            char *show[] = {"git", "show", ref, NULL};
+            size_t bytes = 0;
+            if (cx_fmt(ref, sizeof ref, "%s:%s", id, TABLE) || cx_runv_timeout(show, 3, &previous, &bytes) ||
+                !previous || !bytes || bytes > n || memcmp(previous, text, bytes)) cap = 0;
+            free(previous);
+        }
+        free(ids);
+    }
+    free(text);
+    return cap;
+}
+
+/* Release notes mark the freeze commit. A rehearsal may select a stricter
+ * target, never replace the current version's ceiling with a looser one. */
+static double freeze_limit(char *version, int *freeze) {
+    char notes[128];
+    size_t n = 0;
+    char *v = cx_read("VERSION", &n);
+    if (!v || !n || strlen(v) != n) { free(v); return 0; }
+    v[strcspn(v, "\r\n")] = 0;
+    int err = cx_fmt(version, 64, "v%s", v);
+    free(v);
+    if (err || cx_fmt(notes, sizeof notes, "release/notes-%s.md", version)) return 0;
+    const char *requested = getenv("CX_TAPE_FREEZE_TARGET");
+    int exists = access(notes, F_OK) == 0;
+    if (!exists && errno != ENOENT) return 0;
+    *freeze = exists || requested;
+    char *table = cx_read("facts/tape-bench-targets.tsv", &n);
+    const char *header = "version\tmax_ratio\n";
+    if (!table || strlen(table) != n || strncmp(table, header, strlen(header))) { free(table); return 0; }
+    double current = 0, selected = 0;
+    for (char *p = table + strlen(header); *p; ) {
+        char *tab = strchr(p, '\t'), *end = strchr(p, '\n');
+        if (!tab || !end || tab >= end || *p != 'v') { free(table); return 0; }
+        *tab = 0;
+        double value = ratio_value(tab+1);
+        if (!value || (!strcmp(p, version) && current) || (requested && !strcmp(p, requested) && selected)) {
+            free(table);
+            return 0;
+        }
+        if (!strcmp(p, version)) current = value;
+        if (requested && !strcmp(p, requested)) selected = value;
+        p = end+1;
+    }
+    free(table);
+    if (requested && (!selected || selected > current || cx_fmt(version, 64, "%s", requested))) return 0;
+    return requested ? selected : current;
+}
+
+long bench_elapsed(char *bin, int fd);
+int bench_parallel(int count, void *(*lane)(void *));
+double bench_geomean(double product, int count);
+
+static int exact(int i, const char *out, size_t n) {
+    return n == strlen(answers[i]) && !memcmp(out, answers[i], n);
+}
+
+static long measure(int i, int tape) {
+    FILE *out = tmpfile();
+    if (!out) return 0;
+    long ns = bench_elapsed(cases[i].bin[tape], fileno(out));
+    char buf[32];
+    int ok = ns && !fseek(out, 0, SEEK_SET) && exact(i, buf, fread(buf, 1, sizeof buf, out)) && !ferror(out);
+    return !fclose(out) && ok ? ns : 0;
+}
+
+static void *lane(void *arg) {
+    int first = *(int *)arg;
+    int stop = first == LANES - 1 ? CASES : first + 1;
+    for (int i = first; i < stop; i++) {
+        for (int round = 0; round < SAMPLES; round++) {
+            for (int k = 0; k < 2; k++) {
+                int tape = (round + k) % 2;
+                long ns = measure(i, tape);
+                if (!ns) {
+                    fprintf(stderr, "TAPE_BENCH FAIL output, exit or time case=%s tape=%d round=%d\n", names[i], tape, round+1);
+                    return arg;
+                }
+                cases[i].ns[tape][round] = ns;
+            }
+        }
+    }
+    return NULL;
+}
+
+static long median(const long *v) {
+    long a = v[0], b = v[1], c = v[2];
+    if (a <= 0 || b <= 0 || c <= 0) return 0;
+    if (a > b) { long tmp = a; a = b; b = tmp; }
+    return c < a ? a : c < b ? c : b;
+}
+
+static int verdict(double mean, double cap, double target, int freeze) {
+    return mean > 0 && mean <= cap && (!freeze || cap <= target);
+}
+
+static int controls(void) {
+    long missing[] = {3, 0, 7}, valid[] = {9, 3, 7};
+    return !exact(0, "1073967463\n", 11) && !median(missing) && median(valid) == 7 &&
+           !verdict(1.600001, 1.60, 1.60, 0) && verdict(1.50, 1.60, 1.60, 0) &&
+           !verdict(1.40, 1.60, 1.50, 1) && verdict(1.60, 1.60, 1.60, 1) &&
+           !ceiling(INITIAL "geomean\t1.50\ngeomean\t1.51\n") &&
+           ceiling(INITIAL "geomean\t1.50\n") == 1.50;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 3) return 2;
+    char version[64];
+    int freeze = 0;
+    double cap = read_limit(), target = freeze_limit(version, &freeze);
+    if (!cap || !target || !controls()) { fprintf(stderr, "TAPE_BENCH FAIL ratchet, target or controls\n"); return 1; }
+    char dir[PATH_MAX];
+    if (cx_fmt(dir, sizeof dir, "%s/bench.XXXXXX", argv[2]) || !mkdtemp(dir)) return 2;
+    for (int i = 0; i < CASES; i++) for (int t = 0; t < 2; t++) {
+        char src[64], *bin = cases[i].bin[t];
+        if (cx_fmt(src, sizeof src, "bench/%s.c", names[i]) || cx_fmt(bin, PATH_MAX, "%s/%s-%d", dir, names[i], t)) return 2;
+        char *build[] = {argv[1], "-O2", "-b", "lnx/x86_64", "-o", bin, t ? "--via-tape" : src, t ? src : NULL, NULL};
+        char *log = NULL;
+        size_t n = 0;
+        int rc = cx_runv_timeout(build, 15, &log, &n);
+        free(log);
+        if (rc) { fprintf(stderr, "TAPE_BENCH FAIL compile %s tape=%d rc=%d\n", src, t, rc); return 1; }
+    }
+    int bad = bench_parallel(LANES, lane);
+    double product = 1;
+    for (int i = 0; i < CASES; i++) {
+        long *a = cases[i].ns[0], *b = cases[i].ns[1];
+        long ref = median(a), tape = median(b);
+        printf("TAPE_SAMPLE case=%s default_ns=%ld,%ld,%ld tape_ns=%ld,%ld,%ld", names[i], a[0],a[1],a[2],b[0],b[1],b[2]);
+        if (!ref || !tape) { puts(" missing=1"); bad = 1; continue; }
+        double ratio = (double)tape / ref;
+        printf(" default_median_ns=%ld tape_median_ns=%ld ratio=%.9f\n", ref, tape, ratio);
+        product *= ratio;
+    }
+    if (bad) return 1;
+    double mean = bench_geomean(product, CASES);
+    int ok = verdict(mean, cap, target, freeze);
+    printf("TAPE_BENCH_RATCHET %s exact=30/30 order=DT,TD,DT geomean=%.9f limit=%.9f mode=%s version=%s target=%.9f target_met=%s neg_controls=5\n",
+           ok ? "PASS" : "FAIL", mean, cap, freeze ? "freeze" : "daily", version, target, mean <= target ? "yes" : "no");
+    return ok ? 0 : 1;
+}
