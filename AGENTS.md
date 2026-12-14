@@ -75,7 +75,11 @@ For every silent wrong value or crash, the same round also:
   table CI uses): self-host g2==g3, C-bootstrap with host cc, 6-target cross gen, diff oracle,
   syntax matrix, TCC oracle, real corpus, moltbaby compile sweep, conform, std pin, ratchets,
   tool caps. One command window is 90 s; split or parallelise, never raise the limit.
-- Release: freeze commit on the version branch; native 6-cell CI green on that exact commit
+- Also required before every push, outside the shared CI/full window:
+  `timeout 90s sh "$BOOT" -run tools/prepush-gates.cx -- --mode=tape-selfhost "$BOOT"`
+  with the absolute pinned bootstrap and locked `CX_PKGS`. Require the 75 s Tape gate,
+  `t1==t2==t3`, per-generation times and matching output on the same tree.
+- Release: freeze commit on the version branch; Tape self-host and native 6-cell CI green on that exact commit
   (blocking cells as listed in the workflow); independent verifier sign-off; English notes with a
   fixed-in table and a generated platform section; tag only `vX.Y.Z`; promote; re-download and
   verify the public asset; switch the local `cx`, keeping the previous version for rollback.
