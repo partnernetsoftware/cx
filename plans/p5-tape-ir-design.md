@@ -1,5 +1,7 @@
 # P5 design: one IR for both arms, built on tape
 
+> Note: Superseded for default-backend scheduling and D1–D9 decisions by the merged plan `company-dev-hub/docs/products/cx-tape-default-backend-plan.md` (company-dev-hub PR #4).
+
 North Star dimensions: D4/D5/D6/D8 (`-run` speed, compile speed, generated code speed, portability).
 
 Status: design by cc, 2026-12-11. Commit as `plans/p5-tape-ir-design.md`; update `prd.md` roadmap
