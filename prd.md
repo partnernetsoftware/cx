@@ -19,9 +19,12 @@ history here (history lives in git and `release/`; superseded versions of this f
   competitive `-run`/compile/codegen speed (D4-D6), Rust-grade safety and better design (D7),
   single-APE portability and byte-identical reproducibility (D8-D9), cargo/go-class developer and
   agent experience (D10-D11), and a small compiler binary (D12).
-- Design rules: small, fast, modular, memory-safe; asm only for measured hot spots in cx-pkgs/std
-  with a portable C twin; no `#include` outside std; libc reaches the system libc through a thin
-  forwarding layer (P9); every script is written in cx.
+- Design rules: small, fast, modular, memory-safe; no user-facing inline assembly, `.s` assembler,
+  `-S`, or `-c` — compatibility uses explicit builtins, asm symbol labels, and empty compiler
+  memory barriers, while measured hot spots (`memcpy`/`memset`/`memcmp`/SHA-256) use Tape lowerer
+  intrinsics with runtime CPU dispatch verified byte-for-byte against a portable C twin
+  (`plans/asm-and-builtins.md`); no `#include` outside std; libc reaches the system libc through a
+  thin forwarding layer (P9); every script is written in cx.
 - Command line: without a command word `cx` accepts the usual C compiler options and runs the
   program by default (`plans/p2-cli-design.md`). Meaning-changing options take the gcc meaning or
   are refused with exit code 2; they are never ignored.
@@ -171,7 +174,7 @@ Product priority (owner): features and speed first; size follows from reuse and 
 | v0.5.125 | Tape gates & P5/D6: native stack frames (no 255-frame cap); ARM64 branch relaxation; closed the remaining 13 tracked libc gaps (4 already present, now `present=17 gaps=0`); `tape-selfhost` `t1==t2==t3` fixed point, with default-built and T3-built compilers emitting byte-identical output on the same probe; `tape-bench` (`daily` mode geomean, calibrated start `2.04x`, not every individual case `<= 1.60x`): local `1.35-1.37x` and remote CI `1.4056x` (run `49223559174`), both `<= 1.60x` (PASS); D2 self-compile measured `1.43-1.52x <= 3x` (PASS); new tape compile time ratio ~`10.5x` recorded monotone non-increasing; Linux `cx run --via-tape` whole-executable AOT cache with SHA-256 integrity. Windows in-process `cx run` hardening (4 items): `VirtualProtect` return check & disk fallback, `.pdata` `RtlAddFunctionTable` registration & non-empty TLS fallback, `_initterm` dual-constructor execution (matching disk output byte-for-byte), VEH crash diagnostics. CLI: implicit `.cx` script-mode argument pass-through (except when `-o`, `-E`, `-cx-plan`, or `-cx-interface` immediately follows `.cx`; explicit `-run` retains multi-source behavior) & execution-only security-software hint; prepush `BUDGET_EXHAUSTED` + first-failure gate log upload; `bootstrap-pin` moved to signed v0.5.123. | `tape-bench` daily geomean local `1.35-1.37x` / CI `1.4056x` (`<= 1.60x`); D2 self-compile `1.43-1.52x <= 3x`; `tape-selfhost` `t1==t2==t3` + default/T3 probe byte-identical; `present=17 gaps=0`; 6/6 native CI green |
 | v0.5.126 | Linux x64 block-level AOT cache (`plans/p5-aot-block-cache.md`); `tape2` performance phase 1 (virtual registers, operand widths, register call ABI); C99 macro arguments `>= 127`; Windows `std/sys` network gaps (`sy_random`, non-blocking socket, `WSAPoll`) | block-level AOT cache on Linux x64; `tape2` phase 1 bench & compile-time reduction |
 | v0.5.127 | macOS and Windows lowering + block-cache sinks; Windows in-process `cx run` takes its image from the tape lowerer; D8 dynamic library / FFI gaps | `tape-tri-parity` on all six targets; bench `<= 1.3x`, self-compile `<= 1.6x` |
-| v0.5.128 | `tape2` performance phase 2; P3-S1 offline `lock`/`verify`/`vendor`; Tape heap safety (UAF/double-free) + `cx run --check` (`design-final` approved) | bench `<= 1.05x` (single case `<= 1.15x`), self-compile `<= 1.25x`; G2-d..G2-g |
+| v0.5.128 | `tape2` performance phase 2; P3-S1 offline `lock`/`verify`/`vendor`; Tape heap safety (UAF/double-free) + `cx run --check` (`design-final` approved); Track L design + L0/L0b kickoff (slice assembly tightening + Tape AOT shared cache + intrinsics); `plans/asm-and-builtins.md` A1/A2/A3a/A4 | bench `<= 1.05x` (single case `<= 1.15x`), self-compile `<= 1.25x`; G2-d..G2-g |
 | v0.5.129+ | T3a: Tape is the default backend (`--legacy-codegen` keeps the old path), then retire the legacy code generator after at least one release of default-path evidence | all P5 gates green; fallback D3 available if v0.5.128 misses performance |
 
 ### 6.2 Product tracks (priority order)
@@ -184,7 +187,7 @@ Product priority (owner): features and speed first; size follows from reuse and 
 | S | codegen speed, measured by assembly and benchmarks; size follows | from v0.5.122 the speed work moves to the tape lowerers (`src/cx_lower_*.cx`, D1); the legacy code generator gets wrong-value and safety fixes only |
 | A | Tape block AOT cache: each tape module (user, std, pkgs) is lowered once into a machine-code data file and mapped into memory to run; position-independent `.text` with a per-block GOT so the file maps RX and processes share pages; copy fallback where file-backed execution is refused. Design `plans/p5-aot-block-cache.md` | Linux x64 in v0.5.126; Windows and macOS sinks in v0.5.127 |
 | E | ecosystem in cx-pkgs: `ports/` (.cx rewrites of established tools, clean-room from POSIX specs and manuals, never from GPL sources) and `apps/` (original applications); each port has compatibility notes, offline checks and the six-target native matrix, and joins the cx real-corpus gate once stable | jq and tar first (agy-pm plan), then gzip, sed, find, a static HTTP server app |
-| L | long-term: `cx.com` ships one compiler tape plus small per-target bootstrap slices (loader, host lowerer, minimal runtime); the compiler's own blocks are AOT-lowered on first run into the same block cache | direction only; needs Tape as default (T3a) and a much lower tape compile time ratio; the A design already admits compiler-scale blocks |
+| L | primary optimization direction: `cx.com` ships one compiler tape plus tight per-target bootstrap slices (loader, host lowerer, minimal runtime); the compiler's own blocks are AOT-lowered on first run into the shared Tape block cache, targeting ~50% APE binary size reduction with no regression in bench, self-compile ratio, or warm-start latency | promoted to primary optimization direction (design + L0/L0b start right after v0.5.127 freeze); builds on Tape AOT block cache (A) and Tape as default (T3a) |
 | W | Windows: PE shape convergence, in-process run, Win64 function pointers | PE shape done in v0.5.121; function pointers done in v0.5.123; in-process run (x64) done in v0.5.124; image from the tape lowerer in v0.5.126 |
 | N | network: DNS (N1) -> TLS (N2) -> HTTP/SMTP (N3) -> ports/curl (N4) -> replace curl call sites (N5) | N1 Linux done in v0.5.122; N2 (TLS) next |
 | P2 | command line: cc-compatible options with `-run` as default, subcommands `cx run/build/check/test/pkg` | done (`fmt` is not implemented; `pkg` is `fetch/check/update`, see `facts/cli-commands.tsv`); `-S` and `-c` stay refused until real assembler input and object output exist |
@@ -208,6 +211,28 @@ Product priority (owner): features and speed first; size follows from reuse and 
 | D7 | AOT, JIT and FFI share one design: one tape, one lowering core that emits a code image (sections, symbols, relocations, imports), two sinks (in-memory W^X load for `cx run`; ELF, Mach-O, PE or object file for `cx build`), one FFI calling convention from `facts/tape-lower-abi.tsv`. Gate `tape-tri-parity`: JIT, AOT, FFI to the system library and own libc give equal output. |
 | D8 | FFI links only OS libraries and cx.com host functions, never a third-party toolchain; `cx run` links the system libraries by default, `cx build` still embeds its own libc by default (system libraries are an explicit option). |
 | D9 | AOT cache (owner direction 2026-12-14, replaces the `.so`/`.dylib` plan): every tape module is lowered once into a block data file (`CXTB`, never an executable or library on disk) and mapped into memory to run. `.text` is position-independent with no text relocations; imports, host and OS symbols go through a per-block GOT in the RW region, so Linux maps `.text` from the file as RX and processes share physical pages; the copy-and-relocate path covers `noexec` mounts, SELinux denials, macOS arm64 (`MAP_JIT`) and Windows (the v0.5.124 in-process loader). Three protections: `.text` RX, `.rodata` R, data RW. Key: tape version, opset, target, cx version and build, canonical codegen options, dependency block keys and tape bytes, hashed with SHA-256; the bytes executed are the bytes hashed; owner-only 0700 cache directory; atomic writes; size cap with eviction that never removes a mapped block. std and pkgs blocks are shared by all programs. Extension: thin artifacts reference shared std/pkgs/runtime blocks from the same cache; `cx run` thin by default, `cx build` self-contained by default (`--thin` opt in). Gates G2-d (self-contained size <=1.0x default), G2-e (thin <=15% of self-contained), G2-f (cold first run <=2x full compile, half-warm <=50%, warm <=+10 ms over today's cache hit), G2-g (thin vs self-contained bench <=1.03x), plus page sharing and fallback gates. Design `plans/p5-aot-block-cache.md`. |
+
+### 6.4 Assembly, Intrinsics, and Builtins Policy (`plans/asm-and-builtins.md`)
+
+- **No general inline assembly (reopened only by Chairman decision)**: `cx` does not plan to
+  support GCC extended inline assembly, `.s`/`.S` assembly files, `-S`, or `-c`. Maintaining a
+  text assembler and constraint solver conflicts with `cx`'s small single-APE binary, module
+  boundaries, and byte-identical `G2==G3` self-host reproducibility. Starting in v0.5.128,
+  unsupported inline `asm` will be rejected with an actionable diagnostic suggesting the
+  replacement builtin (A4).
+- **Targeted compatibility (v0.5.128+ / v0.5.129)**: Starting in v0.5.128, `cx` will support
+  assembly symbol labels on file-scope `extern` variables and function declarations (A1), the
+  empty compiler memory barrier `__asm__ volatile("" ::: "memory")` as a real compiler scheduling
+  barrier (A2), and explicit typed builtins (`__has_builtin`, bit/overflow ops with
+  `clz(0)/ctz(0)` defined as bit width, `__builtin_readcyclecounter`, and x86_64
+  `__builtin_ia32_rdtsc`/`<cpuid.h>`, A3a), followed in v0.5.129 by `__atomic_*` plus common
+  `__sync_*` `seq_cst` aliases (A3b), all tracked in a single source of truth
+  `facts/builtins-support.tsv` across all six targets (`lnx`/`osx`/`win` x `x86_64`/`arm64`).
+- **Performance via Tape lowerer intrinsics (Track L / L0b, v0.5.128+)**: Measured hot spots
+  (`memcpy`, `memset`, `memcmp` in v0.5.128; SHA-256 in v0.5.129) will be lowered directly to
+  per-target machine code inside the Tape lowerer using runtime CPU dispatch only (never
+  host-CPU compile-time specialization) and differentially verified byte-for-byte against a
+  portable C twin.
 
 Still deferred, each with its entry condition: P9 S3 (system libc by default; needs D7 parity and
 fallback checks green); P8 CXC replacing APE (needs native coverage and real-user evidence);
