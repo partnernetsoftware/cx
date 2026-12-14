@@ -67,9 +67,9 @@ int cli_host_run(const char *exe, const char *file, int seconds, int timeout);
     !defined(CX_SEED_SKIP_cx_commands) && \
     !defined(CX_SEED_SKIP_cx_pkg) && \
     !defined(CX_SEED_SKIP_cx_cli)
-/* CXIF v0 module cx_cli src-sha256 be77568ecaa1dbbc -- generated, do not edit */
-#ifndef CXIF_cx_cli_be77568ecaa1dbbc
-#define CXIF_cx_cli_be77568ecaa1dbbc
+/* CXIF v0 module cx_cli src-sha256 456523c6187e748c -- generated, do not edit */
+#ifndef CXIF_cx_cli_456523c6187e748c
+#define CXIF_cx_cli_456523c6187e748c
 struct CliCommand { const char *name, *usage, *refusal; int action, min_args; };
 void cli_put(int error, const char *s);
 int cli_exists(const char *path);
