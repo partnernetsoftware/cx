@@ -308,9 +308,9 @@ int tape_lower_x64_elf(const char *tape_path, const char *elf_path);
     !defined(CX_SEED_SKIP_cx_tape_codec) && \
     !defined(CX_SEED_SKIP_cx_asm_arm64) && \
     !defined(CX_SEED_SKIP_cx_lower_a64)
-/* CXIF v0 module cx_lower_a64 src-sha256 7c88ac8ed9ae1b30 -- generated, do not edit */
-#ifndef CXIF_cx_lower_a64_7c88ac8ed9ae1b30
-#define CXIF_cx_lower_a64_7c88ac8ed9ae1b30
+/* CXIF v0 module cx_lower_a64 src-sha256 18c9c5a04f7f2723 -- generated, do not edit */
+#ifndef CXIF_cx_lower_a64_18c9c5a04f7f2723
+#define CXIF_cx_lower_a64_18c9c5a04f7f2723
 enum { A64_MAX_WORDS = 1 << 22 };
 int tape_lower_a64_elf(const char *tape_path, const char *elf_path);
 #endif
