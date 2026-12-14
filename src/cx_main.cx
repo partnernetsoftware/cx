@@ -35,6 +35,8 @@ int cx_emit_macho64_x86_64(const char *out_path, const unsigned char *code, size
 int cx_emit_macho64_arm64(const char *out_path, const unsigned char *code, size_t code_len);
 int cx_emit_pe64_x86_64(const char *out_path, const unsigned char *code, size_t code_len);
 int cx_emit_pe64_x86_64_std(const char *out_path, const unsigned char *code, size_t code_len);
+int cx_pe64_emit_cximg1_mem(const unsigned char *code, size_t code_len, unsigned char **out_buf, size_t *out_len);
+int cx_pe64_verify_cximg1(const unsigned char *buf, size_t len, const unsigned char **out_pe, size_t *out_pe_len);
 int cx_emit_pe64_arm64(const char *out_path, const unsigned char *code, size_t code_len);
 int cx_emit_pe64_arm64_std(const char *out_path, const unsigned char *code, size_t code_len);
 int cx_compile_x86_64(const char *src, unsigned char *out_code, size_t cap, size_t *out_len, int os_kind, int check_only);
@@ -3400,12 +3402,142 @@ static int run_cache_dir(char *path, size_t root_len) {
     mkdir(path, 0700);
     return cli_host_kind(path) == 2;
 }
+#if defined(__x86_64__)
+static int g_inproc_argc = 0;
+static char **g_inproc_argv = 0;
+static int g_inproc_rc = 0;
+static int __attribute__((ms_abi)) cx_inproc_noop(int a) { (void)a; return 0; }
+static int __attribute__((ms_abi)) cx_inproc_noop0(void) { return 0; }
+static int __attribute__((ms_abi)) cx_inproc_initterm(void *a, void *b) { (void)a; (void)b; return 0; }
+static int * __attribute__((ms_abi)) cx_inproc_p_argc(void) { return &g_inproc_argc; }
+static char *** __attribute__((ms_abi)) cx_inproc_p_argv(void) { return &g_inproc_argv; }
+static void __attribute__((ms_abi)) cx_inproc_exit(int code) { g_inproc_rc = code; }
+static uint32_t ip_rd32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint64_t ip_rd64(const unsigned char *p) {
+    return (uint64_t)ip_rd32(p) | ((uint64_t)ip_rd32(p + 4) << 32);
+}
+static void ip_wr64(unsigned char *p, uint64_t v) { memcpy(p, &v, 8); }
+static int cx_pe64_run_inproc(const unsigned char *cximg1, size_t len, int argc, char **argv) {
+    const unsigned char *pe = 0;
+    size_t plen = 0;
+    if (cx_pe64_verify_cximg1(cximg1, len, &pe, &plen) != 0) return -1;
+    uint32_t lfanew = ip_rd32(pe + 0x3c);
+    uint16_t nsec = (uint16_t)(pe[lfanew + 6] | (pe[lfanew + 7] << 8));
+    uint16_t opt_sz = (uint16_t)(pe[lfanew + 20] | (pe[lfanew + 21] << 8));
+    const unsigned char *opt = pe + lfanew + 24;
+    uint32_t entry_rva = ip_rd32(opt + 16);
+    uint64_t img_base = ip_rd64(opt + 24);
+    uint32_t img_sz = ip_rd32(opt + 56);
+    uint32_t hdr_sz = ip_rd32(opt + 60);
+    void *k32 = LoadLibraryA("kernel32.dll");
+    if (!k32) return -2;
+    void * (__attribute__((ms_abi)) *fn_va)(void *, size_t, uint32_t, uint32_t) =
+        (void * (__attribute__((ms_abi)) *)(void *, size_t, uint32_t, uint32_t))GetProcAddress(k32, "VirtualAlloc");
+    int (__attribute__((ms_abi)) *fn_vp)(void *, size_t, uint32_t, uint32_t *) =
+        (int (__attribute__((ms_abi)) *)(void *, size_t, uint32_t, uint32_t *))GetProcAddress(k32, "VirtualProtect");
+    int (__attribute__((ms_abi)) *fn_vf)(void *, size_t, uint32_t) =
+        (int (__attribute__((ms_abi)) *)(void *, size_t, uint32_t))GetProcAddress(k32, "VirtualFree");
+    if (!fn_va || !fn_vp || !fn_vf) return -2;
+    unsigned char *base = (unsigned char *)fn_va(0, img_sz, 0x3000u, 0x04u);
+    if (!base) return -3;
+    memcpy(base, pe, hdr_sz < plen ? hdr_sz : plen);
+    const unsigned char *secs = pe + lfanew + 24 + opt_sz;
+    for (uint16_t i = 0; i < nsec; i++) {
+        const unsigned char *sh = secs + (uint32_t)i * 40u;
+        uint32_t va = ip_rd32(sh + 12), rsz = ip_rd32(sh + 16), roff = ip_rd32(sh + 20);
+        if (rsz > 0 && roff + rsz <= plen && va + rsz <= img_sz)
+            memcpy(base + va, pe + roff, rsz);
+    }
+    uint32_t rel_rva = ip_rd32(opt + 112 + 5 * 8);
+    uint32_t rel_sz = ip_rd32(opt + 112 + 5 * 8 + 4);
+    uint64_t delta = (uint64_t)(uintptr_t)base - img_base;
+    if (delta != 0 && rel_rva && rel_sz) {
+        uint32_t off = 0;
+        while (off + 8 <= rel_sz) {
+            uint32_t page = ip_rd32(base + rel_rva + off);
+            uint32_t bsz = ip_rd32(base + rel_rva + off + 4);
+            if (bsz < 8 || off + bsz > rel_sz) break;
+            for (uint32_t k = 8; k + 2 <= bsz; k += 2) {
+                uint16_t e = (uint16_t)(base[rel_rva + off + k] | (base[rel_rva + off + k + 1] << 8));
+                if ((e >> 12) == 10u) {
+                    uint32_t slot = page + (e & 0xfffu);
+                    if (slot + 8 <= img_sz) {
+                        uint64_t v = ip_rd64(base + slot) + delta;
+                        ip_wr64(base + slot, v);
+                    }
+                }
+            }
+            off += bsz;
+        }
+    }
+    uint32_t imp_rva = ip_rd32(opt + 112 + 1 * 8);
+    if (imp_rva && imp_rva + 20 <= img_sz) {
+        for (uint32_t d = 0; imp_rva + d + 20 <= img_sz; d += 20) {
+            uint32_t ilt = ip_rd32(base + imp_rva + d);
+            uint32_t name_rva = ip_rd32(base + imp_rva + d + 12);
+            uint32_t iat = ip_rd32(base + imp_rva + d + 16);
+            if (!name_rva && !iat) break;
+            const char *dll = (const char *)(base + name_rva);
+            void *mod = LoadLibraryA(dll);
+            if (!mod) { fn_vf(base, 0, 0x8000u); return -4; }
+            uint32_t src = ilt ? ilt : iat;
+            for (uint32_t s = 0; src + s + 8 <= img_sz && iat + s + 8 <= img_sz; s += 8) {
+                uint64_t ent = ip_rd64(base + src + s);
+                if (!ent) break;
+                const char *sym = (const char *)(base + (uint32_t)ent + 2);
+                void *fn = 0;
+                if (strcmp(sym, "exit") == 0 || strcmp(sym, "_exit") == 0 || strcmp(sym, "ExitProcess") == 0)
+                    fn = (void *)cx_inproc_exit;
+                else if (strcmp(sym, "__p___argc") == 0) fn = (void *)cx_inproc_p_argc;
+                else if (strcmp(sym, "__p___argv") == 0) fn = (void *)cx_inproc_p_argv;
+                else if (strcmp(sym, "_configure_narrow_argv") == 0 || strcmp(sym, "_set_app_type") == 0)
+                    fn = (void *)cx_inproc_noop;
+                else if (strcmp(sym, "_initialize_narrow_environment") == 0)
+                    fn = (void *)cx_inproc_noop0;
+                else if (strcmp(sym, "_initterm") == 0) fn = (void *)cx_inproc_initterm;
+                else fn = GetProcAddress(mod, sym);
+                if (!fn) { fn_vf(base, 0, 0x8000u); return -5; }
+                ip_wr64(base + iat + s, (uint64_t)(uintptr_t)fn);
+            }
+        }
+    }
+    for (uint16_t i = 0; i < nsec; i++) {
+        const unsigned char *sh = secs + (uint32_t)i * 40u;
+        uint32_t va = ip_rd32(sh + 12), vsz = ip_rd32(sh + 8), ch = ip_rd32(sh + 36);
+        if (vsz == 0) continue;
+        uint32_t prot = (ch & 0x20000000u) ? 0x20u : ((ch & 0x80000000u) ? 0x04u : 0x02u);
+        uint32_t oldp = 0;
+        fn_vp(base + va, vsz, prot, &oldp);
+    }
+    g_inproc_argc = argc;
+    g_inproc_argv = argv;
+    g_inproc_rc = 0;
+    typedef void (__attribute__((ms_abi)) *CxWinEntryFn)(void);
+    CxWinEntryFn entry = (CxWinEntryFn)(void *)(base + entry_rva);
+    entry();
+    fflush(stdout);
+    fflush(stderr);
+    fn_vf(base, 0, 0x8000u);
+    return g_inproc_rc;
+}
+#else
+static int cx_pe64_run_inproc(const unsigned char *cximg1, size_t len, int argc, char **argv) {
+    (void)cximg1; (void)len; (void)argc; (void)argv;
+    return -1;
+}
+#endif
 #else
 static int cx_cli_launch(const char *path, char **args) {
     execve(path, args, (char **)environ);
     return 127;
 }
 static int cx_cli_native_windows(void) { return 0; }
+static int cx_pe64_run_inproc(const unsigned char *cximg1, size_t len, int argc, char **argv) {
+    (void)cximg1; (void)len; (void)argc; (void)argv;
+    return -1;
+}
 #define run_cache_probe(path) (access(path, 1) == 0)
 #define RUN_COMPILE_ERROR(op) ((void)0)
 #define RUN_WRITE_ERROR(path, op) ((void)0)
@@ -4005,6 +4137,28 @@ int main(int argc, char **argv) {
             mcode[3] &= 0x7fu;
             tape_put_u32(mcode + 4, 0xd503201fu);
             tape_put_u32(mcode + 8, 0xd503201fu);
+        }
+        if (run_mode && os == 2 && !arm && cx_cli_native_windows()) {
+            const char *no_inproc = getenv("CX_NO_INPROC");
+            if (!no_inproc || !no_inproc[0]) {
+                unsigned char *img = 0;
+                size_t img_len = 0;
+                if (cx_pe64_emit_cximg1_mem(mcode, mlen, &img, &img_len) == 0 && img) {
+                    int prog_argc = (run_arg_start > 0 && run_arg_start <= argc) ? (argc - run_arg_start + 1) : 1;
+                    char **prog_argv = (char **)malloc((size_t)(prog_argc + 1) * sizeof(char *));
+                    if (prog_argv) {
+                        prog_argv[0] = (char *)"cx-inproc";
+                        for (int ai = 1; ai < prog_argc; ai++) prog_argv[ai] = argv[run_arg_start + ai - 1];
+                        prog_argv[prog_argc] = 0;
+                        int irc = cx_pe64_run_inproc(img, img_len, prog_argc, prog_argv);
+                        free(prog_argv);
+                        free(img);
+                        if (irc >= 0) { free(mcode); return irc; }
+                    } else {
+                        free(img);
+                    }
+                }
+            }
         }
         if (run_mode && run_stage(cache_exe)) { free(mcode); return 2; }
         int ew;
