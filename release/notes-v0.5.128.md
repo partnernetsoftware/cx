@@ -38,3 +38,4 @@
 
 - `cx run --check` is a runtime check for UAF and double-free on Linux `lnx/x86_64` and `lnx/arm64` only; `cx build` artifacts do not carry runtime heap checks, and macOS/Windows `--check` currently refuses with exit code `2`.
 - Guard-page `heap-oob` detection and static borrow/alias analysis remain planned for subsequent releases.
+- On default `x86_64`, struct array member extents that fail integer constant evaluation (e.g. `static const int` such as `PX_VMESS_CHUNK_MAX`) or evaluate to `<= 0` are silently laid out with length `1` instead of being rejected, causing a silent wrong `sizeof` and potential memory out-of-bounds on write (fixed in v0.5.129 with `CXM-array-extent` refusal; workaround: use `#define`, a true `enum` constant, or an integer literal).
