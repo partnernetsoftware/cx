@@ -19,6 +19,14 @@
 | Default `x86_64` frontend fixes (`gptr` + `gstr2`) | Allowed proven-width file-scope scalar pointer arithmetic (shrinking 2 `pointer-matrix` refusals) and comma-separated file-scope array initializers (string/braced/scalar-first with strict bounds and comma validation). |
 | CI sharding, single-source `cum_max`, `std.lock.tsv` & `no-test-shrink` | Added Linux x64 3-shard CI execution, switched `tools/size-breakdown.cx` to read `cum_max=` from `facts/size-baseline.tsv`, upgraded `std.lock.tsv` to `cx-pkgs` `14c91ad6` (`unix4-must28`), and cleared both `v0.5.116` and `v0.5.128` `no-test-shrink` audit tables. |
 
+## Known issues in earlier releases fixed here
+
+- `v0.5.127`, `v0.5.128`: Built-in `cx_rmtree` on POSIX did not enforce repository/root boundary guards before recursive deletion (fixed in `v0.5.129` with guarded `cx_rmtree` on POSIX and `cx_rmtree_under` across POSIX and Windows).
+- `v0.5.127`, `v0.5.128`: Non-constant or `static const` struct/global array extents were silently laid out with wrong length instead of being rejected, risking out-of-bounds memory writes (fixed in `v0.5.129` with `CXM-array-extent` refusal for non-constant or `<= 0` extents).
+- `v0.5.128`: `realpath` / `canonicalize_file_name` was missing on `win/x86_64` and `win/arm64` (restored in `v0.5.129`).
+- `v0.5.128`: Darwin `fstatat` used syscall number `469` instead of `470` (fixed in `v0.5.129`).
+- `v0.5.128`: `win/arm64` was missing `strerror` and `abort` in the prelude (restored in `v0.5.129`, along with `abort` on `osx/arm64` and the 27-symbol 6-target `prelude-six-target` gate).
+
 ## Build and package
 
 - The bootstrap compiler is pinned to the signed public `v0.5.127` release (`build/bootstrap-pin.tsv`).
