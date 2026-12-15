@@ -241,9 +241,9 @@ const char *tape_opset_rows(void);
 
 #if !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_codec src-sha256 6a40b0c2fc6bc411 -- generated, do not edit */
-#ifndef CXIF_cx_tape_codec_6a40b0c2fc6bc411
-#define CXIF_cx_tape_codec_6a40b0c2fc6bc411
+/* CXIF v0 module cx_tape_codec src-sha256 1783b40485a47977 -- generated, do not edit */
+#ifndef CXIF_cx_tape_codec_1783b40485a47977
+#define CXIF_cx_tape_codec_1783b40485a47977
 enum { TAPE_LOWER_DATA_CAP = 16 << 20, TAPE_LOWER_SYM_CAP = 8192 };
 struct TapeLowerSym { char name[64]; int offset; };
 struct TapeLowerData { unsigned char *bytes; struct TapeLowerSym *symbols; int *ht; unsigned ht_cap; char *long_line; int length, capacity, bss, count, symbol_capacity; int line_capacity; int cursor, filled; char *input; };
