@@ -322,9 +322,9 @@ int asm_x64_atomic(unsigned char *b, int *n, int cap, int op, int width);
     !defined(CX_SEED_SKIP_cx_tape_codec) && \
     !defined(CX_SEED_SKIP_cx_asm_x86_64) && \
     !defined(CX_SEED_SKIP_cx_lower_x64)
-/* CXIF v0 module cx_lower_x64 src-sha256 fbf32edddc486883 -- generated, do not edit */
-#ifndef CXIF_cx_lower_x64_fbf32edddc486883
-#define CXIF_cx_lower_x64_fbf32edddc486883
+/* CXIF v0 module cx_lower_x64 src-sha256 50af66c06ad4825e -- generated, do not edit */
+#ifndef CXIF_cx_lower_x64_50af66c06ad4825e
+#define CXIF_cx_lower_x64_50af66c06ad4825e
 struct X64FpSlot { int w, has_reg, reg, has_base, breg, has_zext32; int32_t off, bdisp; };
 enum { X64_IMAGE_ELF, X64_IMAGE_CXTB, X64_IMAGE_DARWIN };
 struct CxtbHotRec { uint32_t magic, ver; uint64_t dev, ino, size; int64_t mtime_sec, mtime_nsec; unsigned char key_digest[32]; };
