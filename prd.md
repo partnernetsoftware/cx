@@ -177,6 +177,8 @@ Product priority (owner): features and speed first; size follows from reuse and 
 | v0.5.128 | `tape2` performance phase 2; P3-S1 offline `lock`/`verify`/`vendor`; Tape heap safety (UAF/double-free) + `cx run --check` (`design-final` approved); Track L design + L0/L0b kickoff (slice assembly tightening + Tape AOT shared cache + intrinsics); `plans/asm-and-builtins.md` A1/A2/A3a/A4 | bench `<= 1.05x` (single case `<= 1.15x`), self-compile `<= 1.25x`; G2-d..G2-g |
 | v0.5.129+ | T3a: Tape is the default backend (`--legacy-codegen` keeps the old path), then retire the legacy code generator after at least one release of default-path evidence | all P5 gates green; fallback D3 available if v0.5.128 misses performance |
 
+For the T3a performance decision, D2 supersedes the old plan's G2-b/c/d; the extra 1.10x compiler ratio, replay and image-size targets, and R7 are tracking metrics, not switch gates.
+
 ### 6.2 Product tracks (priority order)
 
 | P | Track | State |
