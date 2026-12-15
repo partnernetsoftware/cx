@@ -2,7 +2,8 @@
 
 Status: approved by cc (2026-12-15), author 2:omp-cc2. Target version: v0.5.129. Section 5.1 revised
 on cc's ruling of 2026-12-15 (kernel32 only, no ntdll). POSIX half (U1) implemented; Windows half (U2)
-follows the revised section 5.1.
+implemented in the `cx_shared_rmtree_win` fragment after the kernel32 probe passed natively (U2a,
+5c505a86). U2b deviations from the text below are marked "U2b:".
 
 Depends on the v0.5.128 `realpath` fix. Before that fix, cx's own `realpath` returned its input
 unchanged and did not report a missing path, so the POSIX canonical-form check (section 3) cannot
@@ -147,6 +148,12 @@ that each string equals the form the operating system reports for the opened obj
 - **Temp roots on Windows:** `GetTempPathW` and `%TEMP%`, each in canonical form (section 3). On
   GitHub runners `%TEMP%` is `C:\Users\RUNNER~1\AppData\Local\Temp`, an 8.3 form; its canonical
   form is the long form, and that is what roots are compared with.
+  - U2b: `%TMP%` and `%TEMP%`, without a `GetTempPathW` import. `GetTempPathW` reads `TMP`, then
+    `TEMP`, then falls back to the user profile or the Windows directory; the guard takes only the
+    two variables, so the fallbacks are never temp roots (fail closed).
+  - U2b: a repository is an ancestor of the root that holds `.git` (`GetFileAttributesA`); the
+    root must then lie in its `out` or `.trash`. The cwd, `%USERPROFILE%` and their ancestors are
+    refused. The `$HOME/.cache/unisacc` cache chains are not allowed roots on Windows.
 - **Unchanged rules:** the entry ceiling (`SAFEDEL_MAX_FILES` or the listed cache ceiling), the
   depth limit (`SAFEDEL_DEPTH`), the refusal of a `.git` entry anywhere in the tree, and the
   refusal of other file systems all apply as today.
@@ -393,9 +400,19 @@ Races are made deterministic with an injection hook, following the existing
   - a swap of the top target.
 - **Release builds:** the hook is compiled in only with `-DUNISACC_SAFEDEL_TEST`, so the default
   prelude has no environment lookup.
+- U2b: the builtin fragment cannot see `-D` flags, so the Windows walk has a null function pointer
+  `cx_rmtree_under_test_hook(dir, name)` instead. It is called after a listing and before each
+  child is opened (by id or by name). Only the program itself can set it; there is no environment
+  lookup. `tests/win-rmtree-under.c` uses it for two swaps: an ancestor replaced by a junction to
+  a directory holding another link name of the same file (the id matches, the final path does not),
+  and a directory below the target replaced by a junction during the count pass.
 
 ## 8. Tests and gates in cx
 
+- U2b: the Windows cases live in `tests/win-rmtree-under.c`, which `tools/ci-behav-win.cx` builds
+  with the fresh native compiler and runs on `windows-latest` and `windows-11-arm`
+  (`WIN_RMTREE_UNDER PASS cases=N short83=tested|untested`). `tests/check-rmtree-guard.cx` checks
+  statically that both Windows builds carry the handle walk instead of the refusal.
 - **Placement:** a new suite `tests/check-safedel-under.cx` with the cases of sections 6 and 7,
   generated as families. The class is crossed with the target kind (file, empty directory, tree,
   link) and with where the problem sits (root, ancestor, target, child), from a fact table

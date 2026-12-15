@@ -698,10 +698,427 @@ static int cx_rmtree(const char *path) {
   write(2, "cx_rmtree: deletion is not supported on Windows\n", 48);
   return 3;
 }
+/* cx_rmtree_under(ROOT, PATH) on Windows: kernel32 only (plans/p7-safedel-under.md sections 3, 4 and 5.1).
+   ROOT and PATH are canonical: the final path GetFinalPathNameByHandleW reports, \\?\ removed, UTF-8, \ as the
+   only separator; both are compared byte for byte with what the opened objects report.  Every level below
+   ROOT is found in the listing of the level above (FileIdExtdDirectoryInfo) and opened by its 128-bit id; the
+   id, the volume and the final path (the parent's plus \ plus the listed name) must match.  A handle opened by
+   id cannot delete (NTFS refuses with ERROR_INVALID_PARAMETER), so every delete goes through a handle opened by
+   name without following a final reparse point, after its id, its volume and its exact final path are checked:
+   a name re-parses every ancestor, and a junction swapped in after the listing can lead to another link name of
+   the same file.  A reparse point inside the tree is deleted as itself, never entered; one as the target or an
+   ancestor is refused.  0 deleted (or absent), 3 refused before anything was deleted, 1 an I/O error after
+   every check passed.  One "cx_rmtree_under: PATH: why" line on stderr for 1 and 3. */
+static char __cx_rmw_why[8192];
+static char __cx_rmw_num[16];
+/* called after a directory is listed and before NAME in DIR is opened; null unless a test sets it */
+void (*cx_rmtree_under_test_hook)(const char *dir, const char *name);
+static long __cx_rmw_len(const char *s) { long n = 0; while (s[n]) n++; return n; }
+static int __cx_rmw_eq(const char *a, const char *b) { long i = 0; while (a[i] && a[i] == b[i]) i++; return a[i] == b[i]; }
+static int __cx_rmw_say(int rc, const char *path, const char *a, const char *b) {
+  long n = 0, k;
+  int i;
+  for (i = 0; i < 3; i++) {
+    const char *s = i == 0 ? path : i == 1 ? a : b;
+    k = 0;
+    while (s[k] && n < 8000) __cx_rmw_why[n++] = s[k++];
+    if (i == 0 && n < 8000) { __cx_rmw_why[n++] = ':'; __cx_rmw_why[n++] = ' '; }
+  }
+  __cx_rmw_why[n] = 0;
+  return rc;
+}
+/* "error N" for the last Win32 error */
+static const char *__cx_rmw_err(void) {
+  unsigned int e = (unsigned int)GetLastError();
+  char t[12];
+  int n = 0, k = 0;
+  do { t[n++] = (char)('0' + e % 10); e /= 10; } while (e && n < 11);
+  __cx_rmw_num[k++] = 'e'; __cx_rmw_num[k++] = 'r'; __cx_rmw_num[k++] = 'r'; __cx_rmw_num[k++] = 'o';
+  __cx_rmw_num[k++] = 'r'; __cx_rmw_num[k++] = ' ';
+  while (n > 0) __cx_rmw_num[k++] = t[--n];
+  __cx_rmw_num[k] = 0;
+  return __cx_rmw_num;
+}
+static void *__cx_rmw_bad(void) { return (void *)(long long)-1; }
+/* after a failed open: 1 when the object is gone or the name leads nowhere (it changed), else 0 (an I/O error,
+   a sharing violation, say) */
+static int __cx_rmw_gone(void) {
+  unsigned int e = (unsigned int)GetLastError();
+  return e == 2 || e == 3 || e == 87; /* FILE_NOT_FOUND, PATH_NOT_FOUND, INVALID_PARAMETER (an id no longer there) */
+}
+static unsigned int __cx_rmw_u32(const unsigned char *p) {
+  return (unsigned int)p[0] | (unsigned int)p[1] << 8 | (unsigned int)p[2] << 16 | (unsigned int)p[3] << 24;
+}
+static int __cx_rmw_same(const unsigned char *a, const unsigned char *b, int n) {
+  int i;
+  for (i = 0; i < n; i++) if (a[i] != b[i]) return 0;
+  return 1;
+}
+/* 1 when P is a canonical-form drive path: X:\ then components, no /, no : past the drive, no repeated or
+   trailing \, no . or .. component, no component ending in . or a space, shorter than 4096 bytes.  UNC and
+   device forms (\\, \\?\, \\.\, \??\) fail the X:\ start. */
+static int __cx_rmw_canonical(const char *p) {
+  long i = 3, b, n;
+  if (!p) return 0;
+  n = __cx_rmw_len(p);
+  if (n < 4 || n >= 4096 || !((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) || p[1] != ':' || p[2] != '\\')
+    return 0;
+  for (b = 0; b < n; b++) if (p[b] == '/' || (p[b] == ':' && b != 1)) return 0;
+  while (i <= n) {
+    b = i;
+    while (p[i] && p[i] != '\\') i++;
+    if (i == b) return 0;
+    if (i - b == 1 && p[b] == '.') return 0;
+    if (i - b == 2 && p[b] == '.' && p[b + 1] == '.') return 0;
+    if (p[i - 1] == '.' || p[i - 1] == ' ') return 0;
+    if (!p[i]) break;
+    i++;
+  }
+  return 1;
+}
+/* 1 when P lies strictly below R: R, one \, one or more characters */
+static int __cx_rmw_below(const char *p, const char *r) {
+  long n = __cx_rmw_len(r), i;
+  for (i = 0; i < n; i++) if (p[i] != r[i]) return 0;
+  return p[n] == '\\' && p[n + 1] != 0;
+}
+/* 1 when some component of P is .git */
+static int __cx_rmw_hasgit(const char *p) {
+  long i = 0;
+  while (p[i]) {
+    if (p[i] == '\\' && p[i + 1] == '.' && p[i + 2] == 'g' && p[i + 3] == 'i' && p[i + 4] == 't' &&
+        (p[i + 5] == '\\' || p[i + 5] == 0)) return 1;
+    i++;
+  }
+  return 0;
+}
+/* OUT = A \ B; 0, or -1 when it would reach 4096 bytes */
+static int __cx_rmw_join(char *out, const char *a, const char *b) {
+  long n = __cx_rmw_len(a), m = __cx_rmw_len(b), i;
+  if (n + 1 + m >= 4096) return -1;
+  for (i = 0; i < n; i++) out[i] = a[i];
+  out[n] = '\\';
+  for (i = 0; i < m; i++) out[n + 1 + i] = b[i];
+  out[n + 1 + m] = 0;
+  return 0;
+}
+/* open UTF-8 P by name with ACCESS (all sharing, OPEN_EXISTING, BACKUP_SEMANTICS, plus OPEN_REPARSE_POINT when
+   NOFOLLOW).  P gets the \\?\ prefix, so MAX_PATH does not apply.  The handle, or __cx_rmw_bad() */
+static void *__cx_rmw_open_name(const char *p, unsigned int access, int nofollow) {
+  unsigned short *w = (unsigned short *)malloc(2 * 4200);
+  void *h = __cx_rmw_bad();
+  if (!w) return h;
+  w[0] = 92; w[1] = 92; w[2] = 63; w[3] = 92;
+  if (MultiByteToWideChar(65001, 8, p, -1, w + 4, 4196) > 0)
+    h = (void *)CreateFileW(w, access, 7, 0, 3, nofollow ? 0x02200000 : 0x02000000, 0);
+  free(w);
+  return h;
+}
+/* the canonical form of H into OUT (4096 bytes): final path, \\?\ removed, UTF-8.  0, or -1 (UNC forms too) */
+static int __cx_rmw_final(void *h, char *out) {
+  unsigned short *w = (unsigned short *)malloc(2 * 4200);
+  int n, rc = -1;
+  if (!w) return -1;
+  n = GetFinalPathNameByHandleW(h, w, 4200, 0);
+  if (n > 7 && n < 4200 && w[0] == 92 && w[1] == 92 && w[2] == 63 && w[3] == 92 &&
+      !(w[4] == 'U' && w[5] == 'N' && w[6] == 'C' && w[7] == 92)) {
+    w[n] = 0;
+    if (__cx_win_w2u8(w + 4, -1, out, 4096) > 0) rc = 0;
+  }
+  free(w);
+  return rc;
+}
+/* the canonical form of the directory at P (following links), for the environment's roots; 0, or -1 */
+static int __cx_rmw_canon_env(const char *p, char *out) {
+  void *h;
+  int rc;
+  if (!p || !p[0]) return -1;
+  h = __cx_rmw_open_name(p, 0x80, 0);
+  if (h == __cx_rmw_bad()) return -1;
+  rc = __cx_rmw_final(h, out);
+  CloseHandle(h);
+  return rc;
+}
+/* attributes of H (FileAttributeTagInfo); 0xffffffff on failure */
+static unsigned int __cx_rmw_attrs(void *h) {
+  unsigned char b[8];
+  if (!GetFileInformationByHandleEx(h, 9, b, 8)) return 0xffffffffu;
+  return __cx_rmw_u32(b);
+}
+/* H must be on volume VOL with the 16-byte ID (FileIdInfo); 1 when it is */
+static int __cx_rmw_is(void *h, const unsigned char *vol, const unsigned char *id) {
+  unsigned char b[24];
+  if (!GetFileInformationByHandleEx(h, 18, b, 24)) return 0;
+  return __cx_rmw_same(b, vol, 8) && __cx_rmw_same(b + 8, id, 16);
+}
+/* the listing entry E's name into the UTF-8 NAME (1024 bytes); 0, or -1 */
+static int __cx_rmw_name(const unsigned char *e, char *name) {
+  unsigned short w[520];
+  unsigned int nb = __cx_rmw_u32(e + 60), i;
+  if (nb == 0 || nb > 1020) return -1;
+  for (i = 0; i < nb / 2; i++) w[i] = (unsigned short)(e[88 + 2 * i] | e[89 + 2 * i] << 8);
+  w[nb / 2] = 0;
+  return __cx_win_w2u8(w, -1, name, 1024) > 0 ? 0 : -1;
+}
+static int __cx_rmw_dots(const char *n) { return n[0] == '.' && (!n[1] || (n[1] == '.' && !n[2])); }
+/* open the child E of directory P by its listed id, relative to D, and check its volume, id and final path
+   (P \ NAME).  The handle, or __cx_rmw_bad() with the reason in __cx_rmw_why (3) */
+static void *__cx_rmw_open_id(void *d, const char *p, const char *name, const unsigned char *e, const unsigned char *vol,
+                              const char *shown, int *rc) {
+  unsigned char desc[24];
+  char want[4096], got[4096];
+  void *h;
+  int i;
+  for (i = 0; i < 24; i++) desc[i] = 0;
+  desc[0] = 24;
+  desc[4] = 2; /* ExtendedFileIdType: the full 128-bit id, never truncated */
+  for (i = 0; i < 16; i++) desc[8 + i] = e[72 + i];
+  if (__cx_rmw_join(want, p, name) != 0) { *rc = __cx_rmw_say(3, shown, "a path below the root is too long", ""); return __cx_rmw_bad(); }
+  if (cx_rmtree_under_test_hook) cx_rmtree_under_test_hook(p, name);
+  h = (void *)OpenFileById(d, desc, 0x100081, 7, 0, 0x02200000); /* LIST_DIRECTORY | READ_ATTRIBUTES | SYNCHRONIZE */
+  if (h == __cx_rmw_bad()) {
+    if (__cx_rmw_gone()) *rc = __cx_rmw_say(3, shown, "changed while it was being checked: ", want);
+    else { __cx_rmw_say(1, want, "cannot open by id: ", __cx_rmw_err()); *rc = 1; }
+    return h;
+  }
+  if (!__cx_rmw_is(h, vol, e + 72) || __cx_rmw_final(h, got) != 0 || !__cx_rmw_eq(got, want)) {
+    CloseHandle(h);
+    *rc = __cx_rmw_say(3, shown, "changed while it was being checked (another object, volume or name): ", want);
+    return __cx_rmw_bad();
+  }
+  *rc = 0;
+  return h;
+}
+/* delete C, listed with entry E, through a handle opened by C's name: its volume, id and final path must be the
+   listed ones first.  0, 3 (changed) or 1 (the delete failed) */
+static int __cx_rmw_unlink(const char *p, const char *name, const unsigned char *e, const unsigned char *vol, const char *shown) {
+  char c[4096], got[4096];
+  unsigned int flags = 1 | 2 | 0x10; /* DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE */
+  unsigned char yes = 1;
+  void *h;
+  if (__cx_rmw_join(c, p, name) != 0) return __cx_rmw_say(3, shown, "a path below the root is too long", "");
+  if (cx_rmtree_under_test_hook) cx_rmtree_under_test_hook(p, name);
+  h = __cx_rmw_open_name(c, 0x10080, 1); /* DELETE | FILE_READ_ATTRIBUTES, the final reparse point itself */
+  if (h == __cx_rmw_bad()) {
+    if (__cx_rmw_gone()) return __cx_rmw_say(3, shown, "changed while it was being deleted: ", c);
+    return __cx_rmw_say(1, c, "cannot open to delete: ", __cx_rmw_err());
+  }
+  if (!__cx_rmw_is(h, vol, e + 72) || __cx_rmw_final(h, got) != 0 || !__cx_rmw_eq(got, c)) {
+    CloseHandle(h);
+    return __cx_rmw_say(3, shown, "was reached through another name (an ancestor changed): ", c);
+  }
+  if (!SetFileInformationByHandle(h, 21, &flags, 4) && !SetFileInformationByHandle(h, 4, &yes, 1)) {
+    __cx_rmw_say(1, c, "cannot delete: ", __cx_rmw_err());
+    CloseHandle(h);
+    return 1;
+  }
+  CloseHandle(h);
+  return 0;
+}
+/* list D into BUF (64 KiB); 1 a batch, 0 the end, -1 an error */
+static int __cx_rmw_list(void *d, unsigned char *buf, int restart) {
+  if (GetFileInformationByHandleEx(d, restart ? 20 : 19, buf, 65536)) return 1;
+  return GetLastError() == 18 ? 0 : -1; /* ERROR_NO_MORE_FILES */
+}
+/* count the tree below directory D (canonical P): entries up to the ceiling, depth, .git, volume, and each
+   directory reopened by id with its final path.  0, or 3/1 with the reason */
+static int __cx_rmw_count(void *d, const char *p, const unsigned char *vol, int depth, long *cnt, const char *shown) {
+  unsigned char *buf = (unsigned char *)malloc(65536);
+  char name[1024], sub[4096];
+  int more, rc = 0, restart = 1;
+  if (!buf) return __cx_rmw_say(1, shown, "out of memory", "");
+  while (!rc && (more = __cx_rmw_list(d, buf, restart)) != 0) {
+    unsigned char *e = buf;
+    restart = 0;
+    if (more < 0) { rc = __cx_rmw_say(1, p, "cannot list: ", __cx_rmw_err()); break; }
+    for (;;) {
+      unsigned int next = __cx_rmw_u32(e), attrs = __cx_rmw_u32(e + 56);
+      if (__cx_rmw_name(e, name) != 0) { rc = __cx_rmw_say(3, shown, "an entry name cannot be read", ""); break; }
+      if (!__cx_rmw_dots(name)) {
+        if (++*cnt > 1000) { rc = __cx_rmw_say(3, shown, "more than 1000 entries", ""); break; }
+        if (__cx_rmw_eq(name, ".git")) { rc = __cx_rmw_say(3, shown, "holds a .git entry", ""); break; }
+        if ((attrs & 0x10) && !(attrs & 0x400)) {
+          void *h;
+          if (depth + 1 > 128) { rc = __cx_rmw_say(3, shown, "deeper than 128 levels", ""); break; }
+          h = __cx_rmw_open_id(d, p, name, e, vol, shown, &rc);
+          if (rc) break;
+          __cx_rmw_join(sub, p, name);
+          rc = __cx_rmw_count(h, sub, vol, depth + 1, cnt, shown);
+          CloseHandle(h);
+          if (rc) break;
+        }
+      }
+      if (!next) break;
+      e += next;
+    }
+  }
+  free(buf);
+  return rc;
+}
+/* delete everything below directory D (canonical P), depth first.  Each pass restarts the listing and takes
+   its first entry, so deletes never disturb an enumeration; the count pass bounds the passes. */
+static int __cx_rmw_purge(void *d, const char *p, const unsigned char *vol, const char *shown) {
+  unsigned char *buf = (unsigned char *)malloc(65536);
+  char name[1024], sub[4096];
+  int rc = 0, more;
+  long passes = 0;
+  if (!buf) return __cx_rmw_say(1, shown, "out of memory", "");
+  while (!rc) {
+    unsigned char *e = buf, *pick = 0;
+    more = __cx_rmw_list(d, buf, 1);
+    if (more < 0) { rc = __cx_rmw_say(1, p, "cannot list: ", __cx_rmw_err()); break; }
+    while (more > 0) {
+      unsigned int next = __cx_rmw_u32(e);
+      if (__cx_rmw_name(e, name) != 0) { rc = __cx_rmw_say(3, shown, "an entry name cannot be read", ""); break; }
+      if (!__cx_rmw_dots(name)) { pick = e; break; }
+      if (!next) { e = buf; more = __cx_rmw_list(d, buf, 0); if (more < 0) rc = __cx_rmw_say(1, p, "cannot list: ", __cx_rmw_err()); continue; }
+      e += next;
+    }
+    if (rc || !pick) break;
+    if (++passes > 1001) { rc = __cx_rmw_say(1, p, "entries remain after deletion (held open by another process)", ""); break; }
+    {
+      unsigned int attrs = __cx_rmw_u32(pick + 56);
+      if ((attrs & 0x10) && !(attrs & 0x400)) {
+        void *h = __cx_rmw_open_id(d, p, name, pick, vol, shown, &rc);
+        if (rc) break;
+        __cx_rmw_join(sub, p, name);
+        rc = __cx_rmw_purge(h, sub, vol, shown);
+        CloseHandle(h);
+        if (rc) break;
+      }
+      rc = __cx_rmw_unlink(p, name, pick, vol, shown);
+    }
+  }
+  free(buf);
+  return rc;
+}
+/* 1 when ROOT passes the allowed-root rules (section 4): strictly below the canonical %TMP% or %TEMP%, or
+   strictly below <repo>\out or <repo>\.trash of a repository that holds ROOT; never the cwd, the user profile
+   or an ancestor of either, never in .git */
+static int __cx_rmw_allowed(const char *root, const char *shown, int *rc) {
+  char t[4096], r[4096], g[4096], *cwd;
+  const char *env[2];
+  long i;
+  int k;
+  if (__cx_rmw_hasgit(root)) { *rc = __cx_rmw_say(3, shown, "the root is inside .git", ""); return 0; }
+  cwd = (char *)malloc(4096);
+  if (cwd && getcwd(cwd, 4096) && __cx_rmw_canon_env(cwd, t) == 0 && (__cx_rmw_eq(t, root) || __cx_rmw_below(t, root))) {
+    free(cwd);
+    *rc = __cx_rmw_say(3, shown, "the root is the current directory or one of its ancestors: ", root);
+    return 0;
+  }
+  if (cwd) free(cwd);
+  if (__cx_rmw_canon_env(getenv("USERPROFILE"), t) == 0 && (__cx_rmw_eq(t, root) || __cx_rmw_below(t, root))) {
+    *rc = __cx_rmw_say(3, shown, "the root is the user profile or one of its ancestors: ", root);
+    return 0;
+  }
+  env[0] = "TMP"; env[1] = "TEMP";
+  for (k = 0; k < 2; k++)
+    if (__cx_rmw_canon_env(getenv(env[k]), t) == 0 && __cx_rmw_below(root, t)) return 1;
+  /* <repo>\out or <repo>\.trash: R walks the ancestors of ROOT that hold .git */
+  for (i = __cx_rmw_len(root) - 1; i > 2; i--) {
+    long j;
+    if (root[i] != '\\') continue;
+    for (j = 0; j < i; j++) r[j] = root[j];
+    r[i] = 0;
+    if (__cx_rmw_join(g, r, ".git") != 0 || GetFileAttributesA(g) == 0xffffffffu) continue;
+    if ((__cx_rmw_join(t, r, "out") == 0 && (__cx_rmw_eq(root, t) || __cx_rmw_below(root, t))) ||
+        (__cx_rmw_join(t, r, ".trash") == 0 && (__cx_rmw_eq(root, t) || __cx_rmw_below(root, t))))
+      return 1;
+    *rc = __cx_rmw_say(3, shown, "the root is in a repository but not in its out or .trash: ", r);
+    return 0;
+  }
+  *rc = __cx_rmw_say(3, shown, "the root is under no allowed place (temp, <repo>\\out, <repo>\\.trash): ", root);
+  return 0;
+}
+static int __cx_rmw_under(const char *root, const char *path, const char *shown) {
+  unsigned char vol[24], *buf;
+  char name[1024], cur[4096], got[4096];
+  void *d, *h;
+  unsigned int vflags = 0, serial = 0, maxlen = 0, attrs;
+  long i = __cx_rmw_len(root) + 1, b, k, cnt;
+  int rc = 0;
+  if (!__cx_rmw_allowed(root, shown, &rc)) return rc;
+  d = __cx_rmw_open_name(root, 0x100081, 1);
+  if (d == __cx_rmw_bad()) return __cx_rmw_say(3, shown, "the root does not exist or cannot be opened: ", __cx_rmw_err());
+  attrs = __cx_rmw_attrs(d);
+  if (attrs == 0xffffffffu || (attrs & 0x400) || !(attrs & 0x10)) { CloseHandle(d); return __cx_rmw_say(3, shown, "the root is not a directory, or is a junction or link: ", root); }
+  if (__cx_rmw_final(d, got) != 0 || !__cx_rmw_eq(got, root)) { CloseHandle(d); return __cx_rmw_say(3, shown, "the root is not canonical: ", root); }
+  if (!GetVolumeInformationByHandleW(d, 0, 0, &serial, &maxlen, &vflags, 0, 0) || !(vflags & 0x01000000)) {
+    CloseHandle(d);
+    return __cx_rmw_say(3, shown, "the root's volume cannot open files by id: ", root);
+  }
+  if (!GetFileInformationByHandleEx(d, 18, vol, 24)) { CloseHandle(d); return __cx_rmw_say(1, shown, "cannot read the root's id: ", __cx_rmw_err()); }
+  buf = (unsigned char *)malloc(65536);
+  if (!buf) { CloseHandle(d); return __cx_rmw_say(1, shown, "out of memory", ""); }
+  for (k = 0; root[k]; k++) cur[k] = root[k];
+  cur[k] = 0;
+  for (;;) {
+    unsigned char *e, *found = 0;
+    int more, restart = 1, last;
+    b = i;
+    while (path[i] && path[i] != '\\') i++;
+    if (i - b > 255) { rc = __cx_rmw_say(3, shown, "a component is too long", ""); break; }
+    for (k = 0; k < i - b; k++) name[k] = path[b + k];
+    name[k] = 0;
+    last = path[i] == 0;
+    while (!found && (more = __cx_rmw_list(d, buf, restart)) > 0) {
+      restart = 0;
+      e = buf;
+      for (;;) {
+        unsigned int next = __cx_rmw_u32(e);
+        char n2[1024];
+        if (__cx_rmw_name(e, n2) == 0 && __cx_rmw_eq(n2, name)) { found = e; break; }
+        if (!next) break;
+        e += next;
+      }
+    }
+    if (!found && more < 0) { rc = __cx_rmw_say(1, shown, "cannot list an ancestor: ", __cx_rmw_err()); break; }
+    if (!found) break; /* nothing to delete */
+    attrs = __cx_rmw_u32(found + 56);
+    if (attrs & 0x400) {
+      rc = __cx_rmw_say(3, shown, last ? "is a junction or link (cx_rmtree_under never removes a link given as the target)"
+                                       : "an ancestor below the root is a junction or link", "");
+      break;
+    }
+    if (!last && !(attrs & 0x10)) break; /* an ancestor is a file: nothing to delete */
+    if (last && !(attrs & 0x10)) { rc = __cx_rmw_unlink(cur, name, found, vol, shown); break; }
+    h = __cx_rmw_open_id(d, cur, name, found, vol, shown, &rc);
+    if (rc) break;
+    if (last) {
+      cnt = 1;
+      rc = __cx_rmw_count(h, path, vol, 0, &cnt, shown);
+      if (!rc) rc = __cx_rmw_purge(h, path, vol, shown);
+      CloseHandle(h);
+      if (!rc) rc = __cx_rmw_unlink(cur, name, found, vol, shown);
+      break;
+    }
+    CloseHandle(d);
+    d = h;
+    __cx_rmw_join(cur, cur, name);
+    i++;
+  }
+  free(buf);
+  CloseHandle(d);
+  return rc;
+}
 static int cx_rmtree_under(const char *root, const char *path) {
-  (void)root; (void)path;
-  write(2, "cx_rmtree_under: deletion is not supported on Windows\n", 54);
-  return 3;
+  const char *shown = path ? path : "(null)";
+  int rc;
+  if (!__cx_rmw_canonical(root) || !__cx_rmw_canonical(path))
+    rc = __cx_rmw_say(3, shown, "root and path must be absolute canonical paths (X:\\..., \\ separators)", "");
+  else if (!__cx_rmw_below(path, root))
+    rc = __cx_rmw_say(3, shown, "is not strictly below the root: ", root);
+  else if (__cx_rmw_hasgit(path))
+    rc = __cx_rmw_say(3, shown, "is inside .git", "");
+  else
+    rc = __cx_rmw_under(root, path, shown);
+  if (rc) {
+    write(2, "cx_rmtree_under: ", 17);
+    write(2, __cx_rmw_why, __cx_rmw_len(__cx_rmw_why));
+    write(2, "\n", 1);
+  }
+  return rc;
 }
 @fragment	cx_shared_rmtree_posix
 /* cx_rmtree(PATH): the deletion guard of include/unisa_safedel.h (purge, recursive) in the program itself,
