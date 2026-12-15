@@ -129,9 +129,9 @@ const char *tape_stdio_text(int part);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_builtin_abi)
-/* CXIF v0 module cx_builtin_abi src-sha256 255fe442b719df15 -- generated, do not edit */
-#ifndef CXIF_cx_builtin_abi_255fe442b719df15
-#define CXIF_cx_builtin_abi_255fe442b719df15
+/* CXIF v0 module cx_builtin_abi src-sha256 c27b4cc393a6fe13 -- generated, do not edit */
+#ifndef CXIF_cx_builtin_abi_c27b4cc393a6fe13
+#define CXIF_cx_builtin_abi_c27b4cc393a6fe13
 int builtin_unsigned_char(int os_kind, int arm64);
 const char *builtin_abi_time_decls(void);
 const char *builtin_abi_header_decls(int stdlib);
@@ -142,7 +142,6 @@ int builtin_abi_scalar(const char *name, int os_kind);
 const char *builtin_abi_records(int os_kind);
 int builtin_abi_result(const char *name);
 const char *builtin_fmt_source(void);
-const char *builtin_rmtree_source(void);
 int builtin_abi_imported(const char *table, const char *name);
 int builtin_abi_undeclared(const char *name);
 #endif

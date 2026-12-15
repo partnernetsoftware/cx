@@ -107,6 +107,9 @@ static int _unisa_sd_real(const char *p, char *out) {
     memcpy(out, r, n + 1); free(r); return 0;
 }
 #endif
+/* SAFEDEL-POLICY-BEGIN: the refusal list and the whitelist.  The cx_rmtree builtin carries the same rules
+   (src/cx_native_x64_preludes.src, fragment cx_shared_rmtree_posix); tools/check-safedel-parity.cx compares the
+   string literals of both regions in order, and SAFEDEL_MAX_FILES and SAFEDEL_DEPTH. */
 /* the nearest of P (absolute) and its ancestors with a .git entry, into OUT: 1, or 0 when there is none */
 #if !__UNISA_FTRIM_LIBC || __UN__unisa_sd_repo
 static int _unisa_sd_repo(const char *p, char *out) {
@@ -248,6 +251,7 @@ static int _unisa_sd_check(const struct unisa_safedel_env *e, const char *path, 
 #endif
 }
 #endif
+/* SAFEDEL-POLICY-END */
 #if !__UNISA_FTRIM_LIBC || __UN__unisa_sd_free
 static void _unisa_sd_free(char **v, size_t n) { size_t i; for (i = 0; i < n; i++) free(v[i]); free(v); }
 #endif
