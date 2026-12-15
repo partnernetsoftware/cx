@@ -168,9 +168,9 @@ const char *fe_grouped_call(const char *p, char *name, int cap);
     !defined(CX_SEED_SKIP_cx_builtin_abi) && \
     !defined(CX_SEED_SKIP_cx_abi_return) && \
     !defined(CX_SEED_SKIP_cx_tape_front)
-/* CXIF v0 module cx_tape_front src-sha256 9bfd03a42f9cb7e4 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_9bfd03a42f9cb7e4
-#define CXIF_cx_tape_front_9bfd03a42f9cb7e4
+/* CXIF v0 module cx_tape_front src-sha256 e75738c1f0153883 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_e75738c1f0153883
+#define CXIF_cx_tape_front_e75738c1f0153883
 struct FeAttrs { int align, packed, layout, priority[2]; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
 enum { FE_SYMBOL_CAP = 8192, FE_NAME_CAP = 128, FE_FIELD_CAP = 1024, FE_MAX_LOOPS = 16 };
