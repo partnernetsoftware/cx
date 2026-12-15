@@ -474,6 +474,8 @@ static int x64_sha256_body(struct TapeImage *e, int format) {
 
 static int x64_build_image(struct TapeImage *e, const char *tape_path, int format) {
     int darwin = format == X64_IMAGE_DARWIN;
+    int win_pe = format == 3;
+    if (win_pe) format = X64_IMAGE_ELF;
     if (!x64_code_room(e, 64)) return -1;
 
     int raw_write_off = 0, raw_write_end = 0;
@@ -1045,6 +1047,16 @@ static int x64_build_image(struct TapeImage *e, const char *tape_path, int forma
                 if (x64_darwin_call(e, "write", 0, vr)) goto invalid_mem;
                 break;
             }
+            if (win_pe) {
+                x64_mov_rr(e, 10, vr[0]); x64_mov_rr(e, 11, vr[1]);
+                e1(e, 0x50); e1(e, 0x51); e1(e, 0x52); /* push rax,rcx,rdx */
+                x64_mov_rr(e, 0, 10); x64_mov_rr(e, 1, 11); x64_mov_ri(e, 2, 1);
+                e1(e, 0xe8);
+                if (tape_lower_fix_add(&e->fixes, e->len, 0, 0, "__tape_write_fd")) goto invalid_mem;
+                e4(e, 0u);
+                e1(e, 0x5a); e1(e, 0x59); e1(e, 0x58); /* pop rdx,rcx,rax */
+                break;
+            }
             x64_mov_rr(e, 10, vr[0]); x64_mov_rr(e, 11, vr[1]);
             e1(e, 0x50); e4(e, 0x57565251u); /* push rax,rcx,rdx,rsi,rdi */
             x64_mov_rr(e, 6, 10); x64_mov_rr(e, 2, 11); /* rsi=buf, rdx=len */
@@ -1157,19 +1169,25 @@ static int x64_build_image(struct TapeImage *e, const char *tape_path, int forma
     int refs = tape_lower_linux_refs(&e->fixes);
     if (refs && !x64_code_room(e, 64)) goto invalid_mem;
     if (refs & 1) {
-        e->has_linux_syscall = 1;
-        if (tape_lower_label_add(&e->labels, "__tape_linux_call", e->len)) goto invalid_mem;
-        /* r0..r5 are arguments; the low word of r6 is the x86-64 syscall number. */
-        e1(e, 0x41); e1(e, 0x51);  /* push r9 (Tape frame pointer) */
-        x64_mov_rr(e, 9, 7);
-        x64_mov_rr(e, 7, 0);
-        e1(e, 0x44); e1(e, 0x89); e1(e, 0xc0); /* mov eax, r8d */
-        x64_mov_rr(e, 8, 6);
-        x64_mov_rr(e, 6, 1);
-        x64_mov_rr(e, 10, 3);
-        e1(e, 0x0f); e1(e, 0x05);
-        e1(e, 0x41); e1(e, 0x59);  /* pop r9 */
-        e1(e, 0xc3);
+        if (win_pe) {
+            if (tape_lower_label_add(&e->labels, "__tape_linux_call", e->len)) goto invalid_mem;
+            x64_mov_ri(e, 0, -38); /* -ENOSYS: no Linux syscall in PE64 */
+            e1(e, 0xc3);
+        } else {
+            e->has_linux_syscall = 1;
+            if (tape_lower_label_add(&e->labels, "__tape_linux_call", e->len)) goto invalid_mem;
+            /* r0..r5 are arguments; the low word of r6 is the x86-64 syscall number. */
+            e1(e, 0x41); e1(e, 0x51);  /* push r9 (Tape frame pointer) */
+            x64_mov_rr(e, 9, 7);
+            x64_mov_rr(e, 7, 0);
+            e1(e, 0x44); e1(e, 0x89); e1(e, 0xc0); /* mov eax, r8d */
+            x64_mov_rr(e, 8, 6);
+            x64_mov_rr(e, 6, 1);
+            x64_mov_rr(e, 10, 3);
+            e1(e, 0x0f); e1(e, 0x05);
+            e1(e, 0x41); e1(e, 0x59);  /* pop r9 */
+            e1(e, 0xc3);
+        }
     }
     if (refs & 2) {
         if (tape_lower_label_add(&e->labels, "__tape_linux_envp", e->len)) goto invalid_mem;
@@ -1420,16 +1438,86 @@ int tape_x64_emit_chkstk(unsigned char *out, int cap, int frame_bytes) {
 }
 
 static int x64_write_pe64(struct TapeImage *e, const char *pe_path) {
-    /* Refuse emitting Linux syscall instructions or Linux stdio/syscall helpers into a Windows PE64 binary. */
+    /* Refuse emitting Linux syscall instructions into a Windows PE64 binary. */
     if (e->has_linux_syscall) return -1;
+    int has_write_fd = 0;
     for (int i = 0; i < e->fixes.count; i++) {
         const char *fn = e->fixes.entries[i].name;
-        if (!strcmp(fn, "__tape_write_fd") || !strcmp(fn, "__tape_linux_call")) return -1;
+        if (!strcmp(fn, "__tape_write_fd")) has_write_fd = 1;
+    }
+    /* Replace Linux __tape_write_fd with UCRT _write(fd, buf, len) (unified CRT fd buffering). */
+    int win_wf_off = -1, wf_disp = -1;
+    int old_wf_off = tape_lower_label_find(&e->labels, "__tape_write_fd");
+    if (old_wf_off >= 0) {
+        int clear_n = (old_wf_off + 26 <= e->len) ? 26 : (e->len - old_wf_off);
+        if (clear_n > 0) memset(e->code + old_wf_off, 0x90, (size_t)clear_n);
+    }
+    if (has_write_fd) {
+        win_wf_off = e->len;
+        if (e->len + 48 > e->cap) {
+            int ncap = e->cap ? e->cap * 2 : 4096;
+            while (ncap < e->len + 48) ncap *= 2;
+            unsigned char *nc = realloc(e->code, (size_t)ncap);
+            if (!nc) return -1;
+            e->code = nc; e->cap = ncap;
+        }
+        /* Tape x64: rax=buf, rcx=len, rdx=fd -> UCRT _write(ecx=fd, rdx=buf, r8d=len) */
+        const unsigned char wf_stub[42] = {
+            0x55, 0x48, 0x89, 0xe5,                     /* push rbp; mov rbp, rsp */
+            0x51, 0x52, 0x56, 0x57,                     /* push rcx,rdx,rsi,rdi */
+            0x48, 0x83, 0xe4, 0xf0,                     /* and rsp, -16 */
+            0x48, 0x83, 0xec, 0x20,                     /* sub rsp, 32 */
+            0x41, 0x89, 0xc8,                           /* mov r8d, ecx (len) */
+            0x89, 0xd1,                                 /* mov ecx, edx (fd) */
+            0x48, 0x89, 0xc2,                           /* mov rdx, rax (buf) */
+            0xff, 0x15, 0x00, 0x00, 0x00, 0x00,         /* call [rip + iat__write] (@26) */
+            0x48, 0x8d, 0x65, 0xe0,                     /* lea rsp, [rbp-32] */
+            0x5f, 0x5e, 0x5a, 0x59, 0x5d, 0xc3,         /* pop rdi,rsi,rdx,rcx,rbp; ret */
+            0x90, 0x90
+        };
+        memcpy(e->code + win_wf_off, wf_stub, sizeof wf_stub);
+        e->len += (int)sizeof wf_stub;
+        wf_disp = win_wf_off + 26;
+    }
+    /* Emit 32-byte SysV->ms_abi thunks for any referenced UCRT imports. */
+    int crt_disp_off[16], crt_iat_offs[16], crt_n = 0;
+    for (int i = 0; i < e->fixes.count; i++) {
+        struct TapeLowerFix *fix = &e->fixes.entries[i];
+        if (fix->kind != 0) continue;
+        if (tape_lower_label_find(&e->labels, fix->name) >= 0) continue;
+        int ioff = tape_pe64_crt_iat_off(fix->name);
+        if (ioff < 0) continue;
+        int thunk_off = e->len;
+        if (e->len + 32 > e->cap) {
+            int ncap = e->cap ? e->cap * 2 : 4096;
+            while (ncap < e->len + 32) ncap *= 2;
+            unsigned char *nc = realloc(e->code, (size_t)ncap);
+            if (!nc) return -1;
+            e->code = nc; e->cap = ncap;
+        }
+        const unsigned char th[32] = {
+            0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xe4, 0xf0,
+            0x48, 0x83, 0xec, 0x20, 0x49, 0x89, 0xc9, 0x49,
+            0x89, 0xd0, 0x48, 0x89, 0xf2, 0x48, 0x89, 0xf9,
+            0xff, 0x15, 0x00, 0x00, 0x00, 0x00, 0xc9, 0xc3
+        };
+        memcpy(e->code + thunk_off, th, 32);
+        e->len += 32;
+        if (tape_lower_label_add(&e->labels, fix->name, thunk_off) != 0) return -1;
+        if (crt_n < 16) { crt_disp_off[crt_n] = thunk_off + 26; crt_iat_offs[crt_n] = ioff; crt_n++; }
     }
     /* Replace Linux _start prologue with Windows x64 ms_abi entry:
      *   sub rsp, 40 ; call main ; mov rcx, rax ; call [rip + iat_exit] */
     uint32_t rdata_rva = 0, data_rva = 0;
     if (tape_image_pe64(e, 0, 0x8664, 0, 0, &rdata_rva, &data_rva) != 0) return -1;
+    if (win_wf_off >= 0) {
+        tape_put_u32(e->code + wf_disp, (rdata_rva + 0x200u) - (0x1000u + (uint32_t)(wf_disp + 4)));
+    }
+    for (int i = 0; i < crt_n; i++) {
+        uint32_t iat_rva = rdata_rva + (uint32_t)crt_iat_offs[i];
+        uint32_t next_ip = 0x1000u + (uint32_t)(crt_disp_off[i] + 4);
+        tape_put_u32(e->code + crt_disp_off[i], iat_rva - next_ip);
+    }
     uint64_t img_base = 0x140000000ULL;
     uint32_t *reloc_rvas = e->fixes.count > 0 ? malloc((size_t)e->fixes.count * sizeof(uint32_t)) : 0;
     if (e->fixes.count > 0 && !reloc_rvas) return -1;
@@ -1446,7 +1534,8 @@ static int x64_write_pe64(struct TapeImage *e, const char *pe_path) {
             tape_put_u64(e->code + fix->offset, addr);
             reloc_rvas[reloc_n++] = 0x1000u + (uint32_t)fix->offset;
         } else {
-            int target = tape_lower_label_find(&e->labels, fix->name);
+            int target = (win_wf_off >= 0 && !strcmp(fix->name, "__tape_write_fd")) ?
+                         win_wf_off : tape_lower_label_find(&e->labels, fix->name);
             if (target < 0) { free(reloc_rvas); return -1; }
             int32_t rel = target - (fix->offset + 4);
             tape_put_u32(e->code + fix->offset, (uint32_t)rel);
@@ -1481,7 +1570,7 @@ int tape_lower_x64_pe64(const char *tape_path, const char *pe_path) {
     if (!tape_path || !pe_path || tape_opset_init() != 0) return 1;
     struct TapeImage *e = calloc(1, sizeof(*e));
     if (!e) return -1;
-    int rc = x64_build_image(e, tape_path, 0);
+    int rc = x64_build_image(e, tape_path, 3);
     if (!rc) rc = x64_write_pe64(e, pe_path);
     tape_image_free(e);
     return rc;
