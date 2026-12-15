@@ -30,6 +30,12 @@ struct Stress {
     Word x[LITMUS], y[LITMUS], rx[LITMUS], ry[LITMUS];
     Word payload[LITMUS], published[LITMUS], received[LITMUS];
     Word fetch_ticket[TOTAL], cas_ticket[TOTAL];
+    _Atomic Word issued;
+    _Atomic(Wide) remaining;
+    Word up_ticket[TOTAL], down_ticket[TOTAL];
+    Word _Atomic set[LITMUS], toggle[LITMUS], clear[LITMUS];
+    _Atomic Word sx[LITMUS], sy[LITMUS];
+    Word srx[LITMUS], sry[LITMUS];
 };
 
 #ifndef STRESS_RAW_PE

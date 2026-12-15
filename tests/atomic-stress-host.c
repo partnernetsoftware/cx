@@ -363,10 +363,16 @@ static int verify(void) {
     if (!writeback(page->good) || writeback(page->broken)) return 14;
     if (page->plain != 1 || page->split != 1 || permutation(page->stale, WORKERS) ||
         permutation(page->unlocked, WORKERS)) return 15;
+    if (page->issued != TOTAL || page->remaining != 0) return 18;
+    if (!permutation(page->up_ticket, TOTAL) || !permutation(page->down_ticket, TOTAL)) return 19;
+    Word mask = (1u << WORKERS) - 1;
     for (Word i = 0; i < LITMUS; i++) {
         if (page->x[i] != 1 || page->y[i] != 1 || page->rx[i] > 1 || page->ry[i] > 1 ||
             !(page->rx[i] | page->ry[i])) return 16;
         if (page->published[i] != 1 || page->received[i] != i + 1) return 17;
+        if (page->set[i] != mask || page->toggle[i] != (5 ^ mask) || page->clear[i] != (255 & ~mask)) return 20;
+        if (page->sx[i] != 1 || page->sy[i] != 1 || page->srx[i] > 1 || page->sry[i] > 1 ||
+            !(page->srx[i] | page->sry[i])) return 21;
     }
     return 0;
 }
@@ -401,6 +407,8 @@ int main(int argc, char **argv) {
     memset(page->good, 0xff, sizeof page->good);
     memset(page->fetch_ticket, 0xff, sizeof page->fetch_ticket);
     memset(page->cas_ticket, 0xff, sizeof page->cas_ticket);
+    memset(page->up_ticket, 0xff, sizeof page->up_ticket);
+    memset(page->down_ticket, 0xff, sizeof page->down_ticket);
     uint64_t start_ms = now();
     rc = race(argv[0], offset, begin + 30000);
     uint64_t ms = now() - start_ms;
@@ -419,5 +427,7 @@ int main(int argc, char **argv) {
            NATIVE, argv[3], STRESS_ISA, WORKERS, ROUNDS, page->fetch, page->cas, retries,
            2 * TOTAL, 2 * TOTAL, DELIVERY, page->hits, SIGNALS, LITMUS, LITMUS,
            (Wide)ms, (Wide)TOTAL * 1000 / (ms ? ms : 1));
+    printf("C11_ATOMIC_STRESS target=%s backend=%s implicit_tickets=%d/%d implicit_bits=%d implicit_sb=%d PASS\n",
+           NATIVE, argv[3], 2 * TOTAL, 2 * TOTAL, LITMUS, LITMUS);
     return 0;
 }

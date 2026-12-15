@@ -18,6 +18,11 @@ static void worker(struct Stress *s, int id) {
             turns++;
         } while (__atomic_load_n(&s->hits, __ATOMIC_ACQUIRE) < SIGNALS);
         s->turns = turns;
+        s->remaining = TOTAL;
+        for (int i = 0; i < LITMUS; i++) {
+            s->toggle[i] = 5;
+            s->clear[i] = 255;
+        }
     }
 
     /* Guaranteed failed strong CAS. The negative control drops its expected
@@ -34,6 +39,7 @@ static void worker(struct Stress *s, int id) {
     __atomic_fetch_add(&s->start, 1, 5);
     while (__atomic_load_n(&s->start, 2) != WORKERS) {}
     Word failures = 0;
+    _Atomic Word *issued = &s->issued;
     for (int i = 0; i < ROUNDS; i++) {
         int slot = id * ROUNDS + i;
         Wide ticket = __atomic_fetch_add(&s->fetch, 1, __ATOMIC_SEQ_CST);
@@ -55,6 +61,24 @@ static void worker(struct Stress *s, int id) {
             if (expected <= prior || expected >= TOTAL) return;
             failures++;
         }
+
+        /* Disjoint ticket slots, contended counters. Normalize both old
+         * and new results to [0, TOTAL) without reloading the counter. */
+        Word up;
+        Wide down;
+        if (id == 0) {
+            up = (*issued)++;
+            down = s->remaining-- - 1;
+        } else if (id == 1) {
+            up = ++*issued - 1;
+            down = --s->remaining;
+        } else {
+            up = (s->issued += 1) - 1;
+            down = (s->remaining -= 1);
+        }
+        if (up >= TOTAL || down >= TOTAL) return;
+        s->up_ticket[slot] = up;
+        s->down_ticket[slot] = (Word)down;
     }
     s->failures[id] = failures;
 
@@ -71,6 +95,14 @@ static void worker(struct Stress *s, int id) {
     s->plain = stale + 1;
     __atomic_store_n(&s->split, unlocked + 1, 0);
     __atomic_store_n(&s->turn, id + 1, 3);
+
+    /* Each participant changes its own bit in the same fresh words. */
+    Word bit = 1u << id;
+    for (int i = 0; i < LITMUS; i++) {
+        s->set[i] |= bit;
+        s->toggle[i] ^= bit;
+        s->clear[i] &= ~bit;
+    }
 
     /* Each slot is fresh, so publication and S store buffering need no
      * reset races. In particular both S loads cannot read the initial 0. */
@@ -89,6 +121,16 @@ static void worker(struct Stress *s, int id) {
         } else {
             while (!__atomic_load_n(&s->published[i], __ATOMIC_ACQUIRE)) {}
             s->received[i] = s->payload[i];
+        }
+    }
+    /* Same forbidden outcome using only C11 implicit S stores and loads. */
+    for (int i = 0; i < LITMUS; i++) {
+        if (id == 0) {
+            s->sx[i] = 1;
+            s->sry[i] = s->sy[i];
+        } else if (id == 1) {
+            s->sy[i] = 1;
+            s->srx[i] = s->sx[i];
         }
     }
     s->done[id] = 1;
