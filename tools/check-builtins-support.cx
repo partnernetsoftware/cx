@@ -1,6 +1,8 @@
-/* tools/check-builtins-support.cx -- Validate facts/builtins-support.tsv + A1/A2 6-target product gate.
+/* Validate facts/builtins-support.tsv and the six-target A1/A2/A3b gate.
  * Usage: check-builtins-support <cx_bin> <scratch_dir>
  */
+#pragma cx use compiler.cx_abi_return
+#pragma cx use sys.proc
 #define BS_MAX_ROWS 256
 
 static int valid_cell(const char *s) {
@@ -13,6 +15,7 @@ static int validate_table(const char *path, int *out_rows) {
     char line[1024];
     static char seen[BS_MAX_ROWS][64];
     int nrows = 0, has_a1 = 0, has_a2 = 0;
+    int atomic_rows = 0;
     if (!fgets(line, sizeof line, f)) { fclose(f); return -1; }
     if (strcmp(line, "name\tcategory\tspec_ref\tlnx_x86_64\tlnx_arm64\tosx_x86_64\tosx_arm64\twin_x86_64\twin_arm64\tmin_version\n") != 0) {
         fclose(f);
@@ -42,13 +45,16 @@ static int validate_table(const char *path, int *out_rows) {
         strcpy(seen[nrows], cols[0]);
         if (strcmp(cols[0], "asm_file_extern_label") == 0) has_a1 = 1;
         if (strcmp(cols[0], "asm_compiler_barrier") == 0) has_a2 = 1;
+        int op = fe_atomic_op(cols[0]);
+        if (op < 0 || (op != 0) != !strcmp(cols[1], "atomic")) { fclose(f); return -1; }
+        if (op) atomic_rows++;
         for (int c = 3; c <= 8; c++) {
-            if (!valid_cell(cols[c])) { fclose(f); return -1; }
+            if (!valid_cell(cols[c]) || (op && strcmp(cols[c], "supported"))) { fclose(f); return -1; }
         }
         nrows++;
     }
     fclose(f);
-    if (nrows < 4 || !has_a1 || !has_a2) return -1;
+    if (nrows < 4 || !has_a1 || !has_a2 || atomic_rows != 43) return -1;
     *out_rows = nrows;
     return 0;
 }
@@ -75,7 +81,125 @@ static int run_cmd(char **argv, char *out_buf, size_t out_cap) {
     return rc;
 }
 
+/* cx_runv_timeout can lose the signal bits of a Unix wait status. A trap
+ * must not count as success, nor should a random crash satisfy a trap test. */
+static int atomic_run(char *bin, int arm, int trap, char *args) {
+    char *qemu = getenv("QEMU_AARCH64");
+    if (!qemu || !*qemu) qemu = "qemu-aarch64-static";
+    char *cmd[] = {qemu, bin, args, 0};
+    sy_spawn_t opts;
+    sy_exit_t st;
+    sy_spawn_init(&opts);
+    opts.argv = cmd + !arm;
+    if (sy_proc_run(&opts, &st)) return 0;
+    if (trap ? st.sig == (arm ? 5 : 4) : st.exited && !st.code) return 1;
+    fprintf(stderr, "BUILTINS_SUPPORT FAIL atomic arm=%d trap=%d status=%d sig=%d\n", arm, trap, st.code, st.sig);
+    return 0;
+}
+
+static int atomic_compile(char *cx, char *target, int tape, char *src, char *bin, const char *diag) {
+    char *av[] = {cx, "--via-tape", "-b", target, "-o", bin, src, 0};
+    if (!tape) av[1] = cx;
+    char log[2048];
+    unlink(bin);
+    int rc = run_cmd(av + !tape, log, sizeof log);
+    struct stat st;
+    int exists = stat(bin, &st) == 0;
+    if (diag ? rc == 1 && !exists && strstr(log, diag) : rc == 0 && exists && st.st_size > 0) return 1;
+    fprintf(stderr, "BUILTINS_SUPPORT FAIL atomic target=%s tape=%d rc=%d expected=%s\n%s\n",
+            target, tape, rc, diag ? diag : "success", log);
+    return 0;
+}
+
+static int atomic_cases(char *cx, const char **targets, char *src, char *bin, int arm, int tape) {
+    static const char *bad[] = {
+        "struct S{long long a,b;};int main(void){struct S a,b;__atomic_load(&a,&b,5);return 0;}",
+        "int main(void){int x=0;return __atomic_load_n(&x,3);}",
+        "int main(void){int x;__atomic_store_n(&x,1,2);return 0;}",
+        "int main(void){int x=0;return __atomic_fetch_add(&x,1,6);}",
+        "int main(void){const int x=0;__atomic_store_n(&x,1,5);return 0;}",
+        "int main(void){int x=0;short e=0;return __atomic_compare_exchange_n(&x,&e,1,0,5,0);}",
+        "int main(void){int x=0;return __atomic_load_n(&x,-1);}",
+        "int main(void){int x=0;return __atomic_load_n(&x,65536);}",
+        "struct __attribute__((packed)) P{char c;int n;};int main(void){struct P p;return __atomic_load_n(&p.n,0);}"
+    };
+    static const char *traps[] = {
+        "int main(void){int x=0;volatile int o=3;return __atomic_load_n(&x,o);}",
+        "int main(void){int x=0,e=1;volatile int f=2;return __atomic_compare_exchange_n(&x,&e,1,0,3,f);}",
+        "int main(void){int x[2];volatile int i=1;return __atomic_load_n((int *)((char *)x+i),0);}"
+    };
+    for (int t = arm; t < 6; t += 2) {
+        char *target = (char *)targets[t];
+        if (!atomic_compile(cx, target, tape, "tests/atomic-family.c", bin, 0)) return 0;
+        if (t > 1) continue;
+        if (!atomic_run(bin, t, 0, 0)) return 0;
+        for (int i = 0; i < 9; i++) {
+            const char *diag = i == 0 ? "CXM-atomic-unsupported-size" :
+                               i == 8 ? "CXM-atomic-misaligned" :
+                               i == 4 || i == 5 ? "CXM-atomic-type" : "CXM-atomic-invalid-memorder";
+            if (write_text(src, bad[i]) || !atomic_compile(cx, target, tape, src, bin, diag)) return 0;
+        }
+        for (int i = 0; i < 3; i++) {
+            if (write_text(src, traps[i]) || !atomic_compile(cx, target, tape, src, bin, 0) ||
+                !atomic_run(bin, t, 1, 0)) return 0;
+        }
+        /* Independent source-order oracle, including release/acquire incomparability. */
+        static const char *failure[] = {"0","01","012","0","012","0125"};
+        for (int s = 0; s < 6; s++) for (int f = 0; f < 6; f++) {
+            char text[256];
+            snprintf(text, sizeof text, "int main(void){int x=0,e=1;return __atomic_compare_exchange_n(&x,&e,1,0,%d,%d);}", s, f);
+            int valid = strchr(failure[s], '0' + f) != 0;
+            if (write_text(src, text) || !atomic_compile(cx, target, tape, src, bin,
+                    valid ? 0 : "CXM-atomic-invalid-memorder")) return 0;
+        }
+        if (write_text(src, "int main(int argc,char **argv){int x=9,e=1;"
+                            "int s=argv[1][0]-48,f=argv[1][1]-48;"
+                            "return __atomic_compare_exchange_n(&x,&e,1,0,s,f)||e!=9||x!=9;}") ||
+            !atomic_compile(cx, target, tape, src, bin, 0)) return 0;
+        for (int s = 0; s < 6; s++) for (int f = 0; f < 6; f++) {
+            char pair[3] = { '0' + s, '0' + f, 0 };
+            if (!atomic_run(bin, t, !strchr(failure[s], pair[1]), pair)) return 0;
+        }
+    }
+    return 1;
+}
+
+/* Keep the four architecture/backend pairs independent, including the
+ * output path. All children must finish before the scratch dir is released. */
+static int atomic_matrix(char *cx, char *scratch) {
+    sy_child_t children[4];
+    int count = 0;
+    while (count < 4) {
+        char shard[2] = { '0' + count, 0 };
+        char *cmd[] = { "/proc/self/exe", "--atomic", cx, scratch, shard, 0 };
+        sy_spawn_t opts;
+        sy_spawn_init(&opts);
+        opts.argv = cmd;
+        if (sy_proc_spawn(&opts, &children[count])) break;
+        count++;
+    }
+    int ok = count == 4;
+    for (int i = 0; i < count; i++) {
+        sy_exit_t st;
+        if (sy_proc_wait(&children[i], &st) || !st.exited || st.code) ok = 0;
+    }
+    return ok;
+}
+
 int main(int argc, char **argv) {
+    static const char *targets[6] = {
+        "lnx/x86_64", "lnx/arm64", "osx/x86_64", "osx/arm64", "win/x86_64", "win/arm64"
+    };
+    if (argc == 5 && !strcmp(argv[1], "--atomic")) {
+        int shard = argv[4][0] - '0';
+        char src[512], bin[512];
+        if (shard < 0 || shard > 3 || argv[4][1] ||
+            cx_fmt(src, sizeof src, "%s/atomic%d.c", argv[3], shard) ||
+            cx_fmt(bin, sizeof bin, "%s/atomic%d.bin", argv[3], shard)) return 2;
+        if (!atomic_cases(argv[2], targets, src, bin, shard / 2, shard % 2)) return 1;
+        unlink(src); unlink(bin);
+        return 0;
+    }
     if (argc != 3) {
         fputs("usage: check-builtins-support <cx_bin> <scratch_dir>\n", stderr);
         return 2;
@@ -89,44 +213,41 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* Negative controls on fact table schema */
+    /* Change exactly one property of a valid table per refusal. */
     char bad_tsv[512];
     if (cx_fmt(bad_tsv, sizeof bad_tsv, "%s/bad-builtins.tsv", scratch)) return 2;
-    if (write_text(bad_tsv,
-                   "name\tcategory\tspec_ref\tlnx_x86_64\tlnx_arm64\tosx_x86_64\tosx_arm64\twin_x86_64\twin_arm64\tmin_version\n"
-                   "bad_item\tbuiltin\tref\tinvalid\tsupported\tsupported\tsupported\tsupported\tsupported\tv0.5.128\n") != 0)
-        return 2;
-    int dummy = 0;
-    if (validate_table(bad_tsv, &dummy) == 0) {
-        fputs("BUILTINS_SUPPORT FAIL neg-bad-cell-accepted\n", stderr);
-        return 1;
-    }
-    if (write_text(bad_tsv,
-                   "name\tcategory\tspec_ref\tlnx_x86_64\tlnx_arm64\tosx_x86_64\tosx_arm64\twin_x86_64\twin_arm64\tmin_version\n"
-                   "extra_col\tbuiltin\tref\tsupported\tsupported\tsupported\tsupported\tsupported\tsupported\tv0.5.128\textra\n") != 0)
-        return 2;
-    if (validate_table(bad_tsv, &dummy) == 0) {
-        fputs("BUILTINS_SUPPORT FAIL neg-extra-col-accepted\n", stderr);
-        return 1;
-    }
-    if (write_text(bad_tsv,
-                   "name\tcategory\tspec_ref\tlnx_x86_64\tlnx_arm64\tosx_x86_64\tosx_arm64\twin_x86_64\twin_arm64\tmin_version\n"
-                   "trail_tab\tbuiltin\tref\tsupported\tsupported\tsupported\tsupported\tsupported\tsupported\tv0.5.128\t\n") != 0)
-        return 2;
-    if (validate_table(bad_tsv, &dummy) == 0) {
-        fputs("BUILTINS_SUPPORT FAIL neg-trailing-tab-accepted\n", stderr);
-        return 1;
-    }
-    if (write_text(bad_tsv,
-                   "name\tcategory\tspec_ref\tlnx_x86_64\tlnx_arm64\tosx_x86_64\tosx_arm64\twin_x86_64\twin_arm64\tmin_version\n"
-                   "asm_compiler_barrier\tasm\tref\tsupported\tsupported\tsupported\tsupported\tsupported\tsupported\tv0.5.128\n"
-                   "b1\tbuiltin\tref\tsupported\tsupported\tsupported\tsupported\tsupported\tsupported\tv0.5.128\n"
-                   "b2\tbuiltin\tref\tsupported\tsupported\tsupported\tsupported\tsupported\tsupported\tv0.5.128\n"
-                   "b3\tbuiltin\tref\tsupported\tsupported\tsupported\tsupported\tsupported\tsupported\tv0.5.128\n") != 0)
-        return 2;
-    if (validate_table(bad_tsv, &dummy) == 0) {
-        fputs("BUILTINS_SUPPORT FAIL neg-missing-required-row-accepted\n", stderr);
-        return 1;
+    for (int i = 0; i < 7; i++) {
+        FILE *in = fopen("facts/builtins-support.tsv", "rb");
+        FILE *out = fopen(bad_tsv, "wb");
+        if (!in || !out) return 2;
+        char row[1024];
+        int changed = 0, dummy = 0;
+        while (fgets(row, sizeof row, in)) {
+            const char *key = i == 3 ? "asm_file_extern_label\t" : "__atomic_load_n\t";
+            if (!strncmp(row, key, strlen(key))) {
+                changed++;
+                if (i == 3 || i == 4) continue;
+                if (i == 5) fputs(row, out);
+                if (i == 0 || i == 6) {
+                    char *cell = strstr(row, "\tsupported\t");
+                    if (!cell) return 2;
+                    *cell = 0;
+                    fprintf(out, "%s\t%s%s", row, i ? "planned" : "invalid", cell + 10);
+                    continue;
+                }
+                if (i == 1 || i == 2) {
+                    row[strlen(row)-1] = 0;
+                    fprintf(out, "%s\t%s\n", row, i == 1 ? "extra" : "");
+                    continue;
+                }
+            }
+            fputs(row, out);
+        }
+        if (ferror(in) || ferror(out) || fclose(in) || fclose(out) || changed != 1) return 2;
+        if (validate_table(bad_tsv, &dummy) != -1) {
+            fprintf(stderr, "BUILTINS_SUPPORT FAIL bad table control=%d\n", i);
+            return 1;
+        }
     }
     unlink(bad_tsv);
 
@@ -147,9 +268,6 @@ int main(int argc, char **argv) {
                    "    return (foo - 7) + (my_fn(41) - 42) + (v - 2);\n"
                    "}\n") != 0) return 2;
 
-    static const char *targets[6] = {
-        "lnx/x86_64", "lnx/arm64", "osx/x86_64", "osx/arm64", "win/x86_64", "win/arm64"
-    };
     for (int i = 0; i < 6; i++) {
         char *c_def[] = { cx_bin, "-b", (char *)targets[i], "-o", bin_p, pos_c, 0 };
         if (run_cmd(c_def, 0, 0) != 0) {
@@ -190,10 +308,11 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
+    if (!atomic_matrix(cx_bin, argv[2])) return 1;
     unlink(pos_c);
     unlink(neg_c);
     unlink(bin_p);
 
-    printf("BUILTINS_SUPPORT PASS rows=%d a1_a2=12/12 neg=9/9\n", nrows);
+    printf("BUILTINS_SUPPORT PASS rows=%d a1_a2=12/12 neg=12/12 atomic=12/12 linux=4/4 cas=144/144 dynamic=144/144 traps=12/12\n", nrows);
     return 0;
 }

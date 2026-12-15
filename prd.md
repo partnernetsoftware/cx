@@ -236,8 +236,8 @@ Product priority (owner): features and speed first; size follows from reuse and 
   empty compiler memory barrier `__asm__ volatile("" ::: "memory")` as a real compiler scheduling
   barrier (A2), and explicit typed builtins (`__has_builtin`, bit/overflow ops with
   `clz(0)/ctz(0)` defined as bit width, `__builtin_readcyclecounter`, and x86_64
-  `__builtin_ia32_rdtsc`/`<cpuid.h>`, A3a), followed in v0.5.129 by `__atomic_*` plus common
-  `__sync_*` `seq_cst` aliases (A3b), all tracked in a single source of truth
+  `__builtin_ia32_rdtsc`/`<cpuid.h>`, A3a), followed in v0.5.129 by GCC `__atomic_*` and
+  `__sync_*` source families (A3b; C11 `<stdatomic.h>` and `_Atomic` follow in v0.5.130), tracked in
   `facts/builtins-support.tsv` across all six targets (`lnx`/`osx`/`win` x `x86_64`/`arm64`).
 - **Performance via Tape lowerer intrinsics (Track L / L0b, v0.5.128+)**: Measured hot spots
   (`memcpy`, `memset`, `memcmp` in v0.5.128; SHA-256 in v0.5.129) will be lowered directly to

@@ -115,3 +115,118 @@ uint32_t a64_encode_branch(uint32_t op, int words, int bits) {
 uint32_t a64_encode_cbz(int rt, int disp_words) {
     return a64_encode_branch(0xb4000000u | (uint32_t)rt, disp_words, 19);
 }
+
+/* Check the full register before any shift: LSRV masks its shift count.
+ * CAS uses a byte per success order, with one bit per permitted failure. */
+static int a64_atomic_orders(uint32_t *out, int op) {
+    if (op >= 27 || op == 13 || op == 14) return 0;
+    int cas = op == 4 || op == 8;
+    int load = op == 1 || op == 5, store = op == 2 || op == 6 || op == 10;
+    int index = cas ? 4 : op == 7 ? 3 : op == 1 || op == 9 || op == 10 ? 1 :
+                op == 11 || op == 12 ? 0 : 2;
+    int n = 0;
+    for (int r = index; r <= index + cas; r++) {
+        out[n++] = 0xf100141fu | ((uint32_t)r << 5); /* cmp xr,#5 */
+        out[n++] = 0x54000049u; /* b.ls +2 */
+        out[n++] = 0xd4200000u; /* brk */
+    }
+    if (cas || load || store) {
+        if (cas) {
+            out[n++] = 0x8b040caau; /* add x10,x5,x4,lsl #3 */
+            index = 10;
+        }
+        uint64_t mask = cas ? 0x270701070301ULL : load ? 0x27 : 0x29;
+        n += a64_encode_const(out + n, 11, mask);
+        out[n++] = 0x9ac0256bu | ((uint32_t)index << 16); /* lsrv x11,x11,xIndex */
+        out[n++] = 0x3700004bu; /* tbnz w11,#0,+2 */
+        out[n++] = 0xd4200000u;
+    }
+    return n;
+}
+
+/* Source arguments in x0..x5, result in x0. Clobbers only x0..x11 and
+ * flags. At most 32 words (CAS: 13 order, 3 alignment, 2 fences, 2 input
+ * snapshots, 5 exclusive loop, 5 completion). Always use strong SC. */
+int a64_encode_atomic(uint32_t *out, int op, int width) {
+    int size = width < 0 ? -width : width;
+    int n = a64_atomic_orders(out, op);
+    if (op == 11 || op == 12 || op == 43) {
+        /* The signal fence is only a compiler barrier. */
+        if (op != 12) out[n++] = 0xd5033bbfu; /* dmb ish */
+        return n;
+    }
+    if (op == 13 || op == 14) {
+        /* 1..8, power of two, and (ptr & (size-1)) == 0. */
+        out[n++] = 0xd1000406u; /* sub x6,x0,#1 */
+        out[n++] = 0xaa010007u; /* orr x7,x0,x1 */
+        out[n++] = 0x8a0600e7u; /* and x7,x7,x6 */
+        out[n++] = 0xf1001cdfu; /* cmp x6,#7 */
+        out[n++] = 0xfa4098e0u | 1u; /* ccmp x7,#0,#1,ls */
+        out[n++] = 0x9a9f17e0u; /* cset x0,eq */
+        return n;
+    }
+    uint32_t scale = size == 8 ? 3u : size == 4 ? 2u : size == 2 ? 1u : 0u;
+    uint32_t sz = scale << 30;
+    if (size > 1) {
+        out[n++] = 0xf240001fu | ((scale - 1) << 10); /* tst x0,#(size-1) */
+        out[n++] = 0x54000040u; /* b.eq +2 */
+        out[n++] = 0xd4200000u;
+    }
+    out[n++] = 0xd5033bbfu; /* dmb ish */
+    /* x6 = observed bits, x7 = replacement, w8 = status, x9 = expected.
+     * Ordinary copies are exactly size bytes and never enter the retry. */
+    if (op == 1 || op == 5) {
+        out[n++] = sz | 0x08dffc06u; /* ldar x6,[x0] */
+        if (op == 5) out[n++] = sz | 0x39000026u; /* str x6,[x1] */
+    } else if (op == 2 || op == 6 || op == 10 || op == 42) {
+        if (op == 6) out[n++] = sz | 0x39400021u; /* ldr x1,[x1] */
+        out[n++] = sz | 0x089ffc00u | (op == 10 || op == 42 ? 31u : 1u); /* stlr */
+        out[n++] = 0xd5033bbfu;
+        return n;
+    } else {
+        int cas = op == 4 || op == 8 || op == 39 || op == 40;
+        int fetch = op >= 15 && op <= 38;
+        if (cas) {
+            if (op <= 8) out[n++] = sz | 0x39400029u; /* ldr x9,[x1] */
+            else out[n++] = 0xd3400029u | ((uint32_t)(size * 8 - 1) << 10); /* ubfx x9,x1 */
+            out[n++] = op == 8 ? sz | 0x39400047u : 0xaa0203e7u; /* ldr x7,[x2] or mov x7,x2 */
+        } else if (!fetch) {
+            if (op == 7) out[n++] = sz | 0x39400027u; /* ldr x7,[x1] */
+            else out[n++] = op == 9 ? 0xd2800027u : 0xaa0103e7u; /* 1 or x1 */
+        }
+        int loop = n;
+        out[n++] = sz | 0x085ffc06u; /* ldaxr x6,[x0] */
+        if (cas) {
+            out[n++] = 0xeb0900dfu; /* cmp x6,x9 */
+            out[n++] = 0x54000081u; /* b.ne mismatch */
+        } else if (fetch) {
+            int kind = (op - 15) % 6;
+            uint32_t alu = kind == 0 ? 0x8b000000u : kind == 1 ? 0xcb000000u :
+                           kind == 3 ? 0xaa000000u : kind == 4 ? 0xca000000u : 0x8a000000u;
+            out[n++] = alu | 0x000100c7u; /* x7 = x6 OP x1 */
+            if (kind == 5) out[n++] = 0xaa2703e7u; /* mvn x7,x7 */
+        }
+        out[n++] = sz | 0x0808fc07u; /* stlxr w8,x7,[x0] */
+        out[n] = a64_encode_branch(0x35000008u, loop - n, 19); /* cbnz w8,loop */
+        n++;
+        if (cas) {
+            /* STLXR and CBNZ preserve comparison flags. On mismatch write
+             * the observed value, not a second load that could race. */
+            out[n++] = op <= 8 ? 0x14000003u : 0x14000002u;
+            out[n++] = 0xd5033f5fu; /* clrex */
+            if (op <= 8) out[n++] = sz | 0x39000026u; /* str x6,[x1] */
+            if (op != 40) out[n++] = 0x9a9f17e0u; /* cset x0,eq */
+        } else if (op == 7) out[n++] = sz | 0x39000046u; /* str x6,[x2] */
+        else if (op == 9) {
+            out[n++] = 0xf10000dfu; /* cmp x6,#0 */
+            out[n++] = 0x9a9f07e0u; /* cset x0,ne */
+        }
+    }
+    if (op != 4 && op != 5 && op != 7 && op != 8 && op != 9 && op != 39) {
+        uint32_t result = (op >= 21 && op <= 26) || (op >= 33 && op <= 38) ? 7u : 6u;
+        out[n++] = (width < 0 ? 0x93400000u : 0xd3400000u) |
+                   ((uint32_t)(size * 8 - 1) << 10) | (result << 5); /* sbfx/ubfx */
+    }
+    out[n++] = 0xd5033bbfu;
+    return n;
+}
