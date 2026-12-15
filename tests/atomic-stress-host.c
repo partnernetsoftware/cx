@@ -187,6 +187,7 @@ static const unsigned char *map_text(int f, size_t *size, int tape) {
     uintptr_t preferred = 0;
     for (unsigned i = 0; i < h.ncmds; i++) {
         struct segment_command_64 seg;
+        off_t command = pos;
         if (pread(f, &seg, sizeof seg, pos) != sizeof seg || !seg.cmdsize) return MAP_FAILED;
         pos += seg.cmdsize;
         if (seg.cmd != LC_SEGMENT_64) continue;
@@ -197,7 +198,8 @@ static const unsigned char *map_text(int f, size_t *size, int tape) {
         }
         if (!strcmp(seg.segname, "__DATA")) {
             struct section_64 got;
-            if (pread(f, &got, sizeof got, pos + sizeof seg) != sizeof got ||
+            if (!seg.nsects || seg.cmdsize < sizeof seg + sizeof got ||
+                pread(f, &got, sizeof got, command + sizeof seg) != sizeof got ||
                 strcmp(got.sectname, "__got") || got.offset != text_size ||
                 got.size > seg.filesize || seg.fileoff != text_size) return MAP_FAILED;
             got_size = got.size;

@@ -37,6 +37,9 @@ __asm__(".text\n.p2align 2\n.globl " ENTRY "\n" ENTRY ":\n"
 #define STRESS_ARCH "x86_64"
 #define STRESS_ISA "lock"
 __asm__(".text\n.globl " ENTRY "\n" ENTRY ":\n"
+#ifdef _WIN32
+        ".att_syntax prefix\n"
+#endif
         "push %rbp\n push %rbx\n push %rsi\n push %rdi\n"
         "push %r12\n push %r13\n push %r14\n push %r15\n sub $40,%rsp\n"
 #ifdef _WIN32
