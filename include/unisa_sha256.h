@@ -55,15 +55,23 @@ static void unisa_sha256_block(unsigned hv[8], const unsigned char b[UNISA_SHA25
     hv[0] += a; hv[1] += bb; hv[2] += c; hv[3] += d;
     hv[4] += e; hv[5] += f; hv[6] += g; hv[7] += hh;
 }
-static int unisa_sha256_init(unisa_sha256_t *s) {
+
+/* Start a digest from the eight-word initial hash value IV.  SHA-224 (FIPS 180-4 sec.5.3.2) is this
+   compression with its own IV and a truncated output, so crypto.sha224 calls this instead of copying it. */
+static int unisa_sha256_init_iv(unisa_sha256_t *s, const unsigned iv[8]) {
     int i;
-    if (!s) return -EINVAL;
-    s->h[0] = 0x6a09e667u; s->h[1] = 0xbb67ae85u; s->h[2] = 0x3c6ef372u; s->h[3] = 0xa54ff53au;
-    s->h[4] = 0x510e527fu; s->h[5] = 0x9b05688cu; s->h[6] = 0x1f83d9abu; s->h[7] = 0x5be0cd19u;
+    if (!s || !iv) return -EINVAL;
+    for (i = 0; i < 8; i++) s->h[i] = iv[i];
     for (i = 0; i < UNISA_SHA256_BLOCK; i++) s->buf[i] = 0;
     s->n = 0;
     s->total = 0;
     return 0;
+}
+static int unisa_sha256_init(unisa_sha256_t *s) {
+    static const unsigned iv[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au, 0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    return unisa_sha256_init_iv(s, iv);
 }
 static int unisa_sha256_update(unisa_sha256_t *s, const void *p, size_t n) {
     const unsigned char *b = (const unsigned char *)p;

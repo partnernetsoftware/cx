@@ -1,0 +1,156 @@
+/* tools/check-tape-heap-safety.cx -- P7 runtime heap safety (UAF/double-free) product gate.
+ * Usage: check-tape-heap-safety <cx_bin> <scratch_dir>
+ */
+#pragma cx use sys.proc
+
+static int write_src(const char *path, const char *text) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    size_t n = strlen(text);
+    int ok = fwrite(text, 1, n, f) == n;
+    if (fclose(f) != 0) ok = 0;
+    return ok ? 0 : -1;
+}
+
+static int run_cap(char **argv, char *buf, size_t cap) {
+    char *out = 0;
+    size_t n = 0;
+    int rc = cx_runv_timeout(argv, 20, &out, &n);
+    if (buf && cap > 0) {
+        size_t cp = n < cap - 1 ? n : cap - 1;
+        if (out && cp > 0) memcpy(buf, out, cp);
+        buf[cp] = 0;
+    }
+    free(out);
+    return rc;
+}
+
+static int check_red(char *cx, const char *scr, const char *name, const char *src, const char *expect_diag) {
+    char path[512], out[1024];
+    if (cx_fmt(path, sizeof path, "%s/%s.c", scr, name) || write_src(path, src) != 0) return -1;
+    char *av[] = { cx, "run", "--check", path, 0 };
+    int rc = run_cap(av, out, sizeof out);
+    unlink(path);
+    if (rc != 120 || !strstr(out, expect_diag)) {
+        fprintf(stderr, "TAPE_HEAP_SAFETY FAIL red=%s rc=%d expect=%s out=[%s]\n", name, rc, expect_diag, out);
+        return -1;
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 3) {
+        fputs("usage: check-tape-heap-safety <cx_bin> <scratch_dir>\n", stderr);
+        return 2;
+    }
+    char *cx = argv[1];
+    const char *scr = argv[2];
+
+    /* 1. Red tests: all must exit 120 with exact diagnostic */
+    if (check_red(cx, scr, "uaf_read",
+                  "#include <stdlib.h>\nint main(void){int *p=malloc(16);p[0]=7;free(p);return p[0];}\n",
+                  "heap-uaf") != 0) return 1;
+    if (check_red(cx, scr, "uaf_write",
+                  "#include <stdlib.h>\nint main(void){int *p=malloc(16);free(p);p[0]=9;return 0;}\n",
+                  "heap-uaf") != 0) return 1;
+    if (check_red(cx, scr, "double_free",
+                  "#include <stdlib.h>\nint main(void){void *p=malloc(16);free(p);free(p);return 0;}\n",
+                  "heap-double-free") != 0) return 1;
+    if (check_red(cx, scr, "realloc_shrink_uaf",
+                  "#include <stdlib.h>\nint main(void){int *p=malloc(64);p[0]=5;int *q=realloc(p,16);int x=p[0];free(q);return x;}\n",
+                  "heap-uaf-after-realloc") != 0) return 1;
+    if (check_red(cx, scr, "realloc_grow_df",
+                  "#include <stdlib.h>\nint main(void){void *p=malloc(16);void *q=realloc(p,128);free(p);free(q);return 0;}\n",
+                  "heap-double-free") != 0) return 1;
+    if (check_red(cx, scr, "invalid_free",
+                  "#include <stdlib.h>\nint main(void){char *p=malloc(32);free(p+4);return 0;}\n",
+                  "heap-invalid-free") != 0) return 1;
+    if (check_red(cx, scr, "unknown_free",
+                  "#include <stdlib.h>\nint main(void){int x=1;free(&x);return 0;}\n",
+                  "heap-unknown-free") != 0) return 1;
+
+    /* 2. Non-heap crash negative control: NULL deref must die by SIGSEGV, NOT heap-uaf/120 */
+    char p_null[512], out[1024];
+    if (cx_fmt(p_null, sizeof p_null, "%s/null_deref.c", scr) ||
+        write_src(p_null, "#include <stdlib.h>\nint main(void){void *q=malloc(16);free(q);volatile int *p=0;return *p;}\n") != 0) return 2;
+    char *av_null[] = { cx, "run", "--check", p_null, 0 };
+    sy_spawn_t opts;
+    sy_exit_t st;
+    sy_spawn_init(&opts);
+    opts.argv = av_null;
+    opts.env = environ;
+    int cut = 0;
+    out[0] = 0;
+    int sp_rc = sy_proc_run_capture(&opts, out, sizeof out, &cut, &st);
+    unlink(p_null);
+    if (sp_rc != 0 || st.sig != 11 || strstr(out, "heap-uaf")) {
+        fprintf(stderr, "TAPE_HEAP_SAFETY FAIL null-deref sp=%d sig=%d code=%d out=[%s]\n", sp_rc, st.sig, st.code, out);
+        return 1;
+    }
+
+    /* 3. Valid zero-false-positive cases */
+    char p_ok[512];
+    if (cx_fmt(p_ok, sizeof p_ok, "%s/valid_heap.c", scr) ||
+        write_src(p_ok,
+                  "#include <stdlib.h>\n#include <string.h>\n#include <stdio.h>\n"
+                  "int main(void){\n"
+                  "  free(0);\n"
+                  "  void *z = malloc(0); free(z);\n"
+                  "  unsigned char *c = calloc(64, 1); if (!c || c[0] || c[63]) return 1; free(c);\n"
+                  "  char *p = malloc(64); strcpy(p, \"hello\");\n"
+                  "  p = realloc(p, 8); if (!p || p[0] != 'h') return 2; free(p);\n"
+                  "  char *big = malloc(1200000); if (!big) return 3; big[0]=1; big[1199999]=2; free(big);\n"
+                  "  char *s = strdup(\"ok\"); if (!s || strcmp(s, \"ok\") != 0) return 4; free(s);\n"
+                  "  FILE *f = fopen(\"/dev/null\", \"w\"); if (!f) return 5; fclose(f);\n"
+                  "  return 0;\n"
+                  "}\n") != 0) return 2;
+    char *av_ok[] = { cx, "run", "--check", p_ok, 0 };
+    if (run_cap(av_ok, out, sizeof out) != 0) {
+        fprintf(stderr, "TAPE_HEAP_SAFETY FAIL valid-cases out=[%s]\n", out);
+        return 1;
+    }
+
+    /* 4. Refusal on unsupported targets and build mode */
+    char *av_win[] = { cx, "run", "--check", "-b", "win/x86_64", p_ok, 0 };
+    char *av_osx[] = { cx, "run", "--check", "-b", "osx/arm64", p_ok, 0 };
+    char p_out[512];
+    if (cx_fmt(p_out, sizeof p_out, "%s/should_not_exist", scr)) return 2;
+    char *av_bld[] = { cx, "build", "--check", "-o", p_out, p_ok, 0 };
+    if (run_cap(av_win, 0, 0) != 2 || run_cap(av_osx, 0, 0) != 2 || run_cap(av_bld, 0, 0) != 2) {
+        fputs("TAPE_HEAP_SAFETY FAIL target-or-build-refuse\n", stderr);
+        return 1;
+    }
+    unlink(p_ok);
+
+    /* 5. Cache isolation negative control (both exec run-cache & CXTB block cache):
+     *    same source: normal returns 11 (realloc shrink in-place), --check returns 22 (forced move). */
+    char p_iso[512], cdir[512];
+    if (cx_fmt(p_iso, sizeof p_iso, "%s/cache_iso.c", scr) ||
+        cx_fmt(cdir, sizeof cdir, "%s/rc_iso", scr) ||
+        mkdir(cdir, 0700) != 0 ||
+        write_src(p_iso,
+                  "#include <stdlib.h>\n"
+                  "int main(void){void *p=malloc(16);void *q=realloc(p,8);int r=(p==q)?11:22;free(q);return r;}\n") != 0)
+        return 2;
+    setenv("CX_RUN_CACHE_DIR", cdir, 1);
+    unsetenv("CX_TAPE_BLOCK_CACHE");
+    char *av_n1[] = { cx, "-run", "--via-tape", p_iso, 0 };
+    char *av_c1[] = { cx, "run", "--check", p_iso, 0 };
+    if (run_cap(av_n1, 0, 0) != 11 || run_cap(av_c1, 0, 0) != 22 ||
+        run_cap(av_c1, 0, 0) != 22 || run_cap(av_n1, 0, 0) != 11) {
+        fputs("TAPE_HEAP_SAFETY FAIL exec-cache-iso\n", stderr);
+        return 1;
+    }
+    setenv("CX_TAPE_BLOCK_CACHE", "1", 1);
+    if (run_cap(av_n1, 0, 0) != 11 || run_cap(av_c1, 0, 0) != 22 ||
+        run_cap(av_c1, 0, 0) != 22 || run_cap(av_n1, 0, 0) != 11) {
+        fputs("TAPE_HEAP_SAFETY FAIL cxtb-cache-iso\n", stderr);
+        return 1;
+    }
+    unsetenv("CX_TAPE_BLOCK_CACHE");
+    unsetenv("CX_RUN_CACHE_DIR");
+    unlink(p_iso);
+
+    puts("TAPE_HEAP_SAFETY PASS red=7/7 null_sigsegv=PASS valid=6/6 refuse=3/3 cache_iso=PASS");
+    return 0;
+}
