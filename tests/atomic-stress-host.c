@@ -119,11 +119,11 @@ static size_t raw_offset(size_t size) {
     for (size_t i = text_off; i < text_off + 128; i++) {
 #if defined(_M_ARM64) || defined(__aarch64__)
         if (pe->FileHeader.Machine != IMAGE_FILE_MACHINE_ARM64) return size;
-        if (!(i & 3) && !memcmp(entry + i, "\x53\x03\x00\xf9\x54\x07\x00\xf9", 8) &&
-            (entry[i + 11] & 0xfc) == 0x14) return i;
+        if (!(i & 3) && (entry[i + 3] & 0xfc) == 0x14 &&
+            !memcmp(entry + i + 4, "\x53\x03\x00\xf9\x54\x07\x00\xf9", 8)) return i;
 #else
         if (pe->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64) return size;
-        if (!memcmp(entry + i, "\x49\x89\x01\x49\x89\x49\x08\xe9", 8)) return i;
+        if (entry[i] == 0xe9 && !memcmp(entry + i + 5, "\x49\x89\x01\x49\x89\x49\x08", 7)) return i;
 #endif
     }
     return size;
