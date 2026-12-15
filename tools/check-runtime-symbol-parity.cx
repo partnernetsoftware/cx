@@ -1,0 +1,240 @@
+#pragma cx use std
+
+/* Runtime exported symbol parity gate: default backend vs Tape (--via-tape).
+ * Reads facts/runtime-symbols.tsv (strict 3-col TSV, 40 unique symbols, each
+ * call_expr must call symbol(...)), compiles a dead-branch probe on both
+ * backends (requiring rc==0 and output artifact exists), and verifies a
+ * negative control (__cx_nonexistent_rt_sym_neg) fails with rc==1, no output
+ * artifact, and a diagnostic naming the missing symbol on both backends.
+ *
+ * Usage: cx -run tools/check-runtime-symbol-parity.cx -- <cx-binary> [scratch-dir]
+ */
+#define EXPECTED_SYMBOLS 40
+#define MAX_SYMBOLS 128
+
+static int is_ident_char(int c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+
+static int valid_symbol_name(const char *s) {
+    if (!s || !s[0]) return 0;
+    if (s[0] >= '0' && s[0] <= '9') return 0;
+    for (const char *p = s; *p; p++) {
+        if (!is_ident_char((unsigned char)*p)) return 0;
+    }
+    return 1;
+}
+
+/* Verify call_expr starts with optional "(void)" + whitespace, immediately followed by sym(. */
+static int expr_calls_symbol(const char *expr, const char *sym) {
+    size_t slen = strlen(sym);
+    if (!expr || !slen) return 0;
+    const char *p = expr;
+    while (*p == ' ' || *p == '\t') p++;
+    if (strncmp(p, "(void)", 6) == 0) {
+        p += 6;
+        while (*p == ' ' || *p == '\t') p++;
+    }
+    if (strncmp(p, sym, slen) != 0) return 0;
+    p += slen;
+    while (*p == ' ' || *p == '\t') p++;
+    return *p == '(';
+}
+
+static int is_expected_core_symbol(const char *sym) {
+    static const char *const core[EXPECTED_SYMBOLS] = {
+        "malloc", "calloc", "realloc", "free",
+        "memcpy", "memmove", "memset", "memcmp",
+        "strlen", "strcmp", "strncmp", "strcpy", "strncpy", "strchr", "strrchr", "strstr",
+        "printf", "fprintf", "snprintf", "puts",
+        "fopen", "fclose", "fread", "fwrite", "fgets", "fseek", "ftell",
+        "open", "close", "read", "write", "lseek",
+        "unlink", "mkdir", "rmdir", "rename",
+        "getenv", "exit", "qsort", "strtol"
+    };
+    for (int i = 0; i < EXPECTED_SYMBOLS; i++) {
+        if (strcmp(sym, core[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static int file_exists(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    fclose(f);
+    return 1;
+}
+
+static int run_compile(const char *cx, int via_tape, const char *src, const char *out,
+                       int *out_exists, char **out_log, size_t *out_len) {
+    remove(out);
+    char *av[8];
+    int ai = 0;
+    av[ai++] = (char *)cx;
+    av[ai++] = (char *)"build";
+    if (via_tape) av[ai++] = (char *)"--via-tape";
+    av[ai++] = (char *)src;
+    av[ai++] = (char *)"-o";
+    av[ai++] = (char *)out;
+    av[ai] = 0;
+    char *log = 0;
+    size_t len = 0;
+    int rc = cx_runv_timeout(av, 15, &log, &len);
+    int ex = file_exists(out);
+    remove(out);
+    if (out_exists) *out_exists = ex;
+    if (out_log) *out_log = log;
+    else free(log);
+    if (out_len) *out_len = len;
+    return rc;
+}
+
+static int log_contains(const char *log, size_t len, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (!log || !nlen || len < nlen) return 0;
+    for (size_t i = 0; i + nlen <= len; i++) {
+        if (memcmp(log + i, needle, nlen) == 0) return 1;
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        fprintf(stderr, "usage: check-runtime-symbol-parity <cx-binary> [scratch-dir]\n");
+        return 2;
+    }
+    const char *cx = argv[1];
+    const char *scratch = (argc >= 3 && argv[2][0]) ? argv[2] : getenv("TMPDIR");
+    if (!scratch || !scratch[0]) scratch = "/tmp";
+
+    FILE *tf = fopen("facts/runtime-symbols.tsv", "rb");
+    if (!tf) {
+        fprintf(stderr, "RUNTIME_SYM_PARITY FAIL: cannot open facts/runtime-symbols.tsv\n");
+        return 1;
+    }
+
+    char pos_src[512], neg_src[512], out_bin[512];
+    snprintf(pos_src, sizeof pos_src, "%s/cx_rt_sym_pos_%d.cx", scratch, (int)getpid());
+    snprintf(neg_src, sizeof neg_src, "%s/cx_rt_sym_neg_%d.cx", scratch, (int)getpid());
+    snprintf(out_bin, sizeof out_bin, "%s/cx_rt_sym_out_%d.bin", scratch, (int)getpid());
+
+    FILE *pf = fopen(pos_src, "wb");
+    if (!pf) {
+        fclose(tf);
+        fprintf(stderr, "RUNTIME_SYM_PARITY FAIL: cannot write %s\n", pos_src);
+        return 1;
+    }
+    fprintf(pf, "int main(void) {\n    if (0) {\n");
+
+    char seen[MAX_SYMBOLS][64];
+    char line[512];
+    int line_no = 0, count = 0;
+    while (fgets(line, sizeof line, tf)) {
+        line_no++;
+        size_t n = strlen(line);
+        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+        if (line_no == 1) {
+            if (strcmp(line, "symbol\tcall_expr\tstatus") != 0) {
+                fclose(pf); fclose(tf); remove(pos_src);
+                fprintf(stderr, "RUNTIME_SYM_PARITY FAIL: bad header\n");
+                return 1;
+            }
+            continue;
+        }
+        if (n == 0) {
+            fclose(pf); fclose(tf); remove(pos_src);
+            fprintf(stderr, "RUNTIME_SYM_PARITY FAIL: blank line %d\n", line_no);
+            return 1;
+        }
+        char *t1 = strchr(line, '\t');
+        char *t2 = t1 ? strchr(t1 + 1, '\t') : 0;
+        char *t3 = t2 ? strchr(t2 + 1, '\t') : 0;
+        if (!t1 || !t2 || t3) {
+            fclose(pf); fclose(tf); remove(pos_src);
+            fprintf(stderr, "RUNTIME_SYM_PARITY FAIL: line %d must have exactly 3 columns\n", line_no);
+            return 1;
+        }
+        *t1 = 0; *t2 = 0;
+        const char *sym = line;
+        const char *expr = t1 + 1;
+        const char *status = t2 + 1;
+        if (!valid_symbol_name(sym) || !expr[0] || !is_expected_core_symbol(sym)) {
+            fclose(pf); fclose(tf); remove(pos_src);
+            fprintf(stderr, "RUNTIME_SYM_PARITY FAIL: line %d symbol '%s' not in locked 40-symbol core set\n", line_no, sym);
+            return 1;
+        }
+        if (strcmp(status, "both") != 0) {
+            fclose(pf); fclose(tf); remove(pos_src);
+            fprintf(stderr, "RUNTIME_SYM_PARITY FAIL: line %d unknown status '%s'\n", line_no, status);
+            return 1;
+        }
+        if (!expr_calls_symbol(expr, sym)) {
+            fclose(pf); fclose(tf); remove(pos_src);
+            fprintf(stderr, "RUNTIME_SYM_PARITY FAIL: line %d expr does not call '%s(...)'\n", line_no, sym);
+            return 1;
+        }
+        for (int i = 0; i < count; i++) {
+            if (strcmp(seen[i], sym) == 0) {
+                fclose(pf); fclose(tf); remove(pos_src);
+                fprintf(stderr, "RUNTIME_SYM_PARITY FAIL: duplicate symbol '%s'\n", sym);
+                return 1;
+            }
+        }
+        if (count >= MAX_SYMBOLS) {
+            fclose(pf); fclose(tf); remove(pos_src);
+            fprintf(stderr, "RUNTIME_SYM_PARITY FAIL: too many symbols\n");
+            return 1;
+        }
+        snprintf(seen[count], sizeof seen[count], "%s", sym);
+        fprintf(pf, "        %s\n", expr);
+        count++;
+    }
+    fclose(tf);
+    fprintf(pf, "    }\n    return 0;\n}\n");
+    fclose(pf);
+
+    if (count != EXPECTED_SYMBOLS) {
+        remove(pos_src);
+        fprintf(stderr, "RUNTIME_SYM_PARITY FAIL: expected %d unique symbols, got %d\n",
+                EXPECTED_SYMBOLS, count);
+        return 1;
+    }
+
+    int ex_def = 0, ex_tape = 0;
+    int rc_def = run_compile(cx, 0, pos_src, out_bin, &ex_def, 0, 0);
+    int rc_tape = run_compile(cx, 1, pos_src, out_bin, &ex_tape, 0, 0);
+    remove(pos_src);
+    if (rc_def != 0 || !ex_def || rc_tape != 0 || !ex_tape) {
+        fprintf(stderr, "RUNTIME_SYM_PARITY FAIL pos default=(rc=%d,out=%d) tape=(rc=%d,out=%d) symbols=%d\n",
+                rc_def, ex_def, rc_tape, ex_tape, count);
+        return 1;
+    }
+
+    const char *neg_sym = "__cx_nonexistent_rt_sym_neg";
+    FILE *nf = fopen(neg_src, "wb");
+    if (!nf) {
+        fprintf(stderr, "RUNTIME_SYM_PARITY FAIL: cannot write %s\n", neg_src);
+        return 1;
+    }
+    fprintf(nf, "int main(void) { if (0) %s(0); return 0; }\n", neg_sym);
+    fclose(nf);
+    char *log_def = 0, *log_tape = 0;
+    size_t len_def = 0, len_tape = 0;
+    int nex_def = 0, nex_tape = 0;
+    int neg_def = run_compile(cx, 0, neg_src, out_bin, &nex_def, &log_def, &len_def);
+    int neg_tape = run_compile(cx, 1, neg_src, out_bin, &nex_tape, &log_tape, &len_tape);
+    remove(neg_src);
+    int diag_def = log_contains(log_def, len_def, neg_sym);
+    int diag_tape = log_contains(log_tape, len_tape, neg_sym);
+    free(log_def);
+    free(log_tape);
+    if (neg_def != 1 || nex_def || !diag_def || neg_tape != 1 || nex_tape || !diag_tape) {
+        fprintf(stderr, "RUNTIME_SYM_PARITY FAIL neg default=(rc=%d,out=%d,diag=%d) tape=(rc=%d,out=%d,diag=%d)\n",
+                neg_def, nex_def, diag_def, neg_tape, nex_tape, diag_tape);
+        return 1;
+    }
+
+    printf("RUNTIME_SYM_PARITY PASS symbols=%d neg_default=refused neg_tape=refused\n", count);
+    return 0;
+}
