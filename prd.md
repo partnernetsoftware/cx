@@ -39,7 +39,7 @@ history here (history lives in git and `release/`; superseded versions of this f
   `prd.md`, `AGENTS.md`, `docs/BLUEPRINT.md`, `docs/CLI-AND-PKG-SPEC.md`, `docs/HOST-DRIVERS.md`,
   `plans/north-star.md`, `plans/test-strategy.md`,
   `plans/p2-cli-design.md`, `plans/p3-workspace-design.md`, `plans/p4-spec-design.md`,
-  `plans/p5-tape-ir-design.md`, `plans/p7-safety-design.md`,
+  `plans/p5-tape-ir-design.md`, `plans/p7-safety-design.md`, `plans/p7-safedel-under.md`,
   `plans/p8-cxc-container.md`, `plans/p9-libc-bridge.md`, `plans/quality-next.md`, `plans/reuse-design.md`,
   `plans/unisacc-tools-triage.md`, `plans/devsvc-eval.md`, and `spec/`.
 
