@@ -322,9 +322,9 @@ int asm_x64_atomic(unsigned char *b, int *n, int cap, int op, int width);
     !defined(CX_SEED_SKIP_cx_tape_codec) && \
     !defined(CX_SEED_SKIP_cx_asm_x86_64) && \
     !defined(CX_SEED_SKIP_cx_lower_x64)
-/* CXIF v0 module cx_lower_x64 src-sha256 2dfb6abbd0c65777 -- generated, do not edit */
-#ifndef CXIF_cx_lower_x64_2dfb6abbd0c65777
-#define CXIF_cx_lower_x64_2dfb6abbd0c65777
+/* CXIF v0 module cx_lower_x64 src-sha256 fbf32edddc486883 -- generated, do not edit */
+#ifndef CXIF_cx_lower_x64_fbf32edddc486883
+#define CXIF_cx_lower_x64_fbf32edddc486883
 struct X64FpSlot { int w, has_reg, reg, has_base, breg, has_zext32; int32_t off, bdisp; };
 enum { X64_IMAGE_ELF, X64_IMAGE_CXTB, X64_IMAGE_DARWIN };
 struct CxtbHotRec { uint32_t magic, ver; uint64_t dev, ino, size; int64_t mtime_sec, mtime_nsec; unsigned char key_digest[32]; };
@@ -343,9 +343,9 @@ int tape_cxtb_load(const char *path, const unsigned char *expect_key, int force_
     !defined(CX_SEED_SKIP_cx_tape_codec) && \
     !defined(CX_SEED_SKIP_cx_asm_arm64) && \
     !defined(CX_SEED_SKIP_cx_lower_a64)
-/* CXIF v0 module cx_lower_a64 src-sha256 825d2eb39e859e44 -- generated, do not edit */
-#ifndef CXIF_cx_lower_a64_825d2eb39e859e44
-#define CXIF_cx_lower_a64_825d2eb39e859e44
+/* CXIF v0 module cx_lower_a64 src-sha256 2d43691808aab231 -- generated, do not edit */
+#ifndef CXIF_cx_lower_a64_2d43691808aab231
+#define CXIF_cx_lower_a64_2d43691808aab231
 enum { A64_MAX_WORDS = 1 << 22 };
 int tape_darwin_a64(struct TapeImage *e, const char *tape_path);
 int tape_lower_a64_elf(const char *tape_path, const char *elf_path);
