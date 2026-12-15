@@ -179,7 +179,7 @@ the walk uses kernel32 calls only; no ntdll import, and the PE import policy doe
 2. **Enumerate by handle.** `GetFileInformationByHandleEx(dir, FileIdExtdDirectoryInfo)` (restart
    class first), which gives each child's name, attributes, reparse tag and **128-bit
    `FILE_ID_128`**.
-3. **Open a child by its id, never by name.** `OpenFileById(dir, &desc, access, share all, 0,
+3. **Identify a child by its id.** `OpenFileById(dir, &desc, access, share all, 0,
    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)`:
    - `desc.Type = ExtendedFileIdType` with the full 128-bit `FILE_ID_128` from the listing, never
      truncated to 64 bits;
@@ -192,6 +192,29 @@ the walk uses kernel32 calls only; no ntdll import, and the PE import policy doe
 
    Any mismatch means the entry was swapped after it was listed. The guard refuses it (3) and does
    not touch the object it opened.
+
+   **A handle opened by id cannot delete.** It names no link, and NTFS refuses a delete
+   disposition through it with `ERROR_INVALID_PARAMETER` (87). That is the native result in
+   cx-behav-gate run 49456639726 on cee15fcd (`windows-latest` and `windows-11-arm`), and
+   `tests/win-kernel32-probe.c` pins it. So every object that step 5 deletes is opened a second
+   time **by name**:
+   - the path is `\\?\` + the current directory's canonical form + `\` + the listed name;
+   - the open uses `CreateFileW(..., DELETE | FILE_READ_ATTRIBUTES, share all, OPEN_EXISTING,
+     FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)`, so a final reparse point is
+     opened as itself;
+   - before the delete, `GetFileInformationByHandleEx(FileIdInfo)` on that handle must give the
+     root's volume serial and exactly the listed 128-bit id. The id check binds the name-opened
+     handle to the listed object, so a swap between listing and open is refused (3), and the
+     delete goes through the handle that was checked;
+   - **the name that handle opened must be the expected one** (cc). The open re-parses the whole
+     path, and `FILE_FLAG_OPEN_REPARSE_POINT` covers only the last component. If an ancestor
+     became a junction after the listing, the open can reach another link name of the same file
+     (for example a hard link outside the root): the id still matches, but the disposition removes
+     the name the handle opened. So `GetFinalPathNameByHandleW(handle, FILE_NAME_NORMALIZED |
+     VOLUME_NAME_DOS)` must equal the root's canonical form plus the relative path byte for byte;
+     otherwise the guard refuses (3) and deletes nothing. `tests/win-kernel32-probe.c` checks the
+     comparison on a plain file; the negative controls (an ancestor swapped for a junction, a hard
+     link outside the root) are U2b cases.
 4. **Descend to the target.** From the root, each component of `path` is found in the listing of
    the level above and opened as in step 3:
    - an intermediate reparse point is refused;
@@ -199,10 +222,12 @@ the walk uses kernel32 calls only; no ntdll import, and the PE import policy doe
    - the target itself must not be a reparse point (refused, never followed, never deleted), and
      its canonical form must equal `path`.
 5. **Delete the target directory's contents, depth first.**
-   - **Reparse point child:** opened with `FILE_FLAG_OPEN_REPARSE_POINT` and `DELETE` and deleted
-     through its handle. This removes the link itself; its target is never entered.
-   - **File child:** deleted through its handle.
-   - **Directory child:** checked as in step 3, recursed into, then deleted through its handle.
+   - **Reparse point child:** opened by name with `FILE_FLAG_OPEN_REPARSE_POINT` and `DELETE`,
+     checked against its listed id and deleted through that handle. This removes the link itself;
+     its target is never entered.
+   - **File child:** opened by name, checked against its listed id, deleted through that handle.
+   - **Directory child:** checked as in step 3, recursed into, then opened by name, checked
+     against its listed id and deleted through that handle.
 
    The count pass (ceiling, depth, `.git`, volume) runs first, as on POSIX.
 6. **Delete through the handle.** Use `SetFileInformationByHandle(FileDispositionInfoEx,
@@ -215,7 +240,8 @@ the walk uses kernel32 calls only; no ntdll import, and the PE import policy doe
    tables (`w_cnames`/`w_dnames`/`w_is_k32` on x86_64, `g_a64_w_*` on arm64):
    - `CreateFileW` (7 arguments) and `GetVolumeInformationByHandleW` (8) with all their arguments; x86_64
      needs a thunk that forwards 7 or more arguments;
-   - `GetFileInformationByHandleEx`, `OpenFileById`, `SetFileInformationByHandle`;
+   - `GetFileInformationByHandleEx`, `OpenFileById` (identity checks only, never deletion),
+     `SetFileInformationByHandle`;
    - `CloseHandle`, `GetLastError` and `GetFinalPathNameByHandleW`, already imported.
 
    Rules for the change:
@@ -411,7 +437,8 @@ Races are made deterministic with an injection hook, following the existing
 - **Volumes without stable file ids are refused as roots.** A root on a volume whose
   `FILE_SUPPORTS_OPEN_BY_FILE_ID` flag is clear (`GetVolumeInformationByHandleW`), such as FAT32
   or exFAT, is refused (3). Temp and repository directories on runners are NTFS or ReFS.
-- **Long paths.** Below the root the guard uses NT relative opens, so `MAX_PATH` does not apply.
+- **Long paths.** Below the root the guard opens by id or by a `\\?\` full path built from the
+  canonical form of the directory handle, so `MAX_PATH` does not apply.
   The root is opened with a `\\?\` prefix the guard adds internally. A caller that passes that
   prefix is still refused (N4).
 - **No `max_files` parameter.** The fixed ceilings apply, as for `cx_rmtree`.

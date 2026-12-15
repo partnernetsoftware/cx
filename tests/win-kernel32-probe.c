@@ -3,8 +3,12 @@
  * CreateFileW (7 arguments) and GetVolumeInformationByHandleW (8) take the stack-argument path on x86_64.
  * Builds a directory with one file in the cwd, opens the directory by handle, checks that its volume can
  * open by file id, lists it with FileIdExtdDirectoryInfo, opens the file by its 128-bit id, checks the id,
- * the volume and that the file's parent is that directory, then deletes the file and the directory through
- * their handles.  Prints exactly "WIN_K32 PASS" and returns 0, or returns the failed step. */
+ * the volume and that the file's parent is that directory.  A handle opened by id names no link, so the
+ * file system refuses to delete through it (ERROR_INVALID_PARAMETER, 87; pinned here because the guard
+ * depends on it); the file is then opened by name without following a reparse point, its 128-bit id and
+ * volume are checked against the listing, its final path must equal the directory's final path plus
+ * "\" plus the name byte for byte, and it is deleted through that handle, then the directory through
+ * its own.  Prints exactly "WIN_K32 PASS" and returns 0, or returns the failed step. */
 
 extern void *CreateFileW(const unsigned short *, unsigned int, unsigned int, void *, unsigned int, unsigned int, void *);
 extern int GetVolumeInformationByHandleW(void *, unsigned short *, unsigned int, unsigned int *, unsigned int *,
@@ -104,13 +108,41 @@ int main(void) {
         return fail(10);
     n = GetFinalPathNameByHandleW(fh, path, 1024, 0);
     if (n == 0 || n >= 1024 || !ends_with(path, n, rel)) return fail(11);
-    if (!delete_by_handle(fh)) return fail(12);
+    {
+        unsigned int flags = DISPOSITION_DELETE | DISPOSITION_POSIX;
+        unsigned char yes = 1;
+        if (SetFileInformationByHandle(fh, CLASS_DISPOSITION_EX, &flags, 4) ||
+            SetFileInformationByHandle(fh, CLASS_DISPOSITION, &yes, 1) || GetLastError() != 87)
+            return fail(12);
+    }
     CloseHandle(fh);
+    /* delete by name, after checking that the name still is the listed file */
+    unsigned short wrel[96];
+    widen(wrel, rel);
+    void *nh = CreateFileW(wrel, DELETE_ACCESS | FILE_READ_ATTRIBUTES, SHARE_ALL, 0, OPEN_EXISTING_DISP,
+                           FLAG_BACKUP_SEMANTICS | FLAG_OPEN_REPARSE_POINT, 0);
+    if (nh == (void *)(long long)-1) return fail(13);
+    if (!GetFileInformationByHandleEx(nh, CLASS_ID_INFO, fid, sizeof fid) || memcmp(fid, vol, 8) || memcmp(fid + 8, found + 72, 16))
+        return fail(14);
+    {
+        /* the name re-parses the whole path: the handle must have opened exactly
+         * <directory final path>\<name> (FILE_NAME_NORMALIZED | VOLUME_NAME_DOS = 0) */
+        static unsigned short want[1100];
+        unsigned int dn = GetFinalPathNameByHandleW(h, want, 1024, 0);
+        unsigned int k = (unsigned int)strlen(file_name);
+        if (dn == 0 || dn >= 1024) return fail(15);
+        want[dn] = '\\';
+        for (unsigned int i = 0; i < k; i++) want[dn + 1 + i] = (unsigned char)file_name[i];
+        n = GetFinalPathNameByHandleW(nh, path, 1024, 0);
+        if (n != dn + 1 + k || memcmp(path, want, 2 * (size_t)n)) return fail(15);
+    }
+    if (!delete_by_handle(nh)) return fail(16);
+    CloseHandle(nh);
     f = fopen(rel, "rb");
-    if (f) { fclose(f); return fail(13); }
-    if (!delete_by_handle(h)) return fail(14);
+    if (f) { fclose(f); return fail(17); }
+    if (!delete_by_handle(h)) return fail(18);
     CloseHandle(h);
-    if (mkdir(dir_name, 0700) != 0) return fail(15);
+    if (mkdir(dir_name, 0700) != 0) return fail(19);
     rmdir(dir_name);
     puts("WIN_K32 PASS");
     return 0;
