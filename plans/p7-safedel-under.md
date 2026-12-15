@@ -413,6 +413,21 @@ Races are made deterministic with an injection hook, following the existing
   with the fresh native compiler and runs on `windows-latest` and `windows-11-arm`
   (`WIN_RMTREE_UNDER PASS cases=N short83=tested|untested`). `tests/check-rmtree-guard.cx` checks
   statically that both Windows builds carry the handle walk instead of the refusal.
+- U2c (cc's follow-ups after U2b):
+  - **Test hook.** `cx_rmtree_under_test_hook` is for tests only. `tests/check-rmtree-guard.cx`
+    walks cx and `$CX_PKGS` and refuses any assignment to it outside a `tests` directory, with a
+    fixture that must be found and one under `tests` that must not.
+  - **Native mutant.** `tools/ci-behav-win.cx` builds a compiler whose Windows fragment skips the
+    final-path check of a name-opened handle (the fragment is restored, regenerated and checked
+    before anything else runs) and requires the suite built with it to fail
+    `swap-ancestor-hardlink` (`WIN_RMTREE_UNDER_MUTANT KILLED`): the Linux mutation gate cannot
+    run Windows.
+  - **Limits.** `facts/rmtree-under-caps.tsv` lists every limit for both sides: path bytes (4096),
+    path bytes below the root (4096), entries (1000), depth (128: 127 nested levels are allowed on
+    both sides; Windows allowed 128 before U2c) and Windows name bytes (1020; NTFS names reach 510).
+    Each Windows refusal carries its value and is in both Windows builds, each POSIX refusal in the
+    POSIX builds, and each row names its case; `tools/check-tool-caps.cx` is for tool input
+    capacities and does not apply to these run-time limits (cc).
 - **Placement:** a new suite `tests/check-safedel-under.cx` with the cases of sections 6 and 7,
   generated as families. The class is crossed with the target kind (file, empty directory, tree,
   link) and with where the problem sits (root, ancestor, target, child), from a fact table

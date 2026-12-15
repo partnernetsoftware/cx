@@ -21,6 +21,18 @@ static int validate_table(const char *path, int *out_rows) {
         fclose(f);
         return -1;
     }
+    static const char *c11[] = {
+        "_Atomic", "stdatomic.h", "atomic_init", "atomic_is_lock_free", "kill_dependency",
+        "atomic_thread_fence", "atomic_signal_fence", "atomic_load", "atomic_load_explicit",
+        "atomic_store", "atomic_store_explicit", "atomic_exchange", "atomic_exchange_explicit",
+        "atomic_compare_exchange_strong", "atomic_compare_exchange_strong_explicit",
+        "atomic_compare_exchange_weak", "atomic_compare_exchange_weak_explicit",
+        "atomic_fetch_add", "atomic_fetch_add_explicit", "atomic_fetch_sub", "atomic_fetch_sub_explicit",
+        "atomic_fetch_and", "atomic_fetch_and_explicit", "atomic_fetch_or", "atomic_fetch_or_explicit",
+        "atomic_fetch_xor", "atomic_fetch_xor_explicit", "atomic_flag_test_and_set",
+        "atomic_flag_test_and_set_explicit", "atomic_flag_clear", "atomic_flag_clear_explicit"
+    };
+    int c11_rows = 0;
     while (fgets(line, sizeof line, f)) {
         if (nrows >= BS_MAX_ROWS) { fputs("REFUSE builtins-support: BS_MAX_ROWS exceeded\n", stderr); fclose(f); return -2; }
         size_t len = strlen(line);
@@ -46,14 +58,22 @@ static int validate_table(const char *path, int *out_rows) {
         if (strcmp(cols[0], "asm_file_extern_label") == 0) has_a1 = 1;
         if (strcmp(cols[0], "asm_compiler_barrier") == 0) has_a2 = 1;
         int op = fe_atomic_op(cols[0]);
+        if (!strncmp(cols[0], "__cx_", 5)) { fclose(f); return -1; }
+        int standard = 0;
+        for (size_t i = 0; i < sizeof c11 / sizeof c11[0]; i++)
+            if (!strcmp(cols[0], c11[i])) { standard = 1; break; }
+        if (standard != !strcmp(cols[1], "stdatomic")) { fclose(f); return -1; }
+        c11_rows += standard;
         if (op < 0 || (op != 0) != !strcmp(cols[1], "atomic")) { fclose(f); return -1; }
         if (op) atomic_rows++;
         for (int c = 3; c <= 8; c++) {
             if (!valid_cell(cols[c]) || (op && strcmp(cols[c], "supported"))) { fclose(f); return -1; }
+            if (standard && strcmp(cols[c], "supported")) { fclose(f); return -1; }
         }
         nrows++;
     }
     fclose(f);
+    if (c11_rows != sizeof c11 / sizeof c11[0]) return -1;
     if (nrows < 4 || !has_a1 || !has_a2 || atomic_rows != 43) return -1;
     *out_rows = nrows;
     return 0;
@@ -102,12 +122,18 @@ static int can_limit_core(void) {
 }
 
 static int limit_core;
+static char *run_dir;
 
 /* cx_runv_timeout can lose the signal bits of a Unix wait status. A trap
  * must not count as success, nor should a random crash satisfy a trap test. */
 static int atomic_run(char *bin, int arm, int trap, char *args) {
     char *qemu = getenv("QEMU_AARCH64");
     if (!qemu || !*qemu) qemu = "qemu-aarch64-static";
+    char absolute[4096];
+    if (arm && qemu[0] != '/' && strchr(qemu, '/')) {
+        if (!realpath(qemu, absolute)) return 0;
+        qemu = absolute;
+    }
     /* Linux core_pattern pipes ignore a zero soft limit. One byte is
      * the kernel's recursion guard. prlimit execs the test, so wait still
      * sees its actual signal. Leave unexpected crashes fully diagnosable. */
@@ -121,6 +147,8 @@ static int atomic_run(char *bin, int arm, int trap, char *args) {
     sy_exit_t st;
     sy_spawn_init(&opts);
     opts.argv = trap && limit_core ? cmd : cmd + 3;
+    /* qemu-user writes guest cores itself, independently of core_pattern. */
+    opts.cwd = run_dir;
     if (sy_proc_run(&opts, &st)) return 0;
     if (trap ? st.sig == (arm ? 5 : 4) : st.exited && !st.code) return 1;
     fprintf(stderr, "BUILTINS_SUPPORT FAIL atomic arm=%d trap=%d status=%d sig=%d\n", arm, trap, st.code, st.sig);
@@ -160,9 +188,21 @@ static int atomic_cases(char *cx, const char **targets, char *src, char *bin, in
     };
     for (int t = arm; t < 6; t += 2) {
         char *target = (char *)targets[t];
+        if (!atomic_compile(cx, target, tape, "tests/atomic-c11.c", bin, 0)) return 0;
+        if (t < 2 && !atomic_run(bin, t, 0, 0)) return 0;
         if (!atomic_compile(cx, target, tape, "tests/atomic-family.c", bin, 0)) return 0;
         if (t > 1) continue;
         if (!atomic_run(bin, t, 0, 0)) return 0;
+        static const char *unsupported[] = {
+            "int main(void){_Atomic(double) x;return 0;}",
+            "struct S{int n;}; int main(void){_Atomic(struct S) x;return 0;}",
+            "int main(void){_Atomic int x=1;x*=2;return x;}",
+            "int main(void){int _Atomic x=1;x<<=1;return x;}",
+            "#include <stdatomic.h>\nint main(void){_Atomic int *p=0;atomic_fetch_add(&p,1);return 0;}"
+        };
+        for (size_t i = 0; i < sizeof unsupported / sizeof unsupported[0]; i++)
+            if (write_text(src, unsupported[i]) ||
+                !atomic_compile(cx, target, tape, src, bin, "CXM-atomic-type")) return 0;
         for (int i = 0; i < 9; i++) {
             const char *diag = i == 0 ? "CXM-atomic-unsupported-size" :
                                i == 8 ? "CXM-atomic-misaligned" :
@@ -194,9 +234,61 @@ static int atomic_cases(char *cx, const char **targets, char *src, char *bin, in
     return 1;
 }
 
+typedef struct CoreFile {
+    struct CoreFile *next;
+    char name[256];
+} CoreFile;
+
+/* Compare names, not counts. Never remove files from the caller's cwd. */
+static int check_cores(CoreFile **before, int capture) {
+    DIR *dir = opendir(".");
+    if (!dir) return 0;
+    int ok = 1;
+    struct dirent *de;
+    while ((de = readdir(dir))) {
+        const char *name = de->d_name;
+        size_t n = strlen(name);
+        if (strcmp(name, "core") && strncmp(name, "core.", 5) &&
+            (n < 5 || strcmp(name + n - 5, ".core"))) continue;
+        if (capture) {
+            CoreFile *file = malloc(sizeof *file);
+            if (!file || n >= sizeof file->name) { free(file); ok = 0; break; }
+            memcpy(file->name, name, n + 1);
+            file->next = *before;
+            *before = file;
+        } else {
+            CoreFile *file = *before;
+            while (file && strcmp(file->name, name)) file = file->next;
+            if (!file) {
+                fprintf(stderr, "BUILTINS_ATOMIC FAIL new core: %s\n", name);
+                ok = 0;
+            }
+        }
+    }
+    return !closedir(dir) && ok;
+}
+
+static void free_cores(CoreFile *files) {
+    while (files) {
+        CoreFile *next = files->next;
+        free(files);
+        files = next;
+    }
+}
+
 /* Keep the four architecture/backend pairs independent, including the
  * output path. All children must finish before the scratch dir is released. */
 static int atomic_matrix(char *cx, char *scratch) {
+    char root[4096], dir[4096];
+    if (!realpath(scratch, root) ||
+        cx_path_join(dir, sizeof dir, root, "atomic.XXXXXX") || !mkdtemp(dir)) return 0;
+    scratch = dir;
+    CoreFile *before = NULL;
+    if (!check_cores(&before, 1)) {
+        cx_rmtree(dir);
+        free_cores(before);
+        return 0;
+    }
     sy_child_t children[4];
     int count = 0;
     while (count < 4) {
@@ -213,6 +305,9 @@ static int atomic_matrix(char *cx, char *scratch) {
         sy_exit_t st;
         if (sy_proc_wait(&children[i], &st) || !st.exited || st.code) ok = 0;
     }
+    if (cx_rmtree(dir)) ok = 0;
+    if (!check_cores(&before, 0)) ok = 0;
+    free_cores(before);
     return ok;
 }
 
@@ -227,6 +322,7 @@ int main(int argc, char **argv) {
             cx_fmt(src, sizeof src, "%s/atomic%d.c", argv[3], shard) ||
             cx_fmt(bin, sizeof bin, "%s/atomic%d.bin", argv[3], shard)) return 2;
         limit_core = can_limit_core();
+        run_dir = argv[3];
         if (!atomic_cases(argv[2], targets, src, bin, shard / 2, shard % 2)) return 1;
         unlink(src); unlink(bin);
         return 0;
@@ -234,6 +330,7 @@ int main(int argc, char **argv) {
     if (argc == 4 && !strcmp(argv[1], "--atomic-matrix")) {
         if (!atomic_matrix(argv[2], argv[3])) return 1;
         puts("BUILTINS_ATOMIC PASS atomic=12/12 linux=4/4 neg=36/36 cas=144/144 dynamic=144/144 traps=12/12");
+        puts("C11_ATOMIC PASS targets=12/12 linux=4/4 neg=20/20");
         return 0;
     }
     if (argc != 4 || strcmp(argv[1], "--a1-a2")) {
