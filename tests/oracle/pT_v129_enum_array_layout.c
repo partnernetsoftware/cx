@@ -19,7 +19,7 @@ typedef enum {
 } E_signed_t;
 
 struct S1 {
-    long a;
+    long long a;
     unsigned char buf[E_BODY];
     int tail;
 };
@@ -28,11 +28,11 @@ struct S2 {
     short tag;
     unsigned char hdr[E_HDR];
     unsigned char all[E_TOTAL];
-    long end;
+    long long end;
 };
 
 struct Flex {
-    long len;
+    long long len;
     unsigned char data[];
 };
 
