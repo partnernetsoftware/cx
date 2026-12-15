@@ -28,6 +28,32 @@ static int is(const char *p, const char *text) {
     return strcmp(buf, text) == 0;
 }
 static int exists(const char *p) { return access(p, 0) == 0; }
+/* the \\?\ form of P into OUT, so the CRT's calls pass long paths through */
+static char *lp(char *out, const char *p) { snprintf(out, 8200, "\\\\?\\%s", p); return out; }
+/* make NAME LEVELS times nested below P (long paths allowed); the deepest path into DEEP */
+static int nest(const char *p, const char *name, int levels, char *deep) {
+    char l[8200];
+    int i;
+    snprintf(deep, 8000, "%s", p);
+    for (i = 0; i < levels; i++) {
+        size_t n = strlen(deep);
+        if (n + 1 + strlen(name) >= 8000) return -1;
+        snprintf(deep + n, 8000 - n, "\\%s", name);
+        if (mkdir(lp(l, deep), 0700) != 0) return -1;
+    }
+    return 0;
+}
+/* remove DEEP and its ancestors up to (not including) P, deepest first */
+static void unnest(const char *p, char *deep) {
+    char l[8200];
+    size_t n = strlen(p);
+    while (strlen(deep) > n) {
+        char *s = strrchr(deep, '\\');
+        rmdir(lp(l, deep));
+        if (!s) break;
+        *s = 0;
+    }
+}
 static void cat(char *out, const char *a, const char *b) { snprintf(out, 4096, "%s\\%s", a, b); }
 static int junction(const char *link, const char *target) {
     const char *av[] = {"cmd.exe", "/c", "mklink", "/J", link, target, 0};
@@ -211,6 +237,35 @@ int main(void) {
         rc = cx_rmtree_under(g_root, q);
         if (hold != (void *)(long long)-1) CloseHandle(hold);
         check("held-open", rc, 1, exists(qf));
+    }
+
+    /* the limits of facts/rmtree-under-caps.tsv, each crossed (3, nothing deleted) or, for names, at its edge */
+    {
+        static char deep[8000], big[8200], l[8200], nm[300];
+        /* path-bytes: a PATH of 4096 bytes or more is refused before anything is opened */
+        snprintf(big, sizeof big, "%s\\", g_root);
+        for (i = (int)strlen(big); i < 4110; i++) big[i] = 'a';
+        big[i] = 0;
+        check("path-too-long", cx_rmtree_under(g_root, big), 3, exists(g_root));
+        /* path-below-root-bytes: a tree whose paths reach 4096 bytes below an allowed target */
+        cat(a, g_root, "lp"); mkdir(a, 0700);
+        memset(nm, 'b', 250); nm[250] = 0;
+        rc = nest(a, nm, 17, deep);
+        check("path-below-root-too-long", rc == 0 ? cx_rmtree_under(g_root, a) : -1, 3, exists(lp(l, deep)));
+        unnest(a, deep); rmdir(a);
+        /* depth: 127 nested directories are deleted, 128 are refused (SAFEDEL_DEPTH, as on POSIX) */
+        cat(a, g_root, "dp"); mkdir(a, 0700);
+        rc = nest(a, "d", 127, deep);
+        check("depth-127", rc == 0 ? cx_rmtree_under(g_root, a) : -1, 0, !exists(a));
+        mkdir(a, 0700);
+        rc = nest(a, "d", 128, deep);
+        check("depth-128", rc == 0 ? cx_rmtree_under(g_root, a) : -1, 3, exists(lp(l, deep)));
+        unnest(a, deep); rmdir(a);
+        /* name-bytes: the longest NTFS name (255 UTF-16 units, 510 bytes) is half the 1020-byte limit */
+        cat(a, g_root, "nm"); mkdir(a, 0700);
+        memset(nm, 'n', 255); nm[255] = 0;
+        cat(b, a, nm); put(lp(l, b), "n");
+        check("name-255-chars", exists(lp(l, b)) ? cx_rmtree_under(g_root, a) : -1, 0, !exists(a));
     }
 
     /* the old interface still refuses everything on Windows */
