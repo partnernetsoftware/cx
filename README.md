@@ -79,8 +79,11 @@ The libraries live in [partnernetsoftware/cx-pkgs](https://github.com/partnernet
 
 Dispatch `release-sign-publish.yml` on `main`. The default `mode=sign-only`
 requires the version `branch` (vX.Y.Z), its full head `source_sha` and the
-`candidate_run_id` of its successful APE Matrix push. Leave `tag` empty.
-The controller verifies the build and six native receipts before signing.
+`candidate_run_id` of its successful APE Matrix push. Dispatch APE Matrix
+with an empty `tag` on the same frozen commit and pass that distinct run ID
+as `tape_freeze_run_id`. Leave the signing workflow's `tag` empty. Before
+signing, the controller verifies the build, six native receipts, and both
+three-round Tape freeze medians.
 
 The `release-signing` environment admits only the `main` branch, not tags.
 The agent uses `cx-release-signing` and the `minicon-public` certificate

@@ -72,8 +72,10 @@ cx -E file.c                 # 只做预处理
 
 在 `main` 上手动触发 `release-sign-publish.yml`。默认 `mode=sign-only`，
 输入版本分支 `branch`（vX.Y.Z）、分支头完整提交 `source_sha` 和该次推送
-成功的 APE Matrix 运行 `candidate_run_id`，留空 `tag`。控制器先核验构建
-和六份原生测试收据，再签名。
+成功的 APE Matrix 运行 `candidate_run_id`。在同一冻结提交上留空 `tag`
+手动触发一次 APE Matrix，把不同的运行编号填入 `tape_freeze_run_id`。
+签名工作流的 `tag` 留空。控制器核验构建、六份原生测试收据和两份
+Tape 三轮冻结中位数后才签名。
 
 `release-signing` 环境只允许 `main` 分支，不允许标签。代理使用专用应用
 `cx-release-signing` 和证书配置 `minicon-public` 自主签名，无需人工审批。
