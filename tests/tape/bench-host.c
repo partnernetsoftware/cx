@@ -9,27 +9,27 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+void bench_cpu_model(char model[512]) {
+    char line[512];
+    strcpy(model, "unavailable");
+    FILE *f = fopen("/proc/cpuinfo", "r");
+    if (!f) return;
+    while (fgets(line, sizeof line, f)) {
+        if (strncmp(line, "model name", 10)) continue;
+        char *p = strchr(line, ':');
+        if (!p) continue;
+        p += 1 + strspn(p + 1, " \t");
+        p[strcspn(p, "\r\n")] = 0;
+        if (!*p) continue;
+        for (char *q = p; *q; q++) if (*q == '\t') *q = ' ';
+        strcpy(model, p);
+        break;
+    }
+    fclose(f);
+}
+
 /* System-wide counters, not time attributable to the benchmark process. */
 void bench_telemetry(const char *phase) {
-    if (!strcmp(phase, "before")) {
-        char line[512];
-        const char *model = "unavailable";
-        FILE *f = fopen("/proc/cpuinfo", "r");
-        if (f) {
-            while (fgets(line, sizeof line, f)) {
-                if (strncmp(line, "model name", 10)) continue;
-                char *p = strchr(line, ':');
-                if (!p) continue;
-                p++;
-                p += strspn(p, " \t");
-                p[strcspn(p, "\r\n")] = 0;
-                if (*p) { model = p; break; }
-            }
-            fclose(f);
-        }
-        printf("TAPE_CPU online_cpus=%ld ticks_per_s=%ld model_name=\"%s\"\n",
-               sysconf(_SC_NPROCESSORS_ONLN), sysconf(_SC_CLK_TCK), model);
-    }
     FILE *f = fopen("/proc/stat", "r");
     char row[512];
     unsigned long long steal;

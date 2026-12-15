@@ -50,3 +50,4 @@
 - On Windows, fd 0-2 default to CRT text mode (translating `\n` to `\r\n` on stdout/stderr); to be fixed in v0.5.131.
 - Under `cx -run`, `cx_write(path, buf, len)` resolves to the raw `write` syscall instead of the whole-file helper and returns `-1`; to be fixed in v0.5.131.
 - Guard-page `heap-oob` detection, static borrow/alias analysis, and T3a G1f remain planned for `v0.5.131`.
+- On macOS x86_64, the default backend's launch-vector accessor returns null for environment and `apple[]` entries after `argv`. This can prevent the bundled filesystem module from finding the executable path; ordinary `getenv` uses a separate environment pointer.
