@@ -65,13 +65,13 @@ As of `50b27505`, `cx` implements the following behavior across its backends:
 
 - **Target version**:
   - `v0.5.128` (**A3a**): low-cost compatibility builtins, bit/control/overflow builtins, and x86/arm64 cycle/feature builtins.
-  - `v0.5.129` (**A3b**): `__atomic_*` family + common `__sync_*` `seq_cst` aliases.
+  - `v0.5.129` (**A3b**): GCC `__atomic_*` and legacy `__sync_*` source families, native and Tape.
 - **Owner**: Compiler Codegen & Tape Lowerer Lead (assigned by `agy-pm`; verified by `ompcdx2`)
-- **Atomics selection: `__atomic_*` primary + common `__sync_*` aliases**:
-  - `cx` implements the **`__atomic_*`** family (`__atomic_load_n`, `__atomic_store_n`, `__atomic_exchange_n`, `__atomic_compare_exchange_n`, `__atomic_fetch_add/sub/and/or/xor`, `__atomic_thread_fence`, `__atomic_signal_fence`) as the primary atomic surface.
-  - **Rationale**: `__atomic_*` carries an explicit memory-order parameter (`__ATOMIC_RELAXED`, `__ATOMIC_ACQUIRE`, `__ATOMIC_RELEASE`, `__ATOMIC_ACQ_REL`, `__ATOMIC_SEQ_CST`) that maps directly to `arm64` acquire/release instructions (`ldar`/`stlr`/`ldaxr`/`stlxr`/`dmb ish`) and `x86_64` TSO (`mov`/`xchg`/`lock cmpxchg`/`mfence`), avoiding mandatory full-barrier overhead on `arm64`.
-  - **Legacy `__sync_*` subset**: Common legacy calls (`__sync_fetch_and_add`, `__sync_fetch_and_sub`, `__sync_bool_compare_and_swap`, `__sync_val_compare_and_swap`, `__sync_lock_test_and_set`, `__sync_synchronize`) are mapped as low-cost `__ATOMIC_SEQ_CST` aliases on top of `__atomic_*` (scheduled right after `__atomic_*`, not permanently rejected).
-  - **Open item**: Whether to ship a `<stdatomic.h>` header is deferred as a separate decision (not required by `prd.md`).
+- **A3b atomics (P0–P2)**: `facts/builtins-support.tsv` lists the source spellings. No libatomic ABI or 16-byte operations. Use naturally aligned 1/2/4/8-byte objects. Statically known misalignment is rejected; a dynamically misaligned access traps before touching the object.
+  - Scalar `_n` and generic load, store, exchange and compare-exchange support the matching GCC source signatures. Generic forms transfer object representations. Failed CAS updates `expected`; successful CAS leaves it unchanged. Weak may use strong CAS.
+  - Fetch-before and fetch-after arithmetic and bitwise operations include NAND (`~(old & operand)`). Pointer arithmetic counts bytes. Legacy `__sync_*` uses sequential consistency, including the lock aliases. Lock-free queries do not perform an access.
+  - All six order constants are available. Consume is strengthened to acquire or stronger; dynamic valid orders may be strengthened to sequential consistency. Invalid constants are rejected, invalid dynamic orders trap. Failure order cannot be release, acq_rel, or stronger than success. Signal fences constrain the compiler; thread fences also enforce machine ordering. ARM64 uses baseline exclusives, not mandatory LSE. Extra sequentially consistent barriers are conservative; remove only with native litmus evidence.
+  - `<stdatomic.h>` and `_Atomic` are separate P3 work for `v0.5.130`, not prerequisites or claims of C11 conformance.
 - **Per-builtin specification matrix**:
 
 | Builtin / Header | Authoritative spec | `x86_64` (lnx/osx/win) | `arm64` (lnx/osx/win) | Unsupported refusal / notes |
@@ -92,7 +92,7 @@ As of `50b27505`, `cx` implements the following behavior across its backends:
 | `__builtin_ctz/ctzl/ctzll` | GCC Manual "Other Built-in Functions" | `bsf` (or `tzcnt`), **0 -> bit width** | `rbit` + `clz` (**0 -> bit width**) | Supported on all 6 targets. **cx choice**: input `0` is defined to return bit width (32/64) to avoid silent UB; `--check` may trap |
 | `__builtin_popcount/l/ll` | GCC Manual "Other Built-in Functions" | SWAR (or runtime-dispatched `popcnt`) | SWAR / `cnt` | Supported on all 6 targets |
 | `__builtin_add/sub/mul_overflow` | GCC Manual "Arithmetic with Overflow Checking" | `add`/`sub`/`imul` + `seto`/`setc` | `adds`/`subs`/`mul`+`smulh`/`umulh` | Supported on all 6 targets |
-| `__atomic_*` (+ common `__sync_*` `seq_cst` aliases) | GCC Manual "Memory Model Aware Atomic Operations" | `mov` / `xchg` / `lock xadd` / `lock cmpxchg` / `mfence` | `ldar` / `stlr` / `ldaxr`+`stlxr` / `dmb ish` | Unsupported width (>8B) refused: `CXM-atomic-unsupported-size` (exit 1) |
+| `__atomic_*` and `__sync_*` | GCC Manual, Atomic Builtins | `mov` / `xchg` / `lock xadd` / `lock cmpxchg` / `mfence` | `ldar` / `stlr` / `ldaxr`+`stlxr` / `dmb ish` | Unsupported object width: `CXM-atomic-unsupported-size` (exit 1) |
 
 - **6-target acceptance cases (product gate, blocking)**:
   - **Positive**:

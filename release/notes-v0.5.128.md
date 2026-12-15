@@ -38,3 +38,10 @@
 
 - `cx run --check` is a runtime check for UAF and double-free on Linux `lnx/x86_64` and `lnx/arm64` only; `cx build` artifacts do not carry runtime heap checks, and macOS/Windows `--check` currently refuses with exit code `2`.
 - Guard-page `heap-oob` detection and static borrow/alias analysis remain planned for subsequent releases.
+- On default `x86_64`, struct array member extents that fail integer constant evaluation (e.g. `static const int` such as `PX_VMESS_CHUNK_MAX`) or evaluate to `<= 0` are silently laid out with length `1` instead of being rejected, causing a silent wrong `sizeof` and potential memory out-of-bounds on write (fixed in v0.5.129 with `CXM-array-extent` refusal; workaround: use `#define`, a true `enum` constant, or an integer literal).
+- On default `x86_64`, pointer arithmetic on file-scope scalar pointers (e.g. `static long *g_sp; g_sp + x * 2 * g_nkey`) is refused with `CXM-global-ptr-unproven` (fixed in v0.5.129; workaround: `&g_sp[offset]` or `--via-tape`).
+- On default `x86_64`, comma-separated file-scope array declarations with string or braced initializers on subsequent declarators (e.g. `static char a[8] = "x", b[8] = "y";` or `int x = 1, a[3] = {1};`) fail with a codegen error (fixed in v0.5.129; workaround: split into separate declarations or use `--via-tape`).
+- On `win/x86_64` and `win/arm64`, `realpath` and `canonicalize_file_name` prelude helpers are not emitted (fixed in v0.5.129 using `CreateFileW(FILE_FLAG_BACKUP_SEMANTICS)` + `GetFinalPathNameByHandleW`, guarded by the 6-target `prelude-six-target` gate).
+- Recursive directory removal helpers lack built-in repository/root boundary guards (`cx_rmtree` / `cx_rmtree_under` guard enforcement added in v0.5.129).
+- On Darwin (`osx/x86_64` and `osx/arm64`), `fstatat` syscall table entry used `469` instead of `470` (fixed in v0.5.129).
+- On `win/arm64` (and `abort` on `osx/arm64`), `strerror` and `abort` prelude helpers are not emitted (fixed in v0.5.129, guarded by the expanded 27-symbol 6-target `prelude-six-target` gate).

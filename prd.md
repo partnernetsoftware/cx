@@ -39,7 +39,7 @@ history here (history lives in git and `release/`; superseded versions of this f
   `prd.md`, `AGENTS.md`, `docs/BLUEPRINT.md`, `docs/CLI-AND-PKG-SPEC.md`, `docs/HOST-DRIVERS.md`,
   `plans/north-star.md`, `plans/test-strategy.md`,
   `plans/p2-cli-design.md`, `plans/p3-workspace-design.md`, `plans/p4-spec-design.md`,
-  `plans/p5-tape-ir-design.md`, `plans/p7-safety-design.md`,
+  `plans/p5-tape-ir-design.md`, `plans/p7-safety-design.md`, `plans/p7-safedel-under.md`,
   `plans/p8-cxc-container.md`, `plans/p9-libc-bridge.md`, `plans/quality-next.md`, `plans/reuse-design.md`,
   `plans/unisacc-tools-triage.md`, `plans/devsvc-eval.md`, and `spec/`.
 
@@ -177,6 +177,8 @@ Product priority (owner): features and speed first; size follows from reuse and 
 | v0.5.128 | `tape2` performance phase 2; P3-S1 offline `lock`/`verify`/`vendor`; Tape heap safety (UAF/double-free) + `cx run --check` (`design-final` approved); Track L design + L0/L0b kickoff (slice assembly tightening + Tape AOT shared cache + intrinsics); `plans/asm-and-builtins.md` A1/A2/A3a/A4 | bench `<= 1.05x` (single case `<= 1.15x`), self-compile `<= 1.25x`; G2-d..G2-g |
 | v0.5.129+ | T3a: Tape is the default backend (`--legacy-codegen` keeps the old path), then retire the legacy code generator after at least one release of default-path evidence | all P5 gates green; fallback D3 available if v0.5.128 misses performance |
 
+For the T3a performance decision, D2 supersedes the old plan's G2-b/c/d; the extra 1.10x compiler ratio, replay and image-size targets, and R7 are tracking metrics, not switch gates.
+
 ### 6.2 Product tracks (priority order)
 
 | P | Track | State |
@@ -236,8 +238,8 @@ Product priority (owner): features and speed first; size follows from reuse and 
   empty compiler memory barrier `__asm__ volatile("" ::: "memory")` as a real compiler scheduling
   barrier (A2), and explicit typed builtins (`__has_builtin`, bit/overflow ops with
   `clz(0)/ctz(0)` defined as bit width, `__builtin_readcyclecounter`, and x86_64
-  `__builtin_ia32_rdtsc`/`<cpuid.h>`, A3a), followed in v0.5.129 by `__atomic_*` plus common
-  `__sync_*` `seq_cst` aliases (A3b), all tracked in a single source of truth
+  `__builtin_ia32_rdtsc`/`<cpuid.h>`, A3a), followed in v0.5.129 by GCC `__atomic_*` and
+  `__sync_*` source families (A3b; C11 `<stdatomic.h>` and `_Atomic` follow in v0.5.130), tracked in
   `facts/builtins-support.tsv` across all six targets (`lnx`/`osx`/`win` x `x86_64`/`arm64`).
 - **Performance via Tape lowerer intrinsics (Track L / L0b, v0.5.128+)**: Measured hot spots
   (`memcpy`, `memset`, `memcmp` in v0.5.128; SHA-256 in v0.5.129) will be lowered directly to

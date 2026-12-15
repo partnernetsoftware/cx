@@ -42,6 +42,7 @@ static int cx_runv_timeout(char *const __u_argv[], int __u_secs, char **__u_out,
 static int cx_walk(const char *__u_dir, int (*__u_fn)(const char *__u_path, void *__u_ctx), void *__u_ctx);
 static int cx_remove(const char *__u_path);
 static int cx_rmtree(const char *__u_path);
+static int cx_rmtree_under(const char *__u_root, const char *__u_path);
 static int cx_trash(const char *__u_path);
 
 /* the whole stream into a malloc'd, NUL-terminated buffer; NULL on error */
@@ -389,6 +390,14 @@ static int cx_remove(const char *__u_path) { return _cx_del("cx_remove", __u_pat
 #endif
 #if !__UNISA_FTRIM_LIBC || __UN_cx_rmtree
 static int cx_rmtree(const char *__u_path) { return _cx_del("cx_rmtree", __u_path, SAFEDEL_PURGE | SAFEDEL_RECURSIVE); }
+#endif
+#if !__UNISA_FTRIM_LIBC || __UN_cx_rmtree_under
+/* cx_rmtree_under: PATH below the ROOT the caller recorded, by descriptor from ROOT (unisa_safedel_under) */
+static int cx_rmtree_under(const char *__u_root, const char *__u_path) {
+    char __u_why[600]; int __u_rc = unisa_safedel_under(__u_root, __u_path, __u_why, (int)sizeof __u_why);
+    if (__u_rc) fprintf(stderr, "cx_rmtree_under: %s\n", __u_why);
+    return __u_rc;
+}
 #endif
 #if !__UNISA_FTRIM_LIBC || __UN_cx_trash
 static int cx_trash(const char *__u_path) { return _cx_del("cx_trash", __u_path, SAFEDEL_TRASH | SAFEDEL_RECURSIVE); }

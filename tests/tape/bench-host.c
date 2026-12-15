@@ -42,7 +42,7 @@ void bench_telemetry(const char *phase) {
     fflush(stdout);
 }
 
-static long now_ns(void) {
+long now_ns(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts)) return -1;
     return ts.tv_sec * 1000000000L + ts.tv_nsec;

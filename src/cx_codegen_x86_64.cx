@@ -77,6 +77,7 @@ typedef struct {
     int field_dim2[MAX_FIELDS];
     int field_dim3[MAX_FIELDS];
     uint32_t field_ty[MAX_FIELDS];
+    uint32_t field_qual[MAX_FIELDS];
     int field_count[MAX_FIELDS];
     int nfields;
     int total_slots;
@@ -92,7 +93,7 @@ typedef struct {
     int has_promoted_fields;
     int td_elem_sz;
     int td_is_uns;
-    int td_volatile;
+    int td_qual;
     int td_is_flt;
     int td_fn_array;
     int td_ptr_depth;
@@ -261,11 +262,16 @@ typedef struct X64Address {
     int denied_write;
     int bit_width;
     int bit_shift;
+    uint32_t qual;
+    int member_align;
 } X64Address;
 
 typedef struct {
-    int has_volatile_alias;
+    int has_qualified_alias;
     int sha_runtime;
+    const char *atomic_arg;
+    const char *atomic_void_end;
+    int atomic_constant;
 } X64ParseFlags;
 
 typedef struct {
@@ -456,6 +462,10 @@ const char *cx_shared_linux_resolver(void);
 const char *cx_shared_linux_gai(void);
 int cx_libc_need_linux_resolve(const char *src);
 const char *cx_shared_lnx_dir(void);
+const char *cx_shared_rmtree_posix(void);
+const char *cx_shared_rmtree_dents_lnx(void);
+const char *cx_shared_rmtree_dents_darwin(void);
+const char *cx_shared_rmtree_win(void);
 const char *cx_libc_src_x64_cx_read_prelude(void);
 void cx_flush_count_x64(void) {
     if (!g_cnt_on) return;
@@ -919,6 +929,10 @@ static int read_ident(Cg *g, char out[64]) {
 }
 
 static int cg_refuse(Cg *g, const char *code, const char *name) {
+    if (g->flags.atomic_arg && !strcmp(name, "bitfield-address")) {
+        name = g->flags.atomic_arg;
+        code = "atomic-type";
+    }
     /* The speculative enum scan has no object layout for sizeof yet.
      * Only the full declaration pass can issue a binding diagnostic. */
     if (!g->layout.enum_prescan && !g->refuse_printed) {
@@ -995,6 +1009,9 @@ static void skip_float_suffix(Cg *g) {
 }
 
 static int parse_const_int(Cg *g, int64_t *out);
+static int x64_atomic_always(Cg *g, int64_t *out);
+static int x64_atomic_constant(Cg *g, const char *start, const char *end, int64_t *out);
+static int eat_base_type_info(Cg *g, int *elem_sz, int *is_uns, int *is_flt);
 static int parse_const_sizeof(Cg *g, int64_t *out);
 static int x64_read_string(Cg *g, char *bytes, int cap);
 static int parse_alignof(Cg *g, int standard, int64_t *out);
@@ -1185,7 +1202,15 @@ static int parse_const_expr(Cg *g, int min_prec, int64_t *out, int *fp_kind, uin
     if (!neg) eat_ch(g, '+');
     skip_ws(g);
     {
-        if (eat_kw(g, "_Generic")) {
+        if (eat_kw(g, "__atomic_always_lock_free")) {
+            if (g->layout.enum_prescan || !x64_atomic_always(g, &rhs)) return 0;
+        } else if (!fp_kind && eat_ch(g, '!')) {
+            if (!parse_const_expr(g, 11, &rhs, 0, 0)) return 0;
+            rhs = !rhs;
+        } else if (g->flags.atomic_constant && eat_ch(g, '~')) {
+            if (!parse_const_expr(g, 11, &rhs, 0, 0)) return 0;
+            rhs = ~rhs;
+        } else if (eat_kw(g, "_Generic")) {
             const char *sel = 0, *end = 0;
             if (!x64_parse_generic_select(g, &sel, &end)) return 0;
             g->p = sel;
@@ -1203,7 +1228,15 @@ static int parse_const_expr(Cg *g, int min_prec, int64_t *out, int *fp_kind, uin
         } else if (eat_ch(g, '(')) {
             const char *csv = g->p;
             char cname[64];
-            if (read_ident(g, cname) && find_struct(g, cname) >= 0 && eat_ch(g, ')')) {
+            int width = 0, uns = 0, flt = 0;
+            if (g->flags.atomic_constant && eat_base_type_info(g, &width, &uns, &flt) &&
+                !flt && eat_ch(g, ')')) {
+                if (!parse_const_expr(g, 11, &rhs, 0, 0)) return 0;
+                if (uns == 2) rhs = rhs != 0;
+                else if (width == 1) rhs = uns ? (int64_t)(uint8_t)rhs : (int64_t)(int8_t)rhs;
+                else if (width == 2) rhs = uns ? (int64_t)(uint16_t)rhs : (int64_t)(int16_t)rhs;
+                else if (width == 4) rhs = uns ? (int64_t)(uint32_t)rhs : (int64_t)(int32_t)rhs;
+            } else if (read_ident(g, cname) && find_struct(g, cname) >= 0 && eat_ch(g, ')')) {
                 if (!parse_const_expr(g, 11, &rhs, fp_kind ? &kind : 0, wide)) return 0;
             } else {
                 g->p = csv;
@@ -1308,6 +1341,13 @@ static int parse_const_expr(Cg *g, int min_prec, int64_t *out, int *fp_kind, uin
         if ((c == '<' || c == '>') && op[1] == c) { prec = 1; len = 2; }
         else if (c == '+' || c == '-') prec = 2;
         else if (c == '*' || c == '/') prec = 3;
+        if (g->flags.atomic_constant && !fp_kind) {
+            if (prec) prec += 3;
+            else if (c == '%') prec = 6;
+            else if (c == '&' && op[1] != '&') prec = 3;
+            else if (c == '^') prec = 2;
+            else if (c == '|' && op[1] != '|') prec = 1;
+        }
         if (prec < min_prec) break;
         g->p += len;
         int right_kind = 0;
@@ -1342,7 +1382,13 @@ static int parse_const_expr(Cg *g, int min_prec, int64_t *out, int *fp_kind, uin
         else if (c == '/') {
             if (!rhs) return 0;
             v /= rhs;
-        } else {
+        } else if (c == '%') {
+            if (!rhs) return 0;
+            v %= rhs;
+        } else if (c == '&') v &= rhs;
+        else if (c == '^') v ^= rhs;
+        else if (c == '|') v |= rhs;
+        else {
             if (rhs < 0 || rhs >= 64) return 0;
             if (c == '<') v <<= rhs;
             else v >>= rhs;
@@ -2146,6 +2192,8 @@ static uint32_t x64_decl_ty(Cg *g, const char *start, int ptr) {
     return x64_scalar_ty(width, uns, flt, ptr);
 }
 
+static int x64_skip_delimited(Cg *g, char open, char close);
+
 /* Three qualifier bits per declarator level, plus signed-char identity. */
 static uint32_t x64_generic_qual_range(Cg *g, const char *start, const char *end, int level) {
     const char *save = g->p;
@@ -2156,6 +2204,12 @@ static uint32_t x64_generic_qual_range(Cg *g, const char *start, const char *end
     while (g->p < end) {
         skip_ws(g);
         if (g->p >= end) break;
+        /* A definition's member qualifiers belong to the members, not
+         * to the object declared after the closing brace. */
+        if (eat_ch(g, '{')) {
+            if (!x64_skip_delimited(g, '{', '}')) break;
+            continue;
+        }
         if (eat_ch(g, '*')) { if (level < 7) level++; continue; }
         if (eat_kw(g, "const")) qual |= 1u << (3 * level);
         else if (eat_kw(g, "volatile")) qual |= 2u << (3 * level);
@@ -2166,9 +2220,9 @@ static uint32_t x64_generic_qual_range(Cg *g, const char *start, const char *end
         else {
             char word[64];
             if (!read_ident(g, word)) g->p++;
-            else if (g->flags.has_volatile_alias) {
+            else if (g->flags.has_qualified_alias) {
                 int sid = find_struct(g, word);
-                if (sid >= 0) qual |= g->structs[sid].td_volatile;
+                if (sid >= 0) qual |= g->structs[sid].td_qual;
             }
         }
     }
@@ -2198,10 +2252,11 @@ static int x64_field_extent(Cg *g) {
     skip_ws(g);
     if (*g->p == ']') { g->p++; return -1; } /* C99 flexible array member: 0 bytes */
     int64_t n = 0;
-    parse_const_int(g, &n);
-    while (*g->p && *g->p != ']') g->p++;
-    if (!eat_ch(g, ']') || n > 0x7fffffff) { g->err = 1; return 0; }
-    return n > 0 ? (int)n : 1;
+    if (!parse_const_int(g, &n) || !eat_ch(g, ']') || n <= 0 || n > 0x7fffffff) {
+        cg_refuse(g, "array-extent", "non-positive-or-non-constant");
+        return 0;
+    }
+    return (int)n;
 }
 
 static int x64_object_width(Cg *g, uint32_t ty);
@@ -2793,8 +2848,10 @@ static int x64_named_type(Cg *g, int li, int gi, X64Address *a) {
     a->count = 0; a->dim2 = 0; a->dim3 = 0; a->dim4 = 0; a->is_ptr_arr = 0; a->local_bounds = -1;
     a->byval_bytes = -1; a->denied_write = 0;
     a->bit_width = 0; a->bit_shift = 0;
+    a->qual = 0; a->member_align = 0;
     if (li >= 0) {
         LocalInfo *l = &g->locals[li];
+        a->qual = l->generic_qual;
         a->ty = l->access_ty;
         if (!a->ty) return 0;
         a->dim2 = l->dim2;
@@ -2814,6 +2871,7 @@ static int x64_named_type(Cg *g, int li, int gi, X64Address *a) {
     }
     if (gi < 0) return 0;
     GlobalInfo *v = &g->globals[gi];
+    a->qual = v->generic_qual;
     if (v->generic_array_ptr) return cg_refuse(g, "addr-path", "extern-pointer-to-array");
     a->ty = v->access_ty;
     if (!a->ty && v->elem_size > 0 && v->struct_id_p1 == 0) {
@@ -3004,9 +3062,7 @@ static int x64_postfix_start(Cg *g) {
     return *g->p == '.' || *g->p == '[' || (g->p[0] == '-' && g->p[1] == '>');
 }
 
-static int x64_skip_delimited(Cg *g, char open, char close);
-
-/* A negative access mode traverses only types, for unevaluated sizeof. */
+/* Negative modes walk only types: -1 for sizeof, -2 for atomic address metadata. */
 static int x64_try_simple_local(Cg *g, const char *stop_ops, int *out_lidx);
 static void x64_emit_load_rbp_rcx(Cg *g, LocalInfo *lc);
 static int x64_walk_address(Cg *g, X64Address *a, int from_value, int writing) {
@@ -3033,6 +3089,11 @@ static int x64_walk_address(Cg *g, X64Address *a, int from_value, int writing) {
             if (fi < 0) { cg_refuse(g, "addr-path", name); return 0; }
             StructInfo *s = &g->structs[sid];
             int off = s->field_off[fi];
+            if (writing == -2) {
+                if (arrow || !a->member_align || s->align < a->member_align) a->member_align = s->align;
+                while (a->member_align > 1 && (off & (a->member_align - 1))) a->member_align >>= 1;
+                a->qual = s->field_qual[fi] | ((a->qual & 1u) << (3 * cx_ty_ptr(s->field_ty[fi])));
+            }
             if (!unevaluated && a->byval_bytes >= 0) {
                 if (off >= a->byval_bytes) { cg_refuse(g, "E201", "byval-struct-param"); return 0; }
                 a->byval_bytes -= off;
@@ -3058,7 +3119,16 @@ static int x64_walk_address(Cg *g, X64Address *a, int from_value, int writing) {
                 a->byval_bytes = -1;
             }
             if (unevaluated) {
+                const char *index = g->p;
                 if (!x64_skip_delimited(g, '[', ']')) { cg_refuse(g, "addr-path", "subscript-skip"); return 0; }
+                if (writing == -2 && a->count && !a->dim2) {
+                    int64_t value = 0;
+                    if (x64_atomic_constant(g, index, g->p - 1, &value)) {
+                        uint64_t off = (uint64_t)value * x64_object_width(g, a->ty);
+                        if (!a->member_align) a->member_align = 8;
+                        while (a->member_align > 1 && (off & (a->member_align - 1))) a->member_align >>= 1;
+                    }
+                }
             } else {
                 int stride = x64_object_width(g, a->ty);
                 if (stride <= 0) { cg_refuse(g, "addr-path", "subscript-stride"); return 0; }
@@ -4514,6 +4584,7 @@ static void x64_promote_fields(Cg *g, int sid, int child_id, int *size, int *ali
         st->field_dim2[j] = child->field_dim2[i];
         st->field_dim3[j] = child->field_dim3[i];
         st->field_ty[j] = child->field_ty[i];
+        st->field_qual[j] = child->field_qual[i];
         st->field_count[j] = child->field_count[i];
         st->field_bit_width[j] = child->field_bit_width[i];
         st->field_bit_shift[j] = child->field_bit_shift[i];
@@ -4598,11 +4669,14 @@ static int x64_define_aligned_aggregate(Cg *g, int kind, const char *tag, int si
                 if (fsid < 0 && *g->p != '*') return cg_refuse(g, "aggregate-layout", ft);
             }
         }
+        const char *field_base_end = g->p;
         for (;;) {
             int fptr = 0;
+            const char *field_ptr_start = g->p;
             while (eat_ch(g, '*')) { fptr++; while (eat_kw(g, "const") || eat_kw(g, "volatile")) {} }
             int row = 0;
             char name[64];
+            const char *field_name_start = g->p;
             if (eat_ch(g, '(')) {
                 if (!eat_ch(g, '*') || !read_ident(g, name) || !eat_ch(g, ')'))
                     return cg_refuse(g, "aggregate-layout", "function-field");
@@ -4626,6 +4700,8 @@ static int x64_define_aligned_aggregate(Cg *g, int kind, const char *tag, int si
             if (st->nfields >= MAX_FIELDS) return cg_refuse(g, "aggregate-layout", "field-capacity");
             int dims[3];
             dims[0] = n; dims[1] = d2; dims[2] = d3;
+            st->field_qual[st->nfields] = x64_generic_decl_qual(g, start, field_base_end,
+                field_ptr_start, field_name_start, fsid < 0 ? 0 : g->structs[fsid].td_ptr_depth);
             cx_struct_layout_add(g, st, &size, &align, name, fbt, fptr, fsid, dims, start,
                                  field_align ? field_align : -tail_attr, pack);
             if (!g->err && row) st->field_ty[st->nfields - 1] |= x64_fixed_row_bits(g, row);
@@ -5725,6 +5801,242 @@ static int x64_literal_path(Cg *g, X64Address *a, int mode, char *op) {
     return 1;
 }
 
+/* Atomic arguments are ordinary assignment expressions. The syntax probes
+ * below recover ICEs and declaration qualifiers, never emit an argument
+ * twice, and never turn a failed constant probe into a truncated order. */
+static int x64_atomic_constant(Cg *g, const char *start, const char *end, int64_t *out) {
+    const char *save = g->p;
+    g->p = start;
+    g->flags.atomic_constant++;
+    int ok = parse_const_int(g, out);
+    g->flags.atomic_constant--;
+    skip_ws(g);
+    ok = ok && g->p == end;
+    g->p = save;
+    return ok;
+}
+
+/* Track direct member alignment (including nested packed records), literal
+ * pointer casts, and byte offsets from statically aligned objects. Dynamic
+ * addresses are always checked by the instruction emitter. */
+static int x64_atomic_address(Cg *g, const char *start, const char *end, int w, uint32_t *qual) {
+    const char *save = g->p;
+    int misaligned = 0, cast = 0, scale = w;
+    g->p = start;
+    while (eat_ch(g, '(')) {
+        const char *inside = g->p;
+        const char *close = x64_skip_generic_item(inside, ')', ')');
+        if (close >= end) goto done;
+        g->p = close + 1;
+        skip_ws(g);
+        if (g->p == end) {
+            end = close;
+        } else {
+            int width = 0, uns = 0, flt = 0;
+            g->p = inside;
+            int bt = eat_base_type_info(g, &width, &uns, &flt);
+            if (!bt || !eat_ch(g, '*')) goto done;
+            if (!cast) {
+                *qual = x64_generic_qual_range(g, inside, close, 0);
+                if (bt == 3 && !eat_ch(g, '*')) *qual |= 1u << 31;
+            }
+            scale = width;
+            cast = 1;
+        }
+        g->p = end == close ? inside : close + 1;
+    }
+    int address = eat_ch(g, '&');
+    while (address && eat_ch(g, '(')) {}
+    char name[64];
+    if (read_ident(g, name)) {
+        int li = find_local_idx(g, name);
+        int gi = li < 0 ? find_global_idx(g, name) : -1;
+        X64Address a;
+        if (!x64_named_type(g, li, gi, &a)) goto done;
+        if (!x64_walk_address(g, &a, 0, -2)) goto done;
+        if (!cast) *qual = a.qual;
+        if (a.bit_width) *qual |= 1u << 30;
+        if (address || a.count) {
+            if (a.member_align && a.member_align < w) misaligned = 1;
+            int64_t off = 0;
+            skip_ws(g);
+            if ((*g->p == '+' || *g->p == '-') && x64_atomic_constant(g, g->p, end, &off) &&
+                (((uint64_t)off * scale) & (w - 1))) misaligned = 1;
+        }
+    } else if (cast) {
+        int64_t value = 0;
+        if (x64_atomic_constant(g, g->p, end, &value) && (value & (w - 1))) misaligned = 1;
+    }
+done:
+    g->p = save;
+    return misaligned;
+}
+
+static int x64_atomic_lock_free(Cg *g, int64_t size, const char *ptr, const char *end) {
+    if (size != 1 && size != 2 && size != 4 && size != 8) return 0;
+    uint32_t qual = 0;
+    return !x64_atomic_address(g, ptr, end, (int)size, &qual);
+}
+
+static int x64_atomic_pointer_or_null(Cg *g, uint32_t ty, const char *start, const char *end) {
+    if (cx_ty_ptr(ty)) return 1;
+    int64_t value = 0;
+    return x64_promote_int(ty) && x64_atomic_constant(g, start, end, &value) && !value;
+}
+
+static int x64_atomic_always(Cg *g, int64_t *out) {
+    const char *name = "__atomic_always_lock_free";
+    if (!eat_ch(g, '(')) return cg_refuse(g, "atomic-type", name);
+    int64_t size = 0;
+    const char *comma = x64_skip_generic_item(g->p, ',', ')');
+    if (*comma != ',' || !x64_atomic_constant(g, g->p, comma, &size))
+        return cg_refuse(g, "atomic-type", name);
+    const char *ptr = comma + 1;
+    uint32_t ty = x64_unevaluated_type(g, ptr, 0);
+    if (g->err || !x64_atomic_pointer_or_null(g, ty, ptr, g->p)) return cg_refuse(g, "atomic-type", name);
+    *out = x64_atomic_lock_free(g, size, ptr, g->p);
+    return eat_ch(g, ')') || cg_refuse(g, "atomic-type", name);
+}
+
+static void x64_atomic_call(Cg *g, const char *name, int op) {
+    const char *call = g->p;
+    int count = fe_atomic_arity(op);
+    if (count < 0) { cg_refuse(g, "atomic-type", name); return; }
+    int oi = fe_atomic_order_index(op);
+    int order = -1, failure = -1, width = 8, argc = 0;
+    int cas = op == 4 || op == 8;
+    int rmw = op >= 15 && op <= 38;
+    int query = op == 13 || op == 14;
+    int64_t size = 0;
+    int folded = 0;
+    uint32_t object = 0;
+    if (cas) x64_op(g, 0x015756); /* save rsi,rdi on every target */
+    if (!eat_ch(g, ')')) for (;;) {
+        int i = argc++;
+        skip_ws(g);
+        const char *arg = g->p;
+        if (*arg == ',' || *arg == ')') goto bad;
+        if (i >= count) {
+            if (op < 27) goto bad;
+            /* The optional __sync protected-variable list is ignored. */
+            x64_unevaluated_type(g, arg, 0);
+            if (g->err) goto bad;
+        } else {
+            int start = g->len;
+            const char *outer = g->flags.atomic_arg;
+            g->flags.atomic_arg = name;
+            parse_expr_raw(g);
+            g->flags.atomic_arg = outer;
+            if (g->err) goto bad;
+            skip_ws(g);
+            const char *end = g->p;
+            uint32_t ty = g->last_ty;
+            if (i == oi || (cas && i == oi + 1)) {
+                if (!x64_promote_int(ty)) goto bad;
+                int64_t value = 0;
+                if (x64_atomic_constant(g, arg, end, &value)) {
+                    int normalized = value >= 0 && value <= 5 ? (int)value : 6;
+                    if (i == oi) order = normalized;
+                    else failure = normalized;
+                }
+            } else if (query) {
+                if (!i) {
+                    if (!x64_promote_int(ty)) goto bad;
+                    if (op == 13 && !x64_atomic_constant(g, arg, end, &size)) goto bad;
+                } else {
+                    if (!x64_atomic_pointer_or_null(g, ty, arg, end)) goto bad;
+                    if (op == 13) folded = x64_atomic_lock_free(g, size, arg, end);
+                }
+            } else if (!i) {
+                if (!cx_ty_ptr(ty) || (ty >> X64_ROW_SHIFT)) goto bad;
+                object = cx_ty_deref(ty);
+                int byte = op == 9 || op == 10;
+                int generic = op >= 5 && op <= 8;
+                width = byte ? 1 : x64_object_width(g, object);
+                if (!width || (!cx_ty_ptr(object) && cx_ty_base(object) == 7)) goto bad;
+                if (!generic && !byte && !x64_promote_int(object) && !cx_ty_ptr(object)) goto bad;
+                if (rmw && (x64_bool_type(object) || (cx_ty_ptr(object) && (op - 15) % 6 >= 2))) goto bad;
+                uint32_t qual = 0;
+                int skew = x64_atomic_address(g, arg, end, width, &qual);
+                if ((qual & (1u << 30)) || (!byte && (qual >> 31)) ||
+                    (op != 1 && op != 5 && (qual & (1u << (3 * cx_ty_ptr(object)))))) goto bad;
+                if (width != 1 && width != 2 && width != 4 && width != 8) {
+                    fe_atomic_check(op, width, count, -1, -1);
+                    goto error_location;
+                }
+                if (skew) { cg_refuse(g, "atomic-misaligned", name); goto error_location; }
+                if (!byte && width < 8 && x64_promote_int(object) && !cx_ty_uns(object)) width = -width;
+            } else if ((cas && i == 1) || (op >= 5 && op <= 8 && i < 3)) {
+                if (!cx_ty_ptr(ty) || !x64_generic_same_ty(cx_ty_deref(ty), object) ||
+                    x64_fp_kind(cx_ty_deref(ty)) != x64_fp_kind(object)) goto bad;
+                int writing = op == 5 || (op == 7 && i == 2) || (cas && i == 1);
+                uint32_t qual = 0;
+                x64_atomic_address(g, arg, end, 1, &qual);
+                if ((qual >> 30) || (writing && (qual & (1u << (3 * cx_ty_ptr(object)))))) goto bad;
+            } else if (rmw || (cas && i == 3)) {
+                if (!x64_promote_int(ty)) goto bad;
+            } else if (cx_ty_ptr(object)) {
+                if (!x64_atomic_pointer_or_null(g, ty, arg, end)) goto bad;
+                if (cx_ty_ptr(ty) && cx_ty_base(ty) && cx_ty_base(object) &&
+                    !x64_generic_same_ty(ty, object)) {
+                    uint32_t qual = 0;
+                    x64_atomic_address(g, arg, end, 1, &qual);
+                    if (!(qual >> 31)) goto bad; /* explicit void * conversion */
+                }
+            } else {
+                if (!x64_promote_int(ty)) goto bad;
+                if (x64_bool_type(object)) x64_convert_bool(g, object);
+            }
+            if (g->err) goto bad;
+            x64_push_arg(g, start);
+        }
+        if (eat_ch(g, ')')) break;
+        if (!eat_ch(g, ',')) goto bad;
+    }
+    if (fe_atomic_check(op, width, argc, order, failure)) goto error_location;
+    for (int i = count - 1; i >= 0; i--) {
+        if (i == 3) x64_op(g, 0x015b41); /* pop r11 */
+        else x64_pop_r(g, (unsigned char)(0x58 + i + (i >= 4 ? 2 : 0)));
+    }
+    if (op == 13) emit_mov_rax_i32(g, folded);
+    else {
+        int before = g->len;
+        if (asm_x64_atomic(g->code, &g->len, MAX_CODE, op, width)) {
+            cg_refuse(g, "E201", "atomic code capacity");
+            return;
+        }
+        if (g_cnt_on) g_cnt_bytes += g->len - before;
+    }
+    if (cas) x64_op(g, 0x015e5f);
+    g->last_push_rax_end = -1;
+    g->last_cmp_end = 0;
+    int result = fe_atomic_result(op);
+    uint32_t ty = result == 1 ? object : result == 2 ? x64_scalar_ty(1, X64_BOOL_UNSIGNED, 0, 0) : 0;
+    x64_set_value(g, ty);
+    g->last_is_uns = !cx_ty_ptr(ty) && cx_ty_uns(ty);
+    if (!result) {
+        skip_ws(g);
+        if (*g->p != ';' && *g->p != ',' && *g->p != ')' && *g->p != ':') goto bad;
+        g->flags.atomic_void_end = g->p;
+    }
+    x64_call_postfix(g, ty);
+    return;
+bad:
+    cg_refuse(g, "atomic-type", name);
+error_location:
+    g->err = 1;
+    if (!g->layout.enum_prescan) {
+        const char *p = g->layout.module_source;
+        int line = 1;
+        while (p && p != call && *p) if (*p++ == '\n') line++;
+        if (p == call) fprintf(stderr, "cx:%d: %s width=%d\n", line, name, width < 0 ? -width : width);
+    }
+}
+
+static void x64_require_value(Cg *g) {
+    if (g->p == g->flags.atomic_void_end) cg_refuse(g, "atomic-type", "void result");
+}
+
 static void parse_primary(Cg *g) {
     g->last_ty = cx_ty_make(4, 0, 0, 0, 0); /* default i64 */
     skip_ws(g);
@@ -5742,7 +6054,7 @@ static void parse_primary(Cg *g) {
     if (*g->p == '(') {
         const char *call = fe_grouped_call(g->p, name, sizeof name);
         if (call && find_local_idx(g, name) < 0 &&
-            (x64_signature(g, name, 0) < g->nf64_sigs || x64_scoped_type(g, name, 2) >= 0)) {
+            (fe_atomic_op(name) || x64_signature(g, name, 0) < g->nf64_sigs || x64_scoped_type(g, name, 2) >= 0)) {
             g->p = call;
             goto named_call;
         }
@@ -5815,9 +6127,11 @@ static void parse_primary(Cg *g) {
         }
         if (!x64_record_literal(g, 0)) {
             x64_comma_expr(g);
+            int void_atomic = g->p == g->flags.atomic_void_end;
             int object = g->sizeof_object && g->p == g->sizeof_end;
             if (!eat_ch(g, ')')) { g->err = 1; return; }
             if (object) { skip_ws(g); g->sizeof_end = g->p; }
+            if (void_atomic) { skip_ws(g); g->flags.atomic_void_end = g->p; }
         }
         if (g->err) return;
         if (eat_ch(g, '(')) { x64_indirect_field_call(g); return; }
@@ -6251,6 +6565,8 @@ static void parse_primary(Cg *g) {
 named_call:
         if (eat_ch(g, '(')) {
             int li = find_local_idx(g, name);
+            int atom = li < 0 ? fe_atomic_op(name) : 0;
+            if (atom) { x64_atomic_call(g, name, atom); return; }
             int proto_ty = li < 0 ? x64_scoped_type(g, name, 2) : -1;
             int gi = li < 0 && proto_ty < 0 ? find_global_idx(g, name) : -1;
             uint32_t callee = li >= 0 ? g->locals[li].access_ty : gi >= 0 ? g->globals[gi].access_ty : 0;
@@ -6440,6 +6756,7 @@ named_call:
                     }
                     g->p = arg;
                     parse_expr_raw(g);
+                    x64_require_value(g);
                     if (direct && nargs < direct->arity)
                         x64_fn_assign(g, direct->params[nargs], g->last_ty);
                     if (g->err) return;
@@ -9030,7 +9347,8 @@ static void parse_add(Cg *g) {
                 lhs_array = gi >= 0 && g->globals[gi].elem_size > 0 &&
                     g->globals[gi].data_off != X64_EXTERN_BASE + gi;
                 if (gi >= 0 && (g->globals[gi].ptr_is_flt ||
-                    (g->globals[gi].ptr_elem_size > 1 && cx_ty_ptr(g->globals[gi].access_ty) < 2)))
+                    (g->globals[gi].ptr_elem_size > 1 && cx_ty_ptr(g->globals[gi].access_ty) < 2 &&
+                     !(cx_ty_ptr(g->globals[gi].access_ty) == 1 && x64_pointee_width(g, g->globals[gi].access_ty, 1) > 0))))
                     lhs_gptr_refuse = 1;
             }
         }
@@ -10047,7 +10365,7 @@ static void parse_expr_raw(Cg *g) {
         int ld_gi = ld_li < 0 ? find_global_idx(g, name) : -1;
         X64Address ld_addr;
         if (x64_named_type(g, ld_li, ld_gi, &ld_addr) &&
-            ((ld_addr.ty >> X64_ROW_SHIFT) || x64_record_pointer(ld_addr.ty) || x64_narrow_update_type(ld_addr.ty, ld_li >= 0) ||
+            (g->flags.atomic_arg || (ld_addr.ty >> X64_ROW_SHIFT) || x64_record_pointer(ld_addr.ty) || x64_narrow_update_type(ld_addr.ty, ld_li >= 0) ||
              (x64_fp_kind(ld_addr.ty) && !(ld_li >= 0 && g->locals[ld_li].is_dbl == 1)))) {
             x64_named_address(g, ld_li, ld_gi, 0);
             if (!g->err) x64_inc_address(g, &ld_addr, is_inc, 0);
@@ -10102,7 +10420,7 @@ static void parse_expr_raw(Cg *g) {
             X64Address ld_addr;
             if (x64_named_type(g, ld_li, ld_gi, &ld_addr)) {
                 if ((ld_addr.ty >> X64_ROW_SHIFT) || x64_record_pointer(ld_addr.ty) || x64_narrow_update_type(ld_addr.ty, ld_li >= 0) ||
-                    (x64_fp_kind(ld_addr.ty) && !(ld_li >= 0 && g->locals[ld_li].is_dbl == 1))) {
+                    g->flags.atomic_arg || (x64_fp_kind(ld_addr.ty) && !(ld_li >= 0 && g->locals[ld_li].is_dbl == 1))) {
                     x64_named_address(g, ld_li, ld_gi, 0);
                     if (!g->err) x64_inc_address(g, &ld_addr, is_inc, 1);
                     return;
@@ -11848,11 +12166,13 @@ static void x64_comma_expr(Cg *g) {
 
 static void x64_condition_expr(Cg *g) {
     x64_comma_expr(g);
+    x64_require_value(g);
     if (!g->err && x64_ld_value(g)) cg_refuse(g, "long-double-context", "expression consumer");
 }
 
 static void parse_expr(Cg *g) {
     parse_expr_raw(g);
+    x64_require_value(g);
     if (!g->err && x64_ld_value(g)) cg_refuse(g, "long-double-context", "expression consumer");
 }
 
@@ -11860,7 +12180,7 @@ static void x64_block_typedef(Cg *g) {
     const char *start = g->p;
     int width = 0, uns = 0, flt = 0, alias_ptr = 0;
     int bt = x64_eat_scalar_decl(g, &width, &uns, &flt, &alias_ptr);
-    int vol = bt ? x64_generic_qual_range(g, start, g->p, 0) & 2 : 0;
+    int qual = bt ? x64_generic_qual_range(g, start, g->p, 0) & 3 : 0;
     int inherited = -1;
     if (!bt) {
         if (g->err) return;
@@ -11955,7 +12275,7 @@ static void x64_block_typedef(Cg *g) {
                 st->total_slots = 1;
                 st->td_elem_sz = bt == 3 ? 0 : width;
                 st->td_is_uns = uns;
-                if (vol) { st->td_volatile = vol; g->flags.has_volatile_alias = 1; }
+                if (qual) { st->td_qual = qual; g->flags.has_qualified_alias = 1; }
                 st->td_is_flt = bt == 2 ? 0 : flt;
             }
             st->td_ptr_depth = depth;
@@ -12167,6 +12487,23 @@ static void x64_void_comma_expr(Cg *g, char end_ch) {
     } while (!g->err && eat_ch(g, ','));
 }
 
+static void x64_static_assert(Cg *g) {
+    if (!eat_ch(g, '(')) { g->err = 1; return; }
+    int64_t cv = 0;
+    if (!parse_const_int(g, &cv)) { g->err = 1; return; }
+    if (!cv) { fprintf(stderr, "cx: _Static_assert failed\n"); g->err = 1; return; }
+    if (eat_ch(g, ',')) {
+        skip_ws(g);
+        while (*g->p == '"') {
+            g->p++;
+            while (*g->p && *g->p != '"') { if (*g->p == '\\' && g->p[1]) g->p++; g->p++; }
+            if (!eat_ch(g, '"')) { g->err = 1; return; }
+            skip_ws(g);
+        }
+    }
+    if (!eat_ch(g, ')') || !eat_ch(g, ';')) g->err = 1;
+}
+
 static void parse_stmt(Cg *g) {
     g->stmt_stops = 0;
     {
@@ -12182,6 +12519,10 @@ static void parse_stmt(Cg *g) {
     }
     if (g_cnt_on) g_cnt_nodes++;
     skip_ws(g);
+    if (eat_kw(g, "_Static_assert") || eat_kw(g, "static_assert")) {
+        x64_static_assert(g);
+        return;
+    }
     if (eat_kw(g, "__asm__") || eat_kw(g, "__asm") || eat_kw(g, "asm")) {
         if (eat_kw(g, "volatile") || eat_kw(g, "__volatile__") || eat_kw(g, "__volatile")) {}
         if (!eat_ch(g, '(') || !eat_ch(g, '"') || !eat_ch(g, '"') ||
@@ -12381,6 +12722,7 @@ static void parse_stmt(Cg *g) {
             uint32_t rty = g->nfuncs > 0 ? g->funcs[g->nfuncs - 1].ret_ty : 0;
             int ret_ld = cx_ty_base(rty) == 8 && !cx_ty_ptr(rty);
             x64_comma_expr(g);
+            if (rty) x64_require_value(g);
             if (!g->err && !ret_ld && !x64_fp_kind(rty) && !x64_bool_type(rty) && x64_ld_value(g))
                 cg_refuse(g, "long-double-context", "expression consumer");
             if (g->err) return;
@@ -13174,6 +13516,7 @@ static void parse_stmt(Cg *g) {
                         x64_init_stack_string(g, off, arr_elems);
                     } else {
                         parse_expr_raw(g);
+                        x64_require_value(g);
                         if (g->err) return;
                         uint32_t ity = g->locals[g->nlocals - 1].access_ty;
                         if (x64_bool_type(ity) || (is_dbl_decl && !is_ptr)) {
@@ -13207,7 +13550,7 @@ static void parse_stmt(Cg *g) {
         int is_static_local = 0;
         for (;;) {
             if (eat_kw(g, "static")) is_static_local = 1;
-            else if (eat_kw(g, "const")) {}
+            else if (eat_kw(g, "const") || eat_kw(g, "volatile")) {}
             else break;
         }
         int requested = x64_alignas(g);
@@ -13249,9 +13592,12 @@ static void parse_stmt(Cg *g) {
             sid = g->structs[sid].td_target_sid_p1 - 1;
         }
         if (sid >= 0) {
+            const char *record_base_end = g->p;
                 for (;;) {
                     int is_ptr = alias_depth;
+                    const char *record_ptr = g->p;
                     while (eat_ch(g, '*')) { is_ptr++; while (eat_kw(g, "const") || eat_kw(g, "volatile")) {} }
+                    const char *record_name = g->p;
                     if (is_ptr && *g->p == '(') {
                         if (requested) { cg_refuse(g, "alignas", "function-pointer-declarator"); return; }
                         x64_parse_local_fnptr(g, is_static_local, 0, 0, 0, cx_ty_make(6, 0, is_ptr, 0, sid));
@@ -13304,6 +13650,8 @@ static void parse_stmt(Cg *g) {
                     if (requested > align) align = requested;
                     int off = add_local_slots_aligned(g, vname, !is_static_local && slots > 0 ? slots : 1, sid, align);
                     if (g->err) return;
+                    g->locals[g->nlocals - 1].generic_qual =
+                        x64_generic_decl_qual(g, sv, record_base_end, record_ptr, record_name, alias_depth);
                     int is_tarr = (!is_ptr && g->structs[sid].nfields == 0 && (g->structs[sid].total_slots > 0 || sarr_n > 0));
                     if (is_ptr && g->structs[sid].td_array_rank) {
                         LocalInfo *l = &g->locals[g->nlocals - 1];
@@ -13772,20 +14120,7 @@ static void parse_func(Cg *g) {
     if (!x64_function_attributes(g, lifecycle)) return;
     while (eat_kw(g, "_Noreturn") || eat_kw(g, "inline") || eat_kw(g, "__inline__")) ;
     if (eat_kw(g, "_Static_assert") || eat_kw(g, "static_assert")) {
-        if (!eat_ch(g, '(')) { g->err = 1; return; }
-        int64_t cv = 0;
-        if (!parse_const_int(g, &cv)) { g->err = 1; return; }
-        if (!cv) { fprintf(stderr, "cx: _Static_assert failed\n"); g->err = 1; return; }
-        if (eat_ch(g, ',')) {
-            skip_ws(g);
-            while (*g->p == '"') {
-                g->p++;
-                while (*g->p && *g->p != '"') { if (*g->p == '\\' && g->p[1]) g->p++; g->p++; }
-                if (!eat_ch(g, '"')) { g->err = 1; return; }
-                skip_ws(g);
-            }
-        }
-        if (!eat_ch(g, ')') || !eat_ch(g, ';')) { g->err = 1; return; }
+        x64_static_assert(g);
         return;
     }
     /* Top-level enum { A [= N], B, ... }; */
@@ -13835,6 +14170,7 @@ static void parse_func(Cg *g) {
     }
     /* Top-level [static] struct [Tag] { ... } [var[N]]; (without typedef) */
     int anon_gsid = -1;
+    const char *gsv = g->p; /* also live on the inline-definition jump below */
     {
         const char *st_sv = g->p;
         while (eat_kw(g, "static") || eat_kw(g, "const") || eat_kw(g, "volatile")) {}
@@ -13994,8 +14330,8 @@ static void parse_func(Cg *g) {
             if (!read_ident(g, st->name)) { g->err = 1; return; }
             st->td_elem_sz = tbt == 3 && td_stars ? 0 : td_sz;
             st->td_is_uns = td_uns;
-            st->td_volatile = x64_generic_qual_range(g, tsav, g->p, 0) & 2;
-            if (st->td_volatile) g->flags.has_volatile_alias = 1;
+            st->td_qual = x64_generic_qual_range(g, tsav, g->p, 0) & 3;
+            if (st->td_qual) g->flags.has_qualified_alias = 1;
             st->td_is_flt = td_stars && tbt == 2 ? 0 : td_flt;
             st->td_ptr_depth = td_stars;
             if (eat_ch(g, '(')) {
@@ -14060,7 +14396,7 @@ static void parse_func(Cg *g) {
     eat_kw(g, "static");
     if (!x64_function_attributes(g, lifecycle)) return;
     while (eat_kw(g, "inline") || eat_kw(g, "__inline__") || eat_kw(g, "_Noreturn")) {}
-    const char *gsv = g->p;
+    gsv = g->p;
     {
         while (eat_kw(g, "const") || eat_kw(g, "volatile")) {}
         int kind = x64_eat_aggregate(g);
@@ -14087,10 +14423,13 @@ static void parse_func(Cg *g) {
         if (gsid >= 0) {
             int nslots = g->structs[gsid].total_slots > 0 ? g->structs[gsid].total_slots : g->structs[gsid].nfields;
             int nbytes = (nslots > 0 ? nslots : 1) * 8;
+            const char *record_base_end = g->p;
             for (;;) {
                 int gptr = 0;
+                const char *record_ptr = g->p;
                 while (eat_ch(g, '*')) { gptr++; while (eat_kw(g, "const") || eat_kw(g, "volatile")) {} }
                 char vname[64];
+                uint32_t record_qual = x64_generic_decl_qual(g, gsv, record_base_end, record_ptr, g->p, 0);
                 if (!read_ident(g, vname)) { g->err = 1; return; }
                 skip_ws(g);
                 if (*g->p == '(') {
@@ -14114,7 +14453,7 @@ static void parse_func(Cg *g) {
                     int decl_n = 0;
                     if (*g->p != ']') {
                         int64_t ev = 0;
-                        if (!parse_const_int(g, &ev)) { g->err = 1; return; }
+                        if (!parse_const_int(g, &ev) || ev < 1) { cg_refuse(g, "array-extent", "non-positive-or-non-constant"); return; }
                         decl_n = (int)ev;
                     }
                     if (!eat_ch(g, ']')) { g->err = 1; return; }
@@ -14224,6 +14563,7 @@ static void parse_func(Cg *g) {
                     strncpy(g->globals[gi].name, vname, 63);
                     g->globals[gi].name[63] = 0;
                     g->globals[gi].data_off = arr_off;
+                    g->globals[gi].generic_qual = record_qual;
                     g->globals[gi].elem_size = elem_bytes;
                     g->globals[gi].byte_size = nitems * elem_bytes;
                     g->globals[gi].dim2 = 0;
@@ -14278,6 +14618,7 @@ static void parse_func(Cg *g) {
                 strncpy(g->globals[g->nglobals].name, vname, 63);
                 g->globals[g->nglobals].name[63] = 0;
                 g->globals[g->nglobals].data_off = off;
+                g->globals[g->nglobals].generic_qual = record_qual;
                 g->globals[g->nglobals].elem_size = is_tarr ? 8 : 0;
                 if (g->structs[gsid].byte_size > 0 || g->structs[gsid].incomplete)
                     g->globals[g->nglobals].access_ty = cx_ty_make(6, 0, gptr, 0, gsid);
@@ -14626,7 +14967,7 @@ static void parse_func(Cg *g) {
                 skip_ws(g);
                 if (*g->p != ']') {
                     int64_t ev = 0;
-                    if (!parse_const_int(g, &ev)) { g->err = 1; return; }
+                    if (!parse_const_int(g, &ev) || ev < 1) { cg_refuse(g, "array-extent", "non-positive-or-non-constant"); return; }
                     dn = (int)ev;
                 }
                 else { dn = 0; incomplete = 1; }
@@ -14644,14 +14985,85 @@ static void parse_func(Cg *g) {
                 cg_refuse(g, "array-storage-capacity", name); return;
             }
             int tot = dn * (d2 ? d2 : 1) * decl_width;
-            int aoff = incomplete ? 0 : x64_static_alloc(g, tot, object_align, 0);
-            if (g->err) return;
+            int has_init = eat_ch(g, '=');
+            int aoff = 0;
+            if (has_init) {
+                skip_ws(g);
+                if (has_br && decl_width == 1 && *g->p == '"') {
+                    if (!x64_align_rodata(g, object_align)) return;
+                    aoff = g->rolen;
+                    int cap = MAX_RODATA - g->rolen;
+                    int cnt = x64_read_string(g, (char *)g->rodata + g->rolen, cap);
+                    if (g->err) return;
+                    int target_n = incomplete ? 0 : dn * (d2 ? d2 : 1);
+                    if (cnt > cap || (target_n && cnt > target_n)) {
+                        cg_refuse(g, "string-init-overflow", ""); return;
+                    }
+                    g->rolen += cnt;
+                    if (target_n == 0 || cnt < target_n) {
+                        if (g->rolen == MAX_RODATA) { cg_refuse(g, "string-init-overflow", ""); return; }
+                        g->rodata[g->rolen++] = 0;
+                        cnt++;
+                    }
+                    while (cnt < target_n) {
+                        if (g->rolen >= MAX_RODATA) { g->err = 1; return; }
+                        g->rodata[g->rolen++] = 0;
+                        cnt++;
+                    }
+                    tot = cnt;
+                    incomplete = 0;
+                } else if (has_br && eat_ch(g, '{')) {
+                    if (!x64_align_rodata(g, object_align)) return;
+                    aoff = g->rolen;
+                    int cnt = 0;
+                    int target_n = incomplete ? 0 : dn * (d2 ? d2 : 1);
+                    while (!eat_ch(g, '}')) {
+                        skip_ws(g);
+                        if (target_n && cnt >= target_n) {
+                            cg_refuse(g, "array-initializer", "excess-elements"); return;
+                        }
+                        int64_t val = 0;
+                        if (!parse_const_int(g, &val)) { cg_refuse(g, "array-initializer", "integer-constant"); return; }
+                        if (g->rolen + decl_width > MAX_RODATA) { g->err = 1; return; }
+                        memcpy(g->rodata + g->rolen, &val, (size_t)decl_width);
+                        g->rolen += decl_width;
+                        cnt++;
+                        if (!eat_ch(g, ',')) {
+                            skip_ws(g);
+                            if (*g->p != '}') { g->err = 1; return; }
+                        }
+                    }
+                    while (cnt < target_n) {
+                        if (g->rolen + decl_width > MAX_RODATA) { g->err = 1; return; }
+                        memset(g->rodata + g->rolen, 0, (size_t)decl_width);
+                        g->rolen += decl_width;
+                        cnt++;
+                    }
+                    tot = cnt * decl_width;
+                    incomplete = 0;
+                } else if (!has_br && !decl_ptr) {
+                    int64_t val = 0;
+                    if (!parse_const_int(g, &val)) { g->err = 1; return; }
+                    if (!x64_align_rodata(g, object_align)) return;
+                    aoff = g->rolen;
+                    if (g->rolen + 8 > MAX_RODATA) { g->err = 1; return; }
+                    memcpy(g->rodata + g->rolen, &val, 8);
+                    g->rolen += 8;
+                    tot = decl_width;
+                } else {
+                    g->err = 1; return;
+                }
+            } else {
+                aoff = incomplete ? 0 : x64_static_alloc(g, tot, object_align, 0);
+                if (g->err) return;
+            }
             strncpy(g->globals[g->nglobals].name, name, 63);
             g->globals[g->nglobals].name[63] = 0;
             g->globals[g->nglobals].data_off = aoff;
             g->globals[g->nglobals].elem_size = has_br ? decl_width : 0;
             if (has_br || decl_ptr)
                 g->globals[g->nglobals].access_ty = x64_scalar_ty(gbt == 3 ? 0 : g_elem_sz, g_is_uns, gbt != 2 ? g_is_flt : 0, decl_ptr);
+            g->globals[g->nglobals].generic_qual = generic_qual;
             g->globals[g->nglobals].byte_size = tot;
             g->globals[g->nglobals].dim2 = d2;
             g->globals[g->nglobals].struct_id_p1 = 0;
@@ -14669,13 +15081,13 @@ static void parse_func(Cg *g) {
     if (!alias_end && !eat_ch(g, '(')) {
         for (;;) {
             if (eat_ch(g, '[')) {
-                int dn = 1;
+                int dn = 0, incomplete = 0;
                 skip_ws(g);
                 if (*g->p != ']') {
                     int64_t ev = 0;
                     if (!parse_const_int(g, &ev) || ev < 1) { g->err = 1; return; }
                     dn = (int)ev;
-                }
+                } else { incomplete = 1; }
                 if (!eat_ch(g, ']')) { g->err = 1; return; }
                 int d2 = 0;
                 if (eat_ch(g, '[')) {
@@ -14691,13 +15103,73 @@ static void parse_func(Cg *g) {
                     cg_refuse(g, "array-storage-capacity", name); return;
                 }
                 int tot = dn * (d2 ? d2 : 1) * esz;
-                int aoff = x64_static_alloc(g, tot, object_align, 0);
-                if (g->err) return;
+                int aoff = 0;
+                if (eat_ch(g, '=')) {
+                    skip_ws(g);
+                    if (esz == 1 && *g->p == '"') {
+                        if (!x64_align_rodata(g, object_align)) return;
+                        aoff = g->rolen;
+                        int cap = MAX_RODATA - g->rolen;
+                        int cnt = x64_read_string(g, (char *)g->rodata + g->rolen, cap);
+                        if (g->err) return;
+                        int target_n = incomplete ? 0 : dn * (d2 ? d2 : 1);
+                        if (cnt > cap || (target_n && cnt > target_n)) {
+                            cg_refuse(g, "string-init-overflow", ""); return;
+                        }
+                        g->rolen += cnt;
+                        if (target_n == 0 || cnt < target_n) {
+                            if (g->rolen == MAX_RODATA) { cg_refuse(g, "string-init-overflow", ""); return; }
+                            g->rodata[g->rolen++] = 0;
+                            cnt++;
+                        }
+                        while (cnt < target_n) {
+                            if (g->rolen >= MAX_RODATA) { g->err = 1; return; }
+                            g->rodata[g->rolen++] = 0;
+                            cnt++;
+                        }
+                        tot = cnt;
+                        incomplete = 0;
+                    } else if (eat_ch(g, '{')) {
+                        if (!x64_align_rodata(g, object_align)) return;
+                        aoff = g->rolen;
+                        int cnt = 0;
+                        int target_n = incomplete ? 0 : dn * (d2 ? d2 : 1);
+                        while (!eat_ch(g, '}')) {
+                            skip_ws(g);
+                            if (target_n && cnt >= target_n) {
+                                cg_refuse(g, "array-initializer", "excess-elements"); return;
+                            }
+                            int64_t val = 0;
+                            if (!parse_const_int(g, &val)) { cg_refuse(g, "array-initializer", "integer-constant"); return; }
+                            if (g->rolen + esz > MAX_RODATA) { g->err = 1; return; }
+                            memcpy(g->rodata + g->rolen, &val, (size_t)esz);
+                            g->rolen += esz;
+                            cnt++;
+                            if (!eat_ch(g, ',')) {
+                                skip_ws(g);
+                                if (*g->p != '}') { g->err = 1; return; }
+                            }
+                        }
+                        while (cnt < target_n) {
+                            if (g->rolen + esz > MAX_RODATA) { g->err = 1; return; }
+                            memset(g->rodata + g->rolen, 0, (size_t)esz);
+                            g->rolen += esz;
+                            cnt++;
+                        }
+                        tot = cnt * esz;
+                        incomplete = 0;
+                    } else { g->err = 1; return; }
+                } else {
+                    if (incomplete) { dn = 1; tot = (d2 ? d2 : 1) * esz; }
+                    aoff = x64_static_alloc(g, tot, object_align, 0);
+                    if (g->err) return;
+                }
                 strncpy(g->globals[g->nglobals].name, name, 63);
                 g->globals[g->nglobals].name[63] = 0;
                 g->globals[g->nglobals].data_off = aoff;
                 g->globals[g->nglobals].elem_size = esz;
                 g->globals[g->nglobals].access_ty = x64_scalar_ty(gbt == 3 ? 0 : g_elem_sz, g_is_uns, gbt != 2 ? g_is_flt : 0, gptr);
+                g->globals[g->nglobals].generic_qual = generic_qual;
                 g->globals[g->nglobals].byte_size = tot;
                 g->globals[g->nglobals].dim2 = d2;
                 g->globals[g->nglobals].struct_id_p1 = 0;
@@ -15016,8 +15488,7 @@ static void parse_func(Cg *g) {
                 if (p_ptr == 1 && base == 1) g->locals[g->nlocals - 1].ptr_kind = X64_PTR_BYTE;
                 else if (p_ptr == 1 && base == 3) g->locals[g->nlocals - 1].ptr_kind = X64_PTR_DWORD;
                 else if (p_ptr >= 2 || (pbt == 1 && p_ptr == 1)) g->locals[g->nlocals - 1].ptr_kind = X64_PTR_QUAD;
-                if (base == 3 && !p_ptr)
-                    g->locals[g->nlocals - 1].generic_qual = x64_generic_qual_range(g, psv, g->p, 0) & 2;
+                g->locals[g->nlocals - 1].generic_qual = x64_generic_qual_range(g, psv, g->p, 0);
                 if (base == 3 && p_ptr <= 1 && cx_ty_uns(param_ty))
                     g->locals[g->nlocals - 1].is_u32 = 1;
                 nparams++;
@@ -15504,6 +15975,13 @@ static void x64_register_stat(Cg *g, int os_kind) {
         st->field_off[k] = st->field_off[pos];
         st->field_sid[k] = timespec_sid;
         st->field_size[k] = 16;
+        if (os_kind == 1) {
+            int k2 = st->nfields++;
+            strcpy(st->fields[k2], j == 0 ? "st_atimespec" : j == 1 ? "st_mtimespec" : "st_ctimespec");
+            st->field_off[k2] = st->field_off[pos];
+            st->field_sid[k2] = timespec_sid;
+            st->field_size[k2] = 16;
+        }
     }
 }
 
@@ -16119,8 +16597,9 @@ int cx_compile_x86_64(const char *src, unsigned char *out_code, size_t cap,
 
     int need_env_lookup, need_env_edit, need_time_fmt, need_process_strings;
     cx_libc_runtime_needs(src, &need_env_lookup, &need_env_edit, &need_time_fmt, &need_process_strings);
-    /* TZif and execvp consult the environment even without a user getenv call. */
-    if (g->os_kind != 2 && (need_env_lookup || need_time_fmt || need_exec_hlp)) {
+    /* TZif, execvp and the cx_rmtree guard ($HOME, $TMPDIR) consult the environment even without a user
+       getenv call. */
+    if (g->os_kind != 2 && (need_env_lookup || need_time_fmt || need_exec_hlp || strstr(scan, "cx_rmtree") != 0)) {
         x64_parse_runtime(g, cx_libc_src_env_lookup());
     }
 
@@ -16353,7 +16832,7 @@ int cx_compile_x86_64(const char *src, unsigned char *out_code, size_t cap,
             "static int __argc(void) { return (int)__cx_argc; }\n"
             "static char *__argv(int i) { return (i >= 0 && i < (int)__cx_argc && __cx_argv) ? ((char **)__cx_argv)[i] : 0; }\n");
     }
-    if (g->os_kind == 1 && strstr(scan, "getcwd") != 0) {
+    if (g->os_kind == 1 && (strstr(scan, "getcwd") != 0 || strstr(scan, "cx_rmtree") != 0)) {
         x64_parse_runtime(g,
             "static char *getcwd(char *b, unsigned long n) {\n"
             "  if (!b || !n) { errno = 22; return 0; }\n"
@@ -16425,15 +16904,41 @@ int cx_compile_x86_64(const char *src, unsigned char *out_code, size_t cap,
             "static char *canonicalize_file_name(const char *path) {\n"
             "  return realpath(path, 0);\n"
             "}\n";
-        if (g->os_kind != 2) {
-            g->p = g->os_kind == 1 ? realpath_prelude_darwin : realpath_prelude_linux;
-            while (!g->err) {
-                skip_ws(g);
-                if (!*g->p) break;
-                parse_func(g);
-            }
-            g->p = src;
+        static const char *realpath_prelude_win =
+            "static char *realpath(const char *path, char *resolved) {\n"
+            "  if (!path) { errno = 22; return 0; }\n"
+            "  unsigned short wpath[1024];\n"
+            "  int wn = MultiByteToWideChar(65001, 0, path, -1, wpath, 1024);\n"
+            "  if (wn <= 0 || wn >= 1024) { errno = 36; return 0; }\n"
+            "  void *h = (void *)__cx_win_open_rp(wpath);\n"
+            "  if (h == (void *)(long long)-1) { errno = 2; return 0; }\n"
+            "  unsigned short wout[1024];\n"
+            "  int n = GetFinalPathNameByHandleW(h, wout, 1024, 0);\n"
+            "  CloseHandle(h);\n"
+            "  if (n <= 0 || n >= 1024) { errno = 36; return 0; }\n"
+            "  wout[n] = 0;\n"
+            "  unsigned short *wsrc = wout;\n"
+            "  if (n >= 4 && wout[0] == 92 && wout[1] == 92 && wout[2] == 63 && wout[3] == 92) {\n"
+            "    if (n >= 8 && wout[4] == 'U' && wout[5] == 'N' && wout[6] == 'C' && wout[7] == 92) {\n"
+            "      wout[6] = 92; wsrc = wout + 6;\n"
+            "    } else wsrc = wout + 4;\n"
+            "  }\n"
+            "  char *out = resolved ? resolved : (char *)malloc(4096);\n"
+            "  if (!out) { errno = 12; return 0; }\n"
+            "  int un = __cx_win_w2u8(wsrc, -1, out, 4096);\n"
+            "  if (un <= 0) { if (!resolved) free(out); errno = 36; return 0; }\n"
+            "  return out;\n"
+            "}\n"
+            "static char *canonicalize_file_name(const char *path) {\n"
+            "  return realpath(path, 0);\n"
+            "}\n";
+        g->p = g->os_kind == 2 ? realpath_prelude_win : (g->os_kind == 1 ? realpath_prelude_darwin : realpath_prelude_linux);
+        while (!g->err) {
+            skip_ws(g);
+            if (!*g->p) break;
+            parse_func(g);
         }
+        g->p = src;
     }
 
     if (need_process_strings) {
@@ -16478,8 +16983,14 @@ int cx_compile_x86_64(const char *src, unsigned char *out_code, size_t cap,
         g->p = src;
     }
 
-    if (strstr(scan, "cx_rmtree") != 0) {
-        x64_parse_runtime(g, builtin_rmtree_source());
+    if (strstr(scan, "cx_rmtree") != 0) { /* also cx_rmtree_under: one fragment defines both */
+        /* the deletion guard of include/unisa_safedel.h, in the program; Windows refuses (fragment
+           cx_shared_rmtree_win), as the header does */
+        if (os_kind == 2) x64_parse_runtime(g, cx_shared_rmtree_win());
+        else {
+            x64_parse_runtime(g, os_kind == 1 ? cx_shared_rmtree_dents_darwin() : cx_shared_rmtree_dents_lnx());
+            x64_parse_runtime(g, cx_shared_rmtree_posix());
+        }
     }
 
     if (cx_libc_need_strtol(scan)) {
@@ -16848,15 +17359,27 @@ int cx_compile_x86_64(const char *src, unsigned char *out_code, size_t cap,
             "_set_app_type\0"
             "_initialize_narrow_environment\0"
             "_initterm\0"
+            "MultiByteToWideChar\0"
+            "__cx_win_open_rp\0"
+            "GetFinalPathNameByHandleW\0"
+            "__cx_win_w2u8\0"
+            /* the cx_rmtree_under handle walk (plans/p7-safedel-under.md section 5.1): kernel32 only */
+            "CreateFileW\0"
+            "GetVolumeInformationByHandleW\0"
+            "GetFileInformationByHandleEx\0"
+            "OpenFileById\0"
+            "SetFileInformationByHandle\0"
             "";
         static const char w_dnames[] =
             "\0\0GetCurrentProcessId\0\0\0\0\0CreateFileA\0CreateProcessA\0\0\0\0\0\0\0\0"
             "_open\0_close\0_read\0_write\0_lseeki64\0_fstat64\0_stat64\0_commit\0_unlink\0_rmdir\0_mkdir\0rename\0\0_chmod\0_chdir\0_getcwd\0\0_access\0_errno\0"
-            "\0\0\0\0\0\0\0\0\0\0\0\0\0fwrite\0fflush\0\0\0CreateProcessA\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+            "\0\0\0\0\0\0\0\0\0\0\0\0\0fwrite\0fflush\0\0\0CreateProcessA\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0CreateFileW\0\0WideCharToMultiByte\0"
+            "\0\0\0\0\0";
         static const unsigned char w_is_k32[] = {
             1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
             0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-            1,1,1,1,1,1,1,1,0,1,1,0,1,0,0,0
+            1,1,1,1,1,1,1,1,0,1,1,0,1,0,0,0,1,1,1,1,
+            1,1,1,1,1
         };
         /* Stub out Unix-only syscalls referenced in unreachable branches on win/x86_64 (return -1) */
         {
@@ -16877,8 +17400,8 @@ int cx_compile_x86_64(const char *src, unsigned char *out_code, size_t cap,
                 }
             }
         }
-        enum { WIN_THUNK_CAP = 76 };
-        const char *used_k32[28], *used_crt[39];
+        enum { WIN_THUNK_CAP = 80 };
+        const char *used_k32[32], *used_crt[39];
         int nk32 = 0, ncrt = 0;
         int w_disp[WIN_THUNK_CAP], w_is_k[WIN_THUNK_CAP], w_slot[WIN_THUNK_CAP], n_wt = 0;
         imports = w_cnames;
@@ -16906,7 +17429,7 @@ int cx_compile_x86_64(const char *src, unsigned char *out_code, size_t cap,
             int dll_slot = -1;
             if (kernel) {
                 for (j = 0; j < nk32; j++) if (x64_eq(used_k32[j], w_dname)) { dll_slot = j; break; }
-                if (dll_slot < 0 && nk32 < 28) { dll_slot = nk32; used_k32[nk32++] = w_dname; }
+                if (dll_slot < 0 && nk32 < 32) { dll_slot = nk32; used_k32[nk32++] = w_dname; }
             } else {
                 for (j = 0; j < ncrt; j++) if (x64_eq(used_crt[j], w_dname)) { dll_slot = j; break; }
                 if (dll_slot < 0 && ncrt < 39) { dll_slot = ncrt; used_crt[ncrt++] = w_dname; }
@@ -16924,12 +17447,34 @@ int cx_compile_x86_64(const char *src, unsigned char *out_code, size_t cap,
                 w_disp[n_wt] = g->len; e32(g, 0);
                 w_is_k[n_wt] = kernel; w_slot[n_wt] = dll_slot; n_wt++;
                 x64_op(g, 0x01c35dec8948ULL); /* mov rsp, rbp; pop rbp; ret */
+            } else if (x64_eq(w_cname, "__cx_win_open_rp")) {
+                /* __cx_win_open_rp(rdi=wpath) -> CreateFileW(wpath, 0, 7, 0, 3, 0x02000000, 0) */
+                X64_BYTES(g, "\x55\x48\x89\xe5\x48\x83\xe4\xf0\x48\x83\xec\x40\x48\x89\xf9\x31\xd2\x41\xb8\x07\x00\x00\x00\x45\x31\xc9\x48\xc7\x44\x24\x20\x03\x00\x00\x00\x48\xc7\x44\x24\x28\x00\x00\x00\x02\x48\xc7\x44\x24\x30\x00\x00\x00\x00\xff\x15");
+                w_disp[n_wt] = g->len; e32(g, 0);
+                w_is_k[n_wt] = kernel; w_slot[n_wt] = dll_slot; n_wt++;
+                x64_op(g, 0x01c35dec8948ULL); /* mov rsp, rbp; pop rbp; ret */
+            } else if (x64_eq(w_cname, "__cx_win_w2u8")) {
+                /* __cx_win_w2u8(rdi=wsrc, rsi=wlen, rdx=out, rcx=outcap) -> WideCharToMultiByte(65001, 0, wsrc, wlen, out, outcap, 0, 0) */
+                X64_BYTES(g, "\x55\x48\x89\xe5\x48\x83\xe4\xf0\x48\x83\xec\x40\x48\x89\x54\x24\x20\x48\x89\x4c\x24\x28\x48\xc7\x44\x24\x30\x00\x00\x00\x00\x48\xc7\x44\x24\x38\x00\x00\x00\x00\x49\x89\xf8\x49\x89\xf1\xb9\xe9\xfd\x00\x00\x31\xd2\xff\x15");
+                w_disp[n_wt] = g->len; e32(g, 0);
+                w_is_k[n_wt] = kernel; w_slot[n_wt] = dll_slot; n_wt++;
+                x64_op(g, 0x01c35dec8948ULL); /* mov rsp, rbp; pop rbp; ret */
             } else if (x64_eq(w_cname, "__cx_win_spawn") ||
                        x64_eq(w_cname, "__cx_win_spawn_suspend")) {
                 /* __cx_win_spawn(rdi=cmd, rsi=si, rdx=pi) -> CreateProcessA(0, cmd, 0, 0, 1, 0, 0, 0, si, pi) */
                 X64_BYTES(g, "\x55\x48\x89\xe5\x48\x83\xe4\xf0\x48\x83\xec\x50\x48\x89\x54\x24\x48\x48\x89\x74\x24\x40\x48\xc7\x44\x24\x38\x00\x00\x00\x00\x48\xc7\x44\x24\x30\x00\x00\x00\x00\x48\xc7\x44\x24\x28");
                 e32(g, x64_eq(w_cname, "__cx_win_spawn_suspend") ? 4u : 0u);
                 X64_BYTES(g, "\x48\xc7\x44\x24\x20\x01\x00\x00\x00\x31\xc9\x48\x89\xfa\x45\x31\xc0\x45\x31\xc9\xff\x15");
+                w_disp[n_wt] = g->len; e32(g, 0);
+                w_is_k[n_wt] = kernel; w_slot[n_wt] = dll_slot; n_wt++;
+                x64_op(g, 0x01c35dec8948ULL); /* mov rsp, rbp; pop rbp; ret */
+            } else if (x64_eq(w_cname, "CreateFileW") || x64_eq(w_cname, "GetVolumeInformationByHandleW")) {
+                /* 7 and 8 arguments: SysV (rdi,rsi,rdx,rcx,r8,r9,[rbp+16],[rbp+24]) ->
+                 * Win64 (rcx,rdx,r8,r9,[rsp+32],[rsp+40],[rsp+48],[rsp+56]) */
+                X64_BYTES(g, "\x55\x48\x89\xe5\x48\x83\xe4\xf0\x48\x83\xec\x40"
+                             "\x4c\x89\x44\x24\x20\x4c\x89\x4c\x24\x28"
+                             "\x48\x8b\x45\x10\x48\x89\x44\x24\x30\x48\x8b\x45\x18\x48\x89\x44\x24\x38"
+                             "\x49\x89\xc9\x49\x89\xd0\x48\x89\xf2\x48\x89\xf9\xff\x15");
                 w_disp[n_wt] = g->len; e32(g, 0);
                 w_is_k[n_wt] = kernel; w_slot[n_wt] = dll_slot; n_wt++;
                 x64_op(g, 0x01c35dec8948ULL); /* mov rsp, rbp; pop rbp; ret */

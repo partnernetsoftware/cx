@@ -1,0 +1,433 @@
+/* The cx_rmtree builtin is the deletion guard of include/unisa_safedel.h, compiled into the program.
+ * Usage: check-rmtree-guard CX   (run from the repository root; CX is the compiler under test)
+ * Builds one probe (rc = cx_rmtree(argv[1])) with CX for lnx/x86_64 and runs every row of
+ * tests/rmtree-guard-cases.tsv in a fresh fixture directory, with HOME and TMPDIR inside the fixture,
+ * no other environment and a 20 s limit.  A row checks the return value, the one stderr reason line and
+ * what must still exist or be gone.  With QEMU_AARCH64 (an absolute runner) the rows run again on a
+ * lnx/arm64 probe (debug evidence; native CI is the arm64 verdict).  The probe is also built for the
+ * other four targets: no target may carry rm, Windows must carry the refusal and the POSIX targets the
+ * guard (static evidence only; a target that is not run is not PASS).
+ * The fixtures sit in a mkdtemp directory below $TMPDIR (or /tmp) that must not lie inside a repository;
+ * the harness removes them itself (lstat, unlink, rmdir; never cx_rmtree, the code under test).
+ */
+
+#define CASES_FILE "tests/rmtree-guard-cases.tsv"
+/* cx_rmtree_under rows: the target column is ROOT|PATH, each placed as a target; the probe splits at | */
+#define UNDER_FILE "tests/rmtree-under-cases.tsv"
+#define PATH_MAX_LEN 4096
+
+enum { MAX_CASES = 128, FIELDS = 7 };
+typedef struct { char line[2048]; char *f[FIELDS]; } Case;
+static Case cases[MAX_CASES];
+static int ncases;
+static char scratch[PATH_MAX_LEN];
+static const char *cx;
+static int failures;
+
+static int bad(const char *id, const char *what, const char *detail) {
+    printf("RMTREE_GUARD FAIL %s: %s%s%s\n", id, what, detail && *detail ? ": " : "", detail ? detail : "");
+    failures++;
+    return 0;
+}
+
+static int load_cases(void) {
+    FILE *f = fopen(CASES_FILE, "r");
+    char line[2048];
+    int header = 0;
+    if (!f) { fprintf(stderr, "REFUSE rmtree-guard: cannot read %s\n", CASES_FILE); return 0; }
+    while (fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (line[0] == '#' || !line[0]) continue;
+        if (!header) {
+            if (strcmp(line, "id\tcwd\ttarget\tsetup\trc\twhy\tafter")) { fclose(f); fprintf(stderr, "REFUSE rmtree-guard: bad table header\n"); return 0; }
+            header = 1;
+            continue;
+        }
+        if (ncases == MAX_CASES) { fclose(f); fprintf(stderr, "REFUSE rmtree-guard: more than %d cases (over-cap refusal)\n", MAX_CASES); return 0; }
+        Case *c = &cases[ncases];
+        strcpy(c->line, line);
+        char *p = c->line;
+        for (int i = 0; i < FIELDS; i++) {
+            c->f[i] = p;
+            char *t = strchr(p, '\t');
+            if ((t != 0) != (i < FIELDS - 1)) { fclose(f); fprintf(stderr, "REFUSE rmtree-guard: row %d needs %d fields\n", ncases + 1, FIELDS); return 0; }
+            if (t) { *t = 0; p = t + 1; }
+        }
+        ncases++;
+    }
+    fclose(f);
+    if (!header || !ncases) { fprintf(stderr, "REFUSE rmtree-guard: empty table\n"); return 0; }
+    return 1;
+}
+
+static int join(char *out, const char *a, const char *b) {
+    int n = snprintf(out, PATH_MAX_LEN, "%s/%s", a, b);
+    return n > 0 && n < PATH_MAX_LEN;
+}
+
+static int mkdirs(const char *path) {
+    char p[PATH_MAX_LEN];
+    if (strlen(path) >= sizeof p) return 0;
+    strcpy(p, path);
+    for (char *s = p + 1; *s; s++) {
+        if (*s != '/') continue;
+        *s = 0;
+        if (mkdir(p, 0755) && errno != EEXIST) return 0;
+        *s = '/';
+    }
+    return !mkdir(p, 0755) || errno == EEXIST;
+}
+
+static int put_file(const char *path) {
+    char d[PATH_MAX_LEN];
+    strcpy(d, path);
+    char *s = strrchr(d, '/');
+    if (s && s != d) { *s = 0; if (!mkdirs(d)) return 0; }
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return 0;
+    int ok = write(fd, "x\n", 2) == 2;
+    return !close(fd) && ok;
+}
+
+/* remove PATH (inside the scratch directory) without following links */
+static int wipe(const char *path) {
+    struct stat st;
+    size_t n = strlen(scratch);
+    if (strncmp(path, scratch, n) || (path[n] && path[n] != '/')) return -1;
+    if (lstat(path, &st)) return errno == ENOENT ? 0 : -1;
+    if (!S_ISDIR(st.st_mode)) return unlink(path);
+    chmod(path, 0700);
+    DIR *d = opendir(path);
+    if (!d) return -1;
+    struct dirent *e;
+    int rc = 0;
+    char c[PATH_MAX_LEN];
+    while ((e = readdir(d)) != 0) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        if (!join(c, path, e->d_name) || wipe(c)) rc = -1;
+    }
+    closedir(d);
+    return rmdir(path) || rc ? -1 : 0;
+}
+
+static int place(char *out, const char *c, const char *p);
+
+/* ROOT|PATH: both halves placed, joined again with | */
+static int place_pair(char *out, const char *c, const char *p) {
+    char a[PATH_MAX_LEN], b[PATH_MAX_LEN], x[PATH_MAX_LEN], y[PATH_MAX_LEN];
+    const char *bar = strchr(p, '|');
+    size_t n = (size_t)(bar - p);
+    if (n >= sizeof a || strlen(bar + 1) >= sizeof b) return 0;
+    memcpy(a, p, n);
+    a[n] = 0;
+    strcpy(b, bar + 1);
+    if (!place(x, c, a) || !place(y, c, b) || strlen(x) + strlen(y) + 2 > PATH_MAX_LEN) return 0;
+    snprintf(out, PATH_MAX_LEN, "%s|%s", x, y);
+    return 1;
+}
+
+/* append the rows of FILE (same header and fields as CASES_FILE) to cases[] */
+static int load_table(const char *file) {
+    FILE *f = fopen(file, "r");
+    char line[2048];
+    int header = 0, first = ncases;
+    if (!f) { fprintf(stderr, "REFUSE rmtree-guard: cannot read %s\n", file); return 0; }
+    while (fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (line[0] == '#' || !line[0]) continue;
+        if (!header) {
+            if (strcmp(line, "id\tcwd\ttarget\tsetup\trc\twhy\tafter")) { fclose(f); fprintf(stderr, "REFUSE rmtree-guard: bad header in %s\n", file); return 0; }
+            header = 1;
+            continue;
+        }
+        if (ncases == MAX_CASES) { fclose(f); fprintf(stderr, "REFUSE rmtree-guard: more than %d cases (over-cap refusal)\n", MAX_CASES); return 0; }
+        Case *c = &cases[ncases];
+        strcpy(c->line, line);
+        char *p = c->line;
+        for (int i = 0; i < FIELDS; i++) {
+            c->f[i] = p;
+            char *t = strchr(p, '\t');
+            if ((t != 0) != (i < FIELDS - 1)) { fclose(f); fprintf(stderr, "REFUSE rmtree-guard: %s row %d needs %d fields\n", file, ncases - first + 1, FIELDS); return 0; }
+            if (t) { *t = 0; p = t + 1; }
+        }
+        ncases++;
+    }
+    fclose(f);
+    if (!header || ncases == first) { fprintf(stderr, "REFUSE rmtree-guard: empty table %s\n", file); return 0; }
+    return 1;
+}
+
+/* a relative path P made absolute below C; =LITERAL stays as written; . is C */
+static int place(char *out, const char *c, const char *p) {
+    if (p[0] != '=' && strchr(p, '|')) return place_pair(out, c, p);
+    if (p[0] == '=') { if (strlen(p + 1) >= PATH_MAX_LEN) return 0; strcpy(out, p + 1); return 1; }
+    if (!strcmp(p, ".")) { strcpy(out, c); return 1; }
+    return join(out, c, p);
+}
+
+static int setup(const char *id, const char *c, const char *spec) {
+    char buf[2048], a[PATH_MAX_LEN], b[PATH_MAX_LEN];
+    if (!strcmp(spec, "-")) return 1;
+    strcpy(buf, spec);
+    for (char *op = strtok(buf, ","); op; op = strtok(0, ",")) {
+        if (!strncmp(op, "d:", 2)) {
+            if (!join(a, c, op + 2) || !mkdirs(a)) return bad(id, "setup mkdir", op);
+        } else if (!strncmp(op, "f:", 2)) {
+            if (!join(a, c, op + 2) || !put_file(a)) return bad(id, "setup file", op);
+        } else if (!strncmp(op, "l:", 2)) {
+            char *gt = strchr(op, '>');
+            if (!gt) return bad(id, "setup link needs >", op);
+            *gt = 0;
+            if (!join(a, c, op + 2) || !place(b, c, gt + 1)) return bad(id, "setup link path", op);
+            char d[PATH_MAX_LEN];
+            strcpy(d, a);
+            *strrchr(d, '/') = 0;
+            if (!mkdirs(d) || symlink(b, a)) return bad(id, "setup symlink", op);
+        } else if (!strncmp(op, "n:", 2) || !strncmp(op, "deep:", 5)) {
+            int deep = op[0] == 'd';
+            char *p = op + (deep ? 5 : 2), *colon = strrchr(p, ':');
+            if (!colon) return bad(id, "setup needs :N", op);
+            *colon = 0;
+            int n = atoi(colon + 1);
+            if (n < 1 || n > 4000) return bad(id, "setup count out of range", op);
+            if (!join(a, c, p) || !mkdirs(a)) return bad(id, "setup dir", op);
+            for (int i = 0; i < n; i++) {
+                char nm[32];
+                if (deep) {
+                    if (strlen(a) + 3 >= PATH_MAX_LEN) return bad(id, "setup path too long", op);
+                    strcat(a, "/d");
+                    if (mkdir(a, 0755)) return bad(id, "setup deep mkdir", op);
+                } else {
+                    snprintf(nm, sizeof nm, "f%d", i);
+                    if (!join(b, a, nm) || !put_file(b)) return bad(id, "setup files", op);
+                }
+            }
+        } else return bad(id, "unknown setup op", op);
+    }
+    return 1;
+}
+
+static int fixture(const char *id, const char *c) {
+    static const char *dirs[] = {"home", "tmp", "repo/.git", "repo/src/keep", "repo/out", "repo/.trash", "repo/work", "other"};
+    char p[PATH_MAX_LEN];
+    for (size_t i = 0; i < sizeof dirs / sizeof dirs[0]; i++)
+        if (!join(p, c, dirs[i]) || !mkdirs(p)) return bad(id, "fixture", dirs[i]);
+    if (!join(p, c, "repo/src/keep/file") || !put_file(p) || !join(p, c, "other/file") || !put_file(p))
+        return bad(id, "fixture", "files");
+    return 1;
+}
+
+static int read_small(const char *path, char *out, size_t cap) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    long n = read(fd, out, cap - 1);
+    close(fd);
+    if (n < 0) return 0;
+    out[n] = 0;
+    return 1;
+}
+
+/* run [RUNNER] PROBE TARGET in CWD with the fixture environment; the probe's rc, or -1 */
+static int run_probe(const char *id, const char *runner, const char *probe, const char *c, const char *cwd, const char *target, char *err, size_t errcap) {
+    char home[PATH_MAX_LEN + 8], tmp[PATH_MAX_LEN + 8], out_path[PATH_MAX_LEN], err_path[PATH_MAX_LEN], dir[PATH_MAX_LEN], out[256];
+    snprintf(home, sizeof home, "HOME=%s/home", c);
+    snprintf(tmp, sizeof tmp, "TMPDIR=%s/tmp", c);
+    if (!join(out_path, scratch, "probe.out") || !join(err_path, scratch, "probe.err") || !join(dir, c, cwd))
+        return bad(id, "path too long", ""), -1;
+    char *envp[] = {home, tmp, "PATH=/usr/bin:/bin", 0};
+    char *av[] = {"timeout", "-k", "1", "20", (char *)(runner ? runner : probe), (char *)(runner ? probe : target), (char *)(runner ? target : 0), 0};
+    int pid = fork();
+    if (pid == 0) {
+        int o = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644), e = open(err_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (o < 0 || e < 0 || chdir(dir) || dup2(o, 1) < 0 || dup2(e, 2) < 0) _exit(126);
+        execve("/usr/bin/timeout", av, envp);
+        execve("/bin/timeout", av, envp);
+        _exit(127);
+    }
+    int st = 0;
+    if (pid < 0 || waitpid(pid, &st, 0) != pid) return bad(id, "cannot run the probe", ""), -1;
+    if (!WIFEXITED(st) || WEXITSTATUS(st)) {
+        char m[64];
+        snprintf(m, sizeof m, "status %d", st);
+        return bad(id, "probe did not exit 0 (crash or 20 s limit)", m), -1;
+    }
+    if (!read_small(out_path, out, sizeof out) || !read_small(err_path, err, errcap) || strncmp(out, "rc=", 3))
+        return bad(id, "no probe output", out), -1;
+    return atoi(out + 3);
+}
+
+static int check_after(const char *id, const char *c, const char *spec) {
+    char buf[2048], p[PATH_MAX_LEN];
+    struct stat st;
+    int ok = 1;
+    strcpy(buf, spec);
+    for (char *op = strtok(buf, ","); op; op = strtok(0, ",")) {
+        if ((op[0] != 'x' && op[0] != 'g') || op[1] != ':' || !join(p, c, op + 2)) { ok = bad(id, "bad after op", op); continue; }
+        int there = !lstat(p, &st);
+        if (op[0] == 'x' && !there) ok = bad(id, "must still exist", op + 2);
+        if (op[0] == 'g' && there) ok = bad(id, "must be gone", op + 2);
+    }
+    return ok;
+}
+
+static int run_case(int i, const char *runner, const char *probe, const char *tag) {
+    Case *k = &cases[i];
+    const char *id = k->f[0];
+    char c[PATH_MAX_LEN], name[32], target[PATH_MAX_LEN], err[4096], label[160];
+    snprintf(label, sizeof label, "%s[%s]", id, tag);
+    snprintf(name, sizeof name, "c%d", i);
+    if (!join(c, scratch, name) || wipe(c) || mkdir(c, 0755)) return bad(label, "cannot make the fixture directory", "");
+    if (!fixture(label, c) || !setup(label, c, k->f[3])) { wipe(c); return 0; }
+    if (!place(target, c, k->f[2])) { wipe(c); return bad(label, "target path", k->f[2]); }
+    int want = atoi(k->f[4]), ok = 1;
+    int rc = run_probe(label, runner, probe, c, k->f[1], target, err, sizeof err);
+    if (rc < 0) ok = 0;
+    else {
+        char m[64];
+        snprintf(m, sizeof m, "got %d, want %d", rc, want);
+        if (rc != want) ok = bad(label, "return value", m);
+        int lines = 0;
+        for (const char *s = err; *s; s++) lines += *s == '\n';
+        if (want == 0 && err[0]) ok = bad(label, "stderr must be empty", err);
+        /* an under row must name cx_rmtree_under; the shared check below then reads it as a cx_rmtree: line */
+        if (!strncmp(tag, "under/", 6) && want != 0) {
+            if (strncmp(err, "cx_rmtree_under: ", 17)) ok = bad(label, "stderr must be one cx_rmtree_under: line", err);
+            else memmove(err + 9, err + 15, strlen(err + 15) + 1);
+        }
+        if (want != 0 && (lines != 1 || strncmp(err, "cx_rmtree: ", 11) || !strstr(err, k->f[5])))
+            ok = bad(label, "stderr must be one cx_rmtree: line with the reason", err);
+        if (!check_after(label, c, k->f[6])) ok = 0;
+    }
+    if (wipe(c)) ok = bad(label, "cannot remove the fixture", c);
+    return ok;
+}
+
+static int build(const char *src, const char *out, const char *target) {
+    char *av[] = {(char *)cx, "build", (char *)src, "-o", (char *)out, "-b", (char *)target, 0};
+    char *log = 0;
+    size_t n = 0;
+    int rc = cx_runv_timeout(av, 60, &log, &n);
+    if (rc) printf("RMTREE_GUARD build %s: rc=%d\n%s\n", target, rc, log ? log : "");
+    free(log);
+    return rc == 0;
+}
+
+static int carries(const char *path, const char *needle) {
+    size_t n = 0, k = strlen(needle);
+    char *b = cx_read(path, &n);
+    int hit = 0;
+    for (size_t i = 0; b && i + k <= n && !hit; i++) hit = !memcmp(b + i, needle, k);
+    free(b);
+    return hit;
+}
+
+/* 1 when P or one of its ancestors has a .git entry */
+static int in_repository(const char *p) {
+    char d[PATH_MAX_LEN], g[PATH_MAX_LEN];
+    struct stat st;
+    strcpy(d, p);
+    for (;;) {
+        if (join(g, d, ".git") && !lstat(g, &st)) return 1;
+        char *s = strrchr(d, '/');
+        if (!s) return 0;
+        if (s == d) return !lstat("/.git", &st);
+        *s = 0;
+    }
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2 || argv[1][0] != '/') { fprintf(stderr, "usage: check-rmtree-guard ABS_CX\n"); return 2; }
+    cx = argv[1];
+    if (!load_cases()) return 2;
+    const char *t = getenv("TMPDIR");
+    char tmpl[PATH_MAX_LEN], real[PATH_MAX_LEN];
+    if (!t || t[0] != '/') t = "/tmp";
+    if (!join(tmpl, t, "cx-rmtree-guard.XXXXXX") || !mkdtemp(tmpl) || !realpath(tmpl, real)) {
+        fprintf(stderr, "REFUSE rmtree-guard: cannot make a scratch directory below %s\n", t);
+        return 2;
+    }
+    strcpy(scratch, real);
+    if (in_repository(scratch)) {
+        rmdir(scratch);
+        fprintf(stderr, "REFUSE rmtree-guard: %s lies inside a repository; set TMPDIR outside every repository\n", scratch);
+        return 2;
+    }
+    char src[PATH_MAX_LEN], probe[PATH_MAX_LEN], other[PATH_MAX_LEN];
+    int ran = 0, passed = 0, expected = ncases, statics = 0, statics_ok = 0;
+    if (!join(src, scratch, "probe.cx") || !join(probe, scratch, "probe-lnx-x86_64")) return 2;
+    FILE *f = fopen(src, "w");
+    if (!f || fputs("int main(int argc, char **argv) {\n"
+                    "  int rc = cx_rmtree(argc > 1 ? argv[1] : 0);\n"
+                    "  printf(\"rc=%d\\n\", rc);\n"
+                    "  return 0;\n"
+                    "}\n", f) < 0 || fclose(f)) { wipe(scratch); return 2; }
+    if (build(src, probe, "lnx/x86_64")) {
+        for (int i = 0; i < ncases; i++, ran++) passed += run_case(i, 0, probe, "lnx/x86_64");
+    } else bad("build", "lnx/x86_64 probe", "");
+    const char *qemu = getenv("QEMU_AARCH64");
+    if (qemu && qemu[0] == '/') {
+        expected += ncases;
+        if (join(other, scratch, "probe-lnx-arm64") && build(src, other, "lnx/arm64")) {
+            for (int i = 0; i < ncases; i++, ran++) passed += run_case(i, qemu, other, "lnx/arm64-qemu");
+        } else bad("build", "lnx/arm64 probe", "");
+    }
+    /* cx_rmtree_under: the rows of UNDER_FILE, through a probe that splits its argument at | */
+    int first_under = ncases;
+    char usrc[PATH_MAX_LEN], uprobe[PATH_MAX_LEN];
+    if (!load_table(UNDER_FILE) || !join(usrc, scratch, "under.cx") || !join(uprobe, scratch, "under-lnx-x86_64")) { wipe(scratch); return 2; }
+    expected += ncases - first_under;
+    f = fopen(usrc, "w");
+    if (!f || fputs("int main(int argc, char **argv) {\n"
+                    "  char root[4096]; const char *path = 0; int i = 0;\n"
+                    "  if (argc > 1) { while (argv[1][i] && argv[1][i] != '|' && i < 4095) { root[i] = argv[1][i]; i++; }\n"
+                    "    root[i] = 0; if (argv[1][i] == '|') path = argv[1] + i + 1; }\n"
+                    "  int rc = cx_rmtree_under(argc > 1 ? root : 0, path);\n"
+                    "  printf(\"rc=%d\\n\", rc);\n"
+                    "  return 0;\n"
+                    "}\n", f) < 0 || fclose(f)) { wipe(scratch); return 2; }
+    if (build(usrc, uprobe, "lnx/x86_64")) {
+        for (int i = first_under; i < ncases; i++, ran++) passed += run_case(i, 0, uprobe, "under/lnx/x86_64");
+    } else bad("build", "lnx/x86_64 under probe", "");
+    if (qemu && qemu[0] == '/') {
+        expected += ncases - first_under;
+        if (join(other, scratch, "under-lnx-arm64") && build(usrc, other, "lnx/arm64")) {
+            for (int i = first_under; i < ncases; i++, ran++) passed += run_case(i, qemu, other, "under/lnx/arm64-qemu");
+        } else bad("build", "lnx/arm64 under probe", "");
+    }
+    static const char *utargets[] = {"lnx/x86_64", "lnx/arm64", "osx/x86_64", "osx/arm64", "win/x86_64", "win/arm64"};
+    for (int i = 0; i < 6; i++) {
+        char nm[64];
+        snprintf(nm, sizeof nm, "static-under-%d", i);
+        statics++;
+        if (!join(other, scratch, nm) || !build(usrc, other, utargets[i])) { bad(utargets[i], "static under build", ""); continue; }
+        int win = i >= 4, ok = 1;
+        if (carries(other, "/bin/rm")) ok = bad(utargets[i], "static under: carries rm", "");
+        /* Windows deletes below an explicit root since U2b (plans/p7-safedel-under.md section 5.1); the behavior
+           runs natively in tools/ci-behav-win.cx (tests/win-rmtree-under.c) */
+        if (win && carries(other, "cx_rmtree_under: deletion is not supported on Windows")) ok = bad(utargets[i], "static under: Windows still refuses every call", "");
+        if (win && (!carries(other, "OpenFileById") || !carries(other, "SetFileInformationByHandle") ||
+                    !carries(other, "GetFinalPathNameByHandleW") ||
+                    !carries(other, "was reached through another name (an ancestor changed): ")))
+            ok = bad(utargets[i], "static under: no Windows handle walk", "");
+        if (!carries(other, "is not strictly below the root")) ok = bad(utargets[i], "static under: no guard", "");
+        statics_ok += ok;
+    }
+    static const char *targets[] = {"lnx/x86_64", "lnx/arm64", "osx/x86_64", "osx/arm64", "win/x86_64", "win/arm64"};
+    for (int i = 0; i < 6; i++) {
+        char nm[64];
+        snprintf(nm, sizeof nm, "static-%d", i);
+        statics++;
+        if (!join(other, scratch, nm) || !build(src, other, targets[i])) { bad(targets[i], "static build", ""); continue; }
+        int win = i >= 4, ok = 1;
+        if (carries(other, "/bin/rm")) ok = bad(targets[i], "static: carries rm", "");
+        if (win && !carries(other, "cx_rmtree: deletion is not supported on Windows")) ok = bad(targets[i], "static: no Windows refusal", "");
+        if (!win && !carries(other, "is not strictly under a whitelisted root")) ok = bad(targets[i], "static: no guard", "");
+        statics_ok += ok;
+    }
+    int clean = wipe(scratch) == 0;
+    if (!clean) printf("RMTREE_GUARD FAIL cleanup: %s\n", scratch);
+    int ok = ran == expected && passed == ran && statics_ok == statics && clean && !failures;
+    printf("RMTREE_GUARD %s ran=%d expected=%d pass=%d fail=%d static=%d/%d (built, not run)\n",
+           ok ? "PASS" : "FAIL", ran, expected, passed, ran - passed, statics_ok, statics);
+    return ok ? 0 : 1;
+}

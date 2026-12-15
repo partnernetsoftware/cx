@@ -42,6 +42,7 @@
 #include <unistd.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <fcntl.h>
 #endif
 #ifdef __UNISA__
 #include <sys/_word.h>
@@ -107,6 +108,9 @@ static int _unisa_sd_real(const char *p, char *out) {
     memcpy(out, r, n + 1); free(r); return 0;
 }
 #endif
+/* SAFEDEL-POLICY-BEGIN: the refusal list and the whitelist.  The cx_rmtree builtin carries the same rules
+   (src/cx_native_x64_preludes.src, fragment cx_shared_rmtree_posix); tools/check-safedel-parity.cx compares the
+   string literals of both regions in order, and SAFEDEL_MAX_FILES and SAFEDEL_DEPTH. */
 /* the nearest of P (absolute) and its ancestors with a .git entry, into OUT: 1, or 0 when there is none */
 #if !__UNISA_FTRIM_LIBC || __UN__unisa_sd_repo
 static int _unisa_sd_repo(const char *p, char *out) {
@@ -248,6 +252,7 @@ static int _unisa_sd_check(const struct unisa_safedel_env *e, const char *path, 
 #endif
 }
 #endif
+/* SAFEDEL-POLICY-END */
 #if !__UNISA_FTRIM_LIBC || __UN__unisa_sd_free
 static void _unisa_sd_free(char **v, size_t n) { size_t i; for (i = 0; i < n; i++) free(v[i]); free(v); }
 #endif
@@ -515,6 +520,167 @@ static int unisa_safedel_purge_trash(const char *home, __u_word hours, __u_word 
         if (!rc) { snprintf(m, sizeof m, "purged %ld expired entries (%ld files)", entries, total); _unisa_sd_say(why, whylen, SAFEDEL_OK, tr, m, ""); }
     }
     free(pick); _unisa_sd_free(v, n);
+    return rc;
+#endif
+}
+#endif
+/* int unisa_safedel_under(const char *root, const char *path, char *why, int whylen): purge PATH, which lies strictly
+   below ROOT, walking by descriptor from ROOT.  ROOT is the canonical path the caller recorded when it made the tree:
+   realpath(ROOT) must equal ROOT byte for byte and ROOT must pass checks 1-2 itself (strictly under a temp root,
+   <repo>/out or .trash, or the chains root).  PATH must be canonical in form (absolute, no empty, . or .. component,
+   no trailing /) and pass checks 1-2.  ROOT is opened once (O_NOFOLLOW); each level below it is opened with
+   openat(O_NOFOLLOW) from the level above and must be on ROOT's device; a symbolic link on the way or as PATH is
+   refused.  The tree is counted first (ceiling, depth, .git, mounts as unisa_safedel), then purged through the
+   descriptors.  A missing PATH is success.  Windows: refused.  The cx_rmtree builtin (src/cx_native_x64_preludes.src)
+   carries the same walk. */
+#if !__UNISA_FTRIM_LIBC || __UN__unisa_sd_canon
+static int _unisa_sd_canon(const char *p) {
+    size_t i = 0, b;
+    if (!p || p[0] != '/' || strlen(p) >= SAFEDEL_PATHLEN) return 0;
+    if (!p[1]) return 1;
+    while (p[i]) {
+        b = ++i;
+        while (p[i] && p[i] != '/') i++;
+        if (i == b || (i - b == 1 && p[b] == '.') || (i - b == 2 && p[b] == '.' && p[b + 1] == '.')) return 0;
+    }
+    return 1;
+}
+#endif
+#if !__UNISA_FTRIM_LIBC || __UN__unisa_sd_fdwalk
+/* count (PURGE 0, into *CNT, stopping past CAP) or purge (PURGE 1) what lies in directory FD at DEPTH, by descriptor;
+   P names it in WHY.  Refused: a .git entry, another device than DEV, a depth past SAFEDEL_DEPTH */
+static int _unisa_sd_fdwalk(int fd, const char *p, dev_t dev, int depth, int purge, __u_word *cnt, __u_word cap,
+                            char *why, int whylen) {
+#ifdef _WIN32
+    (void)fd; (void)p; (void)dev; (void)depth; (void)purge; (void)cnt; (void)cap;
+    return _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, "", "Windows", "");
+#else
+    DIR *d; struct dirent *x; char **v = 0, **g, c[SAFEDEL_PATHLEN]; size_t n = 0, cp = 0, l, i; int rc = 0, dfd;
+    struct stat st, ds;
+    if (depth >= SAFEDEL_DEPTH) return _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, p, "is nested deeper than SAFEDEL_DEPTH", "");
+    if ((dfd = dup(fd)) < 0 || !(d = fdopendir(dfd))) {
+        if (dfd >= 0) close(dfd);
+        return _unisa_sd_say(why, whylen, SAFEDEL_FAILED, p, "cannot read the directory: ", strerror(errno));
+    }
+    rewinddir(d); /* the dup shares FD's offset, which an earlier listing left at the end */
+    while (!rc && (x = readdir(d)) != 0) {
+        if (!strcmp(x->d_name, ".") || !strcmp(x->d_name, "..")) continue;
+        if (n == cp) {
+            cp = cp ? 2 * cp : 16;
+            if (!(g = (char **)realloc(v, cp * sizeof *v))) { rc = -1; break; }
+            v = g;
+        }
+        l = strlen(x->d_name) + 1;
+        if (!(v[n] = (char *)malloc(l))) { rc = -1; break; }
+        memcpy(v[n++], x->d_name, l);
+    }
+    closedir(d);
+    if (rc) { _unisa_sd_free(v, n); return _unisa_sd_say(why, whylen, SAFEDEL_FAILED, p, "out of memory", ""); }
+    for (i = 0; i < n && !rc && (purge || *cnt <= cap); i++) {
+        if (!strcmp(v[i], ".git")) { rc = _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, p, "contains a .git entry", ""); break; }
+        if (_unisa_sd_join(c, p, v[i])) { rc = _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, p, "an entry's path is too long", ""); break; }
+        if (fstatat(fd, v[i], &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (purge && errno == ENOENT) continue;
+            rc = _unisa_sd_say(why, whylen, SAFEDEL_FAILED, c, "cannot lstat: ", strerror(errno));
+            break;
+        }
+        if (st.st_dev != dev) { rc = _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, c, "is another file system (a mount point)", ""); break; }
+        if (!purge && ++*cnt > cap) break;
+        if (S_ISDIR(st.st_mode)) {
+            int cfd = openat(fd, v[i], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (cfd < 0 || fstat(cfd, &ds) != 0 || ds.st_dev != st.st_dev || ds.st_ino != st.st_ino) {
+                if (cfd >= 0) close(cfd);
+                rc = _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, c, "changed while it was being checked", "");
+                break;
+            }
+            rc = _unisa_sd_fdwalk(cfd, c, dev, depth + 1, purge, cnt, cap, why, whylen);
+            close(cfd);
+            if (!rc && purge && unlinkat(fd, v[i], AT_REMOVEDIR) != 0 && errno != ENOENT)
+                rc = _unisa_sd_say(why, whylen, SAFEDEL_FAILED, c, "cannot rmdir: ", strerror(errno));
+        } else if (purge && unlinkat(fd, v[i], 0) != 0 && errno != ENOENT) {
+            rc = _unisa_sd_say(why, whylen, SAFEDEL_FAILED, c, "cannot unlink: ", strerror(errno));
+        }
+    }
+    _unisa_sd_free(v, n);
+    return rc;
+#endif
+}
+#endif
+#if !__UNISA_FTRIM_LIBC || __UN_unisa_safedel_under
+static int unisa_safedel_under(const char *root, const char *path, char *why, int whylen) {
+#ifdef _WIN32
+    (void)root;
+    return _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, path ? path : "(null)", "deletion is not supported on Windows", "");
+#else
+    struct unisa_safedel_env e; char rr[SAFEDEL_PATHLEN], home[SAFEDEL_PATHLEN], name[256]; const char *shown = path ? path : "(null)";
+    size_t n, i, b; int fd, rc; struct stat rs, st, cs; __u_word cnt = 1;
+    _unisa_sd_env(&e);
+    if (!_unisa_sd_canon(root) || !_unisa_sd_canon(path))
+        return _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, shown, "root and path must be absolute canonical paths", "");
+    n = strlen(root);
+    if (strncmp(path, root, n) || (n > 1 && path[n] != '/') || !path[n == 1 ? 1 : n + 1])
+        return _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, shown, "is not strictly below the root: ", root);
+    if (_unisa_sd_real(root, rr) != 0 || strcmp(rr, root))
+        return _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, shown, "the root is not canonical or does not exist: ", root);
+    if ((rc = _unisa_sd_policy(&e, root, root, 0, home, why, whylen)) != 0) return rc;
+    if ((rc = _unisa_sd_policy(&e, path, path, 0, home, why, whylen)) != 0) return rc;
+    if ((fd = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)) < 0)
+        return _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, shown, "the root does not exist or is not a directory: ", strerror(errno));
+    if (fstat(fd, &rs) != 0) { rc = errno; close(fd); return _unisa_sd_say(why, whylen, SAFEDEL_FAILED, shown, "cannot stat the root: ", strerror(rc)); }
+    for (i = n == 1 ? 1 : n + 1;;) {
+        for (b = i; path[i] && path[i] != '/'; i++) {}
+        if (i - b > 255) { close(fd); return _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, shown, "a component is too long", ""); }
+        memcpy(name, path + b, i - b); name[i - b] = 0;
+        if (!path[i]) break;
+        {
+            int nfd = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC), er = errno;
+            /* O_DIRECTORY|O_NOFOLLOW on a link fails with ENOTDIR on Linux, ELOOP elsewhere: look at the entry */
+            int lnk = nfd < 0 && (er == ENOTDIR || er == ELOOP) && fstatat(fd, name, &cs, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(cs.st_mode);
+            close(fd);
+            if (nfd < 0) {
+                if (lnk || er == ELOOP) return _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, shown, "an ancestor below the root is a symbolic link", "");
+                if (er == ENOENT || er == ENOTDIR) return SAFEDEL_OK;
+                return _unisa_sd_say(why, whylen, SAFEDEL_FAILED, shown, "cannot open an ancestor: ", strerror(er));
+            }
+            fd = nfd;
+        }
+        if (fstat(fd, &cs) != 0) { rc = errno; close(fd); return _unisa_sd_say(why, whylen, SAFEDEL_FAILED, shown, "cannot stat an ancestor: ", strerror(rc)); }
+        if (cs.st_dev != rs.st_dev) { close(fd); return _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, shown, "an ancestor is another file system (a mount point)", ""); }
+        i++;
+    }
+    if (fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        rc = errno; close(fd);
+        if (rc == ENOENT || rc == ENOTDIR) return SAFEDEL_OK;
+        return _unisa_sd_say(why, whylen, SAFEDEL_FAILED, shown, "cannot lstat: ", strerror(rc));
+    }
+    if (st.st_dev != rs.st_dev) { close(fd); return _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, shown, "is a mount point", ""); }
+    if (S_ISLNK(st.st_mode)) {
+        close(fd);
+        return _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, shown, "is a symbolic link (cx_rmtree_under never removes a link given as the target)", "");
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        rc = unlinkat(fd, name, 0) != 0 && errno != ENOENT ? _unisa_sd_say(why, whylen, SAFEDEL_FAILED, shown, "cannot unlink: ", strerror(errno)) : SAFEDEL_OK;
+        close(fd);
+        return rc;
+    }
+    {
+        int dfd = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (dfd < 0 || fstat(dfd, &cs) != 0 || cs.st_dev != st.st_dev || cs.st_ino != st.st_ino) {
+            if (dfd >= 0) close(dfd);
+            close(fd);
+            return _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, shown, "changed while it was being checked", "");
+        }
+        rc = _unisa_sd_fdwalk(dfd, path, st.st_dev, 0, 0, &cnt, SAFEDEL_MAX_FILES, why, whylen);
+        if (!rc && cnt > SAFEDEL_MAX_FILES) {
+            char m[96]; snprintf(m, sizeof m, "more than %ld entries, the ceiling (pass an explicit force count)", (long)SAFEDEL_MAX_FILES);
+            rc = _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, shown, m, "");
+        }
+        if (!rc) rc = _unisa_sd_fdwalk(dfd, path, st.st_dev, 0, 1, &cnt, 0, why, whylen);
+        close(dfd);
+        if (!rc && unlinkat(fd, name, AT_REMOVEDIR) != 0 && errno != ENOENT)
+            rc = _unisa_sd_say(why, whylen, SAFEDEL_FAILED, shown, "cannot rmdir: ", strerror(errno));
+    }
+    close(fd);
     return rc;
 #endif
 }
