@@ -43,6 +43,11 @@
 - **Intel Xeon (AMX) stack overflow exit code**: Starting in `v0.5.132`, Windows binaries reserve a 64 KiB thread stack guarantee at entry so stack overflow reports `0xC00000FD`; on some Intel Xeon (AMX) CPUs (`win/x86_64` with `CPUID 0xD.0 EBX > 4096`), this has not yet been confirmed on native hardware, where stack overflow may still report `0xC0000005` (the process still terminates with no silent wrong value; narrow G1E waiver applies only when `CPUID 0xD.0 EBX > 4096` and entry `guarantee >= 65536`, expires `v0.5.133`, owner `agy0`; AMD `<= 4096` and ARM64 strictly require `20/20` `0xC00000FD`).
 - **Tape Windows native Rtl unwind verification**: Tape Windows binaries (`--via-tape` on `win/x86_64` and `win/arm64`) currently use shared structural `.pdata`/`.xdata` verification backed by negative controls rather than native `RtlLookupFunctionEntry`/`RtlCaptureStackBackTrace` frame-by-frame runtime probing (owner: `agy0`, scheduled for `v0.5.134` review).
 - **C1 W2a**: Thread-local storage lowering (C1 W2a) is deferred to `v0.5.133`.
+- **Host C Library ABI Defects (scheduled as `v0.5.134` P0 items 1-4)**: Triggered when calling host C library functions through function pointers or `dlsym` (`cx` built-in libc paths are not affected):
+  - `x86_64` nested call sites do not maintain 16-byte stack alignment (`rsp % 16 == 8`);
+  - `osx/x86_64` indirect calls returning `double` do not read from `xmm0`;
+  - `x86_64` variadic calls do not set `%al`;
+  - `osx/arm64` variadic arguments are passed in registers instead of on the stack.
 
 ## Freeze & Release Chain Record
 

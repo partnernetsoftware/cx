@@ -204,14 +204,113 @@ static int litlen(BitReader *r) {
     return bit < 0 ? -1 : 2 * v + bit - 256;
 }
 
+typedef struct {
+    unsigned short count[16];
+    unsigned short sym[288];
+} SbdHuff;
+
+static int sbd_build_huff(SbdHuff *h, const unsigned char *lens, int n, int allow_single) {
+    unsigned short offs[16];
+    int total = 0;
+    for (int i = 0; i < 16; i++) h->count[i] = 0;
+    for (int i = 0; i < n; i++) {
+        if (lens[i] > 15) return 0;
+        if (lens[i]) { h->count[lens[i]]++; total++; }
+    }
+    int left = 1;
+    for (int b = 1; b <= 15; b++) {
+        left <<= 1;
+        left -= h->count[b];
+        if (left < 0) return 0;
+    }
+    if (left > 0 && !(allow_single && total <= 1 && h->count[1] == total)) return 0;
+    offs[1] = 0;
+    for (int b = 1; b < 15; b++) offs[b + 1] = offs[b] + h->count[b];
+    for (int i = 0; i < n; i++) {
+        if (lens[i]) h->sym[offs[lens[i]]++] = (unsigned short)i;
+    }
+    return 1;
+}
+
+static int sbd_decode(BitReader *r, const SbdHuff *h) {
+    int c = 0, first = 0, idx = 0;
+    for (int b = 1; b <= 15; b++) {
+        int bit = take(r, 1);
+        if (bit < 0) return -1;
+        c |= bit;
+        int cnt = h->count[b];
+        if (c - cnt < first) return h->sym[idx + (c - first)];
+        idx += cnt;
+        first = (first + cnt) << 1;
+        c <<= 1;
+    }
+    return -1;
+}
+
+static int sbd_read_dyn(BitReader *r, SbdHuff *ll, SbdHuff *dl) {
+    static const unsigned char cl_order[19] = {
+        16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15
+    };
+    int hlit = take(r, 5);
+    int hdist = take(r, 5);
+    int hclen = take(r, 4);
+    if (hlit < 0 || hdist < 0 || hclen < 0) return 0;
+    hlit += 257; hdist += 1; hclen += 4;
+    if (hlit > 286 || hdist > 32) return 0;
+    unsigned char cl_lens[19];
+    for (int i = 0; i < 19; i++) cl_lens[i] = 0;
+    for (int i = 0; i < hclen; i++) {
+        int v = take(r, 3);
+        if (v < 0) return 0;
+        cl_lens[cl_order[i]] = (unsigned char)v;
+    }
+    if (!sbd_build_huff(ll, cl_lens, 19, 1)) return 0;
+    unsigned char lens[318];
+    int total = hlit + hdist, i = 0;
+    while (i < total) {
+        int sym = sbd_decode(r, ll);
+        if (sym < 0) return 0;
+        if (sym < 16) {
+            lens[i++] = (unsigned char)sym;
+        } else if (sym == 16) {
+            if (i == 0) return 0;
+            int rep = take(r, 2);
+            if (rep < 0) return 0;
+            rep += 3;
+            if (i + rep > total) return 0;
+            unsigned char prev = lens[i - 1];
+            while (rep--) lens[i++] = prev;
+        } else if (sym == 17) {
+            int rep = take(r, 3);
+            if (rep < 0) return 0;
+            rep += 3;
+            if (i + rep > total) return 0;
+            while (rep--) lens[i++] = 0;
+        } else if (sym == 18) {
+            int rep = take(r, 7);
+            if (rep < 0) return 0;
+            rep += 11;
+            if (i + rep > total) return 0;
+            while (rep--) lens[i++] = 0;
+        } else {
+            return 0;
+        }
+    }
+    if (!lens[256]) return 0;
+    if (!sbd_build_huff(ll, lens, hlit, 0)) return 0;
+    if (!sbd_build_huff(dl, lens + hlit, hdist, 1)) return 0;
+    return 1;
+}
+
 static int gzip_member(Image im, U64 off, U64 size) {
-    unsigned char h[10], trailer[8], window[32768];
+    static unsigned char window[32768];
+    static SbdHuff ll_huff, dl_huff;
+    unsigned char h[10], trailer[8];
     if (size < 20 || !at(im, off + size - 8, trailer, 8) ||
         !at(im, off, h, 10) || memcmp(h, "\037\213\010\000", 4)) return 0;
     BitReader r = {0};
     r.f = im.f;
     r.left = size - 18;
-    if (take(&r, 3) != 3) return 0;
     unsigned table[256], crc = 0xffffffffu;
     for (unsigned i = 0; i < 256; i++) {
         unsigned c = i;
@@ -220,30 +319,40 @@ static int gzip_member(Image im, U64 off, U64 size) {
     }
     U64 produced = 0, expected = little(trailer + 4, 4);
     for (;;) {
-        int sym = litlen(&r), len = 1, dist = 0;
-        if (sym < 0 || sym > 285) return 0;
-        if (sym == 256) break;
-        if (sym > 256) {
-            int index = sym - 257;
-            int shift = index < 8 || index == 28 ? 0 : index / 4 - 1;
-            int extra = take(&r, shift);
-            if (extra < 0) return 0;
-            len = index == 28 ? 258 : index < 8 ? index + 3 : 3 + ((4 + index % 4) << shift) + extra;
-            int d = code(&r, 5);
-            if (d < 0 || d > 29) return 0;
-            shift = d < 4 ? 0 : d / 2 - 1;
-            extra = take(&r, shift);
-            if (extra < 0) return 0;
-            dist = d < 4 ? d + 1 : 1 + ((2 + d % 2) << shift) + extra;
-            if ((U64)dist > produced) return 0;
+        int hdr = take(&r, 3);
+        if (hdr < 0) return 0;
+        int bfinal = hdr & 1;
+        int btype = hdr >> 1;
+        if (btype != 1 && btype != 2) return 0;
+        if (btype == 2 && !sbd_read_dyn(&r, &ll_huff, &dl_huff)) return 0;
+        for (;;) {
+            int sym = (btype == 1) ? litlen(&r) : sbd_decode(&r, &ll_huff);
+            int len = 1, dist = 0;
+            if (sym < 0 || sym > 285) return 0;
+            if (sym == 256) break;
+            if (sym > 256) {
+                int index = sym - 257;
+                int shift = index < 8 || index == 28 ? 0 : index / 4 - 1;
+                int extra = take(&r, shift);
+                if (extra < 0) return 0;
+                len = index == 28 ? 258 : index < 8 ? index + 3 : 3 + ((4 + index % 4) << shift) + extra;
+                int d = (btype == 1) ? code(&r, 5) : sbd_decode(&r, &dl_huff);
+                if (d < 0 || d > 29) return 0;
+                shift = d < 4 ? 0 : d / 2 - 1;
+                extra = take(&r, shift);
+                if (extra < 0) return 0;
+                dist = d < 4 ? d + 1 : 1 + ((2 + d % 2) << shift) + extra;
+                if ((U64)dist > produced) return 0;
+            }
+            if (produced + len > expected) return 0;
+            while (len--) {
+                unsigned char c = dist ? window[(produced - dist) & 32767] : (unsigned char)sym;
+                window[produced & 32767] = c;
+                produced++;
+                crc = table[(crc ^ c) & 255] ^ (crc >> 8);
+            }
         }
-        if (produced + len > expected) return 0;
-        while (len--) {
-            unsigned char c = dist ? window[(produced - dist) & 32767] : (unsigned char)sym;
-            window[produced & 32767] = c;
-            produced++;
-            crc = table[(crc ^ c) & 255] ^ (crc >> 8);
-        }
+        if (bfinal) break;
     }
     return !r.left && r.pos == r.len && !r.bits && produced == expected &&
            (crc ^ 0xffffffffu) == little(trailer, 4);
