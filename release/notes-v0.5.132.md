@@ -15,7 +15,7 @@
   - Workaround for previously released `v0.5.128` through `v0.5.131` on Apple Silicon: `codesign -s - ~/.cache/cx/cx-*`.
 - **Windows Per-Function PE Unwind Tables (`.pdata`/`.xdata`) & G1E Waiver Revocation (`1522b5cb`, `5efe2adb`, `fb4d127a`)**:
   - Emitted per-function `.pdata`/`.xdata` unwind metadata across all four Windows paths (`default` and `--via-tape` on `win/x86_64` and `win/arm64`), including ARM64 extended `.xdata` headers for >31 epilogs (`>65535` fail-closed), ARM64 default `.xdata` placed in `.pdata` tail so `.rdata`/`.bss` RVAs never shift, and `ms_abi` inline call fix preserving `rbp` via `rbx`.
-  - Revoked the temporary `v0.5.131` `allow_av` waiver in G1E stack-overflow probing: all four Windows groups (`win/x86_64` and `win/arm64` x `default` and `--via-tape`) pass `20/20` with `0xC00000FD` (`AV=0`).
+  - Reserved a 64 KiB thread stack guarantee (`SetThreadStackGuarantee(65536)`) at entry across all four Windows paths (`default` and `--via-tape` on `win/x86_64` and `win/arm64`) and narrowed G1E stack-overflow probing: AMD x86_64 (`CPUID 0xD.0 EBX <= 4096`) and Windows ARM64 strictly require `20/20` `0xC00000FD` (`AV=0`); only `win/x86_64` with `CPUID 0xD.0 EBX > 4096` and active entry `guarantee >= 65536` has a narrow `v0.5.132` waiver (expires `v0.5.133`, owner `agy0`) accepting paired `0xC0000005`.
   - Added native `RtlLookupFunctionEntry` + `RtlCaptureStackBackTrace` active-stack unwind verification on both Windows targets (`WIN_PE_UNWIND PASS neg_controls=9`).
 - **ARM64 User Struct Capacity, Windows UCRT Constants & C1 W1 TLS Hard Refusal (`ff33015f`, `a89dcf5e`, `a849a609`)**:
   - Expanded ARM64 user struct capacity (`A64_USER_STRUCTS`) from `124` to `512` across 5 record banks and added missing Windows UCRT constants (`ETIME`, `ENODATA`, `ENOTSUP`, `INT_MAX`, `INT32_MAX`), unblocking `cx-pkgs` `apps/px/px.cx` on ARM64.
@@ -33,13 +33,14 @@
 | Area | Issue | Fixed In |
 |---|---|---|
 | macOS 26 / Apple Silicon | Extracted `osx/arm64` Mach-O from `cx.com` killed with `SIGKILL` (`rc=137`) due to missing `LC_CODE_SIGNATURE` (workaround for `v0.5.128`–`v0.5.131`: `codesign -s - ~/.cache/cx/cx-*`) | `v0.5.132` (`0b24aabf`) |
-| Windows PE Unwind / G1E | Missing per-function `.pdata`/`.xdata` unwind metadata on Windows x64/ARM64; revoked `v0.5.131` `allow_av` waiver with all four groups passing `20/20` `0xC00000FD` and default active-stack probing verified via `RtlCaptureStackBackTrace` + `RtlLookupFunctionEntry` | `v0.5.132` (`1522b5cb`, `fb4d127a`) |
+| Windows PE Unwind / G1E | Missing per-function `.pdata`/`.xdata` unwind metadata on Windows x64/ARM64; added per-function unwind tables, 64 KiB entry `SetThreadStackGuarantee`, native `RtlCaptureStackBackTrace` + `RtlLookupFunctionEntry` active-stack probing, and strict `20/20` `0xC00000FD` on AMD (`<= 4096` XSAVE) and ARM64 (narrow `v0.5.132` AMX waiver for `win/x86_64` `CPUID 0xD.0 EBX > 4096` with entry `guarantee >= 65536`, expires `v0.5.133`) | `v0.5.132` (`1522b5cb`, `fb4d127a`) |
 | ARM64 Struct Capacity & Win UCRT | Merged translation units exceeding 124 structs rejected on ARM64; missing Windows UCRT `ETIME`/`ENODATA`/`ENOTSUP` constants | `v0.5.132` (`ff33015f`) |
 | Thread-Local Storage (C1 W1) | Unsupported `_Thread_local` / `__thread` specifiers not fail-closed | `v0.5.132` (`a89dcf5e`) |
 | Darwin `self-path` (D9) | `std/sys/fs.cx` Darwin relative `self-path` resolution defect | `v0.5.132` (`2a5cce56` -> `cx-pkgs` `d2069f39`) |
 
 ## Known Limitations
 
+- **Intel Xeon (AMX) stack overflow exit code**: Starting in `v0.5.132`, Windows binaries reserve a 64 KiB thread stack guarantee at entry so stack overflow reports `0xC00000FD`; on some Intel Xeon (AMX) CPUs (`win/x86_64` with `CPUID 0xD.0 EBX > 4096`), this has not yet been confirmed on native hardware, where stack overflow may still report `0xC0000005` (the process still terminates with no silent wrong value; narrow G1E waiver applies only when `CPUID 0xD.0 EBX > 4096` and entry `guarantee >= 65536`, expires `v0.5.133`, owner `agy0`; AMD `<= 4096` and ARM64 strictly require `20/20` `0xC00000FD`).
 - **Tape Windows native Rtl unwind verification**: Tape Windows binaries (`--via-tape` on `win/x86_64` and `win/arm64`) currently use shared structural `.pdata`/`.xdata` verification backed by negative controls rather than native `RtlLookupFunctionEntry`/`RtlCaptureStackBackTrace` frame-by-frame runtime probing (owner: `agy0`, scheduled for `v0.5.134` review).
 - **C1 W2a**: Thread-local storage lowering (C1 W2a) is deferred to `v0.5.133`.
 
