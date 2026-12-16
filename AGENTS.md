@@ -95,14 +95,14 @@ For every silent wrong value or crash, the same round also:
   Tape compilation cost measures G3 compiling cx with `--via-tape` divided by G3
   compiling cx without it (initial ceiling 10.5x, lower only). Record both separately
   from the five-program execution geomean; neither substitutes for the other.
-- Lowerer / Tape front-end dual Ir guard: any commit touching `src/cx_lower_*.cx` or
-  `src/cx_tape_front.cx` must first obtain a green `compile-ir.yml` (`valgrind-3.22.0`) run on a
-  `lane/*` branch and record `Lane-Ir: <run_id>` in the commit message before landing on
-  `vX.Y.Z` (mechanically verified for `lane/*` branch, `compile-ir.yml`, exact tree match, and
-  green `linux-x86_64 / Callgrind Ir` job + aggregate step by `tools/check-lowerer-ir-guard.cx`).
-  Before pushing such a commit, run the local relative Callgrind Ir screen
-  (`tools/check-lowerer-ir-guard.cx --check-local-rel`) comparing parent vs candidate
-  `tape/default` ratios across all 5 cases; any case regressing by `> 0.5%` is refused
+- Codegen / lowerer / Tape dual lane guard: any commit touching `src/cx_codegen_*.cx`,
+  `src/cx_lower_*.cx`, or `src/cx_tape_*.cx` must first obtain green `compile-ir.yml`
+  (`valgrind-3.22.0`) and `cx-ape-matrix.yml` runs on a `lane/*` branch and record both
+  `Lane-Ir: <run_id>` and `Lane-APE: <run_id>` in the commit message before landing on `vX.Y.Z`
+  (mechanically verified for `lane/*` branch, exact tree match, and green jobs by
+  `tools/check-lowerer-ir-guard.cx`). Before pushing such a commit, run the local relative
+  Callgrind Ir screen (`tools/check-lowerer-ir-guard.cx --check-local-rel`) comparing parent vs
+  candidate `tape/default` ratios across all 5 cases; any case regressing by `> 0.5%` is refused
   (absolute ceilings remain authoritative on CI `valgrind-3.22.0`).
 - Release: freeze commit on the version branch; Tape self-host and native 6-cell CI green on that exact commit
   (blocking cells as listed in the workflow); independent verifier sign-off; English notes with a
