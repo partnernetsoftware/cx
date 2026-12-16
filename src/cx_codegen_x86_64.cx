@@ -275,6 +275,7 @@ typedef struct {
     const char *atomic_void_end;
     int atomic_constant;
     uint64_t last_qual; /* Pointee qualifiers survive conversion to a pointer value. */
+    int stack_depth; /* current temporary push depth in bytes (mod 16 tracked for call alignment) */
 } X64ParseFlags;
 
 typedef struct {
@@ -531,9 +532,11 @@ static void patch32(Cg *g, int pos, int32_t v) {
 static void x64_push_rax(Cg *g) {
     eb(g, 0x50);
     g->last_push_rax_end = g->len;
+    g->flags.stack_depth += 8;
 }
 
 static void x64_pop_r(Cg *g, unsigned char pop_op) {
+    g->flags.stack_depth -= 8;
     if (pop_op == 0x58 && g->last_push_rax_end == g->len && g->len > 0 && g->code[g->len - 1] == 0x50) {
         g->len--;
         g->last_push_rax_end = -1;
@@ -551,6 +554,7 @@ static void x64_binop_rhs(Cg *g, int push) {
         g->code[push] = 0xb9;
         for (int i = 1; i < 5; i++) g->code[push + i] = g->code[push + i + 1];
         g->len--;
+        g->flags.stack_depth -= 8;
         g->last_push_rax_end = -1;
         g->last_cmp_end = 0;
         return;
@@ -4460,6 +4464,7 @@ static void x64_push_arg(Cg *g, int start) {
             g->len -= 3;
         }
         g->last_push_rax_end = -1;
+        g->flags.stack_depth += 8;
     } else x64_push_rax(g);
 }
 
@@ -4604,10 +4609,54 @@ static void x64_win_entry(Cg *g, int n) {
     patch32(g, call, g->len - call - 4);
 }
 
-/* CX indirect ABI: r10d carries the number of occupied argument slots. */
-static void x64_call_indirect(Cg *g, int slots) {
-    x64_op32(g, 0x01ba41u, (uint32_t)slots);
-    x64_op(g, 0x01d0ffu); /* call rax */
+static int x64_params_has_ellipsis(const char *p) {
+    if (!p) return 0;
+    if (*p == '(') p++;
+    int depth = 0;
+    while (*p) {
+        if (*p == '(') depth++;
+        else if (*p == ')') { if (!depth) break; depth--; }
+        else if (!depth && p[0] == '.' && p[1] == '.' && p[2] == '.') return 1;
+        p++;
+    }
+    return 0;
+}
+
+static int x64_sig_is_variadic(Cg *g, int sig) {
+    if (sig <= 0 || !g->structs[sig - 1].td_fn_params) return 0;
+    return x64_params_has_ellipsis(g->structs[sig - 1].td_fn_params);
+}
+
+/* Mirror a GPR argument (0=rdi,1=rsi,2=rdx,3=rcx,4=r8,5=r9) into xmm<n> for SysV host ABI. */
+static void x64_movq_xmm_arg(Cg *g, int xmm, int gpr_idx) {
+    static const unsigned char gpr_rm[6] = { 7, 6, 2, 1, 0, 1 };
+    static const unsigned char gpr_b[6]  = { 0, 0, 0, 0, 1, 1 };
+    eb(g, 0x66);
+    eb(g, (unsigned char)(0x48 | gpr_b[gpr_idx]));
+    eb(g, 0x0f); eb(g, 0x6e);
+    eb(g, (unsigned char)(0xc0 | ((xmm & 7) << 3) | gpr_rm[gpr_idx]));
+}
+
+/* CX indirect ABI: r10d carries slot count; SysV variadic ABI: %al carries XMM arg count. */
+static void x64_call_indirect(Cg *g, int slots, int n_xmm) {
+    x64_op32(g, 0x01ba41u, (uint32_t)slots); /* mov r10d, slots */
+    if (n_xmm < 0) {
+        X64_BYTES(g, "\xff\xd0");            /* call rax */
+        return;
+    }
+    X64_BYTES(g, "\x49\x89\xc3");            /* mov r11, rax */
+    emit_mov_rax_i32(g, n_xmm);              /* mov eax, n_xmm (%al = n_xmm) */
+    X64_BYTES(g, "\x41\xff\xd3");            /* call r11 */
+}
+
+static void x64_read_xmm0_return(Cg *g, uint32_t ty) {
+    int fk = x64_fp_kind(ty);
+    if (fk == 2) {
+        x64_op(g, 0x01c07e0f4866ULL); /* movq rax, xmm0 */
+    } else if (fk == 1) {
+        x64_op(g, 0x01c05a0ff3ULL);   /* cvtss2sd xmm0, xmm0 */
+        x64_op(g, 0x01c07e0f4866ULL); /* movq rax, xmm0 */
+    }
 }
 
 /* A nonzero CxTy function id names a resolved x64 call signature. */
@@ -4659,6 +4708,9 @@ static void x64_fn_assign(Cg *g, uint32_t dst, uint32_t src) {
 
 static void x64_indirect_field_call(Cg *g) {
     int sig = x64_fn_signature(g->last_ty);
+    if (!sig && cx_ty_ptr(g->last_ty) <= 1 && cx_ty_sid(g->last_ty) > 0 &&
+        g->structs[cx_ty_sid(g->last_ty) - 1].td_fn_params)
+        sig = cx_ty_sid(g->last_ty);
     if (sig && g->structs[sig - 1].ms_abi && !strcmp(g->structs[sig - 1].name, "FARPROC")) {
         cg_refuse(g, "ms_abi", "cast FARPROC to a concrete WINAPI prototype"); return;
     }
@@ -4667,18 +4719,24 @@ static void x64_indirect_field_call(Cg *g) {
     uint32_t result = sig ? g->structs[sig - 1].td_fn_result : cx_ty_make(7, 0, 0, 0, 0);
     x64_push_rax(g);
     int nargs = 0;
+    unsigned fp_args = 0;
     if (!eat_ch(g, ')')) {
         for (;;) {
             int start = g->len;
             uint32_t param = 0;
             if (fixed) {
-                uint64_t qual = 0;
-                const char *arg = g->p;
-                uint32_t parsed = x64_generic_param(g, &params, &qual);
-                g->p = arg;
-                if (parsed <= 1) { cg_refuse(g, "fnptr-call", "parameter type or count"); return; }
-                param = parsed - 1;
-                if (*params == ',') params++;
+                while (*params == ' ' || *params == '\t' || *params == '\n' || *params == '\r') params++;
+                if (params[0] == '.' && params[1] == '.' && params[2] == '.') {
+                    fixed = 0;
+                } else {
+                    uint64_t qual = 0;
+                    const char *arg = g->p;
+                    uint32_t parsed = x64_generic_param(g, &params, &qual);
+                    g->p = arg;
+                    if (parsed <= 1) { cg_refuse(g, "fnptr-call", "parameter type or count"); return; }
+                    param = parsed - 1;
+                    if (*params == ',') params++;
+                }
             }
             parse_expr(g);
             if (x64_fn_signature(param)) x64_fn_assign(g, param, g->last_ty);
@@ -4692,6 +4750,7 @@ static void x64_indirect_field_call(Cg *g) {
                 x64_op(g, 0x01c06e0f4866ULL); /* movq xmm0, rax */
                 x64_op(g, 0x01c02c0f48f2ULL); /* cvttsd2si */
             }
+            if (g->last_is_dbl && nargs < 24) fp_args |= 1u << nargs;
             x64_push_arg(g, start);
             nargs++;
             if (eat_ch(g, ',')) continue;
@@ -4705,6 +4764,10 @@ static void x64_indirect_field_call(Cg *g) {
         uint32_t parsed = x64_generic_param(g, &params, &qual);
         g->p = end;
         if (parsed != 1) { cg_refuse(g, "fnptr-call", "parameter count"); return; }
+    }
+    if (fixed) {
+        while (*params == ' ' || *params == '\t' || *params == '\n' || *params == '\r') params++;
+        if (params[0] == '.' && params[1] == '.' && params[2] == '.') fixed = 0;
     }
     int native = sig && g->structs[sig - 1].ms_abi;
     if (nargs > (native ? 12 : 6) || (fixed && *params != ')')) { cg_refuse(g, "fnptr-call", "argument count"); return; }
@@ -4725,12 +4788,13 @@ static void x64_indirect_field_call(Cg *g) {
         X64_BYTES(g, "\xff\xd0\x48\x89\xec\x5d\x48\x83\xc4");
         eb(g, (uint8_t)((nargs + 1) * 8));
     } else {
+        int n_xmm = 0;
         for (int i = nargs - 1; i >= 0; i--) {
             if (i == 0) x64_pop_r(g, 0x5f);
             else if (i == 1) x64_pop_r(g, 0x5e);
             else if (i == 2) x64_pop_r(g, 0x5a);
             else if (i == 3) x64_pop_r(g, 0x59);
-            else { eb(g, 0x41); eb(g, i == 4 ? 0x58 : 0x59); }
+            else { eb(g, 0x41); eb(g, i == 4 ? 0x58 : 0x59); g->flags.stack_depth -= 8; }
         }
         x64_pop_r(g, 0x58);
         if (native) {
@@ -4739,11 +4803,21 @@ static void x64_indirect_field_call(Cg *g) {
                          "\x4c\x89\x44\x24\x20\x4c\x89\x4c\x24\x28"
                          "\x49\x89\xc9\x49\x89\xd0\x48\x89\xf2\x48\x89\xf9"
                          "\xff\xd0\x48\x89\xdc\x5b");
-        } else x64_call_indirect(g, nargs);
+        } else {
+            for (int fi = 0; fi < nargs && fi < 6 && n_xmm < 8; fi++) {
+                if (fp_args & (1u << fi)) x64_movq_xmm_arg(g, n_xmm++, fi);
+            }
+            int pad = (g->flags.stack_depth & 15) ? 8 : 0;
+            if (pad) { X64_BYTES(g, "\x48\x83\xec\x08"); }
+            int al_arg = (n_xmm == 0 && (!sig || !x64_sig_is_variadic(g, sig))) ? -1 : n_xmm;
+            x64_call_indirect(g, nargs, al_arg);
+            if (pad) { X64_BYTES(g, "\x48\x83\xc4\x08"); }
+        }
     }
     x64_set_value(g, result);
     if (sig) {
         g->last_is_uns = cx_ty_uns(result);
+        x64_read_xmm0_return(g, result);
         x64_abi_return(g, result);
         x64_call_postfix(g, result);
     }
@@ -6470,7 +6544,11 @@ static void parse_primary(Cg *g, int call_only) {
                 int fgi = fli < 0 ? find_global_idx(g, fpname) : -1;
                 if (fli >= 0) {
                     emit_load_rbp(g, g->locals[fli].rbp_off);
-                    x64_set_value(g, g->locals[fli].access_ty);
+                    uint32_t fty = g->locals[fli].access_ty;
+                    if (!x64_fn_signature(fty) && g->locals[fli].struct_id >= 0 &&
+                        g->structs[g->locals[fli].struct_id].td_fn_params)
+                        fty = cx_ty_make(7, 0, 1, 0, g->locals[fli].struct_id + 1);
+                    x64_set_value(g, fty);
                     x64_indirect_field_call(g);
                     return;
                 } else if (fgi >= 0) {
@@ -6945,7 +7023,7 @@ named_call:
             int gi = li < 0 && proto_ty < 0 ? find_global_idx(g, name) : -1;
             uint32_t callee = li >= 0 ? g->locals[li].access_ty : gi >= 0 ? g->globals[gi].access_ty : 0;
             int sig = x64_fn_signature(callee);
-            if (sig && (g->structs[sig - 1].ms_abi || !g->structs[sig - 1].name[0])) {
+            if (sig && (g->structs[sig - 1].ms_abi || (!g->structs[sig - 1].name[0] && !x64_sig_is_variadic(g, sig)))) {
                 x64_named_address(g, li, gi, 0);
                 if (g->err) return;
                 emit_load_rax(g, 0);
@@ -7102,6 +7180,7 @@ named_call:
             }
             int nargs = 0;
             unsigned wide_args = 0;
+            unsigned fp_args = 0;
             int out_slots[24];
             int nout = 0;
             if (proto_ty >= 0) {
@@ -7165,6 +7244,7 @@ named_call:
                         x64_op32(g, 0x018d8d48u, (uint32_t)off);
                         x64_copy_object(g, size);
                     }
+                    if (g->last_is_dbl && nargs < 24) fp_args |= 1u << nargs;
                     x64_push_arg(g, start);
                     nargs++;
                     if (eat_ch(g, ',')) continue;
@@ -7199,6 +7279,7 @@ named_call:
              * Pop arg[nargs-1]..arg[6] into r10? Better: emit mov to reg for 0..5 from [rsp+(nargs-1-i)*8],
              * and reverse the remaining (nargs-6) args onto stack! */
             int stack_args = nargs > 6 ? (nargs - 6) : 0;
+            int call_pad = 0;
             if (stack_args == 0) {
                 int i;
                 for (i = nargs - 1; i >= 0; i--) {
@@ -7206,11 +7287,12 @@ named_call:
                     else if (i == 1) x64_pop_r(g, 0x5e);
                     else if (i == 2) x64_pop_r(g, 0x5a);
                     else if (i == 3) x64_pop_r(g, 0x59);
-                    else if (i == 4) { x64_op(g, 0x015841u); }
-                    else if (i == 5) { x64_op(g, 0x015941u); }
+                    else if (i == 4) { x64_op(g, 0x015841u); g->flags.stack_depth -= 8; }
+                    else if (i == 5) { x64_op(g, 0x015941u); g->flags.stack_depth -= 8; }
                 }
             } else {
-                /* Load regs 0..5 from [rsp + (nargs-1-i)*8], then push arg[nargs-1]..arg[6] in reverse so arg[6] is at [rsp] */
+                /* Load regs 0..5 from [rsp + (nargs-1-i)*8], pad 8B if needed so
+                 * rsp % 16 == 0 at call, then push arg[nargs-1]..arg[6] in reverse. */
                 int i;
                 for (i = 0; i < 6; i++) {
                     int disp = (nargs - 1 - i) * 8;
@@ -7222,10 +7304,12 @@ named_call:
                     else if (i == 4) { x64_op(g, 0x0124848b4cULL); e32(g, (uint32_t)disp); }
                     else if (i == 5) { x64_op(g, 0x01248c8b4cULL); e32(g, (uint32_t)disp); }
                 }
+                call_pad = ((g->flags.stack_depth + stack_args * 8) & 15) ? 8 : 0;
+                if (call_pad) { X64_BYTES(g, "\x48\x83\xec\x08"); }
                 /* Push arg[nargs-1] down to arg[6] onto stack (each push shifts old slots by +8) */
                 for (i = nargs - 1; i >= 6; i--) {
                     int pushed_so_far = (nargs - 1) - i;
-                    int disp = (pushed_so_far * 2) * 8;
+                    int disp = call_pad + (pushed_so_far * 2) * 8;
                     /* mov rax, [rsp + disp32]; push rax */
                     x64_op(g, 0x0124848b48ULL); e32(g, (uint32_t)disp);
                     eb(g, 0x50);
@@ -7992,13 +8076,21 @@ named_call:
             if (strcmp(name, "fprintf") == 0 && nargs >= 2) {
                 strcpy(name, "__cx_fprintf");
             }
-            /* call local fnptr or direct rel32 */
+            /* call local fnptr or direct rel32 with 16-byte stack alignment */
             int indirect = li >= 0 || gi >= 0;
+            if (stack_args == 0 && (g->flags.stack_depth & 15)) {
+                call_pad = 8;
+                X64_BYTES(g, "\x48\x83\xec\x08"); /* sub rsp, 8 */
+            }
             if (indirect) {
+                int n_xmm = 0;
+                for (int fi = 0; fi < nargs && fi < 6 && n_xmm < 8; fi++) {
+                    if (fp_args & (1u << fi)) x64_movq_xmm_arg(g, n_xmm++, fi);
+                }
                 x64_named_address(g, li, gi, 0);
                 if (g->err) return;
                 emit_load_rax(g, 0);
-                x64_call_indirect(g, nargs);
+                x64_call_indirect(g, nargs, n_xmm);
             } else {
                 eb(g, 0xe8);
                 if (g->nfixups < MAX_FIXUPS) {
@@ -8016,10 +8108,13 @@ named_call:
                 e32(g, 0);
             }
             if (stack_args > 0) {
-                /* Clean up both the pushed copy (stack_args) and original eval slots (nargs) */
-                int clean = (stack_args + nargs) * 8;
+                /* Clean up pushed copy (stack_args), alignment pad, and original eval slots (nargs) */
+                int clean = (stack_args + nargs) * 8 + call_pad;
                 if (clean >= -128 && clean <= 127) { x64_op(g, 0x01c48348u); eb(g, (unsigned char)clean); }
                 else { x64_op32(g, 0x01c48148u, (uint32_t)clean); } /* add rsp, clean */
+                g->flags.stack_depth -= nargs * 8;
+            } else if (call_pad) {
+                X64_BYTES(g, "\x48\x83\xc4\x08"); /* add rsp, 8 */
             }
             uint32_t ret_ty = indirect ? x64_callback_result(g, li, gi) :
                 proto_ty >= 0 ? (uint32_t)proto_ty : 0;
@@ -8050,6 +8145,7 @@ named_call:
                 if (i < g->nf64_sigs) g->flags.last_qual = g->f64_sigs[i].ret_qual;
             }
             g->last_is_dbl = ret_f64;
+            if (indirect) x64_read_xmm0_return(g, ret_ty);
             if (external) x64_abi_return(g, ret_ty);
             if (!call_only) x64_call_postfix(g, ret_ty);
             return;
@@ -8245,7 +8341,7 @@ named_call:
                     }
                     if (eat_ch(g, '(')) {
                         if (!eat_ch(g, ')')) { g->err = 1; return; }
-                        x64_call_indirect(g, 0);
+                        x64_call_indirect(g, 0, 0);
                     }
                 }
                 return;
@@ -8803,6 +8899,8 @@ named_call:
         g->last_is_uns = (g->locals[lidx].is_uns || g->locals[lidx].is_u32 == 1) ? 1 : 0;
         if (g->last_is_dbl || x64_promote_int(g->locals[lidx].access_ty))
             g->last_ty = g->locals[lidx].access_ty;
+        if (!x64_fn_signature(g->last_ty) && g->locals[lidx].struct_id >= 0 && g->structs[g->locals[lidx].struct_id].td_fn_params)
+            g->last_ty = cx_ty_make(7, 0, 1, 0, g->locals[lidx].struct_id + 1);
         if (g->locals[lidx].static_doff) {
             if (g->locals[lidx].is_u32 == 1 && g->locals[lidx].ptr_kind == X64_PTR_NONE) { x64_op(g, 0x01c089u); }
             else if (g->locals[lidx].is_u32 == 2 && g->locals[lidx].ptr_kind == X64_PTR_NONE) { x64_op(g, 0x01c06348u); }
@@ -11666,7 +11764,7 @@ static void x64_parse_local_fnptr(Cg *g, int is_static, int decl_sz, int decl_un
     if (!x64_skip_delimited(g, '(', ')')) { cg_refuse(g, "fnptr-decl", "parameter list"); return; }
     uint32_t ptr_ty = cx_ty_make(7, 0, 1, 0, 0);
     if (native && !result) result = x64_scalar_ty(decl_sz, decl_uns, decl_flt, 0);
-    if (result || native) ptr_ty = x64_fn_type(g, params, result, native);
+    if (result || native || x64_params_has_ellipsis(params)) ptr_ty = x64_fn_type(g, params, result, native);
     if (g->err) return;
     if (fpn > MAX_RODATA / 8) { cg_refuse(g, "fnptr-decl", "array-extent"); return; }
     int fpoff = add_local_slots(g, fpname, is_static ? 1 : (int)fpn);
@@ -13087,7 +13185,16 @@ static void parse_stmt(Cg *g) {
             if (!g->err && !ret_ld && !x64_fp_kind(rty) && !x64_bool_type(rty) && x64_ld_value(g))
                 cg_refuse(g, "long-double-context", "expression consumer");
             if (g->err) return;
-            if (!ret_ld) x64_convert_float_store(g, rty);
+            if (!ret_ld) {
+                x64_convert_float_store(g, rty);
+                int fk = x64_fp_kind(rty);
+                if (fk == 2) {
+                    x64_op(g, 0x01c06e0f4866ULL); /* movq xmm0, rax */
+                } else if (fk == 1) {
+                    x64_op(g, 0x01c06e0f4866ULL); /* movq xmm0, rax */
+                    x64_op(g, 0x01c05a0ff2ULL);   /* cvtsd2ss xmm0, xmm0 */
+                }
+            }
             if (g->nfuncs > 0) {
                 if (!cx_ty_ptr(rty) && cx_ty_base(rty) == 1) {
                     if (cx_ty_uns(rty)) { emit_movzx_eax_al(g); } /* movzx rax, al */
@@ -15168,9 +15275,9 @@ static void parse_func(Cg *g) {
             strncpy(g->globals[gi].name, name, 63); g->globals[gi].name[63] = 0;
             g->globals[gi].data_off = fpoff;
             g->globals[gi].elem_size = is_fparr ? 8 : 0;
-            if (native)
+            if (native || x64_params_has_ellipsis(fp_params))
                 g->globals[gi].access_ty = x64_fn_type(g, fp_params,
-                    x64_scalar_ty(gbt == 3 ? 0 : g_elem_sz, g_is_uns, g_is_flt, gptr), 1);
+                    x64_scalar_ty(gbt == 3 ? 0 : g_elem_sz, g_is_uns, g_is_flt, gptr), native);
             else g->globals[gi].access_ty = cx_ty_make(7, 0, 1, 0, 0);
             g->globals[gi].byte_size = fpbytes;
             g->globals[gi].dim2 = 0;
@@ -15694,6 +15801,7 @@ static void parse_func(Cg *g) {
     }
 
     g->nlocals = 0;
+    g->flags.stack_depth = 0;
     g->nlabels = 0;
     g->ngotos = 0;
     g->nvla = 0;
@@ -15869,7 +15977,7 @@ static void parse_func(Cg *g) {
                 g->locals[g->nlocals - 1].vla_inner = inner;
                 if (p_fnptr || fn_alias || fnptr_alias || (psid >= 0 && g->structs[psid].td_fn_array))
                     g->locals[g->nlocals - 1].access_ty = cx_ty_make(7, 0, p_fnptr ? 1 : p_ptr, 0,
-                        fnptr_alias && g->structs[psid].ms_abi ? psid + 1 : 0);
+                        fnptr_alias ? psid + 1 : 0);
                 else if (array_rank) {
                     uint32_t ty = x64_typedef_element(&g->structs[psid]);
                     for (int i = 0; i < p_ptr; i++) ty = cx_ty_addr(ty);
