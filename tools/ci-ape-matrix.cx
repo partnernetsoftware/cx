@@ -620,11 +620,157 @@ static int tag_matches(const char *tag, const char *source, const char *oid) {
     snprintf(ref,sizeof ref,"refs/tags/%s^{commit}",tag);
     snprintf(api,sizeof api,"repos/partnernetsoftware/cx/git/ref/tags/%s",tag);
     char *local[]={"git","rev-parse",ref,0};
-    char *remote[]={"gh","api",api,"--jq",".object.sha",0};
+    char *remote[]={"gh","api",api,"--jq","select(.object.type==\"tag\") | .object.sha",0};
     if (run_capture(local,got,sizeof got) || strlen(got)!=41 || memcmp(got,source,40)) return 0;
-    snprintf(ref,sizeof ref,"refs/tags/%s",tag);
+    snprintf(ref,sizeof ref,"refs/tags/%s^{tag}",tag);
     return !run_capture(local,got,sizeof got) && strlen(got)==41 && !memcmp(got,oid,40) &&
            !run_capture(remote,got,sizeof got) && strlen(got)==41 && !memcmp(got,oid,40);
+}
+
+static int tag_preflight_check(const char *repo_dir, const char *tag, const char *source, char oid_out[41]) {
+    char ref_tag[128], got[256];
+    oid_out[0] = 0;
+    if (!valid_tag(tag) || !source || strlen(source) != 40) return 1;
+    snprintf(ref_tag, sizeof ref_tag, "refs/tags/%s", tag);
+    char *fer[] = {"git", "-C", (char *)repo_dir, "for-each-ref",
+                   "--format=%(objecttype) %(objectname) %(*objectname)", ref_tag, 0};
+    if (run_capture(fer, got, sizeof got) != 0) return 1; /* query failure: hard refuse */
+    if (got[0] == 0) return 0; /* explicitly absent: deferred to publish last moment */
+    /* Must be exact single line: "tag <40-hex-oid> <40-hex-commit>\n" */
+    if (strlen(got) != 86 || memcmp(got, "tag ", 4) != 0 || got[44] != ' ' || got[85] != '\n') return 1;
+    if (memcmp(got + 45, source, 40) != 0) return 1;
+    memcpy(oid_out, got + 4, 40);
+    oid_out[40] = 0;
+    return 0;
+}
+
+static int is_exact_remote_tag_line(const char *out, size_t len, const char *ref_tag) {
+    size_t rlen = strlen(ref_tag);
+    if (!out || len != 40 + 1 + rlen + 1) return 0;
+    for (int i = 0; i < 40; i++) {
+        char c = out[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 0;
+    }
+    return out[40] == '\t' && memcmp(out + 41, ref_tag, rlen) == 0 && out[len - 1] == '\n';
+}
+
+/* Returns: 0 = exists on remote (writes 40-hex first_oid), 2 = explicitly absent (only case allowed to POST), -1 = query error/malformed */
+static int remote_tag_lookup(const char *repo_dir, const char *remote, const char *tag, char first_oid[41]) {
+    char ref_tag[128];
+    first_oid[0] = 0;
+    if (!valid_tag(tag)) return -1;
+    snprintf(ref_tag, sizeof ref_tag, "refs/tags/%s", tag);
+    char *av[] = {"git", "-C", (char *)repo_dir, "ls-remote", "--exit-code", "--refs", (char *)remote, ref_tag, 0};
+    char *out = 0; size_t len = 0;
+    int rc = cx_runv_timeout(av, 30, &out, &len);
+    int res = -1;
+    if (rc == 2 && len == 0) res = 2;
+    else if (rc == 0 && is_exact_remote_tag_line(out, len, ref_tag)) {
+        memcpy(first_oid, out, 40);
+        first_oid[40] = 0;
+        res = 0;
+    }
+    if (out) free(out);
+    return res;
+}
+
+static int remote_oid_matches(const char *first_oid, const char *readback_oid) {
+    return first_oid && readback_oid && strlen(first_oid) == 40 && strlen(readback_oid) == 40 &&
+           strcmp(first_oid, readback_oid) == 0;
+}
+
+static int ensure_release_tag(const char *tag, const char *commit, char oid_out[41]) {
+    const char *env_oid = getenv("RELEASE_TAG_OID");
+    if (env_oid && env_oid[0]) {
+        if (strlen(env_oid) != 40 || !tag_matches(tag, commit, env_oid)) return 1;
+        memcpy(oid_out, env_oid, 41);
+        return 0;
+    }
+    char first_oid[41];
+    int rstate = remote_tag_lookup(".", "origin", tag, first_oid);
+    if (rstate < 0) return 1; /* remote query failed: hard refuse, zero POST */
+    char api[192], got[128], msg[128], refspec[192], arg_tag[128], arg_msg[160], arg_obj[128], arg_ref[160], arg_sha[128];
+    if (rstate == 0) {
+        /* Tag already exists on remote: MUST be annotated ("tag <40-hex>\n") matching first_oid and peeling to commit */
+        snprintf(api, sizeof api, "repos/partnernetsoftware/cx/git/ref/tags/%s", tag);
+        char *check_any[] = {"gh", "api", api, "--jq", ".object.type + \" \" + .object.sha", 0};
+        if (run_capture(check_any, got, sizeof got) != 0 ||
+            strlen(got) != 45 || memcmp(got, "tag ", 4) != 0 || got[44] != '\n') return 1;
+        memcpy(oid_out, got + 4, 40); oid_out[40] = 0;
+        if (!remote_oid_matches(first_oid, oid_out)) return 1;
+        snprintf(refspec, sizeof refspec, "refs/tags/%s:refs/tags/%s", tag, tag);
+        char *ft[] = {"git", "fetch", "origin", refspec, 0};
+        return run_direct(ft) != 0 || !tag_matches(tag, commit, oid_out);
+    }
+    /* rstate == 2: explicitly absent -> create annotated tag at the last moment */
+    snprintf(msg, sizeof msg, "Release %s", tag);
+    snprintf(arg_tag, sizeof arg_tag, "tag=%s", tag);
+    snprintf(arg_msg, sizeof arg_msg, "message=%s", msg);
+    snprintf(arg_obj, sizeof arg_obj, "object=%s", commit);
+    char *mktag[] = {"gh", "api", "-X", "POST", "repos/partnernetsoftware/cx/git/tags",
+                     "-f", arg_tag, "-f", arg_msg, "-f", arg_obj, "-f", "type=commit", "--jq", ".sha", 0};
+    if (run_capture(mktag, got, sizeof got) != 0 || strlen(got) != 41) return 1;
+    memcpy(oid_out, got, 40); oid_out[40] = 0;
+    snprintf(arg_ref, sizeof arg_ref, "ref=refs/tags/%s", tag);
+    snprintf(arg_sha, sizeof arg_sha, "sha=%s", oid_out);
+    char *mkref[] = {"gh", "api", "-X", "POST", "repos/partnernetsoftware/cx/git/refs",
+                     "-f", arg_ref, "-f", arg_sha, 0};
+    if (run_direct(mkref) != 0) return 1;
+    snprintf(refspec, sizeof refspec, "refs/tags/%s:refs/tags/%s", tag, tag);
+    char *ft[] = {"git", "fetch", "origin", refspec, 0};
+    return run_direct(ft) != 0 || !tag_matches(tag, commit, oid_out);
+}
+
+static int release_tag_controls(void) {
+    char dir[4096], c1[64], c2[64], oid[41];
+    if (gate_tmp(dir, sizeof dir, "cx-tag-ctrl")) return 1;
+    char *gi[] = {"git", "-C", dir, "init", "-q", 0};
+    char *gc1[] = {"git", "-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "c1", 0};
+    char *gc2[] = {"git", "-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "c2", 0};
+    char *gp[] = {"git", "-C", dir, "rev-parse", "HEAD", 0};
+    int ok = 1;
+    if (run_direct(gi) || run_direct(gc1) || run_capture(gp, c1, sizeof c1) || strlen(c1) != 41) ok = 0;
+    else {
+        c1[40] = 0;
+        if (run_direct(gc2) || run_capture(gp, c2, sizeof c2) || strlen(c2) != 41) ok = 0;
+        else {
+            c2[40] = 0;
+            /* 1) No tag yet -> PASS (deferred to publish last moment), oid empty */
+            if (tag_preflight_check(dir, "v0.5.132", c2, oid) != 0 || oid[0] != 0) ok = 0;
+            /* 2) Remote lookup on empty repo -> explicitly absent (rc==2, POST allowed) */
+            char roid[41];
+            if (remote_tag_lookup(dir, dir, "v0.5.132", roid) != 2 || roid[0] != 0) ok = 0;
+            /* 3) Remote lookup failure (bad remote) -> -1 (hard refuse, ZERO POST!) */
+            if (remote_tag_lookup(dir, "/nonexistent-remote-cx-tag", "v0.5.132", roid) != -1) ok = 0;
+            /* 4) Annotated tag on c2 -> PASS, oid 40-hex; remote lookup -> exists (rc==0) with exact OID */
+            char *ta[] = {"git", "-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", "tag", "-a", "v0.5.132", "-m", "rel", c2, 0};
+            if (run_direct(ta) || tag_preflight_check(dir, "v0.5.132", c2, oid) != 0 || strlen(oid) != 40) ok = 0;
+            if (remote_tag_lookup(dir, dir, "v0.5.132", roid) != 0 || !remote_oid_matches(roid, oid)) ok = 0;
+            /* 4b) Different tag object OIDs (a*40 vs b*40) -> REFUSED */
+            const char *oa = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            const char *ob = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+            if (remote_oid_matches(oa, ob) || !remote_oid_matches(oa, oa)) ok = 0;
+            /* 5) Annotated tag on c2 checked against wrong source c1 -> REFUSED */
+            if (tag_preflight_check(dir, "v0.5.132", c1, oid) == 0) ok = 0;
+            /* 6) Lightweight tag on c2 -> REFUSED (same production function) */
+            char *tl[] = {"git", "-C", dir, "tag", "v0.5.133", c2, 0};
+            if (run_direct(tl) || tag_preflight_check(dir, "v0.5.133", c2, oid) == 0) ok = 0;
+            /* 7) Query failure (non-git dir) -> REFUSED */
+            if (tag_preflight_check("/nonexistent-repo-path-cx-tag", "v0.5.132", c2, oid) == 0) ok = 0;
+            /* 8) Malformed remote lines (50 'a's, wrong ref) -> REFUSED */
+            const char *mal_50a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
+            const char *mal_ref = "0123456789abcdef0123456789abcdef01234567\trefs/tags/v0.5.999\n";
+            const char *good_ln = "0123456789abcdef0123456789abcdef01234567\trefs/tags/v0.5.132\n";
+            if (is_exact_remote_tag_line(mal_50a, strlen(mal_50a), "refs/tags/v0.5.132")) ok = 0;
+            if (is_exact_remote_tag_line(mal_ref, strlen(mal_ref), "refs/tags/v0.5.132")) ok = 0;
+            if (!is_exact_remote_tag_line(good_ln, strlen(good_ln), "refs/tags/v0.5.132")) ok = 0;
+        }
+    }
+    char *rm[] = {"rm", "-rf", dir, 0};
+    run_direct(rm);
+    if (!ok) return 1;
+    puts("RELEASE_TAG_CONTROLS PASS absent=ok annotated=ok wrong_commit=refused lightweight=refused query_fail=refused remote_fail_zero_post=refused malformed_remote=refused");
+    return 0;
 }
 
 /* Render only the four frozen placeholders. A failed-job rerun can reuse
@@ -1210,7 +1356,13 @@ int main(int argc, char **argv) {
     if (!strcmp(sub,"bind-candidate")) return argc==6 ? bind_candidate(argv[2],argv[3],argv[4],argv[5]) : 2;
     if (!strcmp(sub,"bind-rc")) return argc==2 ? bind_rc() : 2;
     if (!strcmp(sub,"check-trust")) return argc==3 && strlen(argv[2])==64 ? trust_court(argv[2]) : 2;
-    if (!strcmp(sub,"check-release-actions")) return release_actions() || tape_freeze_controls();
+    if (!strcmp(sub,"check-release-tag")) {
+        char oid[41];
+        if (argc != 4 || tag_preflight_check(".", argv[2], argv[3], oid) != 0) return 1;
+        printf("oid=%s\n", oid);
+        return 0;
+    }
+    if (!strcmp(sub,"check-release-actions")) return release_actions() || tape_freeze_controls() || release_tag_controls();
     if (strcmp(sub, "check-wf-env") == 0) return cmd_check_wf_env();
     if (strcmp(sub, "main-merge-only") == 0) return main_merge_only();
     if (strcmp(sub, "read-std-pin") == 0) return read_std_pin();
@@ -1272,23 +1424,12 @@ int main(int argc, char **argv) {
         const char *tag = argv[2];
         char commit[65], e_ape[65], e_sums[65], e_prov[65];
         if (parse_verified_receipt(tag, commit, e_ape, e_sums, e_prov) != 0) return 1;
-        char tag_rev[128], ref[128];
-        if (snprintf(ref, sizeof ref, "refs/tags/%s", tag) >= (int)sizeof ref) return 1;
-        char *tr[]={"git","rev-list","-n","1",ref,0};
-        if (run_capture(tr, tag_rev, sizeof tag_rev) != 0) return 1;
-        size_t trn = strlen(tag_rev);
-        while (trn > 0 && (tag_rev[trn-1]=='\n' || tag_rev[trn-1]=='\r')) tag_rev[--trn] = 0;
-        if (strcmp(tag_rev, commit) != 0) {
-            fprintf(stderr, "PUBLISH REFUSE tag %s commit %s != frozen %s\n", tag, tag_rev, commit);
-            return 1;
-        }
-        char before[65];
+        char before[65], oid[41];
         strcpy(before,e_ape);
-        const char *oid=getenv("RELEASE_TAG_OID");
-        if (!oid || strlen(oid)!=40 || !tag_matches(tag,commit,oid) ||
-            signed_assets(e_ape,e_sums,e_prov) || publish_notes(tag,commit,before,e_ape,e_sums,e_prov) ||
+        if (signed_assets(e_ape,e_sums,e_prov) || publish_notes(tag,commit,before,e_ape,e_sums,e_prov) ||
+            ensure_release_tag(tag,commit,oid) ||
             ensure_draft(tag,commit,1) || draft_only(tag,commit,0)) {
-            fprintf(stderr,"PUBLISH REFUSE signed asset, court receipts or draft inventory invalid\n");
+            fprintf(stderr,"PUBLISH REFUSE signed asset, court receipts, release tag or draft inventory invalid\n");
             return 1;
         }
         char *replace[]={"gh","release","upload",(char *)tag,"cx.com","SHA256SUMS.txt","cx.com.prov.tsv","--clobber",0};
