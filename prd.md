@@ -124,13 +124,13 @@ release is named. Inventory counts do not imply a runtime pass. The
 
 ## 5. Status (auto-aligned with `VERSION`, `facts/`, and `release/notes-v*.md`)
 
-- Latest public: [v0.5.132](https://github.com/partnernetsoftware/cx/releases/tag/v0.5.132) (signed).
-  Active development branch: `v0.5.133` (`VERSION=0.5.133`, `bootstrap-pin=v0.5.132`).
+- Latest public: [v0.5.133](https://github.com/partnernetsoftware/cx/releases/tag/v0.5.133) (signed).
+  Active development branch: `v0.5.134` (`VERSION=0.5.134`, `bootstrap-pin=v0.5.132`).
 - Package: five native slices in `cx.com` (four Unix slices plus `win/x86_64`; `win/arm64` is built
   separately as a PE replay input, not shipped as a standalone release asset). Six compiler targets
   remain full self-host fixed-point (`g2 == g3`).
 - Track L (`plans/track-l-thin-slices.md`): M0 design approved; RFC 1951 BTYPE=2 dynamic Huffman
-  decode (`src/cx_inflate.cx`) and `ape-pack` dynamic Huffman + lazy matching land in `v0.5.133`
+  decode (`src/cx_inflate.cx`) and `ape-pack` dynamic Huffman + lazy matching landed in `v0.5.133`
   as ordinary improvements. No new byte-target or size-thin gates are added; existing
   `facts/size-baseline.tsv` keeps its current attribution/baseline role.
 - Performance gates (`v0.5.133+`): Valgrind Callgrind Ir geomean (`<= 1.0351`, monotonic ratchet
@@ -162,7 +162,16 @@ Product priority (owner): features and speed first; size follows from reuse and 
 | v0.5.127 | macOS and Windows lowering + block-cache sinks; Windows in-process `cx run` takes its image from the tape lowerer; D8 dynamic library / FFI gaps | `tape-tri-parity` on all six targets; bench `<= 1.3x`, self-compile `<= 1.6x` |
 | v0.5.128 | `tape2` performance phase 2; P3-S1 offline `lock`/`verify`/`vendor`; Tape heap safety (UAF/double-free) + `cx run --check` (`design-final` approved); Track L design (`plans/track-l-thin-slices.md`) + L0/L0b kickoff (slice assembly tightening + Tape AOT shared cache + intrinsics); `plans/asm-and-builtins.md` A1/A2/A3a/A4 | bench `<= 1.05x` (single case `<= 1.15x`), self-compile `<= 1.25x`; G2-d..G2-g |
 | v0.5.129-v0.5.132 | T3a/Tape stabilization, Darwin arm64 embedded ad-hoc `LC_CODE_SIGNATURE`, `m4pro` self-hosted verification, release-chain attempt/tag hardening, Valgrind Ir shadow gate | signed public releases through `v0.5.132` |
-| v0.5.133 | Active: CI concurrency cancel-in-progress + `lane/freeze-vN` rehearsal; `px-sign` `gh api`; Mac ARM switched to `m4pro` (`hosted` fallback); Valgrind Ir geomean (`<= 1.0351`) promoted to primary blocking gate + freeze 6-round combined wall-clock median (`<= 1.06`); Track L M0 (`plans/track-l-thin-slices.md`, no new size-thin gates) + `cx_inflate` BTYPE=2 + `ape-pack` dynamic Huffman | 6/6 native CI green; Ir geomean `<= 1.0351`; freeze 6-round wall-clock median `<= 1.06` |
+| v0.5.133 | Released: CI concurrency cancel-in-progress + `lane/freeze-vN` rehearsal; `px-sign` `gh api`; Mac ARM switched to `m4pro` (`hosted` fallback); Valgrind Ir geomean (`<= 1.0351`) promoted to primary blocking gate + freeze 6-round combined wall-clock median (`<= 1.06`); Track L M0 (`plans/track-l-thin-slices.md`, no new size-thin gates) + `cx_inflate` BTYPE=2 + `ape-pack` dynamic Huffman | 6/6 native CI green; Ir geomean `<= 1.0351`; freeze 6-round wall-clock median `<= 1.06` |
+| v0.5.134 | Active: hardening release (CI job/download timeouts, local `/Users/Shared/cx-ci-cache` for pinned downloads, `conformance.yml` `build/bootstrap-pin.tsv`, `prd.md` roadmap & status cleanup) | 6/6 native CI green; job-timeout static gate green |
+| v0.5.135 | Planned: x86_64 T3a (Tape promoted to default backend on x86_64) | D2 self-compile & bench gates green; 6/6 native CI green |
+| v0.5.136 | Planned: hardening + ARM64 Valgrind/Ir primary blocking gate | ARM64 Ir ratchet green; 6/6 native CI green |
+| v0.5.137 | Planned: Tape optimizer pass wave | Ir ratchet tightened; 6/6 native CI green |
+| v0.5.138 | Planned: wasm M1 (part 1) | wasm M1 stage-1 tests green; 6/6 native CI green |
+| v0.5.139 | Planned: ARM64 T3a (Tape default on ARM64) + TLS 1.2 | ARM64 T3a & TLS 1.2 native gates green |
+| v0.5.140 | Planned: wasm M1 (complete) | wasm M1 end-to-end acceptance green |
+| v0.5.141-v0.5.142 | Planned: post-M1 stabilization and Track L M1/M2 progression | 6/6 native CI green |
+| v0.5.143 | Planned: M3 review gate | M3 readiness review signed off |
 
 For the T3a performance decision, D2 supersedes the old plan's G2-b/c/d; the extra 1.10x compiler ratio, replay and image-size targets, and R7 are tracking metrics, not switch gates.
 
@@ -172,13 +181,13 @@ For the T3a performance decision, D2 supersedes the old plan's G2-b/c/d; the ext
 |---|---|---|
 | P1 | correctness on 6 targets + agy2 production | ongoing |
 | R | signed releases on the two-stage controller | since v0.5.120 (v0.5.121 to v0.5.124 first-round green) |
-| P5 | one IR on tape as the default backend; plan `company-dev-hub/docs/products/cx-tape-default-backend-plan.md` (merged in company-dev-hub PR #4; decisions D1-D9) | figures reported by the plan (sections 1-2), plan-reported figures only; the v0.5.122 gates track a subset and do not reproduce these ratios: v0.5.120 on lnx/x86_64, oracle 234/234 and conform 262/262 identical via `--via-tape`; bench geomean 1.89x slower, self-compile 4.5x slower, image 2.3x larger; tape self-host broken; recursion capped at 255 frames; only Linux lowered |
+| P5 | one IR on tape as the default backend; plan `company-dev-hub/docs/products/cx-tape-default-backend-plan.md` (merged in company-dev-hub PR #4; decisions D1-D9) | Tape self-host `t1==t2==t3` green on 6 targets; Valgrind Ir geomean (`<= 1.0351`) primary blocking gate since v0.5.133; x86_64 T3a scheduled for v0.5.135, ARM64 T3a for v0.5.139 |
 | S | codegen speed, measured by assembly and benchmarks; size follows | from v0.5.122 the speed work moves to the tape lowerers (`src/cx_lower_*.cx`, D1); the legacy code generator gets wrong-value and safety fixes only |
 | A | Tape block AOT cache: each tape module (user, std, pkgs) is lowered once into a machine-code data file and mapped into memory to run; position-independent `.text` with a per-block GOT so the file maps RX and processes share pages; copy fallback where file-backed execution is refused. Design `plans/p5-aot-block-cache.md` | Linux x64 in v0.5.126; Windows and macOS sinks in v0.5.127 |
 | E | ecosystem in cx-pkgs: `ports/` (.cx rewrites of established tools, clean-room from POSIX specs and manuals, never from GPL sources) and `apps/` (original applications); each port has compatibility notes, offline checks and the six-target native matrix, and joins the cx real-corpus gate once stable | jq and tar first (agy-pm plan), then gzip, sed, find, a static HTTP server app |
-| L | primary optimization direction: `cx.com` ships one compiler tape plus tight per-target bootstrap slices (loader, host lowerer, minimal runtime); the compiler's own blocks are AOT-lowered on first run into the shared Tape block cache, targeting ~50% APE binary size reduction with no regression in bench, self-compile ratio, or warm-start latency | promoted to primary optimization direction (design + L0/L0b start right after v0.5.127 freeze); builds on Tape AOT block cache (A) and Tape as default (T3a) |
+| L | primary optimization direction: `cx.com` ships one compiler tape plus tight per-target bootstrap slices (loader, host lowerer, minimal runtime); the compiler's own blocks are AOT-lowered on first run into the shared Tape block cache, with no regression in bench, self-compile ratio, or warm-start latency (no new size-thin gates) | design `plans/track-l-thin-slices.md` + `cx_inflate` BTYPE=2 + `ape-pack` dynamic Huffman landed in v0.5.133; builds on Tape AOT block cache (A) and Tape as default (T3a) |
 | W | Windows: PE shape convergence, in-process run, Win64 function pointers | PE shape done in v0.5.121; function pointers done in v0.5.123; in-process run (x64) done in v0.5.124; image from the tape lowerer in v0.5.126 |
-| N | network: DNS (N1) -> TLS (N2) -> HTTP/SMTP (N3) -> ports/curl (N4) -> replace curl call sites (N5) | N1 Linux done in v0.5.122; N2 (TLS) next |
+| N | network: DNS (N1) -> TLS (N2) -> HTTP/SMTP (N3) -> ports/curl (N4) -> replace curl call sites (N5) | DNS, TLS 1.3, and HTTP/HTTPS live in cx-pkgs with in-tree TLS peer (R1); TLS 1.2 scheduled for v0.5.139 |
 | P2 | command line: cc-compatible options with `-run` as default, subcommands `cx run/build/check/test/pkg` | done (`fmt` is not implemented; `pkg` is `fetch/check/update`, see `facts/cli-commands.tsv`); `-S` and `-c` stay refused until real assembler input and object output exist |
 | P3 | workspace `cx.toml` + `cx.lock`, single-file scripts resolve std and cached cx-pkgs | design next |
 | P4 | `spec/` clauses as checkable fact tables; std API spec (`api.tsv`) complete; conform cases map to clause ids | after P2; `tape-libc-surface` (v0.5.122) uses `api.tsv` |

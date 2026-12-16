@@ -1,6 +1,6 @@
 # C1 threads design
 
-Status: W1 language TLS refusal has landed. W2a is scheduled for the first v0.5.133 wave, with `a4f14a9e` as the initial draft baseline. The W2a implementation and native acceptance are pending.
+Status: W1 language TLS refusal has landed. W2a implementation and native acceptance remain pending for v0.5.134+.
 
 Sources: [merged product design, `ca1079da`](https://github.com/partnernetsoftware/company-dev-hub/blob/ca1079da9ca8aba269a19ef6b49dbf296c581607/docs/products/cx-concurrency-and-async.md); [cc's seven corrections and Q1–Q4 rulings](https://github.com/partnernetsoftware/company-dev-hub/pull/9#issuecomment-7726941587); [PR #12 follow-up on last error, run refusal, and TLS acceptance](https://github.com/partnernetsoftware/company-dev-hub/pull/12).
 
