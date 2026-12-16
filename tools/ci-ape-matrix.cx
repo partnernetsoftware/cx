@@ -620,11 +620,157 @@ static int tag_matches(const char *tag, const char *source, const char *oid) {
     snprintf(ref,sizeof ref,"refs/tags/%s^{commit}",tag);
     snprintf(api,sizeof api,"repos/partnernetsoftware/cx/git/ref/tags/%s",tag);
     char *local[]={"git","rev-parse",ref,0};
-    char *remote[]={"gh","api",api,"--jq",".object.sha",0};
+    char *remote[]={"gh","api",api,"--jq","select(.object.type==\"tag\") | .object.sha",0};
     if (run_capture(local,got,sizeof got) || strlen(got)!=41 || memcmp(got,source,40)) return 0;
-    snprintf(ref,sizeof ref,"refs/tags/%s",tag);
+    snprintf(ref,sizeof ref,"refs/tags/%s^{tag}",tag);
     return !run_capture(local,got,sizeof got) && strlen(got)==41 && !memcmp(got,oid,40) &&
            !run_capture(remote,got,sizeof got) && strlen(got)==41 && !memcmp(got,oid,40);
+}
+
+static int tag_preflight_check(const char *repo_dir, const char *tag, const char *source, char oid_out[41]) {
+    char ref_tag[128], got[256];
+    oid_out[0] = 0;
+    if (!valid_tag(tag) || !source || strlen(source) != 40) return 1;
+    snprintf(ref_tag, sizeof ref_tag, "refs/tags/%s", tag);
+    char *fer[] = {"git", "-C", (char *)repo_dir, "for-each-ref",
+                   "--format=%(objecttype) %(objectname) %(*objectname)", ref_tag, 0};
+    if (run_capture(fer, got, sizeof got) != 0) return 1; /* query failure: hard refuse */
+    if (got[0] == 0) return 0; /* explicitly absent: deferred to publish last moment */
+    /* Must be exact single line: "tag <40-hex-oid> <40-hex-commit>\n" */
+    if (strlen(got) != 86 || memcmp(got, "tag ", 4) != 0 || got[44] != ' ' || got[85] != '\n') return 1;
+    if (memcmp(got + 45, source, 40) != 0) return 1;
+    memcpy(oid_out, got + 4, 40);
+    oid_out[40] = 0;
+    return 0;
+}
+
+static int is_exact_remote_tag_line(const char *out, size_t len, const char *ref_tag) {
+    size_t rlen = strlen(ref_tag);
+    if (!out || len != 40 + 1 + rlen + 1) return 0;
+    for (int i = 0; i < 40; i++) {
+        char c = out[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 0;
+    }
+    return out[40] == '\t' && memcmp(out + 41, ref_tag, rlen) == 0 && out[len - 1] == '\n';
+}
+
+/* Returns: 0 = exists on remote (writes 40-hex first_oid), 2 = explicitly absent (only case allowed to POST), -1 = query error/malformed */
+static int remote_tag_lookup(const char *repo_dir, const char *remote, const char *tag, char first_oid[41]) {
+    char ref_tag[128];
+    first_oid[0] = 0;
+    if (!valid_tag(tag)) return -1;
+    snprintf(ref_tag, sizeof ref_tag, "refs/tags/%s", tag);
+    char *av[] = {"git", "-C", (char *)repo_dir, "ls-remote", "--exit-code", "--refs", (char *)remote, ref_tag, 0};
+    char *out = 0; size_t len = 0;
+    int rc = cx_runv_timeout(av, 30, &out, &len);
+    int res = -1;
+    if (rc == 2 && len == 0) res = 2;
+    else if (rc == 0 && is_exact_remote_tag_line(out, len, ref_tag)) {
+        memcpy(first_oid, out, 40);
+        first_oid[40] = 0;
+        res = 0;
+    }
+    if (out) free(out);
+    return res;
+}
+
+static int remote_oid_matches(const char *first_oid, const char *readback_oid) {
+    return first_oid && readback_oid && strlen(first_oid) == 40 && strlen(readback_oid) == 40 &&
+           strcmp(first_oid, readback_oid) == 0;
+}
+
+static int ensure_release_tag(const char *tag, const char *commit, char oid_out[41]) {
+    const char *env_oid = getenv("RELEASE_TAG_OID");
+    if (env_oid && env_oid[0]) {
+        if (strlen(env_oid) != 40 || !tag_matches(tag, commit, env_oid)) return 1;
+        memcpy(oid_out, env_oid, 41);
+        return 0;
+    }
+    char first_oid[41];
+    int rstate = remote_tag_lookup(".", "origin", tag, first_oid);
+    if (rstate < 0) return 1; /* remote query failed: hard refuse, zero POST */
+    char api[192], got[128], msg[128], refspec[192], arg_tag[128], arg_msg[160], arg_obj[128], arg_ref[160], arg_sha[128];
+    if (rstate == 0) {
+        /* Tag already exists on remote: MUST be annotated ("tag <40-hex>\n") matching first_oid and peeling to commit */
+        snprintf(api, sizeof api, "repos/partnernetsoftware/cx/git/ref/tags/%s", tag);
+        char *check_any[] = {"gh", "api", api, "--jq", ".object.type + \" \" + .object.sha", 0};
+        if (run_capture(check_any, got, sizeof got) != 0 ||
+            strlen(got) != 45 || memcmp(got, "tag ", 4) != 0 || got[44] != '\n') return 1;
+        memcpy(oid_out, got + 4, 40); oid_out[40] = 0;
+        if (!remote_oid_matches(first_oid, oid_out)) return 1;
+        snprintf(refspec, sizeof refspec, "refs/tags/%s:refs/tags/%s", tag, tag);
+        char *ft[] = {"git", "fetch", "origin", refspec, 0};
+        return run_direct(ft) != 0 || !tag_matches(tag, commit, oid_out);
+    }
+    /* rstate == 2: explicitly absent -> create annotated tag at the last moment */
+    snprintf(msg, sizeof msg, "Release %s", tag);
+    snprintf(arg_tag, sizeof arg_tag, "tag=%s", tag);
+    snprintf(arg_msg, sizeof arg_msg, "message=%s", msg);
+    snprintf(arg_obj, sizeof arg_obj, "object=%s", commit);
+    char *mktag[] = {"gh", "api", "-X", "POST", "repos/partnernetsoftware/cx/git/tags",
+                     "-f", arg_tag, "-f", arg_msg, "-f", arg_obj, "-f", "type=commit", "--jq", ".sha", 0};
+    if (run_capture(mktag, got, sizeof got) != 0 || strlen(got) != 41) return 1;
+    memcpy(oid_out, got, 40); oid_out[40] = 0;
+    snprintf(arg_ref, sizeof arg_ref, "ref=refs/tags/%s", tag);
+    snprintf(arg_sha, sizeof arg_sha, "sha=%s", oid_out);
+    char *mkref[] = {"gh", "api", "-X", "POST", "repos/partnernetsoftware/cx/git/refs",
+                     "-f", arg_ref, "-f", arg_sha, 0};
+    if (run_direct(mkref) != 0) return 1;
+    snprintf(refspec, sizeof refspec, "refs/tags/%s:refs/tags/%s", tag, tag);
+    char *ft[] = {"git", "fetch", "origin", refspec, 0};
+    return run_direct(ft) != 0 || !tag_matches(tag, commit, oid_out);
+}
+
+static int release_tag_controls(void) {
+    char dir[4096], c1[64], c2[64], oid[41];
+    if (gate_tmp(dir, sizeof dir, "cx-tag-ctrl")) return 1;
+    char *gi[] = {"git", "-C", dir, "init", "-q", 0};
+    char *gc1[] = {"git", "-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "c1", 0};
+    char *gc2[] = {"git", "-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "c2", 0};
+    char *gp[] = {"git", "-C", dir, "rev-parse", "HEAD", 0};
+    int ok = 1;
+    if (run_direct(gi) || run_direct(gc1) || run_capture(gp, c1, sizeof c1) || strlen(c1) != 41) ok = 0;
+    else {
+        c1[40] = 0;
+        if (run_direct(gc2) || run_capture(gp, c2, sizeof c2) || strlen(c2) != 41) ok = 0;
+        else {
+            c2[40] = 0;
+            /* 1) No tag yet -> PASS (deferred to publish last moment), oid empty */
+            if (tag_preflight_check(dir, "v0.5.132", c2, oid) != 0 || oid[0] != 0) ok = 0;
+            /* 2) Remote lookup on empty repo -> explicitly absent (rc==2, POST allowed) */
+            char roid[41];
+            if (remote_tag_lookup(dir, dir, "v0.5.132", roid) != 2 || roid[0] != 0) ok = 0;
+            /* 3) Remote lookup failure (bad remote) -> -1 (hard refuse, ZERO POST!) */
+            if (remote_tag_lookup(dir, "/nonexistent-remote-cx-tag", "v0.5.132", roid) != -1) ok = 0;
+            /* 4) Annotated tag on c2 -> PASS, oid 40-hex; remote lookup -> exists (rc==0) with exact OID */
+            char *ta[] = {"git", "-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", "tag", "-a", "v0.5.132", "-m", "rel", c2, 0};
+            if (run_direct(ta) || tag_preflight_check(dir, "v0.5.132", c2, oid) != 0 || strlen(oid) != 40) ok = 0;
+            if (remote_tag_lookup(dir, dir, "v0.5.132", roid) != 0 || !remote_oid_matches(roid, oid)) ok = 0;
+            /* 4b) Different tag object OIDs (a*40 vs b*40) -> REFUSED */
+            const char *oa = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            const char *ob = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+            if (remote_oid_matches(oa, ob) || !remote_oid_matches(oa, oa)) ok = 0;
+            /* 5) Annotated tag on c2 checked against wrong source c1 -> REFUSED */
+            if (tag_preflight_check(dir, "v0.5.132", c1, oid) == 0) ok = 0;
+            /* 6) Lightweight tag on c2 -> REFUSED (same production function) */
+            char *tl[] = {"git", "-C", dir, "tag", "v0.5.133", c2, 0};
+            if (run_direct(tl) || tag_preflight_check(dir, "v0.5.133", c2, oid) == 0) ok = 0;
+            /* 7) Query failure (non-git dir) -> REFUSED */
+            if (tag_preflight_check("/nonexistent-repo-path-cx-tag", "v0.5.132", c2, oid) == 0) ok = 0;
+            /* 8) Malformed remote lines (50 'a's, wrong ref) -> REFUSED */
+            const char *mal_50a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
+            const char *mal_ref = "0123456789abcdef0123456789abcdef01234567\trefs/tags/v0.5.999\n";
+            const char *good_ln = "0123456789abcdef0123456789abcdef01234567\trefs/tags/v0.5.132\n";
+            if (is_exact_remote_tag_line(mal_50a, strlen(mal_50a), "refs/tags/v0.5.132")) ok = 0;
+            if (is_exact_remote_tag_line(mal_ref, strlen(mal_ref), "refs/tags/v0.5.132")) ok = 0;
+            if (!is_exact_remote_tag_line(good_ln, strlen(good_ln), "refs/tags/v0.5.132")) ok = 0;
+        }
+    }
+    char *rm[] = {"rm", "-rf", dir, 0};
+    run_direct(rm);
+    if (!ok) return 1;
+    puts("RELEASE_TAG_CONTROLS PASS absent=ok annotated=ok wrong_commit=refused lightweight=refused query_fail=refused remote_fail_zero_post=refused malformed_remote=refused");
+    return 0;
 }
 
 /* Render only the four frozen placeholders. A failed-job rerun can reuse
@@ -862,9 +1008,61 @@ static int tape_freeze_target(const char *source, const char *version, long *tar
     return !*target;
 }
 
+static int tape_jobs_span(const char *jobs_path, const char *source, const char *run,
+                          const char *expect_attempt, int require_rg_skipped, char out_span[128]) {
+    const char *q = require_rg_skipped
+        ? "select(.total_count==(.jobs|length) and "
+          "([.jobs[]|select(.name==\"release-gate\")|.conclusion]==[\"skipped\"]) and "
+          "([.jobs[]|select(.name==\"tape-selfhost / tape-bench\")] | length==1 and all("
+          ".conclusion==\"success\" and .head_sha==$sha and (.run_id|tostring)==$id and "
+          "(.run_attempt|tostring)==$attempt and "
+          "(.started_at|type==\"string\" and length>0) and (.completed_at|type==\"string\" and length>0)))) | "
+          "([.jobs[]|select(.name==\"tape-selfhost / tape-bench\")|(.started_at+\"\\t\"+.completed_at)][0])"
+        : "select(.total_count==(.jobs|length) and "
+          "([.jobs[]|select(.name==\"tape-selfhost / tape-bench\")] | length==1 and all("
+          ".conclusion==\"success\" and .head_sha==$sha and (.run_id|tostring)==$id and "
+          "(.run_attempt|tostring)==$attempt and "
+          "(.started_at|type==\"string\" and length>0) and (.completed_at|type==\"string\" and length>0)))) | "
+          "([.jobs[]|select(.name==\"tape-selfhost / tape-bench\")|(.started_at+\"\\t\"+.completed_at)][0])";
+    char *jobs[] = {"jq","-er","--arg","sha",(char *)source,"--arg","id",(char *)run,
+                    "--arg","attempt",(char *)expect_attempt,(char *)q,(char *)jobs_path,0};
+    if (run_capture(jobs, out_span, 128)) return 1;
+    out_span[strcspn(out_span, "\n")] = 0;
+    return !out_span[0] || !strchr(out_span, '\t');
+}
+
+static int tape_resolve_producing_attempt(const char **jobs_paths, int n_attempts,
+                                          const char *source, const char *run, char out_attempt[24]) {
+    if (n_attempts < 1 || n_attempts > 16) return 1;
+    char latest_str[24], latest_span[128];
+    snprintf(latest_str, sizeof latest_str, "%d", n_attempts);
+    if (tape_jobs_span(jobs_paths[n_attempts - 1], source, run, latest_str, 1, latest_span)) return 1;
+    for (int a = 1; a < n_attempts; a++) {
+        char astr[24], aspan[128];
+        snprintf(astr, sizeof astr, "%d", a);
+        if (tape_jobs_span(jobs_paths[a - 1], source, run, astr, 0, aspan) == 0 &&
+            strcmp(aspan, latest_span) == 0) {
+            snprintf(out_attempt, 24, "%d", a);
+            return 0;
+        }
+    }
+    snprintf(out_attempt, 24, "%d", n_attempts);
+    return 0;
+}
+
+static int tape_artifact_inventory_ok(const char *art_path, const char *name,
+                                      const char *source, const char *run) {
+    char *inventory[] = {"jq","-e","--arg","name",(char *)name,"--arg","sha",(char *)source,"--arg","id",(char *)run,
+        ".total_count==(.artifacts|length) and "
+        "([.artifacts[]|select(.name==$name)] | length==1 and all(.expired==false and "
+        ".workflow_run.head_sha==$sha and (.workflow_run.id|tostring)==$id and "
+        "(.digest|test(\"^sha256:[0-9a-f]{64}$\"))))",(char *)art_path,0};
+    return run_direct(inventory);
+}
+
 static int fetch_tape_freeze(const char *source, const char *version, const char *run,
                             const char *event, long target, const char *dest, char digest[65]) {
-    char endpoint[192], attempt[24], name[64];
+    char endpoint[192], attempt[24], tape_attempt[24], name[64];
     snprintf(endpoint, sizeof endpoint, "repos/partnernetsoftware/cx/actions/runs/%s", run);
     char *get[] = {"gh", "api", endpoint, 0};
     char *meta[] = {"jq","-er","--arg","source",(char *)source,"--arg","branch",(char *)version,
@@ -876,27 +1074,26 @@ static int fetch_tape_freeze(const char *source, const char *version, const char
     if (run_to(get, "tape-run.json") || run_capture(meta, attempt, sizeof attempt)) return 1;
     attempt[strcspn(attempt, "\n")] = 0;
     if (!tape_run_id(attempt)) return 1;
-    snprintf(endpoint, sizeof endpoint, "repos/partnernetsoftware/cx/actions/runs/%s/attempts/%s/jobs?per_page=100", run, attempt);
-    char *jobs[] = {"jq","-e","--arg","sha",(char *)source,"--arg","id",(char *)run,"--arg","attempt",attempt,
-        ".total_count==(.jobs|length) and "
-        "([.jobs[]|select(.name==\"release-gate\")|.conclusion]==[\"skipped\"]) and "
-        "([.jobs[]|select(.name==\"tape-selfhost / tape-bench\")] | length==1 and all("
-        ".conclusion==\"success\" and .head_sha==$sha and (.run_id|tostring)==$id and (.run_attempt|tostring)==$attempt))",
-        "tape-jobs.json",0};
-    if (run_to(get, "tape-jobs.json") || run_direct(jobs)) return 1;
-    snprintf(name, sizeof name, "tape-bench-%s", attempt);
+    int n_attempts = atoi(attempt);
+    if (n_attempts < 1 || n_attempts > 16) return 1;
+    char job_files[16][64];
+    const char *job_ptrs[16];
+    for (int a = 1; a <= n_attempts; a++) {
+        snprintf(job_files[a - 1], sizeof job_files[a - 1], "tape-jobs-%d.json", a);
+        job_ptrs[a - 1] = job_files[a - 1];
+        snprintf(endpoint, sizeof endpoint, "repos/partnernetsoftware/cx/actions/runs/%s/attempts/%d/jobs?per_page=100", run, a);
+        if (run_to(get, job_files[a - 1])) return 1;
+    }
+    if (tape_resolve_producing_attempt(job_ptrs, n_attempts, source, run, tape_attempt)) return 1;
+    snprintf(name, sizeof name, "tape-bench-%s", tape_attempt);
     snprintf(endpoint, sizeof endpoint, "repos/partnernetsoftware/cx/actions/runs/%s/artifacts?per_page=100", run);
-    char *inventory[] = {"jq","-e","--arg","name",name,"--arg","sha",(char *)source,"--arg","id",(char *)run,
-        ".total_count==(.artifacts|length) and "
-        "([.artifacts[]|select(.name==$name)] | length==1 and all(.expired==false and "
-        ".workflow_run.head_sha==$sha and (.workflow_run.id|tostring)==$id and "
-        "(.digest|test(\"^sha256:[0-9a-f]{64}$\"))))","tape-artifacts.json",0};
     const char *files[] = {"rounds.tsv","bench.log"};
-    if (run_to(get, "tape-artifacts.json") || run_direct(inventory) ||
+    if (run_to(get, "tape-artifacts.json") ||
+        tape_artifact_inventory_ok("tape-artifacts.json", name, source, run) ||
         fetch_files("tape-artifacts.json", name, files, 2, "verified")) return 1;
     void *f = fopen("verified/rounds.tsv", "rb");
     if (!f) return 1;
-    int ok = tape_freeze_rows(f, source, version, run, attempt, target, digest);
+    int ok = tape_freeze_rows(f, source, version, run, tape_attempt, target, digest);
     return fclose(f) || !ok || rename("verified/rounds.tsv", dest);
 }
 
@@ -928,8 +1125,81 @@ static int tape_freeze_controls(void) {
         if (fclose(f) || accepted != (k == 0)) { ok = 0; break; }
     }
     unlink(path);
+    char j1[sizeof dir + 32], j2[sizeof dir + 32], ap[sizeof dir + 32];
+    snprintf(j1, sizeof j1, "%s/jobs1.json", dir);
+    snprintf(j2, sizeof j2, "%s/jobs2.json", dir);
+    snprintf(ap, sizeof ap, "%s/arts.json", dir);
+    {
+        /* Artifacts inventory containing ONLY tape-bench-1 (no tape-bench-2) */
+        void *af = fopen(ap, "wb");
+        if (!af) ok = 0;
+        else {
+            if (fprintf(af,
+                "{\"total_count\":1,\"artifacts\":["
+                "{\"name\":\"tape-bench-1\",\"expired\":false,"
+                "\"digest\":\"sha256:%s\","
+                "\"workflow_run\":{\"id\":472,\"head_sha\":\"%s\"}}"
+                "]}\n", bin, sha) <= 0) ok = 0;
+            if (fclose(af)) ok = 0;
+        }
+    }
+    for (int m = 0; m < 6 && ok; m++) {
+        /* m=0: single attempt 1 -> resolves "1", tape-bench-1 ok
+         * m=1: attempt 2 inherited from attempt 1 (run_attempt=2, SAME started_at/completed_at) -> resolves "1", tape-bench-1 ok
+         * m=2: attempt 2 REAL rerun (different started_at/completed_at) -> resolves "2", missing tape-bench-2 HARD REFUSED
+         * m=3: attempt 2 conclusion=failure -> REFUSED
+         * m=4: attempt 2 wrong head_sha -> REFUSED
+         * m=5: attempt 2 release-gate=success (not skipped) -> REFUSED */
+        void *f1 = fopen(j1, "wb");
+        if (!f1) { ok = 0; break; }
+        int w1 = fprintf(f1,
+            "{\"total_count\":2,\"jobs\":["
+            "{\"name\":\"release-gate\",\"conclusion\":\"skipped\"},"
+            "{\"name\":\"tape-selfhost / tape-bench\",\"conclusion\":\"success\","
+            "\"head_sha\":\"%s\",\"run_id\":472,\"run_attempt\":1,"
+            "\"started_at\":\"2026-12-16T13:55:58Z\",\"completed_at\":\"2026-12-16T13:56:33Z\"}"
+            "]}\n", sha) > 0;
+        if (fclose(f1) || !w1) { ok = 0; break; }
+        char got_att[24], aname[64];
+        if (m == 0) {
+            const char *ps[1] = {j1};
+            if (tape_resolve_producing_attempt(ps, 1, sha, "472", got_att) != 0 || strcmp(got_att, "1") != 0) ok = 0;
+            snprintf(aname, sizeof aname, "tape-bench-%s", got_att);
+            if (tape_artifact_inventory_ok(ap, aname, sha, "472") != 0) ok = 0;
+            continue;
+        }
+        void *f2 = fopen(j2, "wb");
+        if (!f2) { ok = 0; break; }
+        const char *rg_c = (m == 5) ? "success" : "skipped";
+        const char *tb_c = (m == 3) ? "failure" : "success";
+        const char *tb_sha = (m == 4) ? "wrong-sha" : sha;
+        const char *st = (m == 2) ? "2026-12-16T14:10:00Z" : "2026-12-16T13:55:58Z";
+        const char *en = (m == 2) ? "2026-12-16T14:10:40Z" : "2026-12-16T13:56:33Z";
+        int w2 = fprintf(f2,
+            "{\"total_count\":2,\"jobs\":["
+            "{\"name\":\"release-gate\",\"conclusion\":\"%s\"},"
+            "{\"name\":\"tape-selfhost / tape-bench\",\"conclusion\":\"%s\","
+            "\"head_sha\":\"%s\",\"run_id\":472,\"run_attempt\":2,"
+            "\"started_at\":\"%s\",\"completed_at\":\"%s\"}"
+            "]}\n", rg_c, tb_c, tb_sha, st, en) > 0;
+        if (fclose(f2) || !w2) { ok = 0; break; }
+        const char *ps[2] = {j1, j2};
+        int rc = tape_resolve_producing_attempt(ps, 2, sha, "472", got_att);
+        if (m == 1) {
+            if (rc != 0 || strcmp(got_att, "1") != 0) ok = 0;
+            snprintf(aname, sizeof aname, "tape-bench-%s", got_att);
+            if (tape_artifact_inventory_ok(ap, aname, sha, "472") != 0) ok = 0;
+        } else if (m == 2) {
+            if (rc != 0 || strcmp(got_att, "2") != 0) ok = 0;
+            snprintf(aname, sizeof aname, "tape-bench-%s", got_att);
+            if (tape_artifact_inventory_ok(ap, aname, sha, "472") == 0) ok = 0;
+        } else {
+            if (rc == 0) ok = 0;
+        }
+    }
+    unlink(j1); unlink(j2); unlink(ap);
     if (rmdir(dir) || !ok || distinct_tape_runs("472", "472") || !distinct_tape_runs("472", "473")) return 1;
-    puts("TAPE_FREEZE_CONTROLS PASS rows=8 duplicate_run=rejected");
+    puts("TAPE_FREEZE_CONTROLS PASS rows=8 attempt_cases=6 duplicate_run=rejected");
     return 0;
 }
 
@@ -1017,6 +1287,66 @@ static int bind_candidate(const char *tag, const char *run, const char *source, 
     return fclose(out)!=0;
 }
 
+/* Exact byte-level check of the 4 Pending placeholder lines in release/notes-v<VER>.md.
+ * Refuses NUL bytes, CR bytes (CRLF), I/O errors, missing or duplicate placeholders. */
+static int check_freeze_pending_file(const char *path, int quiet) {
+    static const char *const need[4] = {
+        "- Release tag: Pending",
+        "- Release assets (six targets): Pending",
+        "- Windows Authenticode signing: Pending",
+        "- Final SHA-256 checksums: Pending"
+    };
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        if (!quiet) fprintf(stderr, "FREEZE_PENDING REFUSE unreadable=%s\n", path);
+        return 1;
+    }
+    size_t cap = 4096, len = 0;
+    char *buf = malloc(cap);
+    if (!buf) { fclose(f); return 1; }
+    for (;;) {
+        if (len + 4096 > cap) {
+            size_t ncap = cap * 2;
+            char *nb = realloc(buf, ncap);
+            if (!nb) { free(buf); fclose(f); return 1; }
+            buf = nb; cap = ncap;
+        }
+        size_t n = fread(buf + len, 1, 4096, f);
+        len += n;
+        if (n < 4096) break;
+    }
+    int io_err = ferror(f);
+    if (fclose(f) != 0 || io_err) {
+        free(buf);
+        if (!quiet) fprintf(stderr, "FREEZE_PENDING REFUSE io_err=%s\n", path);
+        return 1;
+    }
+    if ((len > 0 && memchr(buf, 0, len) != 0) || (len > 0 && memchr(buf, '\r', len) != 0)) {
+        free(buf);
+        if (!quiet) fprintf(stderr, "FREEZE_PENDING REFUSE nul_or_cr=%s\n", path);
+        return 1;
+    }
+    int cnt[4] = {0, 0, 0, 0};
+    size_t pos = 0;
+    while (pos < len) {
+        char *nl = memchr(buf + pos, '\n', len - pos);
+        size_t lsz = nl ? (size_t)(nl - (buf + pos)) : (len - pos);
+        for (int k = 0; k < 4; k++) {
+            if (strlen(need[k]) == lsz && memcmp(buf + pos, need[k], lsz) == 0) cnt[k]++;
+        }
+        pos = nl ? (size_t)((nl - buf) + 1) : len;
+    }
+    free(buf);
+    for (int k = 0; k < 4; k++) {
+        if (cnt[k] != 1) {
+            if (!quiet) fprintf(stderr, "FREEZE_PENDING REFUSE line=\"%s\" count=%d expect=1 file=%s\n", need[k], cnt[k], path);
+            return 1;
+        }
+    }
+    if (!quiet) printf("FREEZE_PENDING PASS file=%s placeholders=4/4\n", path);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: ci-ape-matrix <subcmd> [args...]\n");
@@ -1026,7 +1356,13 @@ int main(int argc, char **argv) {
     if (!strcmp(sub,"bind-candidate")) return argc==6 ? bind_candidate(argv[2],argv[3],argv[4],argv[5]) : 2;
     if (!strcmp(sub,"bind-rc")) return argc==2 ? bind_rc() : 2;
     if (!strcmp(sub,"check-trust")) return argc==3 && strlen(argv[2])==64 ? trust_court(argv[2]) : 2;
-    if (!strcmp(sub,"check-release-actions")) return release_actions() || tape_freeze_controls();
+    if (!strcmp(sub,"check-release-tag")) {
+        char oid[41];
+        if (argc != 4 || tag_preflight_check(".", argv[2], argv[3], oid) != 0) return 1;
+        printf("oid=%s\n", oid);
+        return 0;
+    }
+    if (!strcmp(sub,"check-release-actions")) return release_actions() || tape_freeze_controls() || release_tag_controls();
     if (strcmp(sub, "check-wf-env") == 0) return cmd_check_wf_env();
     if (strcmp(sub, "main-merge-only") == 0) return main_merge_only();
     if (strcmp(sub, "read-std-pin") == 0) return read_std_pin();
@@ -1088,23 +1424,12 @@ int main(int argc, char **argv) {
         const char *tag = argv[2];
         char commit[65], e_ape[65], e_sums[65], e_prov[65];
         if (parse_verified_receipt(tag, commit, e_ape, e_sums, e_prov) != 0) return 1;
-        char tag_rev[128], ref[128];
-        if (snprintf(ref, sizeof ref, "refs/tags/%s", tag) >= (int)sizeof ref) return 1;
-        char *tr[]={"git","rev-list","-n","1",ref,0};
-        if (run_capture(tr, tag_rev, sizeof tag_rev) != 0) return 1;
-        size_t trn = strlen(tag_rev);
-        while (trn > 0 && (tag_rev[trn-1]=='\n' || tag_rev[trn-1]=='\r')) tag_rev[--trn] = 0;
-        if (strcmp(tag_rev, commit) != 0) {
-            fprintf(stderr, "PUBLISH REFUSE tag %s commit %s != frozen %s\n", tag, tag_rev, commit);
-            return 1;
-        }
-        char before[65];
+        char before[65], oid[41];
         strcpy(before,e_ape);
-        const char *oid=getenv("RELEASE_TAG_OID");
-        if (!oid || strlen(oid)!=40 || !tag_matches(tag,commit,oid) ||
-            signed_assets(e_ape,e_sums,e_prov) || publish_notes(tag,commit,before,e_ape,e_sums,e_prov) ||
+        if (signed_assets(e_ape,e_sums,e_prov) || publish_notes(tag,commit,before,e_ape,e_sums,e_prov) ||
+            ensure_release_tag(tag,commit,oid) ||
             ensure_draft(tag,commit,1) || draft_only(tag,commit,0)) {
-            fprintf(stderr,"PUBLISH REFUSE signed asset, court receipts or draft inventory invalid\n");
+            fprintf(stderr,"PUBLISH REFUSE signed asset, court receipts, release tag or draft inventory invalid\n");
             return 1;
         }
         char *replace[]={"gh","release","upload",(char *)tag,"cx.com","SHA256SUMS.txt","cx.com.prov.tsv","--clobber",0};
@@ -1127,6 +1452,83 @@ int main(int argc, char **argv) {
         av[0]="gh"; av[1]="release"; av[2]="edit"; av[3]=(char *)tag;
         av[4]="--notes-file"; av[5]="publish-notes.md"; av[6]="--draft=false"; av[7]=0;
         return run_direct(av);
+    }
+    if (strcmp(sub, "check-freeze-pending") == 0 && argc == 3) {
+        return check_freeze_pending_file(argv[2], 0);
+    }
+    if (strcmp(sub, "check-freeze-pending-if-present") == 0) {
+        FILE *vf = fopen("VERSION", "rb");
+        if (!vf) { fprintf(stderr, "FREEZE_PENDING REFUSE unreadable=VERSION\n"); return 1; }
+        char ver[128];
+        if (!fgets(ver, sizeof ver, vf)) { fclose(vf); return 1; }
+        fclose(vf);
+        size_t vl = strlen(ver);
+        while (vl > 0 && (ver[vl - 1] == '\n' || ver[vl - 1] == '\r')) ver[--vl] = 0;
+        if (vl == 0) return 1;
+        char npath[256];
+        snprintf(npath, sizeof npath, "release/notes-v%s.md", ver);
+        FILE *nf = fopen(npath, "rb");
+        if (!nf) {
+            if (errno == ENOENT) { printf("FREEZE_PENDING SKIP not-freeze file=%s\n", npath); return 0; }
+            fprintf(stderr, "FREEZE_PENDING REFUSE unreadable=%s\n", npath);
+            return 1;
+        }
+        fclose(nf);
+        return check_freeze_pending_file(npath, 0);
+    }
+    if (strcmp(sub, "check-freeze-pending-selftest") == 0) {
+        const char *td = getenv("TMPDIR");
+        if (!td || !td[0]) td = ".";
+        char fpath[512];
+        snprintf(fpath, sizeof fpath, "%s/cx_fp_st_%d.md", td, (int)getpid());
+        const char *t_ok =
+            "# Notes\n- Release tag: Pending\n- Release assets (six targets): Pending\n"
+            "- Windows Authenticode signing: Pending\n- Final SHA-256 checksums: Pending\n";
+        const char *t_miss =
+            "# Notes\n- Release tag: Pending\n- Release assets (six targets): Pending\n"
+            "- Windows Authenticode signing: Pending\n";
+        const char *t_dup =
+            "# Notes\n- Release tag: Pending\n- Release tag: Pending\n- Release assets (six targets): Pending\n"
+            "- Windows Authenticode signing: Pending\n- Final SHA-256 checksums: Pending\n";
+        const char *t_crlf =
+            "# Notes\r\n- Release tag: Pending\r\n- Release assets (six targets): Pending\r\n"
+            "- Windows Authenticode signing: Pending\r\n- Final SHA-256 checksums: Pending\r\n";
+        int fail = 0;
+        /* 1. valid -> 0 */
+        FILE *wf = fopen(fpath, "wb");
+        if (!wf || fwrite(t_ok, 1, strlen(t_ok), wf) != strlen(t_ok) || fclose(wf) != 0) return 1;
+        if (check_freeze_pending_file(fpath, 1) != 0) fail = 1;
+        /* 2. missing -> !=0 */
+        wf = fopen(fpath, "wb");
+        if (!wf || fwrite(t_miss, 1, strlen(t_miss), wf) != strlen(t_miss) || fclose(wf) != 0) return 1;
+        if (check_freeze_pending_file(fpath, 1) == 0) fail = 1;
+        /* 3. duplicate -> !=0 */
+        wf = fopen(fpath, "wb");
+        if (!wf || fwrite(t_dup, 1, strlen(t_dup), wf) != strlen(t_dup) || fclose(wf) != 0) return 1;
+        if (check_freeze_pending_file(fpath, 1) == 0) fail = 1;
+        /* 4. CRLF -> !=0 */
+        wf = fopen(fpath, "wb");
+        if (!wf || fwrite(t_crlf, 1, strlen(t_crlf), wf) != strlen(t_crlf) || fclose(wf) != 0) return 1;
+        if (check_freeze_pending_file(fpath, 1) == 0) fail = 1;
+        /* 5. 4095-byte non-newline prefix + placeholder -> !=0 */
+        wf = fopen(fpath, "wb");
+        if (!wf) return 1;
+        for (int i = 0; i < 4095; i++) fputc('a', wf);
+        fwrite("- Release tag: Pending\n- Release assets (six targets): Pending\n- Windows Authenticode signing: Pending\n- Final SHA-256 checksums: Pending\n", 1, 139, wf);
+        fclose(wf);
+        if (check_freeze_pending_file(fpath, 1) == 0) fail = 1;
+        /* 6. placeholder + NUL + more -> !=0 */
+        wf = fopen(fpath, "wb");
+        if (!wf) return 1;
+        fwrite("- Release tag: Pending", 1, 22, wf);
+        fputc(0, wf);
+        fwrite("more\n- Release assets (six targets): Pending\n- Windows Authenticode signing: Pending\n- Final SHA-256 checksums: Pending\n", 1, 120, wf);
+        fclose(wf);
+        if (check_freeze_pending_file(fpath, 1) == 0) fail = 1;
+        unlink(fpath);
+        if (fail) { fprintf(stderr, "FREEZE_PENDING_SELFTEST FAIL\n"); return 1; }
+        printf("FREEZE_PENDING_SELFTEST PASS valid=0 missing=refused duplicate=refused crlf=refused long_prefix=refused nul=refused\n");
+        return 0;
     }
     fprintf(stderr, "ci-ape-matrix: unknown subcmd %s\n", sub);
     return 2;

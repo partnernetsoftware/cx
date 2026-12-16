@@ -1,0 +1,433 @@
+#pragma cx use gate_tmp
+
+/* Shadow Callgrind Ir collector for the 5 Tape benchmark programs (v0.5.132).
+ * Reads scaled-down parameters from facts/tape-bench-ir-shadow.tsv (leaving
+ * wall-clock bench/*.c and 1.07 gate untouched). Supports per-case/per-backend
+ * sharding (--case=<name> --backend=<def|tape>) and strict aggregation (--aggregate). */
+
+#define SPEC_TABLE "facts/tape-bench-ir-shadow.tsv"
+enum { CASES = 5 };
+
+struct Spec {
+    char name[32];
+    char src[128];
+    char n_str[32];
+    char ans[64];
+    char vg_ver[64];
+};
+static struct Spec specs[CASES];
+
+static int valgrind_version_matches(const char *got, const char *pinned) {
+    return got && pinned && got[0] && pinned[0] && strcmp(got, pinned) == 0;
+}
+
+static int load_specs(void) {
+    size_t len = 0;
+    char *text = cx_read(SPEC_TABLE, &len);
+    if (!text || len == 0 || memchr(text, 0, len) != 0) { if (text) free(text); return -1; }
+    const char *p = text;
+    const char *hdr = "case\tsrc\tn\texpected_stdout\tvalgrind_version\n";
+    if (strncmp(p, hdr, strlen(hdr)) != 0) { free(text); return -1; }
+    p += strlen(hdr);
+    int count = 0;
+    while (*p) {
+        if (count >= CASES) { free(text); return -1; }
+        const char *nl = strchr(p, '\n');
+        if (!nl) { free(text); return -1; }
+        const char *t1 = memchr(p, '\t', (size_t)(nl - p));
+        if (!t1) { free(text); return -1; }
+        const char *t2 = memchr(t1 + 1, '\t', (size_t)(nl - (t1 + 1)));
+        if (!t2) { free(text); return -1; }
+        const char *t3 = memchr(t2 + 1, '\t', (size_t)(nl - (t2 + 1)));
+        if (!t3) { free(text); return -1; }
+        const char *t4 = memchr(t3 + 1, '\t', (size_t)(nl - (t3 + 1)));
+        if (!t4 || memchr(t4 + 1, '\t', (size_t)(nl - (t4 + 1))) != 0) { free(text); return -1; }
+        size_t l0 = (size_t)(t1 - p), l1 = (size_t)(t2 - (t1 + 1));
+        size_t l2 = (size_t)(t3 - (t2 + 1)), l3 = (size_t)(t4 - (t3 + 1));
+        size_t l4 = (size_t)(nl - (t4 + 1));
+        if (l0 == 0 || l0 >= sizeof specs[0].name || l1 == 0 || l1 >= sizeof specs[0].src ||
+            l2 == 0 || l2 >= sizeof specs[0].n_str || l3 == 0 || l3 + 1 >= sizeof specs[0].ans ||
+            l4 == 0 || l4 >= sizeof specs[0].vg_ver) {
+            free(text); return -1;
+        }
+        memcpy(specs[count].name, p, l0); specs[count].name[l0] = 0;
+        memcpy(specs[count].src, t1 + 1, l1); specs[count].src[l1] = 0;
+        memcpy(specs[count].n_str, t2 + 1, l2); specs[count].n_str[l2] = 0;
+        memcpy(specs[count].ans, t3 + 1, l3); specs[count].ans[l3] = '\n'; specs[count].ans[l3 + 1] = 0;
+        memcpy(specs[count].vg_ver, t4 + 1, l4); specs[count].vg_ver[l4] = 0;
+        if (count > 0 && strcmp(specs[count].vg_ver, specs[0].vg_ver) != 0) { free(text); return -1; }
+        count++;
+        p = nl + 1;
+    }
+    free(text);
+    return count == CASES ? 0 : -1;
+}
+
+static int parse_u64_line(const char *p, int allow_zero, unsigned long long *out) {
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p < '0' || *p > '9') return -1;
+    unsigned long long v = 0;
+    while (*p >= '0' && *p <= '9') {
+        unsigned long long d = (unsigned long long)(*p - '0');
+        if (v > (18446744073709551615ULL - d) / 10ULL) return -1;
+        v = v * 10ULL + d;
+        p++;
+    }
+    while (*p == ' ' || *p == '\t' || *p == '\r') p++;
+    if (*p != '\n' && *p != 0) return -1;
+    if (!allow_zero && v == 0) return -1;
+    *out = v;
+    return 0;
+}
+
+static int parse_cost_line(const char *p, unsigned long long *out) {
+    if (!((*p >= '0' && *p <= '9') || *p == '*' || *p == '+' || *p == '-')) return 0;
+    while (*p && *p != ' ' && *p != '\t' && *p != '\n') p++;
+    if (*p != ' ' && *p != '\t') return -1;
+    return parse_u64_line(p, 1, out) == 0 ? 1 : -1;
+}
+
+static int parse_callgrind_ir(const char *text, size_t tlen, unsigned long long *out_ir) {
+    if (!text || tlen == 0 || memchr(text, 0, tlen) != 0 || text[tlen - 1] != '\n') return -1;
+    int saw_events = 0, saw_summary = 0, saw_totals = 0, expect_call_cost = 0;
+    unsigned long long summary = 0, totals = 0, detail_sum = 0;
+    const char *p = text;
+    const char *end = text + tlen;
+    while (p < end) {
+        if (saw_totals) return -1;
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        if (!nl) return -1;
+        size_t len = (size_t)(nl - p);
+        if (expect_call_cost) {
+            unsigned long long cc = 0;
+            if (parse_cost_line(p, &cc) <= 0) return -1;
+            expect_call_cost = 0;
+        } else if (len >= 8 && strncmp(p, "events: ", 8) == 0) {
+            if (saw_events) return -1;
+            if (len == 10 && strncmp(p + 8, "Ir", 2) == 0) saw_events = 1;
+            else return -1;
+        } else if (len > 9 && strncmp(p, "summary: ", 9) == 0) {
+            if (saw_summary || parse_u64_line(p + 9, 0, &summary) != 0) return -1;
+            saw_summary = 1;
+        } else if (len > 8 && strncmp(p, "totals: ", 8) == 0) {
+            if (saw_totals || parse_u64_line(p + 8, 0, &totals) != 0) return -1;
+            saw_totals = 1;
+        } else if (len >= 6 && strncmp(p, "calls=", 6) == 0) {
+            expect_call_cost = 1;
+        } else {
+            unsigned long long cost = 0;
+            int cr = parse_cost_line(p, &cost);
+            if (cr < 0) return -1;
+            if (cr > 0) {
+                if (detail_sum > 18446744073709551615ULL - cost) return -1;
+                detail_sum += cost;
+            }
+        }
+        p = nl + 1;
+    }
+    if (expect_call_cost || !saw_events || !saw_summary || !saw_totals || summary == 0) return -1;
+    if (summary != totals || detail_sum != summary) return -1;
+    *out_ir = summary;
+    return 0;
+}
+
+static int run_self_test(void) {
+    if (load_specs() != 0) return 1;
+    unsigned long long ir = 0;
+    const char *good =
+        "# callgrind format\nevents: Ir\nfn=main\n1 60\ncalls=1 0\n1 40\n2 40\nsummary: 100\ntotals: 100\n";
+    if (parse_callgrind_ir(good, strlen(good), &ir) != 0 || ir != 100ULL) return 1;
+    const char *negs[12] = {
+        "events: Dr\n1 100\nsummary: 100\ntotals: 100\n",
+        "events: Ir\n1 100\nsummary: 100\ntotals: 101\n",
+        "events: Ir\n1 99\nsummary: 100\ntotals: 100\n",
+        "events: Ir\nevents: Ir\n1 100\nsummary: 100\ntotals: 100\n",
+        "events: Ir\n1 100\nsummary: 100\ntotals: 100",
+        "events: Ir\n1 0\nsummary: 0\ntotals: 0\n",
+        "events: Ir\n1 -5\nsummary: -5\ntotals: -5\n",
+        "events: Ir\n1 99999999999999999999999\nsummary: 99999999999999999999999\ntotals: 99999999999999999999999\n",
+        "events: Ir\n1 100\nsummary: 100\n",
+        "1 100\nsummary: 100\ntotals: 100\n",
+        "events: Ir\n1 100\ncalls=1 0\nsummary: 100\ntotals: 100\n",
+        "events: Ir\n1 100\nsummary: 100\ntotals: 100\nextra=1\n"
+    };
+    for (int i = 0; i < 12; i++) {
+        if (parse_callgrind_ir(negs[i], strlen(negs[i]), &ir) == 0) return 1;
+    }
+    const char nul_case[] = "events: Ir\n1 100\0\nsummary: 100\ntotals: 100\n";
+    if (parse_callgrind_ir(nul_case, sizeof nul_case - 1, &ir) == 0) return 1;
+    /* Valgrind version pin check: positive + negative control */
+    if (!valgrind_version_matches(specs[0].vg_ver, "valgrind-3.22.0")) return 1;
+    if (valgrind_version_matches("valgrind-3.18.1", specs[0].vg_ver)) return 1;
+    printf("TAPE_IR_SHADOW_SELFTEST PASS specs=%d vg_pin=%s valid=100 neg=13/13 vg_mismatch=refused\n", CASES, specs[0].vg_ver);
+    return 0;
+}
+
+static void capture_trim(char **av, char *buf, size_t sz, const char *fallback) {
+    char *out = 0; size_t len = 0;
+    if (cx_runv_timeout(av, 5, &out, &len) == 0 && out && len > 0) {
+        while (len > 0 && (out[len - 1] == '\n' || out[len - 1] == '\r')) len--;
+        if (len >= sz) len = sz - 1;
+        memcpy(buf, out, len);
+        buf[len] = 0;
+        for (size_t i = 0; i < len; i++) if (buf[i] == '\t' || buf[i] == '\n') buf[i] = ' ';
+        free(out);
+        if (buf[0]) return;
+    } else if (out) {
+        free(out);
+    }
+    snprintf(buf, sz, "%s", fallback);
+}
+
+static void capture_sha256(const char *path, char *buf, size_t sz) {
+    char *av[] = {"sha256sum", (char *)path, 0};
+    capture_trim(av, buf, sz, "unknown");
+    for (size_t i = 0; buf[i]; i++) if (buf[i] == ' ') { buf[i] = 0; break; }
+}
+
+static int run_expect_stdout(char **av, int timeout_sec, const char *expect_out) {
+    char *stdout_buf = 0;
+    size_t stdout_len = 0;
+    int rc = cx_runv_timeout(av, timeout_sec, &stdout_buf, &stdout_len);
+    int ok = (rc == 0 && stdout_buf && stdout_len == strlen(expect_out) &&
+              memcmp(stdout_buf, expect_out, stdout_len) == 0);
+    if (stdout_buf) free(stdout_buf);
+    return ok ? 0 : -1;
+}
+
+static int measure_one(const char *bin, const char *expect_out, const char *cg_out,
+                       unsigned long long *out_ir) {
+    char *nat[] = {(char *)bin, 0};
+    if (run_expect_stdout(nat, 30, expect_out) != 0) return -1;
+    char cg_arg[512];
+    if (snprintf(cg_arg, sizeof cg_arg, "--callgrind-out-file=%s", cg_out) >= (int)sizeof cg_arg) return -1;
+    char *av[] = {
+        "valgrind", "--tool=callgrind", "--dump-instr=no", "--collect-jumps=no",
+        "--quiet", cg_arg, (char *)bin, 0
+    };
+    if (run_expect_stdout(av, 60, expect_out) != 0) return -1;
+    size_t cg_len = 0;
+    char *cg_text = cx_read(cg_out, &cg_len);
+    if (!cg_text) return -1;
+    int prc = parse_callgrind_ir(cg_text, cg_len, out_ir);
+    free(cg_text);
+    return prc;
+}
+
+static int run_shard(const char *cname, const char *backend, const char *g3, const char *out_tsv) {
+    int idx = -1;
+    for (int i = 0; i < CASES; i++) if (strcmp(specs[i].name, cname) == 0) { idx = i; break; }
+    int is_tape = (strcmp(backend, "tape") == 0);
+    if (idx < 0 || (!is_tape && strcmp(backend, "def") != 0)) return 2;
+
+    char dir[4096];
+    if (gate_tmp(dir, sizeof dir, "cx-tape-ir-shard")) return 2;
+
+    char vg_ver[128], vg_deb[128], g3_sha[128], src_sha[128], cpu[128], def_n[64];
+    char *av_vv[] = {"valgrind", "--version", 0};
+    char *av_deb[] = {"dpkg-query", "-W", "-f=${Package}=${Version}", "valgrind", 0};
+    char *av_cpu[] = {"awk", "-F:", "/^model name/{gsub(/^ +/,\"\",$2); print $2; exit}", "/proc/cpuinfo", 0};
+    capture_trim(av_vv, vg_ver, sizeof vg_ver, "");
+    if (!valgrind_version_matches(vg_ver, specs[idx].vg_ver)) {
+        fprintf(stderr, "TAPE_IR_SHARD REFUSE valgrind=%s expected=%s\n", vg_ver, specs[idx].vg_ver);
+        rmdir(dir);
+        return 1;
+    }
+    capture_trim(av_deb, vg_deb, sizeof vg_deb, "unknown");
+    capture_sha256(g3, g3_sha, sizeof g3_sha);
+    capture_sha256(specs[idx].src, src_sha, sizeof src_sha);
+    capture_trim(av_cpu, cpu, sizeof cpu, "unknown");
+    const char *run_id = getenv("GITHUB_RUN_ID"); if (!run_id || !run_id[0]) run_id = "local";
+    const char *run_att = getenv("GITHUB_RUN_ATTEMPT"); if (!run_att || !run_att[0]) run_att = "0";
+
+    char bin[4096], cg[4096];
+    snprintf(bin, sizeof bin, "%s/%s.%s", dir, cname, backend);
+    snprintf(cg, sizeof cg, "%s/%s.%s.cg", dir, cname, backend);
+    snprintf(def_n, sizeof def_n, "-DBENCH_N=%s", specs[idx].n_str);
+
+    char *av_def[] = {(char *)g3, "-b", "lnx/x86_64", "-O2", def_n, specs[idx].src, "-o", bin, 0};
+    char *av_tape[] = {(char *)g3, "-b", "lnx/x86_64", "--via-tape", "-O2", def_n, specs[idx].src, "-o", bin, 0};
+    char *co = 0; size_t cn = 0;
+    int crc = cx_runv_timeout(is_tape ? av_tape : av_def, 20, &co, &cn);
+    if (co) free(co);
+    if (crc != 0) { unlink(bin); rmdir(dir); return 1; }
+
+    unsigned long long ir = 0;
+    int mrc = measure_one(bin, specs[idx].ans, cg, &ir);
+    unlink(bin); unlink(cg); rmdir(dir);
+    if (mrc != 0) return 1;
+
+    char tmp_tsv[4096];
+    if (snprintf(tmp_tsv, sizeof tmp_tsv, "%s.tmp", out_tsv) >= (int)sizeof tmp_tsv) return 1;
+    void *tf = fopen(tmp_tsv, "wb");
+    if (!tf) return 1;
+    int wok = fprintf(tf, "%s\t%s\t%s\t%s\t%s\t%llu\t%s\t%s\t%s\t%s\t%s\t%s\n",
+                      cname, backend, specs[idx].src, specs[idx].n_str, src_sha, ir,
+                      vg_ver, vg_deb, g3_sha, cpu, run_id, run_att) > 0;
+    int ferr = ferror(tf);
+    if (fclose(tf) != 0 || !wok || ferr || rename(tmp_tsv, out_tsv) != 0) {
+        unlink(tmp_tsv);
+        return 1;
+    }
+    printf("TAPE_IR_SHARD case=%s backend=%s n=%s ir=%llu valgrind=%s\n",
+           cname, backend, specs[idx].n_str, ir, vg_ver);
+    return 0;
+}
+
+static int parse_shard_file(const char *path, const char *expect_case, const char *expect_backend,
+                            const char *expect_src, const char *expect_n,
+                            unsigned long long *out_ir, char out_vg[128], char out_deb[128],
+                            char out_g3[128], char out_src_sha[128], char out_cpu[128],
+                            char out_rid[64], char out_att[32]) {
+    size_t len = 0;
+    char *text = cx_read(path, &len);
+    if (!text || len == 0 || memchr(text, 0, len) != 0 || text[len - 1] != '\n' ||
+        memchr(text, '\n', len - 1) != 0) {
+        if (text) free(text);
+        return -1;
+    }
+    text[len - 1] = 0;
+    char *cols[12];
+    int n = 0;
+    char *p = text;
+    while (n < 12) {
+        cols[n++] = p;
+        if (n == 12) break;
+        char *t = strchr(p, '\t');
+        if (!t) break;
+        *t = 0;
+        p = t + 1;
+    }
+    int ok = (n == 12 && strchr(cols[11], '\t') == 0 &&
+              strcmp(cols[0], expect_case) == 0 && strcmp(cols[1], expect_backend) == 0 &&
+              strcmp(cols[2], expect_src) == 0 && strcmp(cols[3], expect_n) == 0 &&
+              parse_u64_line(cols[5], 0, out_ir) == 0);
+    if (ok) {
+        snprintf(out_src_sha, 128, "%s", cols[4]);
+        snprintf(out_vg, 128, "%s", cols[6]);
+        snprintf(out_deb, 128, "%s", cols[7]);
+        snprintf(out_g3, 128, "%s", cols[8]);
+        snprintf(out_cpu, 128, "%s", cols[9]);
+        snprintf(out_rid, 64, "%s", cols[10]);
+        snprintf(out_att, 32, "%s", cols[11]);
+    }
+    free(text);
+    return ok ? 0 : -1;
+}
+
+static int run_aggregate(const char *shards_dir, const char *out_tsv) {
+    char tmp_tsv[4096];
+    if (snprintf(tmp_tsv, sizeof tmp_tsv, "%s.tmp", out_tsv) >= (int)sizeof tmp_tsv) return 1;
+    void *tf = fopen(tmp_tsv, "wb");
+    if (!tf) return 1;
+    if (fprintf(tf, "case\tsrc\tn\tsrc_sha256\tdefault_ir\ttape_ir\tratio\tvalgrind\tvalgrind_deb\tg3_sha256\tcpu\trun_id\trun_attempt\n") < 0) {
+        fclose(tf); unlink(tmp_tsv); return 1;
+    }
+    double log_sum = 0.0, hash_ratio = 0.0;
+    char ref_vg[128] = "", ref_deb[128] = "", ref_g3[128] = "", ref_cpu[128] = "", ref_rid[64] = "", ref_att[32] = "";
+    for (int i = 0; i < CASES; i++) {
+        char pdef[4096], ptape[4096];
+        snprintf(pdef, sizeof pdef, "%s/%s.def.tsv", shards_dir, specs[i].name);
+        snprintf(ptape, sizeof ptape, "%s/%s.tape.tsv", shards_dir, specs[i].name);
+        unsigned long long d_ir = 0, t_ir = 0;
+        char vg1[128], deb1[128], g31[128], ss1[128], cpu1[128], rid1[64], att1[32];
+        char vg2[128], deb2[128], g32[128], ss2[128], cpu2[128], rid2[64], att2[32];
+        if (parse_shard_file(pdef, specs[i].name, "def", specs[i].src, specs[i].n_str,
+                             &d_ir, vg1, deb1, g31, ss1, cpu1, rid1, att1) != 0 ||
+            parse_shard_file(ptape, specs[i].name, "tape", specs[i].src, specs[i].n_str,
+                             &t_ir, vg2, deb2, g32, ss2, cpu2, rid2, att2) != 0 ||
+            !valgrind_version_matches(vg1, specs[i].vg_ver) ||
+            strcmp(vg1, vg2) != 0 || strcmp(deb1, deb2) != 0 || strcmp(g31, g32) != 0 ||
+            strcmp(ss1, ss2) != 0 || strcmp(cpu1, cpu2) != 0 || strcmp(rid1, rid2) != 0 ||
+            strcmp(att1, att2) != 0) {
+            fclose(tf); unlink(tmp_tsv); return 1;
+        }
+        if (i == 0) {
+            snprintf(ref_vg, sizeof ref_vg, "%s", vg1);
+            snprintf(ref_deb, sizeof ref_deb, "%s", deb1);
+            snprintf(ref_g3, sizeof ref_g3, "%s", g31);
+            snprintf(ref_cpu, sizeof ref_cpu, "%s", cpu1);
+            snprintf(ref_rid, sizeof ref_rid, "%s", rid1);
+            snprintf(ref_att, sizeof ref_att, "%s", att1);
+        } else if (strcmp(ref_vg, vg1) != 0 || strcmp(ref_deb, deb1) != 0 || strcmp(ref_g3, g31) != 0 ||
+                   strcmp(ref_cpu, cpu1) != 0 || strcmp(ref_rid, rid1) != 0 || strcmp(ref_att, att1) != 0) {
+            fclose(tf); unlink(tmp_tsv); return 1;
+        }
+        double r = (double)t_ir / (double)d_ir;
+        log_sum += log(r);
+        if (strcmp(specs[i].name, "hash") == 0) hash_ratio = r;
+        printf("TAPE_IR_SHADOW case=%s n=%s default_ir=%llu tape_ir=%llu ratio=%.6f\n",
+               specs[i].name, specs[i].n_str, d_ir, t_ir, r);
+        if (fprintf(tf, "%s\t%s\t%s\t%s\t%llu\t%llu\t%.6f\t%s\t%s\t%s\t%s\t%s\t%s\n",
+                    specs[i].name, specs[i].src, specs[i].n_str, ss1, d_ir, t_ir, r,
+                    vg1, deb1, g31, cpu1, rid1, att1) < 0) {
+            fclose(tf); unlink(tmp_tsv); return 1;
+        }
+    }
+    int ferr = ferror(tf);
+    if (fclose(tf) != 0 || ferr || rename(tmp_tsv, out_tsv) != 0) {
+        unlink(tmp_tsv);
+        return 1;
+    }
+    double gm = exp(log_sum / (double)CASES);
+    printf("TAPE_IR_SHADOW_SUMMARY valgrind=%s deb=%s geomean=%.6f hash_ratio=%.6f shadow=1\n",
+           ref_vg, ref_deb, gm, hash_ratio);
+    return 0;
+}
+
+static int run_agg_self_tests(void) {
+    char dir[4096], out[4096];
+    if (gate_tmp(dir, sizeof dir, "cx-ir-agg-st")) return 1;
+    snprintf(out, sizeof out, "%s/agg.tsv", dir);
+    int ok = 1;
+    for (int m = 0; m < 10 && ok; m++) {
+        /* m=0: valid 10 shards; m=1..6: tamper fib.tape src/n/deb/cpu/run_id/attempt;
+         * m=7: 13 cols; m=8: 2 lines; m=9: wrong valgrind version (3.18.1 vs pinned 3.22.0) */
+        for (int i = 0; i < CASES; i++) {
+            for (int b = 0; b < 2; b++) {
+                char p[4096];
+                snprintf(p, sizeof p, "%s/%s.%s.tsv", dir, specs[i].name, b ? "tape" : "def");
+                int hit = (b == 1 && strcmp(specs[i].name, "fib") == 0);
+                const char *src = (hit && m == 1) ? "999" : specs[i].src;
+                const char *ns  = (hit && m == 2) ? "999" : specs[i].n_str;
+                const char *deb = (hit && m == 3) ? "999" : "valgrind=1:3.22.0-0ubuntu3";
+                const char *cpu = (hit && m == 4) ? "999" : "EPYC";
+                const char *rid = (hit && m == 5) ? "999" : "42";
+                const char *att = (hit && m == 6) ? "999" : "1";
+                const char *vgv = (m == 9) ? "valgrind-3.18.1" : specs[i].vg_ver;
+                void *f = fopen(p, "wb");
+                if (!f) { ok = 0; break; }
+                fprintf(f, "%s\t%s\t%s\t%s\tsrcsha\t1000\t%s\t%s\tg3sha\t%s\t%s\t%s%s\n%s",
+                        specs[i].name, b ? "tape" : "def", src, ns, vgv, deb, cpu, rid, att,
+                        (hit && m == 7) ? "\textra" : "",
+                        (hit && m == 8) ? "second_line\n" : "");
+                fclose(f);
+            }
+        }
+        int rc = run_aggregate(dir, out);
+        if ((rc == 0) != (m == 0)) ok = 0;
+        unlink(out);
+    }
+    for (int i = 0; i < CASES; i++) {
+        char p1[4096], p2[4096];
+        snprintf(p1, sizeof p1, "%s/%s.def.tsv", dir, specs[i].name);
+        snprintf(p2, sizeof p2, "%s/%s.tape.tsv", dir, specs[i].name);
+        unlink(p1); unlink(p2);
+    }
+    rmdir(dir);
+    return ok ? 0 : 1;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--self-test") == 0) {
+        if (run_self_test() != 0 || run_agg_self_tests() != 0) return 1;
+        printf("TAPE_IR_AGG_SELFTEST PASS valid=10shards neg=9/9\n");
+        return 0;
+    }
+    if (load_specs() != 0) { fprintf(stderr, "TAPE_IR_SHADOW FAIL invalid %s\n", SPEC_TABLE); return 2; }
+    if (argc == 4 && strcmp(argv[1], "--aggregate") == 0) return run_aggregate(argv[2], argv[3]);
+    if (argc == 5 && strncmp(argv[1], "--case=", 7) == 0 && strncmp(argv[2], "--backend=", 10) == 0)
+        return run_shard(argv[1] + 7, argv[2] + 10, argv[3], argv[4]);
+    fprintf(stderr, "usage: check-tape-bench-ir-shadow (--self-test | --case=<c> --backend=<def|tape> <g3> <out> | --aggregate <dir> <out>)\n");
+    return 2;
+}
