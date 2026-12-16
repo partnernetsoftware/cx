@@ -41,7 +41,7 @@ history here (history lives in git and `release/`; superseded versions of this f
   `plans/p2-cli-design.md`, `plans/p3-workspace-design.md`, `plans/p4-spec-design.md`,
   `plans/p5-tape-ir-design.md`, `plans/p7-safety-design.md`, `plans/p7-safedel-under.md`,
   `plans/p8-cxc-container.md`, `plans/p9-libc-bridge.md`, `plans/quality-next.md`, `plans/reuse-design.md`,
-  `plans/unisacc-tools-triage.md`, `plans/devsvc-eval.md`, and `spec/`.
+  `plans/unisacc-tools-triage.md`, `plans/devsvc-eval.md`, `plans/win-pe-unwind.md`, and `spec/`.
 
 ## 2. Repository map
 
