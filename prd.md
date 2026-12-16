@@ -200,6 +200,7 @@ For the T3a performance decision, D2 supersedes the old plan's G2-b/c/d; the ext
 | P7 | Rust-grade safety (annotations/checked subsets, static proof + runtime fallback), `plans/p7-safety-design.md` | partially implemented: compile-time rejection of constant-index array overruns and three lexical patterns; Tape shadow-memory traps (NULL, OOB, UNINIT, stack-frame UAF, DIV0) in test runs only; no borrow checker, no heap use-after-free or double-free check; cx run --check planned |
 | P8 | CXC executable container, `plans/p8-cxc-container.md` | design only |
 | P9 | system libc bridge, `plans/p9-libc-bridge.md` | S1 native on four Unix targets passed (run 49005377325); FFI to OS libraries follows D7/D8 |
+| Wasm32 | WebAssembly 1.0 (`wasm32-freestanding`, ILP32) Tape lowerer and `docsearch.wasm`, `plans/wasm32-design.md` | M0 in v0.5.133 (binary emitter spike + ILP32 `sizeof`/`offsetof` gate); M1 in v0.5.134-v0.5.135; M2 in v0.5.136-v0.5.137 |
 | RW | Real-World Software: long-term compatibility and clean-room challenge targeting large real-world systems, ordered **B -> A -> C** (minimal rootless OCI container runner, BusyBox, QEMU user-mode) | long-term; Path 1 runs as non-blocking CI jobs in `cx` (SHA-256-pinned upstream tarballs, only `.cx` driver scripts and `facts/` scoreboards committed); Step B and Step A can start before threads; Step C is gated on the dedicated threads design (`v0.5.129`) and `plans/asm-and-builtins.md` A3b |
 
 #### Track RW: Real-World Software (Paths, Order B -> A -> C, and Prerequisites)
