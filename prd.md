@@ -134,7 +134,7 @@ release is named. Inventory counts do not imply a runtime pass. The
   as ordinary improvements. No new byte-target or size-thin gates are added; existing
   `facts/size-baseline.tsv` keeps its current attribution/baseline role.
 - Performance gates (`v0.5.133+`): Valgrind Callgrind Ir geomean (`<= 1.0351`, monotonic ratchet
-  in `facts/tape-bench-ir-ratchet.tsv`) is the primary blocking metric on Linux x86_64; wall-clock
+  in `facts/tape-bench-ir-ratchet.tsv`, with per-case start `<= 1.795000` and T3a switch target `<= 1.15`, plus `hash <= 1.03`) is the primary blocking metric on Linux x86_64; wall-clock
   `tape-bench` is report-only on normal pushes and blocks at freeze on the 6-round combined median
   across both freeze runs (`<= 1.06`).
 - CI: Mac ARM runs on self-hosted `m4pro` for `v*` and `lane/*` pushes (`mac_arm_runner=hosted`

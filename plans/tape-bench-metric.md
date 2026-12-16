@@ -42,3 +42,7 @@ A 的对照使用现有 `TAPE_SAMPLE` 原始配对（用例、批次、对序、
 3. **仅获批后切换**：两个独立同 SHA run 各自须过 Ir 硬门和 A 墙钟护栏；不临时换规则、不放宽预算。签发绑定链单独审签，publish 语义不变，R4/R7 仍独立执行。
 
 本稿为只读预研，未跑新 Callgrind 采样，不包含已校准的 Ir 阈值；预计开销和外推不是原生实测。
+
+## Per-case Ir ratchet start and T3a target
+
+- Initial blocking per-case Ir ceiling in `facts/tape-bench-ir-ratchet.tsv` starts at `1.795000` (lower only, matching measured `fib` `1.794869` at v0.5.134 opening); `1.15` is the T3a switch target, not the initial blocking ceiling.
