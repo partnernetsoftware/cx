@@ -484,6 +484,399 @@ static int x64_sha256_body(struct TapeImage *e, int format) {
     return 0;
 }
 
+struct X64LblKill {
+    uint32_t off;
+    uint32_t hash;
+    uint8_t kill;
+};
+
+struct X64JzLive {
+    struct X64LblKill *lbls;
+    size_t lbl_cap, lbl_len;
+    char *pool;
+    size_t pool_cap, pool_len;
+    uint8_t *l_kill;
+    size_t l_cap;
+    uint8_t *ft_kill;
+    int32_t *ft_jmp;
+    size_t jz_cap, jz_len;
+};
+
+static int x64_parse_lnum(const char *s, size_t n, size_t *out) {
+    size_t off = 0, base = 0;
+    if (n >= 2 && s[0] == 'L' && s[1] >= '0' && s[1] <= '9') {
+        off = 1; base = 0;
+    } else if (n >= 4 && s[0] == '_' && s[1] == '_' && s[2] == 'c' && s[3] >= '0' && s[3] <= '9') {
+        off = 3; base = 131072;
+    } else {
+        return 0;
+    }
+    if (n > off + 1 && s[off] == '0') return 0; /* Reject leading zeros (e.g. L01 != L1). */
+    size_t v = 0;
+    for (size_t i = off; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9') return 0;
+        v = v * 10 + (size_t)(s[i] - '0');
+        if (v >= 131072) return 0;
+    }
+    *out = base + v;
+    return 1;
+}
+
+static uint32_t x64_str_hash(const char *s) {
+    uint32_t h = 2166136261u;
+    while (*s) { h ^= (unsigned char)*s++; h *= 16777619u; }
+    return h ? h : 1u;
+}
+
+static void x64_jz_live_free(struct X64JzLive *lv) {
+    free(lv->lbls);
+    free(lv->pool);
+    free(lv->l_kill);
+    free(lv->ft_kill);
+    free(lv->ft_jmp);
+    lv->lbls = 0; lv->lbl_cap = 0; lv->lbl_len = 0;
+    lv->pool = 0; lv->pool_cap = 0; lv->pool_len = 0;
+    lv->l_kill = 0; lv->l_cap = 0;
+    lv->ft_kill = 0; lv->ft_jmp = 0; lv->jz_cap = 0; lv->jz_len = 0;
+}
+
+static int x64_jz_lbl_put(struct X64JzLive *lv, const char *name, size_t nlen, uint8_t kill) {
+    if (!kill) return 0;
+    size_t lnum;
+    if (x64_parse_lnum(name, nlen, &lnum)) {
+        if (lnum >= lv->l_cap) {
+            size_t ncap = lv->l_cap ? lv->l_cap * 2 : 8192;
+            while (ncap <= lnum) ncap *= 2;
+            uint8_t *nl = realloc(lv->l_kill, ncap);
+            if (!nl) return -1;
+            memset(nl + lv->l_cap, 0, ncap - lv->l_cap);
+            lv->l_kill = nl;
+            lv->l_cap = ncap;
+        }
+        lv->l_kill[lnum] = kill;
+        return 0;
+    }
+    if (lv->lbl_len * 2 >= lv->lbl_cap) {
+        size_t ncap = lv->lbl_cap ? lv->lbl_cap * 2 : 4096;
+        struct X64LblKill *nl = calloc(ncap, sizeof *nl);
+        if (!nl) return -1;
+        for (size_t i = 0; i < lv->lbl_cap; i++) {
+            if (!lv->lbls[i].hash) continue;
+            size_t idx = lv->lbls[i].hash & (ncap - 1);
+            while (nl[idx].hash) idx = (idx + 1) & (ncap - 1);
+            nl[idx] = lv->lbls[i];
+        }
+        free(lv->lbls);
+        lv->lbls = nl;
+        lv->lbl_cap = ncap;
+    }
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < nlen; i++) { h ^= (unsigned char)name[i]; h *= 16777619u; }
+    if (!h) h = 1u;
+    size_t idx = h & (lv->lbl_cap - 1);
+    while (lv->lbls[idx].hash) {
+        if (lv->lbls[idx].hash == h &&
+            strlen(lv->pool + lv->lbls[idx].off) == nlen &&
+            memcmp(lv->pool + lv->lbls[idx].off, name, nlen) == 0) {
+            lv->lbls[idx].kill &= kill;
+            return 0;
+        }
+        idx = (idx + 1) & (lv->lbl_cap - 1);
+    }
+    if (lv->pool_len + nlen + 1 > lv->pool_cap) {
+        size_t ncap = lv->pool_cap ? lv->pool_cap * 2 : 65536;
+        while (ncap < lv->pool_len + nlen + 1) ncap *= 2;
+        char *np = realloc(lv->pool, ncap);
+        if (!np) return -1;
+        lv->pool = np;
+        lv->pool_cap = ncap;
+    }
+    uint32_t off = (uint32_t)lv->pool_len;
+    memcpy(lv->pool + off, name, nlen);
+    lv->pool[off + nlen] = 0;
+    lv->pool_len += nlen + 1;
+    lv->lbls[idx].off = off;
+    lv->lbls[idx].hash = h;
+    lv->lbls[idx].kill = kill;
+    lv->lbl_len++;
+    return 0;
+}
+
+static uint8_t x64_jz_lbl_get(const struct X64JzLive *lv, const char *name) {
+    if (name[0] == 'L' && name[1] >= '0' && name[1] <= '9') {
+        size_t lnum;
+        if (x64_parse_lnum(name, strlen(name), &lnum))
+            return lnum < lv->l_cap ? lv->l_kill[lnum] : 0;
+    }
+    if (!lv->lbl_cap) return 0;
+    uint32_t h = x64_str_hash(name);
+    size_t idx = h & (lv->lbl_cap - 1);
+    while (lv->lbls[idx].hash) {
+        if (lv->lbls[idx].hash == h && strcmp(lv->pool + lv->lbls[idx].off, name) == 0)
+            return lv->lbls[idx].kill;
+        idx = (idx + 1) & (lv->lbl_cap - 1);
+    }
+    return 0;
+}
+
+static int x64_jz_ft_push(struct X64JzLive *lv, uint8_t kill) {
+    if (lv->jz_len >= lv->jz_cap) {
+        size_t ncap = lv->jz_cap ? lv->jz_cap * 2 : 4096;
+        uint8_t *nf = realloc(lv->ft_kill, ncap);
+        if (!nf) return -1;
+        lv->ft_kill = nf;
+        int32_t *nj = realloc(lv->ft_jmp, ncap * sizeof(int32_t));
+        if (!nj) return -1;
+        lv->ft_jmp = nj;
+        lv->jz_cap = ncap;
+    }
+    lv->ft_jmp[lv->jz_len] = -1;
+    lv->ft_kill[lv->jz_len++] = kill;
+    return 0;
+}
+
+static uint8_t x64_vreg_bit(const char *t) {
+    if (t && t[0] == 'r' && t[1] >= '0' && t[1] <= '7' && !t[2])
+        return (uint8_t)(1u << (t[1] - '0'));
+    return 0;
+}
+
+static int x64_hw_to_vreg(int hw) {
+    switch (hw) {
+    case 0: return 0; case 1: return 1; case 2: return 2; case 3: return 3;
+    case 6: return 4; case 7: return 5; case 8: return 6; case 9: return 7;
+    default: return -1;
+    }
+}
+
+/* Fast 1-instruction kill check: returns bitmask of r0..r7 provably overwritten
+ * before being read by this single instruction, or 0 conservatively. */
+/* Fast zero-loop rw check: returns 1 if instruction continues block, 0 if conservative stop. */
+static int x64_fast_rw(const char *p, uint8_t *rd, uint8_t *wr) {
+    char c0 = p[0];
+    if (c0 == 'i' && p[1] == 'm' && p[2] == 'm' && p[3] == ' ' && p[4] == 'r' && p[5] >= '0' && p[5] <= '7' && p[6] == ' ') {
+        *rd = 0; *wr = (uint8_t)(1u << (p[5] - '0')); return 1;
+    }
+    if (c0 == 'l') {
+        /* ld32s/ld32u/ld64/ld16s/ld16u/ld8s/ld8u/load64 rD rS ... */
+        const char *q = 0;
+        if (p[1] == 'd') {
+            if (p[4] == ' ') q = p + 5;
+            else if (p[5] == ' ') q = p + 6;
+            else if (p[3] == ' ') q = p + 4;
+        } else if (p[1] == 'o' && p[2] == 'a' && p[3] == 'd' && p[6] == ' ') {
+            q = p + 7;
+        }
+        if (q && q[0] == 'r' && q[1] >= '0' && q[1] <= '7' && q[2] == ' ') {
+            *wr = (uint8_t)(1u << (q[1] - '0'));
+            *rd = (q[3] == 'r' && q[4] >= '0' && q[4] <= '7' && (!q[5] || q[5] == ' ')) ? (uint8_t)(1u << (q[4] - '0')) : 0;
+            return 1;
+        }
+    }
+    if (c0 == '.') {
+        if (p[1] == 'l' && p[2] == 'e' && p[3] == 'a' && p[4] == ' ' && p[5] == 'r' && p[6] >= '0' && p[6] <= '7' && p[7] == ' ') {
+            *rd = 0; *wr = (uint8_t)(1u << (p[6] - '0')); return 1;
+        }
+        if (p[1] == 'l' && p[2] == 'd' && p[3] == ' ' && p[4] == 'r' && p[5] >= '0' && p[5] <= '7' && p[6] == ' ') {
+            *wr = (uint8_t)(1u << (p[5] - '0'));
+            *rd = (p[7] == 'r' && p[8] >= '0' && p[8] <= '7' && (!p[9] || p[9] == ' ')) ? (uint8_t)(1u << (p[8] - '0')) : 0;
+            return 1;
+        }
+    }
+    if (c0 == 'm' && p[1] == 'o' && p[2] == 'v' && p[3] == ' ' && p[4] == 'r' && p[5] >= '0' && p[5] <= '7' && p[6] == ' ' &&
+        p[7] == 'r' && p[8] >= '0' && p[8] <= '7') {
+        *rd = (uint8_t)(1u << (p[8] - '0')); *wr = (uint8_t)(1u << (p[5] - '0')); return 1;
+    }
+    if ((c0 == 'a' && p[1] == 'd' && p[2] == 'd' && p[3] == '6' && p[4] == '4' && p[5] == ' ') ||
+        (c0 == 's' && p[1] == 'u' && p[2] == 'b' && p[3] == '6' && p[4] == '4' && p[5] == ' ')) {
+        if (p[6] == 'r' && p[7] >= '0' && p[7] <= '7' && p[8] == ' ' &&
+            p[9] == 'r' && p[10] >= '0' && p[10] <= '7' && p[11] == ' ' &&
+            p[12] == 'r' && p[13] >= '0' && p[13] <= '7') {
+            *rd = (uint8_t)((1u << (p[10] - '0')) | (1u << (p[13] - '0')));
+            *wr = (uint8_t)(1u << (p[7] - '0'));
+            return 1;
+        }
+    }
+    if (c0 == 's' && p[1] == 't') {
+        /* store64/store32/st64/st32 rA off rV: reads rA and rV, writes nothing */
+        const char *q = 0;
+        if (p[2] == 'o' && p[3] == 'r' && p[4] == 'e') {
+            if (p[7] == ' ') q = p + 8;
+            else if (p[6] == ' ') q = p + 7;
+        } else if (p[4] == ' ') q = p + 5;
+        else if (p[3] == ' ') q = p + 4;
+        if (q) {
+            uint8_t r = (q[0] == 'r' && q[1] >= '0' && q[1] <= '7' && q[2] == ' ') ? (uint8_t)(1u << (q[1] - '0')) : 0;
+            /* Conservative: also mark r0..r7 if last token is a register; skip to last space */
+            const char *s = q;
+            while (*s && *s != ' ') s++;
+            if (*s == ' ') s++;
+            while (*s && *s != ' ') s++;
+            if (*s == ' ' && s[1] == 'r' && s[2] >= '0' && s[2] <= '7') r |= (uint8_t)(1u << (s[2] - '0'));
+            *rd = r; *wr = 0; return 1;
+        }
+    }
+    if (c0 == 'r' && p[1] == 'e' && p[2] == 't' && (!p[3] || p[3] == ' ')) {
+        if (p[3] == ' ' && p[4] == 'r' && p[5] >= '0' && p[5] <= '7' && (!p[6] || p[6] == ' ')) {
+            uint8_t rb = (uint8_t)(1u << (p[5] - '0'));
+            *rd = rb; *wr = (uint8_t)(0xFFu & ~rb);
+        } else {
+            *rd = 1u; *wr = 0xFEu;
+        }
+        return 0;
+    }
+    *rd = 0xFF; *wr = 0; return 0;
+}
+
+static void x64_scan_jz_liveness(FILE *f, struct X64JzLive *lv) {
+    char *buf = malloc(65537);
+    if (!buf) return;
+    lv->l_kill = calloc(262144, 1);
+    lv->l_cap = lv->l_kill ? 262144 : 0;
+    lv->ft_kill = malloc(65536);
+    lv->ft_jmp = malloc(65536 * sizeof(int32_t));
+    lv->jz_cap = (lv->ft_kill && lv->ft_jmp) ? 65536 : 0;
+    size_t pos = 0, end = 0;
+    char line[1024];
+    int has_lbl = 0, has_ft = 0, lbl_saw_inst = 0, lbl_steps = 0, ft_steps = 0;
+    uint8_t lbl_used = 0, lbl_kill = 0, ft_used = 0, ft_kill = 0;
+    int pend_n = 0;
+    int pend_is_lnum[8];
+    size_t pend_lnum[8];
+    char pend_lbl[8][256];
+    size_t pend_len[8];
+    size_t cur_ft_idx = 0;
+    for (;;) {
+        if (pos >= end) {
+            end = fread(buf, 1, 65536, f);
+            pos = 0;
+            if (end == 0) break;
+        }
+        char *lp;
+        size_t linelen;
+        char *nl = memchr(buf + pos, '\n', end - pos);
+        if (nl) {
+            lp = buf + pos;
+            linelen = (size_t)(nl - lp);
+            pos = (size_t)(nl - buf) + 1;
+            if (linelen >= sizeof(line)) {
+                if (linelen >= 5 && lp[0] == '.' && lp[1] == 's' && lp[2] == 't' && lp[3] == 'r' && lp[4] == ' ')
+                    continue;
+                free(buf); x64_jz_live_free(lv); fseek(f, 0, SEEK_SET); return;
+            }
+            if (!has_lbl && !has_ft && linelen > 0 && lp[0] != 'j' && lp[0] != ' ' && lp[0] != '\t' && lp[linelen - 1] != ':' && lp[linelen - 1] != '\r')
+                continue;
+            lp[linelen] = 0;
+        } else {
+            linelen = 0;
+            for (;;) {
+                size_t chunk = end - pos;
+                if (linelen + chunk >= sizeof(line)) {
+                    free(buf); x64_jz_live_free(lv); fseek(f, 0, SEEK_SET); return;
+                }
+                if (chunk) { memcpy(line + linelen, buf + pos, chunk); linelen += chunk; }
+                end = fread(buf, 1, 65536, f);
+                pos = 0;
+                if (end == 0) break;
+                nl = memchr(buf, '\n', end);
+                if (nl) {
+                    chunk = (size_t)(nl - buf);
+                    if (linelen + chunk >= sizeof(line)) {
+                        free(buf); x64_jz_live_free(lv); fseek(f, 0, SEEK_SET); return;
+                    }
+                    if (chunk) { memcpy(line + linelen, buf, chunk); linelen += chunk; }
+                    pos = chunk + 1;
+                    break;
+                }
+            }
+            line[linelen] = 0;
+            lp = line;
+        }
+        if (linelen == 0) continue;
+        char *p = lp;
+        if (*p == ' ' || *p == '\t') { while (*p == ' ' || *p == '\t') p++; }
+        if (!*p || *p == '#' || *p == '\r') continue;
+        size_t plen = linelen - (size_t)(p - lp);
+        if (plen > 0 && p[plen - 1] == '\r') plen--;
+        if (plen == 0) continue;
+        if (p[plen - 1] == ':') {
+            if (has_lbl && lbl_saw_inst) {
+                if (lbl_kill) {
+                    for (int pi = 0; pi < pend_n; pi++) {
+                        if (pend_is_lnum[pi] && pend_lnum[pi] < lv->l_cap) lv->l_kill[pend_lnum[pi]] = lbl_kill;
+                        else if (!pend_is_lnum[pi]) x64_jz_lbl_put(lv, pend_lbl[pi], pend_len[pi], lbl_kill);
+                    }
+                }
+                pend_n = 0; has_lbl = 0; lbl_saw_inst = 0; lbl_used = 0; lbl_kill = 0; lbl_steps = 0;
+            }
+            if (has_ft) { lv->ft_kill[cur_ft_idx] = ft_kill; has_ft = 0; ft_steps = 0; }
+            size_t nl_len = plen - 1;
+            if (pend_n < 8) {
+                if (x64_parse_lnum(p, nl_len, &pend_lnum[pend_n])) {
+                    pend_is_lnum[pend_n++] = 1; has_lbl = 1;
+                } else if (nl_len < 256) {
+                    memcpy(pend_lbl[pend_n], p, nl_len);
+                    pend_lbl[pend_n][nl_len] = 0;
+                    pend_len[pend_n] = nl_len;
+                    pend_is_lnum[pend_n++] = 0; has_lbl = 1;
+                }
+            }
+            continue;
+        }
+        if (has_lbl || has_ft) {
+            uint8_t rd, wr;
+            int cont = x64_fast_rw(p, &rd, &wr);
+            if (has_lbl) {
+                lbl_saw_inst = 1;
+                lbl_used |= (uint8_t)(rd & ~lbl_kill);
+                lbl_kill |= (uint8_t)(wr & ~lbl_used);
+                if (!cont || ++lbl_steps >= 3 || (uint8_t)(lbl_used | lbl_kill) == 0xFFu) {
+                    if (lbl_kill) {
+                        for (int pi = 0; pi < pend_n; pi++) {
+                            if (pend_is_lnum[pi] && pend_lnum[pi] < lv->l_cap) lv->l_kill[pend_lnum[pi]] = lbl_kill;
+                            else if (!pend_is_lnum[pi]) x64_jz_lbl_put(lv, pend_lbl[pi], pend_len[pi], lbl_kill);
+                        }
+                    }
+                    pend_n = 0; has_lbl = 0; lbl_saw_inst = 0; lbl_used = 0; lbl_kill = 0; lbl_steps = 0;
+                }
+            }
+            if (has_ft) {
+                if (!ft_kill && !ft_used && p[0] == 'j' && p[1] == 'u' && p[2] == 'm' && p[3] == 'p' && p[4] == ' ') {
+                    size_t jl = 0;
+                    if (x64_parse_lnum(p + 5, plen - 5, &jl)) lv->ft_jmp[cur_ft_idx] = (int32_t)jl;
+                }
+                ft_used |= (uint8_t)(rd & ~ft_kill);
+                ft_kill |= (uint8_t)(wr & ~ft_used);
+                if (!cont || ++ft_steps >= 3 || (uint8_t)(ft_used | ft_kill) == 0xFFu) {
+                    lv->ft_kill[cur_ft_idx] = ft_kill; has_ft = 0; ft_steps = 0;
+                }
+            }
+        }
+        if (p[0] == 'j' && p[1] == 'u' && p[2] == 'm' && p[3] == 'p' && p[4] == 'z' && (p[5] == ' ' || p[5] == '\t')) {
+            cur_ft_idx = lv->jz_len;
+            if (cur_ft_idx < lv->jz_cap) {
+                lv->ft_jmp[cur_ft_idx] = -1;
+                lv->ft_kill[lv->jz_len++] = 0;
+                has_ft = 1; ft_used = 0; ft_kill = 0; ft_steps = 0;
+            } else if (x64_jz_ft_push(lv, 0) == 0) {
+                has_ft = 1; ft_used = 0; ft_kill = 0; ft_steps = 0;
+            }
+        }
+    }
+    free(buf);
+    fseek(f, 0, SEEK_SET);
+}
+
+static int x64_jz_dst_dead(const struct X64JzLive *lv, size_t jz_idx, const char *sym, int hw_reg) {
+    int vr = x64_hw_to_vreg(hw_reg);
+    if (vr < 0 || jz_idx >= lv->jz_len) return 0;
+    uint8_t bit = (uint8_t)(1u << vr);
+    uint8_t fk = lv->ft_kill[jz_idx];
+    if (!(fk & bit) && lv->ft_jmp && lv->ft_jmp[jz_idx] >= 0 && (size_t)lv->ft_jmp[jz_idx] < lv->l_cap)
+        fk = lv->l_kill[lv->ft_jmp[jz_idx]];
+    return (fk & bit) != 0 && (x64_jz_lbl_get(lv, sym) & bit) != 0;
+}
+
 static int x64_build_image(struct TapeImage *e, const char *tape_path, int format) {
     int darwin = format == X64_IMAGE_DARWIN;
     int win_pe = format == 3;
@@ -531,6 +924,9 @@ static int x64_build_image(struct TapeImage *e, const char *tape_path, int forma
 
     FILE *f = fopen(tape_path, "r");
     if (!f) return -1;
+    struct X64JzLive jz_live = {0};
+    x64_scan_jz_liveness(f, &jz_live);
+    size_t jz_idx = 0;
     struct TapeLowerInput in = {0};
     int need_memcmp = 0, need_sha256 = 0;
     int read_rc, op;
@@ -1111,6 +1507,27 @@ static int x64_build_image(struct TapeImage *e, const char *tape_path, int forma
                 if (prev_count) e1(e, (unsigned char)prev_count);
                 goto call_done;
             }
+            int thread_op = op == 29 ? tape_linux_thread_op(sym) : 0;
+            if (thread_op) {
+                if (format != X64_IMAGE_ELF || win_pe) goto invalid_mem;
+                x64_mat_all_imm(e, &dirty_mask, imm_val);
+                if (thread_op != TAPE_THREAD_START) {
+                    if (thread_op == TAPE_THREAD_GET) x64_mov_rr(e, 2, 12);
+                    else x64_mov_rr(e, 12, 0);
+                    goto call_done;
+                }
+                int size = 0;
+                const unsigned char *code = asm_x64_linux_thread_start(&size);
+                if (!x64_code_room(e, size + 18)) goto invalid_mem;
+                x64_mov_rr(e, 7, 0);
+                x64_mov_rr(e, 6, 1);
+                x64_mem(e, 0, 8, 2, 9, 16);
+                x64_mem(e, 0, 8, 1, 9, 24);
+                x64_mem(e, 0, 8, 8, 9, 32);
+                memcpy(e->code + e->len, code, (size_t)size);
+                e->len += size;
+                goto call_done;
+            }
             if (darwin && op == 29) {
                 x64_mat_all_imm(e, &dirty_mask, imm_val);
                 if (!strcmp(sym, "__tape_darwin_envp")) {
@@ -1131,17 +1548,22 @@ static int x64_build_image(struct TapeImage *e, const char *tape_path, int forma
                 }
             }
             if (op == 28 && vr[0] == prev_cmp_dst) {
-                /* Fuse cmp + setcc + movzx + test + jz into cmp + j<inv_cc>.
-                 * Materialize any pending immediates with mov (never xor) to preserve EFLAGS. */
+                /* Only rewind setcc + movzx when dst is provably overwritten before
+                 * any read on both fallthrough and jump target paths; otherwise keep
+                 * setcc + movzx (neither modifies EFLAGS) and still fuse test + jz.
+                 * Materialize pending immediates with mov (never xor) to preserve EFLAGS. */
                 static const unsigned char inv_jcc[] = {0x8d, 0x8f, 0x83, 0x87, 0x85, 0x84};
-                e->len = prev_cmp_pos;
+                if (x64_jz_dst_dead(&jz_live, jz_idx, sym, vr[0]))
+                    e->len = prev_cmp_pos;
                 for (uint32_t m = dirty_mask, r = 0; m; r++, m >>= 1) if (m & 1u) x64_mov_ri(e, (int)r, imm_val[r]);
                 dirty_mask = 0;
                 e1(e, 0x0f); e1(e, inv_jcc[prev_cmp_op - 15]);
+                jz_idx++;
             } else if (op == 28) {
                 x64_mat_all_imm(e, &dirty_mask, imm_val);
                 e_rex(e, 1, vr[0], 0, vr[0]); e1(e, 0x85); e_modrm(e, 3, vr[0], vr[0]);
                 e1(e, 0x0f); e1(e, 0x84); /* jz rel32 */
+                jz_idx++;
             } else {
                 x64_mat_all_imm(e, &dirty_mask, imm_val);
                 if (op == 27 && strlen(sym) < sizeof last_jmp_sym) {
@@ -1275,7 +1697,9 @@ static int x64_build_image(struct TapeImage *e, const char *tape_path, int forma
             in.reason = "unimplemented opcode";
         invalid_mem:
             tape_lower_refuse(&in, "x64");
-            fclose(f); return -1;
+            x64_jz_live_free(&jz_live);
+            x64_jz_live_free(&jz_live);
+    fclose(f); return -1;
         }
     }
     if (read_rc < 0) goto invalid_mem;
@@ -1283,7 +1707,7 @@ static int x64_build_image(struct TapeImage *e, const char *tape_path, int forma
     if (need_sha256 && x64_sha256_body(e, format)) goto invalid_mem;
     e->entry = in.saw_entry ? "__entry" : "main";
     if (format != X64_IMAGE_CXTB && in.saw_entry) strcpy(e->fixes.entries[0].name, "__entry");
-    if (darwin) { fclose(f); return 0; }
+    if (darwin) { x64_jz_live_free(&jz_live); fclose(f); return 0; }
     if (in.is_stdio) {
         if (!x64_code_room(e, 64)) goto invalid_mem;
         int save_len = e->len;
@@ -1337,6 +1761,7 @@ static int x64_build_image(struct TapeImage *e, const char *tape_path, int forma
         x64_mov_rr(e, 0, 15);
         e1(e, 0xc3);
     }
+    x64_jz_live_free(&jz_live);
     fclose(f);
     return 0;
 }

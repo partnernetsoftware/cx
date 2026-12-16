@@ -33,6 +33,11 @@ file in English. No emoji, no circled numbers, arrows written as `->`.
   Local development tools read `$CX_PKGS` (default `~/repos/cx-pkgs`) and refuse a dirty checkout
   or a HEAD different from the pin. CI checks out cx-pkgs at that exact commit.
 - Checked by: the pin check in the build tools and the CI cx-pkgs checkout step.
+- Layered freeze alignment (`company-dev-hub/docs/products/cx-freeze-spec.md` v1.5): base
+  sealing (F3/F4) requires the 8-capability complete basis to pass its 6-target probe suite
+  (target `v0.5.140` for full F5/F6/F8/F9 freeze); during the pre-`v0.5.140` breaking window,
+  only `agy2` (`bbt-zgrid`) is protected; until the Tape front-end resolves Darwin `__syscall*`
+  refusal, `osx` targets retain the legacy backend as default.
 
 ## 3. Tests are the product's quality; do not bend them
 
@@ -90,6 +95,16 @@ For every silent wrong value or crash, the same round also:
   Tape compilation cost measures G3 compiling cx with `--via-tape` divided by G3
   compiling cx without it (initial ceiling 10.5x, lower only). Record both separately
   from the five-program execution geomean; neither substitutes for the other.
+- Codegen / lowerer / Tape dual lane guard: any commit touching `src/cx_codegen_*.cx`,
+  `src/cx_lower_*.cx`, or `src/cx_tape_*.cx` must first obtain green `compile-ir.yml`
+  (`valgrind-3.22.0`) and `cx-ape-matrix.yml` runs on a `lane/*` branch and record both
+  `Lane-Ir: <run_id>` and `Lane-APE: <run_id>` in the commit message before landing on `vX.Y.Z`
+  (mechanically verified for `lane/*` branch, exact tree match, and green jobs by
+  `tools/check-lowerer-ir-guard.cx`); commits touching `facts/size-baseline.tsv`,
+  `tools/*size*`, or `tools/ape-*` likewise require a green `Lane-APE: <run_id>` run on `lane/*`.
+  Before pushing a codegen/lowerer/Tape commit, run the local relative Callgrind Ir screen (`tools/check-lowerer-ir-guard.cx --check-local-rel`) comparing parent vs
+  candidate `tape/default` ratios across all 5 cases; any case regressing by `> 0.5%` is refused
+  (absolute ceilings remain authoritative on CI `valgrind-3.22.0`).
 - Release: freeze commit on the version branch; Tape self-host and native 6-cell CI green on that exact commit
   (blocking cells as listed in the workflow); independent verifier sign-off; English notes with a
   fixed-in table and a generated platform section; tag only `vX.Y.Z`; promote; re-download and
