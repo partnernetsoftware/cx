@@ -236,9 +236,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 2e89c8cc4bfdc76e -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_2e89c8cc4bfdc76e
-#define CXIF_cx_tape_front_2e89c8cc4bfdc76e
+/* CXIF v0 module cx_tape_front src-sha256 f637b05f906cab11 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_f637b05f906cab11
+#define CXIF_cx_tape_front_f637b05f906cab11
 struct FeAttrs { int align, packed, layout, priority[2]; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
 enum { FE_SYMBOL_CAP = 8192, FE_NAME_CAP = 128, FE_FIELD_CAP = 1024, FE_MAX_LOOPS = 16 };
@@ -331,13 +331,11 @@ int asm_x64_atomic(unsigned char *b, int *n, int cap, int op, int width);
     !defined(CX_SEED_SKIP_cx_tape_codec) && \
     !defined(CX_SEED_SKIP_cx_asm_x86_64) && \
     !defined(CX_SEED_SKIP_cx_lower_x64)
-/* CXIF v0 module cx_lower_x64 src-sha256 c028919653365db8 -- generated, do not edit */
-#ifndef CXIF_cx_lower_x64_c028919653365db8
-#define CXIF_cx_lower_x64_c028919653365db8
+/* CXIF v0 module cx_lower_x64 src-sha256 22055c702853efd8 -- generated, do not edit */
+#ifndef CXIF_cx_lower_x64_22055c702853efd8
+#define CXIF_cx_lower_x64_22055c702853efd8
 struct X64FpSlot { int w, has_reg, reg, has_base, breg, has_zext32; int32_t off, bdisp; };
 enum { X64_IMAGE_ELF, X64_IMAGE_CXTB, X64_IMAGE_DARWIN };
-struct X64LblKill { uint32_t off; uint32_t hash; uint8_t kill; };
-struct X64JzLive { struct X64LblKill *lbls; size_t lbl_cap, lbl_len; char *pool; size_t pool_cap, pool_len; uint8_t *l_kill; size_t l_cap; uint8_t *ft_kill; size_t jz_cap, jz_len; };
 struct CxtbHotRec { uint32_t magic, ver; uint64_t dev, ino, size; int64_t mtime_sec, mtime_nsec; unsigned char key_digest[32]; };
 int tape_darwin_x64(struct TapeImage *e, const char *tape_path);
 int tape_lower_x64_elf(const char *tape_path, const char *elf_path);
