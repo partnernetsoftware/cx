@@ -148,9 +148,10 @@ int builtin_abi_undeclared(const char *name);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_abi_return)
-/* CXIF v0 module cx_abi_return src-sha256 2fef136eee70e233 -- generated, do not edit */
-#ifndef CXIF_cx_abi_return_2fef136eee70e233
-#define CXIF_cx_abi_return_2fef136eee70e233
+/* CXIF v0 module cx_abi_return src-sha256 55348eb3cdd9cd6c -- generated, do not edit */
+#ifndef CXIF_cx_abi_return_55348eb3cdd9cd6c
+#define CXIF_cx_abi_return_55348eb3cdd9cd6c
+const char *fe_atexit_source(void);
 int fe_abi_return_extend(int width, int is_unsigned);
 void fe_arity_error(const char *name, int expected, int got, int variadic);
 int fe_bit_overflow_arity(const char *name);
