@@ -45,6 +45,7 @@
   - `osx/x86_64` indirect calls returning `double` do not read from `xmm0`;
   - `x86_64` variadic calls do not set `%al`;
   - `osx/arm64` variadic arguments are passed in registers instead of on the stack.
+- **Default backend `atexit` handlers not invoked (B3, scheduled for `v0.5.134`)**: Programs compiled with the default backend do not invoke handlers registered with `atexit`, both on returning from `main` and on explicit `exit()` calls (measured on Linux x86_64; workaround: compile with `--via-tape`).
 
 ## Platform Support
 
