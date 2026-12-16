@@ -33,7 +33,7 @@ file in English. No emoji, no circled numbers, arrows written as `->`.
   Local development tools read `$CX_PKGS` (default `~/repos/cx-pkgs`) and refuse a dirty checkout
   or a HEAD different from the pin. CI checks out cx-pkgs at that exact commit.
 - Checked by: the pin check in the build tools and the CI cx-pkgs checkout step.
-- Layered freeze alignment (`company-dev-hub/docs/products/cx-freeze-spec.md` v1.2): kernel
+- Layered freeze alignment (`company-dev-hub/docs/products/cx-freeze-spec.md` v1.5): base
   sealing (F3/F4) requires the 8-capability complete basis to pass its 6-target probe suite
   (target `v0.5.140` for full F5/F6/F8/F9 freeze); during the pre-`v0.5.140` breaking window,
   only `agy2` (`bbt-zgrid`) is protected; until the Tape front-end resolves Darwin `__syscall*`

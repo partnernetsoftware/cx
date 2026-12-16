@@ -175,8 +175,8 @@ Product priority (owner): features and speed first; size follows from reuse and 
 
 For the T3a performance decision, D2 supersedes the old plan's G2-b/c/d; the extra 1.10x compiler ratio, replay and image-size targets, and R7 are tracking metrics, not switch gates.
 
-- **Layered freeze spec (`company-dev-hub/docs/products/cx-freeze-spec.md` v1.2)**:
-  - **Kernel-completeness sealing criterion (F3/F4)**: the kernel is sealed once the 8-capability
+- **Layered freeze spec (`company-dev-hub/docs/products/cx-freeze-spec.md` v1.5)**:
+  - **Base-completeness sealing criterion (F3/F4)**: the base layer is sealed once the 8-capability
     complete basis (trap, symbol binding, foreign callout, callback, machine-code/intrinsics,
     language primitives, process state, async entry) passes its 6-target probe suite (target
     `v0.5.138`–`v0.5.140`); `F5` (`std`), `F6` (`pkgs` L1), `F8` (file formats), and `F9` (CLI)
