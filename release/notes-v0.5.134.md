@@ -27,6 +27,8 @@
 - **Darwin allocation overhead**: The default runtime's `malloc` can issue a separate `mmap` per allocation, increasing overhead for workloads that make many small allocations.
 - **Windows narrow `argv`**: Characters outside the active Windows code page may not survive in narrow command-line arguments.
 - **x86_64 SysV mixed variadic calls through function pointers**: Indirect calls to host variadic functions can pass incorrect values when integer and floating-point arguments are mixed. The fix is scheduled for Plan B Step 3 in `v0.5.135`.
+- **Argument count limits**: Default backend regular calls and definitions support up to 24 arguments; struct-member function pointer calls support up to 6 on x86_64 (12 for explicit native ABI) and 8 on arm64. Exceeding these limits fails at compile time (no silent wrong value); `--via-tape` supports up to 32.
+- **Trailing member array bounds-check inconsistency**: The arm64 default backend traps (`SIGTRAP`) on out-of-bounds access to C89 flex-array struct hacks such as `char s[1]`, while x86_64 does not check. Use C99 `s[]` instead.
 
 ## Platform Status
 
