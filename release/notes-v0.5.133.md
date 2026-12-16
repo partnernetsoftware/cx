@@ -47,6 +47,7 @@
   - `osx/arm64` variadic arguments are passed in registers instead of on the stack.
 - **Default backend `atexit` handlers not invoked (B3, scheduled for `v0.5.134`)**: Programs compiled with the default backend do not invoke handlers registered with `atexit`, both on returning from `main` and on explicit `exit()` calls (measured on Linux x86_64; workaround: compile with `--via-tape`).
 - **Windows non-ASCII command-line arguments (scheduled for `v0.5.135`)**: On Windows, programs that read narrow `argv` may receive non-ASCII arguments in the active code page rather than UTF-8. Characters not representable in that code page may be lost.
+- **x86_64 host variadic calls via function pointer (mixed int/float)**: Calling a host SysV x86_64 variadic function through a function pointer with mixed integer and floating-point arguments may pass incorrect argument values.
 
 ## Platform Support
 
