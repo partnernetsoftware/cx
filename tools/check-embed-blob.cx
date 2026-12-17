@@ -1,0 +1,846 @@
+/* tools/check-embed-blob.cx -- program-supplied image blocks (G6, plans/g6-embed-blob.md).
+ *
+ * Usage: check-embed-blob CX_BIN ABS_SCRATCH_DIR lnx|osx|win
+ * One OS family per run (three gate rows keep each window short); the size-cap pair runs with lnx.
+ *
+ * Builds a small program for all six targets, on the default backend and with --via-tape,
+ * with `cx build --embed KIND=FILE` and with the `#pragma cx embed` / `#pragma cx image`
+ * source forms, then reads the image back and compares the placed bytes to the input:
+ *   PE:     resource directory (type/name/lang -> data bytes), named sections, Subsystem,
+ *           SizeOfStackReserve.
+ *   ELF:    PT_NOTE bytes, named sections from the section header table, PT_GNU_STACK size.
+ *   Mach-O: named sections in LC_SEGMENT_64, LC_MAIN stacksize.
+ * Every refusal class of the design has a case and must name its CXM code.  Without any
+ * embed request, and with pragmas that restate the defaults, the image must be byte-identical.
+ * Prints CHECK_EMBED_BLOB PASS|FAIL; exit 0 on PASS, 1 on FAIL, 2 when it cannot run. */
+
+enum { EB_CAP = 8388608, EB_MAX_CASES = 256 };
+
+static char g_cx[512], g_dir[512];
+static int g_fail, g_ran;
+
+static void fail(const char *name, const char *why) {
+    printf("CHECK_EMBED_BLOB FAIL case=%s %s\n", name, why);
+    g_fail++;
+}
+
+static int write_file(const char *path, const unsigned char *b, size_t n) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    if (n && fwrite(b, 1, n, f) != n) { fclose(f); return -1; }
+    return fclose(f) ? -1 : 0;
+}
+
+static unsigned char *read_file(const char *path, size_t *n) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 0) { fclose(f); return 0; }
+    unsigned char *b = malloc((size_t)sz + 1);
+    if (!b) { fclose(f); return 0; }
+    *n = fread(b, 1, (size_t)sz, f);
+    fclose(f);
+    return b;
+}
+
+static void path_of(char *out, size_t cap, const char *leaf) {
+    snprintf(out, cap, "%s/%s", g_dir, leaf);
+}
+
+static uint16_t rd16(const unsigned char *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+static uint32_t rd32(const unsigned char *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
+static uint64_t rd64(const unsigned char *p) { return (uint64_t)rd32(p) | ((uint64_t)rd32(p + 4) << 32); }
+static void wr16(unsigned char *p, uint32_t v) { p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); }
+static void wr32(unsigned char *p, uint32_t v) { wr16(p, v); wr16(p + 2, v >> 16); }
+
+/* ---------------------------------------------------------------- input builders */
+
+/* .res builder: records are appended to g_res; TYPE/NAME are an id (0xFFFF form) or a
+ * UTF-16 string. */
+static unsigned char g_res[65536];
+static size_t g_res_len;
+
+static size_t res_id(unsigned char *p, const char *s, unsigned id) {
+    if (!s) { wr16(p, 0xffff); wr16(p + 2, id); return 4; }
+    size_t n = 0;
+    while (*s) { wr16(p + n, (unsigned char)*s++); n += 2; }
+    wr16(p + n, 0);
+    return n + 2;
+}
+
+static void res_begin(void) {
+    memset(g_res, 0, sizeof g_res);
+    /* the empty first record: DataSize 0, HeaderSize 32, TYPE 0, NAME 0 */
+    wr32(g_res + 4, 32);
+    wr16(g_res + 8, 0xffff);
+    wr16(g_res + 12, 0xffff);
+    g_res_len = 32;
+}
+
+static void res_add(const char *tname, unsigned tid, const char *nname, unsigned nid,
+                    unsigned lang, const unsigned char *data, size_t len) {
+    unsigned char *h = g_res + g_res_len;
+    size_t n = 8;
+    n += res_id(h + n, tname, tid);
+    n += res_id(h + n, nname, nid);
+    n = (n + 3) & ~(size_t)3;
+    /* DataVersion, MemoryFlags, LanguageId, Version, Characteristics */
+    wr16(h + n + 4, 0x1030);
+    wr16(h + n + 6, lang);
+    n += 16;
+    wr32(h, (uint32_t)len);
+    wr32(h + 4, (uint32_t)n);
+    memcpy(h + n, data, len);
+    g_res_len += (n + len + 3) & ~(size_t)3;
+}
+
+static size_t note_add(unsigned char *p, const char *name, uint32_t type, const unsigned char *desc, size_t dlen) {
+    size_t nl = strlen(name) + 1;
+    wr32(p, (uint32_t)nl);
+    wr32(p + 4, (uint32_t)dlen);
+    wr32(p + 8, type);
+    memcpy(p + 12, name, nl);
+    size_t off = 12 + ((nl + 3) & ~(size_t)3);
+    memcpy(p + off, desc, dlen);
+    return off + ((dlen + 3) & ~(size_t)3);
+}
+
+/* ---------------------------------------------------------------- image readers */
+
+struct Blob { const unsigned char *p; size_t n; int found; };
+
+/* PE: find a resource leaf by (type, name, lang); string ids are matched by ASCII text. */
+static int pe_hdr(const unsigned char *b, size_t n, const unsigned char **sec, int *nsec, const unsigned char **opt) {
+    if (n < 0x200 || b[0] != 'M' || b[1] != 'Z') return -1;
+    uint32_t pe = rd32(b + 60);
+    if (pe + 24 + 240 > n || rd32(b + pe) != 0x4550) return -1;
+    *nsec = rd16(b + pe + 6);
+    *opt = b + pe + 24;
+    *sec = *opt + rd16(b + pe + 20);
+    if ((size_t)(*sec - b) + (size_t)*nsec * 40 > n) return -1;
+    return 0;
+}
+
+static long pe_rva_off(const unsigned char *b, size_t n, uint32_t rva) {
+    const unsigned char *sec, *opt; int ns;
+    if (pe_hdr(b, n, &sec, &ns, &opt)) return -1;
+    for (int i = 0; i < ns; i++) {
+        const unsigned char *s = sec + i * 40;
+        uint32_t va = rd32(s + 12), vs = rd32(s + 8), raw = rd32(s + 16), off = rd32(s + 20);
+        if (rva >= va && rva < va + (vs > raw ? vs : raw)) return (long)(off + (rva - va));
+    }
+    return -1;
+}
+
+static int pe_id_eq(const unsigned char *rsrc, size_t rlen, uint32_t ent, const char *name, unsigned id) {
+    if (!(ent & 0x80000000u)) return !name && ent == id;
+    if (!name) return 0;
+    uint32_t o = ent & 0x7fffffffu;
+    if (o + 2 > rlen) return 0;
+    unsigned len = rd16(rsrc + o);
+    if (len != strlen(name) || o + 2 + len * 2 > rlen) return 0;
+    for (unsigned i = 0; i < len; i++)
+        if (rd16(rsrc + o + 2 + i * 2) != (unsigned char)name[i]) return 0;
+    return 1;
+}
+
+static long pe_dir_find(const unsigned char *rsrc, size_t rlen, uint32_t dir, const char *name, unsigned id) {
+    if (dir + 16 > rlen) return -1;
+    unsigned cnt = rd16(rsrc + dir + 12) + rd16(rsrc + dir + 14);
+    for (unsigned i = 0; i < cnt; i++) {
+        uint32_t e = dir + 16 + i * 8;
+        if (e + 8 > rlen) return -1;
+        if (pe_id_eq(rsrc, rlen, rd32(rsrc + e), name, id)) return (long)rd32(rsrc + e + 4);
+    }
+    return -1;
+}
+
+static struct Blob pe_resource(const unsigned char *b, size_t n, const char *tname, unsigned tid,
+                               const char *nname, unsigned nid, unsigned lang) {
+    struct Blob r = {0, 0, 0};
+    const unsigned char *sec, *opt; int ns;
+    if (pe_hdr(b, n, &sec, &ns, &opt)) return r;
+    uint32_t rva = rd32(opt + 112 + 2 * 8), size = rd32(opt + 112 + 2 * 8 + 4);
+    long off = pe_rva_off(b, n, rva);
+    if (!rva || off < 0 || (size_t)off + size > n) return r;
+    const unsigned char *rs = b + off;
+    long t = pe_dir_find(rs, size, 0, tname, tid);
+    if (t < 0 || !(t & 0x80000000L)) return r;
+    long m = pe_dir_find(rs, size, (uint32_t)t & 0x7fffffffu, nname, nid);
+    if (m < 0 || !(m & 0x80000000L)) return r;
+    long l = pe_dir_find(rs, size, (uint32_t)m & 0x7fffffffu, 0, lang);
+    if (l < 0 || (l & 0x80000000L) || (size_t)l + 16 > size) return r;
+    uint32_t drva = rd32(rs + l), dlen = rd32(rs + l + 4);
+    if (drva < rva || drva + dlen > rva + size) return r;  /* data must sit inside .rsrc */
+    long doff = pe_rva_off(b, n, drva);
+    if (doff < 0 || (size_t)doff + dlen > n) return r;
+    r.p = b + doff; r.n = dlen; r.found = 1;
+    return r;
+}
+
+static int pe_resource_count(const unsigned char *b, size_t n) {
+    const unsigned char *sec, *opt; int ns;
+    if (pe_hdr(b, n, &sec, &ns, &opt)) return -1;
+    uint32_t rva = rd32(opt + 112 + 16), size = rd32(opt + 112 + 20);
+    long off = pe_rva_off(b, n, rva);
+    if (off < 0 || size < 16) return -1;
+    const unsigned char *rs = b + off;
+    int leaves = 0;
+    unsigned c0 = rd16(rs + 12) + rd16(rs + 14);
+    for (unsigned i = 0; i < c0; i++) {
+        uint32_t d1 = rd32(rs + 16 + i * 8 + 4) & 0x7fffffffu;
+        if (d1 + 16 > size) return -1;
+        unsigned c1 = rd16(rs + d1 + 12) + rd16(rs + d1 + 14);
+        for (unsigned j = 0; j < c1; j++) {
+            uint32_t d2 = rd32(rs + d1 + 16 + j * 8 + 4) & 0x7fffffffu;
+            if (d2 + 16 > size) return -1;
+            leaves += rd16(rs + d2 + 12) + rd16(rs + d2 + 14);
+        }
+    }
+    return leaves;
+}
+
+static struct Blob pe_section(const unsigned char *b, size_t n, const char *name, uint32_t *flags) {
+    struct Blob r = {0, 0, 0};
+    const unsigned char *sec, *opt; int ns;
+    if (pe_hdr(b, n, &sec, &ns, &opt)) return r;
+    for (int i = 0; i < ns; i++) {
+        const unsigned char *s = sec + i * 40;
+        char nm[9];
+        memcpy(nm, s, 8); nm[8] = 0;
+        if (strcmp(nm, name)) continue;
+        uint32_t vs = rd32(s + 8), off = rd32(s + 20);
+        if ((size_t)off + vs > n) return r;
+        r.p = b + off; r.n = vs; r.found = 1;
+        if (flags) *flags = rd32(s + 36);
+        return r;
+    }
+    return r;
+}
+
+/* ELF: PT_NOTE bytes; section by name through the section header table. */
+static struct Blob elf_phdr(const unsigned char *b, size_t n, uint32_t type, uint64_t *memsz) {
+    struct Blob r = {0, 0, 0};
+    if (n < 64 || memcmp(b, "\177ELF\002\001", 6)) return r;
+    uint64_t ph = rd64(b + 32);
+    unsigned pn = rd16(b + 56), pe = rd16(b + 54);
+    if (pe != 56 || ph + (uint64_t)pn * 56 > n) return r;
+    for (unsigned i = 0; i < pn; i++) {
+        const unsigned char *p = b + ph + i * 56;
+        if (rd32(p) != type) continue;
+        uint64_t off = rd64(p + 8), fs = rd64(p + 32);
+        if (off + fs > n) return r;
+        r.p = b + off; r.n = (size_t)fs; r.found = 1;
+        if (memsz) *memsz = rd64(p + 40);
+        return r;
+    }
+    return r;
+}
+
+static struct Blob elf_section(const unsigned char *b, size_t n, const char *name) {
+    struct Blob r = {0, 0, 0};
+    if (n < 64 || memcmp(b, "\177ELF\002\001", 6)) return r;
+    uint64_t sh = rd64(b + 40);
+    unsigned se = rd16(b + 58), sn = rd16(b + 60), si = rd16(b + 62);
+    if (!sh || se != 64 || si >= sn || sh + (uint64_t)sn * 64 > n) return r;
+    const unsigned char *strh = b + sh + si * 64;
+    uint64_t stro = rd64(strh + 24), strn = rd64(strh + 32);
+    if (stro + strn > n) return r;
+    for (unsigned i = 0; i < sn; i++) {
+        const unsigned char *s = b + sh + i * 64;
+        uint32_t no = rd32(s);
+        if (no >= strn || strncmp((const char *)b + stro + no, name, strn - no)) continue;
+        if (strlen((const char *)b + stro + no) != strlen(name)) continue;
+        uint64_t off = rd64(s + 24), sz = rd64(s + 32);
+        if (off + sz > n) return r;
+        r.p = b + off; r.n = (size_t)sz; r.found = 1;
+        return r;
+    }
+    return r;
+}
+
+/* Mach-O: section by segname/sectname; LC_MAIN stacksize. */
+static struct Blob macho_section(const unsigned char *b, size_t n, const char *seg, const char *sect) {
+    struct Blob r = {0, 0, 0};
+    if (n < 32 || rd32(b) != 0xfeedfacfu) return r;
+    uint32_t nc = rd32(b + 16), off = 32;
+    for (uint32_t i = 0; i < nc && off + 8 <= n; i++) {
+        uint32_t cmd = rd32(b + off), sz = rd32(b + off + 4);
+        if (sz < 8 || off + sz > n) return r;
+        if (cmd == 0x19) {
+            uint32_t ns = rd32(b + off + 64);
+            if (72 + (uint64_t)ns * 80 > sz) return r;
+            for (uint32_t k = 0; k < ns; k++) {
+                const unsigned char *s = b + off + 72 + k * 80;
+                if (strncmp((const char *)s, sect, 16) || strncmp((const char *)s + 16, seg, 16)) continue;
+                uint64_t len = rd64(s + 40);
+                uint32_t fo = rd32(s + 48);
+                if ((uint64_t)fo + len > n) return r;
+                r.p = b + fo; r.n = (size_t)len; r.found = 1;
+                return r;
+            }
+        }
+        off += sz;
+    }
+    return r;
+}
+
+static uint64_t macho_stacksize(const unsigned char *b, size_t n) {
+    if (n < 32 || rd32(b) != 0xfeedfacfu) return ~0ULL;
+    uint32_t nc = rd32(b + 16), off = 32;
+    for (uint32_t i = 0; i < nc && off + 8 <= n; i++) {
+        uint32_t cmd = rd32(b + off), sz = rd32(b + off + 4);
+        if (sz < 8 || off + sz > n) break;
+        if (cmd == 0x80000028u && sz >= 24) return rd64(b + off + 16);
+        off += sz;
+    }
+    return ~0ULL;
+}
+
+/* ---------------------------------------------------------------- driver */
+
+static const char *const k_targets[6] = {
+    "lnx/x86_64", "lnx/arm64", "osx/x86_64", "osx/arm64", "win/x86_64", "win/arm64"
+};
+
+static int build(const char *src, const char *out, const char *tgt, int tape,
+                 const char *const *extra, char **log) {
+    char *av[24];
+    int k = 0;
+    av[k++] = g_cx; av[k++] = "build";
+    if (tape) av[k++] = "--via-tape";
+    av[k++] = "-b"; av[k++] = (char *)tgt;
+    for (int i = 0; extra && extra[i] && k < 20; i++) av[k++] = (char *)extra[i];
+    av[k++] = (char *)src; av[k++] = "-o"; av[k++] = (char *)out; av[k] = 0;
+    size_t n = 0;
+    *log = 0;
+    int rc = cx_runv_timeout(av, 30, log, &n);
+    if (!*log) *log = strdup("");
+    return rc;
+}
+
+static const char k_hello[] = "int main(void) { return 0; }\n";
+
+static int write_src(const char *leaf, const char *pragmas, char *path, size_t cap) {
+    path_of(path, cap, leaf);
+    char buf[4096];
+    int n = snprintf(buf, sizeof buf, "%s%s", pragmas ? pragmas : "", k_hello);
+    return write_file(path, (const unsigned char *)buf, (size_t)n);
+}
+
+/* Build and return the image, or 0 with the failure recorded. */
+static unsigned char *build_ok(const char *name, const char *src, const char *tgt, int tape,
+                               const char *const *extra, size_t *n) {
+    char out[600], why[700];
+    snprintf(out, sizeof out, "%s/out-%d", g_dir, g_ran);
+    char *log = 0;
+    g_ran++;
+    int rc = build(src, out, tgt, tape, extra, &log);
+    if (rc) {
+        snprintf(why, sizeof why, "target=%s tape=%d build rc=%d: %.200s", tgt, tape, rc, log);
+        fail(name, why);
+        free(log);
+        return 0;
+    }
+    free(log);
+    unsigned char *b = read_file(out, n);
+    if (!b) fail(name, "no output image");
+    return b;
+}
+
+static void expect_refuse(const char *name, const char *src, const char *tgt, int tape,
+                          const char *const *extra, const char *code) {
+    char out[600], why[700];
+    snprintf(out, sizeof out, "%s/refuse-%d", g_dir, g_ran);
+    char *log = 0;
+    g_ran++;
+    int rc = build(src, out, tgt, tape, extra, &log);
+    if (rc == 0) {
+        snprintf(why, sizeof why, "target=%s tape=%d accepted, expected %s", tgt, tape, code);
+        fail(name, why);
+    } else if (!strstr(log, code)) {
+        snprintf(why, sizeof why, "target=%s tape=%d rc=%d expected %s, got: %.200s", tgt, tape, rc, code, log);
+        fail(name, why);
+    }
+    free(log);
+}
+
+static void expect_blob(const char *name, const char *tgt, int tape, struct Blob got,
+                        const unsigned char *want, size_t wn) {
+    char why[300];
+    if (!got.found) {
+        snprintf(why, sizeof why, "target=%s tape=%d block not found", tgt, tape);
+        fail(name, why);
+    } else if (got.n != wn || memcmp(got.p, want, wn)) {
+        snprintf(why, sizeof why, "target=%s tape=%d placed %zu bytes, want %zu identical bytes", tgt, tape, got.n, wn);
+        fail(name, why);
+    }
+}
+
+static unsigned char g_payload[256];
+static unsigned char g_manifest[] =
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" "
+    "manifestVersion=\"1.0\"><!-- user manifest --></assembly>";
+static unsigned char g_version[92];
+
+static int is_win(const char *t) { return t[0] == 'w'; }
+static int is_lnx(const char *t) { return t[0] == 'l'; }
+static int is_osx(const char *t) { return t[0] == 'o'; }
+
+/* Writer defaults on the --embed rsrc path: for every type the .res lacks, the manifest
+ * (RT_MANIFEST 24) and version (RT_VERSION 16) leaves equal those of the same writer without a
+ * request (default PE: both; Tape PE: manifest only), as do Subsystem and SizeOfStackReserve. */
+static void pe_defaults_match(const char *name, const char *src, const char *tgt, int tape,
+                              const unsigned char *b, size_t n) {
+    size_t pn;
+    unsigned char *p = build_ok("pe-plain", src, tgt, tape, 0, &pn);
+    if (!p) return;
+    static const unsigned types[] = {24, 16};
+    for (int i = 0; i < 2; i++) {
+        struct Blob x = pe_resource(b, n, 0, types[i], 0, 1, 0x409);
+        struct Blob y = pe_resource(p, pn, 0, types[i], 0, 1, 0x409);
+        if (x.found != y.found || (x.found && (x.n != y.n || memcmp(x.p, y.p, x.n))))
+            fail(name, types[i] == 24 ? "default manifest differs from the no-request image"
+                                      : "default version differs from the no-request image");
+    }
+    /* default PE carries RT_VERSION, Tape PE does not */
+    if (pe_resource(p, pn, 0, 16, 0, 1, 0x409).found == tape)
+        fail(name, tape ? "Tape PE gained a default version" : "default PE lost its default version");
+    const unsigned char *s1, *s2, *o1, *o2;
+    int k1, k2;
+    if (pe_hdr(b, n, &s1, &k1, &o1) || pe_hdr(p, pn, &s2, &k2, &o2) ||
+        rd16(o1 + 68) != rd16(o2 + 68) || rd64(o1 + 72) != rd64(o2 + 72))
+        fail(name, "Subsystem or SizeOfStackReserve differs from the no-request image");
+    free(p);
+}
+
+/* Positive PE cases (win targets, both backends). */
+static void pe_cases(const char *tgt, int tape) {
+    char src[600], res1[600], res2[600], res0[600], blob[600], arg[700];
+    size_t n;
+    unsigned char *b;
+    write_src("pe.c", 0, src, sizeof src);
+
+    /* one RT_RCDATA leaf with an odd length; the default manifest stays */
+    res_begin();
+    res_add(0, 10, 0, 1, 0x409, g_payload, 5);
+    path_of(res1, sizeof res1, "one.res");
+    write_file(res1, g_res, g_res_len);
+    snprintf(arg, sizeof arg, "rsrc=%s", res1);
+    const char *e1[] = {"--embed", arg, 0};
+    if ((b = build_ok("pe-rsrc-one", src, tgt, tape, e1, &n))) {
+        expect_blob("pe-rsrc-one", tgt, tape, pe_resource(b, n, 0, 10, 0, 1, 0x409), g_payload, 5);
+        struct Blob m = pe_resource(b, n, 0, 24, 0, 1, 0x409);
+        if (!m.found || m.n < 20 || memcmp(m.p, "<?xml", 5))
+            fail("pe-rsrc-one-default-manifest", tgt);
+        pe_defaults_match("pe-rsrc-one", src, tgt, tape, b, n);
+        free(b);
+    }
+
+    /* many leaves: string type and name ids, two languages, a user manifest and version */
+    res_begin();
+    res_add("MYTYPE", 0, "BLOB", 0, 0x409, g_payload, 7);
+    res_add("MYTYPE", 0, "BLOB", 0, 0x804, g_payload + 7, 9);
+    res_add(0, 10, "SECOND", 0, 0x409, g_payload + 16, 64);
+    res_add(0, 24, 0, 1, 0x409, g_manifest, sizeof g_manifest - 1);
+    res_add(0, 16, 0, 1, 0x409, g_version, sizeof g_version);
+    path_of(res2, sizeof res2, "many.res");
+    write_file(res2, g_res, g_res_len);
+    snprintf(arg, sizeof arg, "rsrc=%s", res2);
+    const char *e2[] = {"--embed", arg, 0};
+    if ((b = build_ok("pe-rsrc-many", src, tgt, tape, e2, &n))) {
+        expect_blob("pe-rsrc-many-str-409", tgt, tape, pe_resource(b, n, "MYTYPE", 0, "BLOB", 0, 0x409), g_payload, 7);
+        expect_blob("pe-rsrc-many-str-804", tgt, tape, pe_resource(b, n, "MYTYPE", 0, "BLOB", 0, 0x804), g_payload + 7, 9);
+        expect_blob("pe-rsrc-many-strname", tgt, tape, pe_resource(b, n, 0, 10, "SECOND", 0, 0x409), g_payload + 16, 64);
+        expect_blob("pe-rsrc-user-manifest", tgt, tape, pe_resource(b, n, 0, 24, 0, 1, 0x409), g_manifest, sizeof g_manifest - 1);
+        expect_blob("pe-rsrc-user-version", tgt, tape, pe_resource(b, n, 0, 16, 0, 1, 0x409), g_version, sizeof g_version);
+        if (pe_resource_count(b, n) != 5) fail("pe-rsrc-many-count", tgt);
+        free(b);
+    }
+
+    /* zero leaves: only the empty first record; the writer's defaults remain */
+    res_begin();
+    path_of(res0, sizeof res0, "zero.res");
+    write_file(res0, g_res, g_res_len);
+    snprintf(arg, sizeof arg, "rsrc=%s", res0);
+    const char *e0[] = {"--embed", arg, 0};
+    if ((b = build_ok("pe-rsrc-zero", src, tgt, tape, e0, &n))) {
+        if (!pe_resource(b, n, 0, 24, 0, 1, 0x409).found) fail("pe-rsrc-zero-manifest", tgt);
+        pe_defaults_match("pe-rsrc-zero", src, tgt, tape, b, n);
+        free(b);
+    }
+
+    /* a named read-only section with raw bytes */
+    path_of(blob, sizeof blob, "blob.bin");
+    write_file(blob, g_payload, 33);
+    snprintf(arg, sizeof arg, "section:.cxblob=%s", blob);
+    const char *es[] = {"--embed", arg, 0};
+    if ((b = build_ok("pe-section", src, tgt, tape, es, &n))) {
+        uint32_t fl = 0;
+        struct Blob s = pe_section(b, n, ".cxblob", &fl);
+        if (s.found && s.n >= 33) s.n = 33;  /* VirtualSize may be the exact length */
+        expect_blob("pe-section", tgt, tape, s, g_payload, 33);
+        if (s.found && (fl & 0xe0000000u) != 0x40000000u) fail("pe-section-readonly", tgt);
+        free(b);
+    }
+
+    /* image settings through pragmas */
+    char psrc[600];
+    write_src("pe-gui.c", "#pragma cx image subsystem gui\n#pragma cx image stack 8M\n", psrc, sizeof psrc);
+    if ((b = build_ok("pe-image-gui-stack", psrc, tgt, tape, 0, &n))) {
+        const unsigned char *sec, *opt; int ns;
+        if (pe_hdr(b, n, &sec, &ns, &opt)) fail("pe-image-gui-stack", "bad PE");
+        else {
+            if (rd16(opt + 68) != 2) fail("pe-image-subsystem-gui", tgt);
+            if (rd64(opt + 72) != 8u * 1024 * 1024) fail("pe-image-stack-8M", tgt);
+        }
+        free(b);
+    }
+}
+
+static void elf_cases(const char *tgt, int tape) {
+    char src[600], note[600], blob[600], arg[700];
+    unsigned char nb[256];
+    size_t n, nl;
+    unsigned char *b;
+    write_src("elf.c", 0, src, sizeof src);
+
+    nl = note_add(nb, "CXTEST", 1, g_payload, 8);
+    path_of(note, sizeof note, "one.note");
+    write_file(note, nb, nl);
+    snprintf(arg, sizeof arg, "note=%s", note);
+    const char *e1[] = {"--embed", arg, 0};
+    if ((b = build_ok("elf-note-one", src, tgt, tape, e1, &n))) {
+        expect_blob("elf-note-one", tgt, tape, elf_phdr(b, n, 4, 0), nb, nl);
+        expect_blob("elf-note-one-section", tgt, tape, elf_section(b, n, ".note.cx"), nb, nl);
+        /* writer default: no PT_GNU_STACK unless #pragma cx image stack */
+        if (elf_phdr(b, n, 0x6474e551u, 0).found) fail("elf-note-one-default-stack", tgt);
+        free(b);
+    }
+
+    /* two records, odd name and desc lengths (padding inside the file) */
+    nl = note_add(nb, "AB", 7, g_payload, 5);
+    nl += note_add(nb + nl, "LONGERNAME", 9, g_payload + 5, 3);
+    path_of(note, sizeof note, "two.note");
+    write_file(note, nb, nl);
+    snprintf(arg, sizeof arg, "note=%s", note);
+    const char *e2[] = {"--embed", arg, 0};
+    if ((b = build_ok("elf-note-two", src, tgt, tape, e2, &n))) {
+        expect_blob("elf-note-two", tgt, tape, elf_phdr(b, n, 4, 0), nb, nl);
+        free(b);
+    }
+
+    path_of(blob, sizeof blob, "blob.bin");
+    write_file(blob, g_payload, 33);
+    snprintf(arg, sizeof arg, "section:.cx.blob=%s", blob);
+    const char *es[] = {"--embed", arg, 0};
+    if ((b = build_ok("elf-section", src, tgt, tape, es, &n))) {
+        expect_blob("elf-section", tgt, tape, elf_section(b, n, ".cx.blob"), g_payload, 33);
+        free(b);
+    }
+
+    char psrc[600];
+    write_src("elf-stack.c", "#pragma cx image stack 8M\n", psrc, sizeof psrc);
+    if ((b = build_ok("elf-image-stack", psrc, tgt, tape, 0, &n))) {
+        uint64_t ms = 0;
+        struct Blob s = elf_phdr(b, n, 0x6474e551u, &ms);
+        if (!s.found || ms != 8u * 1024 * 1024) fail("elf-image-stack-8M", tgt);
+        free(b);
+    }
+}
+
+static void macho_cases(const char *tgt, int tape) {
+    char src[600], blob[600], arg[700];
+    size_t n;
+    unsigned char *b;
+    static const unsigned char plist[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>"
+        "<key>CFBundleIdentifier</key><string>dev.cx.test</string></dict></plist>\n";
+    write_src("macho.c", 0, src, sizeof src);
+    path_of(blob, sizeof blob, "Info.plist");
+    write_file(blob, plist, sizeof plist - 1);
+    snprintf(arg, sizeof arg, "section:__TEXT,__info_plist=%s", blob);
+    const char *e1[] = {"--embed", arg, 0};
+    if ((b = build_ok("macho-info-plist", src, tgt, tape, e1, &n))) {
+        expect_blob("macho-info-plist", tgt, tape, macho_section(b, n, "__TEXT", "__info_plist"), plist, sizeof plist - 1);
+        /* writer default: LC_MAIN stacksize as without a request */
+        size_t pn;
+        unsigned char *p = build_ok("macho-plain", src, tgt, tape, 0, &pn);
+        if (p && macho_stacksize(b, n) != macho_stacksize(p, pn)) fail("macho-info-plist-default-stack", tgt);
+        free(p);
+        free(b);
+    }
+    /* raw bytes: the content is not inspected */
+    path_of(blob, sizeof blob, "raw.bin");
+    write_file(blob, g_payload, 33);
+    snprintf(arg, sizeof arg, "section:__CX,__blob=%s", blob);
+    const char *e2[] = {"--embed", arg, 0};
+    if ((b = build_ok("macho-new-segment", src, tgt, tape, e2, &n))) {
+        expect_blob("macho-new-segment", tgt, tape, macho_section(b, n, "__CX", "__blob"), g_payload, 33);
+        free(b);
+    }
+    char psrc[600];
+    write_src("macho-stack.c", "#pragma cx image stack 8M\n", psrc, sizeof psrc);
+    if ((b = build_ok("macho-image-stack", psrc, tgt, tape, 0, &n))) {
+        if (macho_stacksize(b, n) != 8u * 1024 * 1024) fail("macho-image-stack-8M", tgt);
+        free(b);
+    }
+}
+
+/* The pragma form, with a path relative to the source file, equals the flag form. */
+static void pragma_cases(const char *tgt, int tape) {
+    char sub[600], src[600], blob[600], arg[700];
+    size_t n1, n2;
+    path_of(sub, sizeof sub, "pragma-src");
+    mkdir(sub, 0755);
+    snprintf(blob, sizeof blob, "%s/rel.bin", sub);
+    write_file(blob, g_payload, 21);
+    const char *sect = is_win(tgt) ? ".cxrel" : is_lnx(tgt) ? ".cx.rel" : "__TEXT,__cxrel";
+    char prag[200];
+    snprintf(prag, sizeof prag, "#pragma cx embed section \"%s\" \"rel.bin\"\n", sect);
+    char body[4096];
+    int bl = snprintf(body, sizeof body, "%s%s", prag, k_hello);
+    snprintf(src, sizeof src, "%s/main.c", sub);
+    write_file(src, (const unsigned char *)body, (size_t)bl);
+    char plain[600];
+    write_src("pragma-plain.c", 0, plain, sizeof plain);
+    snprintf(arg, sizeof arg, "section:%s=%s", sect, blob);
+    const char *ef[] = {"--embed", arg, 0};
+    unsigned char *a = build_ok("pragma-section", src, tgt, tape, 0, &n1);
+    unsigned char *b = build_ok("pragma-section-flag", plain, tgt, tape, ef, &n2);
+    if (a && b) {
+        struct Blob sa, sb;
+        if (is_win(tgt)) { sa = pe_section(a, n1, sect, 0); sb = pe_section(b, n2, sect, 0); if (sa.n > 21) sa.n = 21; if (sb.n > 21) sb.n = 21; }
+        else if (is_lnx(tgt)) { sa = elf_section(a, n1, sect); sb = elf_section(b, n2, sect); }
+        else { sa = macho_section(a, n1, "__TEXT", "__cxrel"); sb = macho_section(b, n2, "__TEXT", "__cxrel"); }
+        expect_blob("pragma-section", tgt, tape, sa, g_payload, 21);
+        expect_blob("pragma-section-flag", tgt, tape, sb, g_payload, 21);
+    }
+    free(a); free(b);
+}
+
+/* No request, and pragmas that restate the defaults: byte-identical images. */
+static void identity_cases(const char *tgt, int tape) {
+    char plain[600], dflt[600];
+    size_t n1, n2;
+    write_src("id-plain.c", 0, plain, sizeof plain);
+    write_src("id-default.c", is_win(tgt) ? "#pragma cx image subsystem console\n#pragma cx image output exe\n"
+                                          : "#pragma cx image output exe\n", dflt, sizeof dflt);
+    unsigned char *a = build_ok("identity-plain", plain, tgt, tape, 0, &n1);
+    unsigned char *b = build_ok("identity-default-pragmas", dflt, tgt, tape, 0, &n2);
+    if (a && b && (n1 != n2 || memcmp(a, b, n1))) fail("identity-default-pragmas", tgt);
+    free(a); free(b);
+}
+
+static void refuse_cases(const char *tgt, int tape) {
+    /* Validation is shared by both backends: the full family runs on the default backend, the
+     * Tape run repeats one case per class. */
+    int full = !tape;
+    char src[600], f[600], arg[700], arg2[700];
+    unsigned char buf[512];
+    write_src("r.c", 0, src, sizeof src);
+    const char *own = is_win(tgt) ? "rsrc" : is_lnx(tgt) ? "note" : 0;
+    const char *sect = is_win(tgt) ? ".cxok" : is_lnx(tgt) ? ".cx.ok" : "__TEXT,__cxok";
+
+    /* KIND not valid for the target, and an unknown KIND */
+    path_of(f, sizeof f, "any.bin");
+    write_file(f, g_payload, 16);
+    const char *wrong[3] = {"rsrc", "note", "plist"};
+    for (int i = 0; i < 3; i++) {
+        if (own && !strcmp(own, wrong[i])) continue;
+        snprintf(arg, sizeof arg, "%s=%s", wrong[i], f);
+        const char *e[] = {"--embed", arg, 0};
+        expect_refuse(i == 2 ? "kind-unknown" : "kind-target", src, tgt, tape, e, "CXM-embed-kind");
+    }
+
+    /* repeated KIND / section name, flag twice and pragma + flag */
+    snprintf(arg, sizeof arg, "section:%s=%s", sect, f);
+    const char *rep[] = {"--embed", arg, "--embed", arg, 0};
+    expect_refuse("repeat-section-flag", src, tgt, tape, rep, "CXM-embed-repeat");
+    {
+        char ps[600], prag[700];
+        snprintf(prag, sizeof prag, "#pragma cx embed section \"%s\" \"any.bin\"\n", sect);
+        write_src("r-prag.c", prag, ps, sizeof ps);
+        const char *e[] = {"--embed", arg, 0};
+        expect_refuse("repeat-pragma-flag", ps, tgt, tape, e, "CXM-embed-repeat");
+        char ps2[600], prag2[1400];
+        snprintf(prag2, sizeof prag2, "%s%s", prag, prag);
+        write_src("r-prag2.c", prag2, ps2, sizeof ps2);
+        expect_refuse("repeat-pragma-pragma", ps2, tgt, tape, 0, "CXM-embed-repeat");
+    }
+
+    /* missing file, size cap */
+    path_of(f, sizeof f, "missing.bin");
+    snprintf(arg, sizeof arg, "section:%s=%s", sect, f);
+    const char *miss[] = {"--embed", arg, 0};
+    expect_refuse("read-missing", src, tgt, tape, miss, "CXM-embed-read");
+
+    /* section names */
+    const char *bad_names_win[] = {".abcdefgh", "", ".text", ".rsrc", ".reloc", 0};
+    const char *bad_names_lnx[] = {"", ".text", ".shstrtab", ".note.cx", 0};
+    const char *bad_names_osx[] = {"__info_plist", "__TEXT,", ",__x", "__TEXT,__text",
+                                   "__TEXT,__abcdefghijklmnop", "__ABCDEFGHIJKLMNOP,__x",
+                                   "__PAGEZERO,__x", "__LINKEDIT,__x", "__DATA,__data", 0};
+    const char *const *bad = is_win(tgt) ? bad_names_win : is_lnx(tgt) ? bad_names_lnx : bad_names_osx;
+    path_of(f, sizeof f, "any.bin");
+    for (int i = 0; bad[i] && (full || i == 0); i++) {
+        snprintf(arg2, sizeof arg2, "section:%s=%s", bad[i], f);
+        const char *e[] = {"--embed", arg2, 0};
+        char nm[96];
+        snprintf(nm, sizeof nm, "section-name-%d", i);
+        expect_refuse(nm, src, tgt, tape, e, "CXM-embed-section");
+    }
+    if (full && is_lnx(tgt)) {
+        char longname[300];
+        memset(longname, 'a', 256); longname[0] = '.'; longname[256] = 0;
+        snprintf(arg2, sizeof arg2, "section:%s=%s", longname, f);
+        const char *e[] = {"--embed", arg2, 0};
+        expect_refuse("section-name-256", src, tgt, tape, e, "CXM-embed-section");
+    }
+
+    /* image settings */
+    struct { const char *prag, *code, *name; } img[] = {
+        {"#pragma cx image subsystem windows\n", "CXM-image-subsystem", "subsystem-word"},
+        {"#pragma cx image stack 8G\n", "CXM-image-stack", "stack-suffix"},
+        {"#pragma cx image stack 8X\n", "CXM-image-stack", "stack-bad-suffix"},
+        {"#pragma cx image stack 0\n", "CXM-image-stack", "stack-zero"},
+        {"#pragma cx image stack 4K\n", "CXM-image-stack", "stack-below-min"},
+        {"#pragma cx image stack 2048M\n", "CXM-image-stack", "stack-above-max"},
+        {"#pragma cx image stack 70000\n", "CXM-image-stack", "stack-unaligned"},
+        {"#pragma cx image stack\n", "CXM-embed-pragma", "stack-missing"},
+        {"#pragma cx image output shared\n", "CXM-image-output", "output-shared"},
+        {"#pragma cx image output dll\n", "CXM-image-output", "output-word"},
+        {"#pragma cx image heap 1M\n", "CXM-embed-pragma", "image-unknown-key"},
+        {"#pragma cx embed rsrc\n", "CXM-embed-pragma", "embed-no-file"},
+        {"#pragma cx embed section \"x\"\n", "CXM-embed-pragma", "embed-section-no-file"},
+        {"#pragma cx embed rsrc \"a.res\" extra\n", "CXM-embed-pragma", "embed-trailing"},
+        {"#pragma cx image stack 8M\n#pragma cx image stack 8M\n", "CXM-embed-repeat", "stack-repeat"},
+        {0, 0, 0}
+    };
+    for (int i = 0; img[i].prag && (full || i < 2); i++) {
+        char ps[600];
+        char leaf[64];
+        snprintf(leaf, sizeof leaf, "img-%d.c", i);
+        write_src(leaf, img[i].prag, ps, sizeof ps);
+        expect_refuse(img[i].name, ps, tgt, tape, 0, img[i].code);
+    }
+    if (!is_win(tgt)) {
+        char ps[600];
+        write_src("img-gui.c", "#pragma cx image subsystem gui\n", ps, sizeof ps);
+        expect_refuse("subsystem-target", ps, tgt, tape, 0, "CXM-image-subsystem");
+    }
+
+    if (is_win(tgt)) {
+        /* .res validation, one case per rule */
+        struct { const char *name; int kind; } rc[] = {
+            {"res-first-not-empty", 0}, {"res-data-past-end", 1}, {"res-header-small", 2},
+            {"res-header-unaligned", 3}, {"res-type-unterminated", 4}, {"res-name-unterminated", 5},
+            {"res-trailing-bytes", 6}, {"res-short", 7}, {0, 0}
+        };
+        for (int i = 0; rc[i].name && (full || i == 1); i++) {
+            res_begin();
+            res_add(0, 10, 0, 1, 0x409, g_payload, 8);
+            size_t len = g_res_len;
+            unsigned char *r = g_res;
+            switch (rc[i].kind) {
+            case 0: wr32(r + 4, 36); break;                          /* first header not the empty one */
+            case 1: wr32(r + 32, 4096); break;                       /* DataSize past end */
+            case 2: wr32(r + 36, 24); break;                         /* HeaderSize < 32 */
+            case 3: wr32(r + 36, rd32(r + 36) + 2); break;           /* header not DWORD aligned */
+            case 4: { unsigned char *h = r + 32; memset(h + 8, 'A', rd32(h + 4) - 8); break; } /* TYPE string runs out */
+            case 5: { unsigned char *h = r + 32; wr16(h + 12, 'N'); memset(h + 14, 'B', rd32(h + 4) - 14); break; }
+            case 6: len += 3; break;                                 /* trailing bytes */
+            case 7: len = 20; break;                                 /* shorter than the empty header */
+            }
+            path_of(f, sizeof f, "bad.res");
+            write_file(f, r, len);
+            snprintf(arg, sizeof arg, "rsrc=%s", f);
+            const char *e[] = {"--embed", arg, 0};
+            expect_refuse(rc[i].name, src, tgt, tape, e, "CXM-embed-res");
+        }
+        /* --embed rsrc with --versioninfo */
+        res_begin();
+        path_of(f, sizeof f, "ok.res");
+        write_file(f, g_res, g_res_len);
+        snprintf(arg, sizeof arg, "rsrc=%s", f);
+        const char *e[] = {"--embed", arg, "--versioninfo", "ProductName=x", 0};
+        expect_refuse("rsrc-with-versioninfo", src, tgt, tape, e, "CXM-embed-versioninfo");
+    }
+
+    if (is_lnx(tgt)) {
+        struct { const char *name; int kind; } nc[] = {
+            {"note-namesz-past-end", 0}, {"note-descsz-past-end", 1}, {"note-trailing", 2},
+            {"note-short", 3}, {"note-empty", 4}, {0, 0}
+        };
+        for (int i = 0; nc[i].name && (full || i == 0); i++) {
+            size_t len = note_add(buf, "CXTEST", 1, g_payload, 8);
+            switch (nc[i].kind) {
+            case 0: wr32(buf, 400); break;
+            case 1: wr32(buf + 4, 400); break;
+            case 2: len += 3; break;
+            case 3: len = 10; break;
+            case 4: len = 0; break;
+            }
+            path_of(f, sizeof f, "bad.note");
+            write_file(f, buf, len);
+            snprintf(arg, sizeof arg, "note=%s", f);
+            const char *e[] = {"--embed", arg, 0};
+            expect_refuse(nc[i].name, src, tgt, tape, e, "CXM-embed-note");
+        }
+    }
+}
+
+/* The cap: exactly CX_EMBED_MAX_BYTES is accepted, one more byte is refused (one target). */
+static void cap_cases(void) {
+    char src[600], f[600], arg[700];
+    size_t n;
+    write_src("cap.c", 0, src, sizeof src);
+    unsigned char *big = calloc(1, (size_t)EB_CAP + 1);
+    if (!big) { fail("cap", "no memory"); return; }
+    for (size_t i = 0; i < (size_t)EB_CAP + 1; i++) big[i] = (unsigned char)(i * 7);
+    path_of(f, sizeof f, "cap.bin");
+    write_file(f, big, EB_CAP);
+    snprintf(arg, sizeof arg, "section:.cx.cap=%s", f);
+    const char *e[] = {"--embed", arg, 0};
+    unsigned char *b = build_ok("cap-exact", src, "lnx/x86_64", 0, e, &n);
+    if (b) { expect_blob("cap-exact", "lnx/x86_64", 0, elf_section(b, n, ".cx.cap"), big, EB_CAP); free(b); }
+    write_file(f, big, (size_t)EB_CAP + 1);
+    expect_refuse("cap-over", src, "lnx/x86_64", 0, e, "CXM-embed-cap");
+    free(big);
+}
+
+int main(int argc, char **argv) {
+    if (argc < 4 || argv[2][0] != '/' ||
+        (strcmp(argv[3], "lnx") && strcmp(argv[3], "osx") && strcmp(argv[3], "win"))) {
+        fprintf(stderr, "usage: check-embed-blob CX_BIN ABS_SCRATCH_DIR lnx|osx|win\n");
+        return 2;
+    }
+    snprintf(g_cx, sizeof g_cx, "%s", argv[1]);
+    if (snprintf(g_dir, sizeof g_dir, "%s/cx-embed-blob-XXXXXX", argv[2]) >= (int)sizeof g_dir || !mkdtemp(g_dir)) {
+        printf("CHECK_EMBED_BLOB REFUSE mkdtemp in %s\n", argv[2]);
+        return 2;
+    }
+    for (int i = 0; i < (int)sizeof g_payload; i++) g_payload[i] = (unsigned char)(i * 37 + 11);
+    for (int i = 0; i < (int)sizeof g_version; i++) g_version[i] = (unsigned char)(i + 1);
+    for (int t = 0; t < 6; t++) {
+        const char *tgt = k_targets[t];
+        if (strncmp(tgt, argv[3], 3)) continue;
+        for (int tape = 0; tape < 2; tape++) {
+            if (is_win(tgt)) pe_cases(tgt, tape);
+            if (is_lnx(tgt)) elf_cases(tgt, tape);
+            if (is_osx(tgt)) macho_cases(tgt, tape);
+            pragma_cases(tgt, tape);
+            identity_cases(tgt, tape);
+            refuse_cases(tgt, tape);
+        }
+    }
+    if (!strcmp(argv[3], "lnx")) cap_cases();
+    if (g_fail) {
+        printf("CHECK_EMBED_BLOB FAIL os=%s failed=%d builds=%d\n", argv[3], g_fail, g_ran);
+        return 1;
+    }
+    printf("CHECK_EMBED_BLOB PASS os=%s builds=%d\n", argv[3], g_ran);
+    return 0;
+}
