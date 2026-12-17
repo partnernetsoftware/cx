@@ -45,6 +45,11 @@ refused with exit code 2, never ignored. `-O0 -O1 -O2 -O3 -Os -Og`, `-g`, warnin
 Subcommands are also available: `cx run`, `cx build`, `cx check`, `cx test`, `cx fmt`, `cx pkg`.
 `cx --help` lists everything.
 
+Windows: every executable cx writes, and `cx.com` itself, declares the UTF-8 active code page in
+its manifest, so `argv` and the narrow C library functions use UTF-8. That needs Windows 10 1903
+or Windows Server 2022 or later; on older Windows an argument character outside the system ANSI
+code page arrives as `?`. Console output encoding is not changed.
+
 <a id="arms"></a>
 ## Two arms, one library
 
