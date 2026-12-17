@@ -18,6 +18,15 @@ struct timespec { long tv_sec, tv_nsec; };
 #include "imports.h"
 #define stdout (*slot_stdout())
 #define errno (*__cx_errno_ptr())
+/* snprintf.cx tests a conversion letter with strchr; the bridge imports no string search,
+ * so a local one stands in. */
+static const char *p9_strchr(const char *s, int c) {
+    for (;; s++) {
+        if (*s == (char)c) return s;
+        if (!*s) return 0;
+    }
+}
+#define strchr p9_strchr
 /* Use the locked cx formatter, not host printf. It is a real variadic
  * function (va_list); snprintf.cx includes <stdarg.h> itself. */
 #include "snprintf.cx"

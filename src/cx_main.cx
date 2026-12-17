@@ -354,6 +354,9 @@ typedef struct {
 static CxFnMacro *pp_macros;
 static int pp_nmacros, pp_target_os, pp_counter;
 static const char *pp_path;
+/* The text of the unit pp_unit expands; printf formats are checked only there. */
+static const char *pf_unit_src;
+static void pf_call(const char *path, const char *s, const char *p, int line);
 static int pp_include_depth, pp_include_operand;
 static char pp_logical_file[17][512];
 static int pp_safe_unit;
@@ -1863,6 +1866,7 @@ static void pp_include(const char *arg, const char *end, CxFnMacro *ms, int *nm,
 static void expand_text_rec(const char *src, CxFnMacro *ms, int *nm, int depth,
                             int target_os, char **out, size_t *olen, size_t *ocap, CxPpTail *tail, int line) {
     const char *p = src;
+    int pf_own = src == pf_unit_src && !depth;
     const char *line_cursor = src;
     int at_bol = 1;
     int cstack[64];
@@ -2157,6 +2161,7 @@ static void expand_text_rec(const char *src, CxFnMacro *ms, int *nm, int depth,
             while ((isalnum((unsigned char)*p) || *p == '_' || *p == '$') && ii < 63) id[ii++] = *p++;
             id[ii] = 0;
             while (pp_idch(*p)) p++;
+            if (pf_own && active && p[-1] == 'f' && p - s >= 6) pf_call(pp_path, s, p, line);
             if (strcmp(id, "__COUNTER__") == 0) {
                 char cbuf[32];
                 int cn = snprintf(cbuf, sizeof(cbuf), "%d", pp_counter++);
@@ -3400,6 +3405,106 @@ static void s3_check(const char *path, char **out, size_t *len, size_t *cap, siz
     free(s.names); free(s.t);
 }
 
+/* CXM-printf-unknown-conversion: a literal format of the printf family with a directive that
+ * is no C99 conversion (7.19.6.1p9, undefined; the cx snprintf fails it with -1 and EINVAL).
+ * The preprocessor calls pf_call at each identifier of the unit's own active text, so the
+ * line is the source line: a call NAME( whose format argument is one or more adjacent string
+ * literals and nothing else, as written. A format built by a macro or at run time, and text
+ * of an include, are not checked. Each bad directive warns once; the warning never fails
+ * the compile. */
+static int pf_fmt_arg(const char *id, int n) {
+    /* name, then the index of its format argument as a digit */
+    static const char *const names[] = {"printf0", "vprintf0", "fprintf1", "sprintf1", "vfprintf1",
+                                        "vsprintf1", "dprintf1", "snprintf2", "vsnprintf2"};
+    for (int i = 0; i < (int)(sizeof names / sizeof names[0]); i++)
+        if ((int)strlen(names[i]) == n + 1 && !memcmp(names[i], id, (size_t)n)) return names[i][n] - '0';
+    return -1;
+}
+
+/* Byte at *pp inside a string literal body, escapes decoded; -1 at the closing quote. */
+static int pf_lit_byte(const char **pp) {
+    const char *p = *pp;
+    if (*p == '\x22' || !*p || *p == '\n') return -1;
+    int c = (unsigned char)*p++;
+    if (c == '\\' && *p) {
+        c = (unsigned char)*p++;
+        if (c >= '0' && c <= '7') {
+            c -= '0';
+            for (int k = 0; k < 2 && *p >= '0' && *p <= '7'; k++) c = c * 8 + (*p++ - '0');
+        } else if (c == 'x') {
+            c = 0;
+            while (isxdigit((unsigned char)*p)) { c = c * 16 + (isdigit((unsigned char)*p) ? *p - '0' : (*p | 32) - 'a' + 10); p++; }
+        } else if (c == 'n') c = '\n';
+        else if (c == 't') c = '\t';
+    }
+    *pp = p;
+    return c & 255;
+}
+
+/* The adjacent literals at P decoded into FMT (when not 0); their byte count, or -1 when
+ * something other than a literal, ',' or ')' follows. */
+static int pf_literals(const char *p, char *fmt) {
+    int n = 0;
+    for (;;) {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+        if (*p != '\x22') break;
+        p++;
+        int c;
+        while ((c = pf_lit_byte(&p)) >= 0) { if (fmt) fmt[n] = (char)c; n++; }
+        if (*p != '\x22') return -1;
+        p++;
+    }
+    return *p == ',' || *p == ')' ? n : -1;
+}
+
+static void pf_check_call(const char *path, const char *p, int line) {
+    int n = pf_literals(p, 0);
+    if (n <= 0) return;
+    char *fmt = malloc((size_t)n + 1);
+    if (!fmt) return;
+    pf_literals(p, fmt);
+    fmt[n] = 0;
+    for (const char *f = fmt; (f = strchr(f, '%')); ) {
+        const char *s = f++;
+        f += strspn(f, "-+ #0");
+        if (*f == '*') f++; else f += strspn(f, "0123456789");
+        if (*f == '.') { f++; if (*f == '*') f++; else f += strspn(f, "0123456789"); }
+        if ((*f == 'h' || *f == 'l') && f[1] == *f) f += 2;
+        else if (*f && strchr("hljztL", *f)) f++;
+        if (*f && strchr("diouxXfFeEgGaAcspn%", *f)) { f++; continue; }
+        int k = (int)(f - s) + (*f != 0);
+        fprintf(stderr, "cx: %s:%d: warning: CXM-printf-unknown-conversion '", path, line);
+        for (int j = 0; j < k; j++) fputc(s[j] == '\n' ? ' ' : s[j], stderr);
+        fputs("' is no C99 conversion (undefined, 7.19.6.1p9)\n", stderr);
+        if (*f) f++;
+    }
+    free(fmt);
+}
+
+/* At an identifier S..P of the unit's own text (not an include, not a macro expansion) on LINE:
+ * a printf-family call there has its literal format checked. */
+static void pf_call(const char *path, const char *s, const char *p, int line) {
+    int arg = pf_fmt_arg(s, (int)(p - s));
+    if (arg < 0) return;
+    const char *q = p;
+    while (*q == ' ' || *q == '\t') q++;
+    if (*q != '(') return;
+    q++;
+    int depth = 0, at = 0;
+    const char *a = q;
+    for (; *q && at < arg; q++) {
+        if (*q == '\x22' || *q == '\'') { q = pp_quote_end(q) - 1; continue; }
+        if (*q == '(' || *q == '[' || *q == '{') depth++;
+        else if (*q == ')' || *q == ']' || *q == '}') { if (!depth--) return; }
+        else if (*q == ',' && !depth) { at++; a = q + 1; }
+    }
+    if (at != arg) return;
+    int l = line;
+    for (const char *r = p; r < a; r++) l += *r == '\n';
+    while (*a == ' ' || *a == '\t' || *a == '\n' || *a == '\r') l += *a++ == '\n';
+    pf_check_call(path, a, l);
+}
+
 static void pp_unit(const char *src, const char *path, char **out, size_t *len, size_t *cap) {
     pp_pack_value = 0;
     pp_pack_depth = 0;
@@ -3425,7 +3530,9 @@ static void pp_unit(const char *src, const char *path, char **out, size_t *len, 
                                 0, pp_target_os, out, len, cap, 0, 1);
         }
     }
+    pf_unit_src = src;
     expand_text_rec(src, pp_macros, &pp_nmacros, 0, pp_target_os, out, len, cap, 0, 1);
+    pf_unit_src = 0;
     char *text = *out;
     for (size_t i = begin; i < *len; i++) if (text[i] == PP_GAP) text[i] = ' ';
     if (pp_safe_unit && !pp_error) s3_check(path, out, len, cap, begin);
