@@ -27,6 +27,8 @@
 - **Argument count limits**: Default backend regular calls and definitions support up to 24 arguments; struct-member function pointer calls support up to 24 on x86_64 (12 for explicit native ABI) and 8 on arm64. Exceeding these limits fails at compile time (no silent wrong value); `--via-tape` supports up to 32.
 - **Trailing member array bounds-check inconsistency**: The arm64 default backend traps (`SIGTRAP`) on out-of-bounds access to C89 flex-array struct hacks such as `char s[1]`, while x86_64 does not check. Use C99 `s[]` instead.
 
+- **Default x86_64 struct-member function pointer with struct pointer argument**: Default x86_64 backend reports `CXM-fnptr-call` when passing a struct pointer argument through a struct member function pointer; workaround: assign the member function pointer to a local function-pointer variable before calling it (tracked for `v0.5.136`).
+
 ## Platform Status
 
 The release targets Linux, macOS, and Windows on x86_64 and ARM64. The final release is gated on native 6-target CI and Tape self-host verification on the frozen commit.
