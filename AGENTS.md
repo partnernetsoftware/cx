@@ -101,7 +101,7 @@ For every silent wrong value or crash, the same round also:
   `Lane-Ir: <run_id>` and `Lane-APE: <run_id>` in the commit message before landing on `vX.Y.Z`
   (mechanically verified for `lane/*` branch, exact tree match, and green jobs by
   `tools/check-lowerer-ir-guard.cx`); commits touching `facts/size-baseline.tsv`,
-  `tools/*size*`, or `tools/ape-*` likewise require a green `Lane-APE: <run_id>` run on `lane/*`.
+  `tools/*size*`, `tools/ape-*`, or `src/cx_shared.cx` likewise require a green `Lane-APE: <run_id>` run on `lane/*` (which also runs `check-mini-boot`).
   Before pushing a codegen/lowerer/Tape commit, run the local relative Callgrind Ir screen (`tools/check-lowerer-ir-guard.cx --check-local-rel`) comparing parent vs
   candidate `tape/default` ratios across all 5 cases; any case regressing by `> 0.5%` is refused
   (absolute ceilings remain authoritative on CI `valgrind-3.22.0`).
