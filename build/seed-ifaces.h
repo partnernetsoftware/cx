@@ -151,9 +151,9 @@ int builtin_abi_undeclared(const char *name);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_abi_return)
-/* CXIF v0 module cx_abi_return src-sha256 db745bae2c0e0537 -- generated, do not edit */
-#ifndef CXIF_cx_abi_return_db745bae2c0e0537
-#define CXIF_cx_abi_return_db745bae2c0e0537
+/* CXIF v0 module cx_abi_return src-sha256 91675a09806a84f0 -- generated, do not edit */
+#ifndef CXIF_cx_abi_return_91675a09806a84f0
+#define CXIF_cx_abi_return_91675a09806a84f0
 const char *fe_atexit_source(void);
 int fe_abi_return_extend(int width, int is_unsigned);
 int fe_abi_return_kind(int width, int is_unsigned, int is_fp, int is_aggregate);
@@ -168,6 +168,7 @@ int fe_atomic_result(int op);
 int fe_atomic_order_index(int op);
 int fe_atomic_check(int op, int width, int argc, int order, int failure);
 const char *fe_grouped_call(const char *p, char *name, int cap);
+int fe_bounds_limit(int alen, int addr_of, const char *after_rbracket);
 #endif
 #endif
 
