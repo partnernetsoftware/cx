@@ -77,6 +77,7 @@ The libraries live in [partnernetsoftware/cx-pkgs](https://github.com/partnernet
 | [`docs/BLUEPRINT.md`](docs/BLUEPRINT.md) | product positioning |
 | [`spec/`](spec/) | `.cx` language, safety model, tape format |
 | [`facts/prepush-gates.tsv`](facts/prepush-gates.tsv) | every check that must pass before a push |
+| [`docs/TRUSTING-TRUST.md`](docs/TRUSTING-TRUST.md) | how cx guards its self-hosting bootstrap ([中文](docs/TRUSTING-TRUST_zh.md)) |
 | [`release/`](release/) | release notes and scoreboards per version |
 
 <a id="windows-signing"></a>
