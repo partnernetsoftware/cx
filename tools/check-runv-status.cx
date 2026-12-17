@@ -1,0 +1,244 @@
+/* tools/check-runv-status.cx -- cx_runv_timeout reports how a child ended.
+ *
+ * Usage: check-runv-status CX_BIN SCRATCH_DIR [QEMU_AARCH64] [--x64-only]
+ *        check-runv-status --self-test
+ *
+ * cx_runv_timeout is compiled into the program from one fragment (cx_shared_unix_runv_src) by the
+ * x86_64 and arm64 default backends and by Tape. This check builds a child and a probe with CX_BIN
+ * for lnx/x86_64, lnx/arm64 (run under qemu-aarch64) and lnx/x86_64 --via-tape; the probe calls
+ * cx_runv_timeout on the child and prints one status per case:
+ *   exit3    the child prints to stdout and stderr and exits 3      -> 3, both lines captured
+ *   segv     the child stores through a null pointer                -> 139 (128 + SIGSEGV)
+ *   abort    the child sends itself SIGABRT                         -> 134
+ *   trap     the child sends itself SIGTRAP                         -> 133
+ *   sleep    the child sleeps 4 s, limit 1 s                        -> 124 within 4 s (SIGTERM)
+ *   stubborn sh ignoring SIGTERM sleeps 4 s, limit 1 s              -> 124 within 5 s (SIGKILL to
+ *            the group, which also ends sh's sleep)
+ *   noexec   argv[0] does not exist                                 -> 127
+ *   nolimit  the child sleeps 2 s with limit 0 (none)               -> 0
+ *   orphan   sh starts a TERM-ignoring background subshell that     -> 124, and the subshell
+ *            would create a marker after 2 s, then waits; limit 1 s    never creates the marker
+ *            (the leader dies of SIGTERM; the group must still get SIGKILL; leak prints rc=1000)
+ * Before the fix the fragment returned (status >> 8) & 255 and ignored the limit: a child killed
+ * by a signal read as exit 0, and a hung child hung the caller.
+ * Prints RUNV_STATUS PASS|FAIL; exit 0 on PASS, 1 on FAIL, 2 when it cannot run. */
+
+static const char k_child[] =
+    "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <signal.h>\n#include <unistd.h>\n"
+    "int main(int argc, char **argv) {\n"
+    "    const char *m = argc > 1 ? argv[1] : \"\";\n"
+    "    if (!strcmp(m, \"exit3\")) { printf(\"out3\\n\"); fflush(stdout); fprintf(stderr, \"err3\\n\"); return 3; }\n"
+    "    if (!strcmp(m, \"segv\")) { volatile int *p = 0; *p = 1; return 0; }\n"
+    "    if (!strcmp(m, \"abort\")) { kill(getpid(), 6); return 0; }\n"
+    "    if (!strcmp(m, \"trap\")) { kill(getpid(), 5); return 0; }\n"
+    "    if (!strcmp(m, \"sleep\")) { sleep(4); return 0; }\n"
+    "    if (!strcmp(m, \"nolimit\")) { sleep(2); return 0; }\n"
+    "    return 99;\n"
+    "}\n";
+
+/* Calls nothing but cx_runv_timeout, so every runtime the fragment needs must come with it. */
+static const char k_link[] = "int main(int argc, char **argv) { char *o = 0; size_t n = 0; return cx_runv_timeout(argv, 1, &o, &n); }\n";
+static const char *const k_targets[] = {"lnx/x86_64", "lnx/arm64", "osx/x86_64", "osx/arm64",
+                                        "win/x86_64", "win/arm64", "lnx/x86_64", "lnx/arm64"};
+enum { N_LINK = 8, N_LINK_NATIVE = 6 }; /* the last two link through --via-tape */
+
+static const char k_probe[] =
+    "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <time.h>\n#include <unistd.h>\n"
+    "int main(int argc, char **argv) {\n"
+    "    static const char *modes[] = {\"exit3\", \"segv\", \"abort\", \"trap\", \"sleep\", \"stubborn\", \"noexec\", \"nolimit\", \"orphan\"};\n"
+    "    char mark[600], script[700];\n"
+    "    snprintf(mark, sizeof mark, \"%s.mark\", argv[1]);\n"
+    "    snprintf(script, sizeof script, \"(trap '' TERM; sleep 2; : > '%s') & wait\", mark);\n"
+    "    unlink(mark);\n"
+    "    for (int i = 0; i < 9; i++) {\n"
+    "        char *av[4]; int n = 0;\n"
+    "        if (!strcmp(modes[i], \"noexec\")) av[n++] = \"/nonexistent/cx-runv-no-such-program\";\n"
+    "        else if (!strcmp(modes[i], \"orphan\")) { av[n++] = \"sh\"; av[n++] = \"-c\"; av[n++] = script; }\n"
+    "        else if (!strcmp(modes[i], \"stubborn\")) { av[n++] = \"sh\"; av[n++] = \"-c\"; av[n++] = \"trap '' TERM; sleep 4\"; }\n"
+    "        else { if (argc > 2) av[n++] = argv[2]; av[n++] = argv[1]; av[n++] = (char *)modes[i]; }\n"
+    "        av[n] = 0;\n"
+    "        int limit = !strcmp(modes[i], \"nolimit\") ? 0 : !strcmp(modes[i], \"sleep\") || !strcmp(modes[i], \"stubborn\") || !strcmp(modes[i], \"orphan\") ? 1 : 30;\n"
+    "        char *out = 0; size_t len = 0;\n"
+    "        long t0 = (long)time(0);\n"
+    "        int rc = cx_runv_timeout(av, limit, &out, &len);\n"
+    "        long dt = (long)time(0) - t0;\n"
+    "        int both = out && strstr(out, \"out3\\n\") && strstr(out, \"err3\\n\");\n"
+    "        if (!strcmp(modes[i], \"orphan\")) { sleep(3); if (access(mark, 0) == 0) rc = 1000; unlink(mark); }\n"
+    "        printf(\"%s rc=%d secs=%ld captured=%d\\n\", modes[i], rc, dt, both);\n"
+    "        free(out);\n"
+    "    }\n"
+    "    return 0;\n"
+    "}\n";
+
+typedef struct {
+    const char *mode;
+    int rc;
+    int max_secs;
+    int captured;
+} RunvWant;
+
+static const RunvWant g_want[] = {
+    {"exit3", 3, 30, 1}, {"segv", 139, 30, 0}, {"abort", 134, 30, 0}, {"trap", 133, 30, 0},
+    {"sleep", 124, 4, 0}, {"stubborn", 124, 5, 0}, {"noexec", 127, 30, 0}, {"nolimit", 0, 30, 0},
+    {"orphan", 124, 4, 0},
+};
+enum { N_WANT = 9 };
+
+static int run_cap(char **argv, int timeout_s, char **out, size_t *out_len) {
+    *out = 0;
+    *out_len = 0;
+    return cx_runv_timeout(argv, timeout_s, out, out_len);
+}
+
+static int write_file(const char *path, const char *s) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    size_t n = strlen(s);
+    int ok = fwrite(s, 1, n, f) == n;
+    return fclose(f) == 0 && ok ? 0 : -1;
+}
+
+/* Count the cases of probe output OUT that differ from g_want (printing each under LABEL); a
+   missing line counts as a difference. */
+static int judge(const char *label, const char *out) {
+    int bad = 0;
+    for (int i = 0; i < N_WANT; i++) {
+        const RunvWant *w = &g_want[i];
+        char key[32];
+        snprintf(key, sizeof key, "%s rc=", w->mode);
+        const char *p = out ? strstr(out, key) : 0;
+        int rc = -999, captured = -1;
+        long secs = -1;
+        if (p && sscanf(p + strlen(key), "%d secs=%ld captured=%d", &rc, &secs, &captured) == 3 && rc == w->rc &&
+            secs <= w->max_secs && (!w->captured || captured == 1))
+            continue;
+        printf("RUNV_STATUS FAIL %s %s: rc=%d secs=%ld captured=%d, want rc=%d within %d s%s\n", label, w->mode, rc,
+               secs, captured, w->rc, w->max_secs, w->captured ? " with stdout and stderr" : "");
+        bad++;
+    }
+    return bad;
+}
+
+static int self_test(void) {
+    static const char good[] = "exit3 rc=3 secs=0 captured=1\nsegv rc=139 secs=0 captured=0\nabort rc=134 secs=0 captured=0\n"
+                               "trap rc=133 secs=0 captured=0\nsleep rc=124 secs=1 captured=0\nstubborn rc=124 secs=3 captured=0\n"
+                               "noexec rc=127 secs=0 captured=0\nnolimit rc=0 secs=2 captured=0\norphan rc=124 secs=1 captured=0\n";
+    static const char old[] = "exit3 rc=3 secs=0 captured=1\nsegv rc=0 secs=0 captured=0\nabort rc=0 secs=0 captured=0\n"
+                              "trap rc=0 secs=0 captured=0\nsleep rc=0 secs=20 captured=0\nstubborn rc=0 secs=20 captured=0\n"
+                              "noexec rc=127 secs=0 captured=0\nnolimit rc=0 secs=2 captured=0\norphan rc=1000 secs=1 captured=0\n";
+    static const char nocap[] = "exit3 rc=3 secs=0 captured=0\nsegv rc=139 secs=0 captured=0\nabort rc=134 secs=0 captured=0\n"
+                                "trap rc=133 secs=0 captured=0\nsleep rc=124 secs=1 captured=0\nstubborn rc=124 secs=3 captured=0\n"
+                                "noexec rc=127 secs=0 captured=0\nnolimit rc=0 secs=2 captured=0\norphan rc=124 secs=1 captured=0\n";
+    int quiet_bad = 0;
+    int saved = dup(1);
+    int devnull = open("/dev/null", 1);
+    if (saved < 0 || devnull < 0) return 1;
+    fflush(stdout);
+    dup2(devnull, 1);
+    quiet_bad |= judge("self", good) != 0;
+    quiet_bad |= judge("self", old) != 6;
+    quiet_bad |= judge("self", nocap) != 1;
+    quiet_bad |= judge("self", "") != N_WANT;
+    fflush(stdout);
+    dup2(saved, 1);
+    close(saved);
+    close(devnull);
+    printf("RUNV_STATUS_SELFTEST %s\n", quiet_bad ? "FAIL" : "PASS");
+    return quiet_bad;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--self-test")) return self_test() ? 1 : 0;
+    if (argc < 3) {
+        fputs("usage: check-runv-status CX_BIN SCRATCH_DIR [QEMU_AARCH64] [--x64-only] | --self-test\n", stderr);
+        return 2;
+    }
+    if (self_test()) return 1;
+    char *cx_bin = argv[1], *scratch = argv[2];
+    /* --x64-only: the lnx/x86_64 default build alone (check-mutation runs each suite within 16 s) */
+    int nbuild = argc >= 4 && !strcmp(argv[argc - 1], "--x64-only") ? (argc--, 1) : 3;
+    char *qemu = argc >= 4 && argv[3][0] ? argv[3] : getenv("QEMU_AARCH64");
+    if (!qemu || !qemu[0]) qemu = "qemu-aarch64-static";
+    int pid = (int)getpid();
+    char child_c[512], probe_c[512];
+    if (cx_fmt(child_c, sizeof child_c, "%s/runv_child_%d.c", scratch, pid) ||
+        cx_fmt(probe_c, sizeof probe_c, "%s/runv_probe_%d.c", scratch, pid) || write_file(child_c, k_child) ||
+        write_file(probe_c, k_probe)) {
+        fputs("RUNV_STATUS REFUSE cannot write the sources\n", stderr);
+        return 2;
+    }
+    static const struct {
+        const char *label, *target;
+        int tape, arm;
+    } builds[] = {{"lnx/x86_64", "lnx/x86_64", 0, 0}, {"lnx/arm64", "lnx/arm64", 0, 1},
+                  {"lnx/x86_64-tape", "lnx/x86_64", 1, 0}};
+    int fail = 0;
+    char link_c[512], link_o[512];
+    if (cx_fmt(link_c, sizeof link_c, "%s/runv_link_%d.c", scratch, pid) ||
+        cx_fmt(link_o, sizeof link_o, "%s/runv_link_%d", scratch, pid) || write_file(link_c, k_link)) {
+        fputs("RUNV_STATUS REFUSE cannot write the link source\n", stderr);
+        return 2;
+    }
+    for (int t = 0; t < (nbuild == 1 ? 0 : N_LINK); t++) {
+        char *out = 0;
+        size_t len = 0;
+        char *cc[] = {cx_bin, "-b", (char *)k_targets[t], "-o", link_o, link_c, 0, 0};
+        if (t >= N_LINK_NATIVE) {
+            cc[0] = cx_bin; cc[1] = "--via-tape"; cc[2] = "-b"; cc[3] = (char *)k_targets[t];
+            cc[4] = "-o"; cc[5] = link_o; cc[6] = link_c;
+        }
+        int rc = run_cap(cc, 60, &out, &len);
+        if (rc != 0) {
+            printf("RUNV_STATUS FAIL link %s%s rc=%d %.*s\n", k_targets[t], t >= N_LINK_NATIVE ? "-tape" : "", rc,
+                   (int)(len > 300 ? 300 : len), out ? out : "");
+            fail++;
+        }
+        free(out);
+        unlink(link_o);
+    }
+    unlink(link_c);
+    if (fail) { printf("RUNV_STATUS FAIL failed=%d\n", fail); return 1; }
+    for (int b = 0; b < nbuild; b++) {
+        char child[512], probe[512];
+        if (cx_fmt(child, sizeof child, "%s/runv_child_%d_%d", scratch, pid, b) ||
+            cx_fmt(probe, sizeof probe, "%s/runv_probe_%d_%d", scratch, pid, b)) {
+            fputs("RUNV_STATUS REFUSE scratch path too long\n", stderr);
+            return 2;
+        }
+        char *out = 0;
+        size_t len = 0;
+        /* the child always comes from the default backend: the probe's cx_runv_timeout is under test */
+        char *cc_child[] = {cx_bin, "-b", (char *)builds[b].target, "-o", child, child_c, 0};
+        char *cc_probe[] = {cx_bin, "-b", (char *)builds[b].target, "-o", probe, probe_c, 0};
+        char *cc_probe_tape[] = {cx_bin, "--via-tape", "-b", (char *)builds[b].target, "-o", probe, probe_c, 0};
+        int rc = run_cap(cc_child, 60, &out, &len);
+        if (rc == 0) {
+            free(out);
+            rc = run_cap(builds[b].tape ? cc_probe_tape : cc_probe, 60, &out, &len);
+        }
+        if (rc != 0) {
+            printf("RUNV_STATUS FAIL %s build rc=%d %.*s\n", builds[b].label, rc, (int)(len > 300 ? 300 : len),
+                   out ? out : "");
+            free(out);
+            fail++;
+            continue;
+        }
+        free(out);
+        char *run_x64[] = {probe, child, 0};
+        char *run_a64[] = {qemu, probe, child, qemu, 0};
+        rc = run_cap(builds[b].arm ? run_a64 : run_x64, 80, &out, &len);
+        int bad = rc != 0 ? N_WANT : judge(builds[b].label, out);
+        if (rc != 0) printf("RUNV_STATUS FAIL %s probe rc=%d\n", builds[b].label, rc);
+        else if (!bad) printf("RUNV_STATUS %s cases=%d ok\n", builds[b].label, N_WANT);
+        fail += bad;
+        free(out);
+        unlink(child);
+        unlink(probe);
+        if (bad) break; /* one failing build is enough; the rest would only add time */
+    }
+    unlink(child_c);
+    unlink(probe_c);
+    if (fail) { printf("RUNV_STATUS FAIL failed=%d\n", fail); return 1; }
+    printf("RUNV_STATUS PASS builds=%d cases=%d\n", nbuild, N_WANT);
+    return 0;
+}
