@@ -1,0 +1,337 @@
+/* tools/check-utf8-argv.cx: argv carries the UTF-8 bytes of every argument, on every target.
+ *
+ *   check-utf8-argv [--target TGT] <cx> <scratch>
+ *
+ * tests/spec/win_utf8_argv.c prints each argv entry after argv[0] as hex and whether argv[argc]
+ * is null.  It is built with the default backend and with --via-tape and also run in process
+ * with cx -run, each with the arguments ASCII, Latin-1, CJK, an astral character, one with a
+ * space and an empty one; the output must equal the UTF-8 bytes exactly.  On Windows the
+ * arguments pass through the UTF-16 command line: a program sees UTF-8 only because the PE
+ * manifest asks for the UTF-8 active code page (Windows 10 1903 and later).  This tool must be
+ * built by the cx under test, so that its own spawn (CreateProcessA) also runs under that page.
+ * Each mode also runs the program with no argument (argc 1).
+ *
+ * On every host the Windows images of both targets and both backends must carry the UTF-8
+ * manifest in their resource leaf (with a negative control), and the --via-tape ones are checked
+ * statically: the
+ * entry must call _configure_narrow_argv(1), load argc from __p___argc into Tape r0 and argv from
+ * __p___argv into Tape r1 before main (v0.5.134 called main with neither, so argc was 0 on
+ * x86_64 and argv faulted on arm64).
+ * Prints UTF8_ARGV PASS|FAIL; exit 0 on PASS, 1 on FAIL, 2 when it cannot run. */
+
+enum { UA_PATH = 1024, UA_ARGS = 6, UA_IMAGE_MAX = 1 << 22, UA_ENTRY_SCAN = 512 };
+
+static const char *host_target_name(void) {
+#if defined(_WIN32)
+#if defined(__aarch64__)
+    return "win/arm64";
+#else
+    return "win/x86_64";
+#endif
+#elif defined(__APPLE__)
+#if defined(__aarch64__)
+    return "osx/arm64";
+#else
+    return "osx/x86_64";
+#endif
+#else
+#if defined(__aarch64__)
+    return "lnx/arm64";
+#else
+    return "lnx/x86_64";
+#endif
+#endif
+}
+
+static const char *const k_args[UA_ARGS] = {
+    "ascii", "\xc3\xa9", "\xe6\xbc\xa2\xe5\xad\x97", "\xf0\x9f\x98\x80", "two words", ""
+};
+
+static int expected(char *want, size_t cap) {
+    size_t n = 0;
+    int k = snprintf(want, cap, "ARGC %d\n", UA_ARGS + 1);
+    if (k < 0 || (size_t)k >= cap) return -1;
+    n = (size_t)k;
+    for (int i = 0; i < UA_ARGS; i++) {
+        k = snprintf(want + n, cap - n, "ARG %d ", i + 1);
+        if (k < 0 || (size_t)k >= cap - n) return -1;
+        n += (size_t)k;
+        for (const unsigned char *p = (const unsigned char *)k_args[i]; *p; p++) {
+            k = snprintf(want + n, cap - n, "%02x", *p);
+            if (k < 0 || (size_t)k >= cap - n) return -1;
+            n += (size_t)k;
+        }
+        if (n + 1 >= cap) return -1;
+        want[n++] = '\n';
+    }
+    k = snprintf(want + n, cap - n, "ARGV_END 1\n");
+    if (k < 0 || (size_t)k >= cap - n) return -1;
+    return (int)(n + (size_t)k);
+}
+
+static unsigned rd32(const unsigned char *p) { return p[0] | p[1] << 8 | p[2] << 16 | (unsigned)p[3] << 24; }
+
+/* File offset of RVA rva, or -1. */
+static long pe_off(const unsigned char *p, long n, unsigned rva) {
+    long pe = rd32(p + 60);
+    if (pe < 64 || pe + 24 > n) return -1;
+    int count = p[pe + 6] | p[pe + 7] << 8;
+    long sec = pe + 24 + (p[pe + 20] | p[pe + 21] << 8);
+    for (int i = 0; i < count && sec + 40 * (i + 1) <= n; i++) {
+        const unsigned char *s = p + sec + 40 * i;
+        unsigned va = rd32(s + 12), vs = rd32(s + 8), raw = rd32(s + 20);
+        if (rva >= va && rva < va + vs) {
+            long off = (long)raw + (long)(rva - va);
+            return off < n ? off : -1;
+        }
+    }
+    return -1;
+}
+
+/* Name imported through the IAT slot at RVA slot ("" when it is not a by-name import). */
+static const char *slot_name(const unsigned char *p, long n, unsigned slot) {
+    long o = pe_off(p, n, slot);
+    if (o < 0 || o + 8 > n) return "";
+    long h = pe_off(p, n, rd32(p + o));
+    if (h < 0 || h + 2 >= n || rd32(p + o + 4)) return "";
+    long e = h + 2;
+    while (e < n && p[e]) e++;
+    return e < n ? (const char *)p + h + 2 : "";
+}
+
+/* x86_64: e9 jmp at the entry point, then ... mov ecx,1; call [_configure_narrow_argv];
+ * call [__p___argc]; mov ebx,[rax]; call [__p___argv]; mov rcx,[rax]; movsxd rax,ebx; call main. */
+static const char *entry_x64(const unsigned char *p, long n, unsigned ep) {
+    long o = pe_off(p, n, ep);
+    if (o < 0 || o + 5 > n || p[o] != 0xe9) return "entry-jmp";
+    unsigned t = ep + 5 + rd32(p + o + 1);
+    long b = pe_off(p, n, t);
+    if (b < 0) return "entry-target";
+    for (long i = b + 17; i + 24 <= n && i < b + UA_ENTRY_SCAN; i++) {
+        if (p[i] != 0x8b || p[i + 1] != 0x18) continue;
+        const unsigned char *c = p + i;
+        static const unsigned char tail[7] = { 0x48, 0x8b, 0x08, 0x48, 0x63, 0xc3, 0xe8 };
+        if (c[-6] != 0xff || c[-5] != 0x15 || c[-12] != 0xff || c[-11] != 0x15 || c[2] != 0xff || c[3] != 0x15 ||
+            memcmp(c - 17, "\xb9\x01\x00\x00\x00", 5) || memcmp(c + 8, tail, 7)) continue;
+        unsigned r = t + (unsigned)(i - b);
+        if (strcmp(slot_name(p, n, r + rd32(c - 4)), "__p___argc")) return "argc-import";
+        if (strcmp(slot_name(p, n, r + 8 + rd32(c + 4)), "__p___argv")) return "argv-import";
+        if (strcmp(slot_name(p, n, r - 6 + rd32(c - 10)), "_configure_narrow_argv")) return "configure-import";
+        return 0;
+    }
+    return "argv-sequence";
+}
+
+static unsigned a64_slot(unsigned pc, unsigned adrp, unsigned ldr) {
+    if ((adrp & 0x9f00001fu) != 0x90000010u || (ldr & 0xffc003ffu) != 0xf9400210u) return 0;
+    int imm = (int)(((adrp >> 29) & 3u) | (((adrp >> 5) & 0x7ffffu) << 2));
+    if (imm & (1 << 20)) imm -= 1 << 21;
+    return (pc & ~0xfffu) + (unsigned)imm * 4096u + ((ldr >> 10) & 0xfffu) * 8u;
+}
+
+/* arm64: b at the entry point, then ... adrp/ldr x16; mov x0,#1; blr (_configure_narrow_argv);
+ * adrp/ldr; blr; ldrsw x19,[x0] (__p___argc); adrp/ldr; blr; ldr x20,[x0] (__p___argv); bl main. */
+static const char *entry_a64(const unsigned char *p, long n, unsigned ep) {
+    long o = pe_off(p, n, ep);
+    if (o < 0 || o + 4 > n || (rd32(p + o) & 0xfc000000u) != 0x14000000u) return "entry-b";
+    int imm = (int)(rd32(p + o) & 0x3ffffffu);
+    if (imm & (1 << 25)) imm -= 1 << 26;
+    unsigned t = ep + (unsigned)imm * 4u;
+    long b = pe_off(p, n, t);
+    if (b < 0) return "entry-target";
+    for (long i = b + 28; i + 24 <= n && i < b + UA_ENTRY_SCAN; i += 4) {
+        if (rd32(p + i) != 0xb9800013u) continue;
+        unsigned r = t + (unsigned)(i - b);
+        const unsigned char *c = p + i;
+        if (rd32(c - 4) != 0xd63f0200u || rd32(c - 20) != 0xd2800020u || rd32(c - 16) != 0xd63f0200u ||
+            rd32(c + 12) != 0xd63f0200u || rd32(c + 16) != 0xf9400014u || (rd32(c + 20) & 0xfc000000u) != 0x94000000u) continue;
+        if (strcmp(slot_name(p, n, a64_slot(r - 12, rd32(c - 12), rd32(c - 8))), "__p___argc")) return "argc-import";
+        if (strcmp(slot_name(p, n, a64_slot(r + 4, rd32(c + 4), rd32(c + 8))), "__p___argv")) return "argv-import";
+        if (strcmp(slot_name(p, n, a64_slot(r - 28, rd32(c - 28), rd32(c - 24))), "_configure_narrow_argv")) return "configure-import";
+        return 0;
+    }
+    return "argv-sequence";
+}
+
+static int build(const char *cx, const char *tgt, int tape, const char *exe, char **out, size_t *n);
+
+static const char k_acp[] =
+    "<activeCodePage xmlns=\"http://schemas.microsoft.com/SMI/2019/WindowsSettings\">UTF-8</activeCodePage>";
+
+/* The RT_MANIFEST leaf of a cx-built PE (resource data entry at .rsrc + 144, as written by
+ * src/cx_pe64.cx and src/cx_tape_codec.cx) must declare activeCodePage UTF-8; 0 when it does,
+ * else a reason.  Byte-exact manifest comparison is tools/check-pe-hygiene.cx's job. */
+static const char *leaf_acp(const unsigned char *p, long n) {
+    long pe = rd32(p + 60);
+    if (pe < 64 || pe + 24 + 136 > n) return "image";
+    unsigned rsrc = rd32(p + pe + 24 + 112 + 2 * 8);
+    long r = rsrc ? pe_off(p, n, rsrc) : -1;
+    if (r < 0 || r + 152 > n) return "no-resources";
+    unsigned len = rd32(p + r + 148);
+    long at = pe_off(p, n, rd32(p + r + 144));
+    if (at < 0 || len < sizeof k_acp - 1 || at + (long)len > n) return "no-manifest";
+    for (unsigned i = 0; i + sizeof k_acp - 1 <= len; i++)
+        if (!memcmp(p + at + i, k_acp, sizeof k_acp - 1)) return 0;
+    return "no-active-code-page";
+}
+
+/* leaf_acp on exe, and again with one byte of the UTF-8 value flipped (it must then refuse). */
+static const char *manifest_why(const char *exe) {
+    FILE *f = fopen(exe, "rb");
+    unsigned char *img = f ? malloc(UA_IMAGE_MAX) : NULL;
+    long n = img ? (long)fread(img, 1, UA_IMAGE_MAX, f) : 0;
+    if (f) fclose(f);
+    const char *why = !img || n < 512 || n >= UA_IMAGE_MAX || memcmp(img, "MZ", 2) ? "image" : leaf_acp(img, n);
+    if (!why) {
+        long pe = rd32(img + 60);
+        long r = pe_off(img, n, rd32(img + pe + 24 + 112 + 2 * 8));
+        long at = pe_off(img, n, rd32(img + r + 144));
+        unsigned len = rd32(img + r + 148);
+        long v = -1;
+        for (unsigned i = 0; i + sizeof k_acp - 1 <= len && v < 0; i++)
+            if (!memcmp(img + at + i, k_acp, sizeof k_acp - 1)) v = at + i + (long)(strstr(k_acp, "UTF-8") - k_acp);
+        img[v] ^= 1;
+        if (!leaf_acp(img, n)) why = "negative-control";
+    }
+    free(img);
+    return why;
+}
+
+/* Build the probe for both Windows targets with each backend: every image carries the UTF-8
+ * manifest, and the --via-tape entry hands argc and argv to main. */
+static int tape_windows_entries(const char *cx, const char *scratch, const char *ext) {
+    static const char *const tg[2] = { "win/x86_64", "win/arm64" };
+    int bad = 0;
+    for (int k = 0; k < 2; k++) {
+        char exe[UA_PATH];
+        if (snprintf(exe, sizeof exe, "%s/ua_default_win%d%s", scratch, k, ext) >= (int)sizeof exe) return -1;
+        char *dout = NULL;
+        size_t dn = 0;
+        int drc = build(cx, tg[k], 0, exe, &dout, &dn);
+        free(dout);
+        const char *dwhy = drc ? "build" : manifest_why(exe);
+        if (dwhy) {
+            printf("UTF8_ARGV_FAIL target=%s mode=default-manifest reason=%s\n", tg[k], dwhy);
+            bad = 1;
+        }
+        unlink(exe);
+        if (snprintf(exe, sizeof exe, "%s/ua_tape_win%d%s", scratch, k, ext) >= (int)sizeof exe) return -1;
+        char *out = NULL;
+        size_t on = 0;
+        int rc = build(cx, tg[k], 1, exe, &out, &on);
+        free(out);
+        const char *why = rc ? "build" : 0;
+        const char *twhy = why ? 0 : manifest_why(exe);
+        if (twhy) {
+            printf("UTF8_ARGV_FAIL target=%s mode=tape-manifest reason=%s\n", tg[k], twhy);
+            bad = 1;
+        }
+        unsigned char *img = NULL;
+        long n = 0;
+        if (!why) {
+            FILE *f = fopen(exe, "rb");
+            img = f ? malloc(UA_IMAGE_MAX) : NULL;
+            if (img) n = (long)fread(img, 1, UA_IMAGE_MAX, f);
+            if (f) fclose(f);
+            if (!img || n < 512 || n >= UA_IMAGE_MAX || memcmp(img, "MZ", 2)) why = "image";
+        }
+        if (!why) {
+            long pe = rd32(img + 60);
+            why = pe < 64 || pe + 64 > n ? "image" :
+                  (k ? entry_a64 : entry_x64)(img, n, rd32(img + pe + 24 + 16));
+        }
+        free(img);
+        unlink(exe);
+        if (why) { printf("UTF8_ARGV_FAIL target=%s mode=tape-entry reason=%s\n", tg[k], why); bad = 1; }
+    }
+    return bad;
+}
+
+static int build(const char *cx, const char *tgt, int tape, const char *exe, char **out, size_t *n) {
+#ifdef _WIN32
+    char *bd[] = { (char *)cx, "-b", (char *)tgt, "tests/spec/win_utf8_argv.c", "-o", (char *)exe, NULL };
+    char *bt[] = { (char *)cx, "--via-tape", "-b", (char *)tgt, "tests/spec/win_utf8_argv.c", "-o", (char *)exe, NULL };
+#else
+    char *bd[] = { "/bin/sh", "-c", "exec \"$@\" 2>&1", "cx-ua", (char *)cx, "-b", (char *)tgt, "tests/spec/win_utf8_argv.c", "-o", (char *)exe, NULL };
+    char *bt[] = { "/bin/sh", "-c", "exec \"$@\" 2>&1", "cx-ua", (char *)cx, "--via-tape", "-b", (char *)tgt, "tests/spec/win_utf8_argv.c", "-o", (char *)exe, NULL };
+#endif
+    unlink(exe);
+    return cx_runv_timeout(tape ? bt : bd, 60, out, n);
+}
+
+int main(int argc, char **argv) {
+    const char *tgt = host_target_name();
+    char *cx = NULL, *scratch = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--target") && i + 1 < argc) tgt = argv[++i];
+        else if (!cx) cx = argv[i];
+        else if (!scratch) scratch = argv[i];
+        else { fprintf(stderr, "usage: check-utf8-argv [--target TGT] <cx> <scratch>\n"); return 2; }
+    }
+    if (!cx || !scratch || !cx[0] || !scratch[0]) { fprintf(stderr, "usage: check-utf8-argv [--target TGT] <cx> <scratch>\n"); return 2; }
+#ifdef _WIN32
+    const char *ext = ".exe";
+#else
+    const char *ext = ".bin";
+#endif
+    char want[512];
+    int wn = expected(want, sizeof want);
+    if (wn < 0) { fprintf(stderr, "UTF8_ARGV ERROR expected output over cap\n"); return 2; }
+    static const char *const modes[3] = { "default", "tape", "run" };
+    int bad = 0, checked = 0;
+    for (int m = 0; m < 3; m++) {
+        char exe[UA_PATH];
+        if (snprintf(exe, sizeof exe, "%s/ua_%s%s", scratch, modes[m], ext) >= (int)sizeof exe) {
+            fprintf(stderr, "UTF8_ARGV ERROR scratch path too long\n");
+            return 2;
+        }
+        char *av[UA_ARGS + 6];
+        int k = 0;
+        if (m < 2) {
+            char *out = NULL;
+            size_t n = 0;
+            int rc = build(cx, tgt, m, exe, &out, &n);
+            if (rc != 0) {
+                int unsupported = m && out && strstr(out, "CXM-tape-unsupported");
+                if (unsupported) printf("UTF8_ARGV_INFO target=%s mode=tape not-built (CXM-tape-unsupported)\n", tgt);
+                else { printf("UTF8_ARGV_FAIL target=%s mode=%s build_rc=%d\n", tgt, modes[m], rc); bad = 1; }
+                free(out);
+                continue;
+            }
+            free(out);
+            av[k++] = exe;
+        } else {
+            av[k++] = cx; av[k++] = "-run"; av[k++] = "tests/spec/win_utf8_argv.c"; av[k++] = "--";
+        }
+        int ok = 1;
+        for (int bare = 0; bare < 2; bare++) {
+            int j = k;
+            if (!bare) for (int i = 0; i < UA_ARGS; i++) av[j++] = (char *)k_args[i];
+            av[j] = NULL;
+            static const char k_bare[] = "ARGC 1\nARGV_END 1\n";
+            const char *w = bare ? k_bare : want;
+            size_t ln = bare ? sizeof k_bare - 1 : (size_t)wn;
+            char *ro = NULL;
+            size_t rn = 0;
+            int rr = cx_runv_timeout(av, 60, &ro, &rn);
+            if (rr != 0 || !ro || rn != ln || memcmp(ro, w, ln)) {
+                printf("UTF8_ARGV_FAIL target=%s mode=%s args=%d rc=%d got=%.*s\n", tgt, modes[m], bare ? 0 : UA_ARGS, rr,
+                       ro ? (int)(rn > 600 ? 600 : rn) : 0, ro ? ro : "");
+                ok = 0;
+            }
+            free(ro);
+        }
+        if (m < 2) unlink(exe);
+        if (ok) checked++;
+        else bad = 1;
+    }
+    int entries = tape_windows_entries(cx, scratch, ext);
+    if (entries < 0) { fprintf(stderr, "UTF8_ARGV ERROR scratch path too long\n"); return 2; }
+    if (entries) bad = 1;
+    if (bad || !checked) {
+        printf("UTF8_ARGV FAIL target=%s modes=%d\n", tgt, checked);
+        return 1;
+    }
+    printf("UTF8_ARGV PASS target=%s modes=%d exact=%dB tape_win_entries=2 win_manifests=4\n", tgt, checked, wn);
+    return 0;
+}

@@ -45,6 +45,11 @@ refused with exit code 2, never ignored. `-O0 -O1 -O2 -O3 -Os -Og`, `-g`, warnin
 Subcommands are also available: `cx run`, `cx build`, `cx check`, `cx test`, `cx fmt`, `cx pkg`.
 `cx --help` lists everything.
 
+Windows: every executable cx writes, and `cx.com` itself, declares the UTF-8 active code page in
+its manifest, so `argv` and the narrow C library functions use UTF-8. That needs Windows 10 1903
+or Windows Server 2022 or later; on older Windows an argument character outside the system ANSI
+code page arrives as `?`. Console output encoding is not changed.
+
 <a id="arms"></a>
 ## Two arms, one library
 
@@ -72,6 +77,7 @@ The libraries live in [partnernetsoftware/cx-pkgs](https://github.com/partnernet
 | [`docs/BLUEPRINT.md`](docs/BLUEPRINT.md) | product positioning |
 | [`spec/`](spec/) | `.cx` language, safety model, tape format |
 | [`facts/prepush-gates.tsv`](facts/prepush-gates.tsv) | every check that must pass before a push |
+| [`docs/TRUSTING-TRUST.md`](docs/TRUSTING-TRUST.md) | how cx guards its self-hosting bootstrap ([中文](docs/TRUSTING-TRUST_zh.md)) |
 | [`release/`](release/) | release notes and scoreboards per version |
 
 <a id="windows-signing"></a>
