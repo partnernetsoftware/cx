@@ -47,3 +47,4 @@
 - Recursive directory removal helpers lack built-in repository/root boundary guards (`cx_rmtree` / `cx_rmtree_under` guard enforcement added in v0.5.129).
 - On Darwin (`osx/x86_64` and `osx/arm64`), `fstatat` syscall table entry used `469` instead of `470` (fixed in v0.5.129).
 - On `win/arm64` (and `abort` on `osx/arm64`), `strerror` and `abort` prelude helpers are not emitted (fixed in v0.5.129, guarded by the expanded 27-symbol 6-target `prelude-six-target` gate).
+- **Windows in-process `cx -run` `exit()` / `_exit()`**: On Windows, calling `exit()` or `_exit()` inside a program run via in-process `cx -run` can return abnormally into the runner instead of terminating cleanly; fixed in `v0.5.135`.

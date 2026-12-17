@@ -54,6 +54,8 @@
   - On `win/x86_64` (Intel Xeon 6973P-C), `G1e` stack-exhaustion exits `0xC0000005` on both default and `--via-tape` single runs, and `20/20` `0xC0000005` on the default-backend 20-run probe (Tape is verified via its single exit-code parity check, not 20-run). On `win/arm64` (Microsoft Cobalt 100), both backends exit `0xC00000FD` and the default-backend 20-run probe is `20/20` `0xC00000FD`.
   - Confirmed associated defect: missing per-function PE unwind info (`.pdata`/`.xdata`) on default ARM64 and Tape Windows backends; causality with `0xC0000005` is unverified and will be tested via a same-job 3-variant causality experiment (planned `v0.5.132` design draft, to be committed under `plans/` when `v0.5.132` opens) alongside full per-function `.pdata`/`.xdata` and `SetThreadStackGuarantee`.
 
+- **Windows in-process `cx -run` `exit()` / `_exit()`**: On Windows, calling `exit()` or `_exit()` inside a program run via in-process `cx -run` can return abnormally into the runner instead of terminating cleanly; fixed in `v0.5.135`.
+
 ## Ruling A macOS ARM64 Coverage Ledger
 
 - `5b61968d`: Behavioural Mac ARM `152649735305` / `152662731569` -> covered by `c6662995` Behavioural `49582278453`/`152699168423`.

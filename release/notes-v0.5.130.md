@@ -51,3 +51,7 @@
 - Under `cx -run`, `cx_write(path, buf, len)` resolves to the raw `write` syscall instead of the whole-file helper and returns `-1`; to be fixed in v0.5.131.
 - Guard-page `heap-oob` detection, static borrow/alias analysis, and T3a G1f remain planned for `v0.5.131`.
 - On macOS x86_64, the default backend's launch-vector accessor returns null for environment and `apple[]` entries after `argv`. This can prevent the bundled filesystem module from finding the executable path; ordinary `getenv` uses a separate environment pointer.
+
+## Known Issues
+
+- **Windows in-process `cx -run` `exit()` / `_exit()`**: On Windows, calling `exit()` or `_exit()` inside a program run via in-process `cx -run` can return abnormally into the runner instead of terminating cleanly; fixed in `v0.5.135`.
