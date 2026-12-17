@@ -14,7 +14,7 @@
 2. L0 shim = only per-target code, enumerated in facts/rt-primitives.tsv (__cx_pg_alloc/__cx_pg_free, __cx_sys*, __cx_trap, exit, TLS/heap root, Windows import thunks); columns: 6 targets x 3 generators. Darwin Tape system heap = explicit row, not a silent mask.
 3. src/cx_safety.cx shared policy (P7): safety_array_check(kind, extent, is_member, is_trailing, in_unsafe) -> none / static error / runtime trap; backends only encode compare+trap. Trailing [] [0] [1] decided once (strict-flex-arrays=1).
 4. src/cx_limits.cx generated from facts/backend-limits.tsv; target >=127; a lower value needs a documented refusal code.
-5. src/cx_abi_*.cx: extend the return-kind table pattern to va_list layout (Plan B).
+5. src/cx_abi_*.cx: extend the return-kind table pattern to call return value retrieval (integer width and floating-point registers, driven by the same table across both backends) and va_list layout (Plan B).
 
 ## Migration order
 1. Allocator first: lnx/arm64 -> osx/x86_64 -> osx/arm64 -> Tape; Windows keeps Heap* as its L0 page primitive under the same arena. Keep the old inline path behind a switch for one release (compiler itself calls malloc; protects self-hosting).
