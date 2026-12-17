@@ -125,6 +125,7 @@ For every silent wrong value or crash, the same round also:
 - Single command 90 s timeout ceiling. Checked by: `prepush-gates`.
 - Never write build/test artifacts into repo `out/`. Checked by: `cx-lint`.
 - Product, tools, and CI do not invoke external interpreters (python/perl/node/bun/ruby). Checked by: `no-interpreter`.
+- Documentation describes current state only; version history lives in `release/` and `git log`, and CLI/example descriptions must match the live tree. Checked by: `doc-state`.
 
 ## 7. Roles
 

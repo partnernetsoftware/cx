@@ -28,7 +28,7 @@ cx <subcommand> [options] [target] [args...]
 | **`cx run`** | `cx run [run-flags] <file> [file...] [--] [script-args...]` | Compiles and runs the source files. After the first file, consecutive `.c`, `.cx`, and `.o` paths are inputs. `--` ends the input list and is not forwarded. Otherwise the first non-input token starts the arguments to `main`; only compiler inputs affect the cache key. Legacy `cx -run` without `--` also starts the program arguments at the first nonexistent source-shaped path. |
 | **`cx build`** | `cx build <file.cx> -o <bin> [--target <os/arch>] [--cx-safe]` | Emits a standalone, zero-dependency native executable (ELF, Mach-O, or PE) for any of `{lnx, osx, win} × {x86_64, arm64}`. |
 | **`cx check`** | `cx check [file.cx \| dir]` | Validates `#pragma cx` module DAG, symbol visibility, layer/dock rules, and interface contracts (`CXIF`) without emitting binaries. |
-| **`cx test`** | `cx test [paths...] [-j N]` | Discovers and runs `check-*.cx` test suites with bounded per-test timeouts (default 60 s) and structured pass/fail receipts. |
+| **`cx test`** | `cx test [PATH]` | Discovers and runs `*_test.cx` and `*_test.c` test files with bounded per-test timeouts (default 88 s) and structured pass/fail receipts. |
 | **`cx pkg`** | `cx pkg <init\|add\|remove\|lock\|verify\|vendor>` | Declarative package and lockfile management backed by `partnernetsoftware/cx-pkgs` (and optional private L2 registries). |
 | **`cx self-update`** | `cx self-update [--version vX.Y.Z]` | Downloads `cx.com` + `SHA256SUMS.txt` from `partnernetsoftware/cx`, verifies cryptographic integrity, and atomically updates the local binary. |
 
