@@ -131,9 +131,9 @@ const char *tape_alloc_arena_text(void);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_builtin_abi)
-/* CXIF v0 module cx_builtin_abi src-sha256 e0fe2b8ea14bdeb4 -- generated, do not edit */
-#ifndef CXIF_cx_builtin_abi_e0fe2b8ea14bdeb4
-#define CXIF_cx_builtin_abi_e0fe2b8ea14bdeb4
+/* CXIF v0 module cx_builtin_abi src-sha256 de005da5ea19227b -- generated, do not edit */
+#ifndef CXIF_cx_builtin_abi_de005da5ea19227b
+#define CXIF_cx_builtin_abi_de005da5ea19227b
 int builtin_unsigned_char(int os_kind, int arm64);
 const char *builtin_abi_time_decls(void);
 const char *builtin_abi_header_decls(int header);
@@ -146,6 +146,7 @@ const char *builtin_abi_records(int os_kind);
 int builtin_abi_result(const char *name);
 const char *builtin_fmt_source(void);
 int builtin_abi_imported(const char *table, const char *name);
+int builtin_abi_implicit_decl(const char *name, int compatible);
 int builtin_abi_undeclared(const char *name);
 #endif
 #endif
@@ -244,9 +245,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 0e862e831a8267c2 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_0e862e831a8267c2
-#define CXIF_cx_tape_front_0e862e831a8267c2
+/* CXIF v0 module cx_tape_front src-sha256 03d4dc30868a66e5 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_03d4dc30868a66e5
+#define CXIF_cx_tape_front_03d4dc30868a66e5
 struct FeAttrs { int align, packed, layout, priority[2]; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
 enum { FE_SYMBOL_CAP = 8192, FE_NAME_CAP = 128, FE_FIELD_CAP = 1024, FE_MAX_LOOPS = 16 };
@@ -262,7 +263,7 @@ typedef struct { char name[FE_NAME_CAP]; FeField *fields; int field_cap; int ali
 enum { FE_F64 = 1, FE_F32 = 2, FE_FWIDE = 3 };
 typedef struct { uint32_t pdbl, pflt; int nargs, variadic, ret_type, ret_dbl, ret_cb; int params[2 * FE_MAX_ARGS]; } FeCallback;
 typedef struct { int type_cb, last_cb; FeCallback *cb; int ncbs, cap; } FeCallbacks;
-struct FeFunction { char name[FE_NAME_CAP]; char asm_name[FE_NAME_CAP]; int record[FE_MAX_ARGS]; int has_record, priority[2], definition, cb, unit; int prototype; int referenced, ref_unit; };
+struct FeFunction { char name[FE_NAME_CAP]; char asm_name[FE_NAME_CAP]; int record[FE_MAX_ARGS]; int has_record, priority[2], definition, cb, unit; int prototype; int referenced, ref_unit, implicit_arity; };
 struct FeGlobal { char name[FE_NAME_CAP]; char asm_name[FE_NAME_CAP]; int type, align, defined, initialized, cb, unit, ref_unit; };
 struct FeLocal { char name[FE_NAME_CAP]; int type, align, order, cb, off, va, storage; };
 struct FeString { char *bytes; int len; };
