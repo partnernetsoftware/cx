@@ -2,7 +2,7 @@
 
 Target directory for the productized `cx` command-line dispatcher:
 
-- `cx run <file.cx> [args...]` — direct in-memory execution (~7 ms warm run-cache; all arguments after `<file.cx>` go straight to `main`, eliminating the `--` footgun).
+- `cx run <file> [file...] [--] [args...]` — compile and run consecutive source files. After the first file, `.c`, `.cx`, and `.o` paths are inputs until the first program argument or `--`. Use `--` to pass a source-shaped argument to `main`. Legacy `cx -run` without `--` also starts the program arguments at the first nonexistent source-shaped path.
 - `cx build <file.cx> -o <out> [--target <os/arch>]` — emit standalone zero-dependency native ELF / Mach-O / PE binaries.
 - `cx test [paths...]` — discover and run `check-*.cx` offline verification suites.
 - `cx pkg <init|add|lock|verify|sync>` — manage `cx.toml` & `cx.lock` against `partnernetsoftware/cx-pkgs`.

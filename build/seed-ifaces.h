@@ -17,9 +17,9 @@ int module_write_text(const char *path, const char *text, size_t n);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_commands)
-/* CXIF v0 module cx_commands src-sha256 2ccca78d6ddb4eeb -- generated, do not edit */
-#ifndef CXIF_cx_commands_2ccca78d6ddb4eeb
-#define CXIF_cx_commands_2ccca78d6ddb4eeb
+/* CXIF v0 module cx_commands src-sha256 b21075fb161bc1e1 -- generated, do not edit */
+#ifndef CXIF_cx_commands_b21075fb161bc1e1
+#define CXIF_cx_commands_b21075fb161bc1e1
 int cli_command_at(int i, const char **name, const char **usage, const char **refusal, int *action, int *min_args);
 const char *cli_exit_help(void);
 int cli_exit_ok(void);

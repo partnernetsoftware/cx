@@ -25,7 +25,7 @@ cx <subcommand> [options] [target] [args...]
 
 | Subcommand | Invocation | Behavior |
 |---|---|---|
-| **`cx run`** | `cx run [run-flags] <file.cx> [script-args...]` | Compiles in memory (or hits ~7 ms `run-cache`) and executes immediately. Every token after `<file.cx>` is passed verbatim to `main(argc, argv)` and excluded from the `run-cache` key. |
+| **`cx run`** | `cx run [run-flags] <file> [file...] [--] [script-args...]` | Compiles and runs the source files. After the first file, consecutive `.c`, `.cx`, and `.o` paths are inputs. `--` ends the input list and is not forwarded. Otherwise the first non-input token starts the arguments to `main`; only compiler inputs affect the cache key. Legacy `cx -run` without `--` also starts the program arguments at the first nonexistent source-shaped path. |
 | **`cx build`** | `cx build <file.cx> -o <bin> [--target <os/arch>] [--cx-safe]` | Emits a standalone, zero-dependency native executable (ELF, Mach-O, or PE) for any of `{lnx, osx, win} × {x86_64, arm64}`. |
 | **`cx check`** | `cx check [file.cx \| dir]` | Validates `#pragma cx` module DAG, symbol visibility, layer/dock rules, and interface contracts (`CXIF`) without emitting binaries. |
 | **`cx test`** | `cx test [paths...] [-j N]` | Discovers and runs `check-*.cx` test suites with bounded per-test timeouts (default 60 s) and structured pass/fail receipts. |
