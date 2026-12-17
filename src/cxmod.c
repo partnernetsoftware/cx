@@ -1817,9 +1817,10 @@ int cxm_addsym(char *t, int l, int u, int line, int kind, int b, int e) {
     cxm_nsym = cxm_nsym + 1;
     return 0;
 }
-/* Temporary refusal until linked modules have separate private namespaces. */
-#define CXM_PRIVATE_DEFINITION 4
-static int cxm_private_name(int u, int line, char *name, int len) {
+/* Temporary diagnostic until linked modules have separate private namespaces. */
+#define CXM_PRIVATE_OBJECT 4
+#define CXM_PRIVATE_FUNCTION 5
+static int cxm_private_name(int u, int line, char *name, int len, int kind) {
     char key[CXM_SYMW];
     if (len >= CXM_SYMW) {
         cxm_start(u, line);
@@ -1830,15 +1831,20 @@ static int cxm_private_name(int u, int line, char *name, int len) {
     int i = cxm_hd[cxm_hv(key)];
     while (i) {
         int prev = i - 1, owner = cxm_symu[prev];
-        if (cxm_symk[prev] == CXM_PRIVATE_DEFINITION && cxm_eq(cxm_sym[prev], key)) {
+        int other = cxm_symk[prev];
+        if (other >= CXM_PRIVATE_OBJECT && cxm_eq(cxm_sym[prev], key)) {
             if (u == owner || cxm_eq(cxm_path[u], cxm_path[owner])) return 0;
-            cxm_start(u, line); cxm_m("CXM-static-collision: static ");
+            int warn = other == CXM_PRIVATE_FUNCTION && kind == CXM_PRIVATE_FUNCTION;
+            cxm_start(u, line);
+            cxm_m(warn ? "warning: CXM-static-collision: static " : "CXM-static-collision: static ");
             cxm_m(key); cxm_m(" also defined at "); cxm_m(cxm_arg[owner]);
-            cxm_m(":"); cxm_md(cxm_syml[prev]); return cxm_fail();
+            cxm_m(":"); cxm_md(cxm_syml[prev]);
+            cxm_fail(); /* Flush the diagnostic; only object collisions fail the plan. */
+            return !warn;
         }
         i = cxm_hn[prev];
     }
-    return cxm_addsym(name, len, u, line, CXM_PRIVATE_DEFINITION, 0, 0);
+    return cxm_addsym(name, len, u, line, kind, 0, 0);
 }
 
 static int cxm_private_definitions(int u) {
@@ -1858,7 +1864,7 @@ static int cxm_private_definitions(int u) {
             }
             if (cxm_dname(s, begin, next, &nb, &nl, &isfn) && (body >= 0 || !isfn)) {
                 while (p < nb) { if (s[p] == '\n') line = line + 1; p = p + 1; }
-                if (cxm_private_name(u, line, s + nb, nl)) return 1;
+                if (cxm_private_name(u, line, s + nb, nl, body >= 0 ? CXM_PRIVATE_FUNCTION : CXM_PRIVATE_OBJECT)) return 1;
             }
             begin = next + 1;
         }
