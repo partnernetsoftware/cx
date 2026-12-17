@@ -2,7 +2,7 @@
 
 | Wave | Scope | Target Version | Status | Owner |
 |---|---|---|---|---|
-| Wave 1 | `src/cx_abi_call.cx`, `src/cx_abi_return.cx` FP extension, `facts/backend-limits.tsv` -> `src/cx_limits.cx` | v0.5.136 | in-progress | team |
+| Wave 1 | `src/cx_abi_call.cx`, `src/cx_abi_return.cx` FP extension, `facts/abi-call-limits.tsv` -> `src/cx_limits.cx` | v0.5.136 | in-progress | team |
 | Wave 2 | SysV x86_64 default + Tape x86_64 indirect calls & `va_list` | v0.5.137 | planned | team |
 | Wave 3 | `win/x86_64` default backend indirect calls & `va_list` | v0.5.137 | planned | claude-win |
 | Wave 3b | ARM64 three OSes (`lnx/arm64`, `osx/arm64`, `win/arm64`) default + Tape arm64 | v0.5.138 | planned | team |
@@ -40,7 +40,7 @@ Single table indexed by `(arch, os_kind)` driving argument classification and st
 | `win/arm64` | `x0..x7` | `s0..s7` / `d0..d7` | Variadic functions use integer convention for all args (including named and anonymous FP in `x0..x7`, overflow on stack); no x64-style mirroring, no 32B caller shadow space; callee allocates its own register save area | 16B `sp` |
 
 - **Signature propagation invariant**: every function-pointer value (local, global, static, typedef, struct/union member, array element, cast) carries a canonical `CxCallSig` (return kind, fixed param count, `variadic` flag, per-param FP/single/width masks). Fixed arguments are always implicitly converted to the declared parameter type before marshaling; anonymous variadic `float` is promoted to `double`.
-- **Argument count limit**: unified to `>= 127` (C11 5.2.4.1) via `facts/backend-limits.tsv` -> `src/cx_limits.cx`; no hardcoded `6`/`8`/`12`/`24` literals outside `cx_limits.cx`.
+- **Argument count limit**: unified to `>= 127` (C11 5.2.4.1) via `facts/abi-call-limits.tsv` -> `src/cx_limits.cx`; no hardcoded `6`/`8`/`12`/`24` literals outside `cx_limits.cx`.
 
 ### 2.3 `src/cx_abi_va.cx` (new, merged with Host ABI Plan B)
 Retires the CX unified variadic slot in favor of native platform `va_list`:
@@ -53,7 +53,7 @@ Retires the CX unified variadic slot in favor of native platform `va_list`:
 
 ## 3. Migration Order
 
-1. **Wave 1 (v0.5.136, team)**: Land `src/cx_abi_call.cx`, extend `src/cx_abi_return.cx` for FP returns, and generate `src/cx_limits.cx` from `facts/backend-limits.tsv` (`>= 127` args). No behaviour change yet; existing gates stay green.
+1. **Wave 1 (v0.5.136, team)**: Land `src/cx_abi_call.cx`, extend `src/cx_abi_return.cx` for FP returns, and generate `src/cx_limits.cx` from `facts/abi-call-limits.tsv` (`>= 127` args). No behaviour change yet; existing gates stay green.
 2. **Wave 2 (v0.5.137, team)**: Migrate SysV x86_64 default backend + Tape x86_64 indirect calls and `va_list` (`__va_list_tag[1]`) onto `cx_abi_call.cx` / `cx_abi_va.cx`.
 3. **Wave 3 (v0.5.137, `claude-win`)**: Migrate `win/x86_64` default backend onto the exact same `cx_abi_call.cx` / `cx_abi_va.cx` tables (FP-in-GPR mirroring, 32B caller home space, `char *va_list`).
 4. **Wave 3b (v0.5.138, team)**: Migrate ARM64 three OSes (`lnx/arm64`, `osx/arm64`, `win/arm64`) default backend + Tape arm64 onto `cx_abi_call.cx` / `cx_abi_va.cx` (retiring ad-hoc `A64Variadic` / `ffp` packing; `win/arm64` variadic uses integer convention + callee save area).
