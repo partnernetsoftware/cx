@@ -10,6 +10,97 @@ static int nsrc;
 enum { NORMAL, RELEASE };
 static long package_limit, slice_margin;
 
+static int parse_slice_budget(const char *out, long *total_out, long *cap_out) {
+    if (!out) return 0;
+    const char *p = strstr(out, "key=slice-osx-arm64 ");
+    if (!p) return 0;
+    long base = 0, total = 0, allowance = 0, cumulative = 0;
+    if (sscanf(p, "key=slice-osx-arm64 baseline=%ld total=%ld allowance=%ld cum_max=%ld",
+               &base, &total, &allowance, &cumulative) != 4 || total <= 0)
+        return 0;
+    long scap = base + allowance;
+    if (cumulative && cumulative < scap) scap = cumulative;
+    *total_out = total;
+    *cap_out = scap;
+    return 1;
+}
+
+static int write_padded_slice(const char *src_path, const char *dst_path, long pad_bytes, unsigned int seed) {
+    FILE *in = fopen(src_path, "rb");
+    if (!in) return 0;
+    FILE *out = fopen(dst_path, "wb");
+    if (!out) { fclose(in); return 0; }
+    char buf[8192];
+    size_t r;
+    while ((r = fread(buf, 1, sizeof buf, in)) > 0) {
+        if (fwrite(buf, 1, r, out) != r) { fclose(in); fclose(out); return 0; }
+    }
+    int in_err = ferror(in);
+    if (fclose(in) || in_err) { fclose(out); return 0; }
+    unsigned int x = seed;
+    for (long i = 0; i < pad_bytes; i++) {
+        x = x * 1664525u + 1013904223u;
+        fputc((int)(x >> 24), out);
+    }
+    int out_err = ferror(out);
+    if (fclose(out) || out_err) return 0;
+    return 1;
+}
+
+static int release_verdicts(const char *out, int inflated);
+static int run(char **av, int check);
+
+static int pos_ctrl_retries;
+
+/* Positive boundary control: use a fixed RNG seed, pack and measure actual
+ * compressed size, and shrink padding until within margin before asserting PASS. */
+static int run_pos_control(const char *orig_slice, char **pack, char **budget) {
+    pos_ctrl_retries = 0;
+    if (slice_margin <= 0) return 1;
+    long fit_add = slice_margin;
+    for (;;) {
+        if (!write_padded_slice(orig_slice, replay, fit_add, 42u) || !run(pack, NORMAL)) {
+            fprintf(stderr, "CONTROL_SETUP FAIL kind=positive reason=pack_failed appended=%ld\n", fit_add);
+            return 0;
+        }
+        struct stat grown;
+        if (stat(checked, &grown)) {
+            fprintf(stderr, "CONTROL_SETUP FAIL kind=positive reason=stat_failed\n");
+            return 0;
+        }
+        char *out = NULL;
+        size_t len = 0;
+        int rc = cx_runv_timeout(budget, 30, &out, &len);
+        long stotal = 0, scap = 0;
+        int parsed = parse_slice_budget(out, &stotal, &scap);
+        if (!parsed || (rc != 0 && rc != 1)) {
+            fprintf(stderr, "CONTROL_SETUP FAIL kind=positive reason=inspect_failed rc=%d parsed=%d\n", rc, parsed);
+            free(out);
+            return 0;
+        }
+        int within = grown.st_size <= package_limit && stotal <= scap;
+        if (within) {
+            int fits = rc == 0 && out && release_verdicts(out, 0);
+            free(out);
+            if (!fits) {
+                fprintf(stderr, "APE_ATTRIBUTION FAIL positive_control_rejected appended=%ld total=%ld cap=%ld rc=%d\n",
+                        fit_add, stotal, scap, rc);
+                return 0;
+            }
+            printf("POSCTRL APE_SLICE_CONTROL expect=PASS got=PASS ok appended=%ld total=%ld cap=%ld retries=%d\n",
+                   fit_add, stotal, scap, pos_ctrl_retries);
+            return 1;
+        }
+        free(out);
+        if (fit_add <= 1) {
+            fprintf(stderr, "CONTROL_SETUP FAIL kind=positive reason=cannot_fit_margin margin=%ld\n", slice_margin);
+            return 0;
+        }
+        pos_ctrl_retries++;
+        fit_add /= 2;
+    }
+}
+
 /* Require one verdict for the entire package and one for each shipped slice.
  * A second failure (including the aggregate cap) invalidates the control. */
 static int release_verdicts(const char *out, int inflated) {
@@ -169,10 +260,12 @@ static int package_boundary(char *base) {
         char *out=NULL;
         size_t len=0;
         int rc=cx_runv_timeout(args,30,&out,&len);
-        if (len) fwrite(out,1,len,stdout);
         int ok=rc==over && out && strstr(out,over ? "SIZE_BUDGET FAIL key=ape " : "SIZE_BUDGET PASS key=ape ");
+        if (!ok && len) fwrite(out,1,len,stderr);
         free(out);
         if (!ok) return 0;
+        if (over) printf("NEGCTRL APE_PACKAGE_BOUNDARY expect=FAIL got=FAIL ok limit=%ld\n",package_limit);
+        else printf("POSCTRL APE_PACKAGE_BOUNDARY expect=PASS got=PASS ok limit=%ld\n",package_limit);
     }
     return 1;
 }
@@ -204,62 +297,62 @@ static int audit(char **argv) {
     if (!package_boundary(base)) return 0;
     /* Target one compressed byte over the slice limit. If gzip absorbs
      * the extension, use the new measured margin and double the probe. */
-    char *copy[]={"cp",argv[6],replay,NULL};
-    if (!run(copy,NORMAL)) return 0;
     pack[6]=replay;
     budget[1]=checked;
-    unsigned int x=42;
     struct stat original;
     if (stat(argv[1],&original)) return 0;
-    long n=0;
-    /* Positive boundary control: grow inside cap (leaving gzip framing headroom) -> must PASS */
-    if (slice_margin>64) {
-        long fit_add=slice_margin-64;
-        FILE *extra=fopen(replay,"ab");
-        if (!extra) return 0;
-        for (long i=0;i<fit_add;i++) {
-            x=x*1664525u+1013904223u;
-            fputc(x>>24,extra);
-        }
-        n+=fit_add;
-        int bad=ferror(extra);
-        if (fclose(extra) || bad || !run(pack,NORMAL)) return 0;
-        char *out=NULL;
-        size_t len=0;
-        int rc=cx_runv_timeout(budget,30,&out,&len);
-        int fits=rc==0 && out && release_verdicts(out,0);
-        if (!fits && len) fwrite(out,1,len,stdout);
-        free(out);
-        if (!fits) return 0;
+    if (!run_pos_control(argv[6],pack,budget)) return 0;
+    char *copy[]={"cp",argv[6],replay,NULL};
+    if (!run(copy,NORMAL)) {
+        fprintf(stderr,"CONTROL_SETUP FAIL kind=negative reason=copy_failed\n");
+        return 0;
     }
+    unsigned int x=42;
+    long n=0;
     for (long probe=1;probe<=256;probe*=2) {
         long add=slice_margin+probe;
         FILE *extra=fopen(replay,"ab");
-        if (!extra) return 0;
+        if (!extra) {
+            fprintf(stderr,"CONTROL_SETUP FAIL kind=negative reason=open_failed\n");
+            return 0;
+        }
         for (long i=0;i<add;i++) {
             x=x*1664525u+1013904223u;
             fputc(x>>24,extra);
         }
         n+=add;
         int bad=ferror(extra);
-        if (fclose(extra) || bad || !run(pack,NORMAL)) return 0;
+        if (fclose(extra) || bad || !run(pack,NORMAL)) {
+            fprintf(stderr,"CONTROL_SETUP FAIL kind=negative reason=pack_failed\n");
+            return 0;
+        }
         struct stat grown;
-        if (stat(checked,&grown)) return 0;
-        if (grown.st_size>package_limit) return 0;
+        if (stat(checked,&grown)) {
+            fprintf(stderr,"CONTROL_SETUP FAIL kind=negative reason=stat_failed\n");
+            return 0;
+        }
+        if (grown.st_size>package_limit) {
+            fprintf(stderr,"CONTROL_SETUP FAIL kind=negative reason=package_limit_exceeded size=%lld limit=%ld\n",
+                    (long long)grown.st_size,package_limit);
+            return 0;
+        }
         char *out=NULL;
         size_t len=0;
         int rc=cx_runv_timeout(budget,30,&out,&len);
         int hit=rc==1 && out && release_verdicts(out,1);
         int fits=rc==0 && out && release_verdicts(out,0);
-        if (!fits && len) fwrite(out,1,len,stdout);
         free(out);
         if (hit) {
-            printf("APE_SLICE_CONTROL appended=%ld margin=%ld package_delta=%ld\n",
+            printf("NEGCTRL APE_SLICE_CONTROL expect=FAIL got=FAIL ok appended=%ld margin=%ld package_delta=%ld\n",
                    n,package_limit-original.st_size,grown.st_size-original.st_size);
             return 1;
         }
-        if (!fits) return 0;
+        if (!fits) {
+            fprintf(stderr,"CONTROL_SETUP FAIL kind=negative reason=unexpected_verdict rc=%d\n",rc);
+            return 0;
+        }
     }
+    fprintf(stderr,"CONTROL_SETUP FAIL kind=negative reason=never_exceeded\n");
     return 0;
 }
 
@@ -306,19 +399,97 @@ static int asm_map(int argc,char **av) {
     return 0;
 }
 
+/* Regression test: on a 629454-byte osx_arm64 slice with tight margin (80B),
+ * positive boundary control must shrink padding to fit and PASS. */
+static int self_test_pos_control(char *cx) {
+    char *make_tool[]={cx,"tools/size-breakdown.cx","-o",inspector,NULL};
+    char *make_pack[]={cx,"tools/ape-pack.cx","-o",packer,NULL};
+    if (!run(make_tool,NORMAL) || !run(make_pack,NORMAL)) return 0;
+    char hello_cx[160], s0[160], s1[160], s2[160], s3[160], s4[160], orig_com[160], base_tsv[160];
+    snprintf(hello_cx,sizeof hello_cx,"%s/hello.cx",dir);
+    snprintf(s0,sizeof s0,"%s/w64",dir);
+    snprintf(s1,sizeof s1,"%s/l64",dir);
+    snprintf(s2,sizeof s2,"%s/la64",dir);
+    snprintf(s3,sizeof s3,"%s/o64",dir);
+    snprintf(s4,sizeof s4,"%s/oa64",dir);
+    snprintf(orig_com,sizeof orig_com,"%s/orig.com",dir);
+    snprintf(base_tsv,sizeof base_tsv,"%s/base.tsv",dir);
+    FILE *hf=fopen(hello_cx,"w");
+    if (!hf) return 0;
+    fputs("int main(void){return 0;}\n",hf);
+    if (fclose(hf)) return 0;
+    char *bins[5]={s0,s1,s2,s3,s4};
+    for (int i=0;i<5;i++) {
+        char *cc[]={cx,"-b",(char *)targets[i],hello_cx,"-o",bins[i],NULL};
+        if (!run(cc,NORMAL)) return 0;
+    }
+    struct stat st;
+    if (stat(s4,&st) || st.st_size>=629454) return 0;
+    long pad=629454-(long)st.st_size;
+    FILE *af=fopen(s4,"ab");
+    if (!af) return 0;
+    for (long i=0;i<pad;i++) fputc((int)(i&3),af);
+    if (fclose(af) || stat(s4,&st) || st.st_size!=629454) return 0;
+    char *pack0[]={packer,orig_com,s0,s1,s2,s3,s4,NULL};
+    if (!run(pack0,NORMAL)) return 0;
+    /* Probe actual compressed sizes by passing an initial generous baseline */
+    FILE *bf=fopen(base_tsv,"w");
+    if (!bf) return 0;
+    fputs("format\tbytes\tidentity\n",bf);
+    fputs("ape\t1000000\tselftest;cum_max=2000000\n",bf);
+    fputs("slice-win-x86_64\t1000000\tselftest;cum_max=2000000\n",bf);
+    fputs("slice-lnx-x86_64\t1000000\tselftest;cum_max=2000000\n",bf);
+    fputs("slice-lnx-arm64\t1000000\tselftest;cum_max=2000000\n",bf);
+    fputs("slice-osx-x86_64\t1000000\tselftest;cum_max=2000000\n",bf);
+    fputs("slice-osx-arm64\t1000000\tselftest;cum_max=2000000\n",bf);
+    if (fclose(bf)) return 0;
+    char *probe_b[]={inspector,orig_com,"--check-release",base_tsv,NULL};
+    char *pout=NULL;
+    size_t plen=0;
+    int prc=cx_runv_timeout(probe_b,30,&pout,&plen);
+    long oa_total=0, oa_cap=0;
+    if (prc!=0 || !parse_slice_budget(pout,&oa_total,&oa_cap)) { free(pout); return 0; }
+    free(pout);
+    /* Rewrite baseline with tight margin on 629454B osx_arm64 slice so initial
+     * fit_add=slice_margin overflows after gzip framing and forces halving retry. */
+    long tight_margin=12;
+    bf=fopen(base_tsv,"w");
+    if (!bf) return 0;
+    fputs("format\tbytes\tidentity\n",bf);
+    fputs("ape\t1000000\tselftest;cum_max=2000000\n",bf);
+    fputs("slice-win-x86_64\t1000000\tselftest;cum_max=2000000\n",bf);
+    fputs("slice-lnx-x86_64\t1000000\tselftest;cum_max=2000000\n",bf);
+    fputs("slice-lnx-arm64\t1000000\tselftest;cum_max=2000000\n",bf);
+    fputs("slice-osx-x86_64\t1000000\tselftest;cum_max=2000000\n",bf);
+    fprintf(bf,"slice-osx-arm64\t%ld\tselftest;cum_max=%ld\n",oa_total,oa_total+tight_margin);
+    if (fclose(bf)) return 0;
+    package_limit=2000000;
+    slice_margin=tight_margin;
+    char *pack1[]={packer,checked,s0,s1,s2,s3,replay,NULL};
+    char *budget1[]={inspector,checked,"--check-release",base_tsv,NULL};
+    if (!run_pos_control(s4,pack1,budget1)) return 0;
+    if (pos_ctrl_retries<1) {
+        fprintf(stderr,"APE_ATTRIBUTION_SELFTEST FAIL expected retries>=1 got=%d\n",pos_ctrl_retries);
+        return 0;
+    }
+    printf("APE_ATTRIBUTION_SELFTEST PASS osx_arm64_bytes=629454 margin=%ld retries=%d\n",tight_margin,pos_ctrl_retries);
+    return 1;
+}
+
 int main(int argc, char **argv) {
+    int selftest=argc==3 && !strcmp(argv[1],"--self-test-pos-control");
     int listing=argc>1 && !strcmp(argv[1],"--asm-map");
-    if ((listing ? argc!=7 && argc!=8 : argc!=8) || !mkdtemp(dir)) return 2;
+    if ((!selftest && (listing ? argc!=7 && argc!=8 : argc!=8)) || !mkdtemp(dir)) return 2;
     snprintf(mapper,sizeof mapper,"%s/mapper",dir);
     snprintf(replay,sizeof replay,"%s/replay",dir);
     snprintf(map,sizeof map,"%s/map",dir);
     snprintf(packer,sizeof packer,"%s/packer",dir);
     snprintf(checked,sizeof checked,"%s/repacked.com",dir);
     snprintf(inspector,sizeof inspector,"%s/inspect",dir);
-    int ok=listing ? asm_map(argc,argv) : audit(argv);
+    int ok=selftest ? self_test_pos_control(argv[2]) : (listing ? asm_map(argc,argv) : audit(argv));
     char *clean[]={"rm","-rf",dir,NULL};
     if (!run(clean,NORMAL) || !ok) return 1;
-    if (listing) return 0;
+    if (listing || selftest) return 0;
     puts("APE_ATTRIBUTION PASS slices=5 replay=6 replay_only=win/arm64 wrong_win_arm64=rejected oversized_osx_arm64=rejected");
     return 0;
 }
