@@ -71,11 +71,20 @@ static int fp_dec_space(char c) {
     return c == ' ' || (c >= '\t' && c <= '\r');
 }
 
+/* FORMAT: 0 binary64, 1 binary64 or binary32 with an f suffix (a literal), 2 x87, 3 binary128,
+ * 4 binary64, 5 binary32 and 6 x87 for strtod, strtof and strtold: those write to *WIDE_M (for 6
+ * WIDE_M[1]) bit 0 when the value is tiny and bit 1 when the result is inexact. Tiny is below the
+ * least normal before rounding, or with 8 added to FORMAT after rounding to full precision
+ * (x86_64 glibc; aarch64 glibc decides before rounding). */
 static int64_t fp_dec_binary(const char *s, const char **end, int64_t *a, int64_t *b,
                           uint64_t *wide_m, int format) {
-    int wide = wide_m != 0, quad = format == 3;
+    int after = format >> 3;
+    format &= 7;
+    int wide = format == 2 || format == 3 || format == 6, quad = format == 3;
+    uint64_t *flags = format == 6 ? wide_m + 1 : wide_m;
     int digits = wide ? 12000 : 800;
-    if (wide) wide_m[0] = 0;
+    if (wide || format >= 4) wide_m[0] = 0;
+    if (format >= 4) *flags = 0;
     if (quad) wide_m[1] = 0;
     const char *p = s;
     if (end) *end = s;
@@ -114,7 +123,7 @@ static int64_t fp_dec_binary(const char *s, const char **end, int64_t *a, int64_
         }
     }
     if (end) *end = p;
-    int single = format == 1 && (*p == 'f' || *p == 'F');
+    int single = format == 5 || (format == 1 && (*p == 'f' || *p == 'F'));
     int bias = wide ? 16383 : single ? 127 : 1023;
     int fraction = quad ? 112 : wide ? 63 : single ? 23 : 52;
     int64_t infinity = wide ? 0x7fffL : (int64_t)(2 * bias + 1) << fraction;
@@ -125,7 +134,10 @@ static int64_t fp_dec_binary(const char *s, const char **end, int64_t *a, int64_
         if (wide && !quad) *wide_m = 0x8000000000000000ULL;
         return sign | infinity;
     }
-    if (dec_exp < (quad ? -4966 : wide ? -4951 : single ? -46 : -324)) return sign;
+    if (dec_exp < (quad ? -4966 : wide ? -4951 : single ? -46 : -324)) {
+        if (format >= 4) *flags = 3;
+        return sign;
+    }
     int nb = 1;
     b[0] = 1;
     if (exp10 > 0) na = fp_dec_scale5(a, na, (int)exp10);
@@ -151,6 +163,15 @@ static int64_t fp_dec_binary(const char *s, const char **end, int64_t *a, int64_
         }
     }
     int midpoint = fp_dec_cmp(b, nb, a, na, 1);
+    if (format >= 4) {
+        int tiny = e < 1 - bias, inexact = sticky || fp_dec_bw(a, na);
+        if (tiny && after && e == -bias && q == (1ULL << fraction) - 1) {
+            nb = fp_dec_mul(b, nb, 3, 0);
+            na = fp_dec_shl(a, na, 2);
+            tiny = fp_dec_cmp(a, na, b, nb, 0) < 0;
+        }
+        *flags = tiny | (inexact ? 2 : 0);
+    }
     if (quad) {
         if (midpoint < 0 || (midpoint == 0 && (sticky || (q & 1)))) {
             if (!++q) hi++;
@@ -175,6 +196,132 @@ static int64_t fp_dec_binary(const char *s, const char **end, int64_t *a, int64_
     uint64_t implicit = 1ULL << fraction;
     if (q == 2 * implicit) { q >>= 1; e++; }
     return sign | (((int64_t)e + bias) << fraction) | (q & (implicit - 1));
+}
+
+static int fp_dec_xdigit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    c |= 32;
+    return c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+}
+
+static int fp_dec_word(const char *p, const char *w) {
+    int k = 0;
+    while (w[k] && (p[k] | 32) == w[k]) k++;
+    return k;
+}
+
+/* A hex subject at P (after 0x, with at least one digit), rounded once to nearest-even.
+ * FORMAT 0 binary64, 1 binary32: the IEEE bits. 2 x87: the sign-free exponent field, the
+ * 64-bit significand (explicit integer bit) in *MANT. */
+static int64_t fp_dec_hex(const char *p, const char **end, int format, int after, int *range, uint64_t *mant) {
+    uint64_t hi = 0, lo = 0;
+    int64_t scale = 0, pexp = 0;
+    int dot = 0, sticky = 0;
+    for (;; p++) {
+        if (*p == '.' && !dot) { dot = 1; continue; }
+        int d = fp_dec_xdigit(*p);
+        if (d < 0) break;
+        if (!(hi >> 60)) { hi = hi << 4 | lo >> 60; lo = lo << 4 | (uint64_t)d; if (dot) scale -= 4; }
+        else { sticky |= d != 0; if (!dot) scale += 4; }
+    }
+    if ((*p | 32) == 'p') {
+        const char *q = p + 1;
+        int eneg = *q == '-';
+        if (*q == '+' || *q == '-') q++;
+        if (*q >= '0' && *q <= '9') {
+            while (*q >= '0' && *q <= '9') { if (pexp < 100000) pexp = pexp * 10 + (*q - '0'); q++; }
+            if (eneg) pexp = -pexp;
+            p = q;
+        }
+    }
+    if (end) *end = p;
+    *mant = 0;
+    if (!hi && !lo) return 0;
+    int bias = format == 1 ? 127 : format ? 16383 : 1023;
+    int precision = format == 1 ? 24 : format ? 64 : 53;
+    int64_t e = scale + pexp + 127;
+    if (!hi) { hi = lo; lo = 0; e -= 64; }
+    while (!(hi >> 63)) { hi = hi << 1 | lo >> 63; lo <<= 1; e--; }
+    /* drop SHIFT bits below the kept ones: GUARD is the first, STICKY the rest */
+    int64_t shift = 64 - precision + (e < 1 - bias ? 1 - bias - e : 0);
+    uint64_t q = 0;
+    int guard;
+    sticky |= shift > 0 ? lo != 0 : (lo << 1) != 0;
+    if (!shift) guard = (int)(lo >> 63);
+    else if (shift < 64) {
+        q = hi >> shift;
+        guard = (int)(hi >> (shift - 1) & 1);
+        sticky |= (hi & ((1ULL << (shift - 1)) - 1)) != 0;
+    } else {
+        guard = shift == 64 && (hi >> 63);
+        sticky |= shift > 64 || (hi << 1) != 0;
+    }
+    if (!shift) q = hi;
+    /* tiny after rounding: not when the full-precision rounding carries up to the least normal */
+    int tiny = e < 1 - bias;
+    if (tiny && after && e == -bias) {
+        uint64_t top = precision == 64 ? hi : hi >> (64 - precision);
+        int g = (int)(precision == 64 ? lo >> 63 : hi >> (63 - precision) & 1);
+        tiny = !(g && top == (precision == 64 ? ~0ULL : (1ULL << precision) - 1));
+    }
+    if (tiny && (guard || sticky)) *range = 1;
+    if (guard && (sticky || (q & 1))) q++;
+    uint64_t implicit = 1ULL << (precision - 1);
+    if (e < 1 - bias) {
+        if (format == 2) { *mant = q; return q >> 63; }
+        return (int64_t)q; /* a carry into the least normal value encodes itself */
+    }
+    if (format == 2 ? !q : q == 2 * implicit) { q = format == 2 ? implicit : q >> 1; e++; }
+    if (e > bias) { *range = 1; *mant = format == 2 ? implicit : 0; return format == 2 ? 2 * bias + 1 : (int64_t)(2 * bias + 1) << (precision - 1); }
+    if (format == 2) { *mant = q; return e + bias; }
+    return ((e + bias) << (precision - 1)) | (int64_t)(q & (implicit - 1));
+}
+
+/* strtod (FORMAT 0), strtof (1) and the x87 strtold (2) as IEEE bits; for 2 the sign and
+ * exponent word, the significand in *MANT. Decimal and hex subjects, inf, infinity, nan,
+ * nan(n-chars), any case; *END after the subject, at S when there is none. *RANGE is 1 on
+ * overflow and on underflow: tiny (before rounding, or AFTER rounding to full precision) and
+ * inexact. */
+int64_t fp_dec_strto(const char *s, const char **end, int64_t *a, int64_t *b, int format,
+                     int after, int *range, uint64_t *mant) {
+    const char *p = s;
+    while (fp_dec_space(*p)) p++;
+    int neg = *p == '-';
+    if (neg || *p == '+') p++;
+    int fraction = format == 1 ? 23 : format ? 0 : 52;
+    int64_t top = format == 1 ? 255 : format ? 32767 : 2047, bits;
+    uint64_t lead = 1ULL << 63;
+    *range = 0;
+    *mant = 0;
+    int k = fp_dec_word(p, "infinity");
+    if (k >= 3) {
+        if (end) *end = p + (k == 8 ? 8 : 3);
+        bits = top << fraction;
+        *mant = format == 2 ? lead : 0;
+    } else if (fp_dec_word(p, "nan") == 3) {
+        p += 3;
+        if (*p == '(') {
+            const char *q = p + 1;
+            while ((*q >= '0' && *q <= '9') || ((*q | 32) >= 'a' && (*q | 32) <= 'z') || *q == '_') q++;
+            if (*q == ')') p = q + 1;
+        }
+        if (end) *end = p;
+        bits = format == 2 ? top : top << fraction | (int64_t)1 << (fraction - 1);
+        *mant = format == 2 ? lead | lead >> 1 : 0;
+    } else if (p[0] == '0' && (p[1] | 32) == 'x' &&
+               (fp_dec_xdigit(p[2]) >= 0 || (p[2] == '.' && fp_dec_xdigit(p[3]) >= 0))) {
+        bits = fp_dec_hex(p + 2, end, format, after, range, mant);
+    } else {
+        uint64_t w[2] = {0, 0};
+        const char *stop;
+        bits = fp_dec_binary(p, &stop, a, b, w, 4 + format + 8 * after);
+        if (end) *end = stop == p ? s : stop;
+        if (stop == p) return 0;
+        *mant = format == 2 ? w[0] : 0;
+        if ((bits >> fraction & top) == top) *range = 1;
+        else if (w[format == 2] == 3) *range = 1;
+    }
+    return neg ? bits | (int64_t)1 << (format == 1 ? 31 : format ? 15 : 63) : bits;
 }
 
 static int64_t fp_dec_binary64(const char *s, const char **end) {
