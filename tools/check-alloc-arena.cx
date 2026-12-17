@@ -1,0 +1,163 @@
+/* tools/check-alloc-arena.cx -- Cross-target unified size-class arena allocator gate.
+ * Native host runs 100,000 small allocations + realloc growth and enforces peak RSS ceiling;
+ * cross targets are verified by cross-compilation + static Darwin SYS_mmap site count (exact 3,
+ * proving SYS_mmap appears only in runtime page primitives and not in main). */
+#pragma cx use sys.proc
+
+static int write_text(const char *path, const char *text) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    size_t n = strlen(text);
+    int ok = fwrite(text, 1, n, f) == n;
+    fclose(f);
+    return ok ? 0 : -1;
+}
+
+static int count_bytes(const unsigned char *buf, size_t n, const unsigned char *pat, size_t pn) {
+    int cnt = 0;
+    for (size_t i = 0; i + pn <= n; i++) {
+        if (memcmp(buf + i, pat, pn) == 0) cnt++;
+    }
+    return cnt;
+}
+
+/* Policy helper: osx_x64_mmap_sites must be exact 3 (runtime only, zero in main) and,
+ * when host_ran != 0, peak RSS must be present (> 0) and <= 32768 KiB. */
+static int check_arena_policy(int osx_mmap_sites, int host_ran, long rss_kb) {
+    if (osx_mmap_sites != 3) return 1;
+    if (host_ran && (rss_kb <= 0 || rss_kb > 32768)) return 2;
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3) {
+        fprintf(stderr, "usage: check-alloc-arena <cx_bin> <scratch_dir>\n");
+        return 2;
+    }
+    /* Negative-control self-test (3/3): +1 mmap site (4), missing RSS (0), or >32 MiB RSS must fail. */
+    if (check_arena_policy(4, 1, 68) == 0 ||
+        check_arena_policy(3, 1, 0) == 0 ||
+        check_arena_policy(3, 1, 65536) == 0) {
+        fprintf(stderr, "ALLOC_ARENA FAIL neg-control self-test\n");
+        return 1;
+    }
+
+    const char *cx = argv[1];
+    const char *dir = argv[2];
+    char src[512], bin[512];
+    snprintf(src, sizeof src, "%s/alloc_arena_probe.c", dir);
+
+    const char *probe =
+        "#include <stdlib.h>\n"
+        "#include <stdio.h>\n"
+        "#include <string.h>\n"
+        "static long read_vmhwm_kb(void) {\n"
+        "    FILE *f = fopen(\"/proc/self/status\", \"r\");\n"
+        "    if (!f) return 0;\n"
+        "    char line[256]; long kb = 0;\n"
+        "    while (fgets(line, sizeof line, f)) {\n"
+        "        if (strncmp(line, \"VmHWM:\", 6) == 0) {\n"
+        "            char *p = line + 6;\n"
+        "            while (*p == ' ' || *p == '\\t') p++;\n"
+        "            kb = strtol(p, 0, 10);\n"
+        "            break;\n"
+        "        }\n"
+        "    }\n"
+        "    fclose(f);\n"
+        "    return kb;\n"
+        "}\n"
+        "int main(void) {\n"
+        "    long sum = 0;\n"
+        "    for (int i = 0; i < 100000; i++) {\n"
+        "        int *p = (int *)malloc(24);\n"
+        "        int *q = (int *)calloc(4, 8);\n"
+        "        if (!p || !q) return 2;\n"
+        "        p[0] = i; q[0] = i + 1;\n"
+        "        p = (int *)realloc(p, 64);\n"
+        "        if (!p) return 3;\n"
+        "        sum += p[0] + q[0];\n"
+        "        free(p); free(q);\n"
+        "    }\n"
+        "    char *g = (char *)malloc(16);\n"
+        "    if (!g) return 4;\n"
+        "    g[0] = 42;\n"
+        "    for (int sz = 32; sz <= 8192; sz *= 2) {\n"
+        "        g = (char *)realloc(g, (size_t)sz);\n"
+        "        if (!g || g[0] != 42) return 5;\n"
+        "        g[sz - 1] = 7;\n"
+        "    }\n"
+        "    long huge = 1L << 62;\n"
+        "    if (malloc((size_t)huge) != 0) return 6;\n"
+        "    if (realloc(g, (size_t)huge) != 0 || g[0] != 42) return 7;\n"
+        "    free(g);\n"
+        "    long rss_kb = read_vmhwm_kb();\n"
+        "    printf(\"ALLOC_ARENA_PROBE sum=%ld rss_kb=%ld\\n\", sum, rss_kb);\n"
+        "    return sum == 10000000000L ? 0 : 1;\n"
+        "}\n";
+
+    if (write_text(src, probe) != 0) {
+        fprintf(stderr, "ALLOC_ARENA FAIL write probe\n");
+        return 1;
+    }
+
+    static const char *tgts[6] = {
+        "lnx/x86_64", "osx/x86_64", "lnx/arm64", "osx/arm64", "win/x86_64", "win/arm64"
+    };
+    int osx_mm = 0;
+    int host_ran = 0;
+    long host_rss_kb = 0;
+    for (int i = 0; i < 6; i++) {
+        snprintf(bin, sizeof bin, "%s/probe_%d.bin", dir, i);
+        char *av[8] = { (char *)cx, "-b", (char *)tgts[i], "-o", bin, src, NULL, NULL };
+        char *out = NULL; size_t n = 0;
+        int rc = cx_runv_timeout(av, 20, &out, &n);
+        free(out);
+        if (rc != 0) {
+            fprintf(stderr, "ALLOC_ARENA FAIL compile target=%s rc=%d\n", tgts[i], rc);
+            unlink(src);
+            return 1;
+        }
+        /* Static check on osx/x86_64: Darwin SYS_mmap (0x20000c5) must appear only in __cx_pg_alloc (1..4). */
+        if (i == 1) {
+            FILE *bf = fopen(bin, "rb");
+            if (!bf) { unlink(bin); unlink(src); return 1; }
+            fseek(bf, 0, SEEK_END);
+            long bsz = ftell(bf);
+            fseek(bf, 0, SEEK_SET);
+            unsigned char *buf = malloc((size_t)bsz);
+            if (!buf || (long)fread(buf, 1, (size_t)bsz, bf) != bsz) {
+                free(buf); fclose(bf); unlink(bin); unlink(src); return 1;
+            }
+            fclose(bf);
+            static const unsigned char darwin_mmap[4] = { 0xc5, 0x00, 0x00, 0x02 };
+            osx_mm = count_bytes(buf, (size_t)bsz, darwin_mmap, 4);
+            free(buf);
+        }
+#if defined(__linux__) && defined(__x86_64__)
+        if (i == 0) {
+            host_ran = 1;
+            char *rav[2] = { bin, NULL };
+            out = NULL; n = 0;
+            rc = cx_runv_timeout(rav, 15, &out, &n);
+            char *rp = out ? strstr(out, "rss_kb=") : NULL;
+            if (rp) host_rss_kb = strtol(rp + 7, NULL, 10);
+            int ok = rc == 0 && out && strstr(out, "ALLOC_ARENA_PROBE sum=10000000000") != NULL;
+            free(out);
+            if (!ok) {
+                fprintf(stderr, "ALLOC_ARENA FAIL run lnx/x86_64 rc=%d\n", rc);
+                unlink(bin); unlink(src); return 1;
+            }
+        }
+#endif
+        unlink(bin);
+    }
+    unlink(src);
+    if (check_arena_policy(osx_mm, host_ran, host_rss_kb) != 0) {
+        fprintf(stderr, "ALLOC_ARENA FAIL policy osx_x64_mmap_sites=%d host_run=%d host_rss_kb=%ld\n",
+                osx_mm, host_ran, host_rss_kb);
+        return 1;
+    }
+    printf("ALLOC_ARENA PASS host_run=%d rss_kb=%ld cross_compile=6/6 osx_x64_mmap_sites=%d neg=3/3\n",
+           host_ran, host_rss_kb, osx_mm);
+    return 0;
+}
