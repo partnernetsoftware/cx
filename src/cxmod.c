@@ -328,6 +328,15 @@ int cxm_skipgrp(char *s, int i, int e) {
     }
     return i;
 }
+/* If the current token is a declaration annotation, consume its argument group. */
+static int cxm_decl_annotation(char *s, int i, int e) {
+    if (!cxm_is(s, "__attribute__") && !cxm_is(s, "__attribute") && !cxm_is(s, "__asm__")
+        && !cxm_is(s, "__asm") && !cxm_is(s, "asm") && !cxm_is(s, "__declspec")
+        && !cxm_is(s, "_Alignas")) return 0;
+    int j = cxm_tok(s, i, e);
+    return cxm_tokl == 1 && s[cxm_tokb] == '(' ? cxm_skipgrp(s, j, e) : i;
+}
+
 /* the declarator name of the declaration s[b..e): the first identifier that is not a keyword, a tag or a type
    name (an identifier followed by an identifier, '*' or "( *").  *isfn: the name is followed by '(' */
 int cxm_dname(char *s, int b, int e, int *nb, int *nl, int *isfn) {
@@ -343,14 +352,12 @@ int cxm_dname(char *s, int b, int e, int *nb, int *nl, int *isfn) {
             j = cxm_tok(s, i, e); if (cxm_tokl > 0 && cxm_idch(s[cxm_tokb] & 255)) i = j;
             continue;
         }
-        if (cxm_eqn(s + tb, tl, "__attribute__") || cxm_eqn(s + tb, tl, "__attribute") || cxm_eqn(s + tb, tl, "__asm__")
-            || cxm_eqn(s + tb, tl, "__asm") || cxm_eqn(s + tb, tl, "asm") || cxm_eqn(s + tb, tl, "__declspec")
-            || cxm_eqn(s + tb, tl, "_Alignas")) {
-            j = cxm_tok(s, i, e); if (cxm_tokl == 1 && s[cxm_tokb] == '(') i = cxm_skipgrp(s, j, e);
-            continue;
-        }
+        j = cxm_decl_annotation(s, i, e);
+        if (j) { i = j; continue; }
         if (cxm_kw(s + tb, tl)) continue;
         j = cxm_tok(s, i, e);
+        int after;
+        while ((after = cxm_decl_annotation(s, j, e)) != 0) j = cxm_tok(s, after, e);
         if (cxm_tokl > 0 && cxm_idch(s[cxm_tokb] & 255)) continue;
         if (cxm_tokl == 1 && s[cxm_tokb] == '*') continue;
         if (cxm_tokl == 1 && s[cxm_tokb] == '(') { cxm_tok(s, j, e); if (cxm_tokl == 1 && s[cxm_tokb] == '*') continue; cxm_tokb = j - 1; cxm_tokl = 1; }
@@ -1810,6 +1817,54 @@ int cxm_addsym(char *t, int l, int u, int line, int kind, int b, int e) {
     cxm_nsym = cxm_nsym + 1;
     return 0;
 }
+/* Temporary refusal until linked modules have separate private namespaces. */
+#define CXM_PRIVATE_DEFINITION 4
+static int cxm_private_name(int u, int line, char *name, int len) {
+    char key[CXM_SYMW];
+    if (len >= CXM_SYMW) {
+        cxm_start(u, line);
+        cxm_m("CXM-static-collision: static name too long for module collision check");
+        return cxm_fail();
+    }
+    cxm_cpyn(key, name, len, CXM_SYMW);
+    int i = cxm_hd[cxm_hv(key)];
+    while (i) {
+        int prev = i - 1, owner = cxm_symu[prev];
+        if (cxm_symk[prev] == CXM_PRIVATE_DEFINITION && cxm_eq(cxm_sym[prev], key)) {
+            if (u == owner || cxm_eq(cxm_path[u], cxm_path[owner])) return 0;
+            cxm_start(u, line); cxm_m("CXM-static-collision: static ");
+            cxm_m(key); cxm_m(" also defined at "); cxm_m(cxm_arg[owner]);
+            cxm_m(":"); cxm_md(cxm_syml[prev]); return cxm_fail();
+        }
+        i = cxm_hn[prev];
+    }
+    return cxm_addsym(name, len, u, line, CXM_PRIVATE_DEFINITION, 0, 0);
+}
+
+static int cxm_private_definitions(int u) {
+    char *s = cxm_src;
+    for (int k = 0; k < cxm_nitem; k++) {
+        int begin = cxm_ib[k], body = cxm_ibody[k], end = body < 0 ? cxm_ie[k] : body;
+        if (!cxm_haskw(s, begin, end, "static")) continue;
+        int line = cxm_iline[k], p = begin;
+        while (begin < end) {
+            int i = begin, next = end, nb, nl, isfn;
+            while (i < end && body < 0) {
+                i = cxm_tok(s, i, end);
+                if (cxm_tokl != 1) continue;
+                char c = s[cxm_tokb];
+                if (c == '(' || c == '[' || c == '{') i = cxm_skipgrp(s, i, end);
+                else if (c == ',') { next = cxm_tokb; break; }
+            }
+            if (cxm_dname(s, begin, next, &nb, &nl, &isfn) && (body >= 0 || !isfn)) {
+                while (p < nb) { if (s[p] == '\n') line = line + 1; p = p + 1; }
+                if (cxm_private_name(u, line, s + nb, nl)) return 1;
+            }
+            begin = next + 1;
+        }
+    }
+    return 0;
+}
 int cxm_ismac(char *t, int l) { int k; k = 0; while (k < cxm_nmac) { if (cxm_eqn(t, l, cxm_mac[k])) return 1; k = k + 1; } return 0; }
 int cxm_reserved(char *t, int l) {
     if (l >= 3 && t[0] == 'c' && t[1] == 'x' && t[2] == '_') return 3;
@@ -2572,7 +2627,7 @@ int cxm_plan_inner(char **paths, int n) {
         if (cxm_iscx[u]) {
             r = cxm_load(cxm_arg[u], u);
             if (r > 0) { cxm_on = 0; return 1; }
-            if (r == 0 && cxm_scan(u, 0)) { cxm_on = 0; return 1; }
+            if (r == 0 && (cxm_scan(u, 0) || (cxm_modseen && cxm_private_definitions(u)))) { cxm_on = 0; return 1; }
         }
         u = u + 1;
     }
@@ -2601,7 +2656,8 @@ int cxm_plan_inner(char **paths, int n) {
             if (r > 0) { cxm_on = 0; return 1; }
             if (r < 0) { u = u + 1; continue; }      /* a missing command-line source: the driver names it */
             cxm_srcsha(u);
-            if (cxm_scan(u, 1) || cxm_project(u, cxm_lib[u])) { cxm_on = 0; return 1; }
+            if (cxm_scan(u, 1) || (cxm_lib[u] && !cxm_modseen && cxm_private_definitions(u))
+                || cxm_project(u, cxm_lib[u])) { cxm_on = 0; return 1; }
         }
         u = u + 1;
     }
