@@ -18,12 +18,12 @@ struct timespec { long tv_sec, tv_nsec; };
 #include "imports.h"
 #define stdout (*slot_stdout())
 #define errno (*__cx_errno_ptr())
-/* Use the locked cx formatter, not host printf. This oracle calls the
- * single string slot form; pass all remaining slots explicitly. */
+/* Use the locked cx formatter, not host printf. It is a real variadic
+ * function (va_list); snprintf.cx includes <stdarg.h> itself. */
 #include "snprintf.cx"
 static int print_string(const char *fmt, const char *s) {
     char text[64];
-    int n = snprintf(text, sizeof text, fmt, (long)s, 0,0,0,0,0,0,0,0,0,0,0);
+    int n = snprintf(text, sizeof text, fmt, s);
     if (n < 0 || (size_t)n >= sizeof text) return -1;
     return fwrite(text, 1, n, stdout) == (size_t)n ? n : -1;
 }
