@@ -107,7 +107,17 @@ int cxm_len(char *s) { int n; n = 0; while (s[n]) n = n + 1; return n; }
 int cxm_eq(char *a, char *b) { int k; k = 0; while (a[k] && a[k] == b[k]) k = k + 1; return a[k] == b[k]; }
 int cxm_eqsn(char *a, char *b, int n) { int k = 0; while (a[k]) k++; if (k != n) return 0; for (k = 0; k < n; k++) if (a[k] != b[k]) return 0; return 1; }
 int cxm_eqn(char *a, int n, char *b) { int k; k = 0; while (k < n && b[k] && a[k] == b[k]) k = k + 1; return k == n && b[k] == 0; }
-int cxm_idch(int c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }
+/* ASCII identifier bytes. Non-ASCII entries are zero-initialized. */
+static const char cxm_idchars[256] =
+    "0000000000000000" /* 00-0f */
+    "0000000000000000" /* 10-1f */
+    "0000000000000000" /* 20-2f */
+    "1111111111000000" /* 30-3f */
+    "0111111111111111" /* 40-4f */
+    "1111111111100001" /* 50-5f */
+    "0111111111111111" /* 60-6f */
+    "1111111111100000"; /* 70-7f */
+#define cxm_idch(c) (cxm_idchars[(unsigned char)(c)] == '1')
 int cxm_cpy(char *d, char *s, int cap) { int k; k = 0; while (s[k] && k < cap - 1) { d[k] = s[k]; k = k + 1; } d[k] = 0; return k; }
 int cxm_cpyn(char *d, char *s, int n, int cap) { int k; k = 0; while (k < n && k < cap - 1) { d[k] = s[k]; k = k + 1; } d[k] = 0; return k; }
 /* the message buffer: "cx: ..." lines to stderr */
@@ -269,16 +279,18 @@ int cxm_load(char *path, int u) {
     if (n >= 3 && (s[0] & 255) == 239 && (s[1] & 255) == 187 && (s[2] & 255) == 191) { s[0] = ' '; s[1] = ' '; s[2] = ' '; i = 3; }
     if (i + 1 < n && s[i] == '#' && s[i + 1] == '!') { while (i < n && s[i] != '\n') { s[i] = ' '; i = i + 1; } }
     while (i < n) {
-        if (s[i] == '\\' && i + 1 < n && s[i + 1] == '\n') { s[i] = 1; i = i + 2; continue; }
-        if (s[i] == '/' && i + 1 < n && s[i + 1] == '*') {
+        int c = s[i];
+        if (c >= '0' && c != '\\') { i = i + 1; continue; }
+        if (c == '\\' && i + 1 < n && s[i + 1] == '\n') { s[i] = 1; i = i + 2; continue; }
+        if (c == '/' && i + 1 < n && s[i + 1] == '*') {
             s[i] = ' '; s[i + 1] = ' '; i = i + 2;
             while (i < n && !(s[i] == '*' && i + 1 < n && s[i + 1] == '/')) { if (s[i] != '\n') s[i] = ' '; i = i + 1; }
             if (i < n) { s[i] = ' '; s[i + 1] = ' '; i = i + 2; }
             continue;
         }
-        if (s[i] == '/' && i + 1 < n && s[i + 1] == '/') { while (i < n && s[i] != '\n') { s[i] = ' '; i = i + 1; } continue; }
-        if (s[i] == '"' || s[i] == 39) {
-            q = s[i]; i = i + 1;
+        if (c == '/' && i + 1 < n && s[i + 1] == '/') { while (i < n && s[i] != '\n') { s[i] = ' '; i = i + 1; } continue; }
+        if (c == '"' || c == 39) {
+            q = c; i = i + 1;
             while (i < n && s[i] != q && s[i] != '\n') { if (s[i] == '\\' && i + 1 < n) i = i + 1; i = i + 1; }
             if (i < n && s[i] == q) i = i + 1;
             continue;
@@ -294,7 +306,11 @@ int cxm_tok(char *s, int i, int e) {
     while (i < e && (s[i] & 255) <= 32) i = i + 1;
     cxm_tokb = i; cxm_tokl = 0;
     if (i >= e) return e;
-    if (cxm_idch(s[i] & 255)) { while (i < e && cxm_idch(s[i] & 255)) i = i + 1; cxm_tokl = i - cxm_tokb; return i; }
+    if (cxm_idch(s[i] & 255)) {
+        do { i = i + 1; } while (i < e && cxm_idch(s[i] & 255));
+        cxm_tokl = i - cxm_tokb;
+        return i;
+    }
     if (s[i] == '"' || s[i] == 39) {
         q = s[i]; i = i + 1;
         while (i < e && s[i] != q) { if (s[i] == '\\') i = i + 1; i = i + 1; }
@@ -304,18 +320,62 @@ int cxm_tok(char *s, int i, int e) {
     cxm_tokl = 1; return i + 1;
 }
 int cxm_is(char *s, char *w) { return cxm_eqn(s + cxm_tokb, cxm_tokl, w); }
-int cxm_kw(char *t, int l) {
-    char *k; int i; int b;
-    k = "auto char const double enum extern float inline int long register restrict short signed static struct "
-        "typedef union unsigned void volatile _Bool _Complex _Imaginary _Noreturn __inline __inline__ __restrict "
-        "__restrict__ __const __volatile__ __signed__ __extension__ _Thread_local sizeof ";
-    i = 0;
-    while (k[i]) {
-        b = i; while (k[i] != ' ') i = i + 1;
-        if (i - b == l) { int j; j = 0; while (j < l && k[b + j] == t[j]) j = j + 1; if (j == l) return 1; }
-        i = i + 1;
+/* Storage classes and type specifiers; sizeof is not a declaration opener. */
+int cxm_declword(char *t, int l) {
+    if (l < 3) return 0;
+    switch (t[0]) {
+    case 'a':
+        return (l == 4 && cxm_eqn(t, l, "auto"));
+    case 'c':
+        return (l == 4 && cxm_eqn(t, l, "char")) ||
+               (l == 5 && cxm_eqn(t, l, "const"));
+    case 'd':
+        return (l == 6 && cxm_eqn(t, l, "double"));
+    case 'e':
+        return (l == 4 && cxm_eqn(t, l, "enum")) ||
+               (l == 6 && cxm_eqn(t, l, "extern"));
+    case 'f':
+        return (l == 5 && cxm_eqn(t, l, "float"));
+    case 'i':
+        return (l == 6 && cxm_eqn(t, l, "inline")) ||
+               (l == 3 && cxm_eqn(t, l, "int"));
+    case 'l':
+        return (l == 4 && cxm_eqn(t, l, "long"));
+    case 'r':
+        return (l == 8 && cxm_eqn(t, l, "register")) ||
+               (l == 8 && cxm_eqn(t, l, "restrict"));
+    case 's':
+        return (l == 5 && cxm_eqn(t, l, "short")) ||
+               (l == 6 && cxm_eqn(t, l, "signed")) ||
+               (l == 6 && cxm_eqn(t, l, "static")) ||
+               (l == 6 && cxm_eqn(t, l, "struct"));
+    case 't':
+        return (l == 7 && cxm_eqn(t, l, "typedef"));
+    case 'u':
+        return (l == 5 && cxm_eqn(t, l, "union")) ||
+               (l == 8 && cxm_eqn(t, l, "unsigned"));
+    case 'v':
+        return (l == 4 && cxm_eqn(t, l, "void")) ||
+               (l == 8 && cxm_eqn(t, l, "volatile"));
+    case '_':
+        return (l == 5 && cxm_eqn(t, l, "_Bool")) ||
+               (l == 8 && cxm_eqn(t, l, "_Complex")) ||
+               (l == 10 && cxm_eqn(t, l, "_Imaginary")) ||
+               (l == 9 && cxm_eqn(t, l, "_Noreturn")) ||
+               (l == 8 && cxm_eqn(t, l, "__inline")) ||
+               (l == 10 && cxm_eqn(t, l, "__inline__")) ||
+               (l == 10 && cxm_eqn(t, l, "__restrict")) ||
+               (l == 12 && cxm_eqn(t, l, "__restrict__")) ||
+               (l == 7 && cxm_eqn(t, l, "__const")) ||
+               (l == 12 && cxm_eqn(t, l, "__volatile__")) ||
+               (l == 10 && cxm_eqn(t, l, "__signed__")) ||
+               (l == 13 && cxm_eqn(t, l, "__extension__")) ||
+               (l == 13 && cxm_eqn(t, l, "_Thread_local"));
+    default: return 0;
     }
-    return 0;
+}
+int cxm_kw(char *t, int l) {
+    return cxm_declword(t, l) || (l == 6 && cxm_eqn(t, l, "sizeof"));
 }
 /* skip a balanced group opened by the token just read (s[cxm_tokb] is the opener) */
 int cxm_skipgrp(char *s, int i, int e) {
@@ -1651,6 +1711,7 @@ int cxm_directive(int u, int mode, int i, int line, int *cond, int seen, int *en
     b = cxm_id(s, i + 1, e, &a);
     if (cxm_eqn(s + a, b - a, "if") || cxm_eqn(s + a, b - a, "ifdef") || cxm_eqn(s + a, b - a, "ifndef")) *cond = *cond + 1;
     if (cxm_eqn(s + a, b - a, "endif") && *cond > 0) *cond = *cond - 1;
+    if (mode == 2) return 0; /* Physical definition lookup, without module side effects. */
     if (cxm_eqn(s + a, b - a, "define")) {
         we = cxm_id(s, b, e, &wb);
         if (we > wb && cxm_nmac < CXM_MACROS) { cxm_cpyn(cxm_mac[cxm_nmac], s + wb, we - wb, CXM_SYMW); cxm_nmac = cxm_nmac + 1; }
@@ -1770,7 +1831,10 @@ int cxm_scan(int u, int mode) {
         if ((s[i] & 255) <= 32) { i = i + 1; continue; }
         if (bol && s[i] == '#') {
             if (cxm_directive(u, mode, i, line, &cond, seen, &e)) return 1;
-            i = e; continue;
+            if (mode == 2) {
+                while (i < e) { if (s[i] == '\n') line = line + 1; i = i + 1; }
+            } else i = e;
+            continue;
         }
         bol = 0; seen = 1;
         if (ib < 0) { ib = i; iline = line; icond = cond > 0; body = 0 - 1; eq = 0; }
@@ -1806,49 +1870,17 @@ int cxm_scan(int u, int mode) {
     return 0;
 }
 
-static int cxm_hv(char *s) { int h = 0; while (*s) { h = (h * 31 + (*s & 255)) & 65535; s = s + 1; } return h & 511; }
-static void cxm_symreset(void) { int i = 0; cxm_nsym = 0; while (i < 512) { cxm_hd[i] = 0; i = i + 1; } }
-int cxm_addsym(char *t, int l, int u, int line, int kind, int b, int e) {
-    int h;
-    if (cxm_nsym >= CXM_SYMS) { cxm_start(u, line); cxm_m("too many names for the module check"); return cxm_fail(); }
-    cxm_cpyn(cxm_sym[cxm_nsym], t, l, CXM_SYMW);
-    cxm_symu[cxm_nsym] = u; cxm_syml[cxm_nsym] = line; cxm_symk[cxm_nsym] = kind; cxm_symb[cxm_nsym] = b; cxm_syme[cxm_nsym] = e;
-    h = cxm_hv(cxm_sym[cxm_nsym]); cxm_hn[cxm_nsym] = cxm_hd[h]; cxm_hd[h] = cxm_nsym + 1;
-    cxm_nsym = cxm_nsym + 1;
-    return 0;
-}
-/* Temporary diagnostic until linked modules have separate private namespaces. */
-#define CXM_PRIVATE_OBJECT 4
-#define CXM_PRIVATE_FUNCTION 5
-static int cxm_private_name(int u, int line, char *name, int len, int kind) {
-    char key[CXM_SYMW];
-    if (len >= CXM_SYMW) {
-        cxm_start(u, line);
-        cxm_m("CXM-static-collision: static name too long for module collision check");
-        return cxm_fail();
-    }
-    cxm_cpyn(key, name, len, CXM_SYMW);
-    int i = cxm_hd[cxm_hv(key)];
-    while (i) {
-        int prev = i - 1, owner = cxm_symu[prev];
-        int other = cxm_symk[prev];
-        if (other >= CXM_PRIVATE_OBJECT && cxm_eq(cxm_sym[prev], key)) {
-            if (u == owner || cxm_eq(cxm_path[u], cxm_path[owner])) return 0;
-            int warn = other == CXM_PRIVATE_FUNCTION && kind == CXM_PRIVATE_FUNCTION;
-            cxm_start(u, line);
-            cxm_m(warn ? "warning: CXM-static-collision: static " : "CXM-static-collision: static ");
-            cxm_m(key); cxm_m(" also defined at "); cxm_m(cxm_arg[owner]);
-            cxm_m(":"); cxm_md(cxm_syml[prev]);
-            cxm_fail(); /* Flush the diagnostic; only object collisions fail the plan. */
-            return !warn;
-        }
-        i = cxm_hn[prev];
-    }
-    return cxm_addsym(name, len, u, line, kind, 0, 0);
+const char *cxm_original_path(char *path) {
+    for (int i = 0; i < cxm_n; i++)
+        if (cxm_bodysrc[i][0] && cxm_eq(cxm_bodysrc[i], path)) return cxm_arg[i];
+    return path;
 }
 
-static int cxm_private_definitions(int u) {
+/* Slow error path: accept only an unambiguous physical declaration in its unit. */
+int cxm_static_definition_line(char *path, const char *name) {
+    if (cxm_load(path, -1) != 0 || cxm_scan(-1, 2)) return 0;
     char *s = cxm_src;
+    int hit = 0;
     for (int k = 0; k < cxm_nitem; k++) {
         int begin = cxm_ib[k], body = cxm_ibody[k], end = body < 0 ? cxm_ie[k] : body;
         if (!cxm_haskw(s, begin, end, "static")) continue;
@@ -1862,13 +1894,27 @@ static int cxm_private_definitions(int u) {
                 if (c == '(' || c == '[' || c == '{') i = cxm_skipgrp(s, i, end);
                 else if (c == ',') { next = cxm_tokb; break; }
             }
-            if (cxm_dname(s, begin, next, &nb, &nl, &isfn) && (body >= 0 || !isfn)) {
+            if (cxm_dname(s, begin, next, &nb, &nl, &isfn) &&
+                (body >= 0 || !isfn) && cxm_eqn(s + nb, nl, (char *)name)) {
+                if (hit || cxm_icond[k]) return 0;
                 while (p < nb) { if (s[p] == '\n') line = line + 1; p = p + 1; }
-                if (cxm_private_name(u, line, s + nb, nl, body >= 0 ? CXM_PRIVATE_FUNCTION : CXM_PRIVATE_OBJECT)) return 1;
+                hit = line;
             }
             begin = next + 1;
         }
     }
+    return hit;
+}
+
+static int cxm_hv(char *s) { int h = 0; while (*s) { h = (h * 31 + (*s & 255)) & 65535; s = s + 1; } return h & 511; }
+static void cxm_symreset(void) { int i = 0; cxm_nsym = 0; while (i < 512) { cxm_hd[i] = 0; i = i + 1; } }
+int cxm_addsym(char *t, int l, int u, int line, int kind, int b, int e) {
+    int h;
+    if (cxm_nsym >= CXM_SYMS) { cxm_start(u, line); cxm_m("too many names for the module check"); return cxm_fail(); }
+    cxm_cpyn(cxm_sym[cxm_nsym], t, l, CXM_SYMW);
+    cxm_symu[cxm_nsym] = u; cxm_syml[cxm_nsym] = line; cxm_symk[cxm_nsym] = kind; cxm_symb[cxm_nsym] = b; cxm_syme[cxm_nsym] = e;
+    h = cxm_hv(cxm_sym[cxm_nsym]); cxm_hn[cxm_nsym] = cxm_hd[h]; cxm_hd[h] = cxm_nsym + 1;
+    cxm_nsym = cxm_nsym + 1;
     return 0;
 }
 int cxm_ismac(char *t, int l) { int k; k = 0; while (k < cxm_nmac) { if (cxm_eqn(t, l, cxm_mac[k])) return 1; k = k + 1; } return 0; }
@@ -2415,20 +2461,6 @@ int cxm_collisions(void) {
     }
     return 0;
 }
-/* a word that opens a declaration (storage class or type specifier), not sizeof */
-int cxm_declword(char *t, int l) {
-    char *k; int i; int b;
-    k = "auto char const double enum extern float inline int long register restrict short signed static struct "
-        "typedef union unsigned void volatile _Bool _Complex _Imaginary _Noreturn __inline __inline__ __restrict "
-        "__restrict__ __const __volatile__ __signed__ __extension__ _Thread_local ";
-    i = 0;
-    while (k[i]) {
-        b = i; while (k[i] != ' ') i = i + 1;
-        if (i - b == l) { int j; j = 0; while (j < l && k[b + j] == t[j]) j = j + 1; if (j == l) return 1; }
-        i = i + 1;
-    }
-    return 0;
-}
 int cxm_addloc(int u, char *t, int l) {
     int i;
     if (l <= 0 || l >= CXM_SYMW) return 0;
@@ -2633,7 +2665,7 @@ int cxm_plan_inner(char **paths, int n) {
         if (cxm_iscx[u]) {
             r = cxm_load(cxm_arg[u], u);
             if (r > 0) { cxm_on = 0; return 1; }
-            if (r == 0 && (cxm_scan(u, 0) || (cxm_modseen && cxm_private_definitions(u)))) { cxm_on = 0; return 1; }
+            if (r == 0 && cxm_scan(u, 0)) { cxm_on = 0; return 1; }
         }
         u = u + 1;
     }
@@ -2662,8 +2694,7 @@ int cxm_plan_inner(char **paths, int n) {
             if (r > 0) { cxm_on = 0; return 1; }
             if (r < 0) { u = u + 1; continue; }      /* a missing command-line source: the driver names it */
             cxm_srcsha(u);
-            if (cxm_scan(u, 1) || (cxm_lib[u] && !cxm_modseen && cxm_private_definitions(u))
-                || cxm_project(u, cxm_lib[u])) { cxm_on = 0; return 1; }
+            if (cxm_scan(u, 1) || cxm_project(u, cxm_lib[u])) { cxm_on = 0; return 1; }
         }
         u = u + 1;
     }
