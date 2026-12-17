@@ -1,0 +1,328 @@
+/* tools/check-tape-build-ir.cx -- Deterministic R4 Tape self-compile cost gate.
+ * Measures Callgrind Ir and clean getrusage(RUSAGE_CHILDREN) minflt for default
+ * vs --via-tape self-compilation, enforcing monotonic ceilings from
+ * facts/tape-build-ir-ratchet.tsv.
+ * Usage:
+ *   check-tape-build-ir --self-test
+ *   check-tape-build-ir --collect <def|tape> <g3_bin> <out_tsv>
+ *   check-tape-build-ir --check <def_tsv> <tape_tsv>
+ */
+
+enum {
+    TBIR_MAX_SOURCES = 64,
+    TBIR_MAX_ARGV = 96,
+    TBIR_PATH_LIM = 512
+};
+
+static int within_milli(long long num, long long den, long max_milli) {
+    if (num <= 0 || den <= 0 || max_milli <= 0) return 0;
+    return num * 1000LL <= den * (long long)max_milli;
+}
+
+/* Parse ratchet table from buffer; enforces monotonic non-increasing ceilings. */
+static int parse_ratchet_buf(const char *buf, long *ir_cap_out, long *flt_cap_out) {
+    const char *p = buf;
+    int first = 1, rows = 0;
+    long prev_ir = 0, prev_flt = 0;
+    while (*p) {
+        const char *ls = p;
+        while (*p && *p != '\n') p++;
+        const char *le = p;
+        if (*p == '\n') p++;
+        if (ls == le || *ls == '#') continue;
+        if (first) { first = 0; continue; }
+        char line[512];
+        size_t n = (size_t)(le - ls);
+        if (n >= sizeof line) return -1;
+        memcpy(line, ls, n);
+        line[n] = 0;
+        char ver[64], sha[64];
+        long ir_m = 0, flt_m = 0;
+        if (sscanf(line, "%63s\t%63s\t%ld\t%ld", ver, sha, &ir_m, &flt_m) != 4) return -1;
+        if (ir_m <= 0 || flt_m <= 0) return -1;
+        if (rows > 0 && (ir_m > prev_ir || flt_m > prev_flt)) return -1;
+        prev_ir = ir_m;
+        prev_flt = flt_m;
+        rows++;
+    }
+    if (rows == 0) return -1;
+    if (ir_cap_out) *ir_cap_out = prev_ir;
+    if (flt_cap_out) *flt_cap_out = prev_flt;
+    return 0;
+}
+
+static int load_ratchet(const char *path, long *ir_cap_out, long *flt_cap_out) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    fseek(f, 0, 2);
+    long sz = ftell(f);
+    fseek(f, 0, 0);
+    if (sz <= 0 || sz > 262144) { fclose(f); return -1; }
+    char *buf = (char *)malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return -1; }
+    size_t rd = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    buf[rd] = 0;
+    int rc = parse_ratchet_buf(buf, ir_cap_out, flt_cap_out);
+    free(buf);
+    return rc;
+}
+
+static int read_sources(char srcs[TBIR_MAX_SOURCES][256], int *out_n) {
+    FILE *f = fopen("src/selfhost-sources.txt", "r");
+    if (!f) return -1;
+    int n = 0;
+    char line[256];
+    while (fgets(line, sizeof line, f)) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r' || line[len - 1] == ' '))
+            line[--len] = 0;
+        if (len == 0 || line[0] == '#') continue;
+        if (n >= TBIR_MAX_SOURCES) { fclose(f); return -1; }
+        memcpy(srcs[n], line, len + 1);
+        n++;
+    }
+    fclose(f);
+    *out_n = n;
+    return n > 0 ? 0 : -1;
+}
+
+/* Read child cumulative minor page faults (field 11, cminflt) from /proc/self/stat. */
+static long read_cminflt(void) {
+    int fd = open("/proc/self/stat", O_RDONLY);
+    if (fd < 0) return -1;
+    char b[1024];
+    ssize_t n = read(fd, b, sizeof b - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    b[n] = 0;
+    char *p = strrchr(b, ')');
+    if (!p) return -1;
+    p++;
+    int field = 2;
+    while (*p && field < 11) {
+        while (*p == ' ') p++;
+        field++;
+        if (field == 11) break;
+        while (*p && *p != ' ') p++;
+    }
+    long v = 0;
+    while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; }
+    return v;
+}
+
+static int run_with_minflt(char **av, long *minflt_out) {
+    long f0 = read_cminflt();
+    if (f0 < 0) return -1;
+    char *out = 0;
+    size_t out_n = 0;
+    int rc = cx_runv_timeout(av, 60, &out, &out_n);
+    free(out);
+    long f1 = read_cminflt();
+    if (rc != 0 || f1 < f0) return -1;
+    if (minflt_out) *minflt_out = f1 - f0;
+    return 0;
+}
+
+static long long parse_callgrind_ir(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    char line[512];
+    long long ir = -1;
+    while (fgets(line, sizeof line, f)) {
+        if (strncmp(line, "summary:", 8) == 0) {
+            if (sscanf(line + 8, "%lld", &ir) == 1) break;
+        }
+    }
+    fclose(f);
+    return ir;
+}
+
+static int do_collect(const char *backend, const char *g3, const char *out_tsv) {
+    int via_tape = (strcmp(backend, "tape") == 0);
+    if (!via_tape && strcmp(backend, "def") != 0) {
+        fprintf(stderr, "TAPE_BUILD_IR FAIL invalid backend %s\n", backend);
+        return 2;
+    }
+    char srcs[TBIR_MAX_SOURCES][256];
+    int nsrc = 0;
+    if (read_sources(srcs, &nsrc) != 0) {
+        fprintf(stderr, "TAPE_BUILD_IR FAIL read src/selfhost-sources.txt\n");
+        return 1;
+    }
+    const char *tmp_base = getenv("TMPDIR");
+    char fallback_tmp[16];
+    if (!tmp_base || !*tmp_base) {
+        snprintf(fallback_tmp, sizeof fallback_tmp, "/%s", "tmp");
+        tmp_base = fallback_tmp;
+    }
+    char dir[TBIR_PATH_LIM];
+    snprintf(dir, sizeof dir, "%s/cx-tbir-XXXXXX", tmp_base);
+    if (!mkdtemp(dir)) {
+        fprintf(stderr, "TAPE_BUILD_IR FAIL mkdtemp\n");
+        return 1;
+    }
+    char out_bin[TBIR_PATH_LIM], cg_out[TBIR_PATH_LIM], cg_arg[TBIR_PATH_LIM];
+    snprintf(out_bin, sizeof out_bin, "%s/out.bin", dir);
+    snprintf(cg_out, sizeof cg_out, "%s/cg.out", dir);
+    snprintf(cg_arg, sizeof cg_arg, "--callgrind-out-file=%s", cg_out);
+
+    /* 1. Clean run for getrusage(RUSAGE_CHILDREN) minflt */
+    char *av_clean[TBIR_MAX_ARGV];
+    int ac = 0;
+    av_clean[ac++] = (char *)g3;
+    if (via_tape) av_clean[ac++] = "--via-tape";
+    av_clean[ac++] = "-O2";
+    av_clean[ac++] = "-b";
+    av_clean[ac++] = "lnx/x86_64";
+    for (int i = 0; i < nsrc; i++) av_clean[ac++] = srcs[i];
+    av_clean[ac++] = "-o";
+    av_clean[ac++] = out_bin;
+    av_clean[ac] = 0;
+
+    long minflt = -1;
+    if (run_with_minflt(av_clean, &minflt) != 0 || minflt <= 0) {
+        fprintf(stderr, "TAPE_BUILD_IR FAIL clean run backend=%s\n", backend);
+        unlink(out_bin); rmdir(dir);
+        return 1;
+    }
+    struct stat st;
+    long bytes = (stat(out_bin, &st) == 0) ? (long)st.st_size : 0;
+
+    /* 2. Callgrind run for deterministic Ir */
+    char *av_cg[TBIR_MAX_ARGV];
+    int vc = 0;
+    av_cg[vc++] = "valgrind";
+    av_cg[vc++] = "--tool=callgrind";
+    av_cg[vc++] = cg_arg;
+    for (int i = 0; i < ac; i++) av_cg[vc++] = av_clean[i];
+    av_cg[vc] = 0;
+
+    char *out = 0;
+    size_t out_n = 0;
+    int rc = cx_runv_timeout(av_cg, 240, &out, &out_n);
+    free(out);
+    long long ir = (rc == 0) ? parse_callgrind_ir(cg_out) : -1;
+    unlink(out_bin);
+    unlink(cg_out);
+    rmdir(dir);
+    if (rc != 0 || ir <= 0) {
+        fprintf(stderr, "TAPE_BUILD_IR FAIL callgrind backend=%s rc=%d ir=%lld\n", backend, rc, ir);
+        return 1;
+    }
+    FILE *of = fopen(out_tsv, "w");
+    if (!of) {
+        fprintf(stderr, "TAPE_BUILD_IR FAIL open %s\n", out_tsv);
+        return 1;
+    }
+    fprintf(of, "backend\tir\tminflt\tbytes\n%s\t%lld\t%ld\t%ld\n", backend, ir, minflt, bytes);
+    if (fclose(of) != 0) return 1;
+    printf("TAPE_BUILD_IR_COLLECT backend=%s ir=%lld minflt=%ld bytes=%ld\n", backend, ir, minflt, bytes);
+    return 0;
+}
+
+static int parse_collect_buf(const char *buf, const char *expect_backend,
+                             long long *ir_out, long *flt_out, long *bytes_out) {
+    const char *nl1 = strchr(buf, '\n');
+    if (!nl1) return -1;
+    size_t hlen = (size_t)(nl1 - buf);
+    if (hlen != 23 || strncmp(buf, "backend\tir\tminflt\tbytes", 23) != 0) return -1;
+    const char *row = nl1 + 1;
+    if (!*row) return -1;
+    const char *nl2 = strchr(row, '\n');
+    if (nl2 && nl2[1] != 0) return -1; /* strictly 1 data row */
+    char b[32];
+    long long ir = 0;
+    long flt = 0, bytes = 0;
+    if (sscanf(row, "%31s\t%lld\t%ld\t%ld", b, &ir, &flt, &bytes) != 4) return -1;
+    if (strcmp(b, expect_backend) != 0) return -1;
+    if (ir <= 0 || flt <= 0 || bytes <= 0) return -1;
+    if (ir_out) *ir_out = ir;
+    if (flt_out) *flt_out = flt;
+    if (bytes_out) *bytes_out = bytes;
+    return 0;
+}
+
+static int read_collect_tsv(const char *path, const char *expect_backend,
+                            long long *ir_out, long *flt_out, long *bytes_out) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    char buf[512];
+    size_t rd = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[rd] = 0;
+    return parse_collect_buf(buf, expect_backend, ir_out, flt_out, bytes_out);
+}
+
+static int do_check(const char *def_tsv, const char *tape_tsv) {
+    long ir_cap = 0, flt_cap = 0;
+    if (load_ratchet("facts/tape-build-ir-ratchet.tsv", &ir_cap, &flt_cap) != 0) {
+        fprintf(stderr, "TAPE_BUILD_IR FAIL invalid facts/tape-build-ir-ratchet.tsv\n");
+        return 1;
+    }
+    long long def_ir = 0, tape_ir = 0;
+    long def_flt = 0, tape_flt = 0, def_b = 0, tape_b = 0;
+    if (read_collect_tsv(def_tsv, "def", &def_ir, &def_flt, &def_b) != 0 ||
+        read_collect_tsv(tape_tsv, "tape", &tape_ir, &tape_flt, &tape_b) != 0) {
+        fprintf(stderr, "TAPE_BUILD_IR FAIL invalid or mismatched shards\n");
+        return 1;
+    }
+    int ir_ok = within_milli(tape_ir, def_ir, ir_cap);
+    int flt_ok = within_milli(tape_flt, def_flt, flt_cap);
+    printf("TAPE_BUILD_IR %s def_ir=%lld tape_ir=%lld ir_ratio=%.6f ir_cap_milli=%ld def_minflt=%ld tape_minflt=%ld minflt_ratio=%.6f minflt_cap_milli=%ld R4_IR=%s R4_MINFLT=%s\n",
+           (ir_ok && flt_ok) ? "PASS" : "FAIL",
+           def_ir, tape_ir, (double)tape_ir / (double)def_ir, ir_cap,
+           def_flt, tape_flt, (double)tape_flt / (double)def_flt, flt_cap,
+           ir_ok ? "PASS" : "FAIL", flt_ok ? "PASS" : "FAIL");
+    return (ir_ok && flt_ok) ? 0 : 1;
+}
+
+static int do_selftest(void) {
+    long ir_cap = 0, flt_cap = 0;
+    if (load_ratchet("facts/tape-build-ir-ratchet.tsv", &ir_cap, &flt_cap) != 0) {
+        fprintf(stderr, "TAPE_BUILD_IR_SELFTEST FAIL load ratchet\n");
+        return 1;
+    }
+    /* Neg 1: ir +1 milli over cap must fail */
+    if (!within_milli(ir_cap, 1000, ir_cap) || within_milli(ir_cap + 1, 1000, ir_cap)) {
+        fprintf(stderr, "TAPE_BUILD_IR_SELFTEST FAIL neg_ir\n");
+        return 1;
+    }
+    /* Neg 2: minflt +1 milli over cap must fail */
+    if (!within_milli(flt_cap, 1000, flt_cap) || within_milli(flt_cap + 1, 1000, flt_cap)) {
+        fprintf(stderr, "TAPE_BUILD_IR_SELFTEST FAIL neg_minflt\n");
+        return 1;
+    }
+    /* Neg 3: widening ratchet must fail */
+    const char *bad_widen =
+        "version\tcommit\tcompile_ir_max_milli\tminflt_max_milli\tnotes\n"
+        "v0.5.136\tb66def21\t1073\t3082\tbase\n"
+        "v0.5.137\tdeadbeef\t1074\t3082\twidened\n";
+    if (parse_ratchet_buf(bad_widen, 0, 0) == 0) {
+        fprintf(stderr, "TAPE_BUILD_IR_SELFTEST FAIL neg_widen\n");
+        return 1;
+    }
+    /* Neg 4: duplicate def passed as tape must fail */
+    const char *sample_def = "backend\tir\tminflt\tbytes\ndef\t14541585134\t6835\t2300000\n";
+    const char *sample_tape = "backend\tir\tminflt\tbytes\ntape\t15293960608\t20061\t3400000\n";
+    if (parse_collect_buf(sample_def, "tape", 0, 0, 0) == 0) {
+        fprintf(stderr, "TAPE_BUILD_IR_SELFTEST FAIL neg_dup_def\n");
+        return 1;
+    }
+    /* Neg 5: swapped tape passed as def must fail */
+    if (parse_collect_buf(sample_tape, "def", 0, 0, 0) == 0) {
+        fprintf(stderr, "TAPE_BUILD_IR_SELFTEST FAIL neg_swap\n");
+        return 1;
+    }
+    printf("TAPE_BUILD_IR_SELFTEST PASS ir_cap=%ld minflt_cap=%ld neg_ir=PASS neg_minflt=PASS neg_widen=PASS neg_dup_def=PASS neg_swap=PASS\n",
+           ir_cap, flt_cap);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--self-test") == 0) return do_selftest();
+    if (argc == 5 && strcmp(argv[1], "--collect") == 0) return do_collect(argv[2], argv[3], argv[4]);
+    if (argc == 4 && strcmp(argv[1], "--check") == 0) return do_check(argv[2], argv[3]);
+    fprintf(stderr, "usage: check-tape-build-ir --self-test | --collect <def|tape> <g3> <out_tsv> | --check <def_tsv> <tape_tsv>\n");
+    return 2;
+}

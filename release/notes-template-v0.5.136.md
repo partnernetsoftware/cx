@@ -1,0 +1,44 @@
+# cx v0.5.136 Release Notes (Template)
+
+- **Version**: `v0.5.136`
+- **Pre-freeze parent commit**: `TBD`
+- **Pinned `cx-pkgs` commit**: `e4e3fd3dd4f937016dd5c52ce9df586facedd733` (re-read `std.lock.tsv` at freeze)
+- Release tag: Pending
+- Release assets (six targets): Pending
+- Windows Authenticode signing: Pending
+- Final SHA-256 checksums: Pending
+
+## Behaviour Changes
+
+- **Cross-unit `static` linkage refusal (`05458c22`)**: Referencing a `static` function or object defined in another translation unit is now rejected at compile time per the C standard with diagnostic `CXM-static-cross-unit`. Fix: remove `static` and declare the symbol in a shared header (C), or export it with `#pragma cx export` (CX).
+- **Implicit declaration of later-defined `static` functions (`05458c22`)**: Calling a `static` function before its declaration or definition now fails at compile time with `CXM-implicit-function-declaration`.
+- **POSIX `cx_runv_timeout` exit status (`25453719`)**: On POSIX targets, `cx_runv_timeout` now returns `128 + signal` when the child terminates by signal, `124` on timeout, and `127` on `exec` failure (previously signal termination was misreported as `0` and the timeout was ignored).
+- **Unknown and target-unsupported angle-bracket system headers (`b4f44ab2`)**: Compile-time refusal is enforced for unknown (`CXM-pp-include-unknown`) and target-unsupported (`CXM-pp-include-target`) `#include <...>` headers, derived from `facts/base-surface.tsv` (verified with zero new failures across the 822-cell `cx-pkgs` matrix).
+
+## New Features and Improvements
+
+- **C99 one-past-the-end `&a[N]` (`83cbb733`, G25)**: Taking the address `&a[N]` one element past the end of an array no longer traps, via shared `fe_bounds_limit`.
+- **Older Windows compatibility (`74a9748f`, `8deaec65`, `419377c6`)**: Supports Windows 10 1607 / Windows 7 `kernel32` import floor by resolving the precise clock dynamically at runtime and falling back to Vista file ID classes when extended classes are unavailable.
+- **Arena 128 KiB threshold and Linux `mremap` (`fbca1f16`, `87bc391a`)**: Raises the direct-`mmap` threshold to 128 KiB with a 4-slot / 16 MiB cache and Linux `mremap`, lowering the R4 Tape self-compile ratio to ~1.03 and tightening the `minflt` ratchet (`3082 -> 2657` milli).
+- **Per-unit preprocessor state reset (`7145cf0b`)**: Resets the macro table and `#pragma once` guard state per translation unit in place, tagging only user `#include` headers as `from_inc`.
+- **`std.lock` upgrade (`0ad979eb`, `cx-pkgs` `e4e3fd3d`)**: Brings in G22 `vt` multi-combining marks, G1 Windows ConPTY, G24 `tx_dtoa_shortest` (`d8cc511`) shortest float formatting, G12 X11, G9 `font`, and `proxy-static`.
+
+## Known Issues
+
+- **Tape backend out-of-bounds dereference `a[n]`**: The `--via-tape` backend does not yet trap on out-of-bounds array dereference `a[n]` (scheduled for `v0.5.137`, T3a hard gate).
+- **x86_64 default backend `&s.a[i]` bounds check**: The x86_64 default backend does not yet bounds-check `&s.a[i]` (and `dim2` / `struct_id` cases; scheduled for `v0.5.137`).
+- **`cxsh` heredoc intermittent timeout on macOS**: `cxsh` in `cx-pkgs` can intermittently time out on heredoc tests on macOS (scheduled for `v0.5.137`).
+- **Historical `cx_runv_timeout` bug (Rule 4 backfill)**: Prior public releases misreported POSIX signal exits as `0` and ignored the timeout in `cx_runv_timeout` (fixed in `v0.5.136`; workaround on affected releases: inspect child output or manage `fork`/`waitpid` directly). Backfill across affected historical releases is tracked together with the cross-unit `static` linkage Known Issues backfill.
+
+## Numbers
+
+- **Base surface escapes (`facts/base-escapes.tsv`, `kind=escape`)**: `1`
+- **Base surface mismatch fixes (`facts/base-escapes.tsv`, `kind=mismatch-fix`)**: `3` (`b4f44ab2` header allowlist alignment, `25453719` POSIX `cx_runv_timeout`, `05458c22` `static` linkage isolation)
+- **Accepted compile-Ir increases (`facts/compile-ir-accepted.tsv`, `v0.5.136`)**:
+  - `std.lock-e68b8534`: `+4.2%` (`4200` milli across `fib`, `refuse_ratchet`, `libc_parity`, `cross_gen`; `cc`, `2026-12-17`)
+  - `arena-unified`: `+2.0%` (`2000` milli across `fib`, `refuse_ratchet`, `libc_parity`, `cross_gen`; `cc`, `2026-12-17`)
+  - Sum of accepted Ir increases: `+6.2%`; effective gate ceiling `min(5.0% + 6.2%, 8.0%) = 8.0%` (single-version hard cap)
+
+## Platform Status
+
+The release targets Linux, macOS, and Windows on x86_64 and ARM64. The final release is gated on native 6-target CI and Tape self-host verification on the frozen commit.

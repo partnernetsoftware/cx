@@ -206,9 +206,10 @@ For the T3a performance decision, D2 supersedes the old plan's G2-b/c/d; the ext
 | P7 | Memory-safety checks (annotations/checked subsets, static proof + runtime fallback), `plans/p7-safety-design.md` | partially implemented: compile-time rejection of constant-index array overruns and three lexical patterns; Tape shadow-memory traps (NULL, OOB, UNINIT, stack-frame UAF, DIV0) in test runs only; no borrow checker, no heap use-after-free or double-free check; cx run --check planned |
 | P8 | CXC executable container, `plans/p8-cxc-container.md` | design only |
 | P9 | system libc bridge, `plans/p9-libc-bridge.md` | S1 native on four Unix targets passed (run 49005377325); FFI to OS libraries follows D7/D8 |
-| RT | Runtime single source across backends (`plans/runtime-single-source.md`): unified C arena allocator, `facts/rt-primitives.tsv` L0 shim allowlist, `src/cx_safety.cx` (P7), `src/cx_limits.cx`, and `src/cx_abi_*.cx` | v0.5.135 allocator unification first (`lnx/arm64` -> `osx/x86_64` -> `osx/arm64` -> Tape, Windows `Heap*` L0 page primitive); v0.5.136 limits table, `cx_safety.cx` + `rt-behaviour-diff`, Plan B behind `cx_abi_*` |
+| RT | Runtime single source across backends (`plans/runtime-single-source.md`, `plans/indirect-call-abi.md`): unified C arena allocator, `facts/rt-primitives.tsv` L0 shim allowlist, `src/cx_safety.cx` (P7), `src/cx_limits.cx`, and `src/cx_abi_*.cx` | v0.5.135 allocator unification landed (`lnx/arm64` -> `osx/x86_64` -> `osx/arm64` -> Tape); v0.5.136 Wave 1 ABI/limits tables & `cx_safety.cx` + `rt-behaviour-diff`; v0.5.137-v0.5.139 platform-ABI indirect calls & Plan B (`plans/indirect-call-abi.md`) |
 | Wasm32 | WebAssembly 1.0 (`wasm32-freestanding`, ILP32) Tape lowerer and `docsearch.wasm`, `plans/wasm32-design.md` | M0 in v0.5.133 (binary emitter spike + ILP32 `sizeof`/`offsetof` gate); M1 in v0.5.134-v0.5.135; M2 in v0.5.136-v0.5.137 |
 | RW | Real-World Software: long-term compatibility and clean-room challenge targeting large real-world systems, ordered **B -> A -> C** (minimal rootless OCI container runner, BusyBox, QEMU user-mode) | long-term; Path 1 runs as non-blocking CI jobs in `cx` (SHA-256-pinned upstream tarballs, only `.cx` driver scripts and `facts/` scoreboards committed); Step B and Step A can start before threads; Step C is gated on the dedicated threads design (`v0.5.129`) and `plans/asm-and-builtins.md` A3b |
+| FR | Formal reasoning in the cx universe: machine-checked specifications and proofs, with a small trusted kernel written in cx (zero dependencies, no Lean/Coq/Isabelle in the toolchain). Details below | future; not scheduled. Starts after the base surface seals (`v0.5.140` target); F1 may start earlier only as specification text with no checker |
 
 #### Track RW: Real-World Software (Paths, Order B -> A -> C, and Prerequisites)
 
@@ -219,6 +220,33 @@ For the T3a performance decision, D2 supersedes the old plan's G2-b/c/d; the ext
   - **Step B (first) -- Minimal rootless OCI container runner (Path 2, `cx-pkgs/apps/`)**: clean-room rootless OCI runtime (`create` -> `start` -> `state` -> `kill` -> `delete`) reading `config.json` and launching isolated Linux containers using user namespaces. Requires no `pthread` (`clone`/`fork` + `exec` lifecycle), though rootless execution requires a Linux environment with unprivileged user namespaces and delegated cgroups v2 enabled. Prerequisites: Linux container syscall wrappers in `std/sys/` (`clone`/`unshare`/`setns`, `mount`/`umount2`, `pivot_root`, `prctl`, `setresuid`/`setresgid`, `capset`, explicitly refusing with `-ENOSYS` on non-Linux targets), cgroups v2 via `std/sys/fs`, seccomp-BPF (`prctl(PR_SET_NO_NEW_PRIVS)` + `seccomp(SECCOMP_SET_MODE_FILTER)`), and existing `cx-pkgs` (`json.json`, `fsxplus.fsxplus`, `sysx.process`, `cli.cli`). Exit metric: end-to-end rootless OCI lifecycle (exit code and stdout verified in isolated Linux container) plus `config.json` test-case pass count (`oci_config_pass / oci_config_total`).
   - **Step A (second) -- BusyBox (single applet -> first 10 applets -> full multi-call binary, Path 1)**: compiles a single BusyBox applet, then the first 10 common applets (`echo`, `cat`, `grep`, `ls`, `cp`, `mv`, `rm`, `mkdir`, `sed`, `sh`), then the full multi-call binary; does not require `pthread`. Prerequisites: GNU extension coverage (`typeof`, statement expressions, common `__attribute__`, zero-length arrays, `plans/asm-and-builtins.md` A1-A4), complete POSIX headers (`<termios.h>`, `<sys/ioctl.h>`, `<sys/wait.h>`, `<sys/mount.h>`, `<grp.h>`, `<pwd.h>`, `<fnmatch.h>`, `<regex.h>`), and a pinned `defconfig` pre-generated `include/autoconf.h` with a `.cx` CI driver feeding selected translation units without `-c`. Exit metric: `applets_built / applets_total` and `applets_tested_pass / applets_total`.
   - **Step C (third) -- QEMU user-mode emulation (`linux-user`, Path 1)**: compiles and runs `qemu-x86_64` / `qemu-aarch64`. Prerequisites: (1) dedicated threads design (`plans/threads-design.md`, targeted ~v0.5.129, covering thread-safe `malloc`/`stdio`, per-thread `errno`/TLS, Tape `CXTB` block-cache concurrency, `--check` single-thread vs multi-thread semantics, and six-target `pthread`/Win32 implementation) paired with `plans/asm-and-builtins.md` A3b (`__atomic_*` + common `__sync_*` `seq_cst` aliases); (2) compile pinned upstream `GLib2` (LGPL) tarball with `cx` first inside the non-blocking CI job (external only, never checked into `cx` or `cx-pkgs`); (3) JIT executable memory (`MAP_JIT` / W^X) building on Tape's v0.5.127 foundation; (4) million-line compilation scalability and an external `.cx` driver bridging Meson/Ninja without `-c`. Exit metric: `qemu-x86_64` / `qemu-aarch64` executing a static `hello` guest binary (exit `0` + exact stdout) followed by the upstream `linux-user` test subset (`linux_user_pass / linux_user_total`).
+
+#### Track FR: Formal reasoning (future)
+
+- **Why**: the base freeze showed that completeness claimed by argument does not hold; the base
+  needs falsifiable contracts. A proof checker gives the strongest form of that, and in agent-written
+  code the split "agent proposes, kernel checks" is a product selling point.
+- **Boundary**: everything is self-hosted in cx; no third-party prover in the build or at run time.
+  External systems (Lean, Coq) are reference reading only. The trusted kernel stays small (target:
+  a few thousand lines of `.cx`) and is the only part that must be trusted; tactics, automation and
+  agents sit outside it and only produce terms the kernel re-checks.
+- **Phases** (each gated by its exit evidence, not by version number):
+  - **F1 -- specifications of cx itself**: base ABI (call shapes per target), libc semantics used by
+    std, and Tape IR well-formedness written as machine-readable formal specifications next to the
+    existing `facts/*.tsv` and `spec/` clauses. A small checker validates selected Tape IR
+    transformations (translation validation per compile, not a one-off proof of the compiler).
+    Exit: the checker runs as a gate on a named set of Tape passes on six targets, and at least one
+    seeded miscompile is caught that the existing tests miss.
+  - **F2 -- a small proof kernel written in cx**: dependent type theory in the style of the Lean/Coq
+    kernels (universes, inductive types, definitional equality), as a cx-pkgs package with its own
+    test corpus, including an adversarial set of terms the kernel must reject. Exit: the kernel
+    re-checks the F1 proofs and its own rejection corpus on six targets.
+  - **F3 -- general use and agents**: contracts in `.cx` code (pre/post-conditions, invariants)
+    generate proof obligations; obligations discharged by agents or automation are re-checked by the
+    kernel; undischarged ones fall back to the P7 runtime checks. Exit: a real consumer (std module
+    or agy2 component) ships with checked contracts.
+- **Relation to other tracks**: builds on P4 (spec clauses as fact tables), P5 (one Tape IR to
+  validate) and P7 (runtime fallback for obligations not proved).
 
 ### 6.3 Tape default backend: decisions (summary of the plan, section 8)
 
