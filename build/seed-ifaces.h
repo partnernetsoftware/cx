@@ -16,10 +16,34 @@ int module_write_text(const char *path, const char *text, size_t n);
 #endif
 #endif
 
+#if !defined(CX_SEED_SKIP_cx_embed)
+/* CXIF v0 module cx_embed src-sha256 6e1f05133d1ef6fd -- generated, do not edit */
+#ifndef CXIF_cx_embed_6e1f05133d1ef6fd
+#define CXIF_cx_embed_6e1f05133d1ef6fd
+enum { CX_EMBED_MAX_BYTES = 8388608, CX_EMBED_MAX_REQ = 12, CX_EMBED_MAX_SECTIONS = 8, CX_EMBED_MAX_RES = 4096, CX_IMAGE_STACK_MIN = 65536, CX_IMAGE_STACK_MAX = 1073741824 };
+struct CxEmbedReq { char key[272]; char path[1024]; int pragma; unsigned char *data; size_t len; };
+struct CxResLeaf { const unsigned char *type, *name; uint32_t lang, len; const unsigned char *data; };
+int embed_flag(const char *arg);
+int embed_pragma(const char *line, const char *src_path);
+int embed_any(void);
+int embed_finalize(const char *target, int versioninfo_set);
+int image_subsystem(void);
+uint64_t image_stack(void);
+int embed_rsrc_active(void);
+const unsigned char *embed_note(size_t *n);
+int embed_section_count(void);
+uint64_t embed_macho_text_pages(void);
+const char *embed_section(int i, const unsigned char **p, size_t *n);
+size_t embed_rsrc_layout(unsigned char *out, uint32_t rva, const unsigned char *manifest, size_t mlen, const unsigned char *version, size_t vlen);
+int embed_elf_active(void);
+unsigned char *embed_elf_extend(const unsigned char *img, size_t len, size_t *out_len);
+#endif
+#endif
+
 #if !defined(CX_SEED_SKIP_cx_commands)
-/* CXIF v0 module cx_commands src-sha256 b21075fb161bc1e1 -- generated, do not edit */
-#ifndef CXIF_cx_commands_b21075fb161bc1e1
-#define CXIF_cx_commands_b21075fb161bc1e1
+/* CXIF v0 module cx_commands src-sha256 615c12d635e52798 -- generated, do not edit */
+#ifndef CXIF_cx_commands_615c12d635e52798
+#define CXIF_cx_commands_615c12d635e52798
 int cli_command_at(int i, const char **name, const char **usage, const char **refusal, int *action, int *min_args);
 const char *cli_exit_help(void);
 int cli_exit_ok(void);
@@ -181,11 +205,12 @@ const char *tape_opset_rows(void);
 #endif
 #endif
 
-#if !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
+#if !defined(CX_SEED_SKIP_cx_embed) && \
+    !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_codec src-sha256 160488ebbcf23e09 -- generated, do not edit */
-#ifndef CXIF_cx_tape_codec_160488ebbcf23e09
-#define CXIF_cx_tape_codec_160488ebbcf23e09
+/* CXIF v0 module cx_tape_codec src-sha256 53a4509b8359df40 -- generated, do not edit */
+#ifndef CXIF_cx_tape_codec_53a4509b8359df40
+#define CXIF_cx_tape_codec_53a4509b8359df40
 enum { TAPE_THREAD_START = 1, TAPE_THREAD_GET, TAPE_THREAD_SET };
 enum { TAPE_LOWER_DATA_CAP = 16 << 20, TAPE_LOWER_SYM_CAP = 8192 };
 struct TapeLowerSym { char name[64]; int offset; };
@@ -237,7 +262,8 @@ void tape_image_free(struct TapeImage *e);
 #endif
 #endif
 
-#if !defined(CX_SEED_SKIP_cx_fp_literal) && \
+#if !defined(CX_SEED_SKIP_cx_embed) && \
+    !defined(CX_SEED_SKIP_cx_fp_literal) && \
     !defined(CX_SEED_SKIP_cx_string_literal) && \
     !defined(CX_SEED_SKIP_cx_tape_stdio_gen) && \
     !defined(CX_SEED_SKIP_cx_builtin_abi) && \
@@ -336,7 +362,8 @@ int asm_x64_atomic(unsigned char *b, int *n, int cap, int op, int width);
 #endif
 #endif
 
-#if !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
+#if !defined(CX_SEED_SKIP_cx_embed) && \
+    !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec) && \
     !defined(CX_SEED_SKIP_cx_asm_x86_64) && \
     !defined(CX_SEED_SKIP_cx_lower_x64)
@@ -359,7 +386,8 @@ int tape_cxtb_load(const char *path, const unsigned char *expect_key, int force_
 #endif
 #endif
 
-#if !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
+#if !defined(CX_SEED_SKIP_cx_embed) && \
+    !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec) && \
     !defined(CX_SEED_SKIP_cx_asm_arm64) && \
     !defined(CX_SEED_SKIP_cx_lower_a64)
@@ -375,7 +403,8 @@ int tape_lower_a64_cxtb_win(const char *tape_path, const char *cxtb_path, const 
 #endif
 #endif
 
-#if !defined(CX_SEED_SKIP_cx_fp_literal) && \
+#if !defined(CX_SEED_SKIP_cx_embed) && \
+    !defined(CX_SEED_SKIP_cx_fp_literal) && \
     !defined(CX_SEED_SKIP_cx_string_literal) && \
     !defined(CX_SEED_SKIP_cx_tape_stdio_gen) && \
     !defined(CX_SEED_SKIP_cx_builtin_abi) && \
