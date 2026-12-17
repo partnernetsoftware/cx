@@ -1,0 +1,256 @@
+/* tools/check-rt-behaviour-diff.cx -- Differential runtime behaviour gate framework.
+ * v0.5.135: allocator probe (200k small malloc/free + realloc growth + reuse) +
+ * per-malloc mmap negative control (minflt bucket check via /proc/self/stat).
+ * Usage: cx -run tools/check-rt-behaviour-diff.cx -- <cx_bin>
+ */
+#pragma cx use sys.env::sy_tmpdir
+#pragma cx use sys.fs::sy_mkdtemp
+#pragma cx use sys.proc
+
+enum {
+    RT_MINFLT_LOW_CAP = 4096,
+    RT_PATH_LIM = 384,
+    RT_OUT_LIM = 4096
+};
+
+static int run_cap_cmd(char **av, char *out, size_t cap) {
+    char *buf = 0;
+    size_t n = 0;
+    int rc = cx_runv_timeout(av, 20, &buf, &n);
+    if (out && cap > 0) {
+        size_t take = n;
+        if (take >= cap) take = cap - 1;
+        if (take > 0 && buf) memcpy(out, buf, take);
+        out[take] = 0;
+    }
+    free(buf);
+    return rc;
+}
+
+static int write_text(const char *path, const char *s) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return -1;
+    size_t n = strlen(s);
+    ssize_t w = write(fd, s, n);
+    int c = close(fd);
+    return (w == (ssize_t)n && c == 0) ? 0 : -1;
+}
+
+static long parse_minflt(const char *out) {
+    const char *p = strstr(out, "minflt=");
+    if (!p) return -1;
+    p += 7;
+    if (*p < '0' || *p > '9') return -1;
+    long v = 0;
+    while (*p >= '0' && *p <= '9') {
+        v = v * 10 + (*p - '0');
+        p++;
+    }
+    return v;
+}
+
+static int parse_checksum(const char *out, char *dst, size_t cap) {
+    const char *p = strstr(out, "checksum=");
+    if (!p) return -1;
+    p += 9;
+    size_t n = 0;
+    while (p[n] && p[n] != ' ' && p[n] != '\n' && p[n] != '\r') {
+        if (n + 1 >= cap) return -1;
+        dst[n] = p[n];
+        n++;
+    }
+    dst[n] = 0;
+    return n > 0 ? 0 : -1;
+}
+
+static const char *g_alloc_probe_src =
+    "static long read_minflt(void) {\n"
+    "    int fd = open(\"/proc/self/stat\", O_RDONLY);\n"
+    "    if (fd < 0) return -1;\n"
+    "    char b[1024];\n"
+    "    ssize_t n = read(fd, b, sizeof b - 1);\n"
+    "    close(fd);\n"
+    "    if (n <= 0) return -1;\n"
+    "    b[n] = 0;\n"
+    "    char *p = strrchr(b, ')');\n"
+    "    if (!p) return -1;\n"
+    "    p++;\n"
+    "    int field = 2;\n"
+    "    while (*p && field < 10) {\n"
+    "        while (*p == ' ') p++;\n"
+    "        field++;\n"
+    "        if (field == 10) break;\n"
+    "        while (*p && *p != ' ') p++;\n"
+    "    }\n"
+    "    long v = 0;\n"
+    "    while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; }\n"
+    "    return v;\n"
+    "}\n"
+    "int main(void) {\n"
+    "    long f0 = read_minflt();\n"
+    "    unsigned long h = 1469598103934665603UL;\n"
+    "    for (int i = 0; i < 200000; i++) {\n"
+    "        size_t sz = (size_t)(16 + (i & 31));\n"
+    "        unsigned char *p = (unsigned char *)malloc(sz);\n"
+    "        if (!p) return 2;\n"
+    "        p[0] = (unsigned char)(i & 255);\n"
+    "        p[sz - 1] = (unsigned char)((i >> 8) & 255);\n"
+    "        h = (h ^ p[0]) * 1099511628211UL;\n"
+    "        h = (h ^ p[sz - 1]) * 1099511628211UL;\n"
+    "        free(p);\n"
+    "    }\n"
+    "    unsigned char *g = (unsigned char *)malloc(32);\n"
+    "    if (!g) return 3;\n"
+    "    for (size_t k = 0; k < 32; k++) g[k] = (unsigned char)(k + 1);\n"
+    "    for (size_t cap = 64; cap <= 16384; cap *= 2) {\n"
+    "        g = (unsigned char *)realloc(g, cap);\n"
+    "        if (!g) return 4;\n"
+    "        g[cap - 1] = (unsigned char)(cap & 255);\n"
+    "        h = (h ^ g[0] ^ g[cap - 1]) * 1099511628211UL;\n"
+    "    }\n"
+    "    free(g);\n"
+    "    long f1 = read_minflt();\n"
+    "    long df = (f0 >= 0 && f1 >= f0) ? (f1 - f0) : -1;\n"
+    "    printf(\"ALLOC_PROBE ok checksum=%016lx minflt=%ld\\n\", h, df);\n"
+    "    return 0;\n"
+    "}\n";
+
+static const char *g_neg_mmap_src =
+    "static long read_minflt(void) {\n"
+    "    int fd = open(\"/proc/self/stat\", O_RDONLY);\n"
+    "    if (fd < 0) return -1;\n"
+    "    char b[1024];\n"
+    "    ssize_t n = read(fd, b, sizeof b - 1);\n"
+    "    close(fd);\n"
+    "    if (n <= 0) return -1;\n"
+    "    b[n] = 0;\n"
+    "    char *p = strrchr(b, ')');\n"
+    "    if (!p) return -1;\n"
+    "    p++;\n"
+    "    int field = 2;\n"
+    "    while (*p && field < 10) {\n"
+    "        while (*p == ' ') p++;\n"
+    "        field++;\n"
+    "        if (field == 10) break;\n"
+    "        while (*p && *p != ' ') p++;\n"
+    "    }\n"
+    "    long v = 0;\n"
+    "    while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; }\n"
+    "    return v;\n"
+    "}\n"
+    "int main(void) {\n"
+    "    long f0 = read_minflt();\n"
+    "    for (int i = 0; i < 5000; i++) {\n"
+    "        unsigned char *p = (unsigned char *)malloc(262144);\n"
+    "        if (!p) return 2;\n"
+    "        p[0] = (unsigned char)(i & 255);\n"
+    "        p[4096] = (unsigned char)((i >> 8) & 255);\n"
+    "        free(p);\n"
+    "    }\n"
+    "    long f1 = read_minflt();\n"
+    "    long df = (f0 >= 0 && f1 >= f0) ? (f1 - f0) : -1;\n"
+    "    printf(\"NEG_MMAP ok minflt=%ld\\n\", df);\n"
+    "    return 0;\n"
+    "}\n";
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        fprintf(stderr, "usage: check-rt-behaviour-diff <cx_bin>\n");
+        return 2;
+    }
+    const char *cx_bin = argv[1];
+    const char *tmp_base = sy_tmpdir();
+    if (!tmp_base || !*tmp_base) {
+        fprintf(stderr, "RT_BEHAVIOUR_DIFF FAIL sy_tmpdir\n");
+        return 1;
+    }
+    char dir[RT_PATH_LIM];
+    if (sy_mkdtemp(tmp_base, "cx-rt-bdiff-", dir, sizeof dir) != 0) {
+        fprintf(stderr, "RT_BEHAVIOUR_DIFF FAIL sy_mkdtemp\n");
+        return 1;
+    }
+
+    char probe_cx[RT_PATH_LIM], neg_cx[RT_PATH_LIM];
+    char def_bin[RT_PATH_LIM], tape_bin[RT_PATH_LIM], neg_bin[RT_PATH_LIM];
+    snprintf(probe_cx, sizeof probe_cx, "%s/alloc_probe.cx", dir);
+    snprintf(neg_cx, sizeof neg_cx, "%s/neg_mmap.cx", dir);
+    snprintf(def_bin, sizeof def_bin, "%s/alloc_def", dir);
+    snprintf(tape_bin, sizeof tape_bin, "%s/alloc_tape", dir);
+    snprintf(neg_bin, sizeof neg_bin, "%s/neg_mmap", dir);
+
+    if (write_text(probe_cx, g_alloc_probe_src) != 0 || write_text(neg_cx, g_neg_mmap_src) != 0) {
+        fprintf(stderr, "RT_BEHAVIOUR_DIFF FAIL write probe sources\n");
+        return 1;
+    }
+
+    char out[RT_OUT_LIM];
+    /* 1. Default backend allocator probe */
+    {
+        char *av_c[] = { (char *)cx_bin, "-b", "lnx/x86_64", probe_cx, "-o", def_bin, 0 };
+        if (run_cap_cmd(av_c, out, sizeof out) != 0) {
+            fprintf(stderr, "RT_BEHAVIOUR_DIFF FAIL compile default: %s\n", out);
+            return 1;
+        }
+        char *av_r[] = { def_bin, 0 };
+        if (run_cap_cmd(av_r, out, sizeof out) != 0) {
+            fprintf(stderr, "RT_BEHAVIOUR_DIFF FAIL run default: %s\n", out);
+            return 1;
+        }
+    }
+    char def_sum[32];
+    long def_flt = parse_minflt(out);
+    if (parse_checksum(out, def_sum, sizeof def_sum) != 0 || def_flt < 0) {
+        fprintf(stderr, "RT_BEHAVIOUR_DIFF FAIL parse default output: %s\n", out);
+        return 1;
+    }
+    if (def_flt > RT_MINFLT_LOW_CAP) {
+        fprintf(stderr, "RT_BEHAVIOUR_DIFF FAIL default_minflt=%ld > cap=%d\n", def_flt, RT_MINFLT_LOW_CAP);
+        return 1;
+    }
+
+    /* 2. Tape backend allocator probe (parity on checksum & rc; report minflt) */
+    {
+        char *av_c[] = { (char *)cx_bin, "--via-tape", "-b", "lnx/x86_64", probe_cx, "-o", tape_bin, 0 };
+        if (run_cap_cmd(av_c, out, sizeof out) != 0) {
+            fprintf(stderr, "RT_BEHAVIOUR_DIFF FAIL compile tape: %s\n", out);
+            return 1;
+        }
+        char *av_r[] = { tape_bin, 0 };
+        if (run_cap_cmd(av_r, out, sizeof out) != 0) {
+            fprintf(stderr, "RT_BEHAVIOUR_DIFF FAIL run tape: %s\n", out);
+            return 1;
+        }
+    }
+    char tape_sum[32];
+    long tape_flt = parse_minflt(out);
+    if (parse_checksum(out, tape_sum, sizeof tape_sum) != 0 || strcmp(def_sum, tape_sum) != 0) {
+        fprintf(stderr, "RT_BEHAVIOUR_DIFF FAIL checksum_mismatch def=%s tape=%s\n", def_sum, tape_sum);
+        return 1;
+    }
+
+    /* 3. Negative control: per-malloc mmap fragment MUST exceed RT_MINFLT_LOW_CAP */
+    {
+        char *av_c[] = { (char *)cx_bin, "-b", "lnx/x86_64", neg_cx, "-o", neg_bin, 0 };
+        if (run_cap_cmd(av_c, out, sizeof out) != 0) {
+            fprintf(stderr, "RT_BEHAVIOUR_DIFF FAIL compile neg_mmap: %s\n", out);
+            return 1;
+        }
+        char *av_r[] = { neg_bin, 0 };
+        if (run_cap_cmd(av_r, out, sizeof out) != 0) {
+            fprintf(stderr, "RT_BEHAVIOUR_DIFF FAIL run neg_mmap: %s\n", out);
+            return 1;
+        }
+    }
+    long neg_flt = parse_minflt(out);
+    if (neg_flt <= RT_MINFLT_LOW_CAP) {
+        fprintf(stderr, "RT_BEHAVIOUR_DIFF_NEG FAIL neg_mmap_minflt=%ld <= cap=%d\n", neg_flt, RT_MINFLT_LOW_CAP);
+        return 1;
+    }
+
+    unlink(probe_cx); unlink(neg_cx); unlink(def_bin); unlink(tape_bin); unlink(neg_bin);
+    rmdir(dir);
+
+    printf("RT_BEHAVIOUR_DIFF PASS probe=alloc checksum=%s def_minflt=%ld tape_minflt=%ld neg_mmap_minflt=%ld cap=%d\n",
+           def_sum, def_flt, tape_flt, neg_flt, RT_MINFLT_LOW_CAP);
+    return 0;
+}
