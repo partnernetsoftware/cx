@@ -38,3 +38,4 @@
 
 - Windows PE structure has been aligned with mainstream linker conventions, but some 360 Security Guard environments may still falsely flag `cx.com` as `HEUR/QVM202`; false-positive appeal is in progress.
 - `src/cx_codegen_x86_64.cx` stubs 1-arg `atexit(fn)` as a no-op on Windows x64 (tracked for v0.5.126 alongside UCRT `_register_onexit_function`).
+- **Windows in-process `cx -run` `exit()` / `_exit()`**: On Windows, calling `exit()` or `_exit()` inside a program run via in-process `cx -run` can return abnormally into the runner instead of terminating cleanly; fixed in `v0.5.135`.

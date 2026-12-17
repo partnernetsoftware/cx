@@ -50,3 +50,7 @@
 - Guard-page `heap-oob` detection and static borrow/alias analysis remain planned for subsequent releases.
 - The default x86_64 backend can return the wrong value for `__builtin_expect_with_probability`: `(long)__builtin_expect_with_probability(x == 7, 1, 0.9)` can yield `0` when `x` is `7`. Fixed in v0.5.130.
 - On macOS x86_64, the default backend's launch-vector accessor returns null for environment and `apple[]` entries after `argv`. This can prevent the bundled filesystem module from finding the executable path; ordinary `getenv` uses a separate environment pointer.
+
+## Known Issues
+
+- **Windows in-process `cx -run` `exit()` / `_exit()`**: On Windows, calling `exit()` or `_exit()` inside a program run via in-process `cx -run` can return abnormally into the runner instead of terminating cleanly; fixed in `v0.5.135`.

@@ -40,3 +40,4 @@
 - Tape `hash` benchmark on AMD EPYC: all 4 post-fix CI runs on `6f987844` landed on `Intel(R) Xeon(R) 6975P-C` (`hash=1.413-1.418`) and none landed on AMD EPYC. Before the fix (`910f67dc`), `hash` measured `1.816` on EPYC 7763 and `1.768` on EPYC 9V74. Whether post-fix `hash` stays `<= 1.58` on AMD EPYC is unverified; tracked for v0.5.127 (per-CPU telemetry and optimization toward the `1.15` tracking goal).
 - v0.5.125 passed on a 360 Security Guard host with no alerts; other 360 environments have not been re-tested.
 - `src/cx_codegen_x86_64.cx` stubs 1-arg `atexit(fn)` as a no-op on Windows x64 (tracked alongside UCRT `_register_onexit_function`).
+- **Windows in-process `cx -run` `exit()` / `_exit()`**: On Windows, calling `exit()` or `_exit()` inside a program run via in-process `cx -run` can return abnormally into the runner instead of terminating cleanly; fixed in `v0.5.135`.
