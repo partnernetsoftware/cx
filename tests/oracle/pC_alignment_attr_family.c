@@ -41,7 +41,10 @@ int main(void) {
         l_attr != 4 || l_weak != 6 || s_alignas != 8 || s.x != 2 ||
         pad0 + pad1 + l_buf[0] + l_alignas[0] != 9) return 13;
     if (alignof(char) != 1 || alignof(double) != 8 || _Alignof(long long) != 8 ||
-        alignof(struct S) != 16 || sizeof(struct S) != 32 ||
-        __alignas_is_defined != 1 || __alignof_is_defined != 1) return 14;
+        alignof(struct S) != 16 || sizeof(struct S) != 32) return 14;
+    /* C23 makes alignas and alignof keywords and removes the C11 marker macros. */
+#if __STDC_VERSION__ <= 201710L
+    if (__alignas_is_defined != 1 || __alignof_is_defined != 1) return 15;
+#endif
     return 0;
 }
