@@ -186,3 +186,13 @@ records those five compiler refusals without adding fake public exports.
   - `contract` and `err_model` stay target-neutral;
   - shims stay portable cx (they are already the core of a mini libc).
 - Not scheduled. Roadmap backlog after P5 T4 and P9 S3.
+
+## 9. Forwarding taxonomy and ABI hygiene (freeze-spec 3.2j, v0.5.136)
+
+1. **Three-class split of libc symbols (target policy):**
+   - **Stateful** (heap, stdio/FILE, locale, env, errno, signals, threads, descriptors): target policy is to forward to the system library on macOS (`libSystem`) and Windows (`ucrt`/`kernel32`); rows currently marked `-` in `facts/libc-bridge.tsv` are not yet migrated.
+   - **Text/formatting** (`printf`/`snprintf`/`sscanf`/`strtod`/etc.): implemented in cx's own portable C so formatting and parsing semantics stay identical across all six targets.
+   - **Pure functions** (string/memory/math/character helpers): governed by differential/reference tests; may be forwarded or implemented in portable C as long as reference parity holds.
+2. **Single owner per state domain:** Within one process, each state domain must have exactly one owner. Mixing owners across the bridge is forbidden (for example, allocating with cx's `malloc` and freeing with the system `free`, or vice versa).
+3. **ABI-clean forwarding rows only:** Only rows with target-clean signatures may be forwarded directly. Signatures containing `long`, `wchar_t`, or by-value layout-dependent structs must not be forwarded directly (they go through an explicit shim or portable implementation).
+4. **Linux static default:** Linux output remains static by default; dynamic libc on Linux is a planned output mode (tracked for `v0.5.143` per freeze-spec 3.2j, subject to PRD S3 gating/review rather than a guaranteed delivery commitment).
