@@ -358,11 +358,124 @@ static int pragma_m8_m9_warnings(const char *cx_bin) {
     return bad;
 }
 
+/* Concurrent cx invocations share one interface (CXIF) cache under $TMPDIR.  Contract: the cache
+   is one 0700 per-user directory ua-cxif-<user> holding only complete <sha16>.h entries; a torn,
+   read-only entry left by a dead writer is a miss that is replaced; N cold concurrent compiles of
+   the same modules all succeed and leave no temp files behind. */
+#define CXIF_N 8
+static int cxif_spawn(const char *cx, const char *dir, const char *scratch, int i) {
+    pid_t ch = fork();
+    if (ch == 0) {
+        char log[32], out[32], src[32];
+        snprintf(log, sizeof log, "log%d", i);
+        snprintf(out, sizeof out, "probe%d", i);
+        snprintf(src, sizeof src, "m%d.cx", i);
+        if (chdir(dir) || setenv("TMPDIR", scratch, 1) || !freopen(log, "w", stderr)) _exit(125);
+        char *av[] = {(char *)cx, "-o", out, src, "big.cx", 0};
+        execvp(av[0], av);
+        _exit(127);
+    }
+    return (int)ch;
+}
+
+/* compile m0..m(n-1) at once; returns how many compiled and ran with exit 0 */
+static int cxif_round(const char *cx, const char *dir, const char *scratch, int n) {
+    int pids[CXIF_N], ok = 0;
+    for (int i = 0; i < n; i++) pids[i] = cxif_spawn(cx, dir, scratch, i);
+    for (int i = 0; i < n; i++) {
+        int st = 0;
+        if (pids[i] > 0 && waitpid(pids[i], &st, 0) == pids[i] && WIFEXITED(st) && !WEXITSTATUS(st)) {
+            char *runv[2];
+            char exe[32];
+            snprintf(exe, sizeof exe, "./probe%d", i);
+            runv[0] = exe; runv[1] = 0;
+            if (!compile_rc(cx, 0, 0, dir, runv)) ok++;
+        }
+    }
+    return ok;
+}
+
+/* check the layout; TORN != 0 then cuts every entry to half its size and makes it read-only.
+   Returns the entry count, or -1 when the layout breaks the contract. */
+static int cxif_entries(const char *scratch, char *cache, size_t cap, int torn) {
+    DIR *d = opendir(scratch);
+    struct dirent *e;
+    struct stat st;
+    int dirs = 0, count = 0, bad = 0;
+    if (!d) return -1;
+    while ((e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        if (strncmp(e->d_name, "ua-cxif-", 8) || snprintf(cache, cap, "%s/%s", scratch, e->d_name) >= (int)cap ||
+            lstat(cache, &st) || !S_ISDIR(st.st_mode) || (st.st_mode & 077)) bad = 1;
+        dirs++;
+    }
+    closedir(d);
+    if (bad || dirs != 1 || !(d = opendir(cache))) return -1;
+    while (!bad && (e = readdir(d))) {
+        char path[1200];
+        size_t n = strlen(e->d_name), len = 0;
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        if (n != 18 || strcmp(e->d_name + 16, ".h") || strspn(e->d_name, "0123456789abcdef") != 16 ||
+            snprintf(path, sizeof path, "%s/%s", cache, e->d_name) >= (int)sizeof path) { bad = 1; break; }
+        char *text = cx_read(path, &len);
+        if (!text || len < 16 || strncmp(text, "/* CXIF v0", 10) || strcmp(text + len - 7, "#endif\n")) bad = 1;
+        if (!bad && torn) {
+            FILE *f = fopen(path, "wb");
+            if (!f || fwrite(text, 1, len / 2, f) != len / 2) bad = 1;
+            if (f && fclose(f)) bad = 1;
+            if (chmod(path, 0444)) bad = 1;
+        }
+        free(text);
+        count++;
+    }
+    closedir(d);
+    return bad || !count ? -1 : count;
+}
+
+static int cxif_cache_race(const char *cx) {
+    const char *tmp = getenv("TMPDIR");
+    char dir[1024], scratch[1100], cache[1300], path[1100];
+    int n = snprintf(dir, sizeof dir, "%s/cx-cxif-race.XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    int cold = 0, torn = 0, layout = 0, entries = -1;
+    if (n < 0 || n >= (int)sizeof dir || !mkdtemp(dir)) return 1;
+    snprintf(scratch, sizeof scratch, "%s/tmp", dir);
+    snprintf(path, sizeof path, "%s/big.cx", dir);
+    FILE *f = fopen(path, "w");
+    if (!f || mkdir(scratch, 0700)) goto done;
+    fputs("#pragma cx module big\n", f);
+    for (int i = 0; i < 200; i++)
+        fprintf(f, "int big_f%d(long first_rather_long_parameter_name, long second_rather_long_parameter_name, "
+                   "long third_rather_long_parameter_name, int x) { return x + %d; }\n", i, i);
+    if (fclose(f)) goto done;
+    for (int i = 0; i < CXIF_N; i++) {
+        char text[160];
+        snprintf(path, sizeof path, "%s/m%d.cx", dir, i);
+        snprintf(text, sizeof text, "#pragma cx use big\nint main(void) { return big_f%d(0, 0, 0, -%d); }\n", 199 - i, 199 - i);
+        if (!static_source(path, text)) goto done;
+    }
+    /* cold: every round starts with an empty cache, all writers race for the same entries */
+    for (int r = 0; r < 3; r++) {
+        if (cx_rmtree(scratch) || mkdir(scratch, 0700)) goto done;
+        if (cxif_round(cx, dir, scratch, CXIF_N) == CXIF_N) cold++;
+        if (cxif_entries(scratch, cache, sizeof cache, 0) > 0) layout++;
+    }
+    /* torn: a dead writer left half of every entry, read-only */
+    entries = cxif_entries(scratch, cache, sizeof cache, 1);
+    if (entries > 0 && cxif_round(cx, dir, scratch, CXIF_N) == CXIF_N &&
+        cxif_entries(scratch, cache, sizeof cache, 0) == entries) torn = 1;
+done:
+    cx_rmtree(dir);
+    int pass = cold == 3 && layout == 3 && torn;
+    printf("CX_IF_CACHE %s cold=%d/3 layout=%d/3 torn=%d/1 writers=%d\n", pass ? "PASS" : "FAIL", cold, layout, torn, CXIF_N);
+    return !pass;
+}
+
 int main(int argc, char **argv) {
-    if (argc < 2) { fprintf(stderr, "usage: check-cx-modules <cx_bin> [--tape-static-units|--default-static-units]\n"); return 2; }
+    if (argc < 2) { fprintf(stderr, "usage: check-cx-modules <cx_bin> [--tape-static-units|--default-static-units|--cxif-cache]\n"); return 2; }
     const char *cx_bin = argv[1];
     if (argc == 3 && !strcmp(argv[2], "--tape-static-units")) return static_units(cx_bin, 1, 0);
     if (argc == 3 && !strcmp(argv[2], "--default-static-units")) return static_units(cx_bin, 0, 0);
+    if (argc == 3 && !strcmp(argv[2], "--cxif-cache")) return cxif_cache_race(cx_bin);
     const char *cases[3];
     cases[0] = "tests/modules/neg_cxm2_bad_cxroot/main.cx";
     cases[1] = "tests/modules/neg_cxm3_bad_dock/main.cx";
@@ -397,7 +510,7 @@ int main(int argc, char **argv) {
     }
 
     if (!static_family(cx_bin) || static_units(cx_bin, 0, 0) || static_units(cx_bin, 1, 0) ||
-        arm64_function_capacity(cx_bin) || pragma_m8_m9_warnings(cx_bin)) return 1;
+        arm64_function_capacity(cx_bin) || pragma_m8_m9_warnings(cx_bin) || cxif_cache_race(cx_bin)) return 1;
     const char *targets[] = {"lnx/x86_64", "lnx/arm64", "osx/x86_64", "osx/arm64", "win/x86_64", "win/arm64"};
     for (int i = 0; i < 6; i++)
         for (int tape = 0; tape < 2; tape++)

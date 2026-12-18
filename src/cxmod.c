@@ -14,7 +14,9 @@
    object, a prototype the module does not define, a module macro inside an exported item, an export under #if and a
    reserved name prefix are refused by name.  Collisions (one function exported by two modules, a unit defining a
    name a module exports, one type name from two modules a unit can see) are refused before compilation.
-   Each CXIF is written once, content-addressed, to $TMPDIR/ua-cxif-<sha16>.h; its bytes depend on the module
+   Each CXIF is written once, content-addressed, to $TMPDIR/ua-cxif-<user>/<sha16>.h (a 0700 directory the invoking
+   user owns; a temp file renamed into place, so concurrent invocations never see a partial file, and an entry whose
+   bytes differ is a miss that is replaced); its bytes depend on the module
    bytes, this generator, and a matching cxpack.tsv row when one exists.  .c units are never scanned and their include list is exactly the -include list.
    The driver supplies cxm_rd (length, -1 ENOENT only, -2 too large, -3 other read/open/close error), cxm_wr (write a file) and cxm_say
    (bytes to fd 1 or 2).  Inspection: -cx-interface M.cx prints the CXIF, -cx-plan prints the units as TSV:
@@ -23,6 +25,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <sys/stat.h>
 #if !defined(_WIN32)
 #include <unistd.h>
@@ -2257,10 +2260,48 @@ int cxm_bodyname(char *out, int p) {
     return 0;
 }
 static int cxm_memory_plan;
+static int cxm_cache_owned;
+static int cxm_cache_seq;
 
-/* write cxm_out to $TMPDIR/ua-cxif-<user>-<sha16>.h unless that file already holds these bytes */
+/* decimal V at D (NUL-terminated); returns the digit count */
+static int cxm_ud(char *d, unsigned long v) {
+    char r[24]; int n = 0; int k = 0;
+    do { r[n] = (char)('0' + v % 10); v = v / 10; n = n + 1; } while (v > 0);
+    while (n > 0) { n = n - 1; d[k] = r[n]; k = k + 1; }
+    d[k] = 0;
+    return k;
+}
+
+/* 1 when cxm_out equals the bytes of PATH (a short or torn file is a miss) */
+static int cxm_same(char *path) {
+    int n = cxm_rd(path, cxm_cmp, CXM_IFMAX);
+    int k = 0;
+    if (n != cxm_nout) return 0;
+    while (k < n && cxm_cmp[k] == cxm_out[k]) k = k + 1;
+    return k == n;
+}
+/* make the per-user cache directory DIR (0700) and, once per process, prove the invoking user owns it:
+   a probe file created inside must have the directory's owner (another user's directory is refused) */
+static int cxm_cache_dir(char *dir, char *probe) {
+    struct stat ds; struct stat ps; int k;
+    if (mkdir(dir, 0700) != 0 && CXM_STAT_ERRNO != EEXIST) return 1;
+    if (stat(dir, &ds) != 0 || !S_ISDIR(ds.st_mode)) return 1;
+    if (cxm_cache_owned) return 0;
+    k = cxm_cpy(probe, dir, CXM_PATHW - 40);
+    k = k + cxm_cpy(probe + k, "/.owner-", 9);
+    k = k + cxm_ud(probe + k, (unsigned long)getpid());
+    probe[k] = 0;
+    if (cxm_wr(probe, "", 0)) return 1;
+    k = stat(probe, &ps) != 0 || ps.st_uid != ds.st_uid;
+    unlink(probe);
+    if (k) return 1;
+    cxm_cache_owned = 1;
+    return 0;
+}
+/* write cxm_out to $TMPDIR/ua-cxif-<user>/<sha16>.h unless that file already holds these bytes;
+   the bytes go to a per-process temp file first and are renamed into place */
 int cxm_put(char *path) {
-    char hex[65]; char *td; char *usr; int p; int k; int n; char ch;
+    char hex[65]; char tmp[CXM_PATHW]; char *td; char *usr; int p; int k; int d; char ch;
     cxm_outsha(hex);
     td = getenv("TMPDIR"); if (td == 0 || td[0] == 0) td = getenv("TEMP");   /* TEMP: Windows, as the forwarding unit */
     if (td == 0 || td[0] == 0) td = "/tmp";
@@ -2279,15 +2320,37 @@ int cxm_put(char *path) {
         }
         k = k + 1;
     }
-    path[p] = '-'; p = p + 1;
+    path[p] = 0; d = p;
+    path[p] = '/'; p = p + 1;
     k = 0; while (k < 16) { path[p] = hex[k]; p = p + 1; k = k + 1; }
     path[p] = '.'; path[p + 1] = 'h'; path[p + 2] = 0;
-    if (!cxm_memory_plan) {
-        n = cxm_rd(path, cxm_cmp, CXM_IFMAX);
-        if (n == cxm_nout) { k = 0; while (k < n && cxm_cmp[k] == cxm_out[k]) k = k + 1; if (k == n) return 0; }
+    if (cxm_memory_plan) {   /* the host captures the bytes; nothing reaches the file system */
+        if (cxm_wr(path, cxm_out, cxm_nout)) { cxm_start(0 - 1, 0); cxm_m("cannot write the interface "); cxm_m(path); return cxm_fail(); }
+        return 0;
     }
-    if (cxm_wr(path, cxm_out, cxm_nout)) { cxm_start(0 - 1, 0); cxm_m("cannot write the interface "); cxm_m(path); return cxm_fail(); }
-    return 0;
+    path[d] = 0;
+    k = cxm_cache_dir(path, tmp);
+    if (k) { cxm_start(0 - 1, 0); cxm_m("cannot use the interface cache directory "); cxm_m(path); cxm_m(" (it must be a directory the invoking user owns)"); return cxm_fail(); }
+    path[d] = '/';
+    if (cxm_same(path)) return 0;
+    k = cxm_cpy(tmp, path, CXM_PATHW - 40);
+    tmp[k] = '.'; k = k + 1;
+    k = k + cxm_ud(tmp + k, (unsigned long)getpid());
+    tmp[k] = '.'; k = k + 1;
+    cxm_cache_seq = cxm_cache_seq + 1;
+    k = k + cxm_ud(tmp + k, (unsigned long)cxm_cache_seq);
+    k = k + cxm_cpy(tmp + k, ".tmp", 5);
+    tmp[k] = 0;
+    if (cxm_wr(tmp, cxm_out, cxm_nout)) { unlink(tmp); cxm_start(0 - 1, 0); cxm_m("cannot write the interface "); cxm_m(tmp); return cxm_fail(); }
+    /* rename replaces the entry atomically; a host whose rename keeps an existing target (Windows) succeeds
+       when that target already holds these bytes, else the stale entry is removed and the rename retried */
+    if (rename(tmp, path) == 0) return 0;
+    if (cxm_same(path)) { unlink(tmp); return 0; }
+    unlink(path);
+    if (rename(tmp, path) == 0 || cxm_same(path)) { unlink(tmp); return 0; }
+    unlink(tmp);
+    cxm_start(0 - 1, 0); cxm_m("cannot write the interface "); cxm_m(path);
+    return cxm_fail();
 }
 /* write a body-symbol-renamed copy of module v: "#define SYM ALIAS" then the original
    source, to a fresh temp file; returns the path in OUT (0 on failure).  The rename is a
