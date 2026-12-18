@@ -3,7 +3,7 @@
 | Milestone | Scope | Target version | Status | Owner |
 |---|---|---|---|---|
 | M0 | This plan; Linux switch from the runtime trampoline to a lowerer-emitted entry stub | v0.5.138 | landed on `lane/claude/check-native-entry-138`; x86_64 green locally, lnx/arm64 and Lane-Ir/Lane-APE CI pending; size baseline needs cc approval | cc (direction), claude |
-| M1 | `osx/x86_64` and `osx/arm64`: checked allocator, `sigaction`, entry stub | v0.5.138 if ready in time, else v0.5.139 | planned | team |
+| M1 | `osx/x86_64` and `osx/arm64`: checked allocator, `sigaction`, entry stub | v0.5.138 if ready in time, else v0.5.139 | landed on `lane/claude/check-darwin-138` (not pushed); Linux host evidence only, both macOS native cells and Lane-Ir/Lane-APE pending | cc (direction), claude |
 | M2 | `win/x86_64` and `win/arm64`: checked allocator, vectored handler, entry stub, `.pdata` order check, CRT import capacity 32 | v0.5.139 | planned | team |
 | Side | Windows Tape allocator routes to the Linux mmap arena (agy0 report) | v0.5.138 | open, agy0's own lane (not this plan) | agy0 |
 
@@ -18,45 +18,65 @@ so that it can later mark thread entries and `atexit` handlers, not the `__cxh_s
 Windows non-`--check` allocator fix is agy0's own v0.5.138 lane and stays out of this plan; M2 moves to
 v0.5.139 and gains the two items in section 9; M0 and M1 target v0.5.138 if ready in time, else v0.5.139.
 
-Section 1 cites line numbers of the M0 lane head. Sections 2 to 6 still cite 5ce8dc2 line numbers for the
-unchanged Darwin and Windows code; they are refreshed when M1 and M2 start.
+Section 1 cites line numbers of the M1 lane head (`lane/claude/check-darwin-138`). Sections 2 to 6 still cite
+5ce8dc2 line numbers for the unchanged Windows code; they are refreshed when M2 starts.
 
 ## 1. Current state
 
-- `--check` is accepted only for `lnx/x86_64` and `lnx/arm64`; every other target and `cx build --check`
-  exit 2 (`src/cx_main.cx:6367-6375`).
-- The checked allocator is a C source string fed back through the Tape frontend
-  (`cx_checked_alloc_src`, `src/cx_tape_front.cx:5067-5211`). It uses only Linux-call rows: `__mmap`,
-  `__mprotect`, `__munmap`, `__rt_sigaction` (`:4582-4585`), plus `write`, `kill`, `getpid`, `_exit`.
-  `fe_emit_posix` feeds it unchanged on both arches (`:5237`); there is no string patching.
-- Fault entry (M0): `__cxh_init` registers `__cx_centry(__cxh_sig)` with `rt_sigaction` for SIGSEGV (11) and
-  SIGBUS (7) with `0x44000004` = `SA_SIGINFO|SA_RESTORER|SA_NODEFER` and restorer `__tape_linux_sigret`
-  on both arches (`:5139-5142`). No page is mapped executable at run time.
+- `--check` is accepted for `lnx/x86_64`, `lnx/arm64`, `osx/x86_64` and `osx/arm64`; `win/*` and
+  `cx build --check` exit 2 (`src/cx_main.cx:6378-6388`). On a host that is not the osx target, `run --check
+  -b osx/*` lowers the Mach-O image (frontend, entry stubs, Mach-O writer) and then refuses with
+  `cx: --check image for target=osx/<arch> built; running it needs an osx/<arch> host` (rc 2,
+  `src/cx_main.cx:6619-6638`); a frontend or lowerer failure there is `CXM-tape-unsupported` (rc 1).
+  `--check` never takes the Darwin JIT block path (`:6457`).
+- The checked allocator is one shared core (`cx_checked_alloc_src`, `src/cx_tape_front.cx:5074`) plus a
+  per-OS primitive fragment from a two-row table indexed by OS (`cx_checked_prim_src`, `:5236`), joined by
+  `cx_checked_alloc_text` (`:5263`); no `#if`, no string patching. The primitives are
+  `__cxh_install`, `__cxh_reraise`, `__cxh_fault_addr`, `__cxh_sys_owns`, `__cxh_sys_free` and
+  `__cxh_sys_realloc`. The core maps with `MAP_PRIVATE | MAP_ANON` from `facts/posix_abi.tsv`; the signal
+  numbers, `sa_flags` and `si_addr` offsets are per-OS literals inside the fragment (section 4).
+- Fault entry, Linux (M0): `rt_sigaction` for SIGSEGV and SIGBUS (7) with `0x44000004` =
+  `SA_SIGINFO|SA_RESTORER|SA_NODEFER` and restorer `__tape_linux_sigret`. No page is mapped executable at
+  run time.
+- Fault entry, Darwin (M1): libSystem `sigaction` through the alias row `__sigaction` for SIGSEGV (11) and
+  SIGBUS (10), record `{handler, mask u32, flags i32}` with flags `0x50` = `SA_SIGINFO|SA_NODEFER`;
+  libSystem installs its own `_sigtramp`, so there is no restorer; `si_addr` at `info + 24`; non-heap faults
+  reset to `SIG_DFL` and `kill(getpid(), sig)`.
 - `__cx_centry(fn)` (`fe_centry`, `:1454`) lowers to `.lea r0 __cxe.<label>` for a defined Tape function
   with at most four integer or pointer parameters; user source spelling it gets
   `CXM-reserved-name: __cx_centry is internal to the compiler runtime`. The general `__cx_` prefix is not
   reserved in user code (a user function `__cx_foo` compiles and runs under both backends); only the
   builtin's own name is refused.
 - Lowerer stubs: `x64_centry_stubs` (`src/cx_lower_x64.cx:886`) and `a64_centry_stubs`
-  (`src/cx_lower_a64.cx:84`) emit one stub per distinct `__cxe.` reference after the body, found by
-  `tape_lower_centry_target` (`src/cx_tape_codec.cx:1320`); `__tape_linux_sigret` is emitted on reference
-  (`src/cx_lower_x64.cx:1806-1813`, `src/cx_lower_a64.cx:155-161`). ELF and CXTB images get stubs; PE and
-  Mach-O images do not yet, so a `__cxe.` reference there is an unresolved-symbol refusal.
-- The handler `__cxh_sig` (`src/cx_tape_front.cx:5116`) still never returns on Linux (`_exit(120)` or
-  re-raise); `si_addr` is read at `info + 16`.
-- Darwin: `fe_posix_builtin` sends any name in `fe_darwin_calls` (`:4658-4690`) straight to `.d.<name>`
-  (`:4872`), including `malloc calloc realloc free strdup`, and `fe_emit_posix` drops `FPX_ALLOC` on Darwin
-  (`:5220`). The allowlist has `mmap/mprotect/munmap` and their `__` aliases (`:4687`) but no `sigaction`
-  and no `malloc_zone_from_ptr`.
-- Windows: the `win_rt` runtime is built with `memset(0)` and has no `heap_check` (`src/cx_main.cx:6621-6627`).
-  Any Windows Tape program that calls `malloc` or `getenv` was rejected on 5ce8dc2 (both `win/x86_64` and
-  `win/arm64`: `cx: CXM-unimplemented-builtin: __mmap`) because `fe_emit_posix` has no Windows arm and the
-  non-check branch emits the Linux mmap arena (`src/cx_tape_front.cx:5238-5248`); the fix is agy0's lane.
-- Gate: `tools/check-tape-heap-safety.cx` (`facts/prepush-gates.tsv:139`, Linux CI only) asserts rc 2 for
-  `run --check -b win/x86_64`, `-b osx/arm64` and `build --check` (`refuse=3/3`), and since M0 prints
-  `TAPE_HEAP_NATIVE_ENTRY PASS` for the native-entry assertion (section 8).
+  (`src/cx_lower_a64.cx:86`) emit one stub per distinct `__cxe.` reference after the body, found by
+  `tape_lower_centry_target` (`src/cx_tape_codec.cx:1320`). ELF, CXTB and (since M1) Mach-O images get
+  stubs (`src/cx_lower_x64.cx:1753`, `src/cx_lower_a64.cx:548`); PE images do not yet. The Darwin arm64
+  stub reloads `x28` with `adrp x28, GOT page` before the call (`src/cx_lower_a64.cx:109`, fix kind 8),
+  patched in `darwin_slots` (`src/cx_main.cx:5691`) by `cx_tape_macho_got_adrp` (`src/cx_macho.cx:537`),
+  which uses the writer's own layout; a JIT block image refuses a kind-8 fix (`src/cx_main.cx:5961`).
+- The handler `__cxh_sig` (`src/cx_tape_front.cx:5129`) never returns on Linux or Darwin (`_exit(120)` or
+  re-raise).
+- Darwin routing (M1): under `--check`, `fe_darwin_find_rt` (`src/cx_tape_front.cx:4695`) drops the
+  `malloc calloc realloc free strdup` rows and `fe_emit_posix` keeps `FPX_ALLOC` (`:5285`), so the checked
+  allocator owns the heap. New allowlist rows (`:4688-4689`): `__sigaction`, `__free`, `__realloc`
+  (`FD_ALIAS`) and `malloc_zone_from_ptr`. `free`/`realloc` of a pointer the checked allocator does not
+  know goes to libSystem when `malloc_zone_from_ptr` owns it (`getcwd(NULL, 0)`, `realpath(p, NULL)`),
+  otherwise `heap-unknown-free` as before. Plain `sigaction` stays refused for user code. Without
+  `--check` nothing changed: non-check `--via-tape` images are byte-identical to the M0 head.
+- Windows: the `win_rt` runtime is built with `memset(0)` and has no `heap_check` (`src/cx_main.cx:6621-6627`
+  at 5ce8dc2). Any Windows Tape program that calls `malloc` or `getenv` was rejected on 5ce8dc2 (both
+  `win/x86_64` and `win/arm64`: `cx: CXM-unimplemented-builtin: __mmap`) because `fe_emit_posix` has no
+  Windows arm and the non-check branch emits the Linux mmap arena; the fix is agy0's lane.
+- Gate: `tools/check-tape-heap-safety.cx` (`facts/prepush-gates.tsv:139` on Linux CI; since M1 also
+  `ci-behav-gate.cx unix-checks` on `macos-arm64` and `macos-x86_64`, `tools/ci-behav-gate.cx:443-449`)
+  is host-aware. Sections 1 to 3 (red, overflow, null deref, valid) run on every host; 3c (native entry,
+  `/proc/self/maps`) is Linux-only and prints `TAPE_HEAP_NATIVE_ENTRY SKIP host=osx/... reason=no-proc-self-maps`
+  on macOS; 3d `TAPE_HEAP_SYSTEM_FORWARD` checks the libSystem forward; section 4 asserts each refusal with
+  its diagnostic (`refuse=3/3`: `win/x86_64`, `build --check`, the osx target that is not the host) and
+  prints `TAPE_HEAP_OSX_CROSS PASS ... built_refused=N/N`; the block-cache half of section 5 prints
+  `TAPE_HEAP_BLOCK_CACHE SKIP` on `osx/x86_64`, which has no block path.
 - W^X: `tools/check-wx-segments.cx` checks static image segments for six targets x two backends; the run-time
-  side is covered by the native-entry assertion of the heap gate.
+  side is covered by the native-entry assertion of the heap gate on Linux hosts.
 
 ## 2. Is there already a C-ABI entry for address-taken Tape functions? No.
 
@@ -130,7 +150,7 @@ Notes:
 
 | | Linux | Darwin | Windows |
 |---|---|---|---|
-| Registration | `rt_sigaction` syscall row (exists) | libSystem `sigaction` (new allowlist row) | kernel32 `AddVectoredExceptionHandler(1, stub)` (new import row) |
+| Registration | `rt_sigaction` syscall row (exists) | libSystem `sigaction` via the alias row `__sigaction` (M1) | kernel32 `AddVectoredExceptionHandler(1, stub)` (new import row) |
 | Record | kernel `struct sigaction`, 32 bytes: handler, flags, restorer, mask | user `struct sigaction`, 16 bytes: handler (8), `sa_mask` (u32), `sa_flags` (i32) | none |
 | Flags | `SA_SIGINFO|SA_RESTORER|SA_NODEFER` on both arches (M0) | `SA_SIGINFO` = 0x40, `SA_NODEFER` = 0x10 | first handler (`1`) |
 | Signals / codes | SIGSEGV 11, SIGBUS 7 | SIGSEGV 11, SIGBUS 10 | `ExceptionCode == 0xC0000005` only |
@@ -147,11 +167,15 @@ Notes:
   is exercised there. Filtering on 0xC0000005 leaves stack overflow (0xC00000FD, G1e in
   `plans/win-pe-unwind.md`) and breakpoints untouched; the entry already sets `SetThreadStackGuarantee`
   (`src/cx_lower_x64.cx:2089`), which gives the handler stack after a guard hit.
-- Constants come from `facts/posix_abi.tsv` (`SIGSEGV` row `:102`, `MAP_PRIVATE`/`MAP_ANON` `:126-127`
-  already differ per OS). New rows: `SIGBUS` (7, 7, 10, 10, -), `SA_SIGINFO` (4, 4, 0x40, 0x40, -),
-  `SA_NODEFER` (0x40000000, 0x40000000, 0x10, 0x10, -). The checked source uses names, resolved per
-  target by `cx_tape_abi_const` / `cx_tape_darwin_const` / `cx_tape_win_const` (`src/cx_main.cx:78-106`);
-  the literals `34`, `11`, `7` in the current string go with M1 (M0 keeps them: Linux-only source).
+- Constants (M1 state): the shared core uses `MAP_PRIVATE | MAP_ANON` from `facts/posix_abi.tsv` (they differ
+  per OS), resolved per target by `cx_tape_abi_const` / `cx_tape_darwin_const`; `SIGSEGV` resolves the same
+  way. The planned rows `SIGBUS`, `SA_SIGINFO` and `SA_NODEFER` were not added: `facts/posix_abi.tsv` is the
+  source of `tools/check-posix-abi-oracle.cx`, which compiles every row with both backends, and the frozen
+  default backends (`src/cx_codegen_x86_64.cx`, `src/cx_codegen_arm64.cx`) have no `SIGBUS` or `SA_*` names
+  (tried: `cx: x86_64 unresolved symbol: SIGBUS`). The per-OS values therefore live as literals in the per-OS
+  primitive fragment, which is itself the OS-indexed table: Linux SIGBUS 7, flags `0x44000004`, `si_addr`
+  at +16; Darwin SIGBUS 10, flags `0x50`, `si_addr` at +24. Open for cc: a separate runtime-only fact table,
+  or rows with a "Tape only" category that the oracle skips for the default backend.
 
 ## 5. Allocator routing under `--check`
 
@@ -216,9 +240,9 @@ shared core. It is split into:
 |---|---|---|
 | C-ABI entry stub | standard part (platform calling convention, reverse direction) | 3.2i: "call-in is the reverse direction of the calling convention plus registration"; no new channel |
 | `__cx_centry` builtin | new internal mechanism, F4i | not base surface; approved (ruling Q1), landed in M0 |
-| `sigaction`, `malloc_zone_from_ptr`, `__free`, `__realloc` rows in `fe_darwin_calls` | existing channel (libSystem binding list; becomes T2 rows when 3.2i T2 lands) | uses existing `FD_ALIAS` |
+| `__sigaction`, `malloc_zone_from_ptr`, `__free`, `__realloc` rows in `fe_darwin_calls` | existing channel (libSystem binding list; becomes T2 rows when 3.2i T2 lands) | uses existing `FD_ALIAS`; landed in M1. `__sigaction` instead of `sigaction` keeps user `sigaction` refused (section 3.1) |
 | kernel32 `VirtualAlloc`, `VirtualProtect`, `VirtualFree`, `AddVectoredExceptionHandler` | existing channel (PE import table) | layout work is F1i internal |
-| `SIGBUS`, `SA_SIGINFO`, `SA_NODEFER` rows, `alloc_granularity` column | fact rows (knowledge) | existing tables |
+| `SIGBUS`, `SA_SIGINFO`, `SA_NODEFER` values, `alloc_granularity` column | fact rows (knowledge) | M1: per-OS literals in the primitive fragment, not `posix_abi.tsv` rows (section 4) |
 | Linux `rt_sigreturn` helper `__tape_linux_sigret` | compiler runtime, internal | same pattern as `__tape_linux_call`; landed in M0 |
 | Run-time trampoline | removed in M0 | it was machine code generated at run time inside Tape output, which 3.2i T4 lists as "Tape: refused" |
 
@@ -279,6 +303,26 @@ M1, v0.5.138 if ready in time, else v0.5.139 (Darwin, both archs): allowlist row
 `realpath(p,NULL)` + `free` run clean under `--check` (negative control for the forward path: a stack
 pointer passed to `free` still reports).
 
+M1 status: all items implemented on `lane/claude/check-darwin-138`; only Linux-host evidence exists. Red on the
+M0 head 990730e: `TAPE_HEAP_SAFETY FAIL target-or-build-refuse ... osx/arm64=2[cx: --check is unsupported
+for target=osx/arm64 (supported: lnx/x86_64, lnx/arm64)]`. Green on a Linux x86_64 host (g2 == g3):
+
+```
+TAPE_HEAP_NATIVE_ENTRY PASS no_exec_page=PASS handler_in_text=PASS restorer_not_handler=PASS control=1/1
+TAPE_HEAP_SYSTEM_FORWARD PASS host=lnx/x86_64 getcwd_free=PASS realpath_free=PASS realloc=PASS
+TAPE_HEAP_OSX_CROSS PASS host=lnx/x86_64 built_refused=2/2
+TAPE_HEAP_SAFETY PASS red=7/7 oob=9/9 null_sigsegv=PASS valid=6/6 valid_guard=PASS refuse=3/3 cache_iso=PASS
+```
+
+Cross-built `--check` Mach-O images (both archs, inspected with llvm-objdump on Linux): the stub is in
+`__TEXT,__text` (r-x; `__DATA` rw-, no writable and executable segment), its GOT slot is rebased to the stub,
+binds include `_sigaction`, `_malloc_zone_from_ptr`, `_free`, `_realloc` and no `_malloc`, and the arm64
+stub's `adrp x28` resolves to the `__got` start, the same page as the entry's word-0 `adrp x3`. The new
+mutant `heap-check-osx-a64-no-entry-stub` is killed only by the heap gate (`TAPE_HEAP_OSX_CROSS`). Pending:
+the `macos-arm64` and `macos-x86_64` unix-checks cells (detection, SIGBUS vs SIGSEGV on guard pages (R3),
+the libSystem forward, the x28 reload and the `cache_iso` realloc-in-place assumption under libSystem),
+and Lane-Ir/Lane-APE runs. Size against the M0 head: `cx.com` 5198736 -> 5205616 B (+6880 B).
+
 M2, v0.5.139 (Windows, both archs): kernel32 table group, primitives, VEH, Win64 and arm64 stubs with unwind
 data, `ExitProcess(120)`, `--check` accepted for `win/*`. Two further items (ruling, recorded here and not
 implemented yet):
@@ -320,3 +364,7 @@ cx.exe %RUNNER_TEMP%\heap` -> PASS; non-heap AV keeps 0xC0000005; G1e stack over
   gate row because user code cannot spell `__cx_centry`. lnx/arm64 has disassembly evidence only.
 - R7. Kernel32 relayout touches the Windows import table, which 3.2j asks to re-test on the 360 machine for
   every change; emitting rows only when referenced keeps non-check images unchanged.
+- R8. Darwin `--check` (M1): a libSystem call that frees or reallocates a buffer the user allocated with the
+  checked allocator would hand libSystem a pointer it does not own. None of the allowlisted calls takes
+  ownership of a caller buffer today; a future allowlist row that does must route through the checked
+  allocator or be refused under `--check`.
