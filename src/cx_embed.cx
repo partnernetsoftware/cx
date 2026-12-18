@@ -1,0 +1,671 @@
+#pragma cx module cx_embed
+
+/* Program-supplied image blocks (plans/g6-embed-blob.md).
+ *
+ * `cx build --embed KIND=FILE` and the source forms
+ *   #pragma cx embed rsrc|note "FILE"
+ *   #pragma cx embed section "NAME" "FILE"
+ *   #pragma cx image subsystem gui|console
+ *   #pragma cx image stack SIZE[K|M]
+ *   #pragma cx image output exe|shared
+ * fill one request table.  embed_finalize checks every request against the target, reads
+ * and validates the files, and the image writers then place the bytes unchanged:
+ *   rsrc    PE only: a Win32 .res; the writer lays out the resource directory, the payloads
+ *           are copied as they are.  A user RT_MANIFEST (24) replaces the default manifest,
+ *           a user RT_VERSION (16) replaces the default version info.
+ *   note    ELF only: complete note records, placed as .note.cx with a PT_NOTE header.
+ *   section raw bytes in a named section (PE name, ELF name or Mach-O SEG,sect); not inspected.
+ * Every refusal names a CXM code.  Without any request the writers do not change a byte. */
+
+enum {
+    CX_EMBED_MAX_BYTES = 8388608,   /* largest FILE */
+    CX_EMBED_MAX_REQ = 12,          /* rsrc + note + sections */
+    CX_EMBED_MAX_SECTIONS = 8,      /* the Tape PE header has room for 12 more sections */
+    CX_EMBED_MAX_RES = 4096,        /* .res records */
+    CX_IMAGE_STACK_MIN = 65536,
+    CX_IMAGE_STACK_MAX = 1073741824
+};
+
+struct CxEmbedReq {
+    char key[272];        /* "rsrc", "note" or "section:NAME" */
+    char path[1024];
+    int pragma;
+    unsigned char *data;
+    size_t len;
+};
+
+static struct CxEmbedReq eb_req[CX_EMBED_MAX_REQ];
+static int eb_nreq, eb_nsect;
+static uint64_t eb_stack;
+static int eb_subsystem, eb_stack_set, eb_output_set;
+static int eb_rsrc = -1, eb_note = -1;
+
+static int eb_refuse(const char *code, const char *what, const char *detail) {
+    fprintf(stderr, "cx: %s %s%s%s\n", code, what, detail ? ": " : "", detail ? detail : "");
+    return -1;
+}
+
+static int eb_add(const char *key, size_t klen, const char *path, size_t plen, int pragma) {
+    if (klen >= sizeof eb_req[0].key || plen == 0 || plen >= sizeof eb_req[0].path)
+        return eb_refuse("CXM-embed-read", "invalid embed name or path", 0);
+    for (int i = 0; i < eb_nreq; i++)
+        if (strlen(eb_req[i].key) == klen && !strncmp(eb_req[i].key, key, klen))
+            return eb_refuse("CXM-embed-repeat", "block requested twice", eb_req[i].key);
+    if (eb_nreq == CX_EMBED_MAX_REQ)
+        return eb_refuse("CXM-embed-repeat", "too many embed requests (limit 12)", 0);
+    struct CxEmbedReq *r = &eb_req[eb_nreq++];
+    memcpy(r->key, key, klen);
+    r->key[klen] = 0;
+    memcpy(r->path, path, plen);
+    r->path[plen] = 0;
+    r->pragma = pragma;
+    return 0;
+}
+
+/* KIND=FILE or section:NAME=FILE */
+int embed_flag(const char *arg) {
+    if (!arg) return eb_refuse("CXM-embed-kind", "expected KIND=FILE", 0);
+    const char *eq = strncmp(arg, "section:", 8) ? strchr(arg, '=') : strchr(arg + 8, '=');
+    if (!eq) return eb_refuse("CXM-embed-kind", "expected KIND=FILE", arg);
+    size_t klen = (size_t)(eq - arg);
+    int known = (klen == 4 && (!strncmp(arg, "rsrc", 4) || !strncmp(arg, "note", 4))) || !strncmp(arg, "section:", 8);
+    if (!known) return eb_refuse("CXM-embed-kind", "unknown block kind (rsrc, note, section:NAME)", arg);
+    return eb_add(arg, klen, eq + 1, strlen(eq + 1), 0);
+}
+
+static const char *eb_ws(const char *p) {
+    while (*p == ' ' || *p == '\t') p++;
+    return p;
+}
+
+static int eb_word(const char *p, const char *w) {
+    size_t n = strlen(w);
+    return !strncmp(p, w, n) && (p[n] == ' ' || p[n] == '\t' || p[n] == '\n' || p[n] == '\r' || !p[n]);
+}
+
+static int eb_eol(const char *p) {
+    p = eb_ws(p);
+    return *p == '\n' || *p == '\r' || !*p || (p[0] == '/' && (p[1] == '/' || p[1] == '*'));
+}
+
+/* A double-quoted operand without escapes; returns the position after it or 0. */
+static const char *eb_quoted(const char *p, const char **s, size_t *n) {
+    p = eb_ws(p);
+    if (*p != '"') return 0;
+    const char *e = p + 1;
+    while (*e && *e != '"' && *e != '\n' && *e != '\\') e++;
+    if (*e != '"') return 0;
+    *s = p + 1;
+    *n = (size_t)(e - p - 1);
+    return e + 1;
+}
+
+static int eb_pragma_error(const char *line) {
+    const char *e = line;
+    while (*e && *e != '\n' && *e != '\r') e++;
+    fprintf(stderr, "cx: CXM-embed-pragma malformed directive: #pragma %.*s\n", (int)(e - line), line);
+    return -1;
+}
+
+static int eb_image(const char *p, const char *line) {
+    if (eb_word(p, "subsystem")) {
+        const char *v = eb_ws(p + 9);
+        int sub = eb_word(v, "gui") ? 2 : eb_word(v, "console") ? 3 : 0;
+        if (eb_eol(v)) return eb_pragma_error(line);
+        if (!sub) return eb_refuse("CXM-image-subsystem", "expected gui or console", 0);
+        if (!eb_eol(v + (sub == 2 ? 3 : 7))) return eb_pragma_error(line);
+        if (eb_subsystem) return eb_refuse("CXM-embed-repeat", "image subsystem set twice", 0);
+        eb_subsystem = sub;
+        return 0;
+    }
+    if (eb_word(p, "stack")) {
+        const char *v = eb_ws(p + 5);
+        if (eb_eol(v)) return eb_pragma_error(line);
+        uint64_t n = 0;
+        int digits = 0;
+        while (*v >= '0' && *v <= '9') {
+            n = n * 10 + (uint64_t)(*v++ - '0');
+            if (n > CX_IMAGE_STACK_MAX) n = (uint64_t)CX_IMAGE_STACK_MAX + 1;
+            digits++;
+        }
+        if (*v == 'K') { n *= 1024; v++; }
+        else if (*v == 'M') { n *= 1024 * 1024; v++; }
+        if (!digits || !eb_eol(v))
+            return eb_refuse("CXM-image-stack", "expected a size with optional K or M suffix", 0);
+        if (n < CX_IMAGE_STACK_MIN || n > CX_IMAGE_STACK_MAX)
+            return eb_refuse("CXM-image-stack", "size outside 64K..1024M", 0);
+        if (eb_stack_set) return eb_refuse("CXM-embed-repeat", "image stack set twice", 0);
+        eb_stack = n;
+        eb_stack_set = 1;
+        return 0;
+    }
+    if (eb_word(p, "output")) {
+        const char *v = eb_ws(p + 6);
+        if (eb_eol(v)) return eb_pragma_error(line);
+        if (eb_word(v, "shared"))
+            return eb_refuse("CXM-image-output", "shared output is not supported by any backend yet", 0);
+        if (!eb_word(v, "exe")) return eb_refuse("CXM-image-output", "expected exe or shared", 0);
+        if (!eb_eol(v + 3)) return eb_pragma_error(line);
+        if (eb_output_set) return eb_refuse("CXM-embed-repeat", "image output set twice", 0);
+        eb_output_set = 1;
+        return 0;
+    }
+    return eb_pragma_error(line);
+}
+
+/* `line` starts after "#pragma" at "cx".  Returns 1 when the directive is an embed or image
+ * request (recorded), 0 when it is some other pragma, -1 after printing an error. */
+int embed_pragma(const char *line, const char *src_path) {
+    const char *p = eb_ws(line);
+    if (!eb_word(p, "cx")) return 0;
+    p = eb_ws(p + 2);
+    if (eb_word(p, "image")) return eb_image(eb_ws(p + 5), line) ? -1 : 1;
+    if (!eb_word(p, "embed")) return 0;
+    p = eb_ws(p + 5);
+    char key[272];
+    size_t klen;
+    const char *s, *f;
+    size_t sn, fn;
+    if (eb_word(p, "rsrc") || eb_word(p, "note")) {
+        memcpy(key, p, 4);
+        klen = 4;
+        p += 4;
+    } else if (eb_word(p, "section")) {
+        p = eb_quoted(p + 7, &s, &sn);
+        if (!p || sn + 8 >= sizeof key) return eb_pragma_error(line);
+        memcpy(key, "section:", 8);
+        memcpy(key + 8, s, sn);
+        klen = 8 + sn;
+    } else {
+        const char *e = p;
+        while (*e && *e != ' ' && *e != '\t' && *e != '\n') e++;
+        fprintf(stderr, "cx: CXM-embed-kind unknown block kind (rsrc, note, section): %.*s\n", (int)(e - p), p);
+        return -1;
+    }
+    p = eb_quoted(p, &f, &fn);
+    if (!p || !eb_eol(p) || !fn) return eb_pragma_error(line);
+    /* relative to the directory of the file that holds the pragma */
+    char path[1024];
+    size_t dl = 0;
+    if (f[0] != '/' && src_path) {
+        const char *slash = strrchr(src_path, '/');
+        if (slash) dl = (size_t)(slash - src_path) + 1;
+    }
+    if (dl + fn >= sizeof path) return eb_refuse("CXM-embed-read", "path too long", 0);
+    memcpy(path, src_path, dl);
+    memcpy(path + dl, f, fn);
+    return eb_add(key, klen, path, dl + fn, 1) ? -1 : 1;
+}
+
+/* ------------------------------------------------------------------ validation */
+
+static uint32_t eb_u16(const unsigned char *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8); }
+static uint32_t eb_u32(const unsigned char *p) { return eb_u16(p) | (eb_u16(p + 2) << 16); }
+
+/* TYPE or NAME at p (inside [p, end)): 0xFFFF + id, or a NUL-terminated UTF-16 string. */
+static const unsigned char *eb_res_id(const unsigned char *p, const unsigned char *end) {
+    if (p + 4 <= end && eb_u16(p) == 0xffffu) return p + 4;
+    while (p + 2 <= end) {
+        if (!eb_u16(p)) return p + 2;
+        p += 2;
+    }
+    return 0;
+}
+
+struct CxResLeaf {
+    const unsigned char *type, *name;  /* id fields inside the .res header */
+    uint32_t lang, len;
+    const unsigned char *data;
+};
+
+static struct CxResLeaf *eb_leaf;
+static int eb_nleaf;
+
+static int eb_id_cmp(const unsigned char *a, const unsigned char *b) {
+    int ai = eb_u16(a) == 0xffffu, bi = eb_u16(b) == 0xffffu;
+    if (ai != bi) return ai ? 1 : -1;   /* named entries first */
+    if (ai) return (int)eb_u16(a + 2) - (int)eb_u16(b + 2);
+    for (;; a += 2, b += 2) {
+        uint32_t x = eb_u16(a), y = eb_u16(b);
+        if (x >= 'a' && x <= 'z') x -= 32;
+        if (y >= 'a' && y <= 'z') y -= 32;
+        if (x != y || !x) return (int)x - (int)y;
+    }
+}
+
+static int eb_leaf_cmp(const struct CxResLeaf *a, const struct CxResLeaf *b) {
+    int c = eb_id_cmp(a->type, b->type);
+    if (!c) c = eb_id_cmp(a->name, b->name);
+    if (!c) c = (int)a->lang - (int)b->lang;
+    return c;
+}
+
+static int eb_validate_res(const unsigned char *b, size_t n, const char *path) {
+    static const unsigned char empty[16] = {0, 0, 0, 0, 32, 0, 0, 0, 0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0};
+    if (n < 32 || memcmp(b, empty, 16))
+        return eb_refuse("CXM-embed-res", "the .res must start with the 32-byte empty record", path);
+    int count = 0;
+    for (size_t off = 32; off < n; ) {
+        if (off + 8 > n) return eb_refuse("CXM-embed-res", "truncated record header", path);
+        uint32_t ds = eb_u32(b + off), hs = eb_u32(b + off + 4);
+        if (hs < 32 || (hs & 3)) return eb_refuse("CXM-embed-res", "HeaderSize below 32 or not DWORD aligned", path);
+        if (hs > n - off) return eb_refuse("CXM-embed-res", "header past the end of the file", path);
+        const unsigned char *h = b + off, *end = h + hs;
+        const unsigned char *t = eb_res_id(h + 8, end);
+        const unsigned char *m = t ? eb_res_id(t, end) : 0;
+        if (!m) return eb_refuse("CXM-embed-res", "TYPE or NAME does not end inside the header", path);
+        size_t fixed = ((size_t)(m - h) + 3) & ~(size_t)3;
+        if (fixed + 16 > hs) return eb_refuse("CXM-embed-res", "header too short for its fields", path);
+        /* the last record may omit its DWORD padding; nothing else may cross the end */
+        size_t next = off + hs + (((size_t)ds + 3) & ~(size_t)3);
+        if (next > n && off + hs + ds != n) return eb_refuse("CXM-embed-res", "DataSize past the end of the file", path);
+        if (count == CX_EMBED_MAX_RES) return eb_refuse("CXM-embed-res", "too many records (limit 4096)", path);
+        struct CxResLeaf *l = &eb_leaf[count++];
+        l->type = h + 8;
+        l->name = t;
+        l->lang = eb_u16(h + fixed + 6);
+        l->len = ds;
+        l->data = h + hs;
+        off = next;
+    }
+    /* sort (insertion: small inputs) and refuse duplicates */
+    for (int i = 1; i < count; i++) {
+        struct CxResLeaf x = eb_leaf[i];
+        int j = i;
+        while (j > 0 && eb_leaf_cmp(&eb_leaf[j - 1], &x) > 0) { eb_leaf[j] = eb_leaf[j - 1]; j--; }
+        eb_leaf[j] = x;
+    }
+    for (int i = 1; i < count; i++)
+        if (!eb_leaf_cmp(&eb_leaf[i - 1], &eb_leaf[i]))
+            return eb_refuse("CXM-embed-res", "the same type/name/language appears twice", path);
+    eb_nleaf = count;
+    return 0;
+}
+
+static int eb_validate_note(const unsigned char *b, size_t n, const char *path) {
+    if (!n) return eb_refuse("CXM-embed-note", "empty note file", path);
+    size_t off = 0;
+    while (off < n) {
+        if (n - off < 12) return eb_refuse("CXM-embed-note", "truncated note header", path);
+        uint64_t ns = eb_u32(b + off), ds = eb_u32(b + off + 4);
+        uint64_t len = 12 + ((ns + 3) & ~3ULL) + ((ds + 3) & ~3ULL);
+        if (len > n - off) return eb_refuse("CXM-embed-note", "namesz/descsz past the end of the file", path);
+        off += (size_t)len;
+    }
+    return 0;
+}
+
+static int eb_printable(const char *s, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if ((unsigned char)s[i] <= 0x20 || (unsigned char)s[i] >= 0x7f || s[i] == '"') return 0;
+    return 1;
+}
+
+static int eb_in_list(const char *s, const char *list) {
+    for (const char *p = list; *p; p += strlen(p) + 1)
+        if (!strcmp(p, s)) return 1;
+    return 0;
+}
+
+/* os: 0 Linux, 1 macOS, 2 Windows */
+static int eb_section_name(const char *name, int os) {
+    size_t n = strlen(name);
+    if (os == 2) {
+        if (!n || n > 8 || !eb_printable(name, n))
+            return eb_refuse("CXM-embed-section", "PE section names are 1..8 printable bytes", name);
+        if (eb_in_list(name, ".text\0.rdata\0.data\0.bss\0.pdata\0.xdata\0.reloc\0.rsrc\0.idata\0.edata\0.tls\0"))
+            return eb_refuse("CXM-embed-section", "section name is owned by the linker", name);
+        return 0;
+    }
+    if (os == 0) {
+        if (!n || n > 255 || !eb_printable(name, n))
+            return eb_refuse("CXM-embed-section", "ELF section names are 1..255 printable bytes", name);
+        if (eb_in_list(name, ".text\0.data\0.bss\0.rodata\0.shstrtab\0.symtab\0.strtab\0.note.cx\0"))
+            return eb_refuse("CXM-embed-section", "section name is owned by the linker", name);
+        return 0;
+    }
+    const char *c = strchr(name, ',');
+    size_t sl = c ? (size_t)(c - name) : 0;
+    if (!c || strchr(c + 1, ',') || sl < 1 || sl > 16 || n - sl - 1 < 1 || n - sl - 1 > 16 || !eb_printable(name, n))
+        return eb_refuse("CXM-embed-section", "Mach-O sections are SEG,sect with 1..16 bytes each", name);
+    if (!strncmp(name, "__PAGEZERO,", 11) || !strncmp(name, "__DATA,", 7) || !strncmp(name, "__LINKEDIT,", 11) ||
+        !strcmp(name, "__TEXT,__text"))
+        return eb_refuse("CXM-embed-section", "section name is owned by the linker", name);
+    return 0;
+}
+
+static int eb_read(struct CxEmbedReq *r) {
+    FILE *f = fopen(r->path, "rb");
+    if (!f) return eb_refuse("CXM-embed-read", "cannot read", r->path);
+    if (fseek(f, 0, SEEK_END)) { fclose(f); return eb_refuse("CXM-embed-read", "cannot read", r->path); }
+    long sz = ftell(f);
+    if (sz < 0) { fclose(f); return eb_refuse("CXM-embed-read", "cannot read", r->path); }
+    if (sz > CX_EMBED_MAX_BYTES) {
+        fclose(f);
+        return eb_refuse("CXM-embed-cap", "file larger than CX_EMBED_MAX_BYTES (8388608)", r->path);
+    }
+    fseek(f, 0, SEEK_SET);
+    r->data = (unsigned char *)malloc((size_t)sz + 1);
+    if (!r->data) { fclose(f); return eb_refuse("CXM-embed-read", "out of memory", r->path); }
+    r->len = sz ? fread(r->data, 1, (size_t)sz, f) : 0;
+    fclose(f);
+    if (r->len != (size_t)sz) return eb_refuse("CXM-embed-read", "short read", r->path);
+    return 0;
+}
+
+int embed_any(void) {
+    return eb_nreq || eb_subsystem || eb_stack_set || eb_output_set;
+}
+
+int embed_finalize(const char *target, int versioninfo_set) {
+    int os = !strncmp(target, "win/", 4) ? 2 : !strncmp(target, "osx/", 4) ? 1 : 0;
+    int nsect = 0;
+    for (int i = 0; i < eb_nreq; i++) {
+        struct CxEmbedReq *r = &eb_req[i];
+        if (!strcmp(r->key, "rsrc")) {
+            if (os != 2) return eb_refuse("CXM-embed-kind", "rsrc is a PE block (win targets only)", target);
+            if (versioninfo_set)
+                return eb_refuse("CXM-embed-versioninfo", "--embed rsrc and --versioninfo together; put the version into the .res", 0);
+            eb_rsrc = i;
+        } else if (!strcmp(r->key, "note")) {
+            if (os != 0) return eb_refuse("CXM-embed-kind", "note is an ELF block (lnx targets only)", target);
+            eb_note = i;
+        } else {
+            if (eb_section_name(r->key + 8, os)) return -1;
+            if (++nsect > CX_EMBED_MAX_SECTIONS) return eb_refuse("CXM-embed-section", "too many sections (limit 8)", 0);
+        }
+    }
+    if (eb_subsystem && os != 2) return eb_refuse("CXM-image-subsystem", "subsystem applies to win targets only", target);
+    if (eb_stack_set) {
+        uint64_t page = !strcmp(target, "osx/arm64") ? 16384 : 4096;
+        if (eb_stack % page) return eb_refuse("CXM-image-stack", "size is not a multiple of the target page", 0);
+    }
+    for (int i = 0; i < eb_nreq; i++) {
+        struct CxEmbedReq *r = &eb_req[i];
+        if (eb_read(r)) return -1;
+        if (i == eb_rsrc) {
+            eb_leaf = (struct CxResLeaf *)calloc(CX_EMBED_MAX_RES, sizeof *eb_leaf);
+            if (!eb_leaf || eb_validate_res(r->data, r->len, r->path)) return -1;
+        }
+        if (i == eb_note && eb_validate_note(r->data, r->len, r->path)) return -1;
+    }
+    eb_nsect = nsect;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ writer queries */
+
+int image_subsystem(void) { return eb_subsystem; }
+uint64_t image_stack(void) { return eb_stack_set ? eb_stack : 0; }
+int embed_rsrc_active(void) { return eb_rsrc >= 0; }
+
+const unsigned char *embed_note(size_t *n) {
+    if (eb_note < 0) return 0;
+    *n = eb_req[eb_note].len;
+    return eb_req[eb_note].data;
+}
+
+int embed_section_count(void) { return eb_nsect; }
+
+/* Whole 16 KiB pages the Mach-O writer adds to __TEXT for __TEXT,* sections (16-byte aligned,
+ * request order).  The code generators move their __DATA base by the same amount. */
+uint64_t embed_macho_text_pages(void) {
+    uint64_t end = 0;
+    for (int k = 0; k < eb_nreq; k++)
+        if (!strncmp(eb_req[k].key, "section:__TEXT,", 15)) end = ((end + 15) & ~15ULL) + eb_req[k].len;
+    return (end + 0x3fffULL) & ~0x3fffULL;
+}
+
+/* The i-th section request in request order. */
+const char *embed_section(int i, const unsigned char **p, size_t *n) {
+    for (int k = 0; k < eb_nreq; k++) {
+        if (strncmp(eb_req[k].key, "section:", 8)) continue;
+        if (i--) continue;
+        *p = eb_req[k].data;
+        *n = eb_req[k].len;
+        return eb_req[k].key + 8;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ PE .rsrc layout */
+
+static void eb_put16(unsigned char *p, uint32_t v) { p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); }
+static void eb_put32(unsigned char *p, uint32_t v) { eb_put16(p, v); eb_put16(p + 2, v >> 16); }
+
+static const unsigned char eb_id_manifest[4] = {0xff, 0xff, 24, 0};
+static const unsigned char eb_id_version[4] = {0xff, 0xff, 16, 0};
+static const unsigned char eb_id_one[4] = {0xff, 0xff, 1, 0};
+
+static size_t eb_id_strlen(const unsigned char *id) {
+    size_t n = 0;
+    while (eb_u16(id + n * 2)) n++;
+    return n;
+}
+
+/* Build the resource section for the user .res plus the writer's defaults (manifest and,
+ * when given, version info), which a user leaf of the same type replaces.  With out == 0 only
+ * the size is computed.  The tree is sorted as the PE format requires: named entries first,
+ * then ids, each ascending. */
+size_t embed_rsrc_layout(unsigned char *out, uint32_t rva,
+                            const unsigned char *manifest, size_t mlen,
+                            const unsigned char *version, size_t vlen) {
+    int user_manifest = 0, user_version = 0;
+    for (int i = 0; i < eb_nleaf; i++) {
+        if (eb_u16(eb_leaf[i].type) == 0xffffu && eb_u16(eb_leaf[i].type + 2) == 24) user_manifest = 1;
+        if (eb_u16(eb_leaf[i].type) == 0xffffu && eb_u16(eb_leaf[i].type + 2) == 16) user_version = 1;
+    }
+    struct CxResLeaf *all = (struct CxResLeaf *)calloc((size_t)eb_nleaf + 2, sizeof *all);
+    if (!all) return 0;
+    int n = 0;
+    if (version && vlen && !user_version) {
+        struct CxResLeaf d = {eb_id_version, eb_id_one, 0x409, (uint32_t)vlen, version};
+        all[n++] = d;
+    }
+    if (manifest && mlen && !user_manifest) {
+        struct CxResLeaf d = {eb_id_manifest, eb_id_one, 0x409, (uint32_t)mlen, manifest};
+        all[n++] = d;
+    }
+    for (int i = 0; i < eb_nleaf; i++) all[n++] = eb_leaf[i];
+    for (int i = 1; i < n; i++) {
+        struct CxResLeaf x = all[i];
+        int j = i;
+        while (j > 0 && eb_leaf_cmp(&all[j - 1], &x) > 0) { all[j] = all[j - 1]; j--; }
+        all[j] = x;
+    }
+    /* count directories and entries */
+    int ntype = 0, nname = 0;
+    for (int i = 0; i < n; i++) {
+        if (!i || eb_id_cmp(all[i - 1].type, all[i].type)) { ntype++; nname++; }
+        else if (eb_id_cmp(all[i - 1].name, all[i].name)) nname++;
+    }
+    size_t dirs = 16 + (size_t)ntype * 8 + (size_t)ntype * 16 + (size_t)nname * 8 + (size_t)nname * 16 + (size_t)n * 8;
+    size_t entries = dirs;
+    size_t strings = entries + (size_t)n * 16;
+    size_t str_len = 0;
+    for (int i = 0; i < n; i++) {
+        int new_type = !i || eb_id_cmp(all[i - 1].type, all[i].type);
+        int new_name = new_type || eb_id_cmp(all[i - 1].name, all[i].name);
+        if (new_type && eb_u16(all[i].type) != 0xffffu) str_len += 2 + eb_id_strlen(all[i].type) * 2;
+        if (new_name && eb_u16(all[i].name) != 0xffffu) str_len += 2 + eb_id_strlen(all[i].name) * 2;
+    }
+    size_t data = (strings + str_len + 7) & ~(size_t)7;
+    size_t total = data;
+    for (int i = 0; i < n; i++) total = ((total + all[i].len) + 7) & ~(size_t)7;
+    if (!out) { free(all); return total; }
+    memset(out, 0, total);
+
+    /* root */
+    size_t tdir = 16 + (size_t)ntype * 8;       /* first type-level directory */
+    size_t ndir = tdir + (size_t)ntype * 16 + (size_t)nname * 8; /* first language-level directory */
+    size_t str = strings, dat = data, ent = entries;
+    size_t root_e = 16, tcur = tdir, ncur = ndir;
+    int named_types = 0;
+    for (int i = 0; i < n; ) {
+        int tj = i;
+        while (tj < n && !eb_id_cmp(all[tj].type, all[i].type)) tj++;
+        /* root entry -> type directory at tcur */
+        if (eb_u16(all[i].type) != 0xffffu) {
+            named_types++;
+            size_t sl = eb_id_strlen(all[i].type);
+            eb_put16(out + str, (uint32_t)sl);
+            memcpy(out + str + 2, all[i].type, sl * 2);
+            eb_put32(out + root_e, 0x80000000u | (uint32_t)str);
+            str += 2 + sl * 2;
+        } else eb_put32(out + root_e, eb_u16(all[i].type + 2));
+        eb_put32(out + root_e + 4, 0x80000000u | (uint32_t)tcur);
+        root_e += 8;
+        size_t tdir_here = tcur, te = tcur + 16;
+        int names = 0, named_names = 0;
+        for (int k = i; k < tj; ) {
+            int nj = k;
+            while (nj < tj && !eb_id_cmp(all[nj].name, all[k].name)) nj++;
+            names++;
+            /* name directory entry */
+            if (eb_u16(all[k].name) != 0xffffu) {
+                named_names++;
+                size_t sl = eb_id_strlen(all[k].name);
+                eb_put16(out + str, (uint32_t)sl);
+                memcpy(out + str + 2, all[k].name, sl * 2);
+                eb_put32(out + te, 0x80000000u | (uint32_t)str);
+                str += 2 + sl * 2;
+            } else eb_put32(out + te, eb_u16(all[k].name + 2));
+            eb_put32(out + te + 4, 0x80000000u | (uint32_t)ncur);
+            te += 8;
+            /* language directory */
+            size_t le = ncur + 16;
+            for (int m = k; m < nj; m++) {
+                eb_put32(out + le, all[m].lang);
+                eb_put32(out + le + 4, (uint32_t)ent);
+                le += 8;
+                eb_put32(out + ent, rva + (uint32_t)dat);
+                eb_put32(out + ent + 4, all[m].len);
+                memcpy(out + dat, all[m].data, all[m].len);
+                dat = (dat + all[m].len + 7) & ~(size_t)7;
+                ent += 16;
+            }
+            eb_put16(out + ncur + 14, (uint32_t)(nj - k));
+            ncur = le;
+            k = nj;
+        }
+        eb_put16(out + tdir_here + 12, (uint32_t)named_names);
+        eb_put16(out + tdir_here + 14, (uint32_t)(names - named_names));
+        tcur = te;
+        i = tj;
+    }
+    eb_put16(out + 12, (uint32_t)named_types);
+    eb_put16(out + 14, (uint32_t)(ntype - named_types));
+    free(all);
+    return total;
+}
+
+/* ------------------------------------------------------------------ ELF tail */
+
+static void eb_put64(unsigned char *p, uint64_t v) { eb_put32(p, (uint32_t)v); eb_put32(p + 4, (uint32_t)(v >> 32)); }
+
+int embed_elf_active(void) {
+    return eb_note >= 0 || eb_nsect || eb_stack_set;
+}
+
+/* img holds a complete ELF64 image whose program header table has phnum entries at e_phoff
+ * and no section headers.  Append the note, the sections, a new program header table (old
+ * entries + PT_NOTE + PT_GNU_STACK) and a section header table; the loaded bytes do not move.
+ * Returns a new buffer (caller frees) or 0. */
+unsigned char *embed_elf_extend(const unsigned char *img, size_t len, size_t *out_len) {
+    uint64_t phoff = (uint64_t)eb_u32(img + 32) | ((uint64_t)eb_u32(img + 36) << 32);
+    unsigned phnum = eb_u16(img + 56);
+    size_t note_n = eb_note >= 0 ? eb_req[eb_note].len : 0;
+    size_t total = (len + 7) & ~(size_t)7;
+    size_t note_off = total;
+    total += (note_n + 7) & ~(size_t)7;
+    size_t sect_off[CX_EMBED_MAX_SECTIONS];
+    for (int i = 0; i < eb_nsect; i++) {
+        const unsigned char *p; size_t n;
+        embed_section(i, &p, &n);
+        sect_off[i] = total;
+        total = (total + n + 7) & ~(size_t)7;
+    }
+    /* .shstrtab */
+    size_t shstr_off = total, shstr_len = 1 + 10;  /* "" and ".shstrtab" */
+    if (note_n) shstr_len += 9;                   /* ".note.cx" */
+    for (int i = 0; i < eb_nsect; i++) {
+        const unsigned char *p; size_t n;
+        shstr_len += strlen(embed_section(i, &p, &n)) + 1;
+    }
+    total = (total + shstr_len + 7) & ~(size_t)7;
+    unsigned nph = phnum + (note_n ? 1 : 0) + (eb_stack_set ? 1 : 0);
+    size_t ph_off = total;
+    total += (size_t)nph * 56;
+    unsigned nsh = 2 + (note_n ? 1 : 0) + (unsigned)eb_nsect;
+    size_t sh_off = total;
+    total += (size_t)nsh * 64;
+    unsigned char *o = (unsigned char *)calloc(1, total);
+    if (!o) return 0;
+    memcpy(o, img, len);
+    if (note_n) memcpy(o + note_off, eb_req[eb_note].data, note_n);
+    for (int i = 0; i < eb_nsect; i++) {
+        const unsigned char *p; size_t n;
+        embed_section(i, &p, &n);
+        if (n) memcpy(o + sect_off[i], p, n);
+    }
+    /* program headers */
+    memcpy(o + ph_off, img + phoff, (size_t)phnum * 56);
+    unsigned char *ph = o + ph_off + (size_t)phnum * 56;
+    if (note_n) {
+        eb_put32(ph, 4);          /* PT_NOTE */
+        eb_put32(ph + 4, 4);      /* PF_R */
+        eb_put64(ph + 8, note_off);
+        eb_put64(ph + 32, note_n);
+        eb_put64(ph + 40, note_n);
+        eb_put64(ph + 48, 4);
+        ph += 56;
+    }
+    if (eb_stack_set) {
+        eb_put32(ph, 0x6474e551u);  /* PT_GNU_STACK */
+        eb_put32(ph + 4, 6);        /* PF_R | PF_W */
+        eb_put64(ph + 40, eb_stack);
+        eb_put64(ph + 48, 16);
+    }
+    /* section headers: null, [.note.cx], sections..., .shstrtab */
+    unsigned char *names = o + shstr_off;
+    size_t nm = 1;
+    unsigned char *sh = o + sh_off + 64;
+    if (note_n) {
+        memcpy(names + nm, ".note.cx", 9);
+        eb_put32(sh, (uint32_t)nm);
+        nm += 9;
+        eb_put32(sh + 4, 7);              /* SHT_NOTE */
+        eb_put64(sh + 24, note_off);
+        eb_put64(sh + 32, note_n);
+        eb_put64(sh + 48, 4);
+        sh += 64;
+    }
+    for (int i = 0; i < eb_nsect; i++) {
+        const unsigned char *p; size_t n;
+        const char *name = embed_section(i, &p, &n);
+        size_t l = strlen(name) + 1;
+        memcpy(names + nm, name, l);
+        eb_put32(sh, (uint32_t)nm);
+        nm += l;
+        eb_put32(sh + 4, 1);              /* SHT_PROGBITS */
+        eb_put64(sh + 24, sect_off[i]);
+        eb_put64(sh + 32, n);
+        eb_put64(sh + 48, 1);
+        sh += 64;
+    }
+    memcpy(names + nm, ".shstrtab", 10);
+    eb_put32(sh, (uint32_t)nm);
+    eb_put32(sh + 4, 3);                  /* SHT_STRTAB */
+    eb_put64(sh + 24, shstr_off);
+    eb_put64(sh + 32, shstr_len);
+    eb_put64(sh + 48, 1);
+    /* ELF header */
+    eb_put64(o + 32, ph_off);
+    eb_put64(o + 40, sh_off);
+    eb_put16(o + 56, nph);
+    eb_put16(o + 58, 64);
+    eb_put16(o + 60, nsh);
+    eb_put16(o + 62, nsh - 1);
+    *out_len = total;
+    return o;
+}

@@ -1,5 +1,6 @@
 #pragma cx module cx_tape_codec
 #pragma cx use cx_tape_opset_gen
+#pragma cx use compiler.cx_embed
 
 /* Shared text instructions and lowering support. */
 enum { TAPE_THREAD_START = 1, TAPE_THREAD_GET, TAPE_THREAD_SET };
@@ -332,6 +333,12 @@ int tape_image_elf(const struct TapeImage *e, const char *path, int machine,
     tape_put_u64(elf + 112, 0x1000);
     memcpy(elf + code_off, e->code, code_size);
     if (data->length) memcpy(elf + data_off, data->bytes, (size_t)data->length);
+    if (embed_elf_active()) {
+        unsigned char *full = embed_elf_extend(elf, total, &total);
+        free(elf);
+        if (!full) return -1;
+        elf = full;
+    }
     FILE *out = fopen(path, "wb");
     if (!out) { free(elf); return -1; }
     fwrite(elf, 1, total, out);
@@ -580,8 +587,23 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
     size_t reloc_vsz = pe_align(reloc_blk_sz ? reloc_blk_sz : 8u, 0x1000u);
     uint32_t rsrc_rva = reloc_rva + (uint32_t)reloc_vsz;
     uint32_t rsrc_sz = PE64_RSRC_MANIFEST + (uint32_t)sizeof g_pe64_manifest - 1u;
+    /* Program-supplied blocks (src/cx_embed.cx): the .res tree replaces the manifest-only page
+     * (the default manifest stays unless the .res has one); named sections follow .rsrc. */
+    int emb_rsrc = embed_rsrc_active(), nus = embed_section_count();
+    if (emb_rsrc)
+        rsrc_sz = (uint32_t)embed_rsrc_layout(0, 0, (const unsigned char *)g_pe64_manifest,
+                                                 sizeof g_pe64_manifest - 1u, 0, 0);
     size_t rsrc_raw = pe_align(rsrc_sz, 0x200u), rsrc_vsz = pe_align(rsrc_sz, 0x1000u);
     uint32_t img_size = rsrc_rva + (uint32_t)rsrc_vsz;
+    uint32_t us_rva[8];
+    size_t us_raw = 0;
+    for (int k = 0; k < nus; k++) {
+        const unsigned char *bp; size_t bn;
+        embed_section(k, &bp, &bn);
+        us_rva[k] = img_size;
+        img_size += (uint32_t)pe_align(bn ? bn : 1u, 0x1000u);
+        us_raw += pe_align(bn, 0x200u);
+    }
 
     if (out_rdata_rva) *out_rdata_rva = rdata_rva;
     if (out_data_rva) *out_data_rva = data_rva;
@@ -593,7 +615,7 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
     size_t data_foff = pdata_foff + pdata_raw;
     size_t reloc_foff = data_foff + data_raw;
     size_t rsrc_foff = reloc_foff + reloc_raw;
-    size_t total = rsrc_foff + rsrc_raw;
+    size_t total = rsrc_foff + rsrc_raw + us_raw;
 
     unsigned char *pe = calloc(1, total);
     if (!pe) { free(sorted_rvas); return -1; }
@@ -606,7 +628,7 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
     /* COFF header (20 B at 0x84) */
     unsigned char *coff = pe + 0x84;
     tape_put_u16(coff + 0, machine);
-    tape_put_u16(coff + 2, 6);      /* 6 sections: .text .rdata .pdata .data .reloc .rsrc */
+    tape_put_u16(coff + 2, (uint16_t)(6 + nus)); /* .text .rdata .pdata .data .reloc .rsrc + named sections */
     tape_put_u16(coff + 16, 240);   /* SizeOfOptionalHeader */
     tape_put_u16(coff + 18, 0x0022);/* EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE */
 
@@ -629,6 +651,8 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
     tape_put_u64(opt + 80, 0x10000ULL);       /* SizeOfStackCommit */
     tape_put_u64(opt + 88, 0x100000ULL);      /* SizeOfHeapReserve */
     tape_put_u64(opt + 96, 0x10000ULL);       /* SizeOfHeapCommit */
+    if (image_subsystem()) tape_put_u16(opt + 68, (uint16_t)image_subsystem());
+    if (image_stack()) tape_put_u64(opt + 72, image_stack());
     tape_put_u32(opt + 108, 16);              /* NumberOfRvaAndSizes */
 
     /* Data directories (at opt + 112) */
@@ -656,11 +680,28 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
         tape_put_u32(sh + 20, sfoff[i]);
         tape_put_u32(sh + 36, schr[i]);
     }
+    size_t us_foff = rsrc_foff + rsrc_raw;
+    for (int k = 0; k < nus; k++) {
+        const unsigned char *bp; size_t bn;
+        const char *nm = embed_section(k, &bp, &bn);
+        unsigned char *sh = pe + 0x188 + (6 + k) * 40;
+        memcpy(sh, nm, strlen(nm));
+        tape_put_u32(sh + 8, (uint32_t)bn);
+        tape_put_u32(sh + 12, us_rva[k]);
+        tape_put_u32(sh + 16, (uint32_t)pe_align(bn, 0x200u));
+        if (bn) tape_put_u32(sh + 20, (uint32_t)us_foff);
+        tape_put_u32(sh + 36, 0x40000040u);
+        if (bn) memcpy(pe + us_foff, bp, bn);
+        us_foff += pe_align(bn, 0x200u);
+    }
 
     /* .text */
     if (e->len > 0) memcpy(pe + text_foff, e->code, (size_t)e->len);
     /* .rsrc */
-    if (pe64_rsrc_manifest(pe + rsrc_foff, rsrc_rva) != rsrc_sz) { free(pe); free(sorted_rvas); return -1; }
+    if (emb_rsrc) {
+        if (embed_rsrc_layout(pe + rsrc_foff, rsrc_rva, (const unsigned char *)g_pe64_manifest,
+                                 sizeof g_pe64_manifest - 1u, 0, 0) != rsrc_sz) { free(pe); free(sorted_rvas); return -1; }
+    } else if (pe64_rsrc_manifest(pe + rsrc_foff, rsrc_rva) != rsrc_sz) { free(pe); free(sorted_rvas); return -1; }
 
     /* .rdata: kernel32 IAT (0x00..0x27), Import Dir (0x40..0xb7), kernel32 ILT (0x100..0x127),
      * kernel32 strings (0x128..0x17b), .xdata (0x180), UCRT IATs (0x200..0x29f),
@@ -994,12 +1035,40 @@ struct CxtbLoaded {
     const struct CxtbHostOps *ops;
 };
 
-static unsigned lower_label_slot(const struct TapeLowerSym *slots, unsigned cap, const char *name) {
+static uint32_t lower_label_hash(const char *name) {
     uint32_t h = 2166136261u;
     for (int i = 0; i < 63 && name[i]; i++) h = (h ^ (unsigned char)name[i]) * 16777619u;
-    unsigned i = h & (cap - 1);
+    return h;
+}
+
+static unsigned lower_label_slot(const struct TapeLowerSym *slots, unsigned cap, const char *name) {
+    unsigned i = lower_label_hash(name) & (cap - 1);
     while (slots[i].name[0] && strncmp(slots[i].name, name, 63)) i = (i + 1) & (cap - 1);
     return i;
+}
+
+/* Rehash a linear-probing table in place after realloc doubled it from old
+ * to cap slots (the new half zeroed). Entries move in cluster order,
+ * starting after an empty old slot, so a probe crosses only slots that
+ * already hold their final entry. A probe that wraps past the last slot
+ * could cross an entry not yet moved: return 1 and the caller rebuilds. */
+static int lower_label_regrow(struct TapeLowerSym *slots, unsigned old, unsigned cap) {
+    unsigned s0 = 0;
+    while (s0 < old && slots[s0].name[0]) s0++;
+    if (s0 == old) return old != 0;
+    int wrapped = 0;
+    for (unsigned k = 1; k <= old; k++) {
+        unsigned p = (s0 + k) & (old - 1);
+        if (!slots[p].name[0]) continue;
+        struct TapeLowerSym e;
+        e = slots[p];
+        memset(&slots[p], 0, sizeof slots[p]);
+        unsigned home = lower_label_hash(e.name) & (cap - 1);
+        unsigned j = lower_label_slot(slots, cap, e.name);
+        if (j < home) wrapped = 1;
+        slots[j] = e;
+    }
+    return wrapped;
 }
 
 int tape_lower_label_add(struct TapeLowerLabels *l, const char *name, int offset) {
@@ -1007,14 +1076,22 @@ int tape_lower_label_add(struct TapeLowerLabels *l, const char *name, int offset
     if (l->capacity && l->slots[i].name[0]) return 0;
     if (l->count * 2 == l->capacity) {
         if (l->capacity == TAPE_LOWER_LABEL_SLOTS) return -1;
-        unsigned cap = l->capacity ? l->capacity * 2 : 256;
-        struct TapeLowerSym *slots = calloc(cap, sizeof(*slots));
+        unsigned old = l->capacity, cap = old ? old * 2 : 256;
+        /* Grow in place: realloc keeps the old pages (mremap for a large
+           table), so only the new half is touched before the rehash. */
+        struct TapeLowerSym *slots = realloc(l->slots, (size_t)cap * sizeof(*slots));
         if (!slots) return -1;
-        for (unsigned j = 0; j < l->capacity; j++) {
-            if (!l->slots[j].name[0]) continue;
-            slots[lower_label_slot(slots, cap, l->slots[j].name)] = l->slots[j];
+        memset(slots + old, 0, (size_t)(cap - old) * sizeof(*slots));
+        if (lower_label_regrow(slots, old, cap)) {
+            struct TapeLowerSym *fresh = calloc(cap, sizeof(*fresh));
+            if (!fresh) { l->slots = slots; l->capacity = cap; return -1; }
+            for (unsigned j = 0; j < cap; j++) {
+                if (!slots[j].name[0]) continue;
+                fresh[lower_label_slot(fresh, cap, slots[j].name)] = slots[j];
+            }
+            free(slots);
+            slots = fresh;
         }
-        free(l->slots);
         l->slots = slots;
         l->capacity = cap;
         i = lower_label_slot(slots, cap, name);

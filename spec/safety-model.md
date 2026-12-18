@@ -295,6 +295,65 @@ handle in the replacement region and an unrelated region handle still work.
 Mutation result: Not run. Omitting the epoch comparison must fail the
 stale lookup assertion in the matching-slot-and-generation case.
 
+### S2-HEAP-GUARD: Guard-page heap overflow detection in `cx run --check`
+
+Dependencies: The checked allocator that replaces `malloc`, `calloc`,
+`realloc`, `free` and `strdup` under `cx run --check` on lnx/x86_64 and
+lnx/arm64; out-of-band block metadata (mapping base and length, user base,
+requested size, state, allocation id); the SIGSEGV/SIGBUS handler that
+reads the fault address; and the runtime page size, probed once at
+initialisation (4, 16 or 64 KiB).
+
+Premise: A live block of requested size `n` occupies its own mapping. With
+`na = round_up(n, 16)` and page size `P`, the mapping is `dp + P` bytes where
+`dp = round_up(na + 16, P)`; the user base is `ub = base + dp - na`, so it
+stays 16-byte aligned and `[ub + na, ub + na + P)` is a `PROT_NONE` guard
+page. The `na - n` tail slack bytes (0 to 15) and the 16 bytes before `ub`
+hold an address-derived canary written at allocation. A failed guard
+`mprotect` reports `heap-check-resource-exhausted` rather than returning an
+unguarded block.
+
+State transition: A load or store whose address falls in the guard page of
+a live block faults; the handler names that block and exits 120 with
+`cx-check: ERROR heap-buffer-overflow ... detected=guard-page` before the
+access completes. `free` and `realloc` of a live block first compare both
+canaries; a mismatch exits 120 with `heap-buffer-overflow` (tail) or
+`heap-buffer-underflow` (front) and `detected=canary`. Faults in a
+quarantined block keep their `heap-uaf` and `heap-uaf-after-realloc`
+reports; double, interior and unknown frees keep theirs. Faults outside
+every block restore the default action and re-raise the signal.
+
+Preserved invariant: No access in `[ub + na, ub + na + P)` of a live block
+completes. A write that changes a canary byte of a block that is later freed
+or reallocated is reported before the block is released. Bytes
+`[ub, ub + n)` are never read or changed by the checker, and `ub % 16 == 0`.
+
+Exclusions: Intra-object overflow (one member into the next inside one
+allocation); reads of tail slack or the front canary; a write that stores
+the canary value already in place; slack or front-canary writes to a block
+that is never freed or reallocated (no check at exit); accesses that skip
+past the guard page into another mapping (an underflow beyond the 16-byte
+front canary may land in the guard page of the adjacent block and is then
+reported against that block); stack, static and other non-heap memory;
+memory from allocators other than the checked one; other targets, `cx
+build`, and threads.
+
+Red-first test: `tools/check-tape-heap-safety.cx` requires exit 120 and the
+named kind for nine cases: `p[n]` with `n % 16 == 0`, a slack write freed,
+a read one past the end, a write 4000 bytes past the end, `memcpy` of
+`n + 1` bytes, a write past a `realloc`-grown block, slack corruption
+detected by `realloc`, `calloc` overflow, and `p[-1]` detected at `free`.
+
+Valid control: The same tool writes the last byte of 18 sizes from 1 to
+65537, checks 16-byte alignment of every result (including `malloc(0)`,
+`calloc` and `realloc`), allocates 3000001 bytes, holds 2000 live blocks,
+and checks data kept by growing and shrinking `realloc`.
+
+Mutation result: Both killed by `tools/check-mutation.cx`
+(`heap-check-no-guard-page`: the guard page left readable and writable;
+`heap-check-free-skips-canary`: `free` skips the canary check). lnx/arm64
+uses the same runtime source and handler; its native evidence comes from CI.
+
 ## S3 safe-module checker
 
 ### S3-BORROW: Lifetime-bounded shared and mutable access

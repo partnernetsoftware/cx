@@ -1,0 +1,14 @@
+# base/ — cx base surface contract
+
+This directory holds the base-surface contract and scope tables for `cx` (per `freeze-spec`
+layered sealing):
+
+- `base/libc-scope.tsv`: authoritative allowlist of C99 prelude macros provided implicitly to
+  `.cx` translation units, grouped by C99 standard header (`stdint.h`, `limits.h`, `float.h`,
+  `stdbool.h`). Enforced by `tools/check-prelude-macros.cx`: any extra macro name in
+  `src/cx_main.cx` (`pp_cx_prelude_lookup` / `pp_cx_prelude_fn_def`) outside this table fails
+  the gate.
+- `facts/base-surface.tsv`: generated inventory of all compiler-provided base-surface symbols,
+  types, constants, and headers.
+- `facts/base-escapes.tsv`: append-only ledger of consumer-driven base-surface changes
+  (`kind=escape` vs `kind=mismatch-fix`).

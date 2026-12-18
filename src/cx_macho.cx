@@ -5,6 +5,7 @@
  * Zero external assembler/linker dependencies. */
 
 #pragma cx use compiler.cx_module_io
+#pragma cx use compiler.cx_embed
 
 static void m_put32(unsigned char *p, uint32_t v) {
     p[0] = (unsigned char)(v & 0xff);
@@ -56,7 +57,12 @@ static int m_import_count;
 static int m_thunk[16];
 static const char *m_symbol[16];
 
-void cx_macho_begin(void) { m_import_count = 0; }
+/* Legacy x86_64 passes code, zero gap and initialized data as one image; the
+ * code length splits it into r-x __TEXT and rw- __DATA. */
+static uint32_t m_x64_text_len = 0xffffffffu;
+void cx_macho_x64_text(uint32_t len) { m_x64_text_len = len; }
+
+void cx_macho_begin(void) { m_import_count = 0; m_x64_text_len = 0xffffffffu; }
 int cx_macho_prefix(void) { return m_import_count > 8 ? 128 : m_import_count ? 64 : 0; }
 
 int cx_macho_thunk(const char *name, int offset) {
@@ -247,6 +253,24 @@ static const uint32_t m_commands[] = {
     0x32, 24, 1, 0xe0000u, 0xe0000u, 0 /* LC_BUILD_VERSION */
 };
 
+/* Program-supplied sections (src/cx_embed.cx): SEG,sect.  __TEXT sections fill whole pages
+ * after the code page run (both code generators add embed_macho_text_pages() to their
+ * __DATA base); any other segment becomes its own read-only segment after __DATA. */
+struct MachUser {
+    char seg[17], sect[17];
+    const unsigned char *p;
+    uint64_t n, off;    /* file offset; the address is vmaddr + off inside __TEXT */
+};
+
+static void m_user_section(unsigned char *s, const struct MachUser *u, uint64_t addr) {
+    memcpy(s, u->sect, strlen(u->sect));
+    memcpy(s + 16, u->seg, strlen(u->seg));
+    m_put64(s + 32, addr);
+    m_put64(s + 40, u->n);
+    m_put32(s + 48, (uint32_t)u->off);
+    m_put32(s + 52, 4);  /* 16-byte alignment */
+}
+
 static int emit_macho64_common(const char *out_path, uint32_t cputype, uint32_t cpusubtype,
                                const unsigned char *code, size_t code_len, const struct MachTape *t) {
     int arm = cputype == 0x0100000cu;
@@ -255,10 +279,39 @@ static int emit_macho64_common(const char *out_path, uint32_t cputype, uint32_t 
     uint32_t text_off = 0x1000u;
     uint32_t code_off = text_off + (t && arm ? 4 : 0);
     if (code_len > 0xffffffffULL) return -1;
-    uint64_t text_seg_sz = (code_off + (uint64_t)code_len + 0x3fffULL) & ~0x3fffULL;
+    int legacy_x64 = !t && !arm;
+    uint64_t text_len = code_len;
+    if (legacy_x64) {
+        if (m_x64_text_len > code_len) return -1;
+        text_len = m_x64_text_len;
+    }
+    struct MachUser u[8];
+    int nu = embed_section_count(), ntext = 0;
+    uint64_t text_end = (code_off + text_len + 0x3fffULL) & ~0x3fffULL;
+    if (text_end < 0x4000ULL) text_end = 0x4000ULL;
+    uint64_t text_pages = text_end + embed_macho_text_pages();
+    for (int i = 0; i < nu; i++) {
+        const unsigned char *p; size_t n;
+        const char *name = embed_section(i, &p, &n);
+        const char *c = strchr(name, ',');
+        memset(&u[i], 0, sizeof u[i]);
+        memcpy(u[i].seg, name, (size_t)(c - name));
+        memcpy(u[i].sect, c + 1, strlen(c + 1));
+        u[i].p = p;
+        u[i].n = n;
+        if (!strcmp(u[i].seg, "__TEXT")) {
+            u[i].off = (text_end + 15) & ~15ULL;
+            text_end = u[i].off + n;
+            ntext++;
+        }
+    }
+    uint64_t text_seg_sz = text_pages;
     uint64_t data_off = text_seg_sz;
-    uint64_t data_seg_sz = 0x4000ULL;
+    uint64_t data_file = code_off + (uint64_t)code_len > data_off ? code_off + (uint64_t)code_len - data_off : 0;
+    uint64_t data_seg_sz = data_file ? (data_file + 0x3fffULL) & ~0x3fffULL : 0x4000ULL;
+    if (data_file && count && data_file < 0x1000ULL) return -1; /* objects start past the GOT page */
     uint64_t data_vmsz = 0x2000000ULL; /* default emitters reserve 32 MiB */
+    if (legacy_x64 && data_file) data_vmsz += data_seg_sz; /* bss follows the file-backed data */
     uint64_t got_size = (uint64_t)count * 8;
     if (t) {
         uint64_t used = got_size + t->data_len;
@@ -266,7 +319,23 @@ static int emit_macho64_common(const char *out_path, uint32_t cputype, uint32_t 
         data_vmsz = (used + t->bss + 0x3fffULL) & ~0x3fffULL;
         if (data_vmsz < data_seg_sz) data_vmsz = data_seg_sz;
     }
-    uint64_t le_off = data_off + data_seg_sz;
+    /* other segments: one per distinct name, in request order, each page aligned */
+    uint64_t xseg = 0;
+    for (int i = 0; i < nu; i++) {
+        if (!strcmp(u[i].seg, "__TEXT")) continue;
+        int first = 1;
+        for (int k = 0; k < i; k++) if (!strcmp(u[k].seg, u[i].seg)) first = 0;
+        if (!first) continue;
+        uint64_t start = data_off + data_seg_sz + xseg, cur = start;
+        for (int k = i; k < nu; k++) {
+            if (strcmp(u[k].seg, u[i].seg)) continue;
+            u[k].off = (cur + 15) & ~15ULL;
+            cur = u[k].off + u[k].n;
+        }
+        xseg += ((cur - start) + 0x3fffULL) & ~0x3fffULL;
+        if (cur == start) xseg += 0x4000;
+    }
+    uint64_t le_off = data_off + data_seg_sz + xseg;
     if (le_off > 0xffffffffULL) return -1;
     struct MachLink l;
     if (m_link(&l, 0, names, count, t != 0)) return -1;
@@ -275,7 +344,7 @@ static int emit_macho64_common(const char *out_path, uint32_t cputype, uint32_t 
     uint64_t sigoff = (stroff + l.strings + 15) & ~15ULL;
     if (sigoff > 0xffffffffULL) return -1;
     uint64_t sigsize = 128 + ((sigoff + 4095) >> 12) * 32;
-    uint64_t le_filesz = (t || arm) ? sigoff + sigsize - le_off : 0x1000ULL;
+    uint64_t le_filesz = sigoff + sigsize - le_off;
     uint64_t le_vmsz = (le_filesz + 0x3fffULL) & ~0x3fffULL;
     uint64_t total_sz = le_off + le_filesz;
     uint64_t vmaddr = 0x100000000ULL;
@@ -292,19 +361,24 @@ static int emit_macho64_common(const char *out_path, uint32_t cputype, uint32_t 
 
     m_segment(buf + off, "__PAGEZERO", 0, vmaddr, 0, 0, 0, 0);
     off += 72; ncmds++;
-    /* Only legacy x64 keeps globals in __TEXT. */
-    m_segment(buf + off, "__TEXT", vmaddr, text_seg_sz, 0, text_seg_sz, !t && !arm ? 7 : 5, 1);
+    m_segment(buf + off, "__TEXT", vmaddr, text_seg_sz, 0, text_seg_sz, 5, 1 + (unsigned)ntext);
     {
         unsigned char *sec = buf + off + 72;
         memcpy(sec + 0,  "__text", 6);
         memcpy(sec + 16, "__TEXT", 6);
         m_put64(sec + 32, vmaddr + text_off);
-        m_put64(sec + 40, (uint64_t)code_len + code_off - text_off);
+        m_put64(sec + 40, text_len + code_off - text_off);
         m_put32(sec + 48, text_off);
         m_put32(sec + 52, 2);
         m_put32(sec + 64, 0x80000400u);
+        for (int i = 0; i < nu; i++) {
+            if (strcmp(u[i].seg, "__TEXT")) continue;
+            sec += 80;
+            m_user_section(sec, &u[i], vmaddr + u[i].off);
+            if (u[i].n) memcpy(buf + u[i].off, u[i].p, (size_t)u[i].n);
+        }
     }
-    off += 152; ncmds++;
+    off += 152 + 80 * (uint32_t)ntext; ncmds++;
 
     /* 3. LC_SEGMENT_64 __DATA, with optional pointer slots. */
     unsigned nsects = (count != 0) + (t && t->data_len) + (t && t->bss);
@@ -323,7 +397,32 @@ static int emit_macho64_common(const char *out_path, uint32_t cputype, uint32_t 
         off += 80;
     }
 
-    m_segment(buf + off, "__LINKEDIT", vmaddr + data_off + data_vmsz, le_vmsz, le_off, le_filesz, 1, 0);
+    uint64_t xvm = vmaddr + data_off + data_vmsz, xfile = data_off + data_seg_sz;
+    for (int i = 0; i < nu; i++) {
+        if (!strcmp(u[i].seg, "__TEXT")) continue;
+        int first = 1;
+        unsigned ns = 0;
+        for (int k = 0; k < i; k++) if (!strcmp(u[k].seg, u[i].seg)) first = 0;
+        if (!first) continue;
+        uint64_t end = xfile;
+        for (int k = i; k < nu; k++)
+            if (!strcmp(u[k].seg, u[i].seg)) { ns++; end = u[k].off + u[k].n; }
+        uint64_t size = ((end - xfile) + 0x3fffULL) & ~0x3fffULL;
+        if (!size) size = 0x4000;
+        m_segment(buf + off, u[i].seg, xvm, size, xfile, size, 1, ns);
+        unsigned char *sec = buf + off + 72;
+        for (int k = i; k < nu; k++) {
+            if (strcmp(u[k].seg, u[i].seg)) continue;
+            m_user_section(sec, &u[k], xvm + (u[k].off - xfile));
+            if (u[k].n) memcpy(buf + u[k].off, u[k].p, (size_t)u[k].n);
+            sec += 80;
+        }
+        off += 72 + 80 * ns; ncmds++;
+        xvm += size;
+        xfile += size;
+    }
+
+    m_segment(buf + off, "__LINKEDIT", xvm, le_vmsz, le_off, le_filesz, 1, 0);
     off += 72; ncmds++;
 
     /* 5. LC_DYLD_INFO_ONLY */
@@ -356,17 +455,16 @@ static int emit_macho64_common(const char *out_path, uint32_t cputype, uint32_t 
 
     for (unsigned i = 0; i < sizeof m_commands / 4; i++)
         m_put32(buf + off + i * 4, m_commands[i]);
+    if (image_stack()) m_put64(buf + off + 48, image_stack()); /* LC_MAIN stacksize */
     memcpy(buf + off + 12, "/usr/lib/dyld", 14);
     memcpy(buf + off + 32 + 24 + 24, "/usr/lib/libSystem.B.dylib", 27);
     off += sizeof m_commands; ncmds += 4;
 
-    if (t || arm) {
-        m_put32(buf + off, 0x1d); /* LC_CODE_SIGNATURE */
-        m_put32(buf + off + 4, 16);
-        m_put32(buf + off + 8, (unsigned)sigoff);
-        m_put32(buf + off + 12, (unsigned)sigsize);
-        off += 16; ncmds++;
-    }
+    m_put32(buf + off, 0x1d); /* LC_CODE_SIGNATURE */
+    m_put32(buf + off + 4, 16);
+    m_put32(buf + off + 8, (unsigned)sigoff);
+    m_put32(buf + off + 12, (unsigned)sigsize);
+    off += 16; ncmds++;
 
     /* mach_header_64 at offset 0 */
     m_put32(buf + 0,  0xfeedfacfu);
@@ -377,7 +475,8 @@ static int emit_macho64_common(const char *out_path, uint32_t cputype, uint32_t 
     m_put32(buf + 20, off - 32);
     m_put32(buf + 24, !t && !arm ? 0x00000085u : 0x00200085u); /* MH_PIE except legacy x64 */
 
-    if (code_len) memcpy(buf + code_off, code, code_len);
+    if (text_len) memcpy(buf + code_off, code, (size_t)text_len);
+    if (legacy_x64 && data_file) memcpy(buf + data_off, code + (data_off - code_off), (size_t)data_file);
     if (m_link(&l, buf + le_off, names, count, t != 0)) { free(buf); return -1; }
     if (t) {
         /* __DATA is page aligned, so a single ADRP sets the fourth LC_MAIN argument. */
@@ -392,7 +491,7 @@ static int emit_macho64_common(const char *out_path, uint32_t cputype, uint32_t 
             m_put64(buf + data_off + (uint64_t)i * 8, vmaddr + target + t->offsets[i]);
         }
     } else if (count) m_thunks(buf, (unsigned)data_off, arm);
-    if (t || arm) m_sign(buf, (unsigned)sigoff, (unsigned)sigsize, (unsigned)text_seg_sz);
+    m_sign(buf, (unsigned)sigoff, (unsigned)sigsize, (unsigned)text_seg_sz);
 
     int wr = module_write_file_parts(out_path, buf, (size_t)total_sz, 0, 0, 0, 0, 0);
     free(buf);

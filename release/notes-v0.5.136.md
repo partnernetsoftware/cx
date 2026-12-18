@@ -41,6 +41,8 @@
   - `arena-unified`: `+2.0%` (`2000` milli across `fib`, `refuse_ratchet`, `libc_parity`, `cross_gen`; `cc`, `2026-12-17`)
   - Sum of accepted Ir increases: `+6.2%`; effective gate ceiling `min(5.0% + 6.2%, 8.0%) = 8.0%` (single-version hard cap)
 
+- **macOS 26 Intel `__TEXT` `rwx` rejection**: On Intel Macs running macOS 26, `osx/x86_64` binaries and `cx.com` fail at launch (`Abort 6`) because `dyld` rejects `rwx` `__TEXT` (tracked for `v0.5.137`).
+
 ## Platform Status
 
 The release targets Linux, macOS, and Windows on x86_64 and ARM64. The final release is gated on native 6-target CI and Tape self-host verification on the frozen commit.
@@ -48,3 +50,9 @@ The release targets Linux, macOS, and Windows on x86_64 and ARM64. The final rel
 ## Freeze evidence
 
 With `cx-pkgs` pinned to `e4e3fd3dd4f937016dd5c52ce9df586facedd733`, `proxy.chain` and `proxy.config` compiled successfully on all six targets (12/12, exit status 0, an output artifact for every build). The artifacts were not executed in this check.
+- Unsized array initializer miscounted (silent wrong size): on the default backend an unsized array initializer can get the wrong element count, and so a wrong `sizeof`. On x86_64 this hits local and block-static arrays (`T a[] = {...}`, `T a[][N] = {...}`) when the list contains a comment with a comma, quote or brace, a `','` character literal, a call whose arguments contain commas, a comment after the trailing comma, or a string ending in `\\`. On arm64 it hits a comment between an element and its comma. `--via-tape` is not affected. Tracked for v0.5.137. See `docs/KNOWN-ISSUES.md#10`.
+- `win/x86_64 --via-tape` UCRT import stub argument register mapping bug (`calloc` not zeroed, `_write` returns `-1`). See `docs/KNOWN-ISSUES.md#11`; tracked for `v0.5.137`.
+- Legacy x86_64 backend `struct T a = src;` and struct array indexing use `slots * 8` stride instead of `sizeof(T)` when `sizeof(T) % 8 != 0` (silent wrong element). See `docs/KNOWN-ISSUES.md#12`; tracked for `v0.5.137`.
+- Legacy x86_64/arm64 backend silently drops `goto` (>64) or labels (>32) within a single function. See `docs/KNOWN-ISSUES.md#13`; tracked for `v0.5.137`.
+- Default x86_64 backend drops row type when 2D/3D arrays are used as values (`sizeof *m` and `m + 1` wrong, may crash; confirmed on this release). See `docs/KNOWN-ISSUES.md#14`; tracked for `v0.5.137`.
+- Array length with cast treated as VLA and negative array length accepted. See `docs/KNOWN-ISSUES.md#15`; tracked for `v0.5.137`.
