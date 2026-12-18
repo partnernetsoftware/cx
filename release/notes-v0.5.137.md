@@ -1,8 +1,8 @@
 # cx v0.5.137 Release Notes
 
 - **Version**: `v0.5.137`
-- **Pre-freeze parent commit**: `eeae0aa860403d44f06dce0ce80a30e4ab939393`
-- **Pinned `cx-pkgs` commit**: `49456b3711a55c2073b586c6f76ee19d4a100644`
+- **Pre-freeze parent commit**: `13130ff00b535a2f7ae9319d4f50d5cb2334eda9`
+- **Pinned `cx-pkgs` commit**: `cf477bf84ef4948d3fb6a7e965a460b957c4d249`
 - Release tag: Pending
 - Release assets (six targets): Pending
 - Windows Authenticode signing: Pending
@@ -10,7 +10,7 @@
 
 ## Behaviour Changes
 
-- **Implicit function declaration refusal (`CXM-implicit-decl`)**: Calling a function before its declaration or prototype now fails at compile time with `CXM-implicit-decl`. Fix: add a forward declaration/prototype before the call site. Note: `cx-pkgs` `testx.check < 0.2.13` is affected and requires upgrading or adding prototypes.
+- **Implicit function declaration refusal (`CXM-implicit-decl`)**: Calling a function before its declaration or prototype now fails at compile time with `CXM-implicit-decl`. Add a declaration or prototype before the call site. The pinned `cx-pkgs` includes the forward declarations for `pkgs/proxy`, `pkgs/dbus`, `pkgs/mail`, and `pkgs/rfb`; older `testx.check` versions below 0.2.13 also need an upgrade or forward declarations.
 - **`assert` respects `NDEBUG`**: `assert(expr)` now compiles out when `NDEBUG` is defined, matching C99 behaviour.
 - **Memory safety `--check` mode**: Adds opt-in compile-time and runtime memory safety checking under `--check` (covering `heap-guard`, `uninit`, and `borrow`).
 
@@ -38,8 +38,10 @@
 ## Known issues
 
 - **Linux ELF `W^X`**: Enforcement of `W^X` on Linux ELF outputs is deferred to `v0.5.138` (retains the 5 baseline rows in `facts/wx-segments-baseline.tsv`).
-- **ARM64 legacy `const-assign`**: Rejecting assignment through `const`-qualified objects on the legacy ARM64 backend is deferred to `v0.5.138`.
+- **`const` assignment diagnostics**: Rejecting assignment through `const`-qualified objects on the legacy ARM64 backend, including the related `typedef const struct` writes on x86_64 and under `--via-tape`, is deferred to `v0.5.138`.
 - **x86_64 default backend unary `~` in file-scope constant expressions**: The x86_64 default backend rejects unary `~` in file-scope constant expressions (tracked for `v0.5.138`).
+- **Parallel `cx` invocations sharing `TMPDIR`**: Parallel `cx` invocations sharing the same `TMPDIR` can race when writing interface cache files (`cannot write the interface ...`). Set a per-process `TMPDIR` as a workaround (tracked for `v0.5.138`).
+- **Existing Linux x86_64 package-check compile refusals**: Both v0.5.136 and v0.5.137 refuse six checks with the pinned `cx-pkgs`: `pkgs/sqlite/check-db.cx`, `ports/grep/tests/check-grep.cx`, `std/libc/tests/check-snprintf-many-30.cx`, `std/sys/tests/check-ffi.cx`, `std/sys/tests/check-win-proc-ffi.cx`, and `tools/check-no-test-shrink.cx`. These checks are tracked for `v0.5.138`.
 
 ## Platform Status
 
