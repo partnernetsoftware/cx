@@ -1,8 +1,8 @@
 # cx v0.5.138 Release Notes
 
 - **Version**: `v0.5.138`
-- **Pre-freeze parent commit**: `a8d8ae5db1d8e835fdd88d408636bd801785cdff` (update at freeze)
-- **Pinned `cx-pkgs` commit**: `b572aed6374e7b3b6aa3346ab4c4b03ae8f9f400` (re-read `std.lock.tsv` at freeze)
+- **Pre-freeze parent commit**: `b51c664557d7358262215cbf88b2d4d003dd173e`
+- **Pinned `cx-pkgs` commit**: `e4219db4b0487cb9588a2dd617c96b66bd4f31e5`
 - Release tag: Pending
 - Release assets (six targets): Pending
 - Windows Authenticode signing: Pending
@@ -30,7 +30,6 @@
 ## New Features and Improvements
 
 - **Windows `--via-tape` direct UCRT integration**: `malloc`, `getenv`, `time`, and `abort` link directly to system UCRT with consistent `atexit` and exit-code semantics.
-- **Signing chain `macos-arm64` backup runner**: Adds explicit `mac_arm_runner` selection (`macos-15` default, `m4pro` and `macos-14` backups) in `release-sign-publish.yml` and `windows-signing.yml`.
 - **Base-freeze debt & documentation gates**: Adds `facts/freeze-exceptions.tsv`, expands `tools/check-doc-state.cx` to cover all 27 `plans/*.md` files, and aligns `prd.md` roadmap with `F` clause milestones.
 
 ## Known issues
@@ -40,10 +39,19 @@
 
 ## Freeze evidence
 
-<!-- FREEZE_SWEEP_RECEIPT: populated at freeze with cx-pkgs full compile sweep receipt -->
+The pinned package sweep compared the public v0.5.137 compiler with the v0.5.138 candidate, using a clean `HOME` and four concurrent compiles. The candidate compiled 309 of 315 checks in both isolated `TMPDIR` and shared `/tmp`, with zero new refusals. The v0.5.137 baseline compiled 309 in isolation and 215 with shared `/tmp`; the 94 additional baseline refusals in `/tmp` all reported interface-cache write failures.
+
+Both compilers refused these six checks in both environments: `pkgs/sqlite/check-db.cx`, `pkgs/vm/check-vm.cx`, `ports/grep/tests/check-grep.cx`, `std/libc/tests/check-snprintf-many-30.cx`, `std/sys/tests/check-ffi.cx`, and `std/sys/tests/check-win-proc-ffi.cx`.
+
+Sweep receipt SHA-256: `b5436f9d51ca9e8d6211f3319cc3fed551c32be8314f6eea32ff7969901dbd71`.
 
 ## Platform Status
 
-<!-- GENERATED_PLATFORM_SECTION: populated at freeze from 6-target native CI and Tape self-host verification -->
+| Platform | Local package compilation | Native release qualification |
+|---|---|---|
+| Linux x86_64 | 305/311 checks compiled in each environment | Pending on the frozen commit |
+| Linux ARM64 | Not part of the local package sweep | Pending on the frozen commit |
+| macOS x86_64 and ARM64 | Not part of the local package sweep | Pending on the frozen commit |
+| Windows x86_64 and ARM64 | 4/4 cross-compilation probes in each environment; not executed | Pending on the frozen commit |
 
-The release targets Linux, macOS, and Windows on x86_64 and ARM64. The final release is gated on native 6-target CI and Tape self-host verification on the frozen commit.
+Publication requires native qualification on all six targets and Tape self-host evidence on the frozen commit.
