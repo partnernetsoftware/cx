@@ -301,7 +301,10 @@ Dependencies: The checked allocator that replaces `malloc`, `calloc`,
 `realloc`, `free` and `strdup` under `cx run --check` on lnx/x86_64 and
 lnx/arm64; out-of-band block metadata (mapping base and length, user base,
 requested size, state, allocation id); the SIGSEGV/SIGBUS handler that
-reads the fault address; and the runtime page size, probed once at
+reads the fault address, entered through a C-ABI entry stub that the Tape
+lowerer emits into the image text (`__cx_centry`), with a separate
+`rt_sigreturn` restorer, so no page is written and then made executable at
+run time; and the runtime page size, probed once at
 initialisation (4, 16 or 64 KiB).
 
 Premise: A live block of requested size `n` occupies its own mapping. With
@@ -348,10 +351,16 @@ Valid control: The same tool writes the last byte of 18 sizes from 1 to
 65537, checks 16-byte alignment of every result (including `malloc(0)`,
 `calloc` and `realloc`), allocates 3000001 bytes, holds 2000 live blocks,
 and checks data kept by growing and shrinking `realloc`.
+The native-entry check runs a `--check` program that compares its
+anonymous executable mappings before and after the first allocation, and
+requires the installed SIGSEGV handler to lie in the file-backed image text
+with a restorer distinct from it; its control makes one page executable
+between the two snapshots and must be seen.
 
-Mutation result: Both killed by `tools/check-mutation.cx`
+Mutation result: All three killed by `tools/check-mutation.cx`
 (`heap-check-no-guard-page`: the guard page left readable and writable;
-`heap-check-free-skips-canary`: `free` skips the canary check). lnx/arm64
+`heap-check-free-skips-canary`: `free` skips the canary check;
+`heap-check-restorer-is-handler`: the restorer points back at the handler). lnx/arm64
 uses the same runtime source and handler; its native evidence comes from CI.
 
 ## S3 safe-module checker
