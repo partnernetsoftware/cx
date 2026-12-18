@@ -14,7 +14,8 @@
    object, a prototype the module does not define, a module macro inside an exported item, an export under #if and a
    reserved name prefix are refused by name.  Collisions (one function exported by two modules, a unit defining a
    name a module exports, one type name from two modules a unit can see) are refused before compilation.
-   Each CXIF is written once, content-addressed, to $TMPDIR/ua-cxif-<user>/<sha16>.h (a 0700 directory the invoking
+   Each CXIF is written once, content-addressed, to <tmp>/ua-cxif-<user>/<sha16>.h, <tmp> the first of $TMPDIR,
+   %TEMP%, %TMP% that is set and not a file-system root, else /tmp (a 0700 directory the invoking
    user owns; a temp file renamed into place, so concurrent invocations never see a partial file, and an entry whose
    bytes differ is a miss that is replaced); its bytes depend on the module
    bytes, this generator, and a matching cxpack.tsv row when one exists.  .c units are never scanned and their include list is exactly the -include list.
@@ -2272,6 +2273,25 @@ static int cxm_ud(char *d, unsigned long v) {
     return k;
 }
 
+/* 1 when D names a file-system root: "", "/", "//", "C:", "C:\", "\\" (trailing separators ignored) */
+static int cxm_rootdir(char *d) {
+    int n = 0;
+    while (d[n]) n = n + 1;
+    while (n > 0 && (d[n - 1] == '/' || d[n - 1] == '\\')) n = n - 1;
+    return n == 0 || (n == 2 && d[1] == ':');
+}
+/* the temp directory: $TMPDIR, then %TEMP% and %TMP% (Windows), then /tmp; a value naming a
+   file-system root is skipped, so nothing is ever created directly in a root */
+static char *cxm_tmpdir(void) {
+    char *names[3]; char *td; int k = 0;
+    names[0] = "TMPDIR"; names[1] = "TEMP"; names[2] = "TMP";
+    while (k < 3) {
+        td = getenv(names[k]);
+        if (td && td[0] && !cxm_rootdir(td)) return td;
+        k = k + 1;
+    }
+    return "/tmp";
+}
 /* 1 when cxm_out equals the bytes of PATH (a short or torn file is a miss) */
 static int cxm_same(char *path) {
     int n = cxm_rd(path, cxm_cmp, CXM_IFMAX);
@@ -2303,8 +2323,7 @@ static int cxm_cache_dir(char *dir, char *probe) {
 int cxm_put(char *path) {
     char hex[65]; char tmp[CXM_PATHW]; char *td; char *usr; int p; int k; int d; char ch;
     cxm_outsha(hex);
-    td = getenv("TMPDIR"); if (td == 0 || td[0] == 0) td = getenv("TEMP");   /* TEMP: Windows, as the forwarding unit */
-    if (td == 0 || td[0] == 0) td = "/tmp";
+    td = cxm_tmpdir();
     usr = getenv("USER");
     if (usr == 0 || usr[0] == 0) usr = getenv("LOGNAME");
     if (usr == 0 || usr[0] == 0) usr = getenv("USERNAME");
@@ -2360,8 +2379,7 @@ int cxm_rewrite(int v, char *sym, char *alias, char *out) {
     char *td; int n; int k; int p;
     n = cxm_rd(cxm_arg[v], cxm_cmp, CXM_IFMAX);
     if (n < 0) return 1;
-    td = getenv("TMPDIR"); if (td == 0 || td[0] == 0) td = getenv("TEMP");   /* TEMP: Windows, as the forwarding unit */
-    if (td == 0 || td[0] == 0) td = "/tmp";
+    td = cxm_tmpdir();
     p = cxm_cpy(out, td, CXM_PATHW - 40);
     k = cxm_cpy(out + p, "/ua-bodysrc-", 12); p = p + k;
     cxm_nout = 0;
@@ -2386,8 +2404,7 @@ int cxm_rewrite_multi(int u, int v, char *out) {
     char *td; int n; int k; int p;
     n = cxm_rd(cxm_arg[v], cxm_cmp, CXM_IFMAX);
     if (n < 0) return 1;
-    td = getenv("TMPDIR"); if (td == 0 || td[0] == 0) td = getenv("TEMP");
-    if (td == 0 || td[0] == 0) td = "/tmp";
+    td = cxm_tmpdir();
     p = cxm_cpy(out, td, CXM_PATHW - 40);
     k = cxm_cpy(out + p, "/ua-bodysrc-", 12); p = p + k;
     cxm_nout = 0;
