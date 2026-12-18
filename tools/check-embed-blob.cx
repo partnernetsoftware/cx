@@ -299,6 +299,91 @@ static uint64_t macho_stacksize(const unsigned char *b, size_t n) {
     return ~0ULL;
 }
 
+/* Mach-O: a section's address, file offset and size; a segment's vmaddr. */
+static int macho_sect(const unsigned char *b, size_t n, const char *seg, const char *sect,
+                      uint64_t *addr, uint64_t *fo, uint64_t *size) {
+    if (n < 32 || rd32(b) != 0xfeedfacfu) return 0;
+    uint32_t nc = rd32(b + 16), off = 32;
+    for (uint32_t i = 0; i < nc && off + 8 <= n; i++) {
+        uint32_t cmd = rd32(b + off), sz = rd32(b + off + 4);
+        if (sz < 8 || off + sz > n) return 0;
+        if (cmd == 0x19) {
+            uint32_t ns = rd32(b + off + 64);
+            if (72 + (uint64_t)ns * 80 > sz) return 0;
+            if (!sect && !strncmp((const char *)b + off + 8, seg, 16)) {
+                *addr = rd64(b + off + 24); *fo = rd64(b + off + 40); *size = rd64(b + off + 32);
+                return 1;
+            }
+            for (uint32_t k = 0; sect && k < ns; k++) {
+                const unsigned char *s = b + off + 72 + k * 80;
+                if (strncmp((const char *)s, sect, 16) || strncmp((const char *)s + 16, seg, 16)) continue;
+                *addr = rd64(s + 32); *size = rd64(s + 40); *fo = rd32(s + 48);
+                return *fo + *size <= n;
+            }
+        }
+        off += sz;
+    }
+    return 0;
+}
+
+/* A __TEXT,* block adds whole pages to __TEXT, so __DATA (and the __got at its base) moves by
+ * D.  The code is the same program: every __text field that changed must be a reference that
+ * moved by exactly D (x86_64: a 32-bit displacement or address; arm64: an ADRP page delta of
+ * D >> 12), and at least one must have moved.  A reference still aimed at the old __DATA
+ * reads the embedded bytes as GOT slots. */
+static void macho_refs_follow_data(const char *name, const char *tgt, int tape,
+                                   const unsigned char *p, size_t pn, const unsigned char *e, size_t en) {
+    char why[400];
+    uint64_t pa, pf, ps, ea, ef, es, pd, ed, x, y;
+    if (!macho_sect(p, pn, "__TEXT", "__text", &pa, &pf, &ps) ||
+        !macho_sect(e, en, "__TEXT", "__text", &ea, &ef, &es) ||
+        !macho_sect(p, pn, "__DATA", 0, &pd, &x, &y) || !macho_sect(e, en, "__DATA", 0, &ed, &x, &y)) {
+        snprintf(why, sizeof why, "target=%s tape=%d __text or __DATA missing", tgt, tape);
+        fail(name, why);
+        return;
+    }
+    uint64_t delta = ed - pd;
+    if (pa != ea || ps != es || ed <= pd || (delta & 0x3fff)) {
+        snprintf(why, sizeof why, "target=%s tape=%d __text %llx+%llx vs %llx+%llx, __DATA %llx -> %llx",
+                 tgt, tape, (unsigned long long)pa, (unsigned long long)ps, (unsigned long long)ea,
+                 (unsigned long long)es, (unsigned long long)pd, (unsigned long long)ed);
+        fail(name, why);
+        return;
+    }
+    const unsigned char *a = p + pf, *b = e + ef;
+    int arm = !strcmp(tgt, "osx/arm64"), moved = 0;
+    for (uint64_t i = 0; i < ps; i++) {
+        if (a[i] == b[i]) continue;
+        uint64_t at = ~0ULL;
+        if (arm) {
+            uint64_t w = i & ~3ULL;
+            uint32_t u = rd32(a + w), v = rd32(b + w);
+            uint32_t pu = ((u >> 29) & 3) | (((u >> 5) & 0x7ffff) << 2);
+            uint32_t pv = ((v >> 29) & 3) | (((v >> 5) & 0x7ffff) << 2);
+            if (w + 4 <= ps && (u & 0x9f00001fu) == (v & 0x9f00001fu) && (u & 0x9f000000u) == 0x90000000u &&
+                ((pv - pu) & 0x1fffff) == (uint32_t)(delta >> 12))
+                at = w;
+        } else {
+            for (uint64_t s = i >= 3 ? i - 3 : 0; s <= i && at == ~0ULL; s++)
+                if (s + 4 <= ps && rd32(b + s) - rd32(a + s) == (uint32_t)delta) at = s;
+        }
+        if (at == ~0ULL) {
+            snprintf(why, sizeof why, "target=%s tape=%d __text+0x%llx changed but did not move by 0x%llx",
+                     tgt, tape, (unsigned long long)i, (unsigned long long)delta);
+            fail(name, why);
+            return;
+        }
+        moved++;
+        i = at + 3;
+    }
+    if (!moved) {
+        snprintf(why, sizeof why, "target=%s tape=%d __DATA moved by 0x%llx (%llx -> %llx) but no __text "
+                 "reference moved; code still addresses the embedded __TEXT bytes", tgt, tape,
+                 (unsigned long long)delta, (unsigned long long)pd, (unsigned long long)ed);
+        fail(name, why);
+    }
+}
+
 /* ---------------------------------------------------------------- driver */
 
 static const char *const k_targets[6] = {
@@ -580,6 +665,33 @@ static void macho_cases(const char *tgt, int tape) {
     if ((b = build_ok("macho-new-segment", src, tgt, tape, e2, &n))) {
         expect_blob("macho-new-segment", tgt, tape, macho_section(b, n, "__CX", "__blob"), g_payload, 33);
         free(b);
+    }
+    /* A multi-page __TEXT block under a program that calls imports and reads data. */
+    {
+        /* The default backend imports only through signal(); Tape imports libSystem calls and
+         * reaches its data through the same slot table. */
+        static const char refs[] =
+            "#include <stdio.h>\n#include <stdlib.h>\n#include <signal.h>\nstatic int g = 7;\n"
+            "static void h(int s) { (void)s; }\nint main(void) {\n#ifndef TAPE\n    signal(SIGINT, h);\n#endif\n"
+            "    char *q = malloc(8);\n    free(q);\n    printf(\"%d\\n\", g);\n    return 0;\n}\n";
+        char rsrc[600], text[700];
+        path_of(rsrc, sizeof rsrc, tape ? "macho-refs-tape.c" : "macho-refs.c");
+        snprintf(text, sizeof text, "%s%s", tape ? "#define TAPE 1\n" : "", refs);
+        write_file(rsrc, (const unsigned char *)text, strlen(text));
+        static unsigned char big[40000];
+        for (size_t i = 0; i < sizeof big; i++) big[i] = (unsigned char)(0x41 + i % 23);
+        path_of(blob, sizeof blob, "big.bin");
+        write_file(blob, big, sizeof big);
+        snprintf(arg, sizeof arg, "section:__TEXT,__cxbig=%s", blob);
+        const char *e3[] = {"--embed", arg, 0};
+        size_t pn;
+        unsigned char *p = build_ok("macho-text-refs-plain", rsrc, tgt, tape, 0, &pn);
+        if ((b = build_ok("macho-text-refs", rsrc, tgt, tape, e3, &n))) {
+            expect_blob("macho-text-refs", tgt, tape, macho_section(b, n, "__TEXT", "__cxbig"), big, sizeof big);
+            if (p) macho_refs_follow_data("macho-text-refs", tgt, tape, p, pn, b, n);
+            free(b);
+        }
+        free(p);
     }
     char psrc[600];
     write_src("macho-stack.c", "#pragma cx image stack 8M\n", psrc, sizeof psrc);
