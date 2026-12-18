@@ -66,7 +66,7 @@ implementation -> corpus false-refusal count -> mutation target. Numbers then co
 
 | Rust strength | cx mechanism | Beyond Rust |
 |---|---|---|
-| Ownership, move semantics | `#pragma cx safe` modules; std marker types `cx_own(T)`, `cx_ref(T)`, `cx_mut(T)` (typedef/macros, plain pointers for cc); compiler tracks moves and refuses use-after-move | works on existing C code module by module, no rewrite |
+| Ownership, move semantics | `#pragma cx safe` modules; std marker types `sf_own(T)`, `sf_ref(T)`, `sf_mut(T)` (cx-pkgs `safe.own`; typedef/macros, plain pointers for cc; see `plans/p7-borrow-design.md`); compiler tracks moves and refuses use-after-move | works on existing C code module by module, no rewrite |
 | Borrow checker (no aliasing mutable refs) | intra-procedural borrow rules on the L2 IR; inter-procedural via interface summaries (CXIF effects: `returns_owner`, `consumes`, `borrows_shared`, `borrows_mut`, `region`) inferred, then checked | whole-program summaries across modules (single toolchain) instead of per-function lifetimes only; fewer annotations to write |
 | Lifetimes | regions inferred from the IR; explicit `region` only at module interfaces | inference first, annotation only where inference cannot decide |
 | No null | `cx_opt(T)` marker; dereference of a possibly-null value refused in safe modules | |

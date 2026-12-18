@@ -8,33 +8,41 @@ S3-MOVE and S3-BORROW. Parent design: `plans/p7-safety-design.md` section 2.
 
 The safe checker (`s3_check`) runs on the preprocessed unit. Function-like
 macros are expanded before it runs, so a marker written only as a macro
-(`#define cx_own(T) T *`) leaves no trace. Typedef names do survive
+(`#define sf_own(T) T *`) leaves no trace. Typedef names do survive
 preprocessing and are already resolved by the checker's name table
 (`S3_TYPE`). The markers are therefore typedef names with a fixed prefix:
 
 | Marker | Typedef shape (plain pointer for cc) | Meaning in a safe unit |
 |---|---|---|
-| `cx_own_<T>` | `typedef T *cx_own_<T>;` | unique owner of one object |
-| `cx_ref_<T>` | `typedef const T *cx_ref_<T>;` | shared borrow; `const` makes cc and cx refuse writes through it |
-| `cx_mut_<T>` | `typedef T *cx_mut_<T>;` | mutable borrow |
+| `sf_own_<T>` | `typedef T *sf_own_<T>;` | unique owner of one object |
+| `sf_ref_<T>` | `typedef const T *sf_ref_<T>;` | shared borrow; `const` makes cc and cx refuse writes through it |
+| `sf_mut_<T>` | `typedef T *sf_mut_<T>;` | mutable borrow |
 
 The spelled form from the parent design stays available as a token-pasting
-macro, `#define cx_own(T) cx_own_##T` (likewise `cx_ref`, `cx_mut`), which
+macro, `#define sf_own(T) sf_own_##T` (likewise `sf_ref`, `sf_mut`), which
 expands to the typedef name and so keeps the trace. `T` must then be one
 identifier; record types get a typedef first (`typedef struct node node;`).
 A std helper declares the three typedefs for a type:
-`#define CX_OWNER_TYPES(T) typedef T *cx_own_##T; typedef const T *cx_ref_##T; typedef T *cx_mut_##T;`
+`#define SF_OWNER_TYPES(T) typedef T *sf_own_##T; typedef const T *sf_ref_##T; typedef T *sf_mut_##T`
+
+The markers, macros and the scalar and `void` typedefs live in the cx-pkgs
+module `safe.own` (`std/safe/own.cx`), under the `sf_` prefix that the other
+`std/safe` modules already use. Earlier drafts spelled them `cx_own(T)`;
+that prefix is not used because cx reserves `cx_` (with `_cx_` and `__u_`)
+for the prelude and refuses a module that exports such a name
+(`cxm_reserved` in `src/cxmod.c`). Exempting the marker prefixes from that
+rule would weaken the reservation for one module; renaming costs nothing.
 
 The checker treats a name as a marker only when it resolves to a typedef of
-exactly one pointer level whose spelling starts with `cx_own_`, `cx_ref_`
-or `cx_mut_`. This is a naming convention over existing C99 typedefs: no new
+exactly one pointer level whose spelling starts with `sf_own_`, `sf_ref_`
+or `sf_mut_`. This is a naming convention over existing C99 typedefs: no new
 pragma, builtin, keyword or preprocessor hook. It needs no cc agreement under
-the base-seal paradigm. (A variant that would keep `cx_own(T)` with arbitrary
+the base-seal paradigm. (A variant that would keep `sf_own(T)` with arbitrary
 `T` would need the preprocessor to record marker macro invocations for the
 checker, a new base mechanism; it is not used.)
 
 Tracked places: automatic variables and parameters declared directly with a
-marker type (`cx_own_int p`, not `cx_own_int *pp` or arrays). Globals,
+marker type (`sf_own_int p`, not `sf_own_int *pp` or arrays). Globals,
 struct fields and statics are not tracked in this increment. Plain C units
 and unmarked values are never affected: the rules run only under
 `#pragma cx safe` and only on marked places.
@@ -48,10 +56,10 @@ and unmarked values are never affected: the rules run only under
 | `CXM-E296` | S3-BORROW owner op while borrowed | a borrow is used after its owner was moved, released or overwritten |
 | `CXM-E297` | S3-BORROW use after end | a reference is used after its owner's scope ended, or is returned past the end of its borrow |
 
-Operations: `q = p` and `cx_own_T q = p` move between owners; passing an
-owner to `free` or to a `cx_own_*` parameter moves it; `return p` moves it.
-`r = p` with `r` a `cx_ref_*`/`cx_mut_*` place creates a whole-object
-borrow; passing an owner to a `cx_ref_*`/`cx_mut_*` parameter creates a
+Operations: `q = p` and `sf_own_T q = p` move between owners; passing an
+owner to `free` or to a `sf_own_*` parameter moves it; `return p` moves it.
+`r = p` with `r` a `sf_ref_*`/`sf_mut_*` place creates a whole-object
+borrow; passing an owner to a `sf_ref_*`/`sf_mut_*` parameter creates a
 borrow for that call. A copy `r2 = r` aliases the same borrow. Assigning
 anything else to an owner reinitializes it. `&p` makes the owner state
 unknown (it may be reinitialized or released through the address) and revokes
@@ -82,8 +90,8 @@ path.
   (sub-object or indexed borrows); only whole-object borrows exist so far.
 - Reborrowing, borrows stored in fields or globals, interprocedural effects
   beyond parameter marker types, untracked raw aliases (`int *x = p`).
-- Writes through a shared borrow are left to `const` in `cx_ref_*`.
-- The std module in cx-pkgs: the markers are defined locally in the test
-  sources for now. Follow-up: a cx-pkgs module (for example `safe.own`) with
-  `cx_own`/`cx_ref`/`cx_mut`, `CX_OWNER_TYPES` and typedefs for the scalar
-  and `void` cases, its own test, then a pin move in `std.lock.tsv`.
+- Writes through a shared borrow are left to `const` in `sf_ref_*`.
+- The cx tests define the three `int` markers locally (same spelling as
+  `safe.own`), since the pinned cx-pkgs in `std.lock.tsv` does not have the
+  module yet. Follow-up: land `safe.own` in cx-pkgs, then a pin move in
+  `std.lock.tsv`; tests may then use the module.
