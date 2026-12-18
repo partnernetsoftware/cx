@@ -88,7 +88,7 @@ and release notes call the row partial. Each item has a target version.
 
 | Item | Current state | Target |
 |---|---|---|
-| `safe.own` std module in cx-pkgs, then the `std.lock.tsv` pin move so tests use it instead of local typedefs | cx-pkgs PR #27 open | v0.5.138 |
+| `safe.own` std module in cx-pkgs, then the `std.lock.tsv` pin move so tests use it instead of local typedefs | done: cx-pkgs PR #36 (b572aed) is pinned in `std.lock.tsv`; `cxroot.tsv` maps `P safe std/safe`; the `own_*` cases of `tests/check-s3-borrow.cx` import `safe.own` (refusals, plain builds and runs on the shipped markers); the original cases keep their local typedefs | v0.5.138 (pinned) |
 | Runtime owner guard for a use moved on some paths only, including loop-carried moves (`while (n--) drop(p);`) | accepted with no guard: a hole, not a proof | v0.5.139 |
 | Sub-object and indexed borrows, with the runtime overlap guard for run-time overlap (lemma witness `write_pair`) | only whole-object borrows | v0.5.140 |
 | Reborrowing, borrows stored in fields or globals, interprocedural effects beyond parameter marker types (S4 interface summaries), untracked raw aliases (`int *x = p`) | not tracked | v0.5.141 |
