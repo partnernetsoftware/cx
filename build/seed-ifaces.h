@@ -208,9 +208,9 @@ const char *tape_opset_rows(void);
 #if !defined(CX_SEED_SKIP_cx_embed) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_codec src-sha256 d23ce097f3ea8bda -- generated, do not edit */
-#ifndef CXIF_cx_tape_codec_d23ce097f3ea8bda
-#define CXIF_cx_tape_codec_d23ce097f3ea8bda
+/* CXIF v0 module cx_tape_codec src-sha256 6e0ffe109860e90f -- generated, do not edit */
+#ifndef CXIF_cx_tape_codec_6e0ffe109860e90f
+#define CXIF_cx_tape_codec_6e0ffe109860e90f
 enum { TAPE_THREAD_START = 1, TAPE_THREAD_GET, TAPE_THREAD_SET };
 enum { TAPE_LOWER_DATA_CAP = 16 << 20, TAPE_LOWER_SYM_CAP = 8192 };
 struct TapeLowerSym { char name[64]; int offset; };
@@ -221,7 +221,7 @@ struct TapeLowerFix { char name[64]; int offset, kind, reg; };
 struct TapeLowerFixes { struct TapeLowerFix *entries; int count, capacity; };
 struct TapeImage { unsigned char *code; int len, cap, overflow, entry_fix, has_linux_syscall; const char *entry; struct TapeLowerData data; struct TapeLowerLabels labels; struct TapeLowerFixes fixes; };
 enum { PE64_RSRC_MANIFEST = 160 };
-enum { PE64_UCRT_NAMES = 21 };
+enum { PE64_UCRT_DLLS = 6, PE64_UCRT_NAMES = 23 };
 struct CxtbWinOps { void *(*alloc_rw)(size_t len); int (*protect_rx)(void *addr, size_t len); int (*protect_r)(void *addr, size_t len); void (*free_mem)(void *addr, size_t len); int (*add_unwind)(void *base, size_t text_len); void (*del_unwind)(void *base); int (*flush_icache)(void *addr, size_t len); };
 struct CxtbHostOps { uint32_t (*uid_fn)(void); int64_t (*mmap_fn)(void *addr, size_t len, int prot, int flags, int fd, long off); int (*mprotect_fn)(void *addr, size_t len, int prot); int (*munmap_fn)(void *addr, size_t len); };
 struct CxtbLoaded { unsigned char *base; size_t span; uint32_t entry_off; uint32_t export_count; int64_t load_ns; int64_t hash_ns; int used_direct_mmap; int was_hot_hit; const struct CxtbHostOps *ops; };
@@ -272,9 +272,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 9fe41b5526c2f86a -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_9fe41b5526c2f86a
-#define CXIF_cx_tape_front_9fe41b5526c2f86a
+/* CXIF v0 module cx_tape_front src-sha256 fbcb715573ebe7b3 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_fbcb715573ebe7b3
+#define CXIF_cx_tape_front_fbcb715573ebe7b3
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2]; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
@@ -369,9 +369,9 @@ int asm_x64_atomic(unsigned char *b, int *n, int cap, int op, int width);
     !defined(CX_SEED_SKIP_cx_tape_codec) && \
     !defined(CX_SEED_SKIP_cx_asm_x86_64) && \
     !defined(CX_SEED_SKIP_cx_lower_x64)
-/* CXIF v0 module cx_lower_x64 src-sha256 21e16c4a0119607b -- generated, do not edit */
-#ifndef CXIF_cx_lower_x64_21e16c4a0119607b
-#define CXIF_cx_lower_x64_21e16c4a0119607b
+/* CXIF v0 module cx_lower_x64 src-sha256 fef5a65a754d1c4e -- generated, do not edit */
+#ifndef CXIF_cx_lower_x64_fef5a65a754d1c4e
+#define CXIF_cx_lower_x64_fef5a65a754d1c4e
 struct X64FpSlot { int w, has_reg, reg, has_base, breg, has_zext32; int32_t off, bdisp; };
 enum { X64_IMAGE_ELF, X64_IMAGE_CXTB, X64_IMAGE_DARWIN };
 struct X64LblKill { uint32_t off; uint32_t hash; uint8_t kill; };
@@ -393,9 +393,9 @@ int tape_cxtb_load(const char *path, const unsigned char *expect_key, int force_
     !defined(CX_SEED_SKIP_cx_tape_codec) && \
     !defined(CX_SEED_SKIP_cx_asm_arm64) && \
     !defined(CX_SEED_SKIP_cx_lower_a64)
-/* CXIF v0 module cx_lower_a64 src-sha256 f6e8634a890e53ec -- generated, do not edit */
-#ifndef CXIF_cx_lower_a64_f6e8634a890e53ec
-#define CXIF_cx_lower_a64_f6e8634a890e53ec
+/* CXIF v0 module cx_lower_a64 src-sha256 4d39b0d90cf28241 -- generated, do not edit */
+#ifndef CXIF_cx_lower_a64_4d39b0d90cf28241
+#define CXIF_cx_lower_a64_4d39b0d90cf28241
 enum { A64_MAX_WORDS = 1 << 22 };
 int tape_darwin_a64(struct TapeImage *e, const char *tape_path);
 int tape_lower_a64_elf(const char *tape_path, const char *elf_path);
