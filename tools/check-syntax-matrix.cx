@@ -1,7 +1,10 @@
 /* tools/check-syntax-matrix.cx -- Owner Pillar (2): Syntax-Form Matrix Generator & Oracle.
  *   cx tools/check-syntax-matrix.cx -- CX_BIN [--target TGT] [--cc CC] [--qemu Q] [--report PATH.tsv] [--keep DIR]
- * --shard I/N selects registered rows by zero-based index modulo N (2 or 4).
- * Native Unix --shards (2) or --shards=4 audits one ordered report.
+ * --shard I/N selects registered rows by zero-based index modulo N (2 <= N <= 16).
+ * Native Unix --shards (2), --shards=N, --shards=N-serial or --shards=N-wK (K at a time)
+ * audits one ordered report; --merge-rows=N F0..FN-1 replays N row files.
+ * --plan-ms-per-row MS refuses a plan whose largest shard would exceed 75% of the 60 s limit
+ * at that measured speed (tiers: facts/syntax-matrix-tiers.tsv).
  * --family NAME runs only the cases whose construct is NAME (serial, no sharding),
  * prints SYNTAX_FAMILY_SELECT and SYNTAX_FAMILY, and skips the whole-matrix totals.
  *
@@ -1779,7 +1782,42 @@ static int find_refuse_baseline(const char *name) {
     return -1;
 }
 
-enum { MATRIX_SHARDS = 2, MATRIX_MAX_SHARDS = 4, MATRIX_SHARD_SECONDS = 60 };
+/* MATRIX_MAX_SHARDS keeps 2x headroom over the largest tier in facts/syntax-matrix-tiers.tsv (8).
+ * MATRIX_PLAN_PERCENT: a shard planned at a tier's measured speed may use at most 75% of the
+ * per-shard limit (cc ruling, company-dev-hub #9). The per-shard limit itself never changes. */
+enum { MATRIX_SHARDS = 2, MATRIX_MAX_SHARDS = 16, MATRIX_SHARD_SECONDS = 60, MATRIX_PLAN_PERCENT = 75 };
+
+/* "I/N" with 0 <= I < N and 2 <= N <= MATRIX_MAX_SHARDS; plain decimal, no signs or spaces. */
+static int matrix_parse_part(const char *s, int *index, int *count) {
+    int v[2] = {0, 0}, k = 0, digits = 0;
+    for (; *s; s++) {
+        if (*s == '/' && k == 0 && digits) { k = 1; digits = 0; continue; }
+        if (*s < '0' || *s > '9' || digits >= 2) return 0;
+        v[k] = v[k] * 10 + (*s - '0');
+        digits++;
+    }
+    if (k != 1 || !digits || v[1] < 2 || v[1] > MATRIX_MAX_SHARDS || v[0] >= v[1]) return 0;
+    *index = v[0];
+    *count = v[1];
+    return 1;
+}
+
+/* "--shards=N", "--shards=N-serial" or "--shards=N-wK": N shards, K at a time (default 2). */
+static int matrix_parse_shards(const char *s, int *count, int *workers) {
+    int n = 0, w = 2, digits = 0;
+    while (*s >= '0' && *s <= '9' && digits < 2) { n = n * 10 + (*s++ - '0'); digits++; }
+    if (!digits) return 0;
+    if (!strcmp(s, "-serial")) w = 1;
+    else if (s[0] == '-' && s[1] == 'w') {
+        s += 2; w = 0; digits = 0;
+        while (*s >= '0' && *s <= '9' && digits < 2) { w = w * 10 + (*s++ - '0'); digits++; }
+        if (!digits || *s) return 0;
+    } else if (*s) return 0;
+    if (n < 2 || n > MATRIX_MAX_SHARDS || w < 1 || w > n) return 0;
+    *count = n;
+    *workers = w;
+    return 1;
+}
 
 /* The coordinator owns all whole-matrix assertions and the ordered report. */
 typedef struct {
@@ -1803,7 +1841,8 @@ static int matrix_shard_parity(int shard, int count, int ran, int total) {
 #define MATRIX_NATIVE_SHARDS 1
 
 static int matrix_start(char *exe, const char *cx, const char *target, int shard, int count, char *path) {
-    char part[] = {'0' + shard, '/', '0' + count, 0};
+    char part[8];
+    snprintf(part, sizeof part, "%d/%d", shard, count);
     char *args[] = {exe, (char *)cx, "--supervise-shard", part,
                     "--emit-rows", path, target ? "--target" : 0, (char *)target, 0};
     return sy_spawn_inherit(args, -1);
@@ -1823,16 +1862,18 @@ static int matrix_supervise(char **argv) {
 
 static int matrix_collect(char *exe, const char *cx, const char *target,
                           const char *work_dir, FILE **parts, int count, int workers) {
-    char paths[MATRIX_SHARDS][1088];
-    int pids[MATRIX_SHARDS], failed = 0;
+    char paths[MATRIX_MAX_SHARDS][1088];
+    int pids[MATRIX_MAX_SHARDS], failed = 0;
+    if (count < 2 || count > MATRIX_MAX_SHARDS || workers < 1 || workers > count) return 1;
     fflush(stdout);
     for (int first = 0; first < count && !failed; first += workers) {
-        for (int i = 0; i < workers; i++) {
+        int wave = count - first < workers ? count - first : workers;
+        for (int i = 0; i < wave; i++) {
             int shard = first + i;
             snprintf(paths[i], sizeof paths[i], "%s/rows-%d", work_dir, shard);
             pids[i] = matrix_start(exe, cx, target, shard, count, paths[i]);
         }
-        for (int i = 0; i < workers; i++) {
+        for (int i = 0; i < wave; i++) {
             if (pids[i] < 0 || sy_wait(pids[i], 0) != 0) failed = 1;
             parts[first + i] = fopen(paths[i], "rb");
             if (!parts[first + i]) failed = 1;
@@ -1893,8 +1934,9 @@ int main(int argc, char **argv) {
     const char *family = 0;
 #ifdef MATRIX_NATIVE_SHARDS
     int workers = MATRIX_SHARDS;
-    const char *merge_rows[MATRIX_SHARDS] = {0};
+    const char *merge_rows[MATRIX_MAX_SHARDS] = {0};
 #endif
+    int plan_ms_per_row = 0;
 
     for (int i = 1; i < argc; i++) {
 #ifdef MATRIX_NATIVE_SHARDS
@@ -1903,23 +1945,41 @@ int main(int argc, char **argv) {
             for (int j = 0; j < MATRIX_SHARDS; j++) merge_rows[j] = argv[++i];
             continue;
         }
-        if (!parallel && !strcmp(argv[i], "--shards=4-serial")) {
-            parallel = MATRIX_MAX_SHARDS;
-            workers = 1;
+        if (!parallel && !strncmp(argv[i], "--merge-rows=", 13)) {
+            int n = 0, w = 0;
+            if (!matrix_parse_shards(argv[i] + 13, &n, &w) || w != 2 || i + n >= argc) {
+                fprintf(stderr, "REFUSE --merge-rows=N: expected 2 <= N <= %d followed by N row files\n", MATRIX_MAX_SHARDS);
+                return 2;
+            }
+            parallel = n;
+            for (int j = 0; j < n; j++) merge_rows[j] = argv[++i];
             continue;
         }
         if (!parallel && !strcmp(argv[i], "--shards")) { parallel = MATRIX_SHARDS; continue; }
-        if (!parallel && !strcmp(argv[i], "--shards=4")) { parallel = MATRIX_MAX_SHARDS; continue; }
-#endif
-        if (!strcmp(argv[i], "--shard") && shard < 0 && i + 1 < argc) {
-            const char *part = argv[++i];
-            if (strlen(part) != 3 || part[0] < '0' || part[1] != '/' ||
-                (part[2] != '2' && part[2] != '4') || part[0] >= part[2]) {
-                fprintf(stderr, "REFUSE --shard: expected I/N with N=2 or 4 and 0 <= I < N\n");
+        if (!parallel && !strncmp(argv[i], "--shards=", 9)) {
+            if (!matrix_parse_shards(argv[i] + 9, &parallel, &workers)) {
+                fprintf(stderr, "REFUSE --shards=%s: expected N, N-serial or N-wK with 2 <= N <= %d and 1 <= K <= N\n",
+                        argv[i] + 9, MATRIX_MAX_SHARDS);
                 return 2;
             }
-            shard = part[0] - '0';
-            shard_count = part[2] - '0';
+            continue;
+        }
+        if (!strcmp(argv[i], "--plan-ms-per-row") && i + 1 < argc && !plan_ms_per_row) {
+            const char *v = argv[++i];
+            int digits = 0;
+            for (; *v >= '0' && *v <= '9' && digits < 5; v++, digits++) plan_ms_per_row = plan_ms_per_row * 10 + (*v - '0');
+            if (!digits || *v || plan_ms_per_row < 1) {
+                fprintf(stderr, "REFUSE --plan-ms-per-row: expected 1..99999\n");
+                return 2;
+            }
+            continue;
+        }
+#endif
+        if (!strcmp(argv[i], "--shard") && shard < 0 && i + 1 < argc) {
+            if (!matrix_parse_part(argv[++i], &shard, &shard_count)) {
+                fprintf(stderr, "REFUSE --shard: expected I/N with 2 <= N <= %d and 0 <= I < N\n", MATRIX_MAX_SHARDS);
+                return 2;
+            }
             continue;
         }
 #ifdef MATRIX_NATIVE_SHARDS
@@ -1962,6 +2022,19 @@ int main(int argc, char **argv) {
         return 2;
     }
     if (family && select_family(family)) return 2;
+#ifdef MATRIX_NATIVE_SHARDS
+    /* A tier plan names its slowest measured speed; the largest shard must fit in 75% of the limit. */
+    if (plan_ms_per_row) {
+        if (!parallel || merge_rows[0]) { fprintf(stderr, "REFUSE --plan-ms-per-row needs --shards\n"); return 2; }
+        long rows_max = (g_ncases + parallel - 1) / parallel;
+        long planned_ms = rows_max * plan_ms_per_row;
+        long budget_ms = (long)MATRIX_SHARD_SECONDS * 10L * MATRIX_PLAN_PERCENT;
+        printf("SYNTAX_TIER_PLAN shards=%d workers=%d rows_max=%ld ms_per_row=%d planned_ms=%ld budget_ms=%ld limit_s=%d %s\n",
+               parallel, workers, rows_max, plan_ms_per_row, planned_ms, budget_ms, MATRIX_SHARD_SECONDS,
+               planned_ms <= budget_ms ? "PASS" : "REFUSE");
+        if (planned_ms > budget_ms) return 2;
+    }
+#endif
 
     char tmp_buf[1024];
     const char *work_dir = keep_dir;
@@ -2029,10 +2102,10 @@ int main(int argc, char **argv) {
     size_t cc_n = 0;
 #ifdef MATRIX_NATIVE_SHARDS
     if (merge_rows[0]) {
-        for (int i = 0; i < MATRIX_SHARDS; i++) {
+        for (int i = 0; i < parallel; i++) {
             parts[i] = fopen(merge_rows[i], "rb");
             if (!parts[i]) {
-                fprintf(stderr, "REFUSE syntax shard receipt missing: %d/%d\n", i, MATRIX_SHARDS);
+                fprintf(stderr, "REFUSE syntax shard receipt missing: %d/%d\n", i, parallel);
                 return 2;
             }
         }
@@ -2294,8 +2367,8 @@ account:
 #ifdef MATRIX_NATIVE_SHARDS
         /* Successful ordered replay consumed each modulo partition exactly once. */
         if (merge_rows[0])
-            for (int i = 0; i < MATRIX_SHARDS; i++)
-                matrix_shard_parity(i, MATRIX_SHARDS, (g_ncases + MATRIX_SHARDS - 1 - i) / MATRIX_SHARDS, g_ncases);
+            for (int i = 0; i < parallel; i++)
+                matrix_shard_parity(i, parallel, (g_ncases + parallel - 1 - i) / parallel, g_ncases);
 #endif
         printf("SYNTAX_SHARD_UNION PASS shards=%d total=%d\n", parallel, g_ncases);
     } else if (shard >= 0) {
