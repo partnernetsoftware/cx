@@ -4,11 +4,11 @@
 
 | Field | Value |
 |---|---|
-| Active | `v0.5.137` |
+| Active | `v0.5.138` |
 | Latest released | `v0.5.136` |
 | Logic arm (`cx.com`) | Active default (`~/.local/share/cx-lgc/<tag>/cx.com`) |
 | NN arm (`cx-nn.com`) | Paused (no active release target) |
-| Spec version | Current (`v0.5.137`; history lives in `release/` and `git log`) |
+| Spec version | Current (`v0.5.138`; history lives in `release/` and `git log`) |
 
 Single source for what cx is, where things are, what is done and what is next. Rules for agents
 are in `AGENTS.md`. Product vision and positioning: `docs/BLUEPRINT.md` (this file wins on
@@ -56,13 +56,12 @@ This index registers maintained design documents; the roadmap below tracks the r
 
 ## 3. Roadmap
 
-Historical releases through `v0.5.135` are archived in `release/notes-v*.md` and `git log`.
+Historical releases through `v0.5.136` are archived in `release/notes-v*.md` and `git log`.
 
 | Version | Scope | Exit gate |
 |---|---|---|
-| v0.5.136 | Released: per-unit `static` linkage isolation (`CXM-static-cross-unit`), POSIX `cx_runv_timeout`, C99 `&a[N]` one-past-the-end (G25), older Windows `kernel32` floor, arena 128 KiB + `mremap`, per-unit preprocessor reset, base-surface derived `#include` refusal, `std.lock` -> `e4e3fd3d` | Signed 6-target release; 6/6 native CI green |
-| v0.5.137 | Active: `facts/target-envelope.tsv`, legacy backend bugfix-only freeze (`check-legacy-freeze.cx`), doc-state enforcement (`check-doc-state.cx` + `prd.md` + `plans/p9-libc-bridge.md`), `base/` skeleton + prelude macro gate, Tape OOB dereference `a[n]` trap (T3a hard gate), x86_64 `&s.a[i]` bounds check, `windows-signing.yml` m4pro-first routing | All v0.5.137 freeze gates green; 6/6 native CI green |
-| v0.5.138 | Planned: per-cell native probes for `facts/target-envelope.tsv`, wasm M1 (part 1) | Native envelope probes + wasm M1 stage-1 green |
+| v0.5.137 | Freeze rehearsal and release verification | All v0.5.137 freeze gates green; 6/6 native CI green |
+| v0.5.138 | Active: per-cell native probes for `facts/target-envelope.tsv`, wasm M1 (part 1), `const` assignment diagnostics, Linux ELF W^X, Windows signing workflow, file-scope unary `~` fix, and `#pragma cx source` design | Native envelope probes + wasm M1 stage-1 green |
 | v0.5.139 | Planned: ARM64 T3a (Tape default on ARM64) + TLS 1.2 | ARM64 T3a & TLS 1.2 native gates green |
 | v0.5.140 | Planned: wasm M1 (complete) + base sealing (F5/F6/F8/F9 freeze) | wasm M1 end-to-end acceptance + 6-target probe suite green |
 | v0.5.141-v0.5.142 | Planned: post-M1 stabilization and Track L M1/M2 progression | 6/6 native CI green |
