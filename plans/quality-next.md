@@ -1,4 +1,4 @@
-# Next quality dimensions for cx.com (cc, 2026-12-11 22:40)
+# Next quality dimensions for cx.com
 
 Evidence base: origin/v0.5.115 and release/scoreboard-v0.5.114.md.
 

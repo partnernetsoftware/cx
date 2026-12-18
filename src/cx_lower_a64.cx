@@ -72,6 +72,55 @@ static int a64_elf_entry(struct TapeImage *e) {
     return start_bl_idx;
 }
 
+/* AAPCS64 entry stubs for `__cxe.<label>` references (__cx_centry).
+ * C args x0 and x1 go to Tape r0 (x19) and r1 (x20), x2 and x3 to slots 2 and
+ * 3 of a 32-byte block on the machine stack, and Tape r7 (x26) points at the
+ * block. The stub saves x29, x30, x19..x28 and d8..d15, never touches x18,
+ * and returns Tape r0 in x0. On Darwin the stub also reloads x28 with the
+ * GOT page (fix kind 8, patched by darwin_slots), because a signal can arrive
+ * while x28 holds libSystem's or other code's value. */
+static uint32_t a64_pair(uint32_t op, int t, int t2, int off) {
+    return op | ((uint32_t)((off / 8) & 0x7f) << 15) | ((uint32_t)t2 << 10) | (31u << 5) | (uint32_t)t;
+}
+
+static int a64_centry_stubs(struct TapeImage *e, int darwin) {
+    const uint32_t X_STP_PRE = 0xa9800000u, X_STP = 0xa9000000u, X_LDP = 0xa9400000u, X_LDP_POST = 0xa8c00000u;
+    const uint32_t D_STP_PRE = 0x6d800000u, D_STP = 0x6d000000u, D_LDP = 0x6d400000u, D_LDP_POST = 0x6cc00000u;
+    int n = e->fixes.count;
+    char target[64];
+    for (int i = 0; i < n; i++) {
+        if (!tape_lower_centry_target(&e->fixes, &e->labels, i, target)) continue;
+        char stub[64];
+        memcpy(stub, e->fixes.entries[i].name, 64);
+        if (tape_lower_label_add(&e->labels, stub, e->len)) return -1;
+        a64_w(e, a64_pair(X_STP_PRE, 29, 30, -96));
+        a64_w(e, 0x910003fdu); /* mov x29, sp */
+        for (int r = 19; r <= 27; r += 2) a64_w(e, a64_pair(X_STP, r, r + 1, 16 + (r - 19) * 8));
+        a64_w(e, a64_pair(D_STP_PRE, 8, 9, -64));
+        for (int r = 10; r <= 14; r += 2) a64_w(e, a64_pair(D_STP, r, r + 1, (r - 8) * 8));
+        a64_w(e, 0xd10083ffu); /* sub sp, sp, #32 */
+        a64_w(e, 0xf9000be2u); /* str x2, [sp, #16] */
+        a64_w(e, 0xf9000fe3u); /* str x3, [sp, #24] */
+        a64_w(e, 0xaa0003f3u); /* mov x19, x0 */
+        a64_w(e, 0xaa0103f4u); /* mov x20, x1 */
+        a64_w(e, 0x910003fau); /* mov x26, sp */
+        if (darwin) {
+            if (tape_lower_fix_add(&e->fixes, "__tape_darwin_got", e->len, 8, 28)) return -1;
+            a64_w(e, 0x9000001cu); /* adrp x28, GOT page */
+        }
+        a64_add_patch(e, 2, target, 0); /* bl target */
+        a64_w(e, 0xaa1303e0u); /* mov x0, x19 */
+        a64_w(e, 0x910083ffu); /* add sp, sp, #32 */
+        for (int r = 14; r >= 10; r -= 2) a64_w(e, a64_pair(D_LDP, r, r + 1, (r - 8) * 8));
+        a64_w(e, a64_pair(D_LDP_POST, 8, 9, 64));
+        for (int r = 27; r >= 19; r -= 2) a64_w(e, a64_pair(X_LDP, r, r + 1, 16 + (r - 19) * 8));
+        a64_w(e, a64_pair(X_LDP_POST, 29, 30, 96));
+        a64_w(e, 0xd65f03c0u); /* ret */
+        if (e->overflow) return -1;
+    }
+    return 0;
+}
+
 static int a64_elf_helpers(struct TapeImage *e, int is_stdio, int start_bl_idx, int win_pe) {
     if (is_stdio) {
         if (tape_lower_label_add(&e->labels, "__tape_exit", start_bl_idx + 8) ||
@@ -108,7 +157,15 @@ static int a64_elf_helpers(struct TapeImage *e, int is_stdio, int start_bl_idx, 
         a64_w(e, 0xaa1b03f3u); /* mov x19, x27 */
         a64_w(e, 0xd65f03c0u); /* ret */
     }
-    return 0;
+    if (win_pe) return 0;
+    if (refs & 4) {
+        /* Signal restorer for SA_RESTORER: rt_sigreturn. */
+        e->has_linux_syscall = 1;
+        if (tape_lower_label_add(&e->labels, "__tape_linux_sigret", e->len)) return -1;
+        a64_w(e, 0xd2801168u); /* mov x8, #139 (rt_sigreturn) */
+        a64_w(e, 0xd4000001u); /* svc #0 */
+    }
+    return a64_centry_stubs(e, 0);
 }
 
 /* LC_MAIN and the in-process caller both enter as int(argc, argv, envp, got).
@@ -332,7 +389,19 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
             }
             /* SP transfers must not spill LR on the stack being switched. */
             if (op == 29 && !strcmp(sym, "__tape_get_sp")) { a64_w(e, 0x910003f9u); break; } /* mov x25, sp */
-            if (op == 29 && !strcmp(sym, "__tape_set_sp")) { a64_w(e, 0x9100033fu); break; } /* mov sp, x25 */
+            if (op == 29 && !strcmp(sym, "__tape_set_sp")) {
+                if (win_pe) {
+                    /* Windows ARM64 >4 KiB guard-page probe loop (x25 = target sp, x16 = scratch, x18 untouched). */
+                    a64_w(e, 0xd14007f0u); /* sub x16, sp, #4096 */
+                    a64_w(e, 0xeb19021fu); /* cmp x16, x25 */
+                    a64_w(e, 0x54000089u); /* b.ls +16 */
+                    a64_w(e, 0x9100021fu); /* mov sp, x16 */
+                    a64_w(e, 0xf94003ffu); /* ldr xzr, [sp] */
+                    a64_w(e, 0x17fffffbu); /* b -20 */
+                }
+                a64_w(e, 0x9100033fu); /* mov sp, x25 */
+                break;
+            }
             if (op == 29 && !strcmp(sym, ".sha256_block")) memory |= 8;
             if (op == 29 && !strncmp(sym, ".mem", 4)) {
                 if (!strcmp(sym, ".memcpy")) memory |= 1;
@@ -488,6 +557,7 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
     if (memory && a64_memory_bodies(e, memory)) goto invalid_tape;
     fclose(f);
     if (!darwin && a64_elf_helpers(e, in.is_stdio, start_bl_idx, win_pe)) return -1;
+    if (darwin && a64_centry_stubs(e, 1)) return -1;
 
     if (e->overflow) {
         fprintf(stderr, "REFUSE a64-lower: code or patch limit (words=%d, patches=%d)\n",
@@ -571,6 +641,7 @@ static int a64_patch_image(struct TapeImage *e, size_t data_off) {
     size_t total_sz = data_off + (size_t)(e->data.length ? e->data.length : 16);
     for (int i = 0; i < e->fixes.count; i++) {
         const struct TapeLowerFix *fix = &e->fixes.entries[i];
+        if (fix->kind == 8) continue; /* Darwin GOT-page ADRP, patched by darwin_slots */
         if (fix->kind == 6 || fix->kind == 7) {
             /* Number slots only after relaxation. An ADD shifted by 12 and
              * a scaled LDR cover the entire GOT without any text relocation. */

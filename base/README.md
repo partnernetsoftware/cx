@@ -1,9 +1,9 @@
 # base/ — cx base surface contract
 
-This directory holds the base-surface contract and scope tables for `cx` (per `freeze-spec`
-layered sealing):
+This directory documents the base-surface contract for `cx` (per `freeze-spec` layered sealing).
+Its scope and inventory tables live under `facts/`:
 
-- `base/libc-scope.tsv`: authoritative allowlist of C99 prelude macros provided implicitly to
+- `facts/libc-scope.tsv`: authoritative allowlist of C99 prelude macros provided implicitly to
   `.cx` translation units, grouped by C99 standard header (`stdint.h`, `limits.h`, `float.h`,
   `stdbool.h`). Enforced by `tools/check-prelude-macros.cx`: any extra macro name in
   `src/cx_main.cx` (`pp_cx_prelude_lookup` / `pp_cx_prelude_fn_def`) outside this table fails

@@ -1,4 +1,4 @@
-# Runtime single source across backends (cc + Fable review, 2026-12-17)
+# Runtime single source across backends
 
 ## Verified facts (worktree v0.5.135)
 - Shared-source mechanism exists: tools/gen-libc-embed.cx:723-724,847 packs src/cx_native_x64_preludes.src, src/cx_native_a64_preludes.src, src/cx_tape_runtime.src into src/cx_libc_gen.cx; backends compile them as C (cx_codegen_x86_64.cx:17192, cx_codegen_arm64.cx:7493). arm64 already reuses x64 fragments (cx_codegen_arm64.cx:58-59,94,7543,7548).

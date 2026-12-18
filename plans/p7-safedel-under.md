@@ -165,7 +165,7 @@ All levels are opened relative to the handle of the level above. Each opened obj
 before it is used, and it is deleted through that same handle. A path string is resolved once, for
 the root only.
 
-### 5.1 Windows (kernel32 only; revised on cc's ruling of 2026-12-15)
+### 5.1 Windows (kernel32 only)
 
 The builtin is a runtime fragment compiled into the program. Such a fragment reaches Windows only
 through PE imports, and `src/cx_pe64.cx` imports `kernel32.dll` and the `api-ms-win-crt-*` groups
@@ -459,7 +459,7 @@ Races are made deterministic with an injection hook, following the existing
    `check-remove-all-links` and `check-testx-cleanup` remain the regressions. Until then the
    fallback stays, because the floor cell would otherwise regress.
 
-## 10. Decisions from review (cc, 2026-12-15)
+## 10. Decisions from review
 
 - **Files other processes hold open: both results are accepted and documented.**
   - With the POSIX-semantics delete, an open file leaves the name space at once and its data lives

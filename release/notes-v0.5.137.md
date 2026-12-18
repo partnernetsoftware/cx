@@ -3,10 +3,10 @@
 - **Version**: `v0.5.137`
 - **Pre-freeze parent commit**: `13130ff00b535a2f7ae9319d4f50d5cb2334eda9`
 - **Pinned `cx-pkgs` commit**: `cf477bf84ef4948d3fb6a7e965a460b957c4d249`
-- Release tag: Pending
-- Release assets (six targets): Pending
-- Windows Authenticode signing: Pending
-- Final SHA-256 checksums: Pending
+- Release tag: `v0.5.137` (`a9245e0e`)
+- Release assets (six targets): `cx.com` (5,206,208 bytes, SHA-256 `2b79482024d9056fd0baa1e4f175942a393e4044be4aec4018768d9587ab0eda`)
+- Windows Authenticode signing: Verified (`partnernetsoftware/cx` `v0.5.137`)
+- Final SHA-256 checksums: Published on GitHub Release `v0.5.137`
 
 ## Behaviour Changes
 
@@ -42,6 +42,15 @@
 - **x86_64 default backend unary `~` in file-scope constant expressions**: The x86_64 default backend rejects unary `~` in file-scope constant expressions (tracked for `v0.5.138`).
 - **Parallel `cx` invocations sharing `TMPDIR`**: Parallel `cx` invocations sharing the same `TMPDIR` can race when writing interface cache files (`cannot write the interface ...`). Set a per-process `TMPDIR` as a workaround (tracked for `v0.5.138`).
 - **Existing Linux x86_64 package-check compile refusals**: Both v0.5.136 and v0.5.137 refuse six checks with the pinned `cx-pkgs`: `pkgs/sqlite/check-db.cx`, `ports/grep/tests/check-grep.cx`, `std/libc/tests/check-snprintf-many-30.cx`, `std/sys/tests/check-ffi.cx`, `std/sys/tests/check-win-proc-ffi.cx`, and `tools/check-no-test-shrink.cx`. These checks are tracked for `v0.5.138`.
+- **osx/x86_64 Tape images with an embedded `__TEXT` section (P0)**: On `osx/x86_64` with `--via-tape` (including `cx run --via-tape` on Intel Macs), a program that embeds a `__TEXT,*` section through `--embed section:__TEXT,NAME=FILE` or `#pragma cx embed section "__TEXT,NAME" "FILE"` addresses its GOT slots (imports, globals, BSS and function addresses) inside the embedded bytes instead of `__got`. Such images crash at startup or call through addresses taken from the embedded data. The default backend and `osx/arm64` are not affected. Workaround: build these images with the default backend, or place the data in a non-`__TEXT` segment (for example `section:__CX,__blob`). Tracked for `v0.5.138`.
+- **Windows `--via-tape` stack frames > 4 KiB missing `__chkstk` (P0)**: On `win/x86_64` and `win/arm64` under `--via-tape`, functions with local stack frames larger than 4 KiB do not emit per-page `__chkstk` stack probing and can crash with an access violation (`0xC0000005`) or stack overflow (`0xC00000FD`). Workaround: keep local stack frames <= 4 KiB, allocate large buffers on the heap, or build with the default backend. Tracked for `v0.5.138`.
+- **ARM64 default backend local `_Alignas(32/64)` and `aligned(32)` struct misalignment (P0)**: On `lnx/arm64` and `osx/arm64` with the default backend, local `_Alignas(32)` / `_Alignas(64)` variables and `aligned(32)` structs are silently placed at the wrong alignment. `x86_64` and `--via-tape` are not affected. Workaround: build with `--via-tape` or align heap allocations manually. Starting in `v0.5.138`, unsupported over-alignment is rejected with `CXM-alignas` (Tracked for `v0.5.138`).
+- **macOS `getaddrinfo` hostname resolution**: On macOS (`osx/x86_64` and `osx/arm64`), `cx_shared_darwin_resolve` only resolves numeric IP addresses and `localhost`; other hostnames fail with `-4104` (Tracked for `v0.5.139`).
+
+## Numbers
+
+- **Base surface escapes (`facts/base-escapes.tsv`, `v0.5.137`, `kind=escape`)**: `0`
+- **Base surface mismatch fixes (`facts/base-escapes.tsv`, `v0.5.137`, `kind=mismatch-fix`)**: `11` (`63f0d221` prelude reclassification + 10 `v0.5.137` compiler/front-end/emitter mismatch fixes)
 
 ## Platform Status
 

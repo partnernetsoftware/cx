@@ -212,12 +212,18 @@ static const unsigned char *map_text(int f, size_t *size, int tape) {
     if (!tape) return mmap(NULL, *size, PROT_READ | PROT_EXEC, MAP_PRIVATE, f, 0);
 #else
     if (!tape) return mmap(NULL, *size, PROT_READ | PROT_EXEC, MAP_PRIVATE, f, 0);
+    /* W^X images: an R+X load at offset 0 holding the code, then one R+W
+     * load for initialized data and BSS on a later page. */
     Elf64_Ehdr h;
-    Elf64_Phdr p;
-    if (pread(f, &h, sizeof h, 0) != sizeof h || memcmp(h.e_ident, ELFMAG, SELFMAG) ||
+    Elf64_Phdr p, rw;
+    if (pread(f, &h, sizeof h, 0) != sizeof h || memcmp(h.e_ident, ELFMAG, SELFMAG) || h.e_phnum != 2 ||
         pread(f, &p, sizeof p, h.e_phoff) != sizeof p || p.p_type != PT_LOAD || p.p_offset ||
-        p.p_filesz != *size) return MAP_FAILED;
-    span = p.p_memsz;
+        p.p_flags != (PF_R | PF_X) || p.p_filesz > *size ||
+        pread(f, &rw, sizeof rw, h.e_phoff + sizeof p) != sizeof rw || rw.p_type != PT_LOAD ||
+        rw.p_flags != (PF_R | PF_W) || rw.p_vaddr < p.p_vaddr + p.p_memsz ||
+        rw.p_filesz > rw.p_memsz || rw.p_offset > *size || rw.p_filesz > *size - rw.p_offset) return MAP_FAILED;
+    *size = p.p_filesz;
+    span = rw.p_vaddr - p.p_vaddr + rw.p_memsz;
 #ifdef __x86_64__
     base = (void *)(uintptr_t)p.p_vaddr;
 #endif
@@ -225,6 +231,15 @@ static const unsigned char *map_text(int f, size_t *size, int tape) {
     if (span < *size) return MAP_FAILED;
     void *reserved = mmap(base, span, PROT_READ, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
     if (reserved == MAP_FAILED || (base && reserved != base)) return MAP_FAILED;
+#ifndef __APPLE__
+    /* Initialized data is read-only here too: the worker owns no global state. */
+    if (rw.p_filesz) {
+        char *data = (char *)reserved + (rw.p_vaddr - p.p_vaddr);
+        if (mprotect(data, rw.p_filesz, PROT_READ | PROT_WRITE) ||
+            pread(f, data, rw.p_filesz, rw.p_offset) != (ssize_t)rw.p_filesz ||
+            mprotect(data, rw.p_filesz, PROT_READ)) return MAP_FAILED;
+    }
+#endif
 #ifdef __APPLE__
     /* CX's Darwin frames look up the stack guard through __got (RIP
      * relative on x64, x28 on ARM). Rebase the local slots only. The
