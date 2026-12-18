@@ -4005,6 +4005,487 @@ static void s3_init(S3 *s) {
     free(work); free(touched); free(noted);
 }
 
+/* S3-MOVE and S3-BORROW use their own structured control flow walk.
+ * Tracked places are automatic variables and parameters whose declared type
+ * is a std marker typedef, each a plain pointer for cc: cx_own_* (owner),
+ * cx_ref_* (shared borrow), cx_mut_* (mutable borrow). Borrows cover whole
+ * objects. A borrow stays live up to its last use: a conflicting borrow or
+ * owner access, an owner move or release, or the end of the owner's scope
+ * revokes it, and a later use of a revoked borrow is refused. A fact that
+ * holds on some incoming paths only is not refused; it needs the runtime
+ * owner guard, which is not implemented yet. */
+enum { B3_OWN = 1, B3_REF, B3_MUT };
+enum { B3_MOVED = 1, B3_MAYBE = 2 };
+typedef struct { int state, src, id, why, mut; } B3Val;
+typedef struct { B3Val *v; int live; } B3Flow;
+typedef struct B3Loop {
+    struct B3Loop *outer;
+    B3Flow *entry, *breaks, *continues;
+    int has_default;
+} B3Loop;
+typedef struct {
+    S3 *s;
+    unsigned char *mark;
+    int *slot, *name;
+    int ns, diagnose, nest;
+} B3;
+
+static int b3_marker(S3 *s, int tok) {
+    int k = s3_find(s,tok,tok,0);
+    if (k < 0 || s->names[k].kind != S3_TYPE || s->names[k].ptr != 1) return 0;
+    S3Tok *t = &s->t[tok];
+    if (t->len <= 7 || memcmp(t->p,"cx_",3) || t->p[6] != '_') return 0;
+    if (!memcmp(t->p+3,"own",3)) return B3_OWN;
+    if (!memcmp(t->p+3,"ref",3)) return B3_REF;
+    if (!memcmp(t->p+3,"mut",3)) return B3_MUT;
+    return 0;
+}
+/* Mark each automatic variable or parameter declared directly with a marker
+ * type; a declarator with its own '*', '[' or '(' is not a marker value. */
+static void b3_mark(S3 *s, unsigned char *mark) {
+    for (int j = s->first; j < s->n; j++) {
+        if (!s3_id(s,j) || !s->t[j].decl) continue;
+        int kind = b3_marker(s,j), up = s->t[j].up;
+        if (!kind) continue;
+        int param = up >= 0 && s3_is(s,up,S3K_LP), at = j+1;
+        while (s3_qual(s,at)) at++;
+        while (s3_id(s,at) && s->t[at].decl) {
+            int k = s3_find(s,at,at,0), after = at+1;
+            if (k >= 0 && s->names[k].token == at && s->names[k].kind == S3_VAR &&
+                (s->names[k].automatic || param) && s3_is(s,after,S3K_ASSIGN S3K_SEMI S3K_COMMA S3K_RP))
+                mark[k] = (unsigned char)kind;
+            if (s3_is(s,after,S3K_ASSIGN)) after = s3_delim(s,after+1,s->n);
+            if (param || !s3_is(s,after,S3K_COMMA)) break;
+            at = after+1;
+        }
+    }
+}
+static int b3_new(B3 *c, B3Flow *to, const B3Flow *from) {
+    to->v = malloc((size_t)(c->ns ? c->ns : 1)*sizeof(B3Val));
+    to->live = 0;
+    if (!to->v) { c->s->failed = 1; return 0; }
+    memcpy(to->v,from->v,(size_t)c->ns*sizeof(B3Val));
+    to->live = from->live;
+    return 1;
+}
+static int b3_kind(B3 *c, int k) { return c->mark[c->name[k]]; }
+static void b3_join(B3 *c, B3Flow *to, const B3Flow *from) {
+    if (!from->live) return;
+    if (!to->live) {
+        memcpy(to->v,from->v,(size_t)c->ns*sizeof(B3Val));
+        to->live = 1;
+        return;
+    }
+    for (int k = 0; k < c->ns; k++) {
+        B3Val *a = &to->v[k];
+        const B3Val *b = &from->v[k];
+        if (b3_kind(c,k) == B3_OWN) a->state = (a->state & b->state & B3_MOVED) | ((a->state | b->state) & B3_MAYBE);
+        else if (a->src != b->src || a->id != b->id || a->why != b->why || a->mut != b->mut) {
+            a->src = -1; a->id = 0; a->why = 0; a->mut = 0;
+        }
+    }
+}
+static int b3_same(B3 *c, const B3Flow *a, const B3Flow *b) {
+    return a->live == b->live && (!a->live || !memcmp(a->v,b->v,(size_t)c->ns*sizeof(B3Val)));
+}
+/* Facts that may come from edges outside the structured walk are dropped. */
+static void b3_havoc(B3 *c, B3Flow *f) {
+    for (int k = 0; k < c->ns; k++) {
+        B3Val *v = &f->v[k];
+        if (b3_kind(c,k) == B3_OWN) v->state = B3_MAYBE;
+        else { v->src = -1; v->id = 0; v->why = 0; v->mut = 0; }
+    }
+}
+static void b3_say(B3 *c, const char *code, const char *text, int k, int owner) {
+    if (!c->diagnose || c->s->failed) return;
+    S3 *s = c->s;
+    S3Tok *a = &s->t[s->names[c->name[k]].token];
+    fprintf(stderr,"cx: %s: %s %s '%.*s'",s->path,code,text,a->len,a->p);
+    if (owner >= 0) {
+        S3Tok *b = &s->t[s->names[c->name[owner]].token];
+        fprintf(stderr," of owner '%.*s'",b->len,b->p);
+    }
+    fprintf(stderr,"\n");
+    s->failed = 1;
+}
+static void b3_revoke(B3 *c, B3Flow *f, int owner, int all, int why) {
+    for (int k = 0; k < c->ns; k++) {
+        B3Val *v = &f->v[k];
+        if (b3_kind(c,k) != B3_OWN && v->src == owner && !v->why && (all || v->mut)) v->why = why;
+    }
+}
+static void b3_use(B3 *c, B3Flow *f, int k) {
+    if (k < 0 || !f->live) return;
+    B3Val *v = &f->v[k];
+    if (b3_kind(c,k) == B3_OWN) {
+        if (v->state & B3_MOVED) b3_say(c,"CXM-E294","use after move or release of owner",k,-1);
+        b3_revoke(c,f,k,0,295);
+    } else if (v->src >= 0 && v->why == 295)
+        b3_say(c,"CXM-E295","conflicting borrow or owner access before this use of borrow",k,v->src);
+    else if (v->src >= 0 && v->why == 296)
+        b3_say(c,"CXM-E296","owner moved or released while borrowed, then use of borrow",k,v->src);
+    else if (v->src >= 0 && v->why == 297)
+        b3_say(c,"CXM-E297","borrow ended at the owner's scope end before this use of reference",k,v->src);
+}
+static void b3_move(B3 *c, B3Flow *f, int k) {
+    if (!f->live) return;
+    if (f->v[k].state & B3_MOVED) b3_say(c,"CXM-E294","use after move or release of owner",k,-1);
+    b3_revoke(c,f,k,1,296);
+    f->v[k].state = B3_MOVED | B3_MAYBE;
+}
+static void b3_borrow(B3 *c, B3Flow *f, int ref, int owner, int mut, int id) {
+    if (!f->live) return;
+    if (f->v[owner].state & B3_MOVED) b3_say(c,"CXM-E294","use after move or release of owner",owner,-1);
+    b3_revoke(c,f,owner,mut,295);
+    if (ref >= 0) {
+        B3Val *v = &f->v[ref];
+        v->src = owner; v->id = id; v->why = 0; v->mut = mut;
+    }
+}
+static int b3_at(B3 *c, int tok) {
+    if (!s3_id(c->s,tok)) return -1;
+    int k = s3_find(c->s,tok,tok,0);
+    return k < 0 ? -1 : c->slot[k];
+}
+/* The tracked place an expression names, through parentheses and pointer casts. */
+static int b3_bare(B3 *c, int a, int b) {
+    S3 *s = c->s;
+    for (;;) {
+        s3_unwrap(s,&a,&b);
+        int close = s3_is(s,a,S3K_LP) ? s->t[a].mate : -1;
+        if (close > a && close < b-1 && s3_pointer_cast(s,a,close)) { a = close+1; continue; }
+        break;
+    }
+    return a+1 == b && !s->t[a].decl ? b3_at(c,a) : -1;
+}
+/* Marker kind of parameter INDEX of the function named at CALLEE. */
+static int b3_param(B3 *c, int callee, int index) {
+    S3 *s = c->s;
+    int k = s3_find(s,callee,callee,0);
+    if (k < 0 || s->names[k].kind != S3_FUNC) return 0;
+    int open = s->names[k].token+1;
+    if (!s3_is(s,open,S3K_LP) || s->t[open].mate <= open) return 0;
+    int close = s->t[open].mate, at = open+1;
+    for (int n = 0; at < close; n++) {
+        int end = at;
+        while (end < close && !s3_is(s,end,S3K_COMMA)) end = s3_step(s,end);
+        if (n == index) {
+            int j = at;
+            while (s3_qual(s,j)) j++;
+            return s3_is(s,j+1,S3K_STAR S3K_LP S3K_LB) ? 0 : b3_marker(s,j);
+        }
+        at = end+1;
+    }
+    return 0;
+}
+static void b3_expr(B3 *c, B3Flow *f, int a, int b, int depth);
+static void b3_call(B3 *c, B3Flow *f, int callee, int from, int to, int depth) {
+    S3 *s = c->s;
+    S3Tok *t = &s->t[callee];
+    int release = t->len == 4 && !memcmp(t->p,"free",4);
+    for (int at = from, n = 0; at < to && f->live && !s->failed; n++) {
+        int end = s3_delim(s,at,to), k = b3_bare(c,at,end);
+        if (k >= 0 && b3_kind(c,k) == B3_OWN) {
+            int kind = release ? B3_OWN : b3_param(c,callee,n);
+            if (kind == B3_OWN) b3_move(c,f,k);
+            else if (kind) {
+                /* Borrows for one call's arguments are live together. */
+                for (int prev = from, m = 0; m < n; m++) {
+                    int stop = s3_delim(s,prev,to), other = b3_param(c,callee,m);
+                    if (b3_bare(c,prev,stop) == k && other != B3_OWN && other && (other == B3_MUT || kind == B3_MUT))
+                        b3_say(c,"CXM-E295","overlapping borrows in one call, one of them mutable, of",k,-1);
+                    prev = stop+1;
+                }
+                b3_borrow(c,f,-1,k,kind == B3_MUT,at);
+            } else b3_use(c,f,k);
+        } else if (k >= 0) b3_use(c,f,k);
+        else b3_expr(c,f,at,end,depth+1);
+        at = end+1;
+    }
+}
+static void b3_assign(B3 *c, B3Flow *f, int a, int assign, int b, int depth) {
+    S3 *s = c->s;
+    int tgt = -1, fresh = 0;
+    for (int j = a; j < assign; j++) if (s->t[j].decl && s3_id(s,j)) {
+        int k = s3_find(s,j,j,0);
+        if (k >= 0 && s->names[k].token == j && s->names[k].kind == S3_VAR) { fresh = 1; tgt = c->slot[k]; }
+    }
+    if (!fresh) tgt = b3_bare(c,a,assign);
+    if (tgt >= 0) {
+        int kind = b3_kind(c,tgt), src = b3_bare(c,assign+1,b);
+        int from = src >= 0 && src != tgt ? b3_kind(c,src) : 0;
+        if (kind == B3_OWN) {
+            if (from == B3_OWN) b3_move(c,f,src);
+            else b3_expr(c,f,assign+1,b,depth+1);
+            if (!f->live) return;
+            if (!fresh) b3_revoke(c,f,tgt,1,296);
+            f->v[tgt].state = 0;
+        } else if (from == B3_OWN) b3_borrow(c,f,tgt,src,kind == B3_MUT,assign);
+        else if (from) {
+            b3_use(c,f,src);
+            if (f->live) f->v[tgt] = f->v[src];
+        } else {
+            b3_expr(c,f,assign+1,b,depth+1);
+            if (f->live) { B3Val *v = &f->v[tgt]; v->src = -1; v->id = 0; v->why = 0; v->mut = 0; }
+        }
+        return;
+    }
+    b3_expr(c,f,assign+1,b,depth+1);
+    if (fresh) return;
+    int x = a, y = assign, owner = -1;
+    s3_unwrap(s,&x,&y);
+    if (s3_is(s,x,S3K_STAR) && s3_unary_end(s,x+1,y) == y) owner = b3_bare(c,x+1,y);
+    else if (s3_id(s,x) && s3_is(s,x+1,S3K_LB S3K_ARROW)) owner = b3_at(c,x);
+    b3_expr(c,f,a,assign,depth+1);
+    if (owner >= 0 && f->live && b3_kind(c,owner) == B3_OWN) b3_revoke(c,f,owner,1,295);
+}
+static void b3_expr(B3 *c, B3Flow *f, int a, int b, int depth) {
+    S3 *s = c->s;
+    if (!f->live || s->failed || a >= b || depth == 96) return;
+    s3_unwrap(s,&a,&b);
+    int comma = -1, assign = -1, question = -1, lazy = -1;
+    for (int j = a; j < b; j = s3_step(s,j)) {
+        if (s3_is(s,j,S3K_COMMA)) { comma = j; break; }
+        if (question < 0 && assign < 0 && s3_is(s,j,S3K_ASSIGN)) assign = j;
+        if (s3_is(s,j,S3K_QUESTION)) { question = j; break; }
+        if (s3_is(s,j,S3K_OR) || (lazy < 0 && s3_is(s,j,S3K_AND))) lazy = j;
+    }
+    if (comma >= 0) {
+        b3_expr(c,f,a,comma,depth+1);
+        b3_expr(c,f,comma+1,b,depth+1);
+        return;
+    }
+    if (assign >= 0) { b3_assign(c,f,a,assign,b,depth); return; }
+    if (question >= 0 || lazy >= 0) {
+        int op = question >= 0 ? question : lazy;
+        int alt = question >= 0 ? s3_delim(s,op+1,b) : b;
+        b3_expr(c,f,a,op,depth+1);
+        B3Flow other;
+        if (!b3_new(c,&other,f)) return;
+        b3_expr(c,f,op+1,alt,depth+1);
+        if (question >= 0) b3_expr(c,&other,alt+1,b,depth+1);
+        b3_join(c,f,&other);
+        free(other.v);
+        return;
+    }
+    for (int j = a; j < b && f->live && !s->failed;) {
+        int next = s3_step(s,j);
+        if (s3_is(s,j,S3K_SIZEOF S3K_ALIGNOF)) {
+            j = s3_is(s,j+1,S3K_LP) ? s3_step(s,j+1) : s3_unary_end(s,j+1,b);
+            continue;
+        }
+        if (s3_is(s,j,S3K_AMP) && !s->t[j+1].decl && !s3_is(s,j+2,S3K_LB S3K_DOT S3K_ARROW S3K_LP)) {
+            /* An address escapes the place: it may be reinitialized or released. */
+            int k = b3_at(c,j+1);
+            if (k >= 0) {
+                B3Val *v = &f->v[k];
+                if (b3_kind(c,k) == B3_OWN) { b3_revoke(c,f,k,1,295); v->state = B3_MAYBE; }
+                else { v->src = -1; v->id = 0; v->why = 0; v->mut = 0; }
+                j += 2; continue;
+            }
+        }
+        if (s3_id(s,j) && !s->t[j].decl && !s3_is(s,j-1,S3K_DOT S3K_ARROW)) {
+            if (s3_is(s,j+1,S3K_LP) && s->t[j+1].mate > j && s->t[j+1].mate < b) {
+                int end = s->t[j+1].mate;
+                b3_use(c,f,b3_at(c,j));
+                b3_call(c,f,j,j+2,end,depth);
+                j = end+1; continue;
+            }
+            b3_use(c,f,b3_at(c,j));
+        }
+        if (s->t[j].decl && s3_id(s,j)) {
+            int k = s3_find(s,j,j,0);
+            if (k >= 0 && s->names[k].token == j && c->slot[k] >= 0) {
+                B3Val *v = &f->v[c->slot[k]];
+                v->state = 0; v->src = -1; v->id = 0; v->why = 0; v->mut = 0;
+            }
+        }
+        if (next > j+1 && !s->t[j].decl) b3_expr(c,f,j+1,next-1,depth+1);
+        j = next;
+    }
+}
+static void b3_scope_end(B3 *c, B3Flow *f, int close) {
+    if (!f->live) return;
+    for (int k = 0; k < c->ns; k++)
+        if (b3_kind(c,k) == B3_OWN && c->s->names[c->name[k]].end == close) b3_revoke(c,f,k,1,297);
+}
+static int b3_stmt(B3 *c, B3Flow *f, B3Loop *loop, int at, int depth);
+/* One pass over a while, for or do loop from the head state in X; edges that
+ * leave the loop join EXIT, and X ends as the back edge state. */
+static int b3_round(B3 *c, B3Flow *x, B3Flow *exit, B3Loop *outer, int at, int depth) {
+    S3 *s = c->s;
+    int is_for = s3_is(s,at,S3K_FOR), is_do = s3_is(s,at,S3K_DO);
+    int body = is_do ? at+1 : s3_step(s,at+1), cond = at+2, end = body-1, step = end;
+    if (is_for) {
+        cond = s3_delim(s,cond,end)+1;
+        step = s3_delim(s,cond,end);
+    }
+    int truth = is_do ? -1 : i3_known(s,cond,step);
+    B3Flow stops, backs;
+    if (!b3_new(c,&stops,x)) return s3_statement(s,at,depth);
+    if (!b3_new(c,&backs,x)) { free(stops.v); return s3_statement(s,at,depth); }
+    stops.live = 0; backs.live = 0;
+    B3Loop loop = {outer,0,&stops,&backs,0};
+    if (!is_do) {
+        b3_expr(c,x,cond,step,0);
+        if (truth != 1) b3_join(c,exit,x);
+        if (truth == 0) x->live = 0;
+    }
+    int next = b3_stmt(c,x,&loop,body,depth+1);
+    b3_join(c,x,&backs);
+    if (is_do && s3_is(s,next,S3K_WHILE) && s3_is(s,next+1,S3K_LP)) {
+        int close = s3_step(s,next+1)-1;
+        b3_expr(c,x,next+2,close,0);
+        truth = i3_known(s,next+2,close);
+        if (truth != 1) b3_join(c,exit,x);
+        if (truth == 0) x->live = 0;
+        next = close+1+s3_is(s,close+1,S3K_SEMI);
+    }
+    if (is_for) b3_expr(c,x,step+1,end,0);
+    b3_join(c,exit,&stops);
+    free(stops.v); free(backs.v);
+    return next;
+}
+static int b3_loop(B3 *c, B3Flow *f, B3Loop *outer, int at, int depth) {
+    S3 *s = c->s;
+    if (!f->live) return s3_statement(s,at,0);
+    if (s3_is(s,at,S3K_SWITCH)) {
+        int body = s3_step(s,at+1);
+        b3_expr(c,f,at+2,body-1,0);
+        B3Flow stops, entry;
+        if (!b3_new(c,&stops,f)) return s3_statement(s,at,depth);
+        if (!b3_new(c,&entry,f)) { free(stops.v); return s3_statement(s,at,depth); }
+        stops.live = 0;
+        B3Loop loop = {outer,&entry,&stops,0,0};
+        f->live = 0;
+        int next = b3_stmt(c,f,&loop,body,depth+1);
+        if (!loop.has_default && !s->t[body].trap) b3_join(c,f,&entry);
+        b3_join(c,f,&stops);
+        free(stops.v); free(entry.v);
+        return next;
+    }
+    if (s3_is(s,at,S3K_FOR)) b3_expr(c,f,at+2,s3_delim(s,at+2,s3_step(s,at+1)-1),0);
+    B3Flow head, exit;
+    if (!b3_new(c,&head,f)) return s3_statement(s,at,depth);
+    if (!b3_new(c,&exit,f)) { free(head.v); return s3_statement(s,at,depth); }
+    exit.live = 0;
+    /* Iterate the head state to a fixed point without diagnostics, so a
+     * refusal inside the loop holds on every iteration. */
+    int saved = c->diagnose, stable = 0;
+    if (c->nest < 4) {
+        c->diagnose = 0; c->nest++;
+        for (int round = 0; round < 4 && !stable && !s->failed; round++) {
+            B3Flow x, sink, before;
+            if (!b3_new(c,&x,&head)) break;
+            if (!b3_new(c,&sink,&head)) { free(x.v); break; }
+            if (!b3_new(c,&before,&head)) { free(x.v); free(sink.v); break; }
+            sink.live = 0;
+            b3_round(c,&x,&sink,outer,at,depth);
+            b3_join(c,&head,&x);
+            stable = b3_same(c,&head,&before);
+            free(x.v); free(sink.v); free(before.v);
+        }
+        c->nest--; c->diagnose = saved;
+    }
+    if (!stable) b3_havoc(c,&head);
+    int next = b3_round(c,&head,&exit,outer,at,depth);
+    memcpy(f->v,exit.v,(size_t)c->ns*sizeof(B3Val));
+    f->live = exit.live;
+    free(head.v); free(exit.v);
+    return next;
+}
+static int b3_stmt(B3 *c, B3Flow *f, B3Loop *loop, int at, int depth) {
+    S3 *s = c->s;
+    if (at >= s->n || depth == 96 || s->failed) return s3_statement(s,at,0);
+    if (s3_is(s,at,S3K_LC)) {
+        int end = s->t[at].mate;
+        for (int j = at+1; j < end && !s->failed;) {
+            int next = b3_stmt(c,f,loop,j,depth+1);
+            j = next > j ? next : j+1;
+        }
+        b3_scope_end(c,f,end);
+        return end+1;
+    }
+    if (s3_is(s,at,S3K_CASE S3K_DEFAULT)) {
+        int end = s3_delim(s,at+1,s3_end(s,at));
+        if (loop && loop->entry) {
+            b3_join(c,f,loop->entry);
+            if (s3_is(s,at,S3K_DEFAULT)) loop->has_default = 1;
+        }
+        return end+1;
+    }
+    if (s3_is(s,at,S3K_IF) && s3_is(s,at+1,S3K_LP)) {
+        int body = s3_step(s,at+1);
+        b3_expr(c,f,at+2,body-1,0);
+        int truth = i3_known(s,at+2,body-1);
+        B3Flow other;
+        if (!b3_new(c,&other,f)) return s3_statement(s,at,0);
+        if (truth == 0) f->live = 0;
+        if (truth == 1) other.live = 0;
+        int next = b3_stmt(c,f,loop,body,depth+1);
+        if (s3_is(s,next,S3K_ELSE)) next = b3_stmt(c,&other,loop,next+1,depth+1);
+        b3_join(c,f,&other);
+        free(other.v);
+        return next;
+    }
+    if (s3_is(s,at,S3K_WHILE S3K_FOR S3K_DO S3K_SWITCH))
+        return b3_loop(c,f,loop,at,depth);
+    int next = s3_statement(s,at,0), end = next-s3_is(s,next-1,S3K_SEMI);
+    if (s3_is(s,at,S3K_RETURN)) {
+        int k = b3_bare(c,at+1,end);
+        if (k >= 0 && b3_kind(c,k) == B3_OWN) b3_move(c,f,k);
+        else if (k >= 0) {
+            b3_use(c,f,k);
+            if (f->live && f->v[k].src >= 0)
+                b3_say(c,"CXM-E297","reference returned past the end of its borrow:",k,f->v[k].src);
+        } else b3_expr(c,f,at+1,end,0);
+        f->live = 0;
+    } else if (s3_is(s,at,S3K_BREAK)) {
+        if (loop) b3_join(c,loop->breaks,f);
+        f->live = 0;
+    } else if (s3_is(s,at,S3K_CONTINUE)) {
+        while (loop && !loop->continues) loop = loop->outer;
+        if (loop) b3_join(c,loop->continues,f);
+        f->live = 0;
+    } else if (s3_is(s,at,S3K_GOTO)) f->live = 0;
+    else if (s3_id(s,at) && s3_is(s,at+1,S3K_COLON)) {
+        f->live = 1;
+        b3_havoc(c,f);
+        return at+2;
+    } else b3_expr(c,f,at,end,0);
+    return next;
+}
+static void b3_check(S3 *s) {
+    unsigned char *mark = calloc((size_t)s->nn+1,1);
+    int *slot = malloc((size_t)(s->nn+1)*sizeof(int)), *name = malloc((size_t)(s->nn+1)*sizeof(int));
+    if (!mark || !slot || !name) { free(mark); free(slot); free(name); s->failed = 1; return; }
+    b3_mark(s,mark);
+    for (int j = 0; j < s->nn; j++) slot[j] = -1;
+    B3 c = {s,mark,slot,name,0,1,0};
+    for (int j = 0; j < s->nn && !s->failed; j++) {
+        S3Name *fn = &s->names[j];
+        if (fn->kind != S3_FUNC || fn->token < s->first) continue;
+        int body = s3_step(s,fn->token+1);
+        if (!s3_is(s,body,S3K_LC) || s->t[body].mate <= body) continue;
+        c.ns = 0;
+        for (int k = 0; k < s->nn; k++)
+            if (mark[k] && s->names[k].token > fn->token && s->names[k].token < s->t[body].mate) {
+                slot[k] = c.ns; name[c.ns++] = k;
+            }
+        if (c.ns) {
+            B3Flow flow;
+            flow.v = calloc((size_t)c.ns,sizeof(B3Val));
+            if (!flow.v) { s->failed = 1; break; }
+            for (int k = 0; k < c.ns; k++) flow.v[k].src = -1;
+            flow.live = 1;
+            b3_stmt(&c,&flow,0,body,0);
+            free(flow.v);
+        }
+        for (int k = 0; k < c.ns; k++) slot[name[k]] = -1;
+    }
+    free(mark); free(slot); free(name);
+}
+
 static int pp_is_quote(char c) { return c == '\'' || c == '"'; }
 
 static void s3_check(const char *path, char **out, size_t *len, size_t *cap, size_t begin) {
@@ -4059,6 +4540,7 @@ static void s3_check(const char *path, char **out, size_t *len, size_t *cap, siz
     if (s.names) s3_scan(&s);
     else s.failed = 1;
     if (!s.failed) s3_init(&s);
+    if (!s.failed) b3_check(&s);
     if (s.failed) pp_error = 1;
     else {
         char *text = 0;
