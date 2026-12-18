@@ -41,9 +41,9 @@ unsigned char *embed_elf_extend(const unsigned char *img, size_t len, size_t *ou
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_commands)
-/* CXIF v0 module cx_commands src-sha256 615c12d635e52798 -- generated, do not edit */
-#ifndef CXIF_cx_commands_615c12d635e52798
-#define CXIF_cx_commands_615c12d635e52798
+/* CXIF v0 module cx_commands src-sha256 59a87108d5daf828 -- generated, do not edit */
+#ifndef CXIF_cx_commands_59a87108d5daf828
+#define CXIF_cx_commands_59a87108d5daf828
 int cli_command_at(int i, const char **name, const char **usage, const char **refusal, int *action, int *min_args);
 const char *cli_exit_help(void);
 int cli_exit_ok(void);
