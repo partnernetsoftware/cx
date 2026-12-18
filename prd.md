@@ -5,7 +5,7 @@
 | Field | Value |
 |---|---|
 | Active | `v0.5.138` |
-| Latest released | `v0.5.136` |
+| Latest released | `v0.5.137` |
 | Logic arm (`cx.com`) | Active default (`~/.local/share/cx-lgc/<tag>/cx.com`) |
 | NN arm (`cx-nn.com`) | Paused (no active release target) |
 | Spec version | Current (`v0.5.138`; history lives in `release/` and `git log`) |
@@ -56,13 +56,13 @@ This index registers maintained design documents; the roadmap below tracks the r
 
 ## 3. Roadmap
 
-Historical releases through `v0.5.136` are archived in `release/notes-v*.md` and `git log`.
+Historical releases through `v0.5.137` are archived in `release/notes-v*.md` and `git log`.
 
 | Version | Scope | Exit gate |
 |---|---|---|
-| v0.5.137 | Freeze rehearsal and release verification | All v0.5.137 freeze gates green; 6/6 native CI green |
-| v0.5.138 | Active: per-cell native probes for `facts/target-envelope.tsv`, wasm M1 (part 1), `const` assignment diagnostics, Linux ELF W^X, Windows signing workflow, file-scope unary `~` fix, and `#pragma cx source` design | Native envelope probes + wasm M1 stage-1 green |
-| v0.5.139 | Planned: ARM64 T3a (Tape default on ARM64) + TLS 1.2 | ARM64 T3a & TLS 1.2 native gates green |
-| v0.5.140 | Planned: wasm M1 (complete) + base sealing (F5/F6/F8/F9 freeze) | wasm M1 end-to-end acceptance + 6-target probe suite green |
-| v0.5.141-v0.5.142 | Planned: post-M1 stabilization and Track L M1/M2 progression | 6/6 native CI green |
-| v0.5.143 | Planned: M3 review gate (including Linux dynamic libc S3 review) | M3 readiness review signed off |
+| v0.5.138 | Active (`F11`, `F3` debt): per-cell native probes for `facts/target-envelope.tsv`, `facts/freeze-exceptions.tsv`, wasm M1 (part 1), `const` assignment diagnostics, Linux ELF W^X, Windows signing backup runner, file-scope unary `~` fix, and `#pragma cx source` design | Native envelope probes + wasm M1 stage-1 green |
+| v0.5.139 | Planned (`F3`, `F11`): migrate `libc` sources into `base/libc/` (starting with `string` and `ctype`, byte-identical `cx.com`), `__cx_` full-prefix user refusal, ARM64 T3a (Tape default on ARM64), and TLS 1.2 | Byte-identical `cx.com` + ARM64 T3a & TLS 1.2 native gates green |
+| v0.5.140 | Planned (`F5`, `F6`, `F8`, `F9`): channel surface freeze (`std`, `pkgs` L1, formats, CLI) and wasm M1 (complete) | Channel freeze gates + wasm M1 end-to-end acceptance green |
+| v0.5.141 | Planned (`F3`, `F4`): base consolidation and Track L M1/M2 progression | 6/6 native CI green |
+| v0.5.142 | Planned (`F3`, `F4`): earliest base freeze (8-capability complete basis) | 8-capability 6-target probe suite green |
+| v0.5.143 | Planned (`F3`/`F4` follow-up): M3 review gate (including Linux dynamic libc S3 review) | M3 readiness review signed off |

@@ -1,4 +1,4 @@
-# Abstraction and reuse in cx.com: source and executable (cc, 2026-12-11 23:00)
+# Abstraction and reuse in cx.com: source and executable
 
 Evidence base: origin/v0.5.115.
 

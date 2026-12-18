@@ -114,7 +114,7 @@ implementation -> corpus false-refusal count -> mutation target. Numbers then co
 - Annotation burden: inference first, annotations only at module interfaces.
 - Performance of check mode: it is a development mode; release builds keep static guarantees only.
 
-## 9. Module boundaries are the foundation (owner, 2026-12-11)
+## 9. Module boundaries are the foundation
 
 C99's reputation suffers because nothing has a boundary:
 - any file can `#include` anything;
