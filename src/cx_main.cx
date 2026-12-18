@@ -3224,7 +3224,18 @@ typedef struct {
     size_t bytes;
     uint64_t reads_old, rebound;
     int diagnose;
+    /* S3-INIT unverified record: one note per local; touched parameters
+     * of each defined function, written or escaped in unmodelled forms. */
+    unsigned char *noted;
+    uint64_t *touched;
+    /* Labels of the function under analysis and their joined goto states. */
+    int *label_at, nlabels, changed;
+    I3Flow *label_state;
 } I3;
+/* The second half of a flow's bits holds, per local, the bytes covered
+ * only by opaque or imprecise writes on every path (maybe-initialized). */
+static uint64_t *i3_maybe(I3 *c, const I3Flow *f) { return f->bits + c->s->nn + 1; }
+static void i3_fresh(I3 *c, I3Flow *f, int k) { f->bits[k] = 0; i3_maybe(c,f)[k] = 0; }
 
 /* Scalar pointer facts: initialization, exact alias or null, escaped storage. */
 #define I3_ESCAPED (1ULL << 63)
@@ -3269,13 +3280,17 @@ static void i3_join(I3 *c, I3Flow *to, const I3Flow *from) {
         to->out = from->out;
         to->live = 1;
     } else {
+        uint64_t *tm = i3_maybe(c,to), *fm = i3_maybe(c,from);
         for (int j = 0; j < c->s->nn; j++) {
             uint64_t a = to->bits[j], b = from->bits[j], joined = a & b;
+            uint64_t cover = (tm[j] | a) & (fm[j] | b);
             if (i3_pointer(&c->s->names[j])) {
                 if ((a ^ b) & ~(I3_ESCAPED | 1ULL)) joined &= 1;
                 joined |= (a | b) & I3_ESCAPED;
+                cover &= 1;
             }
             to->bits[j] = joined;
+            tm[j] = cover & ~joined;
         }
         to->out &= from->out;
     }
@@ -3309,8 +3324,22 @@ static void i3_read(I3 *c, I3Flow *flow, int place, uint64_t mask) {
     if (!mask || !c->diagnose || (flow->bits[place] & mask) == mask) return;
     S3 *s = c->s;
     S3Tok *t = &s->t[s->names[place].token];
+    /* Unproven is not refused: bytes reached only by opaque or imprecise
+     * writes are recorded as unverified; no runtime guard exists yet. */
+    if (((flow->bits[place] | i3_maybe(c,flow)[place]) & mask) == mask) {
+        if (!c->noted[place])
+            fprintf(stderr,"cx: %s: warning: CXM-W293 unverified read of local '%.*s': "
+                    "initialization not statically proven and no runtime guard\n",s->path,t->len,t->p);
+        c->noted[place] = 1;
+        return;
+    }
     fprintf(stderr,"cx: %s: CXM-E293 read of local '%.*s' without definite initialization\n",s->path,t->len,t->p);
     s->failed = 1;
+}
+/* A member declared as an array: naming it forms an address. */
+static int i3_member_array(S3 *s, int record, int name) {
+    int f = s3_field(s,record,name,0);
+    return f >= 0 && s->names[f].kind == S3_FIELD && s3_is(s,s->names[f].token+1,S3K_LB);
 }
 /* Place masks never credit an opaque or partial write as a whole-object
  * initialization. Unknown array subscripts on reads require the full mask. */
@@ -3325,14 +3354,27 @@ static int i3_place(S3 *s, int a, int b, uint64_t *mask, int write) {
         return k;
     }
     if (n->extent && s3_is(s,a+1,S3K_LB)) {
-        int end = s->t[a+1].mate, pos = a+2, ok = 1;
-        if (end != b-1) return -1;
+        /* Fewer subscripts than the declared rank form an address and read
+         * nothing; a full-rank access touches one element, exact only for a
+         * constant subscript of a tracked one-dimensional array. More
+         * subscripts than the rank load a pointer element first. */
+        int decl = n->token+1, at = a+1, end = s->t[a+1].mate, pos = a+2, ok = 1;
+        int rank = s3_array_rank(s,&decl), used = s3_array_rank(s,&at);
+        if (used < rank) return k;
+        if (write && used > rank) return -1;
         uint64_t index = s3_const(s,&pos,end,1,0,&ok);
-        *mask = ok && pos == end && n->extent > 0 && index < (uint64_t)n->extent ?
-                1ULL << index : write ? 0 : i3_full(s,n);
+        int exact = rank == 1 && ok && pos == end && n->extent > 0 && index < (uint64_t)n->extent;
+        *mask = exact && (!write || at == b) ? 1ULL << index : write ? 0 : i3_full(s,n);
+        return k;
+    }
+    if (!n->domain && !n->ptr && !n->extent && s3_is(s,a+1,S3K_DOT) && s3_id(s,a+2)) {
+        /* A record whose fields this unit does not declare: a member write
+         * is imprecise, a member read needs the whole object. */
+        *mask = write ? 0 : i3_full(s,n);
         return k;
     }
     if (n->domain < 0 && !n->ptr && s3_is(s,a+1,S3K_DOT) && s3_id(s,a+2)) {
+        if (!write && b == a+3 && i3_member_array(s,n->domain,a+2)) return k;
         *mask = i3_field_mask(s,n->domain,a+2);
         if (write && b != a+3) *mask = 0;
         if (!write && !*mask) *mask = i3_full(s,n);
@@ -3375,6 +3417,7 @@ static int i3_indirect(S3 *s, I3Flow *flow, int a, int b) {
     return -1;
 }
 static void i3_expr(I3 *c, I3Flow *flow, int a, int b, int depth);
+static void i3_branch(I3 *c, I3Flow *yes, I3Flow *no, int a, int b, int depth);
 static void i3_index(I3 *c, I3Flow *flow, int a, int b, int depth) {
     S3 *s = c->s;
     for (int j = a; j < b; j = s3_step(s,j))
@@ -3385,6 +3428,91 @@ static int i3_param(S3 *s, int a, int b) {
     if (!s3_is(s,a,S3K_STAR) || b != a+2) return 0;
     int k = s3_find(s,a+1,a+1,0);
     return k < 0 ? 0 : s->names[k].parameter;
+}
+/* S3-INIT: an address that leaves the tracked alias facts may be written by
+ * code this analysis does not model, so its whole object becomes
+ * maybe-initialized. A maybe byte is never a definite one. */
+static int i3_operand_end(S3 *s, int i) {
+    if (s3_is(s,i,S3K_RP)) {
+        /* `(size_t)&x` is a cast of an address, not a bitwise and. A cast
+         * holds only type words, tags, typedef or unknown names and stars. */
+        int open = s->t[i].mate, words = 0;
+        if (open < 0 || open+1 >= i) return 1;
+        for (int j = open+1; j < i; j++) {
+            if (s3_is(s,j,S3K_STAR)) continue;
+            int k = s3_id(s,j) ? s3_find(s,j,j,0) : -1;
+            if (!s3_id(s,j) || (k >= 0 && s->names[k].kind != S3_TYPE)) return 1;
+            words++;
+        }
+        return !words;
+    }
+    return s3_id(s,i) || s3_is(s,i,S3K_RB) || (i >= 0 && i < s->n && isdigit((unsigned char)s->t[i].p[0]));
+}
+static void i3_escape(I3 *c, I3Flow *flow, int a, int b) {
+    S3 *s = c->s;
+    for (int j = a; j < b; j++) {
+        if (!s3_id(s,j) || s->t[j].decl || s3_is(s,j-1,S3K_DOT S3K_ARROW S3K_SIZEOF)) continue;
+        if (s3_is(s,j-1,S3K_LP) && s3_is(s,j-2,S3K_SIZEOF)) continue;
+        int k = s3_find(s,j,j,0), target = -1;
+        if (k < 0 || !s->names[k].automatic || s->names[k].kind != S3_VAR) continue;
+        S3Name *n = &s->names[k];
+        if (s3_is(s,j-1,S3K_AMP) && !i3_operand_end(s,j-2)) target = k;
+        else if (n->extent && !s3_is(s,j-1,S3K_STAR)) {
+            /* Fewer subscripts than the declared rank still yield an address. */
+            int decl = n->token+1, use = j+1;
+            int rank = s3_array_rank(s,&decl), used = s3_array_rank(s,&use);
+            if (used < rank) target = k;
+        }
+        else if (i3_pointer(n) && !s3_is(s,j+1,S3K_LB S3K_ARROW) && !s3_deref(s,j-1))
+            target = i3_alias(s,flow,j,j+1);
+        else if (n->domain < 0 && !n->ptr && s3_is(s,j+1,S3K_DOT) && s3_id(s,j+2) &&
+                 !s3_is(s,j+3,S3K_LB) && i3_member_array(s,n->domain,j+2)) target = k;
+        if (target >= 0) i3_maybe(c,flow)[target] |= i3_full(s,&s->names[target]);
+    }
+}
+/* A write whose exact bytes are unknown (runtime subscript, nested member,
+ * untracked extent) may cover its outermost member, else the whole object. */
+static uint64_t i3_imprecise(S3 *s, int a, int b, int k) {
+    s3_unwrap(s,&a,&b);
+    S3Name *n = &s->names[k];
+    uint64_t field = !n->extent && n->domain < 0 && !n->ptr && s3_is(s,a+1,S3K_DOT) && s3_id(s,a+2) ?
+                     i3_field_mask(s,n->domain,a+2) : 0;
+    return field ? field : i3_full(s,n);
+}
+/* The analyzed definition of a called function, or -1 when it is opaque. */
+static int i3_defined(S3 *s, int name) {
+    S3Tok *n = &s->t[name];
+    for (int j = 0; j < s->nn; j++) {
+        S3Name *f = &s->names[j];
+        S3Tok *t = &s->t[f->token];
+        if (f->kind == S3_FUNC && f->token >= s->first && s3_is(s,s3_step(s,f->token+1),S3K_LC) &&
+            t->len == n->len && !memcmp(t->p,n->p,n->len)) return j;
+    }
+    return -1;
+}
+/* A use of a pointer parameter that the write summary models: a plain
+ * dereference, a void cast, or a null test. Any other use is a touch. */
+static int i3_plain_use(S3 *s, int j) {
+    if (s3_is(s,j+1,S3K_LB S3K_ARROW S3K_INC S3K_DEC S3K_ADDEQ S3K_SUBEQ)) return 0;
+    if (s3_is(s,j-1,S3K_STAR) && s3_deref(s,j-1)) return 1;
+    if (s3_is(s,j-1,S3K_RP) && s3_is(s,j-2,S3K_VOID) && s3_is(s,j-3,S3K_LP)) return 1;
+    int test_prev = s3_is(s,j-1,S3K_NOT S3K_AND S3K_OR S3K_EQ S3K_NE) ||
+                    (s3_is(s,j-1,S3K_LP) && s3_is(s,j-2,S3K_IF S3K_WHILE));
+    return test_prev && s3_is(s,j+1,S3K_EQ S3K_NE S3K_RP S3K_AND S3K_OR S3K_QUESTION);
+}
+static uint64_t i3_touched(S3 *s, int fn) {
+    int open = s->names[fn].token+1, close = s->t[open].mate, body = s3_step(s,open);
+    uint64_t touched = 0;
+    for (int j = body+1; j < s->t[body].mate; j++) {
+        if (!s3_id(s,j) || s->t[j].decl || s3_is(s,j-1,S3K_DOT S3K_ARROW)) continue;
+        int k = s3_find(s,j,j,0);
+        if (k < 0 || s->names[k].token <= open || s->names[k].token >= close || !s->names[k].ptr) continue;
+        int pos = 0;
+        for (int q = open+1; q < s->names[k].token; q = s3_step(s,q)) if (s3_is(s,q,S3K_COMMA)) pos++;
+        if (s->names[k].parameter && i3_plain_use(s,j)) continue;
+        touched |= pos < 64 ? 1ULL << pos : 0;
+    }
+    return touched;
 }
 static void i3_call(I3 *c, I3Flow *flow, int name, int from, int to, int depth) {
     S3 *s = c->s;
@@ -3401,6 +3529,8 @@ static void i3_call(I3 *c, I3Flow *flow, int name, int from, int to, int depth) 
             }
         }
     } else if (k >= 0 && s->names[k].automatic) i3_read(c,flow,k,1);
+    int defined = k >= 0 && s->names[k].kind == S3_FUNC ? i3_defined(s,name) : -1;
+    uint64_t touched = defined >= 0 ? c->touched[defined] : ~0ULL;
     for (int at = from; at < to;) {
         int end = s3_delim(s,at,to);
         i3_expr(c,flow,at,end,depth+1);
@@ -3414,7 +3544,14 @@ static void i3_call(I3 *c, I3Flow *flow, int name, int from, int to, int depth) 
         if (place >= 0) {
             if (reads & 1) i3_read(c,flow,place,mask);
             if (writes & 1) flow->bits[place] |= mask;
+            if ((writes & 1) && !mask) i3_maybe(c,flow)[place] |= i3_full(s,&s->names[place]);
         }
+        at = end+1;
+    }
+    /* An opaque callee, or a parameter used in unmodelled ways, may write. */
+    for (int at = from, pos = 0; at < to; pos++) {
+        int end = s3_delim(s,at,to);
+        if (pos >= 64 || ((touched >> pos) & 1)) i3_escape(c,flow,at,end);
         at = end+1;
     }
 }
@@ -3422,12 +3559,15 @@ static void i3_expr(I3 *c, I3Flow *flow, int a, int b, int depth) {
     S3 *s = c->s;
     if (!flow->live || s->failed || a >= b || depth == 96) return;
     s3_unwrap(s,&a,&b);
-    int comma = -1, assign = -1, question = -1, lazy = -1;
+    /* A comma outside any conditional's middle operand binds loosest:
+     * `int a = c ? 1 : 2, b = 3` declares b on both arms. */
+    int comma = -1, assign = -1, question = -1, lazy = -1, middle = 0;
     for (int j = a; j < b; j = s3_step(s,j)) {
-        if (s3_is(s,j,S3K_COMMA)) { comma = j; break; }
+        if (!middle && s3_is(s,j,S3K_COMMA)) { comma = j; break; }
         if (question < 0 && assign < 0 && s3_is(s,j,S3K_ASSIGN)) assign = j;
-        if (s3_is(s,j,S3K_QUESTION)) { question = j; break; }
-        if (s3_is(s,j,S3K_OR) || (lazy < 0 && s3_is(s,j,S3K_AND))) lazy = j;
+        if (s3_is(s,j,S3K_QUESTION)) { if (question < 0) question = j; middle++; }
+        else if (middle && s3_is(s,j,S3K_COLON)) middle--;
+        if (question < 0 && (s3_is(s,j,S3K_OR) || (lazy < 0 && s3_is(s,j,S3K_AND)))) lazy = j;
     }
     if (comma >= 0) {
         i3_expr(c,flow,a,comma,depth+1);
@@ -3443,7 +3583,7 @@ static void i3_expr(I3 *c, I3Flow *flow, int a, int b, int depth) {
         }
         uint64_t mask;
         int k = i3_place(s,lhs,assign,&mask,1), out = i3_param(s,lhs,assign);
-        if (k >= 0 && s->t[lhs].decl) flow->bits[k] = 0;
+        if (k >= 0 && s->t[lhs].decl) i3_fresh(c,flow,k);
         if (k < 0 && !out) { k = i3_indirect(s,flow,lhs,assign); mask = 1; }
         if (k < 0 && !out) i3_expr(c,flow,a,assign,depth+1);
         else if (k >= 0 && !s->t[lhs].decl) i3_index(c,flow,lhs,assign,depth);
@@ -3453,7 +3593,12 @@ static void i3_expr(I3 *c, I3Flow *flow, int a, int b, int depth) {
             uint64_t escaped = flow->bits[k] & I3_ESCAPED;
             uint64_t facts = s3_null(s,assign+1,b) ? I3_NULL : (uint64_t)(ref+1) << 1;
             flow->bits[k] = escaped | 1 | (escaped ? 0 : facts);
-        } else if (k >= 0) flow->bits[k] |= mask;
+            if (ref < 0 && !s3_null(s,assign+1,b)) i3_escape(c,flow,assign+1,b);
+        } else {
+            if (k >= 0) flow->bits[k] |= mask;
+            if (k >= 0 && !mask && !s->t[lhs].decl) i3_maybe(c,flow)[k] |= i3_imprecise(s,lhs,assign,k);
+            i3_escape(c,flow,assign+1,b);
+        }
         if (out) flow->out |= 1ULL << (out-1);
         int rebind = i3_name(s,lhs,assign);
         if (rebind >= 0 && s->names[rebind].parameter)
@@ -3461,27 +3606,27 @@ static void i3_expr(I3 *c, I3Flow *flow, int a, int b, int depth) {
         return;
     }
     if (question >= 0 || lazy >= 0) {
+        /* The left operand splits into true and false states, so a nested
+         * `A || B || C` reaches C only on the edges where A and B failed. */
         int op = question >= 0 ? question : lazy;
-        i3_expr(c,flow,a,op,depth+1);
-        int truth = i3_known(s,a,op), alt = question >= 0 ? s3_delim(s,op+1,b) : b;
+        int alt = question >= 0 ? s3_delim(s,op+1,b) : b;
         int take = question >= 0 || s3_is(s,op,S3K_AND);
         I3Flow other;
         if (!i3_clone(c,&other,flow)) return;
-        i3_assume(s,flow,a,op,take,0);
-        i3_assume(s,&other,a,op,!take,0);
-        if (truth < 0 || truth == take) i3_expr(c,flow,op+1,alt,depth+1);
-        else flow->live = 0;
-        if (truth < 0 || truth != take) {
-            if (question >= 0) i3_expr(c,&other,alt+1,b,depth+1);
-            i3_join(c,flow,&other);
-        }
+        i3_branch(c,flow,&other,a,op,depth+1);
+        i3_expr(c,take ? flow : &other,op+1,alt,depth+1);
+        if (question >= 0) i3_expr(c,&other,alt+1,b,depth+1);
+        i3_join(c,flow,&other);
         free(other.bits);
         return;
     }
     for (int j = a; j < b && !s->failed;) {
         int next = s3_step(s,j);
-        if (s3_is(s,j,S3K_SIZEOF S3K_ALIGNOF)) { j = s3_step(s,j+1); continue; }
-        if (s3_is(s,j,S3K_AMP) && (j == a || s3_is(s,j-1,S3K_LP))) {
+        if (s3_is(s,j,S3K_SIZEOF S3K_ALIGNOF)) {
+            j = s3_is(s,j+1,S3K_LP) ? s3_step(s,j+1) : s3_unary_end(s,j+1,b);
+            continue;
+        }
+        if (s3_is(s,j,S3K_AMP) && (j == a || !i3_operand_end(s,j-1))) {
             int end = s3_unary_end(s,j+1,b);
             uint64_t mask;
             int place = i3_place(s,j+1,end,&mask,1);
@@ -3502,7 +3647,7 @@ static void i3_expr(I3 *c, I3Flow *flow, int a, int b, int depth) {
         if (s->t[j].decl && s3_id(s,j)) {
             int declared = s3_find(s,j,j,0);
             if (declared >= 0 && s->names[declared].automatic && s->names[declared].token == j)
-                flow->bits[declared] = 0;
+                i3_fresh(c,flow,declared);
         }
         if (s3_id(s,j) && !s->t[j].decl && !s3_is(s,j-1,S3K_DOT) && !s3_is(s,j-1,S3K_ARROW)) {
             if (s3_is(s,j+1,S3K_LP) && s->t[j+1].mate < b && s->t[j+1].mate > j) {
@@ -3526,11 +3671,26 @@ static void i3_expr(I3 *c, I3Flow *flow, int a, int b, int depth) {
         if (s3_is(s,next,S3K_LB S3K_ARROW) && s3_is(s,j,S3K_LP) &&
             (s3_null(s,j,next) || i3_is_null(s,flow,i3_name(s,j,next)))) i3_null_error(c);
         if (next > j+1 && !s->t[j].decl) i3_expr(c,flow,j+1,next-1,depth+1);
+        /* A call through an expression callee is opaque to the summaries. */
+        if (next > j+1 && s3_is(s,j,S3K_LP) && j > a &&
+            (s3_is(s,j-1,S3K_RP S3K_RB) || (s3_id(s,j-1) && s3_is(s,j-2,S3K_DOT S3K_ARROW))))
+            i3_escape(c,flow,j+1,next-1);
         j = next;
     }
 }
 
 static int i3_stmt(I3 *c, I3Flow *flow, I3Loop *loop, int at, int depth);
+static int i3_label_at(S3 *s, int at) {
+    return s3_id(s,at) && !s->t[at].key && s3_is(s,at+1,S3K_COLON) && s3_is(s,at-1,S3K_SEMI S3K_LC S3K_RC S3K_COLON);
+}
+static int i3_label_index(I3 *c, int name) {
+    S3Tok *n = &c->s->t[name];
+    for (int k = 0; k < c->nlabels; k++) {
+        S3Tok *t = &c->s->t[c->label_at[k]];
+        if (t->len == n->len && !memcmp(t->p,n->p,n->len)) return k;
+    }
+    return -1;
+}
 static int i3_loop(I3 *c, I3Flow *flow, I3Loop *outer, int at, int depth) {
     S3 *s = c->s;
     int is_for = s3_is(s,at,S3K_FOR), is_do = s3_is(s,at,S3K_DO), sw = s3_is(s,at,S3K_SWITCH);
@@ -3566,6 +3726,160 @@ static int i3_loop(I3 *c, I3Flow *flow, I3Loop *outer, int at, int depth) {
     free(entry.bits); free(backs.bits); free(stops.bits);
     return next;
 }
+static void i3_copy(I3 *c, I3Flow *to, const I3Flow *from) {
+    memcpy(to->bits,from->bits,c->bytes);
+    to->live = from->live; to->out = from->out;
+}
+/* Split a condition into its true and false states. YES holds the state
+ * before the test; NO is any allocated flow. Short-circuit operands keep
+ * their own edges, so a write in B of `A || B` reaches the false exit. */
+static void i3_branch(I3 *c, I3Flow *yes, I3Flow *no, int a, int b, int depth) {
+    S3 *s = c->s;
+    s3_unwrap(s,&a,&b);
+    int any = -1, all = -1;
+    for (int j = a; j < b && depth < 32; j = s3_step(s,j)) {
+        if (s3_is(s,j,S3K_COMMA S3K_QUESTION S3K_ASSIGN)) { any = all = -1; break; }
+        if (any < 0 && s3_is(s,j,S3K_OR)) any = j;
+        if (all < 0 && s3_is(s,j,S3K_AND)) all = j;
+    }
+    int op = any >= 0 ? any : all;
+    I3Flow tmp;
+    if (op > a && op+1 < b) {
+        if (!i3_clone(c,&tmp,yes)) return;
+        i3_branch(c,yes,&tmp,a,op,depth+1);
+        if (any >= 0) {
+            I3Flow more;
+            if (i3_clone(c,&more,&tmp)) {
+                i3_branch(c,&more,no,op+1,b,depth+1);
+                i3_join(c,yes,&more);
+                free(more.bits);
+            }
+        } else {
+            i3_branch(c,yes,no,op+1,b,depth+1);
+            i3_join(c,no,&tmp);
+        }
+        free(tmp.bits);
+        return;
+    }
+    if (depth < 32 && s3_is(s,a,S3K_NOT) && a+1 < b && s3_unary_end(s,a+1,b) == b) {
+        i3_branch(c,yes,no,a+1,b,depth+1);
+        if (!i3_clone(c,&tmp,yes)) return;
+        i3_copy(c,yes,no);
+        i3_copy(c,no,&tmp);
+        free(tmp.bits);
+        return;
+    }
+    i3_expr(c,yes,a,b,depth);
+    int truth = i3_known(s,a,b);
+    i3_copy(c,no,yes);
+    i3_assume(s,yes,a,b,1,0);
+    i3_assume(s,no,a,b,0,0);
+    if (truth == 0) yes->live = 0;
+    if (truth == 1) no->live = 0;
+}
+/* S3-INIT loop: for (v = C0; v REL C1; ...) with small constants
+ * provably enters its body, so the zero-trip exit is infeasible. */
+static int i3_first_trip(S3 *s, int a, int b, int ca, int cb) {
+    int eq = a;
+    while (eq < b && !s3_is(s,eq,S3K_ASSIGN)) eq++;
+    int k = eq < b ? s3_find(s,eq-1,eq-1,0) : -1;
+    if (k < 0 || s3_find(s,ca,ca,0) != k || s->names[k].kind != S3_VAR || s->names[k].ptr) return 0;
+    for (int j = s->names[k].token-1; j >= 0 && j >= s->names[k].token-6; j--)
+        if (s3_is(s,j,S3K_BOOL) || (s->t[j].len == 4 && !memcmp(s->t[j].p,"bool",4))) return 0;
+    int pos = eq+1, ok = 1, op = ca+1, rhs = ca+2, le = 0;
+    uint64_t v0 = s3_const(s,&pos,b,1,0,&ok);
+    if (!ok || pos != b || v0 > 127) return 0;
+    char kind = s3_is(s,op,S3K_NE) ? '!' : s3_is(s,op,S3K_EQ) ? '=' :
+                s->t[op].len <= 2 && strchr("<>",s->t[op].p[0]) && s->t[op].p[1] != s->t[op].p[0] ? s->t[op].p[0] : 0;
+    if (!kind) return 0;
+    le = s->t[op].len == 2;
+    pos = rhs;
+    uint64_t v1 = s3_const(s,&pos,cb,1,0,&ok);
+    if (!ok || pos != cb || v1 > 0x7fffffff) return 0;
+    if (kind == '<') return le ? v0 <= v1 : v0 < v1;
+    if (kind == '>') return le ? v0 >= v1 : v0 > v1;
+    return kind == '!' ? v0 != v1 : v0 == v1;
+}
+static int i3_same(I3 *c, const I3Flow *a, const I3Flow *b) {
+    return a->live == b->live && (!a->live || (a->out == b->out && !memcmp(a->bits,b->bits,c->bytes)));
+}
+/* S3-INIT loop fixed point. The head state is the join of the entry and
+ * back edges; rounds repeat from it until it is stable. Facts at every head
+ * so far hold on some executed path, so each round may diagnose; the
+ * stable round's exits are the loop's result. */
+static int i3_iterate(I3 *c, I3Flow *flow, I3Loop *outer, int at, int depth) {
+    S3 *s = c->s;
+    int is_for = s3_is(s,at,S3K_FOR), is_do = s3_is(s,at,S3K_DO);
+    int body = is_do ? at+1 : s3_step(s,at+1), cond = at+2, end = body-1, step = end, trip = 0;
+    if (is_for) {
+        int first = s3_delim(s,cond,end);
+        i3_expr(c,flow,cond,first,0);
+        cond = first+1; step = s3_delim(s,cond,end);
+        trip = i3_first_trip(s,at+2,first,cond,step);
+    }
+    int next = s3_statement(s,body,0), dcond = -1, dend = -1;
+    if (is_do) {
+        if (!s3_is(s,next,S3K_WHILE) || !s3_is(s,next+1,S3K_LP)) return i3_loop(c,flow,outer,at,depth);
+        dcond = next+2; dend = s3_step(s,next+1)-1;
+        next = dend+1+s3_is(s,dend+1,S3K_SEMI);
+    }
+    I3Flow head, work, stops, backs, exit;
+    if (!i3_clone(c,&head,flow)) return next;
+    if (!i3_clone(c,&stops,flow)) { free(head.bits); return next; }
+    if (!i3_clone(c,&backs,flow)) { free(head.bits); free(stops.bits); return next; }
+    if (!i3_clone(c,&exit,flow)) { free(head.bits); free(stops.bits); free(backs.bits); return next; }
+    work.bits = 0;
+    for (int round = 0; !s->failed; round++) {
+        if (round == 32) {
+            if (c->diagnose) fprintf(stderr,"cx: %s: CXM-E293 cannot prove initialization: loop facts do not converge\n",s->path);
+            s->failed = 1;
+            break;
+        }
+        free(work.bits);
+        if (!i3_clone(c,&work,&head)) break;
+        stops.live = backs.live = exit.live = 0;
+        I3Loop loop = {outer,0,&stops,&backs,0};
+        I3Flow test;
+        if (!is_do && i3_clone(c,&test,&work)) {
+            i3_branch(c,&work,&test,cond,step,0);
+            if (!trip) i3_join(c,&exit,&test);
+            free(test.bits);
+        }
+        i3_stmt(c,&work,&loop,body,depth+1);
+        i3_join(c,&work,&backs);
+        if (is_do && i3_clone(c,&test,&work)) {
+            i3_branch(c,&work,&test,dcond,dend,0);
+            i3_join(c,&exit,&test);
+            free(test.bits);
+        }
+        if (is_for) i3_expr(c,&work,step+1,end,0);
+        if (trip && i3_clone(c,&test,&work)) {
+            /* The first test passed; later tests see the back edge only. */
+            I3Flow pass;
+            int diagnose = c->diagnose;
+            c->diagnose = 0;
+            if (i3_clone(c,&pass,&work)) {
+                i3_branch(c,&pass,&test,cond,step,0);
+                i3_join(c,&exit,&test);
+                free(pass.bits);
+            }
+            c->diagnose = diagnose;
+            free(test.bits);
+        }
+        I3Flow joined;
+        if (!i3_clone(c,&joined,flow)) break;
+        i3_join(c,&joined,&work);
+        int stable = i3_same(c,&joined,&head);
+        free(head.bits);
+        head = joined;
+        if (stable) break;
+    }
+    flow->live = 0;
+    i3_join(c,flow,&exit);
+    i3_join(c,flow,&stops);
+    free(work.bits); free(head.bits); free(stops.bits); free(backs.bits); free(exit.bits);
+    return next;
+}
 static int i3_stmt(I3 *c, I3Flow *flow, I3Loop *loop, int at, int depth) {
     S3 *s = c->s;
     if (at >= s->n || depth == 96 || s->failed) return s3_statement(s,at,0);
@@ -3587,21 +3901,18 @@ static int i3_stmt(I3 *c, I3Flow *flow, I3Loop *loop, int at, int depth) {
     }
     if (s3_is(s,at,S3K_IF) && s3_is(s,at+1,S3K_LP)) {
         int body = s3_step(s,at+1);
-        i3_expr(c,flow,at+2,body-1,0);
-        int truth = i3_known(s,at+2,body-1);
         I3Flow other;
         if (!i3_clone(c,&other,flow)) return s3_statement(s,at,0);
-        i3_assume(s,flow,at+2,body-1,1,0);
-        i3_assume(s,&other,at+2,body-1,0,0);
-        if (truth == 0) flow->live = 0;
-        if (truth == 1) other.live = 0;
+        i3_branch(c,flow,&other,at+2,body-1,0);
         int next = i3_stmt(c,flow,loop,body,depth+1);
         if (s3_is(s,next,S3K_ELSE)) next = i3_stmt(c,&other,loop,next+1,depth+1);
         i3_join(c,flow,&other);
         free(other.bits);
         return next;
     }
-    if (s3_is(s,at,S3K_WHILE S3K_FOR S3K_DO S3K_SWITCH))
+    if (s3_is(s,at,S3K_WHILE S3K_FOR S3K_DO))
+        return i3_iterate(c,flow,loop,at,depth);
+    if (s3_is(s,at,S3K_SWITCH))
         return i3_loop(c,flow,loop,at,depth);
     int next = s3_statement(s,at,0), end = next-s3_is(s,next-1,S3K_SEMI);
     if (s3_is(s,at,S3K_RETURN)) {
@@ -3616,38 +3927,82 @@ static int i3_stmt(I3 *c, I3Flow *flow, I3Loop *loop, int at, int depth) {
         if (loop) i3_join(c,loop->continues,flow);
         flow->live = 0;
     } else if (s3_is(s,at,S3K_GOTO)) {
-        /* Do not invent facts for edges outside this structured analysis. */
-        if (flow->live && c->diagnose) {
+        /* A goto joins its state into its label's; s3_init repeats the
+         * function until no label state changes. Do not invent facts for
+         * an edge whose label this analysis cannot name. */
+        int k = s3_id(s,at+1) ? i3_label_index(c,at+1) : -1;
+        if (k < 0 && flow->live && c->diagnose) {
             fprintf(stderr,"cx: %s: CXM-E293 cannot prove initialization across goto\n",s->path);
             s->failed = 1;
+        } else if (k >= 0 && flow->live) {
+            I3Flow before;
+            if (!i3_clone(c,&before,&c->label_state[k])) return next;
+            i3_join(c,&c->label_state[k],flow);
+            if (!i3_same(c,&before,&c->label_state[k])) c->changed = 1;
+            free(before.bits);
         }
-    } else if (s3_id(s,at) && s3_is(s,at+1,S3K_COLON)) return at+2;
+        flow->live = 0;
+    } else if (s3_id(s,at) && s3_is(s,at+1,S3K_COLON)) {
+        int k = i3_label_index(c,at);
+        if (k >= 0) i3_join(c,flow,&c->label_state[k]);
+        return at+2;
+    }
     else i3_expr(c,flow,at,end,0);
     return next;
 }
 
 static void s3_init(S3 *s) {
-    size_t bytes = (size_t)(s->nn+1)*sizeof(uint64_t);
-    uint64_t *work = calloc(2,bytes);
-    if (!work) { s->failed = 1; return; }
+    size_t bytes = (size_t)(s->nn+1)*2*sizeof(uint64_t);
+    uint64_t *work = calloc(2,bytes), *touched = calloc((size_t)s->nn+1,sizeof(uint64_t));
+    unsigned char *noted = calloc((size_t)s->nn+1,1);
+    if (!work || !touched || !noted) { free(work); free(touched); free(noted); s->failed = 1; return; }
+    for (int j = 0; j < s->nn; j++) {
+        S3Name *n = &s->names[j];
+        if (n->kind == S3_FUNC && n->token >= s->first && s3_is(s,s3_step(s,n->token+1),S3K_LC))
+            touched[j] = i3_touched(s,j);
+    }
     for (int pass = 0; pass < 2 && !s->failed; pass++) {
         for (int j = 0; j < s->nn && !s->failed; j++) {
             S3Name *n = &s->names[j];
             if (n->kind != S3_FUNC || n->token < s->first) continue;
             int body = s3_step(s,n->token+1);
             if (!s3_is(s,body,S3K_LC)) continue;
-            I3Flow flow = {work,0,1}, exits = {work+s->nn+1,0,0};
-            I3 c = {s,&exits,bytes,0,0,pass};
-            memset(work,0,2*bytes);
-            i3_stmt(&c,&flow,0,body,0);
-            i3_join(&c,&exits,&flow);
+            I3Flow flow = {work,0,1}, exits = {work+2*(s->nn+1),0,0};
+            I3 c = {s,&exits,bytes,0,0,pass,noted,touched,0,0,0,0};
+            int labels = 0, close = s->t[body].mate;
+            for (int t = body+1; t < close; t++) labels += i3_label_at(s,t);
+            if (labels) {
+                c.label_at = calloc((size_t)labels,sizeof(int));
+                c.label_state = calloc((size_t)labels,sizeof(I3Flow));
+                if (!c.label_at || !c.label_state) { s->failed = 1; free(c.label_at); free(c.label_state); break; }
+                for (int t = body+1; t < close; t++) if (i3_label_at(s,t)) {
+                    I3Flow *l = &c.label_state[c.nlabels];
+                    c.label_at[c.nlabels++] = t;
+                    if (!(l->bits = calloc(1,bytes))) s->failed = 1;
+                }
+            }
+            for (int round = 0; !s->failed; round++) {
+                if (round == 32) {
+                    if (pass) fprintf(stderr,"cx: %s: CXM-E293 cannot prove initialization: goto facts do not converge\n",s->path);
+                    s->failed = 1;
+                    break;
+                }
+                memset(work,0,2*bytes);
+                flow.live = 1; flow.out = 0; exits.live = 0; exits.out = 0;
+                c.changed = 0;
+                i3_stmt(&c,&flow,0,body,0);
+                i3_join(&c,&exits,&flow);
+                if (!c.changed) break;
+            }
+            for (int k = 0; k < c.nlabels; k++) free(c.label_state[k].bits);
+            free(c.label_at); free(c.label_state);
             if (!pass) {
                 n->reads_entry = c.reads_old;
                 n->value = exits.live ? exits.out & ~(c.reads_old | c.rebound) : 0;
             }
         }
     }
-    free(work);
+    free(work); free(touched); free(noted);
 }
 
 static int pp_is_quote(char c) { return c == '\'' || c == '"'; }
@@ -3677,8 +4032,11 @@ static void s3_check(const char *path, char **out, size_t *len, size_t *cap, siz
             p = pp_number_end(p);
             if (p == start) {
                 p++;
+                /* Relational and compound-assignment operators are one token:
+                 * `a >= b` must not read as an assignment to `a >`. */
                 if ((*p == start[0] && strchr("&|<>+-",*p)) ||
-                    (*p == '=' && strchr("=!+-",start[0])) || (start[0] == '-' && *p == '>')) p++;
+                    (*p == '=' && strchr("=!+-<>*/%&|^",start[0])) || (start[0] == '-' && *p == '>')) p++;
+                if (p == start+2 && strchr("<>",start[0]) && start[1] == start[0] && *p == '=') p++;
             }
         }
         int i = s.n++;
