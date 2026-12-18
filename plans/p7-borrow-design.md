@@ -82,16 +82,16 @@ path.
 
 ## 3. Not done in this increment
 
-- Runtime owner guard for a use that is moved on some paths only (lemma:
-  "check the owner state before a use not proved valid or invalid"). Such
-  uses are accepted without a guard; the test records one such valid control.
-  This is a hole until the guard lands, not a proof.
-- Runtime overlap guard for borrows whose overlap depends on run-time values
-  (sub-object or indexed borrows); only whole-object borrows exist so far.
-- Reborrowing, borrows stored in fields or globals, interprocedural effects
-  beyond parameter marker types, untracked raw aliases (`int *x = p`).
-- Writes through a shared borrow are left to `const` in `sf_ref_*`.
-- The cx tests define the three `int` markers locally (same spelling as
-  `safe.own`), since the pinned cx-pkgs in `std.lock.tsv` does not have the
-  module yet. Follow-up: land `safe.own` in cx-pkgs, then a pin move in
-  `std.lock.tsv`; tests may then use the module.
+S3-BORROW is partial: intra-procedural, whole-object, and without a runtime
+guard for moves on some paths only. Until each row below lands, the site table
+and release notes call the row partial. Each item has a target version.
+
+| Item | Current state | Target |
+|---|---|---|
+| `safe.own` std module in cx-pkgs, then the `std.lock.tsv` pin move so tests use it instead of local typedefs | cx-pkgs PR #27 open | v0.5.138 |
+| Runtime owner guard for a use moved on some paths only, including loop-carried moves (`while (n--) drop(p);`) | accepted with no guard: a hole, not a proof | v0.5.139 |
+| Sub-object and indexed borrows, with the runtime overlap guard for run-time overlap (lemma witness `write_pair`) | only whole-object borrows | v0.5.140 |
+| Reborrowing, borrows stored in fields or globals, interprocedural effects beyond parameter marker types (S4 interface summaries), untracked raw aliases (`int *x = p`) | not tracked | v0.5.141 |
+
+Writes through a shared borrow are refused by `const` in `sf_ref_*`, by cc and
+cx alike; no separate rule is needed.
