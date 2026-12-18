@@ -43,7 +43,7 @@ history here.
 
 This index registers maintained design documents; the roadmap below tracks the release schedule.
 
-- Compiler and runtime: `plans/asm-and-builtins.md`, `plans/indirect-call-abi.md`,
+- Compiler and runtime: `plans/asm-and-builtins.md`, `plans/indirect-call-abi.md`, `plans/g6-embed-blob.md`,
   `plans/p5-aot-block-cache.md`, `plans/p5-tape-ir-design.md`, `plans/p9-libc-bridge.md`,
   `plans/runtime-single-source.md`, `plans/tape-bench-metric.md`, `plans/threads-design.md`,
   `plans/track-l-thin-slices.md`, `plans/wasm32-design.md`.
