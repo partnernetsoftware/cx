@@ -146,9 +146,9 @@ int sl_read(const char **pp, unsigned char *out, int cap, int width);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_tape_stdio_gen)
-/* CXIF v0 module cx_tape_stdio_gen src-sha256 a9c5f25a1096cbb8 -- generated, do not edit */
-#ifndef CXIF_cx_tape_stdio_gen_a9c5f25a1096cbb8
-#define CXIF_cx_tape_stdio_gen_a9c5f25a1096cbb8
+/* CXIF v0 module cx_tape_stdio_gen src-sha256 9665c20d8868c1e4 -- generated, do not edit */
+#ifndef CXIF_cx_tape_stdio_gen_9665c20d8868c1e4
+#define CXIF_cx_tape_stdio_gen_9665c20d8868c1e4
 const char *tape_stdio_text(int part);
 const char *tape_alloc_arena_text(void);
 #endif
@@ -275,9 +275,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 f3f71c9dda6929b2 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_f3f71c9dda6929b2
-#define CXIF_cx_tape_front_f3f71c9dda6929b2
+/* CXIF v0 module cx_tape_front src-sha256 312d4825462b7826 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_312d4825462b7826
+#define CXIF_cx_tape_front_312d4825462b7826
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2]; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
