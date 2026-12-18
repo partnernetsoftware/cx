@@ -171,6 +171,13 @@ static void cxm_warn_summary(void) {
     cxm_m(" more old-spelling pragmas. Use #pragma cx instead.\n");
     cxm_say(2, cxm_msg, cxm_nmsg);
 }
+static void cxm_warn_line(int u, int line, const char *text) {
+    cxm_start(u, line);
+    cxm_m("warning: ");
+    cxm_m((char *)text);
+    cxm_m("\n");
+    cxm_say(2, cxm_msg, cxm_nmsg);
+}
 /* the out buffer: generated text */
 int cxm_o(char *s) { while (*s && cxm_nout < CXM_IFMAX) { cxm_out[cxm_nout] = *s; cxm_nout = cxm_nout + 1; s = s + 1; } return 0; }
 int cxm_on2(char *s, int n) { int k; k = 0; while (k < n && cxm_nout < CXM_IFMAX) { cxm_out[cxm_nout] = s[k]; cxm_nout = cxm_nout + 1; k = k + 1; } return 0; }
@@ -1753,8 +1760,19 @@ int cxm_directive(int u, int mode, int i, int line, int *cond, int seen, int *en
                         q = cxm_word(s, we, e, &i);
                         if (q > i && cxm_eqn(s + i, q - i, "as")) {
                             q = cxm_word(s, q, e, &ab);
-                            if (q > ab) { al = q - ab; }
+                            if (q > ab) {
+                                al = q - ab;
+                                if (cxm_word(s, q, e, &i) > i) {
+                                    cxm_warn_line(u, line, "CXM-pragma-use-trailing: #pragma cx use has unexpected trailing tokens (will be rejected in v0.5.139)");
+                                }
+                            } else {
+                                cxm_warn_line(u, line, "CXM-pragma-use-trailing: #pragma cx use 'as' missing alias (will be rejected in v0.5.139)");
+                            }
+                        } else if (q > i) {
+                            cxm_warn_line(u, line, "CXM-pragma-use-trailing: #pragma cx use has unexpected trailing tokens (will be rejected in v0.5.139)");
                         }
+                    } else if (cxm_word(s, we, e, &i) > i) {
+                        cxm_warn_line(u, line, "CXM-pragma-use-trailing: #pragma cx use has unexpected trailing tokens (will be rejected in v0.5.139)");
                     }
                     if (cxm_adduse(u, w, nl, line, w + sb, sl, (al ? s + ab : 0), al)) return 1;
                 }
@@ -1795,8 +1813,11 @@ int cxm_directive(int u, int mode, int i, int line, int *cond, int seen, int *en
                    NOT a module (no `#pragma unisa module`, nobody `use`s it) needs no
                    dock, so this never becomes mandatory by itself. */
                 we = cxm_word(s, b, e, &wb);
-                if (we > wb && !(cxm_eqn(s + wb, we - wb, "include") || cxm_eqn(s + wb, we - wb, "libc"))) {
-                    cxm_start(u, line); cxm_m("unisa dock takes nothing or include|libc"); return cxm_fail();
+                if (we > wb) {
+                    if (!(cxm_eqn(s + wb, we - wb, "include") || cxm_eqn(s + wb, we - wb, "libc"))) {
+                        cxm_start(u, line); cxm_m("unisa dock takes nothing or include|libc"); return cxm_fail();
+                    }
+                    cxm_warn_line(u, line, "CXM-pragma-dock-deprecated: #pragma cx dock qualifier is deprecated (will be rejected in v0.5.139); use bare #pragma cx dock");
                 }
             } else { cxm_start(u, line); cxm_m("unknown unisa pragma "); cxm_mn(s + a, b - a); return cxm_fail(); }
         }
