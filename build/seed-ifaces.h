@@ -176,9 +176,9 @@ int builtin_abi_undeclared(const char *name);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_abi_return)
-/* CXIF v0 module cx_abi_return src-sha256 91675a09806a84f0 -- generated, do not edit */
-#ifndef CXIF_cx_abi_return_91675a09806a84f0
-#define CXIF_cx_abi_return_91675a09806a84f0
+/* CXIF v0 module cx_abi_return src-sha256 439bd060abb33918 -- generated, do not edit */
+#ifndef CXIF_cx_abi_return_439bd060abb33918
+#define CXIF_cx_abi_return_439bd060abb33918
 const char *fe_atexit_source(void);
 int fe_abi_return_extend(int width, int is_unsigned);
 int fe_abi_return_kind(int width, int is_unsigned, int is_fp, int is_aggregate);
@@ -271,9 +271,10 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 03d4dc30868a66e5 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_03d4dc30868a66e5
-#define CXIF_cx_tape_front_03d4dc30868a66e5
+/* CXIF v0 module cx_tape_front src-sha256 f4289a852b5f067f -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_f4289a852b5f067f
+#define CXIF_cx_tape_front_f4289a852b5f067f
+enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2]; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
 enum { FE_SYMBOL_CAP = 8192, FE_NAME_CAP = 128, FE_FIELD_CAP = 1024, FE_MAX_LOOPS = 16 };
@@ -327,6 +328,7 @@ struct FeInitUnion { int off, type, member, depth; };
 struct FeInit { int gid, start, high, stride, zero_extent, arena_pos, limit; struct FeInitUnion unions[128]; int nunions; };
 struct FeInitNode { int type, off, index, cb; };
 struct FeBitLayout { int end, pos, ms_unit, ms_end; };
+void fe_set_no_bounds(int v);
 const char *tape_checked_alloc_source(void);
 int tape_c_to_asm_with_runtime(const char *c_src, const char *tape_out_path, const struct TapeRuntime *runtime);
 int tape_c_to_asm(const char *c_src, const char *tape_out_path);
