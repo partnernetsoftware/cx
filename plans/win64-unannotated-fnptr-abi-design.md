@@ -256,9 +256,11 @@ Landed so far:
   -no-spill, -copy-to-rax and -stale-rax.
 - `bench/win-fnptr.c` and `tools/check-win-fnptr-bench.cx` hold the indirect-call bound (v0.5.142, cc ruling
   B', permanent). Windows Behavioural builds the bench with the candidate and the parent at eight layouts
-  (`-DPAD=0..7`), runs three same-layout pairs per layout in alternating order, and bounds the median over
-  the layouts of the per-call increment ((cand pointer - cand direct) - (parent pointer - parent direct)) /
-  calls by `max_inc_ps` in `facts/win-fnptr-bench.tsv` (500 ps). The relative 1.05x ratchet is retired: on a
+  (`-DPAD=0..7`), runs five same-layout pairs per layout in alternating order, keeps the minimum of each of
+  the four loop times over the rounds of a layout (a shared-VM neighbour only adds time), and bounds the
+  median over the layouts of the per-call increment ((cand pointer - cand direct) - (parent pointer -
+  parent direct)) / calls by `max_inc_ps` in `facts/win-fnptr-bench.tsv` (500 ps); `--replay LOG`
+  recomputes a verdict from the logged pairs. The relative 1.05x ratchet is retired: on a
   3-4 cycle loop a single layout moves the ratio of one build from 945 to 1467 (3c56049d, AMD Family 23
   Model 1), while the paired increment of the 760fbcc2 fast path measured 249-266 ps. The
   legacy bridge is generated per slot count and its entry saves only `xmm6` and `xmm7`, the nonvolatile
