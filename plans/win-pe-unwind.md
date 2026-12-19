@@ -1,7 +1,7 @@
 # Windows Per-Function PE Unwind Info (`.pdata`/`.xdata`) & `SetThreadStackGuarantee` Design (`v0.5.132`)
 
 - **Owner**: `2:agy0`
-- **Target**: `cx v0.5.132` (to be committed as `plans/win-pe-unwind.md` when `v0.5.132` opens)
+- **Current contract**: All four PE entry stubs and the C1 Windows worker trampoline request a 64 KiB (65,536-byte) stack guarantee. The worker must use the same constant and emission path as the process entry.
 - **Scope**: Both backends (`default`, `--via-tape`) x both Windows architectures (`win/x86_64`, `win/arm64`)
 - **References**: Microsoft public PE/COFF, x64 Exception Handling, and ARM64 Exception Handling documentation only (no third-party compiler source inspection).
 
@@ -20,13 +20,13 @@ Key observations:
 1. Within a single job, outcomes are 100% uniform (`20/20 FD` or `20/20 AV`), never mixed.
 2. Two independent issues exist in `v0.5.131`:
    - **Defect A (confirmed)**: Missing/incomplete per-function PE unwind tables (`.pdata`/`.xdata`) on `default` ARM64 (`ExceptionDirectory = 0`), `Tape` x64 (entry-only `.pdata`), and `Tape` ARM64 (entry-only `.pdata`, no LR save).
-   - **Defect B (hypothesis to verify on native runner)**: Without `SetThreadStackGuarantee(16 KiB)`, `KiUserExceptionDispatcher` may fault into `PAGE_NOACCESS` when pushing `CONTEXT` + `EXCEPTION_RECORD` (especially on CPUs with extended XSAVE / AVX-512 / AMX / CET state such as Xeon 6973P-C), turning `0xC00000FD` into `0xC0000005`.
+   - **Defect B (hypothesis to verify on native runner)**: Without sufficient space reserved by `SetThreadStackGuarantee`, `KiUserExceptionDispatcher` may fault into `PAGE_NOACCESS` when pushing `CONTEXT` + `EXCEPTION_RECORD` (especially on CPUs with extended XSAVE / AVX-512 / AMX / CET state such as Xeon 6973P-C), turning `0xC00000FD` into `0xC0000005`.
 
 ## 2. Two-Patch Implementation Plan (`v0.5.132`)
 
 Implementation is strictly split into **two independent patches**, each with its own native CI evidence:
 1. **Patch 1 (Four-path per-function `.pdata`/`.xdata`)**: Emit and verify full per-function `.pdata`/`.xdata` across all 4 paths (`default`/`Tape` x `win/x86_64`/`win/arm64`), plus native Windows `RtlLookupFunctionEntry` + `RtlVirtualUnwind` verification.
-2. **Patch 2 (`SetThreadStackGuarantee` + C1 thread entry + G1e exemption removal)**: Add `SetThreadStackGuarantee(16 KiB)` to all 4 PE entry stubs and `plans/threads-design.md` (C1) new-thread trampolines, run the same-job 3-variant causality experiment, and remove the `allow_av` exemption once exit criteria are met.
+2. **Patch 2 (`SetThreadStackGuarantee` + G1e exemption removal)**: The four PE entry stubs request 64 KiB. The [C1 Windows worker trampoline](threads-design.md) must request the same amount using the same constant and emission path. Workers take the same exception-dispatch path as the main thread and need the same headroom for extended processor state.
 
 ## 3. Per-Function `.pdata`/`.xdata` Design
 
@@ -59,9 +59,8 @@ To prove or refute the root cause of `0xC0000005` on `win/x86_64` without runner
 1. Run **all three variants in the same CI job on the exact same machine**, 20 runs each:
    - **Variant 1 (baseline)**: Neither per-function unwind tables nor `SetThreadStackGuarantee`.
    - **Variant 2 (unwind only)**: Per-function `.pdata`/`.xdata` only (no `SetThreadStackGuarantee`).
-   - **Variant 3 (unwind + guarantee)**: Per-function `.pdata`/`.xdata` + `SetThreadStackGuarantee(16 KiB)`.
+   - **Variant 3 (unwind + guarantee, historical v0.5.132 experiment)**: Per-function `.pdata`/`.xdata` + `SetThreadStackGuarantee(16 KiB)`. This was an experimental input, not the production stack guarantee.
 2. In the same job, log `[Environment]::OSVersion.Version`, `(Get-CimInstance Win32_Processor).Name`, and `GetEnabledXStateFeatures()` (hex bitmask).
-3. In Patch 2, add `SetThreadStackGuarantee(16 KiB)` to all 4 PE entry stubs and to the `plans/threads-design.md` (C1) Windows thread-creation trampoline.
 
 ## 5. G1e Exemption Exit Criteria & Regression Test Matrix
 
