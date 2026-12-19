@@ -18,13 +18,14 @@
  */
 #pragma cx use cx_pkgs_lock::pkgs_check
 #pragma cx use sys.time::sy_mono_ns
+#pragma cx use prepush_slots
 #pragma cx use sys.time::sy_wall_s
 
 #define MAX_PATH 4096
 #define MAX_ARGV 64
-#define EXPECTED_GATES 180
-#define MAIN_GATES 160
-#define CI_GATES 141
+#define EXPECTED_GATES 194
+#define MAIN_GATES 174
+#define CI_GATES 148
 /* syntax-matrix-0..3: modulo shards I/4 of one matrix, unioned by check_syntax_union(). */
 #define SYNTAX_PARTS 4
 #define TOTAL_SECONDS 86
@@ -39,6 +40,7 @@ typedef struct {
     int full_only;
     int audit_only;
     int ordinal;
+    int procs; /* facts/prepush-gate-procs.tsv */
     int pid;
     long started, mono;
 } GateRow;
@@ -493,13 +495,21 @@ static int check_log(const char *log, const char *receipt, int rc) {
                     fclose(f);
                     return 0;
                 }
-                int mk, ms, me, mt, mc;
+                int mk, ms, me, mt, msh, msn, mc, mel = 0;
                 char extra;
-                if (sscanf(line, "CHECK_MUTATION\tkilled=%d\tsurvived=%d\terrors=%d\ttotal=%d\tshard=0/1\tcatalog=%d%c",
-                           &mk, &ms, &me, &mt, &mc, &extra) == 6 && extra == '\n' &&
-                    mk > 0 && ms == 0 && me == 0 && mk == mt && mt == mc) {
+                int parsed = 0;
+                if (sscanf(line, "CHECK_MUTATION\tkilled=%d\tsurvived=%d\terrors=%d\ttotal=%d\tshard=%d/%d\tcatalog=%d\telapsed_s=%d%c",
+                           &mk, &ms, &me, &mt, &msh, &msn, &mc, &mel, &extra) == 9 && extra == '\n' && mel >= 0)
+                    parsed = 1;
+                else if (sscanf(line, "CHECK_MUTATION\tkilled=%d\tsurvived=%d\terrors=%d\ttotal=%d\tshard=%d/%d\tcatalog=%d%c",
+                                &mk, &ms, &me, &mt, &msh, &msn, &mc, &extra) == 8 && extra == '\n')
+                    parsed = 1;
+                if (parsed &&
+                    mk > 0 && ms == 0 && me == 0 && mk == mt &&
+                    msn >= 1 && msh >= 0 && msh < msn && mc > 0 &&
+                    mt == (mc - 1 - msh) / msn + 1) {
                     records++;
-                    mut_expected = mc;
+                    mut_expected = mt;
                 } else {
                     fprintf(stderr, "PREPUSH_RECEIPT FAIL receipt=CHECK_MUTATION bad_summary line=%s", line);
                     fclose(f);
@@ -597,21 +607,50 @@ static int candidate_version(const char *bin, const char *name) {
     return path_join(log, scratch, name) && run(0, log, 5, av) == 0 && check_version(log);
 }
 
+/* Identity checks are not gates: they never draw on the gate budget. A digest taken after the
+ * 86 s window used to fail as "unavailable" because run() refuses commands past the deadline. */
 static int candidate_digest(char *digest, const char *bin, const char *name) {
-    char log[MAX_PATH], line[1024];
+    (void)name;
     char *av[] = {"sha256sum", (char *)bin, 0};
-    if (!path_join(log, scratch, name) || run(0, log, 5, av)) return 0;
-    FILE *f = fopen(log, "r");
-    if (!f) return 0;
-    int ok = fgets(line, sizeof line, f) && strlen(line) > 64 && line[64] == ' ';
-    fclose(f);
-    if (!ok) return 0;
-    for (int i = 0; i < 64; i++) {
-        char ch = line[i];
-        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) return 0;
-        digest[i] = ch;
+    char *text = 0;
+    size_t n = 0;
+    int rc = cx_runv_timeout(av, 10, &text, &n);
+    int ok = rc == 0 && text && n > 64 && text[64] == ' ';
+    for (int i = 0; ok && i < 64; i++) {
+        char ch = text[i];
+        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) ok = 0;
+        else digest[i] = ch;
     }
+    free(text);
+    if (!ok) return 0;
     digest[64] = 0;
+    return 1;
+}
+
+/* The candidates live in their own directory, outside every gate's directory, and are
+ * read-only (files and directory) once selfhost has produced them. */
+static char cand_dir[MAX_PATH], fixed_sha[65], seed_sha[65];
+static int cand_protected;
+
+static void protect_candidates(void) {
+    const char *files[] = {g1, g2, g3, 0};
+    for (int i = 0; files[i]; i++) chmod(files[i], 0555);
+    char g4[MAX_PATH];
+    if (path_join(g4, cand_dir, "g4") && !access(g4, F_OK)) chmod(g4, 0555);
+    chmod(cand_dir, 0555);
+    cand_protected = 1;
+}
+
+/* After every gate and at the end: the fixed point and (CI) the seed are byte-for-byte the
+ * ones selfhost produced. A difference names the gate that had just finished. */
+static int verify_candidates(const char *after) {
+    char now_sha[65];
+    if (!cand_protected) return 1;
+    if (!candidate_digest(now_sha, g3, "g3") || strcmp(now_sha, fixed_sha) ||
+        (ci_mode && (!candidate_digest(now_sha, g1, "g1") || strcmp(now_sha, seed_sha)))) {
+        fprintf(stderr, "REFUSE prepush candidate changed or unavailable after %s\n", after);
+        return 0;
+    }
     return 1;
 }
 static const char *fixed_pair = "g2==g3";
@@ -652,7 +691,7 @@ static int gate(char *recipe, const char *receipt, const char *log, int sec) {
         if (rc != 1 || !ci_mode) return rc == 0;
         ended.rc = 0; /* A differing first pair is not a failed CI command. */
         char g4[MAX_PATH];
-        if (!path_join(g4, scratch, "g4") || build_native(g3, g4, log, sec)) return 0;
+        if (!path_join(g4, cand_dir, "g4") || build_native(g3, g4, log, sec)) return 0;
         cmpv[2] = g3; cmpv[3] = g4;
         fixed_pair = "g3==g4";
         return run(0, log, sec, cmpv) == 0;
@@ -802,21 +841,31 @@ static int run_gates(void) {
     int slots = fgets(line, sizeof line, nf) ? atoi(line) : 0;
     fclose(nf);
     if (slots < 1) return 0;
-    int workers = 0;
-    for (int i = 1; i < EXPECTED_GATES; i++) if (selected(i)) workers++;
-    if (slots > workers) slots = workers;
+    /* slots = nproc. A gate occupies its declared procs (capped at nproc: it then runs alone);
+     * a gate starts only while running_procs + procs <= nproc. */
+    int workers = 0, declared = 0, widest = 0;
+    int seconds[EXPECTED_GATES], eff[EXPECTED_GATES], eligible[EXPECTED_GATES], state[EXPECTED_GATES];
+    for (int i = 0; i < EXPECTED_GATES; i++) {
+        eligible[i] = i > 0 && selected(i);
+        seconds[i] = rows[i].seconds;
+        eff[i] = ps_effective(rows[i].procs, slots);
+        state[i] = 0;
+        if (!eligible[i]) continue;
+        workers++;
+        declared += rows[i].procs;
+        if (rows[i].procs > widest) widest = rows[i].procs;
+    }
+    printf("PREPUSH_SLOTS nproc=%d gates=%d declared_procs=%d widest=%d table=facts/prepush-gate-procs.tsv\n",
+           slots, workers, declared, widest);
 
-    int running = 0, done = 0, failed = 0;
+    int running = 0, running_procs = 0, peak = 0, started = 0, done = 0, failed = 0;
     int truncated[EXPECTED_GATES];
     memset(truncated, 0, sizeof truncated);
     int budget_exhausted = 0;
     while (done < workers) {
-        while (!failed && !budget_exhausted && running < slots) {
-            int next = 0;
-            for (int i = 1; i < EXPECTED_GATES; i++)
-                if (selected(i) && !rows[i].pid &&
-                    (!next || rows[i].seconds > rows[next].seconds)) next = i;
-            if (!next) break;
+        while (!failed && !budget_exhausted) {
+            int next = ps_pick(EXPECTED_GATES, seconds, eff, eligible, state, running_procs, slots);
+            if (next < 0) break;
             long long tick = now();
             if (tick < 0 || tick >= deadline) { budget_exhausted = 1; break; }
             char dir[MAX_PATH], log[MAX_PATH], report[MAX_PATH];
@@ -841,7 +890,14 @@ static int run_gates(void) {
             tracking = 0;
             if (pid < 0) { result(&rows[next],log,0,125<<8); failed = 1; break; }
             rows[next].pid = pid;
+            state[next] = 1;
+            started++;
             running++;
+            running_procs += eff[next];
+            if (running_procs > peak) peak = running_procs;
+            printf("PREPUSH_SLOTS start id=%s procs=%d effective=%d running_procs=%d/%d gates_running=%d\n",
+                   rows[next].id, rows[next].procs, eff[next], running_procs, slots, running);
+            fflush(stdout);
         }
         if (!running) break;
         int status = 0, pid;
@@ -852,6 +908,7 @@ static int run_gates(void) {
         if (i == EXPECTED_GATES) return 0;
         rows[i].pid = -1;
         running--; done++;
+        running_procs -= eff[i];
         char dir[MAX_PATH], log[MAX_PATH], report[MAX_PATH];
         if (!gate_paths(rows[i].id, dir, log, report)) return 0;
         FILE *f = fopen(report, "r");
@@ -870,12 +927,15 @@ static int run_gates(void) {
             if (!is_trunc) show_log_tail(log, 20);
             failed = 1;
         }
+        if (!verify_candidates(rows[i].id)) failed = 1;
     }
+    printf("PREPUSH_SLOTS %s peak_procs=%d/%d started=%d done=%d\n",
+           peak <= slots ? "PASS" : "FAIL", peak, slots, started, done);
     if (budget_exhausted) {
         report_budget_exhausted(0, truncated);
         return 0;
     }
-    return !failed && done == workers;
+    return !failed && done == workers && peak <= slots;
 }
 
 /* An isolated gate still uses the same recipe, timeout and receipt checks. */
@@ -968,6 +1028,42 @@ static int exec_control(const char *exe, const char *ape) {
     return 0;
 }
 
+static int mutation_receipt_control(void) {
+    char log[MAX_PATH];
+    if (!path_join(log, scratch, "mut-receipt-ctrl.log")) return 2;
+    const char *cases[] = {
+        /* 0: positive sharded k/8 with elapsed_s (14 killed) */
+        "CHECK_MUTATION\tkilled=14\tsurvived=0\terrors=0\ttotal=14\tshard=0/8\tcatalog=112\telapsed_s=36\n",
+        /* 1: positive unsharded 0/1 without elapsed_s (2 killed) */
+        "CHECK_MUTATION\tkilled=2\tsurvived=0\terrors=0\ttotal=2\tshard=0/1\tcatalog=2\n",
+        /* 2: negative survived=1 */
+        "CHECK_MUTATION\tkilled=13\tsurvived=1\terrors=0\ttotal=14\tshard=0/8\tcatalog=112\telapsed_s=36\n",
+        /* 3: negative k>=n (shard=8/8) */
+        "CHECK_MUTATION\tkilled=14\tsurvived=0\terrors=0\ttotal=14\tshard=8/8\tcatalog=112\telapsed_s=36\n",
+        /* 4: negative missing catalog */
+        "CHECK_MUTATION\tkilled=14\tsurvived=0\terrors=0\ttotal=14\tshard=0/8\telapsed_s=36\n",
+        /* 5: negative trailing extra field */
+        "CHECK_MUTATION\tkilled=14\tsurvived=0\terrors=0\ttotal=14\tshard=0/8\tcatalog=112\telapsed_s=36\textra=1\n"
+    };
+    const int n_mut[] = {14, 2, 13, 14, 14, 14};
+    const int want[] = {1, 1, 0, 0, 0, 0};
+    for (int i = 0; i < 6; i++) {
+        FILE *f = fopen(log, "w");
+        if (!f) return 2;
+        for (int m = 0; m < n_mut[i]; m++)
+            fprintf(f, "MUTANT\tm%d\tKILLED\tlnx/x86_64\n", m);
+        fputs(cases[i], f);
+        if (fclose(f)) return 2;
+        int got = check_log(log, "CHECK_MUTATION", 0);
+        unlink(log);
+        if (got != want[i]) {
+            fprintf(stderr, "PREPUSH_MUTATION_CTRL FAIL case=%d want=%d got=%d\n", i, want[i], got);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int result_test(const char *exe, const char *ape) {
     const char *tmp = getenv("TMPDIR");
     if (!tmp || *tmp!='/' || !path_join(scratch,tmp,"cx-results.XXXXXX") || !mkdtemp(scratch)) return 2;
@@ -996,6 +1092,7 @@ static int result_test(const char *exe, const char *ape) {
             !strstr(line," elapsed_s=") || !strstr(line,i==2 ? " limit_s=1 " : " limit_s=5 ")) return 1;
     }
     if (worker_control()) return 1;
+    if (mutation_receipt_control()) return 1;
     int rc=exec_control(exe,ape);
     if (rc) return rc;
     printf("PREPUSH_RESULTS PASS dir=%s\n",scratch);
@@ -1060,6 +1157,32 @@ static int check_shards(void) {
     return 0;
 }
 
+/* Negative control for the candidate guard, on the real selfhost output: a gate cannot open the
+ * fixed point for writing or unlink it, and a gate that forces a change anyway is caught. */
+static int candidate_self_test(void) {
+    int fd = open(g3, O_RDWR, 0);
+    int write_blocked = fd < 0;
+    if (fd >= 0) close(fd);
+    char probe[MAX_PATH];
+    fd = -1;
+    int unlink_blocked = unlink(g3) != 0 && path_join(probe, cand_dir, "planted") &&
+        (fd = open(probe, O_WRONLY | O_CREAT | O_EXCL, 0600)) < 0;
+    if (fd >= 0) close(fd);
+    /* A rogue gate with enough rights: restore write access, flip one byte, put modes back. */
+    int tampered = 0;
+    if (!chmod(cand_dir, 0755) && !chmod(g3, 0755) && (fd = open(g3, O_RDWR, 0)) >= 0) {
+        unsigned char c;
+        tampered = read(fd, &c, 1) == 1 && lseek(fd, 0, SEEK_SET) == 0 && (c ^= 1, write(fd, &c, 1) == 1);
+        close(fd);
+    }
+    chmod(g3, 0555); chmod(cand_dir, 0555);
+    int caught = tampered && !verify_candidates("selftest-rogue-gate");
+    int ok = write_blocked && unlink_blocked && caught;
+    printf("PREPUSH_CANDIDATE_SELFTEST %s write_blocked=%d unlink_blocked=%d tamper_caught=%d\n",
+           ok ? "PASS" : "FAIL", write_blocked, unlink_blocked, caught);
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     if (argc>=3 && !strcmp(argv[1],"--gate-exec")) {
         if (dup2(1,2)<0) return 125;
@@ -1104,7 +1227,8 @@ int main(int argc, char **argv) {
             }
         }
     }
-    if (tape || (argc > 1 && !strcmp(argv[1], "--mode=ci"))) { ci_mode = 1; first++; }
+    int candidate_selftest = argc == 3 && !strcmp(argv[1], "--candidate-selftest");
+    if (tape || candidate_selftest || (argc > 1 && !strcmp(argv[1], "--mode=ci"))) { ci_mode = 1; first++; }
     else if (argc > 1 && !strcmp(argv[1], "--mode=full")) first++;
     else if (argc == 4 && !strcmp(argv[1], "--audit")) { audit = argv[2]; first = 3; }
     else if (argc == 7 && !strcmp(argv[1], "--nightly-gate")) { nightly = argv[2]; first = 3; }
@@ -1126,7 +1250,7 @@ int main(int argc, char **argv) {
         first++;
     }
     if (argc - first != (ci_mode || audit ? 1 : 4)) {
-        fprintf(stderr, "usage: prepush-gates [--mode=full] BOOT PREVIOUS MOLTBABY BBT | --mode=ci [--shard=i/n | --check-shards=n] BOOT | --mode=l-self-aot BOOT | --mode=tape-selfhost BOOT | --mode=tape-bench [--calibrate | --freeze-target vX.Y.Z] BOOT | --audit ID CANDIDATE | --nightly-gate ID G3 PREVIOUS MOLTBABY BBT\n");
+        fprintf(stderr, "usage: prepush-gates [--mode=full] BOOT PREVIOUS MOLTBABY BBT | --mode=ci [--shard=i/n | --check-shards=n] BOOT | --mode=l-self-aot BOOT | --mode=tape-selfhost BOOT | --mode=tape-bench [--calibrate | --freeze-target vX.Y.Z] BOOT | --candidate-selftest BOOT | --audit ID CANDIDATE | --nightly-gate ID G3 PREVIOUS MOLTBABY BBT\n");
         return 2;
     }
     /* The legacy real-corpus runner interpolates these paths in single quotes. */
@@ -1156,7 +1280,8 @@ int main(int argc, char **argv) {
     const char *tmp = getenv("TMPDIR"); if (!tmp || !*tmp) tmp = "/tmp";
     if (tmp[0] != '/' || strchr(tmp, '\'') || !load_seed_facts() || !load_sources() ||
         !path_join(scratch, tmp, "cx-prepush.XXXXXX") || !mkdtemp(scratch) ||
-        !path_join(g1, scratch, "g1") || !path_join(g2, scratch, "g2") || !path_join(g3, scratch, "g3") ||
+        !path_join(cand_dir, scratch, "candidate") || mkdir(cand_dir, 0700) ||
+        !path_join(g1, cand_dir, "g1") || !path_join(g2, cand_dir, "g2") || !path_join(g3, cand_dir, "g3") ||
         !path_join(cboot, scratch, "cboot") || !path_join(cboot_ddc, scratch, "cboot-ddc") ||
         !path_join(trial_ddc, scratch, "trial-ddc")) {
         fprintf(stderr, "REFUSE prepush sources or scratch directory\n");
@@ -1226,6 +1351,13 @@ int main(int argc, char **argv) {
         fprintf(stderr, "REFUSE prepush gate table rows=%d expected=%d first=selfhost\n", seen, EXPECTED_GATES);
         return 2;
     }
+    {
+        const char *ids[EXPECTED_GATES];
+        int procs[EXPECTED_GATES];
+        for (int i = 0; i < EXPECTED_GATES; i++) ids[i] = rows[i].id;
+        if (ps_load("facts/prepush-gate-procs.tsv", ids, EXPECTED_GATES, procs)) return 2;
+        for (int i = 0; i < EXPECTED_GATES; i++) rows[i].procs = procs[i];
+    }
     /* Keep all four receipts in one prepush window without giving any command more than 60s. */
     for (int i = 1; i < SYNTAX_PARTS; i++) rows[syntax_rows_at[i]].ordinal = rows[syntax_rows_at[0]].ordinal;
     if (check_union) {
@@ -1239,11 +1371,12 @@ int main(int argc, char **argv) {
     begin_gate(&rows[0]);
     ok = gate(rows[0].recipe, rows[0].receipt, selflog, rows[0].seconds);
     tracking = 0;
-    char seed_digest[65], fixed_digest[65], after[65];
+    char *seed_digest = seed_sha, *fixed_digest = fixed_sha;
     if (ok) ok = candidate_digest(fixed_digest, g3, "g3.before");
     if (ok && ci_mode)
         ok = candidate_version(g1, "g1.version") && candidate_version(g3, "g3.version") &&
             candidate_digest(seed_digest, g1, "g1.before");
+    if (ok) protect_candidates();
     if (!result(&rows[0],selflog,ok,-1)) fprintf(stderr,"PREPUSH result write failed %s\n",selflog);
     int self_trunc = !ok && was_budget_truncated(selflog);
     printf("%s id=selfhost status=%s log=%s\n", shard ? "PREPUSH_PREREQUISITE" : "PREPUSH_GATE",
@@ -1254,14 +1387,11 @@ int main(int argc, char **argv) {
         else show_log_tail(selflog, 20);
         return 1;
     }
+    if (candidate_selftest) return candidate_self_test();
     if (tape) return run_single(tape, g3, 0);
     if (!run_gates()) return 1;
     if (selected(syntax_rows_at[0]) && !check_syntax_union()) return 1;
-    if (!candidate_digest(after, g3, "g3.after") || strcmp(after, fixed_digest) ||
-        (ci_mode && (!candidate_digest(after, g1, "g1.after") || strcmp(after, seed_digest)))) {
-        fprintf(stderr, "REFUSE prepush candidate digest changed or unavailable\n");
-        return 1;
-    }
+    if (!verify_candidates("all gates")) return 1;
     if (shards > 1) return finish_shard(seed_digest, fixed_digest);
     if (ci_mode) {
         const char *td = getenv("TMPDIR");

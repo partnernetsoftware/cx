@@ -13,9 +13,9 @@ Track L evolves `cx.com` from five fat native slices (four Unix slices plus `win
 | Milestone | Target Version | Deliverable | Blocking? |
 |---|---|---|---|
 | **M0** | `v0.5.133` | This design document (`plans/track-l-thin-slices.md`), complete 48-file ownership table for `src/`, plus ordinary compression improvements (`src/cx_inflate.cx` RFC 1951 BTYPE=2 dynamic Huffman + `tools/ape-pack.cx` dynamic Huffman + lazy matching) | Report only |
-| **M1** | `v0.5.134` | `CXSH0001` shared tail in `ape-pack` + runtime loader: store architecture-independent payloads (embedded `.src` runtimes/preludes, `.tape` stdlib, generated tables) once in a 16-byte-aligned tail verified by SHA-256 | Report only |
-| **M2** | `v0.5.136` | First compiler module compiled to Tape IR in `CXSH0001` and AOT-lowered on first run into the `CXTB` cache, verified against the warm-start performance criteria below | Report only |
-| **M3** | `v0.5.138+` | Retire legacy native codegens (`src/cx_codegen_x86_64.cx`, `src/cx_codegen_arm64.cx`) once Tape lowering (`cx_tape_front` + `cx_lower_x64`/`cx_lower_a64`) reaches full parity and sign-off | Report only |
+| **M1** | `v0.5.140` (slipped from `v0.5.134`) | `CXSH0001` shared tail in `ape-pack` + runtime loader: store architecture-independent payloads (embedded `.src` runtimes/preludes, `.tape` stdlib, generated tables) once in a 16-byte-aligned tail verified by SHA-256. Owners: `cc` (design), `agy1` (implementation), `agy0` (review). Slip reason: prioritized Tape parity, `W^X`, and base-freeze gates. | Report only |
+| **M2** | `v0.5.142` (slipped from `v0.5.136`) | First compiler module (`cx_fp_literal` priority) compiled to Tape IR in `CXSH0001` and AOT-lowered on first run into the `CXTB` cache, verified against the warm-start performance criteria below. Owners: `cc` (design), `agy1` (implementation), `agy0` (review). Slip reason: deferred behind M1. | Report only |
+| **M3** | `v0.5.143+` | Retire legacy native codegens (`src/cx_codegen_x86_64.cx`, `src/cx_codegen_arm64.cx`) once Tape lowering (`cx_tape_front` + `cx_lower_x64`/`cx_lower_a64`) reaches full parity and sign-off | Report only |
 
 ## 3. M2 Performance Acceptance Criteria (Chairman's Ruling)
 

@@ -40,6 +40,14 @@ unsigned char *embed_elf_extend(const unsigned char *img, size_t len, size_t *ou
 #endif
 #endif
 
+#if !defined(CX_SEED_SKIP_cx_pe64_rets_gen)
+/* CXIF v0 module cx_pe64_rets_gen src-sha256 1d5e6df2c1d9801d -- generated, do not edit */
+#ifndef CXIF_cx_pe64_rets_gen_1d5e6df2c1d9801d
+#define CXIF_cx_pe64_rets_gen_1d5e6df2c1d9801d
+int pe64_import_ret_gen(const char *dll_name);
+#endif
+#endif
+
 #if !defined(CX_SEED_SKIP_cx_commands)
 /* CXIF v0 module cx_commands src-sha256 59a87108d5daf828 -- generated, do not edit */
 #ifndef CXIF_cx_commands_59a87108d5daf828
@@ -78,9 +86,9 @@ int cli_pkg_main(int argc, char **argv);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_cli_host)
-/* CXIF v0 module cx_cli_host src-sha256 3f3c9bde11c6018f -- generated, do not edit */
-#ifndef CXIF_cx_cli_host_3f3c9bde11c6018f
-#define CXIF_cx_cli_host_3f3c9bde11c6018f
+/* CXIF v0 module cx_cli_host src-sha256 384175c6e8fa2567 -- generated, do not edit */
+#ifndef CXIF_cx_cli_host_384175c6e8fa2567
+#define CXIF_cx_cli_host_384175c6e8fa2567
 const char *cli_host_path(const char *self, char *path, int cap);
 int cli_host_kind(const char *path);
 int cli_host_exec_wait(const char *path, char **args);
@@ -146,18 +154,18 @@ int sl_read(const char **pp, unsigned char *out, int cap, int width);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_tape_stdio_gen)
-/* CXIF v0 module cx_tape_stdio_gen src-sha256 a9c5f25a1096cbb8 -- generated, do not edit */
-#ifndef CXIF_cx_tape_stdio_gen_a9c5f25a1096cbb8
-#define CXIF_cx_tape_stdio_gen_a9c5f25a1096cbb8
+/* CXIF v0 module cx_tape_stdio_gen src-sha256 35e7a0e73564cc71 -- generated, do not edit */
+#ifndef CXIF_cx_tape_stdio_gen_35e7a0e73564cc71
+#define CXIF_cx_tape_stdio_gen_35e7a0e73564cc71
 const char *tape_stdio_text(int part);
 const char *tape_alloc_arena_text(void);
 #endif
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_builtin_abi)
-/* CXIF v0 module cx_builtin_abi src-sha256 de005da5ea19227b -- generated, do not edit */
-#ifndef CXIF_cx_builtin_abi_de005da5ea19227b
-#define CXIF_cx_builtin_abi_de005da5ea19227b
+/* CXIF v0 module cx_builtin_abi src-sha256 8148bb157a460154 -- generated, do not edit */
+#ifndef CXIF_cx_builtin_abi_8148bb157a460154
+#define CXIF_cx_builtin_abi_8148bb157a460154
 int builtin_unsigned_char(int os_kind, int arm64);
 const char *builtin_abi_time_decls(void);
 const char *builtin_abi_header_decls(int header);
@@ -176,14 +184,17 @@ int builtin_abi_undeclared(const char *name);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_abi_return)
-/* CXIF v0 module cx_abi_return src-sha256 439bd060abb33918 -- generated, do not edit */
-#ifndef CXIF_cx_abi_return_439bd060abb33918
-#define CXIF_cx_abi_return_439bd060abb33918
+/* CXIF v0 module cx_abi_return src-sha256 25e610b3036c3161 -- generated, do not edit */
+#ifndef CXIF_cx_abi_return_25e610b3036c3161
+#define CXIF_cx_abi_return_25e610b3036c3161
 const char *fe_atexit_source(void);
 int fe_abi_return_extend(int width, int is_unsigned);
 int fe_abi_return_kind(int width, int is_unsigned, int is_fp, int is_aggregate);
 void fe_arity_error(const char *name, int expected, int got, int variadic);
 int fe_bit_overflow_arity(const char *name);
+int fe_overflow_generic(const char *name);
+int fe_overflow_desc(int op, int as, int az, int bs, int bz, int rs, int rz);
+void fe_overflow_type_error(const char *name);
 int fe_need_bit_overflow(const char *src);
 const char *fe_src_bit_overflow(void);
 int fe_expect_args(const char *name);
@@ -208,9 +219,9 @@ const char *tape_opset_rows(void);
 #if !defined(CX_SEED_SKIP_cx_embed) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_codec src-sha256 7bcfe57083b08068 -- generated, do not edit */
-#ifndef CXIF_cx_tape_codec_7bcfe57083b08068
-#define CXIF_cx_tape_codec_7bcfe57083b08068
+/* CXIF v0 module cx_tape_codec src-sha256 b7b5c4e45f334c09 -- generated, do not edit */
+#ifndef CXIF_cx_tape_codec_b7b5c4e45f334c09
+#define CXIF_cx_tape_codec_b7b5c4e45f334c09
 enum { TAPE_THREAD_START = 1, TAPE_THREAD_GET, TAPE_THREAD_SET };
 enum { TAPE_LOWER_DATA_CAP = 16 << 20, TAPE_LOWER_SYM_CAP = 8192 };
 struct TapeLowerSym { char name[64]; int offset; };
@@ -221,7 +232,7 @@ struct TapeLowerFix { char name[64]; int offset, kind, reg; };
 struct TapeLowerFixes { struct TapeLowerFix *entries; int count, capacity; };
 struct TapeImage { unsigned char *code; int len, cap, overflow, entry_fix, has_linux_syscall; const char *entry; struct TapeLowerData data; struct TapeLowerLabels labels; struct TapeLowerFixes fixes; };
 enum { PE64_RSRC_MANIFEST = 160 };
-enum { PE64_UCRT_DLLS = 6, PE64_UCRT_NAMES = 23 };
+enum { PE64_UCRT_DLLS = 8, PE64_UCRT_NAMES = 33 };
 struct CxtbWinOps { void *(*alloc_rw)(size_t len); int (*protect_rx)(void *addr, size_t len); int (*protect_r)(void *addr, size_t len); void (*free_mem)(void *addr, size_t len); int (*add_unwind)(void *base, size_t text_len); void (*del_unwind)(void *base); int (*flush_icache)(void *addr, size_t len); };
 struct CxtbHostOps { uint32_t (*uid_fn)(void); int64_t (*mmap_fn)(void *addr, size_t len, int prot, int flags, int fd, long off); int (*mprotect_fn)(void *addr, size_t len, int prot); int (*munmap_fn)(void *addr, size_t len); };
 struct CxtbLoaded { unsigned char *base; size_t span; uint32_t entry_off; uint32_t export_count; int64_t load_ns; int64_t hash_ns; int used_direct_mmap; int was_hot_hit; const struct CxtbHostOps *ops; };
@@ -272,9 +283,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 1119150fe616ad66 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_1119150fe616ad66
-#define CXIF_cx_tape_front_1119150fe616ad66
+/* CXIF v0 module cx_tape_front src-sha256 fe5be64d97f13211 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_fe5be64d97f13211
+#define CXIF_cx_tape_front_fe5be64d97f13211
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2]; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };

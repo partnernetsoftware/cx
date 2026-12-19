@@ -1,0 +1,212 @@
+/* SDK and CX consume the same C fixtures. A cross-build is never a native pass. */
+#pragma cx use gate_tmp
+#pragma cx use target_ref
+
+static const char *fixtures[] = {"tests/darwin-target-conditionals.c", "tests/darwin-sysctl.c"};
+
+enum { SDK_STEP_S = 8, SDK_WARMUP_S = 25, SDK_CLANG_S = 20, SDK_CLANG_MS = 30000,
+       SDK_NATIVE_MS = 85000, SDK_REAP_MS = 2000 };
+
+enum SdkPhase { SDK_OTHER, SDK_COMPILE, SDK_WARMUP };
+
+struct SdkBudget { long long deadline_ms, clang_ms; };
+
+static long long sdk_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts)) return -1;
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* cx_runv_timeout takes whole seconds and can spend two more reaping. */
+static int sdk_limit(long long remaining, long long clang_remaining, enum SdkPhase kind) {
+    if (kind == SDK_COMPILE && clang_remaining < remaining) remaining = clang_remaining;
+    int cap = kind == SDK_COMPILE ? SDK_CLANG_S : kind == SDK_WARMUP ? SDK_WARMUP_S : SDK_STEP_S;
+    if (remaining < SDK_REAP_MS + 1000) return 0;
+    long long seconds = (remaining - SDK_REAP_MS) / 1000;
+    return seconds < cap ? (int)seconds : cap;
+}
+
+static int sdk_exec(char **av, struct SdkBudget *budget, enum SdkPhase kind, char **text, size_t *bytes,
+                    int *step, long long *elapsed) {
+    *step = SDK_STEP_S;
+    *elapsed = -1;
+    if (!budget) return cx_runv_timeout(av, *step, text, bytes);
+    long long start = sdk_now_ms();
+    *step = 0;
+    if (start < 0) return -1;
+    *step = sdk_limit(budget->deadline_ms - start, budget->clang_ms, kind);
+    if (!*step) { *elapsed = 0; return 124; }
+    int rc = cx_runv_timeout(av, *step, text, bytes);
+    long long finish = sdk_now_ms();
+    if (finish < start) return -1;
+    *elapsed = finish - start;
+    if (kind == SDK_COMPILE) budget->clang_ms -= *elapsed;
+    if (finish >= budget->deadline_ms || (kind == SDK_COMPILE && budget->clang_ms < 0)) return 124;
+    return rc;
+}
+
+static int sdk_command(char **av, const char *src, const char *target, const char *phase, int reject,
+                       struct SdkBudget *budget, enum SdkPhase kind) {
+    char *text = 0;
+    size_t bytes = 0;
+    int step;
+    long long elapsed;
+    int rc = sdk_exec(av, budget, kind, &text, &bytes, &step, &elapsed);
+    int ok = reject ? rc == 1 && text && strstr(text, "CXM-pp-include-target") != 0 : rc == 0;
+    if (kind != SDK_OTHER && ok)
+        printf("DARWIN_SDK_HEADERS STEP source=%s target=%s phase=%s rc=%d elapsed_ms=%lld budget_s=%d\n",
+               src, target, phase, rc, elapsed, step);
+    if (!ok) {
+        fprintf(stderr, "DARWIN_SDK_HEADERS FAIL source=%s target=%s phase=%s rc=%d elapsed_ms=%lld budget_s=%d\n",
+                src, target, phase, rc, elapsed, step);
+        if (text && bytes) fwrite(text, 1, bytes, stderr);
+    }
+    free(text);
+    return ok ? 0 : 1;
+}
+
+static int sdk_build(char *cx, char *src, char *bin, const char *target, int tape, int reject,
+                     struct SdkBudget *budget) {
+    int n = 0;
+    size_t len = strlen(cx);
+    char *av[10];
+    if (len > 4 && !strcmp(cx + len - 4, ".com")) av[n++] = "sh";
+    av[n++] = cx;
+    if (tape) av[n++] = "--via-tape";
+    av[n++] = "-b"; av[n++] = (char *)target;
+    av[n++] = src; av[n++] = "-o"; av[n++] = bin; av[n] = 0;
+    unlink(bin);
+    if (sdk_command(av, src, target, tape ? "tape-build" : "default-build", reject, budget, SDK_OTHER)) return 1;
+    return reject && access(bin, F_OK) == 0;
+}
+
+/* Mach-O nm -m reports undefined externals and their two-level namespace
+ * provider, independent of dyld_info's import listing format. */
+static int sdk_nm_import(const char *text, const char *symbol) {
+    static const char kind[] = "(undefined) external";
+    static const char from[] = "(from ";
+    static const char *const providers[] = {
+        "libSystem", "libSystem.B", "libSystem.B.dylib", "/usr/lib/libSystem.B.dylib"
+    };
+    size_t sn = strlen(symbol);
+    for (const char *p = text; *p;) {
+        const char *end = strchr(p, '\n');
+        if (!end) end = p + strlen(p);
+        const char *line = p;
+        p = *end ? end + 1 : end;
+        while (line < end && (*line == ' ' || *line == '\t')) line++;
+        while (end > line && (end[-1] == '\r' || end[-1] == ' ' || end[-1] == '\t')) end--;
+        if (end - line < sizeof kind || memcmp(line, kind, sizeof kind - 1)) continue;
+        line += sizeof kind - 1;
+        const char *start = line;
+        while (line < end && (*line == ' ' || *line == '\t')) line++;
+        if (line == start || (size_t)(end - line) <= sn || memcmp(line, symbol, sn)) continue;
+        line += sn;
+        start = line;
+        while (line < end && (*line == ' ' || *line == '\t')) line++;
+        if (line == start || end - line <= sizeof from || memcmp(line, from, sizeof from - 1) || end[-1] != ')')
+            continue;
+        line += sizeof from - 1;
+        size_t len = (size_t)(end - line - 1);
+        for (size_t i = 0; i < sizeof providers / sizeof providers[0]; i++)
+            if (len == strlen(providers[i]) && !memcmp(line, providers[i], len)) return 1;
+    }
+    return 0;
+}
+
+static int sdk_nm_controls(void) {
+    return sdk_nm_import("                 (undefined) external _sysctl (from libSystem)\n", "_sysctl") &&
+           sdk_nm_import("\t(undefined) external\t_sysctl\t(from libSystem.B.dylib)\r\n", "_sysctl") &&
+           sdk_nm_import("(undefined) external _sysctl (from /usr/lib/libSystem.B.dylib)", "_sysctl") &&
+           !sdk_nm_import("(undefined) external _sysctlbyname (from libSystem)\n", "_sysctl") &&
+           !sdk_nm_import("(undefined) external _sysctl (from libc)\n", "_sysctl") &&
+           !sdk_nm_import("(undefined) external _sysctl (from libSystemFake)\n", "_sysctl") &&
+           !sdk_nm_import("0000000000001000 (__TEXT,__text) external _sysctl\n", "_sysctl");
+}
+
+static int sdk_imports(char *bin, const char *target, int tape, struct SdkBudget *budget) {
+    FILE *facts = fopen("facts/base-os-imports.tsv", "rb");
+    if (!facts) return 1;
+    char *av[] = {"xcrun", "nm", "-m", "-u", bin, 0};
+    char *text = 0;
+    size_t n = 0;
+    int step, count = 0;
+    long long elapsed;
+    int tool_rc = sdk_exec(av, budget, SDK_OTHER, &text, &n, &step, &elapsed), rc = tool_rc;
+    char line[256], last[80] = "";
+    if (rc || !text || !fgets(line, sizeof line, facts) || strcmp(line, "os\tlibrary\theader\tsymbol\n"))
+        rc = 1;
+    while (!rc && fgets(line, sizeof line, facts)) {
+        char os[16], lib[40], header[64], sym[80], extra;
+        if (sscanf(line, "%15s %39s %63s %79s %c", os, lib, header, sym, &extra) != 4) { rc = 1; break; }
+        if (strcmp(os, "osx") || strcmp(header, "sys/sysctl.h")) continue;
+        if (strcmp(lib, "libSystem") || strcmp(last, sym) >= 0) { rc = 1; break; }
+        strcpy(last, sym);
+        if (!sdk_nm_import(text, sym)) { rc = 1; break; }
+        count++;
+    }
+    int ok = !rc && !ferror(facts) && count == 3;
+    if (!ok) {
+        fprintf(stderr, "DARWIN_SDK_HEADERS FAIL target=%s phase=imports backend=%s matched=%d/3 last=%s nm_rc=%d nm_stdout_stderr_bytes=%zu elapsed_ms=%lld budget_s=%d\n",
+                target, tape ? "tape" : "default", count, last, tool_rc, n, elapsed, step);
+        if (text && n) fwrite(text, 1, n, stderr);
+    }
+    free(text);
+    fclose(facts);
+    return !ok;
+}
+
+static int sdk_native(char *cx, char *bin, const char *target) {
+    long long start = sdk_now_ms();
+    if (start < 0) { fputs("DARWIN_SDK_HEADERS FAIL phase=clock\n", stderr); return 1; }
+    struct SdkBudget budget = { start + SDK_NATIVE_MS, SDK_CLANG_MS };
+    /* Prime xcrun and the same SDK driver before the fixture timers. Startup
+     * still counts against the native deadline, but not the clang quota. */
+    char *warmup[] = {"xcrun", "--sdk", "macosx", "clang", "--version", 0};
+    if (sdk_command(warmup, "clang", target, "sdk-clang-warmup", 0, &budget, SDK_WARMUP)) return 1;
+    const char *arch = target + 4;
+    for (int i = 0; i < 2; i++) {
+        char *src = (char *)fixtures[i];
+        char *ref[] = {"xcrun", "--sdk", "macosx", "clang", "-arch", (char *)arch, "-O2", src, "-o", bin, 0};
+        char *run[] = {bin, 0};
+        if (sdk_command(ref, src, target, "sdk-clang", 0, &budget, SDK_COMPILE) ||
+            sdk_command(run, src, target, "sdk-run", 0, &budget, SDK_OTHER)) return 1;
+        for (int tape = 0; tape < 2; tape++) {
+            if (sdk_build(cx, src, bin, target, tape, 0, &budget) ||
+                (i == 1 && sdk_imports(bin, target, tape, &budget)) ||
+                sdk_command(run, src, target, tape ? "tape-run" : "default-run", 0, &budget, SDK_OTHER)) return 1;
+        }
+    }
+    printf("DARWIN_SDK_HEADERS_NATIVE PASS target=%s sdk=2/2 default=2/2 tape=2/2 imports_default=3/3 imports_tape=3/3\n", target);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    if (!sdk_nm_controls()) { fputs("DARWIN_SDK_HEADERS FAIL phase=imports-controls\n", stderr); return 1; }
+    if (sdk_limit(85000, 30000, SDK_COMPILE) != 20 || sdk_limit(85000, 0, SDK_OTHER) != 8 ||
+        sdk_limit(60000, 11500, SDK_COMPILE) != 9 || sdk_limit(4999, 30000, SDK_COMPILE) != 2 ||
+        sdk_limit(2999, 30000, SDK_COMPILE) != 0 || sdk_limit(10000, 0, SDK_COMPILE) != 0 ||
+        sdk_limit(85000, 0, SDK_WARMUP) != 25 || sdk_limit(14999, 0, SDK_WARMUP) != 12 ||
+        sdk_limit(2999, 0, SDK_WARMUP) != 0) {
+        fputs("DARWIN_SDK_HEADERS FAIL phase=budget-controls\n", stderr);
+        return 1;
+    }
+    char tmp[960], bin[1024];
+    if (gate_tmp(tmp, sizeof tmp, "cx-darwin-sdk")) return 2;
+    snprintf(bin, sizeof bin, "%s/probe", tmp);
+    const char *host = target_ref_host();
+    int rc = 0;
+    if (!strncmp(host, "osx/", 4)) rc = sdk_native(argv[1], bin, host);
+    else {
+        static const char *targets[] = {"osx/x86_64", "osx/arm64", "lnx/x86_64", "lnx/arm64", "win/x86_64", "win/arm64"};
+        for (int a = 0; a < 6 && !rc; a++)
+            for (int tape = 0; tape < 2 && !rc; tape++)
+                for (int i = 0; i < 2 && !rc; i++)
+                    rc = sdk_build(argv[1], (char *)fixtures[i], bin, targets[a], tape, a >= 2, 0);
+        if (!rc) printf("DARWIN_SDK_HEADERS_CROSS PASS compiled=8/8 refused=16/16\n");
+    }
+    unlink(bin);
+    rmdir(tmp);
+    return rc;
+}

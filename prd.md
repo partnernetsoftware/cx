@@ -4,11 +4,11 @@
 
 | Field | Value |
 |---|---|
-| Active | `v0.5.138` |
+| Active | `v0.5.139` |
 | Latest released | `v0.5.137` |
 | Logic arm (`cx.com`) | Active default (`~/.local/share/cx-lgc/<tag>/cx.com`) |
 | NN arm (`cx-nn.com`) | Paused (no active release target) |
-| Spec version | Current (`v0.5.138`; history lives in `release/` and `git log`) |
+| Spec version | Current (`v0.5.139`; history lives in `release/` and `git log`) |
 
 Single source for what cx is, where things are, what is done and what is next. Rules for agents
 are in `AGENTS.md`. Product vision and positioning: `docs/BLUEPRINT.md` (this file wins on
@@ -43,13 +43,13 @@ history here.
 
 This index registers maintained design documents; the roadmap below tracks the release schedule.
 
-- Compiler and runtime: `plans/asm-and-builtins.md`, `plans/check-native-entry.md`, `plans/indirect-call-abi.md`,
+- Compiler and runtime: `plans/asm-and-builtins.md`, `plans/bootstrap-pin-v0.5.139-eval.md`, `plans/check-native-entry.md`, `plans/cxrt-private-names.md`, `plans/indirect-call-abi.md`,
   `plans/g6-embed-blob.md`, `plans/p5-aot-block-cache.md`, `plans/p5-tape-ir-design.md`,
-  `plans/p9-libc-bridge.md`,
+  `plans/o1-abi-matrix.md`, `plans/p9-libc-bridge.md`,
   `plans/runtime-single-source.md`, `plans/tape-bench-metric.md`, `plans/threads-design.md`,
   `plans/track-l-thin-slices.md`, `plans/wasm32-design.md`.
 - Interfaces and platforms: `plans/p2-cli-design.md`, `plans/p3-workspace-design.md`,
-  `plans/p4-spec-design.md`, `plans/p7-borrow-design.md`, `plans/p7-safedel-under.md`, `plans/p7-safety-design.md`,
+  `plans/p4-spec-design.md`, `plans/pragma-use-in-if.md`, `plans/p7-borrow-design.md`, `plans/p7-safedel-under.md`, `plans/p7-safety-design.md`,
   `plans/p8-cxc-container.md`, `plans/win-pe-unwind.md`, `plans/win-utf8-argv.md`.
 - Quality and tooling: `plans/devsvc-eval.md`, `plans/north-star.md`, `plans/quality-next.md`,
   `plans/reuse-design.md`, `plans/test-strategy.md`, `plans/unisacc-tools-triage.md`.
@@ -60,9 +60,9 @@ Historical releases through `v0.5.137` are archived in `release/notes-v*.md` and
 
 | Version | Scope | Exit gate |
 |---|---|---|
-| v0.5.138 | Active (`F11`, `F3` debt): per-cell native probes for `facts/target-envelope.tsv`, `facts/freeze-exceptions.tsv`, wasm M1 (part 1), `const` assignment diagnostics, Linux ELF W^X, Windows signing backup runner, file-scope unary `~` fix, and `#pragma cx source` design | Native envelope probes + wasm M1 stage-1 green |
-| v0.5.139 | Planned (`F3`, `F11`): migrate `libc` sources into `base/libc/` (starting with `string` and `ctype`, byte-identical `cx.com`), `__cx_` full-prefix user refusal, ARM64 T3a (Tape default on ARM64), and TLS 1.2 | Byte-identical `cx.com` + ARM64 T3a & TLS 1.2 native gates green |
-| v0.5.140 | Planned (`F5`, `F6`, `F8`, `F9`): channel surface freeze (`std`, `pkgs` L1, formats, CLI) and wasm M1 (complete) | Channel freeze gates + wasm M1 end-to-end acceptance green |
-| v0.5.141 | Planned (`F3`, `F4`): base consolidation and Track L M1/M2 progression | 6/6 native CI green |
-| v0.5.142 | Planned (`F3`, `F4`): earliest base freeze (8-capability complete basis) | 8-capability 6-target probe suite green |
+| v0.5.138 | Freeze rehearsal and release verification | All v0.5.138 freeze gates green; 6/6 native CI green |
+| v0.5.139 | Active (`F3`, `F11`): migrate `libc` sources into `base/libc/` (starting with `string` and `ctype`, byte-identical `cx.com`), `__cx_` full-prefix user refusal, ARM64 T3a (Tape default on ARM64), and TLS 1.2 | Byte-identical `cx.com` + ARM64 T3a & TLS 1.2 native gates green |
+| v0.5.140 | Planned (`F5`, `F6`, `F8`, `F9`): channel surface freeze (`std`, `pkgs` L1, formats, CLI), wasm M1 (complete), and Track L M1 (`CXSH0001` shared tail; owners: `cc` design, `agy1` implementation, `agy0` review; slipped from `v0.5.134`) | Channel freeze gates + wasm M1 + Track L M1 report green |
+| v0.5.141 | Planned (`F3`, `F4`): base consolidation and Track L M2 prep (`cx_fp_literal` priority) | 6/6 native CI green |
+| v0.5.142 | Planned (`F3`, `F4`): earliest base freeze (8-capability complete basis) and Track L M2 (`cx_fp_literal` first Tape-AOT module; slipped from `v0.5.136`) | 8-capability 6-target probe suite green |
 | v0.5.143 | Planned (`F3`/`F4` follow-up): M3 review gate (including Linux dynamic libc S3 review) | M3 readiness review signed off |

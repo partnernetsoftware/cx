@@ -38,7 +38,7 @@ int TerminateProcess(void *process, unsigned int code);
 int GetExitCodeProcess(void *process, unsigned int *code);
 int CloseHandle(void *handle);
 #ifdef __UNISA__
-int __cx_win_spawn_suspend(char *cmd, void *startup, void *process);
+int __cxrt_win_spawn_suspend(char *cmd, void *startup, void *process);
 #else
 int CreateProcessA(const char *app, char *cmd, void *pattr, void *tattr, int inherit,
                    unsigned int flags, void *env, const char *dir, WinStartupA *startup,
@@ -50,7 +50,7 @@ static int run(char *cmd, int terminate) {
     WinProcessInfo process = {0};
     startup.cb = sizeof startup;
 #ifdef __UNISA__
-    if (!__cx_win_spawn_suspend(cmd, &startup, &process)) return -1;
+    if (!__cxrt_win_spawn_suspend(cmd, &startup, &process)) return -1;
 #else
     if (!CreateProcessA(0, cmd, 0, 0, 0, 0x4 /* CREATE_SUSPENDED */, 0, 0, &startup, &process)) return -1;
 #endif
