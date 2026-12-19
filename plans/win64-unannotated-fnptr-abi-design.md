@@ -157,11 +157,14 @@ arguments by position in `rdi..r9` and on the stack with the slot count in `r10d
   bridge; otherwise it calls the bridge. Pointer values (identity, relocations, MS callers) and unwind
   information are unchanged. `tools/check-win64-fnptr-bytes.cx` pins the sequence and the body's double
   result in `xmm0`; mutants: legacy-win64-fast-no-range-check, -float-param, -no-magic, -record-result.
-- Record-returning signatures keep the CX convention on both sides. A record-returning prototype
-  applied to a host pointer (`void *`, `FARPROC`, an integer) is refused with
-  `CXM-win64-fnptr-sret construct=record-return` until v0.5.141
-  (`facts/legacy-refuse.tsv`, `tests/oracle/pC_fnptr_sret_host_cast.c`). Record parameters, the
-  `FARPROC` warning and the `x64_ms_check` FP restriction are unchanged.
+- Record results follow MS x64 on both sides (v0.5.142, `Legacy-Exempt: W64-fnptr-sret`). A record of
+  1, 2, 4 or 8 bytes comes back in `rax`; any other size travels through the hidden pointer in `rcx`, with
+  position p in MS slot p + 1. The caller passes the bridge the CX result ring in `r11`
+  (`__cx_ms_bridge<N>r`; `<N>v` for a record in `rax`) or, past 1024 bytes, a per-call-site buffer
+  (`<N>b`), so the result has the lifetime of a CX record result. The entry of a record-returning
+  function copies the record its body returns to the hidden pointer and returns that pointer, or loads
+  the small record into `rax`. `tests/oracle/pC_fnptr_sret_host_cast.c` runs on both backends. Record
+  parameters, the `FARPROC` warning and the `x64_ms_check` FP restriction are unchanged.
 
 Out of scope: direct-call convention, register allocation, other targets.
 
@@ -249,7 +252,8 @@ Landed so far:
   the first-slot mapping, the variadic mirror, the hidden record pointer both ways, and the `rsi`/`xmm6`
   saves. `tools/check-mutation.cx` holds seven mutants it kills: drop-home, swap-rcx-rdi,
   thunk-drop-xmm6-save, thunk-drop-rsi-save, drop-vararg-mirror, thunk-stale-sret-rax and
-  sret-buffer-dropped.
+  sret-buffer-dropped; four more cover the legacy record result: legacy-win64-sret-no-shift,
+  -no-spill, -copy-to-rax and -stale-rax.
 - `bench/win-fnptr.c` and `tools/check-win-fnptr-bench.cx` hold the indirect-call ratchet; Windows
   Behavioural runs it natively against `facts/win-fnptr-bench.tsv` (lower only). The first row comes from
   the PE runner on x86_64: parent abd2ee61 median 1062, candidate median 1110, limit 1115 (1.05x). The
