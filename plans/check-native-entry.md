@@ -3,7 +3,7 @@
 | Milestone | Scope | Target version | Status | Owner |
 |---|---|---|---|---|
 | M0 | This plan; Linux switch from the runtime trampoline to a lowerer-emitted entry stub | v0.5.138 | landed on `lane/claude/check-native-entry-138`; x86_64 green locally, lnx/arm64 and Lane-Ir/Lane-APE CI pending; size baseline needs cc approval | cc (direction), claude |
-| M1 | `osx/x86_64` and `osx/arm64`: checked allocator, `sigaction`, entry stub | v0.5.138 if ready in time, else v0.5.139 | landed on `lane/claude/check-darwin-138` (not pushed); Linux host evidence only, both macOS native cells and Lane-Ir/Lane-APE pending | cc (direction), claude |
+| M1 | `osx/x86_64` and `osx/arm64`: checked allocator, `sigaction`, entry stub | v0.5.138 if ready in time, else v0.5.139 | in v0.5.139 (b78e364c, plus the scope=tape rows of `lane/claude/check-darwin-139`); Linux host evidence only, both macOS native cells (four cases plus the `malloc_zone_from_ptr` forward must execute and print PASS; SKIP does not count) and Lane-Ir/Lane-APE pending | cc (direction), claude |
 | M2 | `win/x86_64` and `win/arm64`: checked allocator, vectored handler, entry stub, `.pdata` order check, CRT import capacity 32 | v0.5.139 | planned | team |
 | Side | Windows Tape allocator routes to the Linux mmap arena (agy0 report) | v0.5.138 | open, agy0's own lane (not this plan) | agy0 |
 
@@ -18,7 +18,7 @@ so that it can later mark thread entries and `atexit` handlers, not the `__cxh_s
 Windows non-`--check` allocator fix is agy0's own v0.5.138 lane and stays out of this plan; M2 moves to
 v0.5.139 and gains the two items in section 9; M0 and M1 target v0.5.138 if ready in time, else v0.5.139.
 
-Section 1 cites line numbers of the M1 lane head (`lane/claude/check-darwin-138`). Sections 2 to 6 still cite
+Section 1 cites line numbers of the M1 lane head (`lane/claude/check-darwin-138`, replayed onto v0.5.139). Sections 2 to 6 still cite
 5ce8dc2 line numbers for the unchanged Windows code; they are refreshed when M2 starts.
 
 ## 1. Current state
@@ -307,7 +307,7 @@ M1, v0.5.138 if ready in time, else v0.5.139 (Darwin, both archs): allowlist row
 `realpath(p,NULL)` + `free` run clean under `--check` (negative control for the forward path: a stack
 pointer passed to `free` still reports).
 
-M1 status: all items implemented on `lane/claude/check-darwin-138`; only Linux-host evidence exists. Red on the
+M1 status: all items implemented (v0.5.139 b78e364c, replayed from `lane/claude/check-darwin-138`; the `scope=tape` rows follow on `lane/claude/check-darwin-139`); only Linux-host evidence exists. Red on the
 M0 head 990730e: `TAPE_HEAP_SAFETY FAIL target-or-build-refuse ... osx/arm64=2[cx: --check is unsupported
 for target=osx/arm64 (supported: lnx/x86_64, lnx/arm64)]`. Green on a Linux x86_64 host (g2 == g3):
 
