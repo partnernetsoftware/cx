@@ -86,11 +86,12 @@ int cli_pkg_main(int argc, char **argv);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_cli_host)
-/* CXIF v0 module cx_cli_host src-sha256 384175c6e8fa2567 -- generated, do not edit */
-#ifndef CXIF_cx_cli_host_384175c6e8fa2567
-#define CXIF_cx_cli_host_384175c6e8fa2567
+/* CXIF v0 module cx_cli_host src-sha256 6193b034adc7741b -- generated, do not edit */
+#ifndef CXIF_cx_cli_host_6193b034adc7741b
+#define CXIF_cx_cli_host_6193b034adc7741b
 const char *cli_host_path(const char *self, char *path, int cap);
 int cli_host_kind(const char *path);
+long long cli_host_mono_us(void);
 int cli_host_exec_wait(const char *path, char **args);
 int cli_host_run(const char *exe, const char *file, int seconds, int timeout);
 #endif
@@ -219,9 +220,9 @@ const char *tape_opset_rows(void);
 #if !defined(CX_SEED_SKIP_cx_embed) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_codec src-sha256 50d0b9f35067b4ca -- generated, do not edit */
-#ifndef CXIF_cx_tape_codec_50d0b9f35067b4ca
-#define CXIF_cx_tape_codec_50d0b9f35067b4ca
+/* CXIF v0 module cx_tape_codec src-sha256 82e17a2b4a3f3c6a -- generated, do not edit */
+#ifndef CXIF_cx_tape_codec_82e17a2b4a3f3c6a
+#define CXIF_cx_tape_codec_82e17a2b4a3f3c6a
 enum { TAPE_THREAD_START = 1, TAPE_THREAD_GET, TAPE_THREAD_SET };
 enum { WIN_STACK_GUARANTEE_BYTES = 65536, WIN_STACK_ARG_X64_BYTES = 13, WIN_STACK_ARG_A64_WORDS = 3 };
 enum { TAPE_LOWER_DATA_CAP = 16 << 20, TAPE_LOWER_SYM_CAP = 8192 };
@@ -252,6 +253,7 @@ int tape_lower_read_line(struct TapeLowerData *d, FILE *f, char *scratch, int si
 int tape_lower_data_add(struct TapeLowerData *d, const char *name, const char *text, int bss);
 int tape_lower_data_find(const struct TapeLowerData *d, const char *name, int prefer_initialized);
 void tape_lower_data_free(struct TapeLowerData *d);
+void tape_set_aot_link_hook(void (*hook)(void));
 int tape_image_elf(const struct TapeImage *e, const char *path, int machine, uint64_t base, size_t code_off, size_t code_size, size_t data_off);
 const char *tape_win_crt_bridge(const char *sym);
 int tape_pe64_crt_iat_off(const char *name);
@@ -286,9 +288,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 e40d3764e5e0b184 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_e40d3764e5e0b184
-#define CXIF_cx_tape_front_e40d3764e5e0b184
+/* CXIF v0 module cx_tape_front src-sha256 92f007a9085f7099 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_92f007a9085f7099
+#define CXIF_cx_tape_front_92f007a9085f7099
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2]; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
