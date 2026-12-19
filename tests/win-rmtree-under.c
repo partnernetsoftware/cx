@@ -10,6 +10,7 @@ extern int _spawnv(int mode, const char *cmd, const char *const *argv);
 extern int CreateHardLinkA(const char *link, const char *existing, void *sa);
 extern void *CreateFileW(const unsigned short *, unsigned int, unsigned int, void *, unsigned int, unsigned int, void *);
 extern int CloseHandle(void *);
+extern unsigned int GetFileAttributesA(const char *path);
 
 static char g_t[4096], g_base[4096], g_root[4096], g_out[4096], g_cmd[512];
 static int g_cases, g_fail;
@@ -66,11 +67,14 @@ static void check(const char *name, int got, int want, int ok) {
         g_fail = 1;
     }
 }
-/* the outside must be untouched after every case */
+/* the outside must be untouched after every case, including its read-only file: still read-only, same bytes
+   (clearing FILE_ATTRIBUTE_READONLY before a delete is for files below the root only) */
 static int outside_ok(void) {
-    char k[4096];
+    char k[4096], r[4096];
     cat(k, g_out, "keep.txt");
-    return is(k, "keep");
+    cat(r, g_out, "ro-out.txt");
+    unsigned int attrs = GetFileAttributesA(r);
+    return is(k, "keep") && is(r, "ro-out") && attrs != 0xffffffffu && (attrs & 1);
 }
 
 /* swap hook: when DIR\NAME is about to be opened, move DIR aside and put a junction to SWAP_TO in its place */
@@ -100,6 +104,12 @@ int main(void) {
     }
     cat(p, g_out, "keep.txt");
     put(p, "keep");
+    cat(p, g_out, "ro-out.txt");
+    put(p, "ro-out");
+    if (chmod(p, 0400) || !outside_ok()) {
+        fprintf(stderr, "WIN_RMTREE_UNDER FAIL setup read-only outside file\n");
+        return 2;
+    }
 
     /* P1: files, nested and empty directories, a read-only file */
     cat(a, g_root, "t1"); mkdir(a, 0700);
@@ -275,7 +285,10 @@ int main(void) {
     /* cleanup through the guard: BASE is strictly below the canonical temp directory */
     check("cleanup", cx_rmtree_under(g_base, g_root), 0, !exists(g_root));
     rmdir(g_base);
-    cat(p, g_out, "keep.txt"); unlink(p); rmdir(g_out);
+    check("outside-read-only", 0, 0, outside_ok());
+    cat(p, g_out, "keep.txt"); unlink(p);
+    cat(p, g_out, "ro-out.txt"); chmod(p, 0600); unlink(p);
+    rmdir(g_out);
     if (g_fail) return 1;
     printf("WIN_RMTREE_UNDER PASS cases=%d short83=%s\n", g_cases, short83 ? "tested" : "untested");
     return 0;
