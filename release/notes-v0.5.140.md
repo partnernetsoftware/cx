@@ -37,6 +37,7 @@
 
 - On Windows x86_64, the default backend rejects casts from host addresses to function pointers returning records with `CXM-win64-fnptr-sret`. Support for the host `sret` convention is planned for v0.5.141. Use `--via-tape` for these calls.
 - Darwin Tape numeric dispatch through `sy_syscall6` is deprecated and unsupported. Use named libSystem operations instead. Linux dispatch is unchanged.
+- SQLite via Tape on native Windows x64 cannot open database files yet; fix is planned for v0.5.141.
 - At preflight, the module matrix recorded 168 matching cells and 18 known splits out of 186. Consumer shapes recorded 8 matching cells and 4 known splits out of 12. Neither matrix introduced new splits or stale exceptions.
 
 ## Freeze evidence
