@@ -238,10 +238,14 @@ Conversion criteria, all in the same commit:
    `facts/size-baseline.tsv` and stays within the size ratchet.
    Linux and macOS images are byte-identical (no change outside `os_kind == 2`).
 
-Forcing function. The current row expires at v0.5.140. If this work has not landed when VERSION
-reaches 0.5.140, `--observe` reports `O1_ABI_HOST EXPIRED` and Windows Behavioural turns red.
-Extending the expiry needs an owner decision and an updated cause in the row. It must never be
-done silently.
+Forcing functions:
+- The row was extended once, to v0.5.141, by owner ruling (2026-12-19); it may not be extended
+  again. At 0.5.141, `--observe` reports `O1_ABI_HOST EXPIRED` and Windows Behavioural turns red.
+- Freeze binding: the freeze-rehearsal job runs
+  `ci-ape-matrix check-freeze-observed facts/o1-host-observed.tsv`, which refuses by name
+  (`FREEZE_OBSERVED REFUSE target=win/x86_64 status=OBSERVED_RED`) while the `win/x86_64` row exists.
+  T1-T3 and the legacy alignment are therefore a hard gate for the v0.5.140 freeze, while the
+  other v0.5.140 batches proceed in parallel. Conversion (item 2) deletes the row.
 
 ## 5. Risks and open points
 
