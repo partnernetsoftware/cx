@@ -78,9 +78,9 @@ int cli_pkg_main(int argc, char **argv);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_cli_host)
-/* CXIF v0 module cx_cli_host src-sha256 2781aa469186dda0 -- generated, do not edit */
-#ifndef CXIF_cx_cli_host_2781aa469186dda0
-#define CXIF_cx_cli_host_2781aa469186dda0
+/* CXIF v0 module cx_cli_host src-sha256 384175c6e8fa2567 -- generated, do not edit */
+#ifndef CXIF_cx_cli_host_384175c6e8fa2567
+#define CXIF_cx_cli_host_384175c6e8fa2567
 const char *cli_host_path(const char *self, char *path, int cap);
 int cli_host_kind(const char *path);
 int cli_host_exec_wait(const char *path, char **args);
