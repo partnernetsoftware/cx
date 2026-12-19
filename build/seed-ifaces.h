@@ -219,9 +219,9 @@ const char *tape_opset_rows(void);
 #if !defined(CX_SEED_SKIP_cx_embed) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_codec src-sha256 47107f8aca17f4af -- generated, do not edit */
-#ifndef CXIF_cx_tape_codec_47107f8aca17f4af
-#define CXIF_cx_tape_codec_47107f8aca17f4af
+/* CXIF v0 module cx_tape_codec src-sha256 80a492d8570301c7 -- generated, do not edit */
+#ifndef CXIF_cx_tape_codec_80a492d8570301c7
+#define CXIF_cx_tape_codec_80a492d8570301c7
 enum { TAPE_THREAD_START = 1, TAPE_THREAD_GET, TAPE_THREAD_SET };
 enum { TAPE_LOWER_DATA_CAP = 16 << 20, TAPE_LOWER_SYM_CAP = 8192 };
 struct TapeLowerSym { char name[64]; int offset; };
