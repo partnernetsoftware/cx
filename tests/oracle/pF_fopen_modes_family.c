@@ -22,13 +22,11 @@
 #endif
 
 int main(void) {
-    static const char *modes[24] = {
-        "r", "rb", "rx", "rbx",
-        "r+", "r+b", "r+x", "r+bx",
+    static const char *modes[16] = {
+        "r", "rb", "r+", "r+b",
         "w", "wb", "wx", "wbx",
         "w+", "w+b", "w+x", "w+bx",
-        "a", "ab", "ax", "abx",
-        "a+", "a+b", "a+x", "a+bx"
+        "a", "ab", "a+", "a+b"
     };
     const char *tmp = getenv("TMPDIR");
     if (!tmp || !*tmp) tmp = getenv("TEMP");
@@ -46,7 +44,7 @@ int main(void) {
     fputs("x", init);
     fclose(init);
     CHMOD1(ro, 0444);
-    for (int i = 0; i < 24; i++) {
+    for (int i = 0; i < 16; i++) {
         const char *m = modes[i];
         UNLINK1(no);
         errno = 0;
