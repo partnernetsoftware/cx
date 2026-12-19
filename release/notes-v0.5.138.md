@@ -36,6 +36,7 @@
 
 - **`lnx/arm64` default backend `const` assignment**: The `lnx/arm64` default backend still accepts some assignments to `const`-qualified objects; `x86_64` and `--via-tape` reject them properly (Tracked for `v0.5.139`).
 - **macOS `getaddrinfo` hostname resolution**: On macOS (`osx/x86_64` and `osx/arm64`), `cx_shared_darwin_resolve` only resolves numeric IP addresses and `localhost`; other hostnames fail with `-4104` (Tracked for `v0.5.139`).
+- **macOS `inet_ntop` / `inet_pton` `AF_INET6` silent failure**: On macOS (`osx/x86_64` and `osx/arm64`), the built-in `inet_ntop` and `inet_pton` checked Linux `AF_INET6` (`10`) instead of Darwin `AF_INET6` (`30`), causing IPv6 calls to silently return `NULL` / `0` (for example formatting IPv6 addresses as `?`). Linux (`AF_INET6=10`) and Windows (WinSock) are not affected (Tracked for `v0.5.139`).
 
 ## Freeze evidence
 

@@ -31,6 +31,7 @@
 - **x86_64 default backend `&s.a[i]` bounds check**: The x86_64 default backend does not yet bounds-check `&s.a[i]` (and `dim2` / `struct_id` cases; scheduled for `v0.5.137`).
 - **`cxsh` heredoc intermittent timeout on macOS**: `cxsh` in `cx-pkgs` can intermittently time out on heredoc tests on macOS (scheduled for `v0.5.137`).
 - **Historical `cx_runv_timeout` bug (Rule 4 backfill)**: Prior public releases misreported POSIX signal exits as `0` and ignored the timeout in `cx_runv_timeout` (fixed in `v0.5.136`; workaround on affected releases: inspect child output or manage `fork`/`waitpid` directly). Backfill across affected historical releases is tracked together with the cross-unit `static` linkage Known Issues backfill.
+- **macOS `inet_ntop` / `inet_pton` `AF_INET6` silent failure**: On macOS (`osx/x86_64` and `osx/arm64`), the built-in `inet_ntop` and `inet_pton` checked Linux `AF_INET6` (`10`) instead of Darwin `AF_INET6` (`30`), causing IPv6 calls to silently return `NULL` / `0` (for example formatting IPv6 addresses as `?`). Linux (`AF_INET6=10`) and Windows (WinSock) are not affected (Tracked for `v0.5.139`).
 
 ## Numbers
 
