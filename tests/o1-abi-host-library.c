@@ -46,3 +46,7 @@ O1_EXPORT int o1_host_qsort(O1Cmp cmp) {
 
 /* A CX function pointer handed to the host and back unchanged. */
 O1_EXPORT Probe o1_host_echo(Probe p) { return p; }
+
+/* Floating results read through pointers whose shape once lost the signature (fr). */
+O1_EXPORT double o1_host_d0(void) { return 3.75; }
+O1_EXPORT float o1_host_f0(void) { return 1.25f; }

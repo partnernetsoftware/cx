@@ -244,7 +244,7 @@ and each must be killed by the strict matrix, with receipts recorded as for f71c
 Landed so far:
 - O-1 `host-bidirectional` also covers a variadic host function through a pointer (`va`), the host CRT
   `qsort` with a CX comparator (`qs`) and a CX pointer handed to the host and back (`id`); the expected
-  line is `out=1 in=1 va=1 qs=1 id=1`.
+  line is `out=1 in=1 va=1 qs=1 id=1 fr=1` (fr: double and float host results through a global array element, a sum of two, `(*p)()` and a cast of `void *`).
 - `tools/check-win64-fnptr-bytes.cx` cross-builds a fixture for both backends and requires the home space,
   the first-slot mapping, the variadic mirror, the hidden record pointer both ways, and the `rsi`/`xmm6`
   saves. `tools/check-mutation.cx` holds seven mutants it kills: drop-home, swap-rcx-rdi,
