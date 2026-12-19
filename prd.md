@@ -4,11 +4,11 @@
 
 | Field | Value |
 |---|---|
-| Active | `v0.5.140` |
-| Latest released | `v0.5.138` |
+| Active | `v0.5.141` |
+| Latest released | `v0.5.139` |
 | Logic arm (`cx.com`) | Active default (`~/.local/share/cx-lgc/<tag>/cx.com`) |
 | NN arm (`cx-nn.com`) | Paused (no active release target) |
-| Spec version | Current (`v0.5.140`; history lives in `release/` and `git log`) |
+| Spec version | Current (`v0.5.141`; history lives in `release/` and `git log`) |
 
 Single source for what cx is, where things are, what is done and what is next. Rules for agents
 are in `AGENTS.md`. Product vision and positioning: `docs/BLUEPRINT.md` (this file wins on
@@ -56,12 +56,11 @@ This index registers maintained design documents; the roadmap below tracks the r
 
 ## 3. Roadmap
 
-Historical releases through `v0.5.138` are archived in `release/notes-v*.md` and `git log`.
+Historical releases through `v0.5.139` are archived in `release/notes-v*.md` and `git log`.
 
 | Version | Scope | Exit gate |
 |---|---|---|
-| v0.5.139 | Freeze rehearsal and release verification | Nightly mutation shards and native release gates green |
-| v0.5.140 | Active (`F5`, `F6`, `F8`, `F9`): channel surface freeze (`std`, `pkgs` L1, formats, CLI), wasm M1 (complete), and Track L M1 (`CXSH0001` shared tail; owners: `cc` design, `agy1` implementation, `agy0` review; slipped from `v0.5.134`) | Channel freeze gates + wasm M1 + Track L M1 report green |
-| v0.5.141 | Planned (`F3`, `F4`): base consolidation and Track L M2 prep (`cx_fp_literal` priority) | 6/6 native CI green |
+| v0.5.140 | Freeze rehearsal and release verification | Nightly mutation shards and native release gates green |
+| v0.5.141 | Active (`F3`, `F4`): base consolidation and Track L M2 prep (`cx_fp_literal` priority) | 6/6 native CI green |
 | v0.5.142 | Planned (`F3`, `F4`): earliest base freeze (8-capability complete basis) and Track L M2 (`cx_fp_literal` first Tape-AOT module; slipped from `v0.5.136`) | 8-capability 6-target probe suite green |
 | v0.5.143 | Planned (`F3`/`F4` follow-up): M3 review gate (including Linux dynamic libc S3 review) | M3 readiness review signed off |
