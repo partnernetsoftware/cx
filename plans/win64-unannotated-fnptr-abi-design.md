@@ -149,14 +149,19 @@ arguments by position in `rdi..r9` and on the stack with the slot count in `r10d
 - Every address use of a function (lea, data fixup, static initializer) is bound to its entry thunk,
   which saves `rsi, rdi, xmm6-xmm15`, widens float parameters, passes positions 0-5 in `rdi..r9` and
   the rest on the stack, and sets `r10d` (24 slots for a variadic function).
-- Internal fast path (v0.5.140, measured 2.62x on the native runner without it). Each entry is preceded
-  by an 8-byte header, the magic `CXMS` and the offset of the body from the entry; the bridges and entries
-  form one range `[__cxms.lo, __cxms.hi)`. A pointer call with no `float` parameter and no record result
-  first checks the target against that range (rip-relative), only then reads the magic at `[rax-8]`, and
-  on a match calls `rax + [rax-4]`, the legacy body, exactly as a legacy pointer call did before the
-  bridge; otherwise it calls the bridge. Pointer values (identity, relocations, MS callers) and unwind
-  information are unchanged. `tools/check-win64-fnptr-bytes.cx` pins the sequence and the body's double
-  result in `xmm0`; mutants: legacy-win64-fast-no-range-check, -float-param, -no-magic, -record-result.
+- Internal fast path (v0.5.140, measured 2.62x on the native runner without it; v0.5.141 layout,
+  `Legacy-Exempt: W64-fnptr-fastpath`). The MS entries form one block `[__cxms.lo, __cxms.hi)` that holds
+  nothing else (the bridges follow it), and each entry follows a 5-byte landing, `jmp rel32` to its body.
+  A pointer call with no `float` parameter and no record result checks the target against the block
+  (rip-relative) and then calls the landing (`sub rax, 5; call rax`), reaching the legacy body exactly as
+  a legacy pointer call did before the bridge, with no read of code bytes; otherwise it calls the bridge.
+  Only entries are pointer values inside the block, so the range check identifies them. The link step
+  validates the layout on every win/x86_64 build (`cx_pe64_ms_block_check`: only `__cxmse` symbols in the
+  block, each entry right after its landing, landings tiling the block, every jump leaving the block) and
+  refuses the build otherwise. Pointer values (identity, relocations, MS callers) and unwind information
+  are unchanged. `tools/check-win64-fnptr-bytes.cx` pins the call sequence, the landing before an entry and
+  the body's double result in `xmm0`; mutants: legacy-win64-fast-no-range-check, -float-param,
+  -block-holds-bridge, -record-result.
 - Record-returning signatures keep the CX convention on both sides. A record-returning prototype
   applied to a host pointer (`void *`, `FARPROC`, an integer) is refused with
   `CXM-win64-fnptr-sret construct=record-return` until v0.5.141

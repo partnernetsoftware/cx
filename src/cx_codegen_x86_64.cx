@@ -18,6 +18,7 @@ int builtin_abi_result(const char *name);
 int builtin_abi_runtime_decl(const char *name);
 int cx_pe64_ms_bridge(unsigned char *o, int cap, int slots);
 int cx_pe64_ms_entry(unsigned char *o, int cap, int nparams, uint32_t dbl, uint32_t flt, int variadic, int *call_disp);
+int cx_pe64_ms_block_check(const unsigned char *code, int lo, int hi, const int *entry, int n);
 const char *cx_linux_time_source(const char *name, int arm, int prelude);
 const char *cx_darwin_time_source(const char *name);
 const char *cx_darwin_fork_source(void);
@@ -4883,11 +4884,10 @@ static void x64_call_indirect(Cg *g, int slots, int n_xmm) {
     if (g->os_kind == 2 && !x64_ms_internal) {
         char bridge[32];
         snprintf(bridge, sizeof bridge, "__cx_ms_bridge%d", slots);
-        if (x64_ms_fast) { /* a target inside this image's thunk range with the CXMS header: call its body */
+        if (x64_ms_fast) { /* an entry of this image's [lo, hi) block: call its jmp-to-body landing at entry-5 */
             X64_BYTES(g, "\x4c\x8d\x1d"); x64_add_fix(g, "__cxms.lo"); e32(g, 0); /* lea r11, [rip+lo] */
-            X64_BYTES(g, "\x4c\x39\xd8\x72\x20\x4c\x8d\x1d"); x64_add_fix(g, "__cxms.hi"); e32(g, 0);
-            X64_BYTES(g, "\x4c\x39\xd8\x73\x14\x81\x78\xf8\x43\x58\x4d\x53\x75\x0b" /* cmp dword [rax-8], 'CXMS' */
-                         "\x4c\x63\x58\xfc\x4c\x01\xd8\xff\xd0\xeb\x05");    /* rax += [rax-4]; call rax */
+            X64_BYTES(g, "\x4c\x39\xd8\x72\x14\x4c\x8d\x1d"); x64_add_fix(g, "__cxms.hi"); e32(g, 0);
+            X64_BYTES(g, "\x4c\x39\xd8\x73\x08\x48\x83\xe8\x05\xff\xd0\xeb\x05"); /* sub rax, 5; call rax */
         }
         x64_ms_fast = 0;
         eb(g, 0xe8); x64_add_fix(g, bridge); e32(g, 0); /* call __cx_ms_bridge<slots> (target in rax) */
@@ -16938,9 +16938,9 @@ static int x64_ms_entry_for(Cg *g, char *target) {
         }
         g->p = save;
         int len = cx_pe64_ms_entry(buf, (int)sizeof buf, n, dbl, flt, variadic, &disp);
-        if (len < 0 || !x64_func_room(g) || g->len + 8 + len > MAX_CODE) return cg_refuse(g, "ms_abi", "entry capacity");
-        memcpy(g->code + g->len, "CXMS", 4); /* header: magic, then the body's offset from the entry */
-        g->len += 8;
+        if (len < 0 || !x64_func_room(g) || g->len + 5 + len > MAX_CODE) return cg_refuse(g, "ms_abi", "entry capacity");
+        g->code[g->len] = 0xe9; /* landing for internal calls: jmp body */
+        g->len += 5;
         patch32(g, g->len - 4, x64_entry_offset(g, target, 1) - g->len);
         FnInfo *e = &g->funcs[g->nfuncs++];
         memset(e, 0, sizeof *e);
@@ -16956,10 +16956,18 @@ static int x64_ms_entry_for(Cg *g, char *target) {
 }
 
 static int x64_ms_entries(Cg *g) {
-    int lo = g->len;
+    int lo = g->len, hi = lo, nent = 0;
+    for (int pass = 0; pass < 2; pass++) { /* the entries first, so [lo, hi) holds nothing else */
+    if (pass) {
+        for (int i = 0; i < g->nglobals; i++) {
+            g->layout.unit = g->globals[i].unit;
+            if (g->globals[i].fn_init[0] && x64_ms_entry_for(g, g->globals[i].fn_init)) return 1;
+        }
+        hi = g->len;
+    }
     for (int i = 0; i < g->nfixups; i++) {
         int pos = g->fixups[i].patch_pos;
-        if (!strncmp(g->fixups[i].target, "__cx_ms_bridge", 14) && x64_function_slot(g, g->fixups[i].target) < 0) {
+        if (pass == 1 && !strncmp(g->fixups[i].target, "__cx_ms_bridge", 14) && x64_function_slot(g, g->fixups[i].target) < 0) {
             unsigned char buf[256];
             int len = cx_pe64_ms_bridge(buf, (int)sizeof buf, atoi(g->fixups[i].target + 14));
             if (len < 0 || !x64_func_room(g) || g->len + len > MAX_CODE) return cg_refuse(g, "ms_abi", "bridge capacity");
@@ -16971,19 +16979,23 @@ static int x64_ms_entries(Cg *g) {
             g->len += len;
         }
         g->layout.unit = g->fixups[i].unit;
-        if ((pos < 0 || (g->code[pos - 1] != 0xe8 && g->code[pos - 1] != 0xe9)) &&
+        if (!pass && (pos < 0 || (g->code[pos - 1] != 0xe8 && g->code[pos - 1] != 0xe9)) &&
             x64_ms_entry_for(g, g->fixups[i].target)) return 1;
     }
-    for (int i = 0; i < g->nglobals; i++) {
-        g->layout.unit = g->globals[i].unit;
-        if (g->globals[i].fn_init[0] && x64_ms_entry_for(g, g->globals[i].fn_init)) return 1;
     }
-    for (int k = 0; k < 2; k++) { /* [__cxms.lo, __cxms.hi): the bridges and entries just appended */
+    static int ent[MAX_FUNCS];
+    for (int j = 0; j < g->nfuncs; j++) /* the block may hold MS entries only */
+        if (g->funcs[j].offset >= lo && g->funcs[j].offset < hi) {
+            if (strncmp(g->funcs[j].name, "__cxmse.", 8)) return cg_refuse(g, "ms_abi", "thunk block layout");
+            ent[nent++] = g->funcs[j].offset;
+        }
+    if (cx_pe64_ms_block_check(g->code, lo, hi, ent, nent)) return cg_refuse(g, "ms_abi", "thunk block layout");
+    for (int k = 0; k < 2; k++) { /* [__cxms.lo, __cxms.hi): the MS entries, each after its jmp-to-body landing */
         if (!x64_func_room(g)) return cg_refuse(g, "ms_abi", "thunk range");
         FnInfo *r = &g->funcs[g->nfuncs++];
         memset(r, 0, sizeof *r);
         strcpy(r->name, k ? "__cxms.hi" : "__cxms.lo");
-        r->offset = k ? g->len : lo;
+        r->offset = k ? hi : lo;
     }
     g->layout.unit = 0;
     return g->err;

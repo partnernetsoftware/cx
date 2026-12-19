@@ -144,9 +144,9 @@ int main(void) {
 #else
     const unsigned char *body = (const unsigned char *)worker;
 #if defined(_WIN32) && defined(__x86_64__)
-    /* On win/x86_64 the default backend's function address is the MS entry; the 8 bytes before it hold
-     * CXMS and the offset of the body, which takes the CX register arguments stress_call supplies. */
-    if (body[-8] == 'C' && body[-7] == 'X' && body[-6] == 'M' && body[-5] == 'S') body += *(const int *)(body - 4);
+    /* On win/x86_64 the default backend's function address is the MS entry; the 5 bytes before it hold
+     * its landing, jmp rel32 to the body, which takes the CX register arguments stress_call supplies. */
+    if (body[-5] == 0xe9) body += *(const int *)(body - 4);
 #endif
     Word key = fingerprint(body);
 #ifdef _WIN32
