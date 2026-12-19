@@ -142,7 +142,13 @@ int main(void) {
      * worker is its first function, immediately following __entry. */
     return 0;
 #else
-    Word key = fingerprint((const unsigned char *)worker);
+    const unsigned char *body = (const unsigned char *)worker;
+#if defined(_WIN32) && defined(__x86_64__)
+    /* On win/x86_64 the default backend's function address is the MS entry; the 8 bytes before it hold
+     * CXMS and the offset of the body, which takes the CX register arguments stress_call supplies. */
+    if (body[-8] == 'C' && body[-7] == 'X' && body[-6] == 'M' && body[-5] == 'S') body += *(const int *)(body - 4);
+#endif
+    Word key = fingerprint(body);
 #ifdef _WIN32
     return (int)key;
 #else
