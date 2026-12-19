@@ -3,10 +3,10 @@
 - **Version**: `v0.5.140`
 - **Preflight source**: `abd2ee618c56e0cf75a2884e7837c37caa16f59d`
 - **Pinned `cx-pkgs` commit**: `54d9f8638295b6124aab4de12ebd332e71e60876`
-- Release tag: Pending
-- Release assets (six targets): Pending
-- Windows Authenticode signing: Pending
-- Final SHA-256 checksums: Pending
+- Release tag: `v0.5.140` -> `759af8beec68dc1d524cd735d62b02b1a2ed7b4d`
+- Release assets (six targets): `cx.com` (5074640 bytes), `SHA256SUMS.txt`, `cx.com.prov.tsv`
+- Windows Authenticode signing: Valid, O=PARTNERNET SOFTWARE PTY LTD; Microsoft RFC3161 2026-12-19T19:19:46.0520000Z; run 50528843874, attempt 1
+- Final SHA-256 checksums: `cx.com` `b4c62a3cf0b971eceac645d88f6459b6e033cc6bf9a0123121c42cc54bace60a`; `SHA256SUMS.txt` `41aa447d92dc47681f223d170b13370f214ec8abb3032cceb9fe04181b08d6d7`; `cx.com.prov.tsv` `eaad997379a8f2f7219843cb969b760f0c4684fac9a513c84c6f608c653e9d34`
 
 ## Behaviour Changes
 
@@ -47,6 +47,21 @@
 - Intel macOS 15 SDK warmup took 5,039 ms against a 19-second limit (job 155821985375). The two SDK fixtures took 855 ms and 341 ms.
 - Historical exception: `58b14b7d` recorded only the pre-authorised 16-byte mini-boot increase at version opening (653,712 bytes). It has no `Lane-Ir` or `Lane-APE` trailers and is not a lane qualification record.
 
-## Platform Status
+- CI notes: two same-SHA Behavioural runs hit harness timing limits (run ids 50527171118, 50527193215), harness fix in .141.
+- The hosted freeze rehearsal passed on the tagged source (APE 50527350377, Tape 50527350266, Ir 50527350211). Nightly killed 131/131 mutants. Both Old Windows checks passed.
+- On the main merge, Behavioural run 50528822860 exhausted the 86-second Linux dispatch window with six gates undispatched.
 
-Final qualification, signing and published checksums require the frozen commit. The preflight results above are not release credentials.
+## Platform status (auto-generated from run 50527350256)
+
+| Job | Status | Conclusion | Failed Step / Note |
+|---|---|---|---|
+| plan-matrix | completed | PASS | - |
+| mac-m4pro (darwin-arm64) | completed | PASS | - |
+| macos-26-x86_64 kit | completed | PASS | - |
+| linux-x86_64 | completed | PASS | - |
+| macos-x86_64 | completed | PASS | - |
+| macos-arm64 | completed | PASS | - |
+| linux-arm64 | completed | PASS | - |
+| windows-arm64 | completed | PASS | - |
+| windows-x86_64 | completed | PASS | - |
+| macos-26-x86_64 | completed | PASS | - |
