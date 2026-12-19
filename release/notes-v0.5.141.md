@@ -14,6 +14,10 @@
 
 ## Fixed In
 
+Fixed: Tape win/x86_64 static global fn-pointer tables (SQLite VFS) — v0.5.140 regression; verified natively and with SQLite amalgamation 24/24.
+
+The 24/24 amalgamation result was obtained under Wine. Native Windows checks covered the callback table and `shape-acct`.
+
 | Issue | Affected releases | Fixed in |
 |---|---|---|
 | On Windows x86_64, `--via-tape` could reject a static function-pointer table or lose the third and fourth arguments of an indirect call. This prevented SQLite from opening a database in `shape-acct`. Tape now preserves user callback signatures while compiling runtime helpers. | v0.5.140 | v0.5.141 |
