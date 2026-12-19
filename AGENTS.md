@@ -125,6 +125,10 @@ For every silent wrong value or crash, the same round also:
 - Single command 90 s timeout ceiling. Checked by: `prepush-gates`.
 - Never write build/test artifacts into repo `out/`. Checked by: `cx-lint`.
 - Product, tools, and CI do not invoke external interpreters (python/perl/node/bun/ruby). Checked by: `no-interpreter`.
+- One main backend per platform (Rule Y): each platform has one main backend. A platform's default
+  switches to Tape only when it has zero default-only std modules in the full backend-split matrix
+  (`tools/check-backend-split.cx`: rows of `facts/backend-split.tsv` with `default_rc` 0 and `tape_rc`
+  non-zero for that target); until then the legacy backend stays the main backend there.
 - Legacy backend freeze: `src/cx_codegen_x86_64.cx` and `src/cx_codegen_arm64.cx` are frozen from the landing commit of `tools/check-legacy-freeze.cx`; any commit touching them must carry either `Legacy-Bugfix:` or `Legacy-Exempt: <id>` where `<id>` is an unexpired, in-scope row in `facts/legacy-exempt.tsv`. Checked by: `legacy-freeze` (`tools/check-legacy-freeze.cx` and `tools/prepush-guard.cx`).
 - Documentation describes current state only; version history lives in `release/` and `git log`, and CLI/example descriptions must match the live tree. Checked by: `doc-state`.
 

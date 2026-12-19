@@ -41,7 +41,7 @@ Later, a typed structured mid-level IR (L2) sits above tape for optimisation and
 | T0 spec | Migrate tape spec into cx: `spec/tape-v1.md` (English), opcode/shape table `facts/tape-opset1.tsv`, record table `facts/tape-records.tsv`, from unisacc `docs/tapebin-v1*.md` and shape/record TSVs. Reader/writer/validator `tools/tape.cx` (text <-> tapebin, round trip, reject rules) with `check-tape.cx` using unisacc example tapes as fixtures. | round-trip and rejection checks green; no product change | v0.5.104 (docs and tools only, no risk) |
 | T1 logic back end on tape | New `src/cx_lower_*.cx`: tape -> x86_64 and arm64 images, driven by tables (ABI, register map, relocations). Fed by tapes produced by the nn arm (from `nn/` regeneration) as an oracle input. | for every tape fixture, the logic lower output runs identically to the nn lower output on six targets | after P3/P4 S1-S2 land |
 | T2 logic front end emits tape | Split parse/type from `cx_codegen_x86_64.cx` into `src/cx_front*.cx` emitting tape; behind a flag `--via-tape`; default path unchanged. | with `--via-tape`, all suites and the C99 map equal to the default path on six targets; REAL_CORPUS byte-identical outputs | after T1 |
-| T3 switch default | `--via-tape` becomes default for one release with the old path kept as `--legacy-codegen`; then the old emitters are deleted. | one release in production (agy2) with zero regressions, then removal | after T2 |
+| T3 switch default | Per platform (Rule Y, AGENTS.md section 6): `--via-tape` becomes a platform's default once the full backend-split matrix has zero default-only std modules for it, with the old path kept as `--legacy-codegen` for one release; until then the legacy backend stays that platform's main backend. Then the old emitters are deleted. | one release in production (agy2) with zero regressions, then removal | after T2 |
 | T4 opset 2 | Append-only: unbounded virtual registers (SSA form) and operand widths (8/16/32/64); lower gains register allocation. Opset 1 tapes keep working. | measurable speed gain on `bench/` with all suites unchanged | after T3 |
 | T5 L2 | Typed structured IR above tape for constant propagation, CSE, loop work and semantic checks. | speed and code size gains, suites unchanged | after T4 |
 
@@ -55,6 +55,9 @@ Later, a typed structured mid-level IR (L2) sits above tape for optimisation and
 ## 5. Rules
 
 - No change to the default compile path before T3; T0-T2 are additive.
+- Each platform has one main backend. A platform's default switches to Tape only when it has zero
+  default-only std modules in the full backend-split matrix (`tools/check-backend-split.cx`,
+  `facts/backend-split.tsv`); until then the legacy backend stays the main backend there.
 - Tape format changes only by appending in a new opset; frozen fields never move.
 - Platform differences live in lower tables, not in code branches.
 - Every phase lands with red-first tests and keeps all gates at least as good.
