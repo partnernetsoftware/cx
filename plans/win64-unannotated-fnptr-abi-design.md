@@ -242,6 +242,11 @@ Landed so far:
   saves. `tools/check-mutation.cx` holds seven mutants it kills: drop-home, swap-rcx-rdi,
   thunk-drop-xmm6-save, thunk-drop-rsi-save, drop-vararg-mirror, thunk-stale-sret-rax and
   sret-buffer-dropped.
+- `bench/win-fnptr.c` and `tools/check-win-fnptr-bench.cx` hold the indirect-call ratchet; Windows
+  Behavioural runs it natively against `facts/win-fnptr-bench.tsv` (lower only). The first row comes from
+  the PE runner on x86_64: parent abd2ee61 median 1062, candidate median 1110, limit 1115 (1.05x). The
+  legacy bridge is generated per slot count and its entry saves only `xmm6` and `xmm7`, the nonvolatile
+  registers legacy code writes.
 - Native-only cases (home slots written by an assembly callee, nonvolatile registers seeded by an assembly
   wrapper, SEH through a callback) need the Windows reference toolchain and remain open.
 
