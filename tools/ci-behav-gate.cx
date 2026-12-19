@@ -212,6 +212,7 @@ static int scratch_remove(const char *path, int depth) {
     struct stat st;
     if (lstat(path, &st) != 0) return -1;
     if (S_ISDIR(st.st_mode) && depth < 32) {
+        chmod(path, 0700); /* read-only candidate directories are scratch too */
         void *d = opendir(path);
         if (d) {
             struct dirent *de;
@@ -789,6 +790,93 @@ static int darwin_getaddrinfo(char *cx, const char *target) {
     return 0;
 }
 
+static int prepush_linux(const char *target, const char *boot, int shards) {
+    char bin[512];
+    if (spath(bin, sizeof bin, "prepush-gates")) return 1;
+    char *bav[8];
+    bav[0] = "sh"; bav[1] = (char *)boot; bav[2] = "-b"; bav[3] = (char *)target;
+    bav[4] = "tools/prepush-gates.cx"; bav[5] = "-o"; bav[6] = bin; bav[7] = 0;
+    if (run_direct(bav) != 0) return 1;
+    /* prepush-gates keeps each run in a fresh cx-prepush.XXXXXX under TMPDIR. Those logs must
+     * outlive this process for the failure upload step (cx-behav-gate.yml reads
+     * $RUNNER_TEMP/cx-prepush.*), so they go to the job directory, not the private scratch. */
+    const char *rt = work_dir();
+    if (!rt || setenv("TMPDIR", rt, 1)) return 1;
+    if (shards) {
+        char dir[1024];
+        if (snprintf(dir, sizeof dir, "%s/prepush-shards.XXXXXX", rt) >= (int)sizeof dir ||
+            !mkdtemp(dir) || setenv("CX_PREPUSH_SHARD_DIR", dir, 1)) return 1;
+        char option[64];
+        char *part[] = {"timeout", "90", bin, "--mode=ci", option, (char *)boot, 0};
+        for (int i = 0; i < shards; i++) {
+            snprintf(option, sizeof option, "--shard=%d/%d", i, shards);
+            if (run_direct(part)) return 1;
+        }
+        snprintf(option, sizeof option, "--check-shards=%d", shards);
+        return run_direct(part);
+    }
+    char *rav[4];
+    rav[0] = bin; rav[1] = "--mode=ci"; rav[2] = (char *)boot; rav[3] = 0;
+    return run_direct(rav);
+}
+
+/* Negative control for the failure upload: a prepush run whose bootstrap cannot execute fails
+ * its selfhost gate, and the selfhost log and result must then exist under
+ * <job dir>/cx-prepush.*, the path cx-behav-gate.yml uploads. */
+static int prepush_log_selftest(const char *target, const char *boot) {
+    char job[512], fake[512];
+    if (spath(job, sizeof job, "job") || spath(fake, sizeof fake, "boot-noexec.com") || mkdir(job, 0700)) return 1;
+    FILE *in = fopen(boot, "rb"), *out = fopen(fake, "wb");
+    int copied = in && out;
+    char buf[65536];
+    size_t n;
+    while (copied && (n = fread(buf, 1, sizeof buf, in)) > 0) copied = fwrite(buf, 1, n, out) == n;
+    if (in) fclose(in);
+    if (out && fclose(out)) copied = 0;
+    if (!copied || chmod(fake, 0600)) { fprintf(stderr, "PREPUSH_LOG_SELFTEST FAIL setup\n"); return 1; }
+    const char *prev = getenv("CX_WORK_DIR");
+    char saved[1024];
+    int had = prev && snprintf(saved, sizeof saved, "%s", prev) < (int)sizeof saved;
+    if (setenv("CX_WORK_DIR", job, 1)) return 1;
+    int rc = prepush_linux(target, fake, 0);
+    if (had ? setenv("CX_WORK_DIR", saved, 1) : unsetenv("CX_WORK_DIR")) return 1;
+    if (setenv("TMPDIR", g_scratch, 1)) return 1;
+    int found = 0;
+    void *d = opendir(job);
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != 0) {
+            if (strncmp(de->d_name, "cx-prepush.", 11)) continue;
+            char log[1024], res[1100];
+            struct stat st;
+            snprintf(log, sizeof log, "%s/%s/selfhost", job, de->d_name);
+            snprintf(res, sizeof res, "%s.result", log);
+            if (!stat(log, &st) && !stat(res, &st)) found++;
+        }
+        closedir(d);
+    }
+    if (rc == 0 || found != 1) {
+        fprintf(stderr, "PREPUSH_LOG_SELFTEST FAIL rc=%d logs_at_upload_path=%d\n", rc, found);
+        return 1;
+    }
+    printf("PREPUSH_LOG_SELFTEST PASS rc=%d logs_at_upload_path=1 path=<job>/cx-prepush.*/selfhost\n", rc);
+    return 0;
+}
+
+/* Negative control for the candidate guard: prepush-gates --candidate-selftest builds the real
+ * selfhost candidates, then shows they cannot be overwritten or unlinked and that a forced
+ * change is caught. Everything stays in the private scratch. */
+static int prepush_candidate_selftest(const char *target, const char *boot) {
+    char bin[512];
+    if (spath(bin, sizeof bin, "prepush-gates")) return 1;
+    char *bav[8];
+    bav[0] = "sh"; bav[1] = (char *)boot; bav[2] = "-b"; bav[3] = (char *)target;
+    bav[4] = "tools/prepush-gates.cx"; bav[5] = "-o"; bav[6] = bin; bav[7] = 0;
+    if (run_direct(bav) != 0) return 1;
+    char *av[4]; av[0] = bin; av[1] = "--candidate-selftest"; av[2] = (char *)boot; av[3] = 0;
+    return run_direct(av);
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: ci-behav-gate <subcmd> [args...]\n");
@@ -817,32 +905,13 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (strcmp(sub, "prepush-linux") == 0 && argc >= 4) {
-        char bin[512];
-        if (spath(bin, sizeof bin, "prepush-gates")) return 1;
-        char *bav[8];
-        bav[0] = "sh"; bav[1] = argv[3]; bav[2] = "-b"; bav[3] = argv[2];
-        bav[4] = "tools/prepush-gates.cx"; bav[5] = "-o"; bav[6] = bin; bav[7] = 0;
-        if (run_direct(bav) != 0) return 1;
-        const char *rt = scratch_root();
-        if (!rt || setenv("TMPDIR", rt, 1)) return 1;
-        if (argc == 5 && !strcmp(argv[4], "--shards=6")) {
-            char dir[1024];
-            if (snprintf(dir, sizeof dir, "%s/prepush-shards.XXXXXX", rt) >= (int)sizeof dir ||
-                !mkdtemp(dir) || setenv("CX_PREPUSH_SHARD_DIR", dir, 1)) return 1;
-            char option[64];
-            char *part[] = {"timeout", "90", bin, "--mode=ci", option, argv[3], 0};
-            for (int i = 0; i < 6; i++) {
-                snprintf(option, sizeof option, "--shard=%d/6", i);
-                if (run_direct(part)) return 1;
-            }
-            strcpy(option, "--check-shards=6");
-            return run_direct(part);
-        }
-        if (argc != 4) return 2;
-        char *rav[4];
-        rav[0] = bin; rav[1] = "--mode=ci"; rav[2] = argv[3]; rav[3] = 0;
-        return run_direct(rav);
+        int shards = 0;
+        if (argc == 5 && (strncmp(argv[4], "--shards=", 9) || (shards = atoi(argv[4] + 9)) < 2 || shards > 8)) return 2;
+        if (argc > 5) return 2;
+        return prepush_linux(argv[2], argv[3], shards);
     }
+    if (strcmp(sub, "prepush-log-selftest") == 0 && argc == 4) return prepush_log_selftest(argv[2], argv[3]);
+    if (strcmp(sub, "prepush-candidate-selftest") == 0 && argc == 4) return prepush_candidate_selftest(argv[2], argv[3]);
     if (strcmp(sub, "slice2") == 0) {
         if (assert_candidate("std-path-stream-text") != 0) return 1;
         return run_tmp("tests/check-std-slice2.cx", "cx-std-slice2.bin");
