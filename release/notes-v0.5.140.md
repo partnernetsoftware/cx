@@ -18,6 +18,7 @@
 | Issue | Affected releases | Fixed in |
 |---|---|---|
 | The default x86_64 backend narrowed `double` results from indirect calls to `float`, losing precision. | v0.5.134 through v0.5.139 | v0.5.140 |
+| The default x86_64 backend could read incorrect `double` or `float` results from host functions called through arrays of typedef'd function pointers, `(*p)()` or cast expressions (`401b2d3b`). | v0.5.115 through v0.5.139 | v0.5.140 |
 | The default x86_64 and Windows ARM64 backends could round `sqrt` one ulp away from the reference result. Both now use hardware square root. | v0.5.100 through v0.5.139 | v0.5.140 |
 | Windows Tape `localtime` and `localtime_r` now apply local time-zone and seasonal daylight-saving rules (W1). | Windows Tape | v0.5.140 |
 | Static `section(".text")` blobs could fault when placed in non-executable memory under W^X. This release retains the executable placement fix and regression coverage. | v0.5.138 | v0.5.139 |
@@ -31,6 +32,8 @@
 - **Module and consumer matrices**: The module matrix compares default and Tape compilation across six targets. Consumer shapes also test `shape-trade` and the Tape-only `shape-acct` build with SQLite. Compilation does not establish native execution.
 
 ## Known issues
+
+- On Windows x86_64, the default backend's host function-pointer correctness fix made unannotated indirect calls about 17% slower than in v0.5.139 in a microbenchmark. Tape is unaffected. The 5% regression limit returns in v0.5.141.
 
 - On Windows x86_64, the default backend rejects casts from host addresses to function pointers returning records with `CXM-win64-fnptr-sret`. Support for the host `sret` convention is planned for v0.5.141. Use `--via-tape` for these calls.
 - Darwin Tape numeric dispatch through `sy_syscall6` is deprecated and unsupported. Use named libSystem operations instead. Linux dispatch is unchanged.
