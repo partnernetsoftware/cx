@@ -127,9 +127,9 @@ Tape (`src/cx_lower_x64.cx`, `tape_lower_x64_pe64`) is the reference implementat
   Record results follow the MS rules: 1, 2, 4 or 8 bytes in `rax`, any other size through the hidden
   pointer (`rcx` in, `rax` out); shape result codes 3-7. Functions with by-value record parameters or
   `long double` keep the Tape convention on both sides and are not reachable from host code. Taking the address of a function without a
-  prototype, or an entry name over 63 bytes, is refused. Unwind records for the thunks remain open
-  (`plans/win-pe-unwind.md`). The shared `src/cx_abi_call.cx` generator for the legacy alignment is
-  the next step.
+  prototype, or an entry name over 63 bytes, is refused. Each stub and thunk has its own .pdata entry and UNWIND_INFO, emitted
+  from the prologue it describes: a stub uses rbp as frame register (it realigns rsp); a thunk lists its
+  pushes, both allocations and the xmm6-xmm15 saves.
 
 Legacy backend (`src/cx_codegen_x86_64.cx`, frozen). This is a minimal matching change under one
 row in `facts/legacy-exempt.tsv`:
@@ -138,11 +138,22 @@ row in `facts/legacy-exempt.tsv`:
 |---|---|---|---|---|---|---|
 | W64-fnptr-ms-abi | plans/win64-unannotated-fnptr-abi-design.md | src/cx_codegen_x86_64.cx | cc | v0.5.141 | match Tape win/x86_64 MS-ABI function-pointer calls and f$ms entry thunks | 300/220 |
 
-In scope for the exemption, all limited to `os_kind == 2`:
-- Pointer-call marshaling, using the shared table.
-- Escaping references resolving to `f$ms`.
-- Calls into the shared thunk emitter.
-- Removing the FP restriction in `x64_ms_check` and the `FARPROC` warning.
+Landed (all limited to `os_kind == 2`; 132 added and 9 deleted lines of the frozen file). The machine code
+comes from two generators in `src/cx_pe64.cx`: `cx_pe64_ms_bridge` (one per program, `__cx_ms_bridge`)
+and `cx_pe64_ms_entry` (one `__cxmse.<name>` per function whose address is taken). The backend passes
+arguments by position in `rdi..r9` and on the stack with the slot count in `r10d`, so:
+- `x64_call_indirect` calls `__cx_ms_bridge`, which moves positions 0-3 to `rcx, rdx, r8, r9` and the
+  same bits to `xmm0-xmm3`, and places later positions above 32 bytes of home space. A float argument
+  of a pointer call is narrowed to binary32 at the call site. Pointer calls through typedef names take
+  the prototyped path so that their float parameters are known.
+- Every address use of a function (lea, data fixup, static initializer) is bound to its entry thunk,
+  which saves `rsi, rdi, xmm6-xmm15`, widens float parameters, passes positions 0-5 in `rdi..r9` and
+  the rest on the stack, and sets `r10d` (24 slots for a variadic function).
+- Record-returning signatures keep the CX convention on both sides. A record-returning prototype
+  applied to a host pointer (`void *`, `FARPROC`, an integer) is refused with
+  `CXM-win64-fnptr-sret construct=record-return` until v0.5.141
+  (`facts/legacy-refuse.tsv`, `tests/oracle/pC_fnptr_sret_host_cast.c`). Record parameters, the
+  `FARPROC` warning and the `x64_ms_check` FP restriction are unchanged.
 
 Out of scope: direct-call convention, register allocation, other targets.
 

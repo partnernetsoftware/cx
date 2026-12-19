@@ -1002,6 +1002,21 @@ static void x64_ms_tape_arg(struct TapeImage *e, int dst, int a) {
     else x64_ms_mem(e, 0, 1, 0x8b, -1, dst, 9, 8 * a);
 }
 
+/* the UNWIND_INFO slot for the stub or thunk at code offset OFF; 0 when the table cannot grow */
+static struct TapeUnwind *x64_ms_unwind(struct TapeImage *e, int off) {
+    if (e->unwind_n == e->unwind_cap) {
+        int cap = e->unwind_cap ? e->unwind_cap * 2 : 64;
+        struct TapeUnwind *u = realloc(e->unwinds, (size_t)cap * sizeof *u);
+        if (!u) return 0;
+        e->unwinds = u;
+        e->unwind_cap = cap;
+    }
+    struct TapeUnwind *u = &e->unwinds[e->unwind_n++];
+    memset(u, 0, sizeof *u);
+    u->off = off;
+    return u;
+}
+
 /* __cxms.<shape>: call the MS x64 function in Tape r5 (rdi) with this call's Tape arguments.  A record
  * result goes to the buffer in Tape r4 (rsi, which the callee preserves): through the hidden pointer, or
  * stored from rax for 1, 2, 4 and 8 bytes. */
@@ -1010,6 +1025,13 @@ static int x64_ms_call_stub(struct TapeImage *e, const struct X64MsShape *m) {
     static const int gpr[4] = {1, 2, 8, 9};
     uint32_t frame = (uint32_t)(32 + 8 * stack + 15) & ~15u;
     if (!x64_code_room(e, 64 + 16 * n)) return -1;
+    /* rbp is the frame register after "push rbp; mov rbp, rsp" (the stack is realigned below it):
+       UNWIND_INFO v1, prolog 4 bytes, 2 codes, frame register rbp at offset 0; SET_FPREG at 4, PUSH rbp at 1 */
+    struct TapeUnwind *u = x64_ms_unwind(e, e->len);
+    if (!u) return -1;
+    static const unsigned char info[8] = {0x01, 0x04, 0x02, 0x05, 0x04, 0x03, 0x01, 0x50};
+    memcpy(u->info, info, sizeof info);
+    u->len = (int)sizeof info;
     e1(e, 0x55); x64_mov_rr(e, 5, 4);                 /* push rbp; mov rbp, rsp */
     e1(e, 0x41); e1(e, 0x51);                         /* push r9 (Tape r7) */
     e4(e, 0xf0e48348u);                               /* and rsp, -16 */
@@ -1052,17 +1074,49 @@ static int x64_ms_entry_thunk(struct TapeImage *e, const struct X64MsShape *m, c
     /* 16 more bytes above the Tape slots hold a 1-8 byte record result */
     uint32_t block = ((uint32_t)(8 * (slots > 4 ? slots : 4) + 15) & ~15u) + (small ? 16u : 0u);
     if (!x64_code_room(e, 256 + 24 * slots)) return -1;
-    e1(e, 0x55); x64_mov_rr(e, 5, 4);                 /* push rbp; mov rbp, rsp */
+    /* The prologue keeps a fixed rsp (no realignment), so its UNWIND_INFO lists every step: the pushes,
+       both allocations and the xmm6-xmm15 saves, from the prologue offsets recorded here. */
+    int start = e->len, at[8], xmm_at[10], alloc168, alloc_block;
+    struct TapeUnwind *u = x64_ms_unwind(e, start);
+    if (!u) return -1;
+    e1(e, 0x55); at[0] = e->len - start; x64_mov_rr(e, 5, 4);         /* push rbp; mov rbp, rsp */
     static const unsigned char saves[] = {0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57};
-    for (unsigned i = 0; i < sizeof saves; i++) e1(e, saves[i]);
+    static const unsigned char save_len[7] = {1, 1, 1, 2, 2, 2, 2}, save_reg[8] = {5, 3, 6, 7, 12, 13, 14, 15};
+    for (int i = 0, b = 0; i < 7; b += save_len[i++]) {
+        for (int j = 0; j < save_len[i]; j++) e1(e, saves[b + j]);
+        at[i + 1] = e->len - start;
+    }
     e1(e, 0x48); e1(e, 0x81); e1(e, 0xec); e4(e, 168u);              /* sub rsp, 168 */
-    for (int k = 0; k < 10; k++) x64_ms_mem(e, 0xf3, 0, 0x0f, 0x7f, 6 + k, 4, 16 * k); /* movdqu [rsp+16k], xmm(6+k) */
+    alloc168 = e->len - start;
+    for (int k = 0; k < 10; k++) {
+        x64_ms_mem(e, 0xf3, 0, 0x0f, 0x7f, 6 + k, 4, 16 * k);        /* movdqu [rsp+16k], xmm(6+k) */
+        xmm_at[k] = e->len - start;
+    }
     if (m->var) {
         static const int homes[4] = {1, 2, 8, 9};
         for (int i = 0; i < 4; i++) x64_ms_mem(e, 0, 1, 0x89, -1, homes[i], 5, 16 + 8 * i);
     }
     if (shift && !m->var) x64_ms_mem(e, 0, 1, 0x89, -1, 1, 5, 16);  /* keep the hidden pointer in home 0 */
     e1(e, 0x48); e1(e, 0x81); e1(e, 0xec); e4(e, block);            /* sub rsp, block */
+    alloc_block = e->len - start;
+    if (alloc_block > 255) return -1;
+    /* codes, last prologue step first: ALLOC block, SAVE_XMM128 x10 (offsets from rsp after the
+       168-byte allocation), ALLOC_LARGE 168, PUSH_NONVOL x8 */
+    unsigned char *c = u->info + 4;
+    int slots_used = 0;
+    if (block <= 128) { c[0] = (unsigned char)alloc_block; c[1] = (unsigned char)(0x02 | ((block / 8 - 1) << 4)); c += 2; slots_used++; }
+    else { c[0] = (unsigned char)alloc_block; c[1] = 0x01; c[2] = (unsigned char)(block / 8); c[3] = (unsigned char)(block / 8 >> 8); c += 4; slots_used += 2; }
+    for (int k = 9; k >= 0; k--) {
+        c[0] = (unsigned char)xmm_at[k]; c[1] = (unsigned char)(0x08 | ((6 + k) << 4)); c[2] = (unsigned char)k; c[3] = 0;
+        c += 4; slots_used += 2;
+    }
+    c[0] = (unsigned char)alloc168; c[1] = 0x01; c[2] = 168 / 8; c[3] = 0; c += 4; slots_used += 2;
+    for (int i = 7; i >= 0; i--) { c[0] = (unsigned char)at[i]; c[1] = (unsigned char)(save_reg[i] << 4); c += 2; slots_used++; }
+    u->info[0] = 0x01;
+    u->info[1] = (unsigned char)alloc_block;
+    u->info[2] = (unsigned char)slots_used;
+    u->info[3] = 0;
+    u->len = 4 + 2 * (slots_used + (slots_used & 1));
     static const int gpr[4] = {1, 2, 8, 9};
     for (int a = 2; a < slots; a++) {
         int p = a + shift, k = m->var ? 0 : x64_ms_kind(m, a);
