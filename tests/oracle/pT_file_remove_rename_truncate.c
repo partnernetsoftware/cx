@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <string.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -26,8 +27,15 @@ int main(void) {
     remove(a); remove(b);
     put(a, "hello");
     printf("remove=%d\n", remove(a));
+    errno = 0;
     printf("gone=%d\n", fopen(a, "rb") == 0);
+    printf("fopen-missing-enoent=%d\n", errno == ENOENT);
+    errno = 0;
     printf("remove-missing=%d\n", remove(a) != 0);
+    printf("remove-missing-enoent=%d\n", errno == ENOENT);
+    errno = 0;
+    printf("rename-missing=%d\n", rename(a, b) != 0);
+    printf("rename-missing-enoent=%d\n", errno == ENOENT);
 
     put(a, "new contents");
     put(b, "old");
