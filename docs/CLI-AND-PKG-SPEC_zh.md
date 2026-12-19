@@ -30,6 +30,14 @@ cx <子命令> [编译选项] <目标文件或目录> [业务参数...]
 | **`cx pkg`** | `cx pkg <init\|add\|remove\|lock\|verify\|vendor>` | 对接 `partnernetsoftware/cx-pkgs`（及可选私有 L2 源），管理 `cx.toml` 与确定性锁文件 `cx.lock`。 |
 | **`cx self-update`** | `cx self-update [--version vX.Y.Z]` | 从 `partnernetsoftware/cx` 官方 Release 拉取 `cx.com` 与 `SHA256SUMS.txt`，完成哈希核验后原子替换升级。 |
 
+### 构建计时
+
+设置 `CX_TIMING=1` 后，成功生成可执行文件时在 stderr 输出五条 `CX_TIMING`
+记录：`preprocess`、`parse`、`lower`、`link` 和 `total`，以整数微秒（`elapsed_us`）
+计。预处理含模块规划，总耗时从模块规划起算至可执行文件输出。默认后端不拆分解析
+与降级：`parse` 标记 `combined=lower`，耗时归入 `lower`。禁用时不输出计时，
+stdout 和产物不变。`cx run`、`cx check` 和仅预处理的请求不计时。
+
 ### 向后兼容过渡期约定
 
 内部诊断开关 `CX_CLI_INVENTORY=1` 在请求通用帮助时仅向 stderr 列出解析表条目，不是命令行选项，也不改变 stdout 上的帮助文本。

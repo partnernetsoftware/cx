@@ -1,0 +1,260 @@
+/* Native Linux ELF, from the repository root: --record G3 or --check G3.
+ * Record prints a complete TSV to stdout; it never modifies the baseline. */
+#pragma cx use gate_tmp
+#pragma cx use sys.proc
+
+#define TABLE "facts/edit-latency.tsv"
+#define BASELINE "0.5.140-m0"
+#define CAPTURE_VERSION "cx 0.5.140 ("
+#define HEADER "baseline_version\ttarget\tbackend\tcase\tsamples\tmeasured_median_us\tbudget_us\thard_cap_us\n"
+#define POLICY "# budget_us = min(hard_cap_us, 3 * measured_median_us + 20000); hard_cap_us applies to every sample.\n"
+#define SCOPE "# Five native AOT samples per case; wall time starts at edit close (or rebuild request), ends at successful build return.\n"
+
+enum { SAMPLES = 5, MODES = 2, CASES = 3, HARD_CAP_US = 750000, STEP_S = 2 };
+static const char *modes[] = {"default", "tape"};
+static const char *cases[] = {"edit-a", "edit-b", "no-edit"};
+static const char *phases[] = {"preprocess", "parse", "lower", "link", "total"};
+static const char *replies[] = {"edit latency A\n", "edit latency B\n"};
+static const int exits[] = {23, 47};
+
+static const char *host_target(void) {
+#if defined(__linux__) && defined(__aarch64__)
+    return "lnx/arm64";
+#elif defined(__linux__) && defined(__x86_64__)
+    return "lnx/x86_64";
+#else
+    return 0;
+#endif
+}
+
+static long long now_us(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts)) return -1;
+    return (long long)ts.tv_sec * 1000000LL + ts.tv_nsec / 1000;
+}
+
+static int eat(const char **p, const char *text) {
+    size_t n = strlen(text);
+    if (strncmp(*p, text, n)) return 0;
+    *p += n;
+    return 1;
+}
+
+static int read_us(const char **p) {
+    const char *q = *p;
+    if (*q < '0' || *q > '9') return -1;
+    int n = 0;
+    while (*q >= '0' && *q <= '9') {
+        int d = *q++ - '0';
+        if (n > (HARD_CAP_US - d) / 10) return -1;
+        n = n * 10 + d;
+    }
+    *p = q;
+    return n;
+}
+
+static int timing_ok(const char *p, int len, int tape, long long wall_us) {
+    const char *end = p + len;
+    int sum = 0;
+    for (int i = 0; i < 5; i++) {
+        if (!eat(&p, "CX_TIMING phase=") || !eat(&p, phases[i]) ||
+            !eat(&p, " elapsed_us=")) return 0;
+        int us = read_us(&p);
+        if (us < 0) return 0;
+        if (!tape && i == 1 && (us || !eat(&p, " combined=lower"))) return 0;
+        if (!eat(&p, "\n")) return 0;
+        if (i == 4) return p == end && us > 0 && us == sum && us <= wall_us;
+        sum += us;
+    }
+    return 0;
+}
+
+static int write_edit(const char *src, int which) {
+    FILE *f = fopen(src, "wb");
+    if (!f) return 0;
+    int ok = fprintf(f, "#define RESULT %d\nint puts(const char *s);\n"
+                        "int main(void) { puts(\"edit latency %c\"); return RESULT; }\n",
+                     exits[which], 'A' + which) > 0;
+    return fclose(f) == 0 && ok;
+}
+
+static int discard_bin(const char *bin) { return !unlink(bin) || errno == ENOENT; }
+
+static int run_product(char *bin, int which) {
+    FILE *f = fopen(bin, "rb");
+    if (!f) return 0;
+    char magic[4];
+    int elf = fread(magic, 1, sizeof magic, f) == sizeof magic && !memcmp(magic, "\177ELF", 4);
+    if (fclose(f) || !elf) return 0;
+    char *av[] = {bin, 0};
+    char *out = 0;
+    size_t n = 0, want = strlen(replies[which]);
+    int rc = cx_runv_timeout(av, STEP_S, &out, &n);
+    int ok = rc == exits[which] && out && n == want && !memcmp(out, replies[which], want);
+    if (!ok) fprintf(stderr, "EDIT_LATENCY FAIL product exit=%d expected=%d output_bytes=%zu\n", rc, exits[which], n);
+    free(out);
+    return ok;
+}
+
+static int read_log(const char *path, char *text, int cap) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    int n = (int)fread(text, 1, cap - 1, f);
+    int ok = fgetc(f) == EOF && !ferror(f);
+    text[n] = 0;
+    return fclose(f) == 0 && ok ? n : -1;
+}
+
+/* The bounded convenience runner merges streams. Use real separate streams
+ * for the timing contract so stdout cannot accidentally pass as stderr. */
+static int control(char **av, char *bin, const char *out_path, const char *err_path, int tape, const char *value) {
+    if (!discard_bin(bin) || (value ? setenv("CX_TIMING", value, 1) : unsetenv("CX_TIMING"))) return 0;
+    int out = open(out_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (out < 0) return 0;
+    int err = open(err_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (err < 0) { close(out); return 0; }
+    sy_spawn_t opts;
+    sy_exit_t status;
+    sy_spawn_init(&opts);
+    opts.argv = av;
+    opts.in_fd = SY_STDIO_NULL;
+    opts.out_fd = out;
+    opts.err_fd = err;
+    opts.deadline_ms = STEP_S * 1000;
+    long long start = now_us();
+    int rc = sy_proc_run(&opts, &status);
+    long long end = now_us();
+    int out_close = close(out), err_close = close(err);
+    char text[1024], quiet[2];
+    int n = read_log(err_path, text, sizeof text);
+    int ok = !rc && !status.timed_out && status.exited && !status.code && !out_close && !err_close &&
+             read_log(out_path, quiet, sizeof quiet) == 0 && start >= 0 && end >= start &&
+             (value && !strcmp(value, "1") ? n > 0 && timing_ok(text, n, tape, end - start) : n == 0) &&
+             run_product(bin, 0);
+    if (!ok) {
+        fprintf(stderr, "EDIT_LATENCY FAIL backend=%s CX_TIMING=%s spawn=%d stderr_bytes=%d\n",
+                modes[tape], value ? value : "unset", rc, n);
+        if (n > 0) fwrite(text, 1, n, stderr);
+    }
+    return ok;
+}
+
+static int median(int *a) {
+    for (int i = 1; i < SAMPLES; i++) {
+        int v = a[i], j = i;
+        while (j > 0 && a[j - 1] > v) { a[j] = a[j - 1]; j--; }
+        a[j] = v;
+    }
+    return a[SAMPLES / 2];
+}
+
+static int measure(char *cx, const char *target, char *src, char *bin, const char *out, const char *err,
+                   int tape, int *medians) {
+    char *av[] = {cx, "build", "--via-tape", "-b", (char *)target, src, "-o", bin, 0};
+    if (!tape) {
+        for (int i = 2; i < 8; i++) av[i] = av[i + 1];
+    }
+    if (!write_edit(src, 0) || !control(av, bin, out, err, tape, "1") ||
+        !control(av, bin, out, err, tape, "10") || !control(av, bin, out, err, tape, 0) ||
+        !write_edit(src, 1)) return 0;
+    int sample[CASES][SAMPLES];
+    for (int i = 0; i < SAMPLES; i++) {
+        for (int j = 0; j < CASES; j++) {
+            int which = j == 0 ? 0 : 1;
+            if (!discard_bin(bin) || (j < 2 && !write_edit(src, which))) return 0;
+            long long start = now_us();
+            char *log = 0;
+            size_t n = 0;
+            int rc = cx_runv_timeout(av, STEP_S, &log, &n);
+            long long end = now_us();
+            long long elapsed = end - start;
+            int ok = !rc && !n && start >= 0 && elapsed > 0 && elapsed <= HARD_CAP_US;
+            if (!ok) {
+                fprintf(stderr, "EDIT_LATENCY FAIL backend=%s case=%s sample=%d rc=%d elapsed_us=%lld hard_cap_us=%d\n",
+                        modes[tape], cases[j], i + 1, rc, elapsed, HARD_CAP_US);
+                if (log && n) fwrite(log, 1, n < 1024 ? n : 1024, stderr);
+            }
+            free(log);
+            if (!ok || !run_product(bin, which)) return 0;
+            sample[j][i] = (int)elapsed;
+        }
+    }
+    for (int j = 0; j < CASES; j++) medians[j] = median(sample[j]);
+    return 1;
+}
+
+static int budget(int measured) {
+    int padded = 3 * measured + 20000;
+    return padded < HARD_CAP_US ? padded : HARD_CAP_US;
+}
+
+static int baseline_ok(const char *target, int caps[MODES][CASES]) {
+    FILE *f = fopen(TABLE, "rb");
+    if (!f) return 0;
+    char line[256], prefix[128];
+    int ok = fgets(line, sizeof line, f) && !strcmp(line, HEADER) &&
+             fgets(line, sizeof line, f) && !strcmp(line, POLICY) &&
+             fgets(line, sizeof line, f) && !strcmp(line, SCOPE);
+    for (int i = 0; ok && i < MODES; i++) {
+        for (int j = 0; ok && j < CASES; j++) {
+            snprintf(prefix, sizeof prefix, BASELINE "\t%s\t%s\t%s\t%d\t", target, modes[i], cases[j], SAMPLES);
+            const char *p = line;
+            if (!fgets(line, sizeof line, f) || !eat(&p, prefix)) { ok = 0; break; }
+            int measured = read_us(&p);
+            if (measured <= 0 || !eat(&p, "\t")) { ok = 0; break; }
+            int cap = read_us(&p);
+            ok = cap == budget(measured) && eat(&p, "\t") && read_us(&p) == HARD_CAP_US && !strcmp(p, "\n");
+            caps[i][j] = cap;
+        }
+    }
+    ok = ok && fgetc(f) == EOF && !ferror(f);
+    return fclose(f) == 0 && ok;
+}
+
+static int record_version(char *cx) {
+    char *av[] = {cx, "--version", 0}, *text = 0;
+    size_t n = 0;
+    int rc = cx_runv_timeout(av, STEP_S, &text, &n);
+    int ok = !rc && text && !strncmp(text, CAPTURE_VERSION, sizeof CAPTURE_VERSION - 1);
+    free(text);
+    return ok;
+}
+
+int main(int argc, char **argv) {
+    int record = argc == 3 && !strcmp(argv[1], "--record");
+    if (argc != 3 || (!record && strcmp(argv[1], "--check"))) {
+        fprintf(stderr, "usage: check-edit-latency (--record|--check) G3\n");
+        return 2;
+    }
+    const char *target = host_target();
+    int caps[MODES][CASES], measured[MODES][CASES];
+    if (!target || (record ? !record_version(argv[2]) : !baseline_ok(target, caps))) {
+        fprintf(stderr, "EDIT_LATENCY REFUSE missing, malformed or mismatched %s\n", record ? "recording compiler version" : TABLE);
+        return 2;
+    }
+    char dir[4096], src[4096], bin[4096], out[4096], err[4096];
+    if (gate_tmp(dir, sizeof dir, "cx-edit-latency")) return 2;
+    int ok = !cx_path_join(src, sizeof src, dir, "edit.c") && !cx_path_join(bin, sizeof bin, dir, "edit") &&
+             !cx_path_join(out, sizeof out, dir, "build.stdout") && !cx_path_join(err, sizeof err, dir, "build.stderr");
+    for (int i = 0; ok && i < MODES; i++) ok = measure(argv[2], target, src, bin, out, err, i, measured[i]);
+    if (cx_rmtree(dir)) {
+        fprintf(stderr, "EDIT_LATENCY FAIL scratch cleanup\n");
+        return 2;
+    }
+    if (!ok) return 1;
+    if (record) {
+        fputs(HEADER POLICY SCOPE, stdout);
+        for (int i = 0; i < MODES; i++) for (int j = 0; j < CASES; j++)
+            printf(BASELINE "\t%s\t%s\t%s\t%d\t%d\t%d\t%d\n", target, modes[i], cases[j],
+                   SAMPLES, measured[i][j], budget(measured[i][j]), HARD_CAP_US);
+        return fflush(stdout) || ferror(stdout) ? 2 : 0;
+    }
+    for (int i = 0; i < MODES; i++) for (int j = 0; j < CASES; j++) {
+        int within = measured[i][j] <= caps[i][j];
+        fprintf(within ? stdout : stderr, "EDIT_LATENCY %s backend=%s case=%s median_us=%d budget_us=%d\n",
+                within ? "MEASURE" : "FAIL", modes[i], cases[j], measured[i][j], caps[i][j]);
+        if (!within) ok = 0;
+    }
+    if (ok) printf("EDIT_LATENCY PASS target=%s samples=%d timing_controls=6\n", target, SAMPLES);
+    return !ok;
+}

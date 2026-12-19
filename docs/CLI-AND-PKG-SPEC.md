@@ -33,6 +33,17 @@ cx <subcommand> [options] [target] [args...]
 | **`cx pkg`** | `cx pkg <init\|add\|remove\|lock\|verify\|vendor>` | Declarative package and lockfile management backed by `partnernetsoftware/cx-pkgs` (and optional private L2 registries). |
 | **`cx self-update`** | `cx self-update [--version vX.Y.Z]` | Downloads `cx.com` + `SHA256SUMS.txt` from `partnernetsoftware/cx`, verifies cryptographic integrity, and atomically updates the local binary. |
 
+### Build timing
+
+Set `CX_TIMING=1` to report successful executable builds on stderr. Five
+`CX_TIMING` lines report `preprocess`, `parse`, `lower`, `link`, and `total` in
+integer microseconds (`elapsed_us`). Preprocessing includes module planning;
+the total covers planning through executable output. The default backend
+runs parsing and lowering together: `parse` is marked `combined=lower` and
+that time is reported under `lower`. Timing does not affect stdout or the
+executable, and is silent when disabled. It does not time `cx run`, `cx check`,
+or preprocessing-only requests.
+
 ### Backward Compatibility Mode
 
 The internal diagnostic `CX_CLI_INVENTORY=1` lists parser entries on stderr when general help is requested; it is not a command-line option and does not change help on stdout.
