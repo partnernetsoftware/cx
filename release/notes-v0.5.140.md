@@ -1,0 +1,52 @@
+# cx v0.5.140 Release Notes
+
+- **Version**: `v0.5.140`
+- **Preflight source**: `abd2ee618c56e0cf75a2884e7837c37caa16f59d`
+- **Pinned `cx-pkgs` commit**: `54d9f8638295b6124aab4de12ebd332e71e60876`
+- Release tag: Pending
+- Release assets (six targets): Pending
+- Windows Authenticode signing: Pending
+- Final SHA-256 checksums: Pending
+
+## Behaviour Changes
+
+- The deprecated `#pragma cx dock` qualifiers and malformed `#pragma cx use` forms (m8 and m9) are now errors rather than warnings.
+- Base surface: escapes 2, nonconformance fixes 0. Windows Tape adds dynamic binding through `sys.winbridge`; Darwin Tape narrows the `sy_syscall6` contract.
+
+## Fixed In
+
+| Issue | Affected releases | Fixed in |
+|---|---|---|
+| The default x86_64 backend narrowed `double` results from indirect calls to `float`, losing precision. | v0.5.134 through v0.5.139 | v0.5.140 |
+| The default x86_64 backend could read incorrect `double` or `float` results from host functions called through arrays of typedef'd function pointers, `(*p)()` or cast expressions (`401b2d3b`). | v0.5.115 through v0.5.139 | v0.5.140 |
+| The default x86_64 and Windows ARM64 backends could round `sqrt` one ulp away from the reference result. Both now use hardware square root. | v0.5.100 through v0.5.139 | v0.5.140 |
+| Windows Tape `localtime` and `localtime_r` now apply local time-zone and seasonal daylight-saving rules (W1). | Windows Tape | v0.5.140 |
+| Static `section(".text")` blobs could fault when placed in non-executable memory under W^X. This release retains the executable placement fix and regression coverage. | v0.5.138 | v0.5.139 |
+
+## New Features and Improvements
+
+- **Track L M1**: Five packaged slices now share one SHA-256-checked `CXSH0001` tail. The initial integration reduced the APE from 5,290,624 to 4,946,432 bytes (344,192 bytes, about 336 KiB). The Batch 4 package is 5,016,672 bytes after subsequent feature additions.
+- **Windows Tape dynamic binding (W2)**: `sys.winbridge` can load a DLL, resolve a symbol, inspect the last error and release the library through `LoadLibraryA`, `GetProcAddress`, `GetLastError` and `FreeLibrary`.
+- **Win64 Tape function pointers**: T1–T3 support calls across the host ABI, including indirect calls returning structures through a hidden result pointer (`sret`). The Windows x86_64 Tape host interoperation test passed 1/1.
+- **Compile timing (M0)**: Set `CX_TIMING=1` for an ahead-of-time compile to report preprocessing, parsing, lowering, linking and total time in microseconds on standard error.
+- **Module and consumer matrices**: The module matrix compares default and Tape compilation across six targets. Consumer shapes also test `shape-trade` and the Tape-only `shape-acct` build with SQLite. Compilation does not establish native execution.
+
+## Known issues
+
+- On Windows x86_64, the default backend's host function-pointer correctness fix made unannotated indirect calls about 17% slower than in v0.5.139 in a microbenchmark. Tape is unaffected. The 5% regression limit returns in v0.5.141.
+
+- On Windows x86_64, the default backend rejects casts from host addresses to function pointers returning records with `CXM-win64-fnptr-sret`. Support for the host `sret` convention is planned for v0.5.141. Use `--via-tape` for these calls.
+- Darwin Tape numeric dispatch through `sy_syscall6` is deprecated and unsupported. Use named libSystem operations instead. Linux dispatch is unchanged.
+- SQLite via Tape on native Windows x64 cannot open database files yet; fix is planned for v0.5.141.
+- At preflight, the module matrix recorded 168 matching cells and 18 known splits out of 186. Consumer shapes recorded 8 matching cells and 4 known splits out of 12. Neither matrix introduced new splits or stale exceptions.
+
+## Freeze evidence
+
+- Thin slice: M1 done (target v0.5.140), shared 1%
+- Batch 4 APE run 50500292345: 3 shared entries, 95,312 shared bytes, zero alerts. All six native receipts identify the same unsigned APE. Behavioural run 50500292338 passed all six native specifications.
+- Intel macOS 15 SDK warmup took 5,039 ms against a 19-second limit (job 155821985375). The two SDK fixtures took 855 ms and 341 ms.
+- Historical exception: `58b14b7d` recorded only the pre-authorised 16-byte mini-boot increase at version opening (653,712 bytes). It has no `Lane-Ir` or `Lane-APE` trailers and is not a lane qualification record.
+
+## Platform Status
+
+Final qualification, signing and published checksums require the frozen commit. The preflight results above are not release credentials.

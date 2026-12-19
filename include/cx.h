@@ -9,4 +9,5 @@
 #include "cx-flat.h"
 #else
 #include "cx-nested.h"
+#include <time.h>
 #endif

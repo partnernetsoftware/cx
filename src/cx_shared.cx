@@ -114,19 +114,45 @@ static int cx_sh_eq_bytes(const unsigned char *a, const unsigned char *b, size_t
     return 1;
 }
 
+static size_t cx_sh_effective_len(const unsigned char *img, size_t img_len) {
+    static const unsigned char magic[8] = {'C', 'X', 'S', 'H', '0', '0', '0', '1'};
+    if (!img || img_len < 64) return 0;
+    if (cx_sh_eq_bytes(img + (img_len - 64), magic, 8)) return img_len;
+    /* Authenticode appends WIN_CERTIFICATE after EOF and records its file offset
+     * in PE32+ Optional Header DataDirectory[4] (Security Directory, at pe + 168). */
+    if (img_len >= 0x40 && img[0] == 'M' && img[1] == 'Z') {
+        unsigned int pe = cx_sh_rd32le(img + 0x3c);
+        if (pe <= img_len && img_len - pe >= 176 &&
+            img[pe] == 'P' && img[pe + 1] == 'E' && img[pe + 2] == 0 && img[pe + 3] == 0 &&
+            img[pe + 24] == 0x0b && img[pe + 25] == 0x02) {
+            unsigned int n_dirs = cx_sh_rd32le(img + pe + 132);
+            if (n_dirs > 4) {
+                unsigned int sec_off = cx_sh_rd32le(img + pe + 168);
+                unsigned int sec_sz = cx_sh_rd32le(img + pe + 172);
+                if (sec_off >= 64 && sec_off <= img_len &&
+                    sec_sz > 0 && sec_sz <= img_len - sec_off &&
+                    cx_sh_eq_bytes(img + ((size_t)sec_off - 64), magic, 8)) {
+                    return (size_t)sec_off;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 int cx_shared_open_buf(const unsigned char *img, size_t img_len, CxShared *out) {
     if (!img || !out || img_len < 64) return -1;
-    const unsigned char *foot = img + (img_len - 64);
-    static const unsigned char magic[8] = {'C', 'X', 'S', 'H', '0', '0', '0', '1'};
-    if (!cx_sh_eq_bytes(foot, magic, 8)) return -1;
+    size_t eff_len = cx_sh_effective_len(img, img_len);
+    if (eff_len < 64) return -1;
+    const unsigned char *foot = img + (eff_len - 64);
 
     unsigned long toc_off = cx_sh_rd64le(foot + 8);
     unsigned int toc_count = cx_sh_rd32le(foot + 16);
     unsigned int flags = cx_sh_rd32le(foot + 20);
     unsigned long total_len = cx_sh_rd64le(foot + 24);
 
-    if (total_len < 64 || total_len > (unsigned long)img_len) return -1;
-    size_t sh_start = img_len - (size_t)total_len;
+    if (total_len < 64 || total_len > (unsigned long)eff_len) return -1;
+    size_t sh_start = eff_len - (size_t)total_len;
     size_t sh_body = (size_t)total_len - 64;
 
     if (toc_off > (unsigned long)sh_body) return -1;
@@ -134,11 +160,11 @@ int cx_shared_open_buf(const unsigned char *img, size_t img_len, CxShared *out) 
     if (toc_bytes > (unsigned long)sh_body - toc_off) return -1;
 
     unsigned char got_sha[32];
-    cx_sh_sha256(img + sh_start, (img_len - 32) - sh_start, got_sha);
+    cx_sh_sha256(img + sh_start, (eff_len - 32) - sh_start, got_sha);
     if (!cx_sh_eq_bytes(got_sha, foot + 32, 32)) return -1;
 
     out->img = img;
-    out->img_len = img_len;
+    out->img_len = eff_len;
     out->sh_start = sh_start;
     out->toc_off = sh_start + (size_t)toc_off;
     out->toc_count = toc_count;
@@ -183,6 +209,7 @@ int cx_shared_find(const CxShared *s, const char *name, const unsigned char **ou
     return -1;
 }
 
+#ifdef CX_EXTERNAL_SHARED
 /* Process-level lazy-loaded CXSH0001 singleton (0=uninit, 1=loaded, -1=absent, -2=corrupt). */
 static int g_cx_sh_state = 0;
 static CxShared g_cx_sh;
@@ -217,3 +244,58 @@ const unsigned char *cx_shared_lookup(const char *name, size_t *out_len) {
     if (out_len) *out_len = len;
     return ptr;
 }
+
+static unsigned char *cx_sh_read_file(const char *path, size_t *out_len) {
+    void *f = fopen(path, "rb");
+    if (!f) return 0;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return 0; }
+    long sz = ftell(f);
+    if (sz < 64 || sz > 64 * 1024 * 1024) { fclose(f); return 0; }
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return 0; }
+    unsigned char *buf = (unsigned char *)malloc((size_t)sz);
+    if (!buf) { fclose(f); return 0; }
+    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) { free(buf); fclose(f); return 0; }
+    fclose(f);
+    *out_len = (size_t)sz;
+    return buf;
+}
+
+/* Try <argv0>.sh (Unix APE sidecar), <dir>/.<base>.sh (--install symlink),
+ * then <argv0> (Windows PE EOF or pre-WIN_CERTIFICATE CXSH0001).
+ * Returns 0 if loaded or absent; -1 if CXSH0001 footer is present but corrupt. */
+int cx_shared_init_self(const char *argv0) {
+    if (!argv0 || !argv0[0] || g_cx_sh_state != 0) return 0;
+    char sh_path[1024];
+    size_t len = 0;
+    unsigned char *buf = 0;
+    if (snprintf(sh_path, sizeof sh_path, "%s.sh", argv0) < (int)sizeof sh_path) {
+        buf = cx_sh_read_file(sh_path, &len);
+    }
+    if (!buf) {
+        const char *slash = strrchr(argv0, '/');
+        if (slash && (size_t)(slash - argv0) + strlen(slash + 1) + 6 < sizeof sh_path) {
+            size_t dlen = (size_t)(slash - argv0);
+            memcpy(sh_path, argv0, dlen);
+            snprintf(sh_path + dlen, sizeof sh_path - dlen, "/.%s.sh", slash + 1);
+            buf = cx_sh_read_file(sh_path, &len);
+        }
+    }
+    if (!buf) {
+        buf = cx_sh_read_file(argv0, &len);
+        if (buf && cx_sh_effective_len(buf, len) == 0) {
+            free(buf);
+            buf = 0;
+        }
+    }
+    if (!buf) {
+        g_cx_sh_state = -1;
+        return 0;
+    }
+    if (cx_shared_init_buf(buf, len) != 0) {
+        free(buf);
+        fprintf(stderr, "cx: CXSH0001 shared tail verification failed\n");
+        return -1;
+    }
+    return 0;
+}
+#endif

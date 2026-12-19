@@ -229,13 +229,14 @@ static long decimal(const Byte *p, long *at, long end) {
 static int overlay_ok(const Byte *p, long end, Layout *m) {
     if (m->pe == 64 || m->pe == 120) return end == m->end;
     long pos = m->end;
-    if (end - pos >= 64 && !memcmp(p + end - 64, "CXSH0001", 8)) {
+    int shared = end - pos >= 64 && !memcmp(p + end - 64, "CXSH0001", 8);
+    if (shared) {
         const Byte *footer = p + end - 64;
-        long count = u32(footer + 16), toc = end - 64 - count * 32;
-        if (!count || toc < pos || u64(footer + 8) != (unsigned long)toc ||
-            u64(footer + 24) > (unsigned long)(end - pos)) return 0;
-        long start = end - (long)u64(footer + 24);
-        if (start > toc || start % 16) return 0;
+        long count = u32(footer + 16), total = (long)u64(footer + 24);
+        if (!count || total < 64 || total > end - pos) return 0;
+        long start = end - total;
+        long toc = end - 64 - count * 32;
+        if (start > toc || start % 16 || u64(footer + 8) != (unsigned long)(toc - start)) return 0;
         char digest[65];
         const char *hex = "0123456789abcdef";
         cx_sha256_hex(p + start, end - start - 32, digest);
@@ -245,7 +246,7 @@ static int overlay_ok(const Byte *p, long end, Layout *m) {
         }
         long cursor = start;
         for (long i = toc; i < end - 64; i += 32) {
-            if (u64(p + i + 16) != (unsigned long)cursor || u64(p + i + 24) > (unsigned long)(toc - cursor)) return 0;
+            if (u64(p + i + 16) != (unsigned long)(cursor - start) || u64(p + i + 24) > (unsigned long)(toc - cursor)) return 0;
             cursor = align_up(cursor + (long)u64(p + i + 24), 16);
         }
         if (cursor != toc) return 0;
@@ -259,10 +260,16 @@ static int overlay_ok(const Byte *p, long end, Layout *m) {
         i += 3;
         long len = decimal(p, &i, m->pe);
         if (len < 18 || pos + len > end || memcmp(p + pos, "\x1f\x8b\x08", 3)) return 0;
-        pos = align_up(pos + len, 16);
+        long next_pos = align_up(pos + len, 16);
+        for (long k = pos + len; k < next_pos && k < end; k++) if (p[k] != 0) return 0;
+        pos = next_pos;
         members++;
     }
-    return members == 4 && (pos == end || (end >= pos + 18 && !memcmp(p + pos, "\x1f\x8b\x08", 3)));
+    if (members != 4) return 0;
+    if (pos == end) return 1;
+    /* Older APEs may carry a fifth gzip member. A shared tail must immediately
+     * follow the four indexed members and their individual alignment padding. */
+    return !shared && end >= pos + 18 && !memcmp(p + pos, "\x1f\x8b\x08", 3);
 }
 
 /* The expected addresses must not come from the relocation directory. */
@@ -301,7 +308,24 @@ static const char *sample_ok(const Byte *file, int arm, Layout *m) {
         long rel = u32(code + k + 1);
         long dst = k + 5 + rel - ((rel >> 31) ? 0x100000000L : 0);
         if (dst < 0 || dst + 16 > t->size || code[dst + 11] != 0xb8 || u32(code + dst + 12) != 0x72be925) continue;
-        m->probe = t->rva + dst;
+        /* Direct calls target the CX body. All three address fixups must
+         * point at its zero-argument MS ABI entry, independently of .data. */
+        static const Byte entry[] = {
+            0x55,0x48,0x89,0xe5,0x56,0x57,0x48,0x81,0xec,32,0,0,0,
+            0xf3,0x0f,0x7f,0xb4,0x24,0,0,0,0,
+            0xf3,0x0f,0x7f,0xbc,0x24,16,0,0,0,
+            0x41,0xba,0,0,0,0,0xe8
+        };
+        long found = -1;
+        for (long off = 0; off + sizeof entry + 4 <= t->size; off++) {
+            if (code[off] != entry[0] || memcmp(code + off, entry, sizeof entry)) continue;
+            long disp = off + sizeof entry;
+            if (u32(code + disp) != (unsigned int)(dst - disp - 4)) continue;
+            if (found >= 0) return "sample:ambiguous-ms-entry";
+            found = off;
+        }
+        if (found < 0) return "sample:missing-ms-entry";
+        m->probe = t->rva + found;
         return 0;
     }
     return "sample:probe-call";
@@ -729,6 +753,60 @@ static int check(const char *path, int arm, int sample) {
                "reloc_pages=%ld reloc_slots=%ld va_checks=%d rebase_deltas=2 negatives=%d\n",
                m.cert ? "certificate-present" : "unsigned", m.cert, u32(p + m.pe + 8), u32(p + m.pe + 88),
                u16(p + m.pe + 22), u16(p + m.pe + 94), m.pages, m.slots, sample && !arm ? 6 : 1, killed);
+        /* CXSH0001 controls: +1B garbage refused, 1B flip refused, WIN_CERTIFICATE accepted. */
+        if (!m.cert && n >= 128 && !memcmp(p + n - 64, "CXSH0001", 8)) {
+            Layout dm;
+            Byte *g = malloc((size_t)n + 16);
+            if (!g) { free(p); return 0; }
+            memcpy(g, p, (size_t)n);
+            g[n] = 0x55;
+            const char *r1 = inspect(g, n + 1, arm, sample, &dm);
+            if (!r1 || strcmp(r1, "format:overlay") != 0) {
+                fprintf(stderr, "PE_HYGIENE FAIL cxsh-neg-garbage got=%s\n", r1 ? r1 : "PASS");
+                free(g); free(p); return 0;
+            }
+            g[n - 80] ^= 1;
+            const char *r2 = inspect(g, n, arm, sample, &dm);
+            if (!r2 || strcmp(r2, "format:overlay") != 0) {
+                fprintf(stderr, "PE_HYGIENE FAIL cxsh-neg-flip got=%s\n", r2 ? r2 : "PASS");
+                free(g); free(p); return 0;
+            }
+            g[n - 80] ^= 1;
+            /* Non-zero alignment padding byte before CXSH0001 must be refused. */
+            long sh_start = n - (long)u64(p + n - 40);
+            Byte first_shared = g[sh_start];
+            g[sh_start] = 0;
+            int zero_tail = overlay_ok(g, sh_start + 1, &m);
+            g[sh_start] = first_shared;
+            if (zero_tail) {
+                fprintf(stderr, "PE_HYGIENE FAIL cxsh-neg-zero-tail\n");
+                free(g); free(p); return 0;
+            }
+            if (sh_start > 1 && g[sh_start - 1] == 0) {
+                g[sh_start - 1] = 1;
+                const char *r_pad = inspect(g, n, arm, sample, &dm);
+                g[sh_start - 1] = 0;
+                if (!r_pad || strcmp(r_pad, "format:overlay") != 0) {
+                    fprintf(stderr, "PE_HYGIENE FAIL cxsh-neg-pad got=%s\n", r_pad ? r_pad : "PASS");
+                    free(g); free(p); return 0;
+                }
+            }
+            long csz = 16;
+            memset(g + n, 0, (size_t)csz);
+            g[n] = (Byte)csz; g[n + 4] = 0x00; g[n + 5] = 0x02; g[n + 6] = 0x02; g[n + 7] = 0x00;
+            long sec = m.pe + 168;
+            g[sec] = (Byte)(n & 255); g[sec+1] = (Byte)((n>>8)&255); g[sec+2] = (Byte)((n>>16)&255); g[sec+3] = (Byte)((n>>24)&255);
+            g[sec+4] = (Byte)csz; g[sec+5] = 0; g[sec+6] = 0; g[sec+7] = 0;
+            put32(g + m.pe + 88, 0);
+            put32(g + m.pe + 88, checksum(g, n + csz));
+            const char *r3 = inspect(g, n + csz, arm, sample, &dm);
+            free(g);
+            if (r3) {
+                fprintf(stderr, "PE_HYGIENE FAIL cxsh-pos-wincert got=%s\n", r3);
+                free(p); return 0;
+            }
+            printf("PE_HYGIENE_CXSH_CTRL garbage=rejected flip=rejected zero_tail=rejected nonzero_pad=rejected wincert=PASS\n");
+        }
     }
     free(p);
     return !reason;

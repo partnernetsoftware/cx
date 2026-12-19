@@ -1767,16 +1767,16 @@ int cxm_directive(int u, int mode, int i, int line, int *cond, int seen, int *en
                             if (q > ab) {
                                 al = q - ab;
                                 if (cxm_word(s, q, e, &i) > i) {
-                                    cxm_warn_line(u, line, "CXM-pragma-use-trailing: #pragma cx use has unexpected trailing tokens (will be rejected in v0.5.139)");
+                                    cxm_start(u, line); cxm_m("CXM-pragma-use-trailing: #pragma cx use has unexpected trailing tokens"); return cxm_fail();
                                 }
                             } else {
-                                cxm_warn_line(u, line, "CXM-pragma-use-trailing: #pragma cx use 'as' missing alias (will be rejected in v0.5.139)");
+                                cxm_start(u, line); cxm_m("CXM-pragma-use-trailing: #pragma cx use 'as' missing alias"); return cxm_fail();
                             }
                         } else if (q > i) {
-                            cxm_warn_line(u, line, "CXM-pragma-use-trailing: #pragma cx use has unexpected trailing tokens (will be rejected in v0.5.139)");
+                            cxm_start(u, line); cxm_m("CXM-pragma-use-trailing: #pragma cx use has unexpected trailing tokens"); return cxm_fail();
                         }
                     } else if (cxm_word(s, we, e, &i) > i) {
-                        cxm_warn_line(u, line, "CXM-pragma-use-trailing: #pragma cx use has unexpected trailing tokens (will be rejected in v0.5.139)");
+                        cxm_start(u, line); cxm_m("CXM-pragma-use-trailing: #pragma cx use has unexpected trailing tokens"); return cxm_fail();
                     }
                     if (cxm_adduse(u, w, nl, line, w + sb, sl, (al ? s + ab : 0), al)) return 1;
                 }
