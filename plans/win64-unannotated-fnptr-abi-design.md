@@ -14,7 +14,7 @@ Evidence base: ab06f845, run 50441071515 job 155637274357, `facts/o1-host-observ
 | Marked pointers (`WINAPI`, `__attribute__((ms_abi))`, `FARPROC`) | MS convention, integer/pointer prototypes only; FP parameters refused (`x64_ms_check`) | `src/cx_codegen_x86_64.cx` around 3775 and 4917 |
 | `void *` to unmarked pointer cast | No diagnostic: the GetProcAddress idiom silently gets the wrong ABI | `x64_fn_assign` |
 | Address of a CX function | Raw SysV body address; host code calling it reads garbage (`rcx` instead of `rdi`) | O-1 host-bidirectional 0xC0000005 |
-| Tape `win/x86_64` | Pure-CX function-pointer calls lower; any `extern` host import (`LoadLibraryA`) is refused by `tape_lower_x64_pe64` | cross builds: a pure-CX pointer call lowers; `extern void *LoadLibraryA(const char *)` alone is refused |
+| Tape `win/x86_64` | Since T1-T3: an `extern` function with a prototype of at most four integer or pointer parameters becomes a kernel32.dll import; function-pointer values are MS x64 entry thunks and pointer calls use the MS x64 convention | cross builds and `tools/check-tape-lower-pe64.cx` |
 | Linux/macOS | Internal convention equals SysV, so no boundary problem | O-1 `--linux-base` 24/24/24 |
 
 `plans/indirect-call-abi.md` section 2.0 (Path A) requires the platform ABI for every function
@@ -107,10 +107,29 @@ Exports. When CX builds a DLL, its export table points at `f$ms`.
 ## 3. Division of work: Tape and the legacy backend
 
 Tape (`src/cx_lower_x64.cx`, `tape_lower_x64_pe64`) is the reference implementation:
-- T1: a generic PE import table for `extern` declarations not covered by the built-in CRT bridge.
-  This is a prerequisite: `extern void *LoadLibraryA(const char *)` is refused today.
-- T2: indirect-call lowering through the `win/x86_64` table in `src/cx_abi_call.cx`.
-- T3: `f$ms` emission from the shared thunk generator, with its unwind records.
+- T1 (landed): host imports. For a call to an external function with no definition and a prototype
+  of at most four integer or pointer parameters, the front end names the target `__cxw4.<name>`.
+  `tape_lower_x64_pe64` binds it to a later definition if one exists, else to a kernel32.dll import
+  in an extra descriptor at `.rdata + 0x800`. It calls through a thunk passing Tape r0, r1 and stack
+  slots 2 and 3 as `rcx, rdx, r8, r9` with home space. At most 64 distinct imports per program
+  (refused beyond). Other undefined call targets are refused by name. Programs without host imports
+  are byte-identical to before. win/arm64 refuses host imports (K-W64A1).
+- T2 (landed): a call through a pointer names `__cxms.<shape>`; the shape (`n<count>.d<double
+  mask>.f<float mask>.r<0|1 double|2 float>.v<variadic>`) comes from the pointer type and the
+  arguments as passed. The lowerer emits one stub per shape: positional `rcx, rdx, r8, r9` or
+  `xmm0-xmm3`, later arguments on the stack above 32 bytes of home space, floating values mirrored into
+  the integer registers for variadic or unprototyped calls, and a floating result moved back from
+  `xmm0`.
+- T3 (landed): the value of a function (`&f`, decay, static initializers and the stdio builtins
+  `fprintf`, `getc`, `fgetc`, `getchar`) is `__cxmse.<shape>.<label>`. The lowerer emits one thunk
+  per function: it saves `rbx, rsi, rdi, r12-r15, xmm6-xmm15`, builds the Tape argument block and
+  returns floating results in `xmm0`; a variadic entry spills `rcx..r9` and copies 32 slots.
+  Record results follow the MS rules: 1, 2, 4 or 8 bytes in `rax`, any other size through the hidden
+  pointer (`rcx` in, `rax` out); shape result codes 3-7. Functions with by-value record parameters or
+  `long double` keep the Tape convention on both sides and are not reachable from host code. Taking the address of a function without a
+  prototype, or an entry name over 63 bytes, is refused. Unwind records for the thunks remain open
+  (`plans/win-pe-unwind.md`). The shared `src/cx_abi_call.cx` generator for the legacy alignment is
+  the next step.
 
 Legacy backend (`src/cx_codegen_x86_64.cx`, frozen). This is a minimal matching change under one
 row in `facts/legacy-exempt.tsv`:
@@ -260,5 +279,5 @@ Forcing functions:
   then they are refused, never mis-marshaled.
 - `win/arm64`: Known issue K-W64A1 (section 3.2), expiry v0.5.142. Variadic pointer address-of
   is refused there until a native receipt exists.
-- The Tape refusal of `host-bidirectional` is attributed to the generic `extern` import gap (T1) from
-  cross builds; T1 starts by recording the exact `tape_lower_x64_pe64` refusal.
+- Tape carries `host-bidirectional` since T2/T3. The O-1 observation still requires the default backend
+  crash until the legacy alignment lands, and accepts any Tape result except wrong output.

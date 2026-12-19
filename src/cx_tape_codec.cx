@@ -325,6 +325,9 @@ struct TapeImage {
     struct TapeLowerData data;
     struct TapeLowerLabels labels;
     struct TapeLowerFixes fixes;
+    /* win/x86_64 PE: kernel32.dll imports named by the program (__cxw4.<name> calls), in IAT order */
+    const char *const *win_imports;
+    int win_import_n;
 };
 
 /* The driver can observe the start of an AOT sink without timing cache paths. */
@@ -456,7 +459,7 @@ static uint32_t pe64_rsrc_manifest(unsigned char *r, uint32_t rva) {
  *   - _configure_narrow_argv / __p___argc / __p___argv: the entry stub's argc and argv.
  * All IAT offsets are derived programmatically from g_pe64_ucrt_grp_count (0x200 base,
  * 8B per entry + 8B null terminator per DLL group) — no hand-filled offsets. */
-enum { PE64_UCRT_DLLS = 8, PE64_UCRT_NAMES = 35 };
+enum { PE64_UCRT_DLLS = 8, PE64_UCRT_NAMES = 42 };
 static const char *const g_pe64_ucrt_dlls[PE64_UCRT_DLLS] = {
     "api-ms-win-crt-stdio-l1-1-0.dll",
     "api-ms-win-crt-heap-l1-1-0.dll",
@@ -467,17 +470,17 @@ static const char *const g_pe64_ucrt_dlls[PE64_UCRT_DLLS] = {
     "api-ms-win-crt-process-l1-1-0.dll",
     "KERNEL32.dll"
 };
-static const int g_pe64_ucrt_grp_start[PE64_UCRT_DLLS] = { 0, 11, 15, 20, 27, 28, 31, 32 };
-static const int g_pe64_ucrt_grp_count[PE64_UCRT_DLLS] = { 11, 4, 5, 7, 1, 3, 1, 3 };
+static const int g_pe64_ucrt_grp_start[PE64_UCRT_DLLS] = { 0, 12, 16, 21, 28, 29, 32, 33 };
+static const int g_pe64_ucrt_grp_count[PE64_UCRT_DLLS] = { 12, 4, 5, 7, 1, 3, 1, 9 };
 static const char *const g_pe64_ucrt_names[PE64_UCRT_NAMES] = {
-    "_write", "_setmode", "_set_fmode", "puts", "putchar", "fflush", "_wopen", "_read", "_close", "_lseeki64", "_chsize_s",
+    "_write", "_setmode", "_set_fmode", "puts", "putchar", "fflush", "_wopen", "_read", "_close", "_lseeki64", "_chsize_s", "_commit",
     "malloc", "calloc", "realloc", "free",
     "exit", "_configure_narrow_argv", "__p___argc", "__p___argv", "_errno",
     "strlen", "strcmp", "strncmp", "memcpy", "memmove", "memset", "memcmp",
     "getenv",
     "_time64", "_localtime64", "_gmtime64",
     "_spawnv",
-    "DeleteFileW", "MoveFileExW", "GetLastError"
+    "DeleteFileW", "MoveFileExW", "GetLastError", "LoadLibraryA", "GetProcAddress", "FreeLibrary", "GetCurrentProcessId", "Sleep", "GetTickCount64"
 };
 
 static uint32_t pe64_ucrt_iat_off_by_idx(int idx) {
@@ -490,12 +493,46 @@ static uint32_t pe64_ucrt_iat_off_by_idx(int idx) {
     return 0u;
 }
 
+/* Program-named kernel32.dll imports (plans/win64-unannotated-fnptr-abi-design.md T1) live in a block at
+ * .rdata + 0xa00 on win/x86_64: a copy of the fixed import directory plus one more kernel32.dll descriptor
+ * and the null terminator, then that descriptor's IAT, ILT, DLL name and hint/name entries.  Programs
+ * without such imports keep the fixed layout byte for byte. */
+enum { PE64_EXT_BASE = 0xa00, PE64_EXT_DIR = ((PE64_UCRT_DLLS + 3) * 20 + 7) / 8 * 8 };
+
+uint32_t tape_pe64_ext_iat_off(int idx) {
+    return (uint32_t)PE64_EXT_BASE + (uint32_t)PE64_EXT_DIR + (uint32_t)idx * 8u;
+}
+
+/* bytes of the block for N imports NAMES; 0 if a name is empty or longer than 255 bytes */
+static size_t pe64_ext_size(const char *const *names, int n) {
+    size_t sz = (size_t)PE64_EXT_DIR + (size_t)(n + 1) * 16u + 14u;
+    for (int i = 0; i < n; i++) {
+        size_t l = strlen(names[i]);
+        if (!l || l > 255u) return 0;
+        sz += (2u + l + 1u + 1u) & ~(size_t)1u;
+    }
+    return sz;
+}
+
 int tape_pe64_crt_iat_off(const char *name) {
     if (!name || !name[0]) return -1;
     for (int i = 0; i < PE64_UCRT_NAMES; i++) {
         if (strcmp(name, g_pe64_ucrt_names[i]) == 0) return (int)pe64_ucrt_iat_off_by_idx(i);
     }
     return -1;
+}
+
+int tape_pe64_win32_import_kind(const char *name) {
+    if (!name || !name[0]) return 0;
+    int s = g_pe64_ucrt_grp_start[PE64_UCRT_DLLS - 1];
+    for (int i = s + 2; i < s + 6; i++) {
+        if (strcmp(name, g_pe64_ucrt_names[i]) == 0) {
+            if (i == s + 2) return 2; /* GetLastError: unsigned int */
+            if (i == s + 5) return 3; /* FreeLibrary: int */
+            return 1;                 /* LoadLibraryA / GetProcAddress: void * */
+        }
+    }
+    return 0;
 }
 
 int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machine,
@@ -508,7 +545,7 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
     size_t text_vsz = pe_align(code_len, 0x1000u);
     uint32_t text_rva = 0x1000u;
     uint32_t rdata_rva = text_rva + (uint32_t)text_vsz;
-    size_t rdata_raw = 0x800u, rdata_vsz = 0x1000u;
+    size_t rdata_raw = 0xa00u, rdata_vsz = 0x1000u;
     /* Dynamic per-function .pdata intervals from 0 + entry jump target + sorted unique function/helper offsets + code_len. */
     size_t n_str_lr = 0;
     if (machine != 0x8664 && code_len >= 12u) {
@@ -596,9 +633,16 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
             if ((e_off - b) / 4u > 2047u || no_ret) n_a64_xd++;
         }
     }
-    uint32_t a64_xd_off = 0x800u;
+    uint32_t a64_xd_off = 0xa00u;
     if (n_a64_xd > 0) {
-        rdata_raw = pe_align(0x800u + (size_t)n_a64_xd * 8u, 0x200u);
+        rdata_raw = pe_align(0xa00u + (size_t)n_a64_xd * 8u, 0x200u);
+        rdata_vsz = pe_align(rdata_raw, 0x1000u);
+    }
+    size_t ext_sz = 0;
+    if (e->win_import_n > 0) {
+        ext_sz = machine == 0x8664 ? pe64_ext_size(e->win_imports, e->win_import_n) : 0;
+        if (!ext_sz) { free(pd_offs); return -1; }
+        rdata_raw = pe_align((size_t)PE64_EXT_BASE + ext_sz, 0x200u);
         rdata_vsz = pe_align(rdata_raw, 0x1000u);
     }
     uint32_t pdata_sz = (uint32_t)n_pd * ((machine == 0x8664) ? 12u : 8u);
@@ -706,7 +750,12 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
 
     /* Data directories (at opt + 112) */
     /* Dynamic pdata_sz computed above from per-function intervals. */
-    tape_put_u32(opt + 112 + 1 * 8, rdata_rva + 0x40u); tape_put_u32(opt + 112 + 1 * 8 + 4, (uint32_t)(PE64_UCRT_DLLS + 2) * 20u); /* Import (kernel32 + UCRT DLLs + null) */
+    if (ext_sz) { /* Import: the fixed descriptors, the program's kernel32 descriptor and the null */
+        tape_put_u32(opt + 112 + 1 * 8, rdata_rva + PE64_EXT_BASE);
+        tape_put_u32(opt + 112 + 1 * 8 + 4, (uint32_t)(PE64_UCRT_DLLS + 3) * 20u);
+    } else {
+        tape_put_u32(opt + 112 + 1 * 8, rdata_rva + 0x40u); tape_put_u32(opt + 112 + 1 * 8 + 4, (uint32_t)(PE64_UCRT_DLLS + 2) * 20u); /* Import (kernel32 + UCRT DLLs + null) */
+    }
     tape_put_u32(opt + 112 + 2 * 8, rsrc_rva);          tape_put_u32(opt + 112 + 2 * 8 + 4, rsrc_sz); /* Resource */
     tape_put_u32(opt + 112 + 3 * 8, pdata_rva);         tape_put_u32(opt + 112 + 3 * 8 + 4, pdata_sz); /* Exception */
     tape_put_u32(opt + 112 + 5 * 8, reloc_blk_sz ? reloc_rva : 0u);
@@ -809,8 +858,28 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
             str_off = (uint32_t)((str_off + 2u + nl + 1u) & ~1u);
         }
     }
-    if (str_off > rdata_raw || memcmp(rd + iat_start, rd + ilt_start, ucrt_tbl_sz) != 0) {
+    if (str_off > rdata_raw || str_off > PE64_EXT_BASE || memcmp(rd + iat_start, rd + ilt_start, ucrt_tbl_sz) != 0) {
         free(pe); free(sorted_rvas); return -1;
+    }
+    if (ext_sz) {
+        int n = e->win_import_n;
+        uint32_t x = PE64_EXT_BASE, iat = tape_pe64_ext_iat_off(0), ilt = iat + (uint32_t)(n + 1) * 8u;
+        uint32_t s = ilt + (uint32_t)(n + 1) * 8u;
+        memcpy(rd + x, rd + 0x40, (size_t)(PE64_UCRT_DLLS + 1) * 20u);
+        unsigned char *d = rd + x + (PE64_UCRT_DLLS + 1) * 20;
+        tape_put_u32(d + 0, rdata_rva + ilt);
+        tape_put_u32(d + 12, rdata_rva + s);
+        tape_put_u32(d + 16, rdata_rva + iat);
+        memcpy(rd + s, "kernel32.dll", 13);
+        s += 14u;
+        for (int i = 0; i < n; i++) {
+            size_t l = strlen(e->win_imports[i]);
+            tape_put_u64(rd + iat + (uint32_t)i * 8u, rdata_rva + s);
+            tape_put_u64(rd + ilt + (uint32_t)i * 8u, rdata_rva + s);
+            memcpy(rd + s + 2u, e->win_imports[i], l + 1u);
+            s += (uint32_t)((2u + l + 1u + 1u) & ~(size_t)1u);
+        }
+        if (s != PE64_EXT_BASE + ext_sz) { free(pe); free(sorted_rvas); return -1; }
     }
     /* x64 UNWIND_INFO at rdata + 0x190 (entry: sub rsp, 40) and rdata + 0x198 (leaf/body). */
     rd[0x190] = 0x01; rd[0x191] = 0x04; rd[0x192] = 0x01; rd[0x193] = 0x00;
