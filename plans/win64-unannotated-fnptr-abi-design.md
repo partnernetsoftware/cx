@@ -254,9 +254,13 @@ Landed so far:
   thunk-drop-xmm6-save, thunk-drop-rsi-save, drop-vararg-mirror, thunk-stale-sret-rax and
   sret-buffer-dropped; four more cover the legacy record result: legacy-win64-sret-no-shift,
   -no-spill, -copy-to-rax and -stale-rax.
-- `bench/win-fnptr.c` and `tools/check-win-fnptr-bench.cx` hold the indirect-call ratchet; Windows
-  Behavioural runs it natively against `facts/win-fnptr-bench.tsv` (lower only). The first row comes from
-  the PE runner on x86_64: parent abd2ee61 median 1062, candidate median 1110, limit 1115 (1.05x). The
+- `bench/win-fnptr.c` and `tools/check-win-fnptr-bench.cx` hold the indirect-call bound (v0.5.142, cc ruling
+  B', permanent). Windows Behavioural builds the bench with the candidate and the parent at eight layouts
+  (`-DPAD=0..7`), runs three same-layout pairs per layout in alternating order, and bounds the median over
+  the layouts of the per-call increment ((cand pointer - cand direct) - (parent pointer - parent direct)) /
+  calls by `max_inc_ps` in `facts/win-fnptr-bench.tsv` (500 ps). The relative 1.05x ratchet is retired: on a
+  3-4 cycle loop a single layout moves the ratio of one build from 945 to 1467 (3c56049d, AMD Family 23
+  Model 1), while the paired increment of the 760fbcc2 fast path measured 249-266 ps. The
   legacy bridge is generated per slot count and its entry saves only `xmm6` and `xmm7`, the nonvolatile
   registers legacy code writes.
 - Native-only cases (home slots written by an assembly callee, nonvolatile registers seeded by an assembly
@@ -273,16 +277,10 @@ Conversion criteria, all in the same commit:
    together with `O1_ABI_LINUX_BASE PASS` from the same SHA, as `plans/o1-abi-matrix.md` already
    requires for the base freeze.
 4. Mutation receipts: every mutation above is killed.
-5. Indirect-call micro-benchmark, tighten-only. A new `bench/win-fnptr.c` runs a fixed number of
-   CX-to-CX calls through a pointer and the same number of direct calls, interleaved in five
-   groups of five pairs on the Windows runner (the `check-perf-ratchet` method). The metric is
-   the median ratio of pointer-call time to direct-call time, which removes runner speed from the
-   comparison. The baseline is recorded on the parent (internal-convention pointer calls) in
-   `facts/win-fnptr-bench.tsv` (`metric max_ratio`). The candidate must stay within 1.05x of the
-   parent ratio. The row may only be lowered later, never raised; the checker refuses an increase
-   against the previous row (same rule as `facts/tape-bench-ratchet.tsv`), and a negative control
-   with an artificial slowdown must fail. If the thunk hop exceeds the limit, conversion waits
-   for the fast path below. There is no "measure later" outcome.
+5. Indirect-call micro-benchmark (as landed in v0.5.142): `bench/win-fnptr.c` runs a fixed number of
+   CX-to-CX calls through a pointer and the same number of direct calls on the Windows runner; the gate
+   pairs candidate and parent at eight layouts and bounds the per-call increment (500 ps, see above). The
+   self-test fails a synthetic slow bridge (+3 ns per call) and passes +0.1 ns.
 
    Fast path: provably internal pointer calls use the direct convention. The compiler emits an
    internal-convention call, bypassing `f$ms`, only when every value that can reach the pointer
