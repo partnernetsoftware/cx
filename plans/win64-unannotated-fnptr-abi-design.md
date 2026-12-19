@@ -270,7 +270,9 @@ Landed so far:
   (`tests/win64-native-edge.asm`, `tests/win64-native-edge-host.c`). An assembly callee overwrites its home
   slots and checks alignment, an assembly caller seeds rbx, rbp, rsi, rdi, r12-r15 and both lanes of
   xmm6-xmm15 around CX callbacks, and a host `__try` catches an exception raised below a CX callback.
-  Expected line: `home=1 nonvol=1 seh=1`.
+  Expected line: `home=1 nonvol=1 seh=1`. The default backend gates on it. For Tape the compile and the
+  image gate; its run is observed until v0.5.143 (`WIN64_NATIVE_EDGE_TAPE OBSERVED stage=run`); the step logs the
+  run rc, stdout, stderr and the Windows exit status.
 
 Conversion criteria, all in the same commit:
 1. Windows Behavioural runs O-1 strictly: drop `--observe` from `tools/ci-behav-win.cx`, and
