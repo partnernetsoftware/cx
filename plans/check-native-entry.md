@@ -3,7 +3,7 @@
 | Milestone | Scope | Target version | Status | Owner |
 |---|---|---|---|---|
 | M0 | This plan; Linux switch from the runtime trampoline to a lowerer-emitted entry stub | v0.5.138 | landed on `lane/claude/check-native-entry-138`; x86_64 green locally, lnx/arm64 and Lane-Ir/Lane-APE CI pending; size baseline needs cc approval | cc (direction), claude |
-| M1 | `osx/x86_64` and `osx/arm64`: checked allocator, `sigaction`, entry stub | v0.5.138 if ready in time, else v0.5.139 | landed on `lane/claude/check-darwin-138` (not pushed); Linux host evidence only, both macOS native cells and Lane-Ir/Lane-APE pending | cc (direction), claude |
+| M1 | `osx/x86_64` and `osx/arm64`: checked allocator, `sigaction`, entry stub | v0.5.138 if ready in time, else v0.5.139 | in v0.5.139 (b78e364c, plus the scope=tape rows of `lane/claude/check-darwin-139`); Linux host evidence only, both macOS native cells (four cases plus the `malloc_zone_from_ptr` forward must execute and print PASS; SKIP does not count) and Lane-Ir/Lane-APE pending | cc (direction), claude |
 | M2 | `win/x86_64` and `win/arm64`: checked allocator, vectored handler, entry stub, `.pdata` order check, CRT import capacity 32 | v0.5.139 | planned | team |
 | Side | Windows Tape allocator routes to the Linux mmap arena (agy0 report) | v0.5.138 | open, agy0's own lane (not this plan) | agy0 |
 
@@ -18,7 +18,7 @@ so that it can later mark thread entries and `atexit` handlers, not the `__cxh_s
 Windows non-`--check` allocator fix is agy0's own v0.5.138 lane and stays out of this plan; M2 moves to
 v0.5.139 and gains the two items in section 9; M0 and M1 target v0.5.138 if ready in time, else v0.5.139.
 
-Section 1 cites line numbers of the M1 lane head (`lane/claude/check-darwin-138`). Sections 2 to 6 still cite
+Section 1 cites line numbers of the M1 lane head (`lane/claude/check-darwin-138`, replayed onto v0.5.139). Sections 2 to 6 still cite
 5ce8dc2 line numbers for the unchanged Windows code; they are refreshed when M2 starts.
 
 ## 1. Current state
@@ -33,8 +33,9 @@ Section 1 cites line numbers of the M1 lane head (`lane/claude/check-darwin-138`
   per-OS primitive fragment from a two-row table indexed by OS (`cx_checked_prim_src`, `:5236`), joined by
   `cx_checked_alloc_text` (`:5263`); no `#if`, no string patching. The primitives are
   `__cxh_install`, `__cxh_reraise`, `__cxh_fault_addr`, `__cxh_sys_owns`, `__cxh_sys_free` and
-  `__cxh_sys_realloc`. The core maps with `MAP_PRIVATE | MAP_ANON` from `facts/posix_abi.tsv`; the signal
-  numbers, `sa_flags` and `si_addr` offsets are per-OS literals inside the fragment (section 4).
+  `__cxh_sys_realloc`. The core maps with `MAP_PRIVATE | MAP_ANON` from `facts/posix_abi.tsv`; the fragment
+  takes `SIGSEGV`, `SIGBUS`, `SA_SIGINFO` and `SA_NODEFER` from the same table, and only the Linux kernel flag
+  `SA_RESTORER` and the `si_addr` offsets stay per-OS literals inside the fragment (section 4).
 - Fault entry, Linux (M0): `rt_sigaction` for SIGSEGV and SIGBUS (7) with `0x44000004` =
   `SA_SIGINFO|SA_RESTORER|SA_NODEFER` and restorer `__tape_linux_sigret`. No page is mapped executable at
   run time.
@@ -167,15 +168,18 @@ Notes:
   is exercised there. Filtering on 0xC0000005 leaves stack overflow (0xC00000FD, G1e in
   `plans/win-pe-unwind.md`) and breakpoints untouched; the entry already sets `SetThreadStackGuarantee`
   (`src/cx_lower_x64.cx:2089`), which gives the handler stack after a guard hit.
-- Constants (M1 state): the shared core uses `MAP_PRIVATE | MAP_ANON` from `facts/posix_abi.tsv` (they differ
-  per OS), resolved per target by `cx_tape_abi_const` / `cx_tape_darwin_const`; `SIGSEGV` resolves the same
-  way. The planned rows `SIGBUS`, `SA_SIGINFO` and `SA_NODEFER` were not added: `facts/posix_abi.tsv` is the
-  source of `tools/check-posix-abi-oracle.cx`, which compiles every row with both backends, and the frozen
-  default backends (`src/cx_codegen_x86_64.cx`, `src/cx_codegen_arm64.cx`) have no `SIGBUS` or `SA_*` names
-  (tried: `cx: x86_64 unresolved symbol: SIGBUS`). The per-OS values therefore live as literals in the per-OS
-  primitive fragment, which is itself the OS-indexed table: Linux SIGBUS 7, flags `0x44000004`, `si_addr`
-  at +16; Darwin SIGBUS 10, flags `0x50`, `si_addr` at +24. Open for cc: a separate runtime-only fact table,
-  or rows with a "Tape only" category that the oracle skips for the default backend.
+- Constants: the shared core uses `MAP_PRIVATE | MAP_ANON` from `facts/posix_abi.tsv` (they differ per OS),
+  resolved per target by `cx_tape_abi_const` / `cx_tape_darwin_const`; `SIGSEGV` resolves the same way.
+  `SIGBUS`, `SA_SIGINFO` and `SA_NODEFER` are `scope=tape` rows of the same table (ruling: one table, no
+  second one). The generator emits them after every default row, so `cx_posix_const_count()` and the
+  frozen default backends keep their name set (a default-backend use is still
+  `cx: x86_64 unresolved symbol: SIGBUS`), while the Linux and Darwin Tape resolvers use
+  `cx_posix_tape_const_count()`. Windows resolves only default rows; the tape rows carry `win` 0.
+  `tools/check-posix-abi-oracle.cx` compares every row, tape rows included, with the system headers and the
+  `--via-tape` probe on the four POSIX cells, and leaves tape rows out of the default-backend probe; the Linux
+  values are confirmed locally, the Darwin values (SIGBUS 10, `SA_SIGINFO` 0x40, `SA_NODEFER` 0x10) only on
+  the `macos-arm64` and `macos-x86_64` cells. `SA_RESTORER` (0x04000000) is not a libc header constant, so it
+  stays a literal next to the kernel record layout; `si_addr` is at +16 on Linux and +24 on Darwin.
 
 ## 5. Allocator routing under `--check`
 
@@ -242,7 +246,7 @@ shared core. It is split into:
 | `__cx_centry` builtin | new internal mechanism, F4i | not base surface; approved (ruling Q1), landed in M0 |
 | `__sigaction`, `malloc_zone_from_ptr`, `__free`, `__realloc` rows in `fe_darwin_calls` | existing channel (libSystem binding list; becomes T2 rows when 3.2i T2 lands) | uses existing `FD_ALIAS`; landed in M1. `__sigaction` instead of `sigaction` keeps user `sigaction` refused (section 3.1) |
 | kernel32 `VirtualAlloc`, `VirtualProtect`, `VirtualFree`, `AddVectoredExceptionHandler` | existing channel (PE import table) | layout work is F1i internal |
-| `SIGBUS`, `SA_SIGINFO`, `SA_NODEFER` values, `alloc_granularity` column | fact rows (knowledge) | M1: per-OS literals in the primitive fragment, not `posix_abi.tsv` rows (section 4) |
+| `SIGBUS`, `SA_SIGINFO`, `SA_NODEFER` values, `alloc_granularity` column | fact rows (knowledge) | `SIGBUS`, `SA_SIGINFO`, `SA_NODEFER`: `scope=tape` rows of `facts/posix_abi.tsv` (section 4); `alloc_granularity`: M2 |
 | Linux `rt_sigreturn` helper `__tape_linux_sigret` | compiler runtime, internal | same pattern as `__tape_linux_call`; landed in M0 |
 | Run-time trampoline | removed in M0 | it was machine code generated at run time inside Tape output, which 3.2i T4 lists as "Tape: refused" |
 
@@ -303,7 +307,7 @@ M1, v0.5.138 if ready in time, else v0.5.139 (Darwin, both archs): allowlist row
 `realpath(p,NULL)` + `free` run clean under `--check` (negative control for the forward path: a stack
 pointer passed to `free` still reports).
 
-M1 status: all items implemented on `lane/claude/check-darwin-138`; only Linux-host evidence exists. Red on the
+M1 status: all items implemented (v0.5.139 b78e364c, replayed from `lane/claude/check-darwin-138`; the `scope=tape` rows follow on `lane/claude/check-darwin-139`); only Linux-host evidence exists. Red on the
 M0 head 990730e: `TAPE_HEAP_SAFETY FAIL target-or-build-refuse ... osx/arm64=2[cx: --check is unsupported
 for target=osx/arm64 (supported: lnx/x86_64, lnx/arm64)]`. Green on a Linux x86_64 host (g2 == g3):
 
