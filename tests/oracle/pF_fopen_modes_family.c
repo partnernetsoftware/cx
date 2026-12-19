@@ -2,8 +2,24 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <errno.h>
+#if defined(_WIN32) && (defined(__MINGW32__) || defined(_MSC_VER))
+#include <direct.h>
+#include <io.h>
+#include <process.h>
+#define MKDIR1(p) _mkdir(p)
+#define CHMOD1(p, m) _chmod((p), (m))
+#define UNLINK1(p) _unlink(p)
+#define RMDIR1(p) _rmdir(p)
+#define GETPID1() _getpid()
+#else
 #include <unistd.h>
 #include <sys/stat.h>
+#define MKDIR1(p) mkdir((p), 0755)
+#define CHMOD1(p, m) chmod((p), (m))
+#define UNLINK1(p) unlink(p)
+#define RMDIR1(p) rmdir(p)
+#define GETPID1() getpid()
+#endif
 
 int main(void) {
     static const char *modes[24] = {
@@ -15,22 +31,24 @@ int main(void) {
         "a+", "a+b", "a+x", "a+bx"
     };
     const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp) tmp = getenv("TEMP");
+    if (!tmp || !*tmp) tmp = getenv("TMP");
     if (!tmp || !*tmp) tmp = "/" "tmp";
     char base[256], ro[300], no[300], dr[300];
-    snprintf(base, sizeof base, "%s/cx-fopen-oracle-%d", tmp, (int)getpid());
-    mkdir(base, 0755);
+    snprintf(base, sizeof base, "%s/cx-fopen-oracle-%d", tmp, (int)GETPID1());
+    MKDIR1(base);
     snprintf(ro, sizeof ro, "%s/ro", base);
     snprintf(no, sizeof no, "%s/no", base);
     snprintf(dr, sizeof dr, "%s/dir", base);
-    mkdir(dr, 0755);
+    MKDIR1(dr);
     FILE *init = fopen(ro, "wb");
     if (!init) return 2;
     fputs("x", init);
     fclose(init);
-    chmod(ro, 0444);
+    CHMOD1(ro, 0444);
     for (int i = 0; i < 24; i++) {
         const char *m = modes[i];
-        unlink(no);
+        UNLINK1(no);
         errno = 0;
         FILE *f1 = fopen(ro, m);
         int e1 = f1 ? 0 : errno;
@@ -39,7 +57,7 @@ int main(void) {
         FILE *f2 = fopen(no, m);
         int e2 = f2 ? 0 : errno;
         if (f2) fclose(f2);
-        unlink(no);
+        UNLINK1(no);
         errno = 0;
         FILE *f3 = fopen(dr, m);
         int e3 = f3 ? 0 : errno;
@@ -47,9 +65,9 @@ int main(void) {
         printf("%s ro=%d(%d) no=%d(%d) dir=%d(%d)\n",
                m, f1 != 0, e1, f2 != 0, e2, f3 != 0, e3);
     }
-    chmod(ro, 0644);
-    unlink(ro);
-    rmdir(dr);
-    rmdir(base);
+    CHMOD1(ro, 0644);
+    UNLINK1(ro);
+    RMDIR1(dr);
+    RMDIR1(base);
     return 0;
 }
