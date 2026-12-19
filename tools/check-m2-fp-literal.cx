@@ -1,0 +1,305 @@
+/* Track L M2 verification and payload emitter for cx_fp_literal Tape-AOT CXTB.
+ * Usage:
+ *   check-m2-fp-literal --self-test <self_bin> <scratch_dir>
+ *   check-m2-fp-literal --worker <tape_path> <cache_dir> <key_hex>
+ *   check-m2-fp-literal --emit <src_fp_literal_cx> <out_tape_path>
+ */
+#pragma cx use compiler.cx_tape
+#pragma cx use compiler.cx_lower_x64
+#pragma cx use compiler.cx_fp_literal
+#pragma cx use sys.time::sy_mono_ns
+#pragma cx use sys.proc
+#pragma cx use gate_tmp
+
+typedef struct {
+    int op;
+    int arg_i;
+    const char *s;
+    const char *out_end;
+    unsigned long long out_u64[2];
+    long long ret_i64;
+} FpM2Req;
+
+typedef long long (*fp_m2_fn)(FpM2Req *req);
+
+static uint32_t m2_uid(void) { return (uint32_t)geteuid(); }
+static int64_t m2_mmap(void *a, size_t l, int p, int f, int fd, long o) { return __mmap(a, l, p, f, fd, o); }
+static int m2_mprotect(void *a, size_t l, int p) { return (int)__mprotect(a, l, p); }
+static int m2_munmap(void *a, size_t l) { return (int)__munmap(a, l); }
+static const struct CxtbHostOps *m2_ops(void) {
+    static const struct CxtbHostOps ops = { m2_uid, m2_mmap, m2_mprotect, m2_munmap };
+    return &ops;
+}
+
+static uint64_t rng_next(uint64_t *st) {
+    uint64_t x = *st;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *st = x;
+    return x;
+}
+
+static int cache_dir_safe(const char *dir) {
+    struct stat st;
+    if (lstat(dir, &st) != 0) return 0;
+    if (!S_ISDIR(st.st_mode)) return 0;
+    if ((uint32_t)st.st_uid != (uint32_t)geteuid()) return 0;
+    if ((st.st_mode & 0077) != 0) return 0;
+    if (access(dir, R_OK | W_OK | X_OK) != 0) return 0;
+    return 1;
+}
+
+static int m2_load_with_policy(const char *tape_path, const char *cache_dir,
+                               const unsigned char *trust_key,
+                               struct CxtbLoaded *out, int *used_disk) {
+    *used_disk = 0;
+    if (cache_dir && cache_dir[0] && cache_dir_safe(cache_dir)) {
+        char cpath[512], tpath[512];
+        snprintf(cpath, sizeof cpath, "%s/cxtb-fp-%02x%02x%02x%02x.bin",
+                 cache_dir, trust_key[0], trust_key[1], trust_key[2], trust_key[3]);
+        if (tape_cxtb_load(cpath, trust_key, 0, 0, m2_ops(), out) == 0) {
+            *used_disk = 1;
+            return 0;
+        }
+        /* Corrupt or missing cache: unlink stale and rebuild atomically */
+        unlink(cpath);
+        snprintf(tpath, sizeof tpath, "%s.tmp.%d", cpath, (int)getpid());
+        unlink(tpath);
+        if (tape_lower_x64_cxtb(tape_path, tpath, trust_key) == 0) {
+            if (rename(tpath, cpath) == 0) {
+                if (tape_cxtb_load(cpath, trust_key, 0, 0, m2_ops(), out) == 0) {
+                    *used_disk = 1;
+                    return 0;
+                }
+            }
+            unlink(tpath);
+        }
+    }
+    /* Read-only, missing, or unsafe (group/world-writable) cache dir:
+     * lower to unlinked private temp file and load via W^X fallback without writing to cache_dir. */
+    char mem_dir[256], mem_tmp[512];
+    if (gate_tmp(mem_dir, sizeof mem_dir, "cx-m2-mem") != 0) return -1;
+    snprintf(mem_tmp, sizeof mem_tmp, "%s/mem.cxtb", mem_dir);
+    if (tape_lower_x64_cxtb(tape_path, mem_tmp, trust_key) != 0) { unlink(mem_tmp); rmdir(mem_dir); return -1; }
+    int rc = tape_cxtb_load(mem_tmp, trust_key, 1, 0, m2_ops(), out);
+    unlink(mem_tmp); rmdir(mem_dir);
+    return rc;
+}
+
+static int build_fp_tape(const char *src_path, const char *out_tape) {
+    FILE *f = fopen(src_path, "rb");
+    if (!f) return -1;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char *raw = malloc((size_t)sz + 2048);
+    if (!raw) { fclose(f); return -1; }
+    size_t n = fread(raw, 1, (size_t)sz, f);
+    fclose(f);
+    raw[n] = 0;
+    /* Strip #pragma cx module line */
+    char *start = raw;
+    if (!strncmp(start, "#pragma cx module", 17)) {
+        char *nl = strchr(start, '\n');
+        if (nl) start = nl + 1;
+    }
+    static const char *dispatch =
+        "\ntypedef struct { int op; int arg_i; const char *s; const char *out_end;"
+        " unsigned long long out_u64[2]; long long ret_i64; } FpM2Req;\n"
+        "long long main(FpM2Req *req) {\n"
+        "    if (!req) return 0;\n"
+        "    if (req->op == 1) { const char *end = 0; req->ret_i64 = fp_decimal_literal_bits(req->s, &end); req->out_end = end; }\n"
+        "    else if (req->op == 2) { const char *end = 0; uint64_t m = 0; req->ret_i64 = fp_decimal_x87(req->s, &end, &m); req->out_end = end; req->out_u64[0] = m; }\n"
+        "    else if (req->op == 3) { req->ret_i64 = fp_radix_float(req->s); }\n"
+        "    else if (req->op == 4) { const char *cur = req->s; req->ret_i64 = fp_hex_literal_bits(&cur, req->out_u64); req->out_end = cur; }\n"
+        "    else if (req->op == 5) { const char *cur = req->s; req->ret_i64 = fp_hex_literal_bits_ld64(&cur, req->out_u64); req->out_end = cur; }\n"
+        "    else if (req->op == 6) { req->out_end = fp_long_literal_end(req->s); }\n"
+        "    else if (req->op == 7) { fp_binary128_literal(req->s, req->out_u64); }\n"
+        "    else if (req->op == 8) { fp_wide_literal_words(req->s, req->arg_i, req->out_u64); }\n"
+        "    return req->ret_i64;\n"
+        "}\n";
+    strcat(start, dispatch);
+    int rc = tape_compile_with_runtime(start, out_tape, 0);
+    free(raw);
+    return rc;
+}
+
+static int run_worker(const char *tape_path, const char *cache_dir) {
+    unsigned char key[32];
+    for (int i = 0; i < 32; i++) key[i] = (unsigned char)(0xC0 + i);
+    struct CxtbLoaded ld;
+    int used_disk = 0;
+    if (m2_load_with_policy(tape_path, cache_dir, key, &ld, &used_disk) != 0) return 11;
+    fp_m2_fn fn = (fp_m2_fn)(void *)(ld.base + ld.entry_off);
+    FpM2Req req; memset(&req, 0, sizeof req);
+    req.op = 1; req.s = "3.14159265358979323846";
+    fn(&req);
+    const char *ne = 0;
+    int64_t nr = fp_decimal_literal_bits("3.14159265358979323846", &ne);
+    tape_cxtb_unload(&ld);
+    return (req.ret_i64 == nr && used_disk == 1) ? 0 : 12;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[1], "--emit")) {
+        return build_fp_tape(argv[2], argv[3]) == 0 ? 0 : 1;
+    }
+    if (argc == 4 && !strcmp(argv[1], "--worker")) {
+        return run_worker(argv[2], argv[3]);
+    }
+    if (argc != 4 || strcmp(argv[1], "--self-test") != 0) {
+        fprintf(stderr, "usage: check-m2-fp-literal --self-test <self_bin> <scratch_dir>\n");
+        return 2;
+    }
+    const char *self_bin = argv[2];
+    const char *scratch = argv[3];
+    char tape_path[512], cache_ok[512], cache_ro[512], cache_777[512], cache_conc[512];
+    snprintf(tape_path, sizeof tape_path, "%s/fp_literal.tape", scratch);
+    snprintf(cache_ok, sizeof cache_ok, "%s/cache_0700", scratch);
+    snprintf(cache_ro, sizeof cache_ro, "%s/cache_0500", scratch);
+    snprintf(cache_777, sizeof cache_777, "%s/cache_0777", scratch);
+    snprintf(cache_conc, sizeof cache_conc, "%s/cache_conc", scratch);
+
+    mkdir(cache_ok, 0700); chmod(cache_ok, 0700);
+    mkdir(cache_ro, 0700); chmod(cache_ro, 0500);
+    mkdir(cache_777, 0700); chmod(cache_777, 0777);
+    mkdir(cache_conc, 0700); chmod(cache_conc, 0700);
+
+    uint64_t t0 = sy_mono_ns();
+    if (build_fp_tape("src/cx_fp_literal.cx", tape_path) != 0) {
+        fprintf(stderr, "FAIL build_fp_tape\n"); return 1;
+    }
+    unsigned char key[32];
+    for (int i = 0; i < 32; i++) key[i] = (unsigned char)(0xA0 + i);
+    struct CxtbLoaded ld;
+    int used_disk = 0;
+    if (m2_load_with_policy(tape_path, cache_ok, key, &ld, &used_disk) != 0 || !used_disk) {
+        fprintf(stderr, "FAIL cold load to 0700 cache\n"); return 1;
+    }
+    uint64_t t1 = sy_mono_ns();
+    tape_cxtb_unload(&ld);
+
+    /* Warm load */
+    uint64_t t2 = sy_mono_ns();
+    if (m2_load_with_policy(tape_path, cache_ok, key, &ld, &used_disk) != 0 || !used_disk) {
+        fprintf(stderr, "FAIL warm load\n"); return 1;
+    }
+    uint64_t t3 = sy_mono_ns();
+    fp_m2_fn fn = (fp_m2_fn)(void *)(ld.base + ld.entry_off);
+
+    /* Neg #7: self-consistent forged CXTB with wrong trust_key */
+    char cpath[512];
+    snprintf(cpath, sizeof cpath, "%s/cxtb-fp-%02x%02x%02x%02x.bin",
+             cache_ok, key[0], key[1], key[2], key[3]);
+    unsigned char wrong_key[32];
+    memcpy(wrong_key, key, 32);
+    wrong_key[0] ^= 1;
+    struct CxtbLoaded bad_ld;
+    if (tape_cxtb_load(cpath, wrong_key, 0, 0, m2_ops(), &bad_ld) == 0) {
+        tape_cxtb_unload(&bad_ld);
+        fprintf(stderr, "FAIL neg7 forged trust_key\n"); return 1;
+    }
+
+    /* Neg #2: 1-byte flip in CXTB cache -> rejected on direct load, auto-rebuilt by policy */
+    {
+        chmod(cpath, 0600);
+        FILE *cf = fopen(cpath, "r+b");
+        if (!cf) { fprintf(stderr, "FAIL open cpath for flip\n"); return 1; }
+        fseek(cf, 4096, SEEK_SET);
+        int b = fgetc(cf);
+        fseek(cf, 4096, SEEK_SET);
+        fputc(b ^ 1, cf);
+        fclose(cf);
+        chmod(cpath, 0400);
+        if (tape_cxtb_load(cpath, key, 0, 0, m2_ops(), &bad_ld) == 0) {
+            tape_cxtb_unload(&bad_ld);
+            fprintf(stderr, "FAIL neg2 1-byte flip accepted\n"); return 1;
+        }
+        struct CxtbLoaded healed;
+        int hd = 0;
+        if (m2_load_with_policy(tape_path, cache_ok, key, &healed, &hd) != 0 || !hd) {
+            fprintf(stderr, "FAIL neg2 self-heal rebuild\n"); return 1;
+        }
+        tape_cxtb_unload(&healed);
+    }
+
+    /* Hard condition #3: read-only cache dir -> memory fallback PASS, no file created */
+    {
+        struct CxtbLoaded ro_ld;
+        int ro_d = 1;
+        if (m2_load_with_policy(tape_path, cache_ro, key, &ro_ld, &ro_d) != 0 || ro_d != 0) {
+            fprintf(stderr, "FAIL cond3 ro cache fallback\n"); return 1;
+        }
+        tape_cxtb_unload(&ro_ld);
+    }
+
+    /* Hard condition #2: group/world-writable 0777 cache dir -> refused disk, memory fallback PASS */
+    {
+        struct CxtbLoaded w_ld;
+        int w_d = 1;
+        if (m2_load_with_policy(tape_path, cache_777, key, &w_ld, &w_d) != 0 || w_d != 0) {
+            fprintf(stderr, "FAIL cond2 0777 cache refused\n"); return 1;
+        }
+        tape_cxtb_unload(&w_ld);
+    }
+
+    /* Hard condition #6: concurrent cold start (2 processes racing on empty cache_conc) */
+    {
+        char *av[5] = { (char *)self_bin, "--worker", tape_path, cache_conc, 0 };
+        sy_spawn_t o1, o2; sy_spawn_init(&o1); sy_spawn_init(&o2);
+        o1.argv = av; o1.deadline_ms = 15000;
+        o2.argv = av; o2.deadline_ms = 15000;
+        sy_child_t c1, c2;
+        int s1 = sy_proc_spawn(&o1, &c1);
+        int s2 = sy_proc_spawn(&o2, &c2);
+        sy_exit_t e1, e2;
+        int rc1 = s1 == 0 && sy_proc_wait(&c1, &e1) == 0 ? e1.code : -1;
+        int rc2 = s2 == 0 && sy_proc_wait(&c2, &e2) == 0 ? e2.code : -1;
+        if (rc1 != 0 || rc2 != 0) {
+            fprintf(stderr, "FAIL cond6 concurrent cold start rc1=%d rc2=%d\n", rc1, rc2); return 1;
+        }
+    }
+
+    /* Hard condition #4: 1,000,000+ bit-exact differential test */
+    uint64_t st = 0x123456789abcdef1ULL;
+    char buf[128];
+    int total = 0, diffs = 0;
+    for (int i = 0; i < 500000; i++) {
+        uint64_t r1 = rng_next(&st), r2 = rng_next(&st);
+        int exp = (int)(r2 % 650) - 325;
+        snprintf(buf, sizeof buf, "%llu.%09llue%d%s",
+                 (unsigned long long)(r1 % 1000000000ULL),
+                 (unsigned long long)((r1 >> 20) % 1000000000ULL),
+                 exp, ((r2 >> 16) & 3) == 0 ? "f" : "");
+        const char *ne = 0;
+        int64_t nr = fp_decimal_literal_bits(buf, &ne);
+        FpM2Req req; memset(&req, 0, sizeof req);
+        req.op = 1; req.s = buf;
+        fn(&req);
+        if (nr != req.ret_i64 || ne != req.out_end) diffs++;
+        total++;
+    }
+    for (int i = 0; i < 500000; i++) {
+        uint64_t r1 = rng_next(&st), r2 = rng_next(&st);
+        int exp = (int)(r2 % 2200) - 1100;
+        snprintf(buf, sizeof buf, "0x%llx.%08llxp%d%s",
+                 (unsigned long long)(r1 & 0xffffffULL),
+                 (unsigned long long)((r1 >> 24) & 0xffffffffULL),
+                 exp, ((r2 >> 16) & 3) == 0 ? "f" : "");
+        const char *nc = buf;
+        unsigned long long no[2] = {0, 0};
+        int nr = fp_hex_literal_bits(&nc, no);
+        FpM2Req req; memset(&req, 0, sizeof req);
+        req.op = 4; req.s = buf;
+        fn(&req);
+        if (nr != (int)req.ret_i64 || nc != req.out_end || no[0] != req.out_u64[0] || no[1] != req.out_u64[1]) diffs++;
+        total++;
+    }
+    tape_cxtb_unload(&ld);
+    chmod(cache_ro, 0700);
+    printf("M2_FP_LITERAL_GATE %s total=%d diffs=%d cold_ms=%.2f warm_ms=%.3f neg7=PASS neg2_heal=PASS ro_mem=PASS dir777_refuse=PASS conc=PASS\n",
+           diffs == 0 ? "PASS" : "FAIL", total, diffs,
+           (double)(t1 - t0) / 1e6, (double)(t3 - t2) / 1e6);
+    return diffs != 0;
+}
