@@ -233,6 +233,18 @@ and each must be killed by the strict matrix, with receipts recorded as for f71c
 - leave the variadic FP mirror unset;
 - return a stale `rax` for the hidden return buffer.
 
+Landed so far:
+- O-1 `host-bidirectional` also covers a variadic host function through a pointer (`va`), the host CRT
+  `qsort` with a CX comparator (`qs`) and a CX pointer handed to the host and back (`id`); the expected
+  line is `out=1 in=1 va=1 qs=1 id=1`.
+- `tools/check-win64-fnptr-bytes.cx` cross-builds a fixture for both backends and requires the home space,
+  the first-slot mapping, the variadic mirror, the hidden record pointer both ways, and the `rsi`/`xmm6`
+  saves. `tools/check-mutation.cx` holds seven mutants it kills: drop-home, swap-rcx-rdi,
+  thunk-drop-xmm6-save, thunk-drop-rsi-save, drop-vararg-mirror, thunk-stale-sret-rax and
+  sret-buffer-dropped.
+- Native-only cases (home slots written by an assembly callee, nonvolatile registers seeded by an assembly
+  wrapper, SEH through a callback) need the Windows reference toolchain and remain open.
+
 Conversion criteria, all in the same commit:
 1. Windows Behavioural runs O-1 strictly: drop `--observe` from `tools/ci-behav-win.cx`, and
    delete the `--observe` mode and the `HOST_WIN64_AV`/`HOST_WIN64_TAPE` classification from
