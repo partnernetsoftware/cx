@@ -40,6 +40,14 @@ unsigned char *embed_elf_extend(const unsigned char *img, size_t len, size_t *ou
 #endif
 #endif
 
+#if !defined(CX_SEED_SKIP_cx_pe64_rets_gen)
+/* CXIF v0 module cx_pe64_rets_gen src-sha256 1d5e6df2c1d9801d -- generated, do not edit */
+#ifndef CXIF_cx_pe64_rets_gen_1d5e6df2c1d9801d
+#define CXIF_cx_pe64_rets_gen_1d5e6df2c1d9801d
+int pe64_import_ret_gen(const char *dll_name);
+#endif
+#endif
+
 #if !defined(CX_SEED_SKIP_cx_commands)
 /* CXIF v0 module cx_commands src-sha256 59a87108d5daf828 -- generated, do not edit */
 #ifndef CXIF_cx_commands_59a87108d5daf828
