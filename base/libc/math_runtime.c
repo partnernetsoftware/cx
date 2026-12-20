@@ -176,6 +176,36 @@ static double cxm_hyperbolic(double x, int mode) {
 static double cxm_sinh(double x) { return cxm_hyperbolic(x, 0); }
 static double cxm_cosh(double x) { return cxm_hyperbolic(x, 1); }
 static double cxm_tanh(double x) { return cxm_hyperbolic(x, 2); }
+/* Dekker residual of a * b = ab for normal operands (exact product check) */
+static double cxm_product_tail(double a, double b, double ab) {
+    double split = 134217729.0;
+    double ta = split * a, tb = split * b;
+    double ah = ta - (ta - a), bh = tb - (tb - b);
+    double al = a - ah, bl = b - bh;
+    return ((ah * bh - ab) + ah * bl + al * bh) + al * bl;
+}
+/* a^y for an integer |y| <= 64 by repeated squaring when every product is exact: x^|y| is then exact and
+   the result, or its one reciprocal, correctly rounded (pow of exact powers, 2:cc). */
+static int cxm_pow_exact(double a, double y, double *out) {
+    if (!(y >= -64.0 && y <= 64.0) || y != (double)(int)y) return 0;
+    int n = (int)(y < 0.0 ? -y : y);
+    double p = 1.0, b = a;
+    while (n) {
+        if (n & 1) {
+            double q = p * b;
+            if (q < 1e-290 || cxm_product_tail(p, b, q) != 0.0) return 0;
+            p = q;
+        }
+        n >>= 1;
+        if (n) {
+            double s = b * b;
+            if (s < 1e-290 || cxm_product_tail(b, b, s) != 0.0) return 0;
+            b = s;
+        }
+    }
+    *out = y < 0.0 ? 1.0 / p : p;
+    return 1;
+}
 static double cxm_pow(double x, double y) {
     double a = cxm_fabs(x), b = cxm_fabs(y);
     if (y == 0.0 || x == 1.0) return 1.0;
@@ -199,6 +229,8 @@ static double cxm_pow(double x, double y) {
         return r;
     }
     if (neg && !integral) return cxm_nan();
+    double exact;
+    if (cxm_pow_exact(a, y, &exact)) return neg && odd ? -exact : exact;
     long double z = cxm_log80(a) * (long double)y;
     double hi = (double)z;
     double r;
