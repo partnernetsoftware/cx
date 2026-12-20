@@ -1821,7 +1821,7 @@ int cxm_directive(int u, int mode, int i, int line, int *cond, int seen, int *en
                     if (!(cxm_eqn(s + wb, we - wb, "include") || cxm_eqn(s + wb, we - wb, "libc"))) {
                         cxm_start(u, line); cxm_m("unisa dock takes nothing or include|libc"); return cxm_fail();
                     }
-                    cxm_warn_line(u, line, "CXM-pragma-dock-deprecated: #pragma cx dock qualifier is deprecated (will be rejected in v0.5.139); use bare #pragma cx dock");
+                    cxm_start(u, line); cxm_m("CXM-pragma-dock-removed: #pragma cx dock qualifier has been removed; use bare #pragma cx dock"); return cxm_fail();
                 }
             } else { cxm_start(u, line); cxm_m("unknown unisa pragma "); cxm_mn(s + a, b - a); return cxm_fail(); }
         }
