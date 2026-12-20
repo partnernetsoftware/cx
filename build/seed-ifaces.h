@@ -298,9 +298,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 8278865234c3424e -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_8278865234c3424e
-#define CXIF_cx_tape_front_8278865234c3424e
+/* CXIF v0 module cx_tape_front src-sha256 c4a93e1f1694cbe0 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_c4a93e1f1694cbe0
+#define CXIF_cx_tape_front_c4a93e1f1694cbe0
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi, weak; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
@@ -323,8 +323,8 @@ struct FeString { char *bytes; int len; };
 struct FeStore { int gid, off, type, field, string, reloc, unit; int64_t value; const char *src, *end; };
 struct FeBlockSymbol { char name[FE_NAME_CAP]; int used, unit; };
 struct FeTypedef { char name[FE_NAME_CAP]; int type, order, cb; };
-struct FeEnumerator { char name[FE_NAME_CAP]; int64_t val; int order; };
-struct FeEnumTag { char name[FE_NAME_CAP]; };
+struct FeEnumerator { char name[FE_NAME_CAP]; int64_t val; int order, type; };
+struct FeEnumTag { char name[FE_NAME_CAP]; int type; };
 struct FeSymbols { struct FeLocal *locals; int nlocs, local_cap; struct FeGlobal *globals; int nglobs, global_cap; struct FeBlockSymbol *block_symbols; int nblock_symbols, block_symbol_cap; FeStruct **structs; int nstructs, struct_cap, struct_slots; struct FeEnumerator *enums; int nenums, enum_cap, enum_ht_n; int *enum_ht; unsigned enum_ht_cap; struct FeEnumTag *enum_tags; int nenum_tags, enum_tag_cap; struct FeTypedef *typedefs; int ntds, td_cap, binding_order, td_ht_n; int *td_ht; unsigned td_ht_cap; struct FeFunction *functions; int nfuncs, fn_cap, ndefinitions, fn_ht_n, fn_base, fn_limit, fn_user_n; int *fn_ht; unsigned fn_ht_cap; };
 struct TapeRuntime { const char *(*decimal)(void); const char *(*reduce)(void); const char *(*trig)(void); const char *(*math)(void); const char *(*perror_source)(void); const char *(*time_fmt)(void); const char *(*time_helpers)(void); const char *(*qsort_source)(void); int arm64; const char *(*wide_math)(void); const char *(*wide_format)(void); int (*abi_const)(const char *, int, int64_t *); const char *(*directory)(void); const char *(*hash_source)(void); const char *(*runv_source)(void); const char *(*string_extra)(void); const char *(*bit_overflow)(void); const char *(*linux_time)(void); const char *(*linux_clock)(void); const char *(*linux_system)(void); const char *(*net_str)(void); const char *(*net_ntop)(void); const char *(*net_parse6)(void); const char *(*net_res)(void); const char *(*net_gai)(void); const char *(*sleep_source)(const char *); int darwin; int heap_check; int win; int (*static_cross_unit)(const char *, int, int); };
 typedef struct { char name[FE_NAME_CAP]; int vm; } FeJump;
