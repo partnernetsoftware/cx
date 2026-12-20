@@ -2,8 +2,12 @@
 
 - **Version**: `v0.5.143`
 - **Pinned `cx-pkgs` commit**: `54d9f8638295b6124aab4de12ebd332e71e60876`
-- Release assets: `cx.com`, `SHA256SUMS.txt`, `cx.com.prov.tsv`.
-- Release tag, Windows Authenticode signature and final checksums: pending qualification.
+- Release tag: Pending
+- Release assets (six targets): Pending
+- Windows Authenticode signing: Pending
+- Final SHA-256 checksums: Pending
+
+The release uses the same filenames as v0.5.142: `cx.com`, `SHA256SUMS.txt` and `cx.com.prov.tsv`.
 
 ## Behaviour Changes
 
