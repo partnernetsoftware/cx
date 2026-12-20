@@ -61,4 +61,4 @@ Historical releases through `v0.5.144` are archived in `release/notes-v*.md` and
 | Version | Scope | Exit gate |
 |---|---|---|
 | v0.5.145 | Released: enum and PE fixes, Tape traps and non-local jumps | Signed public assets verified |
-| v0.5.146 | Active: Windows W2a stack work and Linux arm64 host interoperation | Keep the base seal deferred to v0.5.147 |
+| v0.5.146 | Active: Windows W2a stack work and Linux arm64 host interoperation | Keep the base seal deferred to v0.5.149 |
