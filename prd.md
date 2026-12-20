@@ -4,11 +4,11 @@
 
 | Field | Value |
 |---|---|
-| Active | `v0.5.143` |
-| Latest released | `v0.5.141` |
+| Active | `v0.5.144` |
+| Latest released | `v0.5.142` |
 | Logic arm (`cx.com`) | Active default (`~/.local/share/cx-lgc/<tag>/cx.com`) |
 | NN arm (`cx-nn.com`) | Paused (no active release target) |
-| Spec version | Current (`v0.5.143`; history lives in `release/` and `git log`) |
+| Spec version | Current (`v0.5.144`; history lives in `release/` and `git log`) |
 
 Single source for what cx is, where things are, what is done and what is next. Rules for agents
 are in `AGENTS.md`. Product vision and positioning: `docs/BLUEPRINT.md` (this file wins on
@@ -60,5 +60,5 @@ Historical releases through `v0.5.141` are archived in `release/notes-v*.md` and
 
 | Version | Scope | Exit gate |
 |---|---|---|
-| v0.5.142 | Frozen: Track L M2 on Linux and macOS x86_64 | Release verification and signing |
-| v0.5.143 | Active (`F3`, `F4`): start the libc move into `base/` and review M3 readiness, including Linux dynamic libc S3 | Decide the base seal at freeze; require the completed move and 8/8 capabilities on six targets before sealing |
+| v0.5.143 | Frozen: Win64 Tape SEH, Linux SysV host calls, Darwin imports and the first pure C libc batches | Release verification and signing |
+| v0.5.144 | Active: finish Track L M2 on Windows x86_64 and Linux and macOS arm64; complete the libc move into `base/` | Require the completed move and 8/8 capabilities on six targets before sealing the base; assess M3 separately |
