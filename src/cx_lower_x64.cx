@@ -1214,6 +1214,273 @@ static int x64_ms_stubs(struct TapeImage *e) {
     return 0;
 }
 
+/* lnx/x86_64 host libraries (plans/linux-strict-host-interop.md): SysV x86-64 boundaries of a Tape program
+ * that loads host libraries.  Shapes come from the front end (fe_sv_shape): a result letter, '.', and one
+ * letter per argument: i INTEGER, d double, f float, S<size><class per eightbyte> a record of up to 16
+ * bytes, M<size> a record in memory; the result is v (integer or none), d, f or a record letter.  Tape
+ * passes argument 0 in rax, 1 in rcx and i >= 2 at [r9 + 8i]; floating values as their bits (a float as
+ * binary32), a record as its address; a record result goes to the buffer in Tape r4 (rsi). */
+struct X64SvItem { char kind, cls[2]; int size; };
+
+static int x64_sv_hex(const char *s, int n) {
+    int v = 0;
+    for (int i = 0; i < n; i++) {
+        int c = s[i];
+        if (c >= '0' && c <= '9') v = v * 16 + c - '0';
+        else if ((c | 32) >= 'a' && (c | 32) <= 'f') v = v * 16 + (c | 32) - 'a' + 10;
+        else return -1;
+    }
+    return v;
+}
+
+/* parse the shape at S up to its end or the '.' before an entry's label; argument count or -1 */
+static int x64_sv_parse(const char *s, struct X64SvItem *ret, struct X64SvItem *arg, const char **end) {
+    int n = -1;
+    while (*s) {
+        struct X64SvItem v = {0, {0, 0}, 8};
+        char c = *s++;
+        if (c == '.') {
+            if (n >= 0) { s--; break; }
+            n = 0;
+            continue;
+        }
+        if (c == 'S') {
+            v.kind = 'S';
+            v.size = x64_sv_hex(s, 2);
+            s += 2;
+            if (v.size <= 0 || v.size > 16) return -1;
+            v.cls[0] = *s++;
+            if (v.size > 8) v.cls[1] = *s++;
+            if ((v.cls[0] != 's' && v.cls[0] != 'i') || (v.size > 8 && v.cls[1] != 's' && v.cls[1] != 'i')) return -1;
+        } else if (c == 'M') {
+            v.kind = 'M';
+            v.size = x64_sv_hex(s, 3);
+            s += 3;
+            if (v.size <= 0) return -1;
+        } else if (c == 'i' || c == 'd' || c == 'f' || (c == 'v' && n < 0)) v.kind = c;
+        else return -1;
+        if (n < 0) *ret = v;
+        else if (n < 31) arg[n++] = v;
+        else return -1;
+    }
+    if (end) *end = s;
+    return n;
+}
+
+static const int x64_sv_gpr[6] = {7, 6, 2, 1, 8, 9};
+
+/* load eightbyte E of a SIZE-byte record at [BASE] into REG (CLS 's' an xmm register) */
+static void x64_sv_load8(struct TapeImage *e, int cls, int reg, int base, int k, int size) {
+    int four = size - 8 * k == 4;
+    if (cls == 's') x64_ms_mem(e, four ? 0x66 : 0xf3, 0, 0x0f, four ? 0x6e : 0x7e, reg, base, 8 * k);
+    else x64_ms_mem(e, 0, !four, 0x8b, -1, reg, base, 8 * k);
+}
+
+static void x64_sv_store8(struct TapeImage *e, int cls, int reg, int base, int k) {
+    if (cls == 's') x64_ms_mem(e, 0x66, 0, 0x0f, 0xd6, reg, base, 8 * k);   /* movq [..], xmm */
+    else x64_ms_mem(e, 0, 1, 0x89, -1, reg, base, 8 * k);
+}
+
+/* registers an argument list of N items needs; sets ONSTACK and returns the stack words */
+static int x64_sv_classify(const struct X64SvItem *arg, int n, int ni, int *onstack) {
+    int nf = 0, words = 0;
+    for (int p = 0; p < n; p++) {
+        int need_i = 0, need_f = 0, w = (arg[p].size + 7) / 8;
+        if (arg[p].kind == 'i') need_i = 1;
+        else if (arg[p].kind == 'd' || arg[p].kind == 'f') need_f = 1;
+        else if (arg[p].kind == 'S') for (int k = 0; k < w; k++) { if (arg[p].cls[k] == 's') need_f++; else need_i++; }
+        onstack[p] = arg[p].kind == 'M' || ni + need_i > 6 || nf + need_f > 8;
+        if (onstack[p]) words += arg[p].kind == 'M' || arg[p].kind == 'S' ? w : 1;
+        else { ni += need_i; nf += need_f; }
+    }
+    return words;
+}
+
+/* __cxsvs.<shape>: call the SysV function in Tape r5 (rdi) with this call's Tape arguments.  Frame:
+ * [rbp-8] the record result buffer (Tape r4), [rbp-16] Tape r0, [rbp-24] Tape r1, [rbp-32] the target,
+ * [rbp-40] the Tape argument base (r9). */
+static int x64_sv_call_stub(struct TapeImage *e, const char *shape) {
+    struct X64SvItem ret, arg[31];
+    int onstack[31];
+    int n = x64_sv_parse(shape, &ret, arg, 0);
+    if (n < 0 || !x64_code_room(e, 160 + 48 * n)) return -1;
+    e1(e, 0x55);                                                   /* push rbp */
+    e1(e, 0x41); e1(e, 0x51);                                      /* push r9 (Tape r7) */
+    x64_mov_rr(e, 5, 4);                                           /* mov rbp, rsp */
+    e1(e, 0x48); e1(e, 0x83); e1(e, 0xec); e1(e, 0x30);           /* sub rsp, 48 */
+    x64_ms_mem(e, 0, 1, 0x89, -1, 6, 5, -8);
+    x64_ms_mem(e, 0, 1, 0x89, -1, 0, 5, -16);
+    x64_ms_mem(e, 0, 1, 0x89, -1, 1, 5, -24);
+    x64_ms_mem(e, 0, 1, 0x89, -1, 7, 5, -32);
+    x64_ms_mem(e, 0, 1, 0x89, -1, 9, 5, -40);
+    e4(e, 0xf0e48348u);                                            /* and rsp, -16 */
+    int words = x64_sv_classify(arg, n, ret.kind == 'M', onstack);
+    if (words) { e1(e, 0x48); e1(e, 0x81); e1(e, 0xec); e4(e, (uint32_t)((8 * words + 15) & ~15)); }
+    /* Tape argument A: [rbp-16-8A] for A < 2, else [r10 + 8A] with r10 the Tape argument base */
+    x64_ms_mem(e, 0, 1, 0x8b, -1, 10, 5, -40);                    /* mov r10, Tape r9 */
+#define SV_SRC(a) ((a) < 2 ? 5 : 10), ((a) < 2 ? -16 - 8 * (a) : 8 * (a))
+    for (int p = 0, k = 0; p < n; p++) {
+        if (!onstack[p]) continue;
+        if (arg[p].kind == 'S' || arg[p].kind == 'M') {
+            x64_ms_mem(e, 0, 1, 0x8b, -1, 11, SV_SRC(p));           /* mov r11, record address */
+            for (int w = 0; w < (arg[p].size + 7) / 8; w++, k++) {
+                x64_ms_mem(e, 0, 1, 0x8b, -1, 0, 11, 8 * w);
+                x64_ms_mem(e, 0, 1, 0x89, -1, 0, 4, 8 * k);
+            }
+            continue;
+        }
+        x64_ms_mem(e, 0, 1, 0x8b, -1, 0, SV_SRC(p));
+        if (arg[p].kind == 'f') { e1(e, 0x89); e1(e, 0xc0); }      /* mov eax, eax: binary32 bits only */
+        x64_ms_mem(e, 0, 1, 0x89, -1, 0, 4, 8 * k++);
+    }
+    int ni = 0, nf = 0;
+    if (ret.kind == 'M') x64_ms_mem(e, 0, 1, 0x8b, -1, x64_sv_gpr[ni++], 5, -8); /* hidden pointer */
+    int r9_from = -1;                                               /* r9 last: it may be the base */
+    for (int p = 0; p < n; p++) {
+        if (onstack[p]) continue;
+        if (arg[p].kind == 'i') {
+            int reg = x64_sv_gpr[ni++];
+            if (reg == 9) { r9_from = p; continue; }
+            x64_ms_mem(e, 0, 1, 0x8b, -1, reg, SV_SRC(p));
+        } else if (arg[p].kind == 'd' || arg[p].kind == 'f') {
+            x64_ms_mem(e, 0x66, arg[p].kind == 'd', 0x0f, 0x6e, nf++, SV_SRC(p)); /* movq / movd xmm */
+        } else {
+            x64_ms_mem(e, 0, 1, 0x8b, -1, 11, SV_SRC(p));           /* mov r11, record address */
+            for (int k = 0; k < (arg[p].size + 7) / 8; k++)
+                if (arg[p].cls[k] == 's') x64_sv_load8(e, 's', nf++, 11, k, arg[p].size);
+                else {
+                    int reg = x64_sv_gpr[ni++];
+                    if (reg == 9) { x64_sv_load8(e, 'i', 0, 11, k, arg[p].size); x64_ms_mem(e, 0, 1, 0x89, -1, 0, 5, -48); r9_from = -2; }
+                    else x64_sv_load8(e, 'i', reg, 11, k, arg[p].size);
+                }
+        }
+    }
+    if (r9_from >= 0) x64_ms_mem(e, 0, 1, 0x8b, -1, 9, SV_SRC(r9_from));
+    else if (r9_from == -2) x64_ms_mem(e, 0, 1, 0x8b, -1, 9, 5, -48);
+#undef SV_SRC
+    x64_ms_mem(e, 0, 1, 0x8b, -1, 11, 5, -32);                    /* mov r11, target */
+    e1(e, 0xb8); e4(e, (uint32_t)nf);                              /* mov eax, vector registers */
+    e1(e, 0x41); e1(e, 0xff); e1(e, 0xd3);                        /* call r11 */
+    if (ret.kind == 'd' || ret.kind == 'f') x64_ms_r_from_x(e, ret.kind == 'd' ? 1 : 2, 0, 0); /* rax = xmm0 bits */
+    else if (ret.kind == 'S') {
+        x64_ms_mem(e, 0, 1, 0x8b, -1, 10, 5, -8);                 /* mov r10, buffer */
+        static const int rets[2] = {0, 2};
+        int ri = 0, rf = 0;
+        for (int k = 0; k < (ret.size + 7) / 8; k++)
+            if (ret.cls[k] == 's') x64_sv_store8(e, 's', rf++, 10, k);
+            else x64_sv_store8(e, 'i', rets[ri++], 10, k);
+    }
+    e4(e, 0x00658d48u);                                            /* lea rsp, [rbp+0] */
+    e1(e, 0x41); e1(e, 0x59); e1(e, 0x5d); e1(e, 0xc3);           /* pop r9; pop rbp; ret */
+    return 0;
+}
+
+/* __cxsve.<shape>.<label>: SysV entry of the Tape function LABEL.  Saves the SysV callee-saved registers
+ * the Tape bank may touch (rbx, r12-r15), spills the argument registers, builds the Tape argument block on
+ * the machine stack with Tape r7 (r9) pointing at it (a record in registers is stored to this frame and
+ * passed by address, one in memory at its address on the caller's stack), and returns the result by
+ * class.  Frame below rbp: 5 saves (40), 6 GPR spills (48), 8 XMM spills (64), the hidden result pointer,
+ * the record result buffer (16), then 16 bytes per register record. */
+static int x64_sv_entry_thunk(struct TapeImage *e, const char *shape, const char *body) {
+    struct X64SvItem ret, arg[31];
+    int n = x64_sv_parse(shape, &ret, arg, 0);
+    if (n < 0 || !x64_code_room(e, 256 + 64 * n)) return -1;
+    int copies = 0;
+    for (int p = 0; p < n; p++) copies += arg[p].kind == 'S';
+    const int gsp = -88, xsp = -152, hid = -160, buf = -176;      /* spill areas (rbp-relative) */
+    int32_t local = (int32_t)(((-buf - 40) + 16 * copies + 15) & ~15); /* below the 5 saves */
+    int slots = n > 4 ? n : 4;
+    int32_t block = (int32_t)((8 * slots + 15) & ~15);
+    e1(e, 0x55); x64_mov_rr(e, 5, 4);                              /* push rbp; mov rbp, rsp */
+    e1(e, 0x53); e1(e, 0x41); e1(e, 0x54); e1(e, 0x41); e1(e, 0x55); /* push rbx; push r12; push r13 */
+    e1(e, 0x41); e1(e, 0x56); e1(e, 0x41); e1(e, 0x57);           /* push r14; push r15 */
+    e1(e, 0x48); e1(e, 0x81); e1(e, 0xec); e4(e, (uint32_t)(local + 8)); /* keep rsp 16-byte aligned */
+    for (int i = 0; i < 6; i++) x64_ms_mem(e, 0, 1, 0x89, -1, x64_sv_gpr[i], 5, gsp + 8 * i);
+    for (int i = 0; i < 8; i++) x64_ms_mem(e, 0x66, 0, 0x0f, 0xd6, i, 5, xsp + 8 * i);
+    e1(e, 0x48); e1(e, 0x81); e1(e, 0xec); e4(e, (uint32_t)block); /* the Tape argument block at rsp */
+    int ni = ret.kind == 'M', nf = 0, ov = 0, copy = 0;
+    if (ret.kind == 'M') { x64_ms_mem(e, 0, 1, 0x8b, -1, 0, 5, gsp); x64_ms_mem(e, 0, 1, 0x89, -1, 0, 5, hid); }
+    for (int a = 0; a < n; a++) {
+        const struct X64SvItem *it = &arg[a];
+        int w = (it->size + 7) / 8;
+        if (it->kind == 'S') {
+            int need_i = 0, need_f = 0;
+            for (int k = 0; k < w; k++) { if (it->cls[k] == 's') need_f++; else need_i++; }
+            if (ni + need_i <= 6 && nf + need_f <= 8) {
+                int32_t at = buf - 16 * (copy + 1);
+                copy++;
+                for (int k = 0; k < w; k++) {
+                    int32_t src = it->cls[k] == 's' ? xsp + 8 * nf++ : gsp + 8 * ni++;
+                    x64_ms_mem(e, 0, 1, 0x8b, -1, 0, 5, src);
+                    x64_ms_mem(e, 0, 1, 0x89, -1, 0, 5, at + 8 * k);
+                }
+                x64_ms_mem(e, 0, 1, 0x8d, -1, 0, 5, at);
+            } else { x64_ms_mem(e, 0, 1, 0x8d, -1, 0, 5, 16 + 8 * ov); ov += w; }
+        } else if (it->kind == 'M') {
+            x64_ms_mem(e, 0, 1, 0x8d, -1, 0, 5, 16 + 8 * ov);
+            ov += w;
+        } else {
+            int f = it->kind == 'd' || it->kind == 'f';
+            int32_t src = f ? (nf < 8 ? xsp + 8 * nf++ : 16 + 8 * ov++) : (ni < 6 ? gsp + 8 * ni++ : 16 + 8 * ov++);
+            x64_ms_mem(e, 0, it->kind != 'f', 0x8b, -1, 0, 5, src); /* a float: its binary32 bits */
+        }
+        x64_ms_mem(e, 0, 1, 0x89, -1, 0, 4, 8 * a);                 /* block slot a */
+    }
+    if (ret.kind == 'S') x64_ms_mem(e, 0, 1, 0x8d, -1, 6, 5, buf);  /* lea rsi, result buffer */
+    else if (ret.kind == 'M') x64_ms_mem(e, 0, 1, 0x8b, -1, 6, 5, hid);
+    if (n > 0) x64_ms_mem(e, 0, 1, 0x8b, -1, 0, 4, 0);             /* Tape r0, r1 */
+    if (n > 1) x64_ms_mem(e, 0, 1, 0x8b, -1, 1, 4, 8);
+    x64_mov_rr(e, 9, 4);                                            /* Tape r7 = block */
+    e1(e, 0xe8);
+    if (tape_lower_fix_add(&e->fixes, body, e->len, 0, 0)) return -1;
+    e4(e, 0);
+    if (ret.kind == 'd' || ret.kind == 'f') x64_ms_x_from_r(e, ret.kind == 'd' ? 1 : 2, 0, 0); /* xmm0 = bits */
+    else if (ret.kind == 'S') {
+        static const int rets[2] = {0, 2};
+        int ri = 0, rf = 0;
+        x64_ms_mem(e, 0, 1, 0x8d, -1, 10, 5, buf);                 /* lea r10, buffer */
+        for (int k = 0; k < (ret.size + 7) / 8; k++)
+            if (ret.cls[k] == 's') x64_sv_load8(e, 's', rf++, 10, k, ret.size);
+            else x64_sv_load8(e, 'i', rets[ri++], 10, k, ret.size);
+    } else if (ret.kind == 'M') x64_ms_mem(e, 0, 1, 0x8b, -1, 0, 5, hid);
+    x64_ms_mem(e, 0, 1, 0x8d, -1, 4, 5, -40);                      /* lea rsp, [rbp-40] */
+    e1(e, 0x41); e1(e, 0x5f); e1(e, 0x41); e1(e, 0x5e); e1(e, 0x41); e1(e, 0x5d); /* pop r15, r14, r13 */
+    e1(e, 0x41); e1(e, 0x5c); e1(e, 0x5b); e1(e, 0x5d); e1(e, 0xc3); /* pop r12, rbx, rbp; ret */
+    return 0;
+}
+
+/* one __cxsvs stub per call shape and one __cxsve thunk per function address taken */
+static int x64_sv_stubs(struct TapeImage *e) {
+    int n = e->fixes.count;
+    for (int i = 0; i < n; i++) {
+        char name[64];
+        memcpy(name, e->fixes.entries[i].name, 64);
+        int entry = !strncmp(name, "__cxsve.", 8);
+        if (!entry && strncmp(name, "__cxsvs.", 8)) continue;
+        if (tape_lower_label_find(&e->labels, name) >= 0) continue;
+        struct X64SvItem ret, arg[31];
+        const char *end = 0;
+        int ok = x64_sv_parse(name + 8, &ret, arg, &end) >= 0;
+        const char *body = entry && ok && *end == '.' && end[1] ? end + 1 : 0;
+        if (!ok || (entry ? !body : *end != 0)) {
+            fprintf(stderr, "REFUSE x64-lower: malformed SysV symbol %s\n", name);
+            return -1;
+        }
+        if (entry && tape_lower_label_find(&e->labels, body) < 0) {
+            fprintf(stderr, "REFUSE x64-lower: SysV entry %s has no function %s\n", name, body);
+            return -1;
+        }
+        char shape[64];
+        size_t len = (size_t)(end - (name + 8));
+        memcpy(shape, name + 8, len);
+        shape[len] = 0;
+        int off = e->len;
+        if ((entry ? x64_sv_entry_thunk(e, shape, body) : x64_sv_call_stub(e, shape)) ||
+            tape_lower_label_add(&e->labels, name, off)) return -1;
+    }
+    return 0;
+}
+
 static int x64_build_image(struct TapeImage *e, const char *tape_path, int format) {
     int darwin = format == X64_IMAGE_DARWIN;
     int win_pe = format == 3;
@@ -2136,7 +2403,7 @@ static int x64_build_image(struct TapeImage *e, const char *tape_path, int forma
         x64_mov_ri(e, 0, 15);
         e1(e, 0x0f); e1(e, 0x05);
     }
-    if (!win_pe && x64_centry_stubs(e)) goto invalid_mem;
+    if (!win_pe && (x64_centry_stubs(e) || x64_sv_stubs(e))) goto invalid_mem;
     x64_jz_live_free(&jz_live);
     fclose(f);
     return 0;
@@ -2163,9 +2430,49 @@ int tape_darwin_x64(struct TapeImage *e, const char *tape_path) {
     return 0;
 }
 
+/* lnx/x86_64 host libraries (plans/linux-strict-host-interop.md): a Tape program that calls the dynamic
+ * loader gets one SysV shim per loader import (Tape arguments rax, rcx, rdx, rbx, rsi, rdi to rdi, rsi, rdx,
+ * rcx, r8, r9; rsp aligned; Tape r9 kept) calling through a GOT slot in .bss, and the ELF table area
+ * at the end of the code (tape_elf_dyn_write).  Programs that do not call the loader are unchanged. */
+static const char *const x64_lx_dl[4] = {"dlopen", "dlsym", "dlclose", "dlerror"};
+
+static int x64_lx_shims(struct TapeImage *e, const char **names, int *disp) {
+    int n = 0;
+    for (int k = 0; k < 4; k++) {
+        int refd = 0;
+        for (int i = 0; i < e->fixes.count && !refd; i++)
+            refd = e->fixes.entries[i].kind == 0 && !strcmp(e->fixes.entries[i].name, x64_lx_dl[k]);
+        if (!refd || tape_lower_label_find(&e->labels, x64_lx_dl[k]) >= 0) continue;
+        if (!x64_code_room(e, 64) || tape_lower_label_add(&e->labels, x64_lx_dl[k], e->len)) return -1;
+        e1(e, 0x41); e1(e, 0x51);                                  /* push r9 */
+        e1(e, 0x55); x64_mov_rr(e, 5, 4);                          /* push rbp; mov rbp rsp */
+        x64_alu_ri(e, 4, 4, -16);                                  /* and rsp, -16 */
+        x64_mov_rr(e, 9, 7); x64_mov_rr(e, 7, 0);
+        x64_mov_rr(e, 8, 6); x64_mov_rr(e, 6, 1); x64_mov_rr(e, 1, 3);
+        e1(e, 0x31); e1(e, 0xc0);                                  /* xor eax, eax */
+        e1(e, 0xff); e1(e, 0x15);                                  /* call [rip + GOT] */
+        disp[n] = e->len;
+        e4(e, 0);
+        e1(e, 0xc9); e1(e, 0x41); e1(e, 0x59); e1(e, 0xc3);        /* leave; pop r9; ret */
+        names[n++] = x64_lx_dl[k];
+    }
+    return n;
+}
+
 static int x64_write_elf(struct TapeImage *e, const char *out_path) {
     uint64_t base_vaddr = 0x400000ULL;
     uint64_t code_off = 128; /* 64B ELF hdr + reserved; the Phdr table follows the data */
+    const char *lx_names[4];
+    int lx_disp[4], lx_at = 0, lx_n = x64_lx_shims(e, lx_names, lx_disp);
+    if (lx_n < 0) return -1;
+    if (lx_n) {
+        size_t area = tape_elf_dyn_size(lx_n, lx_names);
+        if (!x64_code_room(e, (int)area + 8)) return -1;
+        while ((code_off + (uint64_t)e->len) & 7) e1(e, 0xcc);
+        lx_at = e->len;
+        memset(e->code + e->len, 0, area);
+        e->len += (int)area;
+    }
     uint64_t data_off = (code_off + (uint64_t)e->len + 4095) & ~4095ULL; /* rw- segment page */
     uint64_t total_sz = data_off + (uint64_t)(e->data.length ? e->data.length : 16);
     for (int i = 0; i < e->fixes.count; i++) {
@@ -2192,6 +2499,17 @@ static int x64_write_elf(struct TapeImage *e, const char *out_path) {
                 tape_put_u64(e->code + fix->offset, vaddr);
             }
         }
+    }
+    if (lx_n) {
+        /* the GOT goes at the end of .bss, which starts right after the data */
+        uint32_t got_off = ((uint32_t)e->data.bss + 7u) & ~7u;
+        e->data.bss = (int)(got_off + 8u * (uint32_t)lx_n);
+        uint64_t got_va = base_vaddr + total_sz + got_off;
+        for (int i = 0; i < lx_n; i++) {
+            int64_t rel = (int64_t)(got_va + 8u * (uint64_t)i) - (int64_t)(base_vaddr + code_off + (uint64_t)lx_disp[i] + 4u);
+            tape_put_u32(e->code + lx_disp[i], (uint32_t)(int32_t)rel);
+        }
+        tape_elf_dyn_write(e->code, (size_t)lx_at, base_vaddr + code_off + (uint64_t)lx_at, lx_n, lx_names, got_va);
     }
     return tape_image_elf(e, out_path, 62, base_vaddr, code_off, e->len, data_off);
 }

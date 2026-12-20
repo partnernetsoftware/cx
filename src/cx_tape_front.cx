@@ -452,6 +452,8 @@ typedef struct {
     int (*static_cross_unit)(const char *, int, int);
     int win_pe;
     int win_x64; /* win/x86_64: function-pointer values are MS x64 entries (__cxmse.*), pointer calls MS */
+    int sysv_host; /* lnx/x86_64 loading host libraries: pointer values are SysV entries, pointer calls SysV */
+    int sv_args;   /* > 0 while parsing the arguments of a SysV pointer call */
     int (*abi_const)(const char *, int, int64_t *);
     int hw_stack;
 } Fe;
@@ -3667,12 +3669,33 @@ static int fe_builtin_address(Fe *f, const char *reg, const char *name, int n) {
     return 1;
 }
 
-/* the value of function FI as a pointer: its MS entry on win/x86_64, else its label */
+static int fe_sv_shape(Fe *f, char *out, size_t cap, const FeCallback *sig, int nargs, uint32_t dbl, uint32_t flt);
+
+/* the value of function FI as a pointer: its MS entry on win/x86_64, its SysV entry on lnx/x86_64 with
+ * host libraries, else its label */
 static void fe_fn_address(Fe *f, const char *reg, int fi) {
     char label[32], shape[96];
     const char *target = fe_fn_label(f, fi, label);
     const struct FeFunction *fn = &f->symbols.functions[fi];
     const FeCallback *sig = &f->callbacks.cb[fn->cb];
+    if (f->sysv_host) {
+        if (fn->cb && sig->variadic && f->sv_args) {
+            /* a host caller passes variadic arguments by class; CX reads them by slot */
+            fprintf(stderr, "cx: CXM-sysv-variadic-callback: %s is variadic and cannot be called from host code\n", fn->name);
+            f->err = 1;
+            return;
+        }
+        if (!fn->cb || sig->variadic || !fe_sv_shape(f, shape, sizeof shape, sig, sig->nargs, sig->pdbl, sig->pflt)) {
+            fprintf(f->out, ".lea %s %s\n", reg, target);
+            return;
+        }
+        if (8 + strlen(shape) + 1 + strlen(target) > 63) {
+            fprintf(stderr, "cx: CXM-sysv-fnptr: the SysV entry name of %s exceeds 63 bytes\n", fn->name);
+            f->err = 1;
+        }
+        fprintf(f->out, ".lea %s __cxsve.%s.%s\n", reg, shape, target);
+        return;
+    }
     if (!f->win_x64 || !fn->cb || fn->has_record || !fe_ms_sig_ok(f, sig)) {
         if (f->win_x64 && !fn->cb) {
             fprintf(stderr, "cx: CXM-win64-fnptr: the address of %s needs a prototype on win/x86_64\n", fn->name);
@@ -3688,6 +3711,70 @@ static void fe_fn_address(Fe *f, const char *reg, int fi) {
         f->err = 1;
     }
     fprintf(f->out, ".lea %s __cxmse.%s.%s\n", reg, shape, target);
+}
+
+/* lnx/x86_64 host libraries (plans/linux-strict-host-interop.md): in a program that loads host
+ * libraries, a function-pointer value is the SysV entry __cxsve.<shape>.<label> and a pointer call goes
+ * through the SysV stub __cxsvs.<shape> with the target in r5.  The shape is the result letter, '.', and
+ * one letter per argument: i INTEGER, d double, f float, S<size, 2 hex><class per eightbyte, s SSE or i
+ * INTEGER> a record of up to 16 bytes, M<size, 3 hex> a record in memory; the result is v (integer or
+ * none), d, f or a record letter.  Long double shapes stay in the Tape convention. */
+static int fe_sv_mark(Fe *f, int sid, int base, int *eight, int depth) {
+    if (sid < 0 || depth > 8) return 0;
+    FeStruct *s = f->symbols.structs[sid];
+    for (int i = 0; i < s->nfields; i++) {
+        FeField *fl = &s->fields[i];
+        int type = fl->type, count = 1;
+        if (fl->bits) return 0;
+        while (fe_type_is_array(type)) {
+            int ext = fe_type_extent(f, type);
+            if (ext <= 0) return 0;
+            count *= ext;
+            type = fe_type_element(f, type);
+        }
+        int esid = fe_type_sid(f, type), esz = esid >= 0 ? f->symbols.structs[esid]->size : fe_type_size(f, type);
+        if (esz <= 0) return 0;
+        for (int k = 0; k < count; k++) {
+            int at = base + fl->off + k * esz;
+            if (at < 0 || at + esz > 16) return 0;
+            if (esid >= 0) { if (!fe_sv_mark(f, esid, at, eight, depth + 1)) return 0; continue; }
+            if (at % (esz < 8 ? esz : 8)) return 0;
+            int fp = fe_type_fp(type);
+            if (fp == FE_FWIDE) return 0;
+            if (!fp) eight[at / 8] = 0;
+            else if (eight[at / 8]) eight[at / 8] = 1;
+        }
+    }
+    return 1;
+}
+
+/* the shape letters of TYPE if a record (at most 8 bytes into OUT); 0 otherwise */
+static int fe_sv_record(Fe *f, int type, char *out) {
+    int sid = fe_type_sid(f, type);
+    if (sid < 0) return 0;
+    int size = f->symbols.structs[sid]->size, eight[2] = {-1, -1};
+    if (size > 16 || size <= 0 || !fe_sv_mark(f, sid, 0, eight, 0)) snprintf(out, 8, "M%03x", size & 0xfff);
+    else snprintf(out, 8, "S%02x%c%s", size, eight[0] == 1 ? 's' : 'i', size > 8 ? (eight[1] == 1 ? "s" : "i") : "");
+    return 1;
+}
+
+/* the shape of a call of NARGS arguments of SIG (DBL / FLT: the floating arguments as passed) into OUT;
+ * 0 when it has no SysV shape (long double, or too long for a 63-byte symbol) */
+static int fe_sv_shape(Fe *f, char *out, size_t cap, const FeCallback *sig, int nargs, uint32_t dbl, uint32_t flt) {
+    if (nargs >= FE_MAX_ARGS || sig->ret_dbl == FE_FWIDE || cap < 64) return 0;
+    char *o = out, *end = out + 40;
+    if (!fe_sv_record(f, sig->ret_type, o)) strcpy(o, sig->ret_dbl == FE_F64 ? "d" : sig->ret_dbl == FE_F32 ? "f" : "v");
+    o += strlen(o);
+    *o++ = '.';
+    for (int i = 0; i < nargs; i++) {
+        if (o >= end) return 0;
+        int type = i < sig->nargs ? sig->params[2 * i] : 0;
+        if (type && fe_type_fp(type) == FE_FWIDE) return 0;
+        if (type && fe_sv_record(f, type, o)) { o += strlen(o); continue; }
+        *o++ = (dbl >> i & 1) ? 'd' : (flt >> i & 1) ? 'f' : 'i';
+    }
+    *o = 0;
+    return 1;
 }
 
 static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int implicit_slot) {
@@ -3709,6 +3796,8 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
     /* floating arguments of this call as passed (after conversion and promotion), for __cxms */
     uint32_t ms_dbl = 0, ms_flt = 0;
     int ms_ok = !name && f->win_x64 && fe_ms_sig_ok(f, sig);
+    int sv_ok = !name && f->sysv_host;
+    if (sv_ok) f->sv_args++;
     int type = sig->ret_type, ret = fe_type_sid(f, type);
     int result = base, arg_off[FE_MAX_ARGS];
     int ovf_op = fi < 0 ? fe_overflow_generic(name) : 0, ovf_ty[3] = {0, 0, 0};
@@ -3747,8 +3836,9 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
                 int sid = f->place ? fe_type_sid(f, f->last_type) : -1;
                 int variadic = sig->nargs < 0 || (sig->variadic && nargs >= sig->nargs);
                 if (sid >= 0 && variadic) {
-                    if (ms_ok) {
-                        fputs("cx: CXM-win64-fnptr: a record passed by value through a variadic function pointer\n", stderr);
+                    if (ms_ok || sv_ok) {
+                        fputs(ms_ok ? "cx: CXM-win64-fnptr: a record passed by value through a variadic function pointer\n"
+                                    : "cx: CXM-sysv-fnptr: a record passed by value through a variadic function pointer\n", stderr);
                         f->err = 1;
                         break;
                     }
@@ -3794,6 +3884,7 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
         } while (fe_eat(f, ","));
         if (!fe_eat(f, ")")) f->err = 1;
     }
+    if (sv_ok) f->sv_args--;
     if (ovf_op && !f->err && nargs == 3) {
         /* __builtin_*_overflow(a, b, r) -> __cx_overflow(a, b, r, desc). */
         int rt = fe_type_is_pointer(ovf_ty[2]) ? fe_type_element(f, ovf_ty[2]) & ~FT_QUALS : 0;
@@ -3871,10 +3962,14 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
     } else {
         if (!member || ms_ok) fprintf(f->out, "load64 r5 r7 %d\n", live - stride);
         fprintf(f->out, "imm r2 %d\n", nargs);
+        char sv_shape[96];
         if (ms_ok) {
             char shape[96];
             fe_ms_shape(shape, sizeof shape, nargs, ms_dbl, ms_flt, fe_ms_ret(f, sig), sig->variadic || sig->nargs < 0);
             fprintf(f->out, "call __cxms.%s\n", shape);
+        } else if (sv_ok && fe_sv_shape(f, sv_shape, sizeof sv_shape, sig, nargs, ms_dbl, ms_flt)) {
+            if (member) fprintf(f->out, "load64 r5 r7 %d\n", live - stride);
+            fprintf(f->out, "call __cxsvs.%s\n", sv_shape);
         } else if (member) fprintf(f->out, "callm r7 %d\n", live - stride);
         else if (sig->ms_abi && f->win_pe) fprintf(f->out, "call __tape_ms_abi_call\n");
         else fprintf(f->out, "callr r5\n");
@@ -8371,6 +8466,13 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
     f.static_cross_unit = runtime ? runtime->static_cross_unit : 0;
     f.win_pe = is_win;
     f.win_x64 = is_win && !runtime->arm64;
+    /* lnx/x86_64 naming the dynamic loader: a dynamic ELF with SysV pointer boundaries */
+    for (const char *s = runtime && !is_win && !runtime->darwin && !runtime->arm64 ? c_src : 0;
+         s && !f.sysv_host && (s = strstr(s, "dl")); s += 2) {
+        int len = !strncmp(s, "dlopen", 6) ? 6 : !strncmp(s, "dlsym", 5) ? 5 : 0;
+        f.sysv_host = len && (s == c_src || !(isalnum((unsigned char)s[-1]) || s[-1] == '_')) &&
+                      !(isalnum((unsigned char)s[len]) || s[len] == '_');
+    }
     f.runtime = runtime;
     f.abi_const = runtime ? runtime->abi_const : 0;
     f.darwin = runtime && runtime->darwin;

@@ -9,6 +9,8 @@
 
 ## Behaviour Changes
 
+- On glibc Linux x86_64, programs naming `dlopen` or `dlsym` use the System V ABI for calls through function pointers and callbacks on both backends. Run host library code on the main thread. Passing a variadic CX callback is rejected with `CXM-sysv-variadic-callback`. This support does not extend to musl or Linux arm64.
+
 - Rename user identifiers starting with `__cx_`. Both backends now reject this reserved prefix with `CXM-reserved-prefix`.
 - Replace qualified `#pragma cx dock` directives with bare `#pragma cx dock`. Qualifiers now produce `CXM-pragma-dock-removed`.
 
