@@ -5,7 +5,7 @@
 | Field | Value |
 |---|---|
 | Active | `v0.5.144` |
-| Latest released | `v0.5.142` |
+| Latest released | `v0.5.143` |
 | Logic arm (`cx.com`) | Active default (`~/.local/share/cx-lgc/<tag>/cx.com`) |
 | NN arm (`cx-nn.com`) | Paused (no active release target) |
 | Spec version | Current (`v0.5.144`; history lives in `release/` and `git log`) |
@@ -60,5 +60,5 @@ Historical releases through `v0.5.141` are archived in `release/notes-v*.md` and
 
 | Version | Scope | Exit gate |
 |---|---|---|
-| v0.5.143 | Frozen: Win64 Tape SEH, Linux SysV host calls, Darwin imports and the first pure C libc batches | Release verification and signing |
+| v0.5.143 | Released: Win64 Tape SEH, Linux SysV host calls, Darwin imports and the first pure C libc batches | Signed public assets verified |
 | v0.5.144 | Active: finish Track L M2 on Windows x86_64 and Linux and macOS arm64; complete the libc move into `base/` | Require the completed move and 8/8 capabilities on six targets before sealing the base; assess M3 separately |
