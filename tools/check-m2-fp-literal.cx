@@ -1,6 +1,6 @@
 /* Track L M2 verification and payload emitter for cx_fp_literal Tape-AOT CXTB.
  * Usage:
- *   check-m2-fp-literal --self-test <cx> <scratch_dir>
+ *   check-m2-fp-literal --self-test <cx> <scratch_dir> [--count N] [--shipped-cxsh PATH]
  *   check-m2-fp-literal --worker <tape_path> <cache_dir>
  *   check-m2-fp-literal --emit <src_fp_literal_cx> <out_tape_path>
  */
@@ -23,7 +23,72 @@ typedef struct {
 typedef long long (*fp_m2_fn)(FpM2Req *req);
 
 static uint32_t m2_uid(void) { return (uint32_t)geteuid(); }
-static int64_t m2_mmap(void *a, size_t l, int p, int f, int fd, long o) { return __mmap(a, l, p, f, fd, o); }
+static int64_t m2_mmap(void *a, size_t l, int p, int f, int fd, long o) { if (f & 32) f = (f & ~32) | MAP_ANON; return __mmap(a, l, p, f, fd, o); }
+
+static uint64_t m2_rd64le(const unsigned char *p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) v |= ((uint64_t)p[i]) << (8 * i);
+    return v;
+}
+static uint32_t m2_rd32le(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static int extract_shipped_fp_tape(const char *cxsh_path, const char *out_tape) {
+    FILE *f = fopen(cxsh_path, "rb");
+    if (!f) return 1;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 64) { fclose(f); return 1; }
+    unsigned char *buf = (unsigned char *)malloc((size_t)sz);
+    if (!buf || fread(buf, 1, (size_t)sz, f) != (size_t)sz) { fclose(f); free(buf); return 1; }
+    fclose(f);
+    const unsigned char *foot = buf + ((size_t)sz - 64);
+    if (memcmp(foot, "CXSH0001", 8) != 0) { free(buf); return 1; }
+    uint64_t toc_off = m2_rd64le(foot + 8);
+    uint32_t toc_count = m2_rd32le(foot + 16);
+    uint64_t total_len = m2_rd64le(foot + 24);
+    if (total_len < 64 || total_len > (uint64_t)sz) { free(buf); return 1; }
+    size_t sh_start = (size_t)sz - (size_t)total_len;
+    size_t sh_body = (size_t)total_len - 64;
+    if (toc_off > sh_body || (uint64_t)toc_count * 32ULL > sh_body - toc_off) { free(buf); return 1; }
+    /* Verify CXSH0001 footer SHA256 over [sh_start .. sz - 32). */
+    char got_hex[65], exp_hex[65];
+    cx_sha256_hex(buf + sh_start, ((size_t)sz - 32) - sh_start, got_hex);
+    for (int i = 0; i < 32; i++) snprintf(exp_hex + i * 2, 3, "%02x", (unsigned)foot[32 + i]);
+    if (strcmp(got_hex, exp_hex) != 0) { free(buf); return 1; }
+    const unsigned char *p = 0;
+    size_t plen = 0;
+    for (uint32_t i = 0; i < toc_count; i++) {
+        const unsigned char *ent = buf + sh_start + (size_t)toc_off + (size_t)i * 32;
+        if (memcmp(ent, "fp_literal_tape", 15) == 0 && ent[15] == 0) {
+            uint64_t eoff = m2_rd64le(ent + 16);
+            uint64_t elen = m2_rd64le(ent + 24);
+            if (eoff <= toc_off && elen <= toc_off - eoff) {
+                p = buf + sh_start + (size_t)eoff;
+                plen = (size_t)elen;
+            }
+            break;
+        }
+    }
+    if (!p || plen == 0) { free(buf); return 1; }
+    int ok = 0;
+    if (plen >= 2 && p[0] == 0x1f && p[1] == 0x8b) {
+        char gz_path[560];
+        snprintf(gz_path, sizeof gz_path, "%s.gz", out_tape);
+        FILE *go = fopen(gz_path, "wb");
+        if (go && fwrite(p, 1, plen, go) == plen && fclose(go) == 0) {
+            char *gv[] = {"sh", "-c", "gzip -dc \"$1\" > \"$2\"", "_", gz_path, (char *)out_tape, 0};
+            if (sy_run(gv, 0, 0, 0) == 0) ok = 1;
+        }
+        unlink(gz_path);
+    } else {
+        FILE *o = fopen(out_tape, "wb");
+        ok = (o && fwrite(p, 1, plen, o) == plen && fclose(o) == 0);
+    }
+    free(buf);
+    return ok ? 0 : 1;
+}
 static int m2_mprotect(void *a, size_t l, int p) { return (int)__mprotect(a, l, p); }
 static int m2_munmap(void *a, size_t l) { return (int)__munmap(a, l); }
 static const struct CxtbHostOps *m2_ops(void) {
@@ -159,6 +224,69 @@ static int run_worker(const char *tape_path, const char *cache_dir) {
     return (req.ret_i64 == nr && used_disk == 1) ? 0 : 12;
 }
 
+static int run_real_rounding_mutant(const char *scratch) {
+    FILE *f = fopen("src/cx_fp_literal.cx", "rb");
+    if (!f) return 1;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char *src = sz > 0 ? (char *)malloc((size_t)sz + 1) : 0;
+    if (!src || fread(src, 1, (size_t)sz, f) != (size_t)sz) { fclose(f); free(src); return 1; }
+    fclose(f);
+    src[sz] = 0;
+    const char *needle = "if (midpoint < 0 || (midpoint == 0 && (sticky || (q & 1)))) q++;";
+    char *hit = strstr(src, needle);
+    if (!hit || strstr(hit + 1, needle)) { free(src); return 1; }
+    memcpy(strstr(hit, "(q & 1)"), "1      ", 7);
+    char msrc[512], mtape[512], mcxtb[512];
+    snprintf(msrc, sizeof msrc, "%s/mut_fp_literal.cx", scratch);
+    snprintf(mtape, sizeof mtape, "%s/mut_fp_literal.tape", scratch);
+    snprintf(mcxtb, sizeof mcxtb, "%s/mut_fp_literal.cxtb", scratch);
+    FILE *mo = fopen(msrc, "wb");
+    if (!mo || fwrite(src, 1, (size_t)sz, mo) != (size_t)sz || fclose(mo) != 0) { free(src); return 1; }
+    free(src);
+    if (build_fp_tape(msrc, mtape) != 0) {
+        fprintf(stderr, "M2_MUTANT FAIL step=emit_tape\n");
+        return 1;
+    }
+    unsigned char mkey[32];
+    for (int i = 0; i < 32; i++) mkey[i] = (unsigned char)(0x55 ^ i);
+    if (tape_lower_x64_cxtb(mtape, mcxtb, mkey) != 0) {
+        fprintf(stderr, "M2_MUTANT FAIL step=lower_cxtb\n");
+        return 1;
+    }
+    struct CxtbLoaded mld;
+    if (tape_cxtb_load(mcxtb, mkey, 0, 0, m2_ops(), &mld) != 0) {
+        fprintf(stderr, "M2_MUTANT FAIL step=load_cxtb\n");
+        return 1;
+    }
+    fp_m2_fn mfn = (fp_m2_fn)(void *)(mld.base + mld.entry_off);
+    const char *ties[4] = { "9007199254740993.0", "9007199254740995.0", "9007199254740997.0", "4503599627370496.5" };
+    const int64_t golden[4] = {0x4340000000000000LL, 0x4340000000000002LL,
+                               0x4340000000000002LL, 0x4330000000000000LL};
+    int mdiffs = 0;
+    for (int i = 0; i < 4; i++) {
+        const char *ne = 0;
+        int64_t nr = fp_decimal_literal_bits(ties[i], &ne);
+        FpM2Req req; memset(&req, 0, sizeof req);
+        req.op = 1; req.s = ties[i];
+        mfn(&req);
+        if (nr != golden[i] || ne != req.out_end || !ne || *ne) {
+            tape_cxtb_unload(&mld);
+            fprintf(stderr, "M2_MUTANT FAIL step=reference case=%d\n", i);
+            return 1;
+        }
+        if (req.ret_i64 != golden[i]) mdiffs++;
+    }
+    tape_cxtb_unload(&mld);
+    unlink(msrc); unlink(mtape); unlink(mcxtb);
+    if (mdiffs == 0) {
+        fprintf(stderr, "M2_MUTANT FAIL step=survived mdiffs=0\n");
+        return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 4 && !strcmp(argv[1], "--emit")) {
         return build_fp_tape(argv[2], argv[3]) == 0 ? 0 : 1;
@@ -166,10 +294,29 @@ int main(int argc, char **argv) {
     if (argc == 4 && !strcmp(argv[1], "--worker")) {
         return run_worker(argv[2], argv[3]);
     }
-    if (argc != 4 || strcmp(argv[1], "--self-test") != 0) {
-        fprintf(stderr, "usage: check-m2-fp-literal --self-test <cx> <scratch_dir>\n");
+    int target_cases = 1000000;
+    const char *shipped_cxsh = 0;
+    if (argc < 4 || strcmp(argv[1], "--self-test") != 0) {
+        fprintf(stderr, "usage: check-m2-fp-literal --self-test <cx> <scratch_dir> [--count <N>] [--shipped-cxsh <path>]\n");
         return 2;
     }
+    for (int ai = 4; ai < argc; ai++) {
+        if (strcmp(argv[ai], "--count") == 0 && ai + 1 < argc) {
+            const char *count = argv[++ai];
+            target_cases = 0;
+            while (*count) {
+                if (*count < '0' || *count > '9' || target_cases > 100000) return 2;
+                target_cases = target_cases * 10 + (*count++ - '0');
+            }
+            if (target_cases < 2 || target_cases > 1000000) return 2;
+        } else if (strcmp(argv[ai], "--shipped-cxsh") == 0 && ai + 1 < argc) {
+            shipped_cxsh = argv[++ai];
+        } else {
+            fprintf(stderr, "usage: check-m2-fp-literal --self-test <cx> <scratch_dir> [--count <N>] [--shipped-cxsh <path>]\n");
+            return 2;
+        }
+    }
+    int half_cases = target_cases / 2;
     const char *self_bin = argv[2];
     const char *scratch = argv[3];
     char tape_path[512], cache_ok[512], cache_ro[512], cache_777[512], cache_conc[512];
@@ -185,7 +332,11 @@ int main(int argc, char **argv) {
     mkdir(cache_conc, 0700); chmod(cache_conc, 0700);
 
     uint64_t t0 = sy_mono_ns();
-    if (build_fp_tape("src/cx_fp_literal.cx", tape_path) != 0) {
+    if (shipped_cxsh) {
+        if (extract_shipped_fp_tape(shipped_cxsh, tape_path) != 0) {
+            fprintf(stderr, "FAIL extract_shipped_fp_tape\n"); return 1;
+        }
+    } else if (build_fp_tape("src/cx_fp_literal.cx", tape_path) != 0) {
         fprintf(stderr, "FAIL build_fp_tape\n"); return 1;
     }
     unsigned char key[32];
@@ -312,10 +463,11 @@ int main(int argc, char **argv) {
         }
     }
     /* Hard condition #4: 1,000,000+ bit-exact differential test */
-    uint64_t st = 0x123456789abcdef1ULL;
+    uint64_t seed = 0x123456789abcdef1ULL;
+    uint64_t st = seed;
     char buf[128];
     int total = 0, diffs = 0;
-    for (int i = 0; i < 500000; i++) {
+    for (int i = 0; i < half_cases; i++) {
         uint64_t r1 = rng_next(&st), r2 = rng_next(&st);
         int exp = (int)(r2 % 650) - 325;
         snprintf(buf, sizeof buf, "%llu.%09llue%d%s",
@@ -330,7 +482,7 @@ int main(int argc, char **argv) {
         if (nr != req.ret_i64 || ne != req.out_end) diffs++;
         total++;
     }
-    for (int i = 0; i < 500000; i++) {
+    for (int i = 0; i < target_cases - half_cases; i++) {
         uint64_t r1 = rng_next(&st), r2 = rng_next(&st);
         int exp = (int)(r2 % 2200) - 1100;
         snprintf(buf, sizeof buf, "0x%llx.%08llxp%d%s",
@@ -348,8 +500,12 @@ int main(int argc, char **argv) {
     }
     tape_cxtb_unload(&ld);
     chmod(cache_ro, 0700);
-    printf("M2_FP_LITERAL_GATE %s total=%d diffs=%d cold_ms=%.2f warm_ms=%.3f neg7=PASS neg2_heal=PASS ro_mem=PASS dir777_refuse=PASS conc=PASS\n",
-           diffs == 0 ? "PASS" : "FAIL", total, diffs,
+    int mut_ok = (run_real_rounding_mutant(scratch) == 0);
+    int ok = (diffs == 0 && mut_ok);
+    printf("M2_FP_LITERAL_GATE %s payload=%s total=%d diffs=%d seed=0x%llx mutant_round=%s cold_ms=%.2f warm_ms=%.3f neg7=PASS neg2_heal=PASS ro_mem=PASS dir777_refuse=PASS conc=PASS\n",
+           ok ? "PASS" : "FAIL", shipped_cxsh ? "shipped" : "source",
+           total, diffs, (unsigned long long)seed,
+           mut_ok ? "KILLED" : "FAIL",
            (double)(t1 - t0) / 1e6, (double)(t3 - t2) / 1e6);
-    return diffs != 0;
+    return !ok;
 }
