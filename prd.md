@@ -4,11 +4,11 @@
 
 | Field | Value |
 |---|---|
-| Active | `v0.5.142` |
+| Active | `v0.5.143` |
 | Latest released | `v0.5.141` |
 | Logic arm (`cx.com`) | Active default (`~/.local/share/cx-lgc/<tag>/cx.com`) |
 | NN arm (`cx-nn.com`) | Paused (no active release target) |
-| Spec version | Current (`v0.5.142`; history lives in `release/` and `git log`) |
+| Spec version | Current (`v0.5.143`; history lives in `release/` and `git log`) |
 
 Single source for what cx is, where things are, what is done and what is next. Rules for agents
 are in `AGENTS.md`. Product vision and positioning: `docs/BLUEPRINT.md` (this file wins on
@@ -60,5 +60,5 @@ Historical releases through `v0.5.141` are archived in `release/notes-v*.md` and
 
 | Version | Scope | Exit gate |
 |---|---|---|
-| v0.5.142 | Active (`F3`, `F4`): earliest base freeze (8-capability complete basis) and Track L M2 (`cx_fp_literal` first Tape-AOT module; slipped from `v0.5.136`) | 8-capability 6-target probe suite green |
-| v0.5.143 | Planned (`F3`/`F4` follow-up): M3 review gate (including Linux dynamic libc S3 review) | M3 readiness review signed off |
+| v0.5.142 | Frozen: Track L M2 on Linux and macOS x86_64 | Release verification and signing |
+| v0.5.143 | Active (`F3`, `F4`): start the libc move into `base/` and review M3 readiness, including Linux dynamic libc S3 | Decide the base seal at freeze; require the completed move and 8/8 capabilities on six targets before sealing |
