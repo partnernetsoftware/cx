@@ -116,11 +116,19 @@ the range was run.
 
 ## 6. Trailing member array bounds check differs between arm64 and x86_64
 
-- **Affected:** listed in the notes of v0.5.134 and v0.5.135.
-- **Fixed in:** not yet fixed.
-- **What happens:** the arm64 default back end traps (`SIGTRAP`) on an out-of-bounds access
-  through a C89 flexible-array struct hack such as `char s[1]`; x86_64 does not check.
-- **Workaround:** declare the trailing member as a C99 flexible array member, `char s[];`.
+- **Affected:** listed in the notes of v0.5.134 and v0.5.135; `--via-tape` up to v0.5.144.
+- **Fixed in:** Fixed in v0.5.145.
+- **What happened:** the arm64 default back end trapped (`SIGTRAP`) on an out-of-bounds access
+  through a C89 flexible-array struct hack such as `char s[1]`, and `--via-tape` died with a bare
+  `SIGSEGV` on every target; x86_64 does not check.
+- **Now:** a struct's trailing member array of one element (`char s[1]`) or zero elements
+  (GNU `char s[0]`) is indexed like a flexible array member, without a bounds check, on
+  `--via-tape` and the arm64 default back end. Any other member array is still checked: a
+  trailing `char s[2]` traps. A failing `--via-tape` check (bounds, stack or arena) prints
+  `cx: <reason> at <file>:<line>` and exits with status 125. The x86_64 default back end refuses
+  `s[0]` by name (`CXM-array-extent`).
+- **Workaround (older releases):** declare the trailing member as a C99 flexible array member,
+  `char s[];`.
 
 ## 7. ARM64 2048-function limit (`v0.5.135`)
 

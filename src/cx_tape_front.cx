@@ -9,7 +9,6 @@
 static FILE *g_tf_fp = 0;
 static int g_fe_no_bounds = 0;
 static int g_fe_in_addr_of = 0;
-static int g_fe_bounds_fail_used = 0;
 enum { FE_MAX_IND = 8 };
 static char g_fe_ind_name[FE_MAX_IND][64];
 static int g_fe_ind_max[FE_MAX_IND];
@@ -76,6 +75,35 @@ static int fe_ind_body_clean(const char *p, const char *name) {
         if (*p == '&' || (*p == '+' && p[1] == '+') || (*p == '-' && p[1] == '-')) {
             const char *q = fe_ind_ws(p + (*p == '&' ? 1 : 2));
             if (strncmp(q, name, nlen) == 0 && !((q[nlen] >= 'a' && q[nlen] <= 'z') || (q[nlen] >= 'A' && q[nlen] <= 'Z') || (q[nlen] >= '0' && q[nlen] <= '9') || q[nlen] == '_')) return 0;
+        }
+        p++;
+    }
+    return 0;
+}
+/* A bounds check hoisted to the loop bound holds only when every access in the body runs on every
+   iteration up to that bound: no branch (if, switch, ?:, &&, ||, inner loop) and no early exit (break,
+   return, goto, exit, abort, longjmp).  sqlite's balance_nonroot indexes apDiv[i] only when i < nOld-1,
+   with apDiv two long and nOld three. */
+static int fe_ind_body_straight(const char *p) {
+    static const char *const words[] = {"if", "else", "switch", "case", "default", "while", "for", "do", "break",
+                                        "return", "goto", "exit", "_exit", "abort", "longjmp", "siglongjmp"};
+    p = fe_ind_ws(p);
+    int depth = 0, single = (*p != '{');
+    if (!single) { depth = 1; p++; }
+    while (*p) {
+        if (p[0] == '/' && p[1] == '*') { p += 2; while (*p && !(p[0] == '*' && p[1] == '/')) p++; if (*p) p += 2; continue; }
+        if (p[0] == '/' && p[1] == '/') { p += 2; while (*p && *p != '\n') p++; continue; }
+        if (*p == 34 || *p == 39) { char q = *p++; while (*p && *p != q) { if (*p == '\\' && p[1]) p++; p++; } if (*p) p++; continue; }
+        if (*p == '{') { depth++; p++; continue; }
+        if (*p == '}') { if (single || --depth == 0) return !single; p++; continue; }
+        if (single && *p == ';' && depth == 0) return 1;
+        if (*p == '?' || (p[0] == '&' && p[1] == '&') || (p[0] == '|' && p[1] == '|')) return 0;
+        if ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || *p == '_') {
+            const char *s = p;
+            while ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || *p == '_') p++;
+            for (size_t w = 0; w < sizeof words / sizeof words[0]; w++)
+                if ((size_t)(p - s) == strlen(words[w]) && !memcmp(s, words[w], (size_t)(p - s))) return 0;
+            continue;
         }
         p++;
     }
@@ -369,7 +397,12 @@ struct TapeRuntime {
     int heap_check;
     int win;
     int (*static_cross_unit)(const char *, int, int);
+    int (*location)(const char *, char *, size_t); /* "file:line" of a source position, for trap messages */
 };
+
+/* A Tape-inserted runtime check (bounds, stack, arena): each failing check jumps to its own stub. */
+enum { FE_TRAP_BOUNDS, FE_TRAP_STACK, FE_TRAP_ARENA };
+struct FeTrap { int kind; char where[192]; };
 
 typedef struct {
     char name[FE_NAME_CAP];
@@ -452,6 +485,9 @@ typedef struct {
     const struct TapeRuntime *win_rt;
     const char *(*sleep_source)(const char *);
     int (*static_cross_unit)(const char *, int, int);
+    struct FeTrap *traps;
+    int ntraps, trap_cap;
+    const char *cur_fn_pos; /* the current function's name in the source, the location of its frame checks */
     int win_pe;
     int win_x64; /* win/x86_64: function-pointer values are MS x64 entries (__cxmse.*), pointer calls MS */
     int sysv_host; /* lnx/x86_64 loading host libraries: pointer values are SysV entries, pointer calls SysV */
@@ -1131,6 +1167,21 @@ static int fe_vm_type(Fe *f, int type) {
     return 0;
 }
 
+static int fe_table_reserve(Fe *f, void **table, int *cap, int need, size_t elem);
+
+/* Register a Tape-inserted check at source position POS; its stub __c_trap<n> writes
+   "cx: <reason> at <file>:<line>" to stderr and exits with 125 (2:cc).  Returns n, or -1 on error. */
+static int fe_trap(Fe *f, int kind, const char *pos) {
+    if (!fe_table_reserve(f, (void **)&f->traps, &f->trap_cap, f->ntraps, sizeof *f->traps)) return -1;
+    struct FeTrap *t = &f->traps[f->ntraps];
+    t->kind = kind;
+    if (!pos || !f->runtime || !f->runtime->location || !f->runtime->location(pos, t->where, sizeof t->where))
+        snprintf(t->where, sizeof t->where, "function %s", f->cur_name ? f->cur_name : "(startup)");
+    /* checks of one line share the previous stub */
+    if (f->ntraps && t[-1].kind == kind && !strcmp(t[-1].where, t->where)) return f->ntraps - 1;
+    return f->ntraps++;
+}
+
 static void fe_emit_size(Fe *f, int type, const char *dst, const char *tmp, const char *test) {
     int size = fe_type_size(f, type);
     if (size || fe_zero_sized(f, type)) {
@@ -1143,8 +1194,8 @@ static void fe_emit_size(Fe *f, int type, const char *dst, const char *tmp, cons
     if (extent < 0) fprintf(f->out, "load64 %s r7 %d\n", tmp, -extent - 1);
     else fprintf(f->out, "imm %s %d\n", tmp, extent);
     /* The bound and element size are checked before multiplication. */
-    fprintf(f->out, "mul64 %s %s %s\nimm %s %d\nule64 %s %s %s\njumpz %s __c_arena_fail\n",
-            dst, dst, tmp, tmp, FE_ARENA_CAP, test, dst, tmp, test);
+    fprintf(f->out, "mul64 %s %s %s\nimm %s %d\nule64 %s %s %s\njumpz %s __c_trap%d\n",
+            dst, dst, tmp, tmp, FE_ARENA_CAP, test, dst, tmp, test, fe_trap(f, FE_TRAP_ARENA, f->p));
 }
 
 /* Make room for index `need` in a growable table of `elem`-byte entries. */
@@ -1170,7 +1221,7 @@ static void fe_push_vm(Fe *f, int end_off) {
     a->vm = a->nvms++;
 }
 
-enum { FE_DECL_OPTIONAL = 1, FE_DECL_PARAM = 2, FE_DECL_PROTO = 4 };
+enum { FE_DECL_OPTIONAL = 1, FE_DECL_PARAM = 2, FE_DECL_PROTO = 4, FE_DECL_FIELD = 8 };
 
 static void fe_capture_bound(Fe *f, int off) {
     int keep = f->next_off;
@@ -1179,7 +1230,7 @@ static void fe_capture_bound(Fe *f, int off) {
     if (f->err || !fe_int_type(f->last_type) || !fe_eat(f, "]")) { f->err = 1; return; }
     f->next_off = keep;
     fprintf(f->out, "imm r1 1\nsub64 r1 r0 r1\nimm r2 %d\nult64 r1 r1 r2\n"
-                    "jumpz r1 __c_arena_fail\nstore64 r7 %d r0\n", FE_ARENA_CAP, off);
+                    "jumpz r1 __c_trap%d\nstore64 r7 %d r0\n", FE_ARENA_CAP, fe_trap(f, FE_TRAP_ARENA, f->p), off);
     f->arena.needed = 1;
 }
 
@@ -1214,7 +1265,8 @@ static int fe_array_suffix(Fe *f, int elem, int limit, int flags) {
         uint64_t n = star ? 0 : (uint64_t)fe_iconst(f);
         if (star) extent = fe_prototype_bound(f, 0);
         else if (!f->err && fe_eat(f, "]")) {
-            if (!n || n > (uint64_t)(variable ? -limit : limit)) { f->err = 1; return 0; }
+            /* a GNU zero-length member array is a flexible array member (extent 0) */
+            if ((!n && !(flags & FE_DECL_FIELD)) || n > (uint64_t)(variable ? -limit : limit)) { f->err = 1; return 0; }
             extent = (int)n;
         } else {
             if (!variable || was_err) { f->err = 1; return 0; }
@@ -1758,7 +1810,7 @@ static int fe_decl_shape(Fe *f, int type, char *name, int flags, int limit, int 
         *cb = fe_callback_params(f, type, *cb);
         if (fn_ms_abi && *cb > 0) f->callbacks.cb[*cb].ms_abi = 1;
         type = FT_VOID;
-    } else type = fe_array_suffix(f, type, limit, suffix | (nested ? 0 : flags & FE_DECL_PARAM));
+    } else type = fe_array_suffix(f, type, limit, suffix | (nested ? 0 : flags & (FE_DECL_PARAM | FE_DECL_FIELD)));
     if (nested) type = fe_nested_pointer(f, type, nested);
     if (inner != FT_CHAR) {
         if (fe_type_element(f, inner) != FT_CHAR) { f->err = 1; return 0; }
@@ -4629,7 +4681,7 @@ static int fe_try_ind_var(Fe *f, const char *init_p, const char *cond_p, const c
     if (!fe_ind_body_clean(body_p, tok)) return 0;
     int hi_off = -1, hi_sz = 0, hi_uns = 0;
     if (!is_const) {
-        if (strcmp(htok, tok) == 0 || !fe_ind_body_clean(body_p, htok)) return 0;
+        if (strcmp(htok, tok) == 0 || !fe_ind_body_clean(body_p, htok) || !fe_ind_body_straight(body_p)) return 0;
         int lid = -1;
         for (int i = f->symbols.nlocs - 1; i >= 0; i--)
             if (strcmp(f->symbols.locals[i].name, htok) == 0) { lid = i; break; }
@@ -4655,6 +4707,12 @@ static void fe_postfix_place(Fe *f) {
     while (!f->err) {
         if (fe_eat(f, "[")) {
             int alen = fe_type_is_array(f->last_type) ? fe_type_extent(f, f->last_type) : 0;
+            /* The C89 struct hack: a trailing one-element member array of a struct is indexed past its
+               declared size, like a flexible array member, so it gets no bounds check (2:cc ruling). */
+            if (alen == 1 && f->place && f->place_sid >= 0 && f->place_field >= 0) {
+                FeStruct *rs = f->symbols.structs[f->place_sid];
+                if (!rs->is_union && f->place_field == rs->nfields - 1) alen = 0;
+            }
             fe_rvalue(f);
             int type = f->last_type, cb = f->callbacks.last_cb;
             if (!fe_type_is_pointer(type)) { f->err = 1; return; }
@@ -4676,8 +4734,8 @@ static void fe_postfix_place(Fe *f) {
             if (alen > 0 && f->runtime && !g_fe_no_bounds && !f->in_const_init) {
                 int limit = fe_bounds_limit(alen, g_fe_in_addr_of, f->p);
                 if (!fe_ind_safe(idx_start, idx_end, limit)) {
-                    g_fe_bounds_fail_used = 1;
-                    fprintf(f->out, "imm r2 %d\nult64 r2 r0 r2\njumpz r2 __c_bounds_fail\n", limit);
+                    fprintf(f->out, "imm r2 %d\nult64 r2 r0 r2\njumpz r2 __c_trap%d\n", limit,
+                            fe_trap(f, FE_TRAP_BOUNDS, idx_start));
                 }
             }
             if (fe_pointer_stride(f, type, "r2")) fprintf(f->out, "mul64 r0 r0 r2\n");
@@ -6892,9 +6950,9 @@ static void fe_arena_alloc(Fe *f, int type, int addr_off) {
     fe_emit_size(f, type, "r0", "r1", "r2");
     fprintf(f->out, "imm r1 %d\nadd64 r0 r0 r1\nimm r1 %d\nand64 r0 r0 r1\n"
                     ".lea r2 __c_arena_cur\nload64 r1 r2 0\nadd64 r0 r1 r0\n"
-                    "imm r3 %d\nule64 r3 r0 r3\njumpz r3 __c_arena_fail\n"
+                    "imm r3 %d\nule64 r3 r0 r3\njumpz r3 __c_trap%d\n"
                     "store64 r2 0 r0\nstore64 r7 %d r0\n",
-            FE_MAX_ALIGN - 1, -FE_MAX_ALIGN, FE_ARENA_CAP, off);
+            FE_MAX_ALIGN - 1, -FE_MAX_ALIGN, FE_ARENA_CAP, fe_trap(f, FE_TRAP_ARENA, f->p), off);
     fe_arena_addr(f, "r0", "r2");
     fprintf(f->out, "add64 r0 r0 r1\nstore64 r7 %d r0\n", addr_off);
     fe_push_vm(f, off);
@@ -6925,7 +6983,7 @@ static void fe_frame_finish(Fe *f, int fi) {
         if (f->runtime && !f->win_pe) {
             fputs(f->thread_start ? "call __tape_thread_guard_get\n" :
                   ".lea r2 __stk_guard\nload64 r2 r2 0\n", out);
-            fputs("ult64 r2 r2 r7\njumpz r2 __c_stack_fail\n", out);
+            fprintf(out, "ult64 r2 r2 r7\njumpz r2 __c_trap%d\n", fe_trap(f, FE_TRAP_STACK, f->cur_fn_pos));
         }
         /* win/x86_64 puts the machine frame the shared UNWIND_INFO of Tape bodies reads at rsp, which stays
          * at r7-mf for the whole body: [rsp] the return address, [rsp+8] the caller's r7, [rsp+16] the entry
@@ -6946,8 +7004,8 @@ static void fe_frame_finish(Fe *f, int fi) {
         fprintf(out, ".lea r2 __c_arena_cur\nload64 r5 r2 0\nstore64 r7 %d r5\n", a->entry_off);
         if (a->fixed_bytes) {
             fprintf(out, "imm r6 %d\nadd64 r5 r5 r6\nimm r6 %d\n"
-                         "ule64 r6 r5 r6\njumpz r6 __c_arena_fail\nstore64 r2 0 r5\n",
-                    fe_aligned(a->fixed_bytes, FE_MAX_ALIGN), FE_ARENA_CAP);
+                         "ule64 r6 r5 r6\njumpz r6 __c_trap%d\nstore64 r2 0 r5\n",
+                    fe_aligned(a->fixed_bytes, FE_MAX_ALIGN), FE_ARENA_CAP, fe_trap(f, FE_TRAP_ARENA, f->cur_fn_pos));
         }
         fprintf(out, "store64 r7 %d r5\n", a->start_off);
     }
@@ -8109,13 +8167,13 @@ static void fe_stmt(Fe *f) {
                 int le = g_fe_ind_le[ind_slot];
                 int sz = g_fe_ind_hi_size[ind_slot];
                 int uns = g_fe_ind_hi_uns[ind_slot];
-                g_fe_bounds_fail_used = 1;
+                int trap = fe_trap(f, FE_TRAP_BOUNDS, f->p);
                 if (sz == 4 && !uns) fprintf(f->out, ".ld r0 r7 %d 4\nimm r1 32\nshl64 r0 r0 r1\nshr64 r0 r0 r1\n", g_fe_ind_hi_off[ind_slot]);
                 else if (sz == 4) fprintf(f->out, ".ld r0 r7 %d 4\n", g_fe_ind_hi_off[ind_slot]);
                 else fprintf(f->out, "load64 r0 r7 %d\n", g_fe_ind_hi_off[ind_slot]);
                 fprintf(f->out, "imm r1 %d\n%s r2 r1 r0\njumpz r2 L%d\n",
                         lo, le ? (uns ? "ule64" : "sle64") : (uns ? "ult64" : "slt64"), l_hret);
-                fprintf(f->out, "imm r1 %d\nule64 r2 r0 r1\njumpz r2 __c_bounds_fail\n", lim - le);
+                fprintf(f->out, "imm r1 %d\nule64 r2 r0 r1\njumpz r2 __c_trap%d\n", lim - le, trap);
             }
             fprintf(f->out, "L%d:\nret\nL%d:\n", l_hret, l_hafter);
         }
@@ -8521,7 +8579,7 @@ static int fe_record_attrs_body(Fe *f, int is_union, const char *tag, struct FeA
             if (flexible) { f->err = 1; return -1; }
             int anon = anonymous && *f->p == ';';
             int cb = type_cb;
-            int type = anon || *f->p == ':' ? shape : fe_decl_shape(f, shape, name, 0, FE_OBJECT_CAP, &cb);
+            int type = anon || *f->p == ':' ? shape : fe_decl_shape(f, shape, name, FE_DECL_FIELD, FE_OBJECT_CAP, &cb);
             int arr = fe_type_is_array(type), count = fe_type_extent(f, type);
             int elem = arr ? fe_type_element(f, type) : type;
             int ptr = fe_type_is_pointer(elem), nested = fe_type_sid(f, elem) >= 0;
@@ -8640,7 +8698,6 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
     if (!out) return -1;
     g_tf_fp = out; g_tf_len = 0;
     g_fe_in_addr_of = 0;
-    g_fe_bounds_fail_used = 0;
     g_fe_nind = 0;
 
     Fe f;
@@ -8795,6 +8852,8 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
         if (ret_dbl == FE_FWIDE || fe_type_is_array(ret_type)) { f.err = 1; break; }
         char fname[FE_NAME_CAP];
         while (fe_attributes(&f, &attrs, FE_ATTR_FUNCTION) && !f.err) {}
+        fe_ws(&f);
+        const char *fname_pos = f.p;
         if (!fe_ident(&f, fname, sizeof(fname))) { f.err = 1; break; }
         while (fe_attributes(&f, &attrs, FE_ATTR_FUNCTION) && !f.err) {}
         if (f.err || !fe_eat(&f, "(")) { f.err = 1; break; }
@@ -8927,6 +8986,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
         f.cur_ret_type = ret_type;
         f.cur_ret_record = ret_record;
         f.cur_name = fname;
+        f.cur_fn_pos = fname_pos;
         f.fn_scope = f.lbl_id++;
         char label[32];
         if (f.runtime && !f.win_pe) fprintf(out, "__cb_%d:\n", f.fn_scope);
@@ -9069,14 +9129,22 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
     if (runtime && !is_win) fputs("__c_stack_fail:\n.lea r0 __c_stack_msg\nimm r1 30\nimm r2 2\n"
                        "call __tape_write_fd\nimm r0 125\ncall __tape_exit\n"
                        ".str __c_stack_msg 30:63783a205461706520737461636b206c696d69742065786365656465640a\n", out);
-    if (f.arena.needed) {
-        fprintf(out, ".bss __c_arena_cur 8\n.bss __c_arena_mem %d\n"
-                     "__c_arena_fail:\nimm r0 125\ncall __tape_exit\n",
-                FE_ARENA_CAP + FE_MAX_ALIGN - 1);
+    if (f.arena.needed)
+        fprintf(out, ".bss __c_arena_cur 8\n.bss __c_arena_mem %d\n", FE_ARENA_CAP + FE_MAX_ALIGN - 1);
+    /* Tape-inserted checks: "cx: <reason> at <file>:<line>" on stderr, then exit status 125. */
+    static const char *const trap_reason[] = {"bounds check failed", "stack limit exceeded", "arena limit exceeded"};
+    for (int k = 0; k < f.ntraps; k++) {
+        char msg[256];
+        int n = snprintf(msg, sizeof msg, "cx: %s at %s\n", trap_reason[f.traps[k].kind], f.traps[k].where);
+        if (n <= 0 || n >= (int)sizeof msg) { f.err = 1; break; }
+        if (runtime) {
+            fprintf(out, "__c_trap%d:\n.lea r0 __c_trapm%d\nimm r1 %d\nimm r2 2\ncall __tape_write_fd\n"
+                         "imm r0 125\ncall __tape_exit\n.str __c_trapm%d %d:", k, k, n, k, n);
+            for (int i = 0; i < n; i++) fprintf(out, "%02x", (unsigned char)msg[i]);
+            fputc('\n', out);
+        } else fprintf(out, "__c_trap%d:\nimm r0 125\ncall __tape_exit\n", k);
     }
-    if (g_fe_bounds_fail_used) {
-        fputs("__c_bounds_fail:\nimm r0 0\nload64 r0 r0 0\n", out);
-    }
+    free(f.traps);
     if (!f.err) fe_emit_block_symbols(&f);
     for (int gid = 0; gid < f.symbols.nglobs; gid++) {
         if (!f.symbols.globals[gid].defined) continue;
