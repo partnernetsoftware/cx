@@ -221,9 +221,9 @@ const char *tape_opset_rows(void);
 #if !defined(CX_SEED_SKIP_cx_embed) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_codec src-sha256 092d029780fd4a75 -- generated, do not edit */
-#ifndef CXIF_cx_tape_codec_092d029780fd4a75
-#define CXIF_cx_tape_codec_092d029780fd4a75
+/* CXIF v0 module cx_tape_codec src-sha256 b4a9382223b70499 -- generated, do not edit */
+#ifndef CXIF_cx_tape_codec_b4a9382223b70499
+#define CXIF_cx_tape_codec_b4a9382223b70499
 enum { TAPE_THREAD_START = 1, TAPE_THREAD_GET, TAPE_THREAD_SET };
 enum { WIN_STACK_GUARANTEE_BYTES = 65536, WIN_STACK_ARG_X64_BYTES = 13, WIN_STACK_ARG_A64_WORDS = 3 };
 enum { TAPE_LOWER_DATA_CAP = 16 << 20, TAPE_LOWER_SYM_CAP = 8192 };
@@ -293,9 +293,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 fd3e08c359f20673 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_fd3e08c359f20673
-#define CXIF_cx_tape_front_fd3e08c359f20673
+/* CXIF v0 module cx_tape_front src-sha256 6dbfa0fae6513b92 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_6dbfa0fae6513b92
+#define CXIF_cx_tape_front_6dbfa0fae6513b92
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
@@ -390,9 +390,9 @@ int asm_x64_atomic(unsigned char *b, int *n, int cap, int op, int width);
     !defined(CX_SEED_SKIP_cx_tape_codec) && \
     !defined(CX_SEED_SKIP_cx_asm_x86_64) && \
     !defined(CX_SEED_SKIP_cx_lower_x64)
-/* CXIF v0 module cx_lower_x64 src-sha256 c4c1d08b8e57b949 -- generated, do not edit */
-#ifndef CXIF_cx_lower_x64_c4c1d08b8e57b949
-#define CXIF_cx_lower_x64_c4c1d08b8e57b949
+/* CXIF v0 module cx_lower_x64 src-sha256 5e55f8f7f3051f7f -- generated, do not edit */
+#ifndef CXIF_cx_lower_x64_5e55f8f7f3051f7f
+#define CXIF_cx_lower_x64_5e55f8f7f3051f7f
 struct X64FpSlot { int w, has_reg, reg, has_base, breg, has_zext32; int32_t off, bdisp; };
 enum { X64_IMAGE_ELF, X64_IMAGE_CXTB, X64_IMAGE_DARWIN };
 struct X64LblKill { uint32_t off; uint32_t hash; uint8_t kill; };

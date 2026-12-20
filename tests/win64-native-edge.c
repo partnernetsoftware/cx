@@ -7,6 +7,7 @@
  *         catches an exception unwound through another CX callback;
  * seh:    a host __try around a CX callback catches an exception raised below it;
  * seh2:   the same through two nested CX frames;
+ * Each stage first writes "stage=<name>" to stderr, so a native crash names the stage it stopped in.
  * trace:  RtlCaptureStackBackTrace from a host function called by two nested CX frames walks through
  *         them back into the host caller (trace_run). */
 #include <stdio.h>
@@ -53,6 +54,12 @@ static int inner_trace(int k) {
 }
 static int outer_trace(int k) { return inner_trace(k) + 1; }
 
+/* progress on stderr, written before each stage, so a crash names the stage it stopped in */
+static void stage(const char *name) {
+    fputs(name, stderr);
+    fflush(stderr);
+}
+
 int main(void) {
     void *l = LoadLibraryA("win64edge.dll");
     if (!l) { printf("win64edge.dll not found\n"); return 2; }
@@ -65,12 +72,19 @@ int main(void) {
     Check trace_check = (Check)GetProcAddress(l, "trace_check");
     if (!h || !s || !seh_run || !seh_raise || !trace_run || !trace_here || !trace_check) { printf("win64edge.dll export missing\n"); return 2; }
     volatile long long guard = 0x5a5a5a5a5a5a5a5aLL;
+    stage("stage=home\n");
     int home = h(1, 2, 3, 4) == 10 && h(-5, 6, -7, 8) == 2 && guard == 0x5a5a5a5a5a5a5a5aLL;
     int bad1 = -1, bad2 = -1;
-    int r1 = s(work, 9, &bad1), r2 = s(via_seh, 7, &bad2);
+    stage("stage=nonvol\n");
+    int r1 = s(work, 9, &bad1);
+    stage("stage=nonvol-seh\n");
+    int r2 = s(via_seh, 7, &bad2);
     int nonvol = r1 == work(9) && bad1 == 0 && r2 == -7 && bad2 == 0;
+    stage("stage=seh\n");
     int seh = seh_run(raiser, 3) == -3 && seh_run(work, 2) == work(2);
+    stage("stage=seh2\n");
     int seh2 = seh_run(outer_raise, 5) == -5;
+    stage("stage=trace\n");
     int traced = trace_run(outer_trace, 1) == 3 ? trace_check() : -2;
     int trace = traced >= 2;
     printf("home=%d nonvol=%d seh=%d seh2=%d trace=%d\n", home, nonvol, seh, seh2, trace);
