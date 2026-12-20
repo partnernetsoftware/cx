@@ -7,9 +7,13 @@
 #pragma cx use compiler.cx_tape
 #pragma cx use compiler.cx_lower_x64
 #pragma cx use compiler.cx_fp_literal
-#pragma cx use sys.time::sy_mono_ns
-#pragma cx use sys.proc
 #pragma cx use gate_tmp
+
+static uint64_t m2_mono_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) exit(1);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
 
 typedef struct {
     int op;
@@ -24,6 +28,48 @@ typedef long long (*fp_m2_fn)(FpM2Req *req);
 
 static uint32_t m2_uid(void) { return (uint32_t)geteuid(); }
 static int64_t m2_mmap(void *a, size_t l, int p, int f, int fd, long o) { if (f & 32) f = (f & ~32) | MAP_ANON; return __mmap(a, l, p, f, fd, o); }
+
+/* The probe checkout has no cx-pkgs. Keep argv boundaries and a shared
+ * 15-second deadline, including both cold-start workers. */
+static int m2_run(char **av, int concurrent) {
+    int pids[2] = {0, 0};
+    uint64_t deadline = m2_mono_ns() + 15000000000ULL;
+    int count = concurrent ? 2 : 1;
+    int rc = 0;
+    for (int i = 0; i < count; i++) {
+        int pid = fork();
+        if (pid < 0) { rc = 125; break; }
+        if (!pid) {
+            if (setpgid(0, 0) < 0) _exit(125);
+            execvp(av[0], av);
+            _exit(127);
+        }
+        pids[i] = pid;
+    }
+    for (int i = 0; i < count && !rc; i++) {
+        int st = 0;
+        while (pids[i]) {
+            int got = waitpid(pids[i], &st, WNOHANG);
+            if (got == pids[i]) {
+                pids[i] = 0;
+                rc = WIFEXITED(st) ? WEXITSTATUS(st) : 128;
+                break;
+            }
+            if (got < 0 && errno != EINTR) { rc = 125; break; }
+            if (m2_mono_ns() >= deadline) { rc = 124; break; }
+            struct timespec nap = {0, 10000000};
+            nanosleep(&nap, 0);
+        }
+    }
+    for (int i = 0; i < count; i++) {
+        if (pids[i] > 0) {
+            kill(pids[i], SIGKILL);
+            kill(-pids[i], SIGKILL);
+            while (waitpid(pids[i], 0, 0) < 0 && errno == EINTR) {}
+        }
+    }
+    return rc;
+}
 
 static uint64_t m2_rd64le(const unsigned char *p) {
     uint64_t v = 0;
@@ -78,8 +124,8 @@ static int extract_shipped_fp_tape(const char *cxsh_path, const char *out_tape) 
         snprintf(gz_path, sizeof gz_path, "%s.gz", out_tape);
         FILE *go = fopen(gz_path, "wb");
         if (go && fwrite(p, 1, plen, go) == plen && fclose(go) == 0) {
-            char *gv[] = {"sh", "-c", "gzip -dc \"$1\" > \"$2\"", "_", gz_path, (char *)out_tape, 0};
-            if (sy_run(gv, 0, 0, 0) == 0) ok = 1;
+            char *gv[] = {"sh", "-c", "exec gzip -dc \"$1\" > \"$2\"", "_", gz_path, (char *)out_tape, 0};
+            if (m2_run(gv, 0) == 0) ok = 1;
         }
         unlink(gz_path);
     } else {
@@ -331,7 +377,7 @@ int main(int argc, char **argv) {
     mkdir(cache_777, 0700); chmod(cache_777, 0777);
     mkdir(cache_conc, 0700); chmod(cache_conc, 0700);
 
-    uint64_t t0 = sy_mono_ns();
+    uint64_t t0 = m2_mono_ns();
     if (shipped_cxsh) {
         if (extract_shipped_fp_tape(shipped_cxsh, tape_path) != 0) {
             fprintf(stderr, "FAIL extract_shipped_fp_tape\n"); return 1;
@@ -346,15 +392,15 @@ int main(int argc, char **argv) {
     if (m2_load_with_policy(tape_path, cache_ok, key, &ld, &used_disk) != 0 || !used_disk) {
         fprintf(stderr, "FAIL cold load to 0700 cache\n"); return 1;
     }
-    uint64_t t1 = sy_mono_ns();
+    uint64_t t1 = m2_mono_ns();
     tape_cxtb_unload(&ld);
 
     /* Warm load */
-    uint64_t t2 = sy_mono_ns();
+    uint64_t t2 = m2_mono_ns();
     if (m2_load_with_policy(tape_path, cache_ok, key, &ld, &used_disk) != 0 || !used_disk) {
         fprintf(stderr, "FAIL warm load\n"); return 1;
     }
-    uint64_t t3 = sy_mono_ns();
+    uint64_t t3 = m2_mono_ns();
     fp_m2_fn fn = (fp_m2_fn)(void *)(ld.base + ld.entry_off);
 
     /* Neg #7: self-consistent forged CXTB with wrong trust_key */
@@ -429,18 +475,10 @@ int main(int argc, char **argv) {
 
     /* Hard condition #6: concurrent cold start (2 processes racing on empty cache_conc) */
     {
-        char *av[8] = { (char *)self_bin, "-run", "tools/check-m2-fp-literal.cx", "--", "--worker", tape_path, cache_conc, 0 };
-        sy_spawn_t o1, o2; sy_spawn_init(&o1); sy_spawn_init(&o2);
-        o1.argv = av; o1.deadline_ms = 15000;
-        o2.argv = av; o2.deadline_ms = 15000;
-        sy_child_t c1, c2;
-        int s1 = sy_proc_spawn(&o1, &c1);
-        int s2 = sy_proc_spawn(&o2, &c2);
-        sy_exit_t e1, e2;
-        int rc1 = s1 == 0 && sy_proc_wait(&c1, &e1) == 0 ? e1.code : -1;
-        int rc2 = s2 == 0 && sy_proc_wait(&c2, &e2) == 0 ? e2.code : -1;
-        if (rc1 != 0 || rc2 != 0) {
-            fprintf(stderr, "FAIL cond6 concurrent cold start rc1=%d rc2=%d\n", rc1, rc2); return 1;
+        char *av[] = { (char *)self_bin, "-run", "tools/check-m2-fp-literal.cx", "--", "--worker", tape_path, cache_conc, 0 };
+        int crc = m2_run(av, 1);
+        if (crc != 0) {
+            fprintf(stderr, "FAIL cond6 concurrent cold start rc=%d\n", crc); return 1;
         }
     }
 
