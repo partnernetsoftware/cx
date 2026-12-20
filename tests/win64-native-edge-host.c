@@ -3,6 +3,7 @@
  * the exception seh_raise throws, so the exception unwinds through the CX callback, its MS entry and any
  * CX frames between them. */
 #include <windows.h>
+#include <stdio.h>
 
 typedef int (*SehCb)(int);
 
@@ -45,4 +46,31 @@ __declspec(dllexport) int trace_check(void) {
     if (i >= trace_n || i == start) return -1;
     char *p = (char *)trace_buf[i];
     return p > (char *)trace_run && p < (char *)trace_run + 256 ? i - start : -1;
+}
+
+/* Crash report for the native run: an exception nobody handles prints its code, address, the module that
+ * holds the address (base and offset) and the faulting RIP, RSP and RSP & 15 on stderr, then lets the
+ * process die with the same status.  Installed when the CX program loads this DLL; no product bytes. */
+static LONG WINAPI edge_crash_report(EXCEPTION_POINTERS *ep) {
+    char buf[MAX_PATH + 256];
+    HMODULE m = 0;
+    void *at = ep->ExceptionRecord->ExceptionAddress;
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)at, &m);
+    char name[MAX_PATH] = "?";
+    if (m) GetModuleFileNameA(m, name, sizeof name);
+    int n = _snprintf_s(buf, sizeof buf, _TRUNCATE,
+                        "crash code=0x%08lx addr=%p module=%s base=%p off=0x%llx rip=%p rsp=%p rsp_mod16=%llu\n",
+                        (unsigned long)ep->ExceptionRecord->ExceptionCode, at, name, (void *)m,
+                        m ? (unsigned long long)((char *)at - (char *)m) : 0ull, (void *)ep->ContextRecord->Rip,
+                        (void *)ep->ContextRecord->Rsp, (unsigned long long)(ep->ContextRecord->Rsp & 15));
+    DWORD w;
+    if (n > 0) WriteFile(GetStdHandle(STD_ERROR_HANDLE), buf, (DWORD)n, &w, 0);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID r) {
+    (void)h;
+    (void)r;
+    if (reason == DLL_PROCESS_ATTACH) SetUnhandledExceptionFilter(edge_crash_report);
+    return TRUE;
 }
