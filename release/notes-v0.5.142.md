@@ -17,7 +17,7 @@
 
 | Issue | Affected releases | Fixed in |
 |---|---|---|
-| The x86_64 default backend could reject calls through a cast function pointer whose parameter list included an inline function-pointer declaration. Nested callbacks now compile, including calls through arrays and record fields. | v0.5.140 to v0.5.141 | v0.5.142 |
+| A regression introduced in v0.5.140 caused the x86_64 default backend to reject calls through a cast function pointer whose parameter list included an inline function-pointer declaration. Nested callbacks now compile, including calls through arrays and record fields. | v0.5.140 to v0.5.141 | v0.5.142 |
 | In Linux containers, `cx_rmtree` could mistake a regular file on overlayfs for a mount point and refuse to clean up a directory. Cross-device directories are still refused. | Since v0.5.129 | v0.5.142 |
 | The default Windows x86_64 backend rejected casts to host function pointers returning records. It now handles the hidden structure-return pointer (sret). | v0.5.140 to v0.5.141 | v0.5.142 |
 | The default ARM64 backend lacked `cfmakeraw`. Both default macOS backends now also match the host library's handling of the high bits of `c_lflag`. | Affected ARM64 and macOS builds | v0.5.142 |
@@ -37,7 +37,8 @@
 
 ## Freeze evidence
 
-- Thin slice: M1 done (target v0.5.140), shared 2%
+- Thin slice: M1 done (v0.5.140); M2 partial (v0.5.142: lnx/x86_64 + osx/x86_64; rest v0.5.143).
+- `check-thin-slice` output: `Thin slice: M1 done (target v0.5.140), shared 2%`
 - Batch 4 APE run 50576333024: four shared entries, 113,936 shared bytes, zero alerts. The unsigned package was 5,049,296 bytes. All six targets verified the same digest.
 - The installed payload matched native conversion on 1,000,000 Linux x86_64 cases and 100,000 Intel macOS cases with seed `0x123456789abcdef1`. Both targets detected the ties-to-even rounding mutation and passed read-only cache, concurrent cold start, cache repair and missing or corrupt sidecar checks.
 - Behavioural run 50576332935: native specifications passed on all six targets. The Windows x86_64 benchmark measured 220.6 ps of additional cost per call.
