@@ -45,7 +45,7 @@ This index registers maintained design documents; the roadmap below tracks the r
 
 - Compiler and runtime: `plans/asm-and-builtins.md`, `plans/bootstrap-pin-v0.5.139-eval.md`, `plans/check-native-entry.md`, `plans/cxrt-private-names.md`, `plans/indirect-call-abi.md`,
   `plans/g6-embed-blob.md`, `plans/p5-aot-block-cache.md`, `plans/p5-tape-ir-design.md`,
-  `plans/o1-abi-matrix.md`, `plans/p9-libc-bridge.md`, `plans/win64-unannotated-fnptr-abi-design.md`,
+  `plans/linux-strict-host-interop.md`, `plans/o1-abi-matrix.md`, `plans/p9-libc-bridge.md`, `plans/win64-unannotated-fnptr-abi-design.md`,
   `plans/runtime-single-source.md`, `plans/tape-bench-metric.md`, `plans/threads-design.md`,
   `plans/track-l-thin-slices.md`, `plans/wasm32-design.md`.
 - Interfaces and platforms: `plans/p2-cli-design.md`, `plans/p3-workspace-design.md`,
