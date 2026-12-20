@@ -2,24 +2,73 @@
 
 - **Version**: `v0.5.143`
 - **Pinned `cx-pkgs` commit**: `54d9f8638295b6124aab4de12ebd332e71e60876`
-- Release tag: Pending
-- Release assets (six targets): Pending
-- Windows Authenticode signing: Pending
-- Final SHA-256 checksums: Pending
+- Release assets: `cx.com`, `SHA256SUMS.txt`, `cx.com.prov.tsv`.
+- Release tag, Windows Authenticode signature and final checksums: pending qualification.
 
 ## Behaviour Changes
 
-- Darwin `libSystem` imports now affect only the translation unit that declares them. An `fcntl` import in another file no longer changes how the default backend sets close-on-exec flags.
-
-- The Tape backend now supports `strpbrk` from `<string.h>`.
-
-- On glibc Linux x86_64, programs naming `dlopen` or `dlsym` use the System V ABI for calls through function pointers and callbacks on both backends. Run host library code on the main thread. Passing a variadic CX callback is rejected with `CXM-sysv-variadic-callback`. This support does not extend to musl or Linux arm64.
-
-- Rename user identifiers starting with `__cx_`. Both backends now reject this reserved prefix with `CXM-reserved-prefix`.
-- Replace qualified `#pragma cx dock` directives with bare `#pragma cx dock`. Qualifiers now produce `CXM-pragma-dock-removed`.
+- Both backends reject user identifiers beginning with `__cx_` (`CXM-reserved-prefix`). Rename them. The F11 override `--cx-internal` is for runtime builds and tests only; it is not inherited by child compilations.
+- Qualified `#pragma cx dock` directives are now errors (`CXM-pragma-dock-removed`), not warnings. Use bare `#pragma cx dock` instead.
+- On Darwin, use `#pragma cx import "libSystem" fcntl` with a matching C prototype to request a library binding. Only the declaring translation unit opts in. Other units retain their inline system calls. Conflicting prototypes and unpatched Mach-O thunks are rejected.
+- On glibc Linux x86_64, programs naming `dlopen` or `dlsym` use the System V ABI for indirect host calls and callbacks on both backends (S3). Passing a variadic CX callback is rejected with `CXM-sysv-variadic-callback`; internal variadic calls are unchanged.
 
 ## Fixed In
 
 | Issue | Affected releases | Fixed in |
 |---|---|---|
-| On Windows x86_64, structured exceptions (SEH) raised through Tape callbacks could crash the process instead of reaching the host handler. Both backends now unwind these callbacks correctly. | v0.5.142 | v0.5.143 |
+| On Windows x86_64, a structured exception raised through a Tape callback could crash the process before reaching the host handler. Tape now unwinds these frames correctly. | v0.5.142 | v0.5.143 |
+
+## New Features and Improvements
+
+- Darwin lowers plain `errno` reads through the thread-local error accessor. Both backends preserve the value in nested expressions, including functions with an odd number of eight-byte stack locals.
+- The first two pure C library batches move string and character operations, integer conversion, string duplication, environment and temporary-file helpers into `base/libc/`. Tape now supports `strpbrk` from `<string.h>`.
+- The Linux x86_64 host ABI checks are mandatory; `facts/o1-host-observed.tsv` has no outstanding cases. The boundary suite checks both backends against GCC and rejects variadic callbacks.
+
+## Known issues and scope
+
+- Run host library code on the main thread. S3 does not cover musl or Linux arm64.
+- Track L M2 remains partial. It ships on `lnx/x86_64` and `osx/x86_64`. The remaining three slices (`win/x86_64`, `lnx/arm64` and `osx/arm64`) are scheduled for v0.5.144.
+
+## Verification changes
+
+- `tools/check-base.cx` checks plain C99 compilation, compares results with the host libc and rejects stubs. Dedicated `pkgs-check/**` pushes test a pinned package revision against a selected APE artifact without starting the regular compiler workflows.
+- Tape timing alternates default-first and Tape-first pairs (ABAB sampling). Each benchmark uses the pooled median of paired Tape/default ratios. Independent medians remain diagnostic. The freeze check retains 138 samples and the 1.06 geometric-mean ceiling.
+- Mutation shard 6 uses eight workers. The rounding mutation keeps the exact halfway cases and uses 2,000 generated cases; the separate million-case check remains in place.
+
+## Size report
+
+`SIZE_BUDGET` reports growth rather than rejecting a build on size alone. Invalid package layouts, corrupt data and failed source restoration still block release. These are unsigned build measurements, not signed download sizes.
+
+| Component (bytes) | v0.5.142 | v0.5.143 | Change |
+|---|---:|---:|---:|
+| Standalone x86_64 ELF | 2,585,144 | 2,675,200 | +90,056 |
+| Standalone arm64 ELF | 3,183,904 | 3,285,152 | +101,248 |
+| APE | 5,049,296 | 5,209,664 | +160,368 |
+| Windows x86_64 slice | 2,550,784 | 2,636,288 | +85,504 |
+| Linux x86_64 slice | 577,552 | 596,770 | +19,218 |
+| Linux arm64 slice | 586,161 | 604,329 | +18,168 |
+| macOS x86_64 slice | 598,816 | 617,471 | +18,655 |
+| macOS arm64 slice | 617,924 | 636,719 | +18,795 |
+| Linux arm64 shared ELF before compression | Not tracked | 3,194,624 | Not comparable |
+| Mini bootstrap | 678,688 | 702,976 | +24,288 |
+
+The S3 step added 104,736 bytes to the APE. Every host compiler carries the Linux x86_64 code generator for cross-compilation. The Windows slice stores that code uncompressed; Linux and macOS slices are compressed. The S3 increase in the mini bootstrap came from embedded compressed sources, not its native launchers. Darwin imports and the other compiler changes account for the remaining net growth.
+
+## Freeze evidence
+
+The generated table below describes the pre-freeze Batch 4 candidate `e09764d7` (tree `2535bf13`). It is not a sign-off on the freeze commit. Final qualification and signed checksums are recorded separately.
+
+## Platform status (auto-generated from run 50612995066)
+
+| Job | Status | Conclusion | Failed Step / Note |
+|---|---|---|---|
+| mac-m4pro (darwin-arm64) | completed | PASS | - |
+| plan-matrix | completed | PASS | - |
+| macos-26-x86_64 kit | completed | PASS | - |
+| windows-x86_64 | completed | PASS | - |
+| macos-x86_64 | completed | PASS | - |
+| windows-arm64 | completed | PASS | - |
+| linux-arm64 | completed | PASS | - |
+| linux-x86_64 | completed | PASS | - |
+| macos-arm64 | completed | PASS | - |
+| macos-26-x86_64 | completed | PASS | - |
