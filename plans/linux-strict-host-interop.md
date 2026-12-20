@@ -76,8 +76,13 @@
   - Unaffected: CX's own direct and pointer calls of variadic functions.
 - **Long double** has no SysV shape. Such pointers and calls stay in the Tape convention, which host code
   cannot reach; the default backend refuses long double through pointers as before.
-- **Libc and platforms.** Only glibc and x86-64 are covered. musl (`/lib/ld-musl-x86_64.so.1`) and
-  lnx/arm64 (`R_AARCH64_GLOB_DAT`) are not wired.
+- **Libc and platforms.** Only glibc and x86-64 are covered. musl (`/lib/ld-musl-x86_64.so.1`) is not
+  wired.
+- **lnx/arm64 refuses dynamic loading.** No dynamic ELF is written there yet (`R_AARCH64_GLOB_DAT`, the
+  AAPCS64 boundary). References to `dlopen` or `dlsym` in function bodies or initializers (not file-scope
+  prototypes, comments or strings) fail before code generation, on both backends, with `cx: CXM-dynamic-elf-target:
+  target=lnx/arm64 symbol=<name>: dynamic loading needs a dynamic ELF, written for lnx/x86_64 only`, and
+  writes no output. Other lnx/arm64 programs are unchanged.
 - **Threads.** Signal handlers and threads created by the CX runtime set their own TLS. Host library code
   must run on the main thread.
 
@@ -94,6 +99,8 @@
     - records of two floats and of float + int, as arguments and results, in both directions;
     - `hc3-float-arg`, `hc3-callback-double` and `hc3-callback-float`.
   - Negative control: `tests/linux-sysv-boundary-variadic.c` must be refused on both backends.
+  - lnx/arm64: the same caller must be refused with `CXM-dynamic-elf-target` on both backends, and
+    `tests/linux-dynamic-elf-mention.c` (the loader named only in a comment and a string) must still build.
 - Mutants killed by it:
   - `sysv-bridge-float-not-narrowed`;
   - `sysv-entry-float-not-widened`;

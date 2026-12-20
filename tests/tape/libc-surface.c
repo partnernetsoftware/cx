@@ -6,6 +6,8 @@
 #include <inttypes.h>
 #include <locale.h>
 #include <limits.h>
+#include <errno.h>
+#include <sys/mman.h>
 
 char *strdup(const char *);
 
@@ -35,6 +37,10 @@ int main(void) {
     v[0] = 7;
     qsort(v, 3, sizeof(int), compare);
     CHECK(qsort, v[0] == 3 && v[1] == 5 && v[2] == 7);
+    errno = 0;
+    CHECK(mprotect, mprotect((void *)1, 4096, PROT_READ) == -1 && errno == EINVAL);
+    errno = 0;
+    CHECK(munmap, munmap((void *)1, 4096) == -1 && errno == EINVAL);
     CHECK(imaxabs, imaxabs(-4294967297L) == 4294967297L);
     imaxdiv_t d = imaxdiv(-17, 5);
     CHECK(imaxdiv, d.quot == -3 && d.rem == -2);

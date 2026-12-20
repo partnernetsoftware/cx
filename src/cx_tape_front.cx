@@ -9,7 +9,6 @@
 static FILE *g_tf_fp = 0;
 static int g_fe_no_bounds = 0;
 static int g_fe_in_addr_of = 0;
-static int g_fe_bounds_fail_used = 0;
 enum { FE_MAX_IND = 8 };
 static char g_fe_ind_name[FE_MAX_IND][64];
 static int g_fe_ind_max[FE_MAX_IND];
@@ -76,6 +75,56 @@ static int fe_ind_body_clean(const char *p, const char *name) {
         if (*p == '&' || (*p == '+' && p[1] == '+') || (*p == '-' && p[1] == '-')) {
             const char *q = fe_ind_ws(p + (*p == '&' ? 1 : 2));
             if (strncmp(q, name, nlen) == 0 && !((q[nlen] >= 'a' && q[nlen] <= 'z') || (q[nlen] >= 'A' && q[nlen] <= 'Z') || (q[nlen] >= '0' && q[nlen] <= '9') || q[nlen] == '_')) return 0;
+        }
+        p++;
+    }
+    return 0;
+}
+/* A bounds check hoisted to the loop bound holds only when every access in the body runs on every
+   iteration up to that bound: no branch (if, switch, ?:, &&, ||) and no early exit (break, return,
+   goto, exit, abort, longjmp).  sqlite's balance_nonroot indexes apDiv[i] only when i < nOld-1, with
+   apDiv two long and nOld three. A nested loop may also guard an access: only skip a canonical
+   zero-based loop with the same strict upper bound, which runs whenever the outer loop runs. */
+static int fe_ind_body_straight(const char *p, const char *bound, int inclusive) {
+    static const char *const words[] = {"if", "else", "switch", "case", "default", "while", "do", "break",
+                                        "return", "goto", "exit", "_exit", "abort", "longjmp", "siglongjmp"};
+    p = fe_ind_ws(p);
+    int depth = 0, single = (*p != '{');
+    if (!single) { depth = 1; p++; }
+    while (*p) {
+        if (p[0] == '/' && p[1] == '*') { p += 2; while (*p && !(p[0] == '*' && p[1] == '/')) p++; if (*p) p += 2; continue; }
+        if (p[0] == '/' && p[1] == '/') { p += 2; while (*p && *p != '\n') p++; continue; }
+        if (*p == 34 || *p == 39) { char q = *p++; while (*p && *p != q) { if (*p == '\\' && p[1]) p++; p++; } if (*p) p++; continue; }
+        if (*p == '{') { depth++; p++; continue; }
+        if (*p == '}') { if (!depth) return 0; if (--depth == 0) return 1; p++; continue; }
+        if (single && *p == ';' && depth == 0) return 1;
+        if (*p == '?' || (p[0] == '&' && p[1] == '&') || (p[0] == '|' && p[1] == '|')) return 0;
+        if ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || *p == '_') {
+            const char *s = p;
+            while ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || *p == '_') p++;
+            if (p - s == 3 && !memcmp(s, "for", 3)) {
+                char idx[64], id[64];
+                int start;
+                p = fe_ind_ws(p);
+                if (inclusive || *p++ != '(' || !fe_ind_ident(&p, id, sizeof id) || strcmp(id, "int") ||
+                    !fe_ind_ident(&p, idx, sizeof idx) || !strcmp(idx, bound)) return 0;
+                p = fe_ind_ws(p);
+                if (*p++ != '=' || !fe_ind_uint(&p, &start) || start != 0) return 0;
+                p = fe_ind_ws(p);
+                if (*p++ != ';' || !fe_ind_ident(&p, id, sizeof id) || strcmp(id, idx)) return 0;
+                p = fe_ind_ws(p);
+                if (*p++ != '<' || !fe_ind_ident(&p, id, sizeof id) || strcmp(id, bound)) return 0;
+                p = fe_ind_ws(p);
+                if (*p++ != ';' || !fe_ind_ident(&p, id, sizeof id) || strcmp(id, idx)) return 0;
+                p = fe_ind_ws(p);
+                if (strncmp(p, "++", 2)) return 0;
+                p = fe_ind_ws(p + 2);
+                if (*p++ != ')') return 0;
+                continue;
+            }
+            for (size_t w = 0; w < sizeof words / sizeof words[0]; w++)
+                if ((size_t)(p - s) == strlen(words[w]) && !memcmp(s, words[w], (size_t)(p - s))) return 0;
+            continue;
         }
         p++;
     }
@@ -170,7 +219,8 @@ static int tf_fputc(int c, FILE *fp) {
 #define fputc tf_fputc
 
 struct FeAttrs {
-    int align, packed, layout, priority[2], ms_abi;
+    int align, packed, layout, priority[2], ms_abi, weak;
+    int text; /* section(".text"): a constant object placed in the read-only executable segment */
 };
 
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
@@ -272,6 +322,7 @@ struct FeFunction {
     char asm_name[FE_NAME_CAP];
     int record[FE_MAX_ARGS]; /* sid + 1 for by-value parameters */
     int has_record, priority[2], definition, cb, unit;
+    int strong, weak_bodies; /* a strong definition seen; weak definitions emitted (the first is the fallback) */
     int prototype; /* Visible file-scope signature; old-style definitions have only an ABI cb. */
     int referenced, ref_unit, implicit_arity;
 };
@@ -280,6 +331,7 @@ struct FeGlobal {
     char name[FE_NAME_CAP];
     char asm_name[FE_NAME_CAP];
     int type, align, defined, initialized, cb, unit, ref_unit;
+    int text; /* placed in the code segment with its initializer bytes, not in .bss */
 };
 
 struct FeLocal {
@@ -307,10 +359,10 @@ struct FeTypedef {
 struct FeEnumerator {
     char name[FE_NAME_CAP];
     int64_t val;
-    int order;
+    int order, type; /* type: FT_INT, or as GCC for a value outside int: FT_UINT, FT_LONG, FT_ULONG */
 };
 
-struct FeEnumTag { char name[FE_NAME_CAP]; };
+struct FeEnumTag { char name[FE_NAME_CAP]; int type; }; /* type: the underlying integer type */
 
 struct FeSymbols {
     struct FeLocal *locals;
@@ -364,11 +416,17 @@ struct TapeRuntime {
     const char *(*net_res)(void);
     const char *(*net_gai)(void);
     const char *(*sleep_source)(const char *);
+    const char *(*rmtree_source)(int);
     int darwin;
     int heap_check;
     int win;
     int (*static_cross_unit)(const char *, int, int);
+    int (*location)(const char *, char *, size_t); /* "file:line" of a source position, for trap messages */
 };
+
+/* A Tape-inserted runtime check (bounds, stack, arena): each failing check jumps to its own stub. */
+enum { FE_TRAP_BOUNDS, FE_TRAP_STACK, FE_TRAP_ARENA };
+struct FeTrap { int kind; char where[192]; };
 
 typedef struct {
     char name[FE_NAME_CAP];
@@ -440,6 +498,7 @@ typedef struct {
     int cur_ret_type;
     int cur_ret_record, cur_result_off;
     int fn_scope;
+    int cur_weak; /* the body being emitted is weak definition number cur_weak of its function, else 0 */
     FeArena arena;
     FeCall call;
     const char *cur_name;
@@ -450,6 +509,9 @@ typedef struct {
     const struct TapeRuntime *win_rt;
     const char *(*sleep_source)(const char *);
     int (*static_cross_unit)(const char *, int, int);
+    struct FeTrap *traps;
+    int ntraps, trap_cap;
+    const char *cur_fn_pos; /* the current function's name in the source, the location of its frame checks */
     int win_pe;
     int win_x64; /* win/x86_64: function-pointer values are MS x64 entries (__cxmse.*), pointer calls MS */
     int sysv_host; /* lnx/x86_64 loading host libraries: pointer values are SysV entries, pointer calls SysV */
@@ -662,12 +724,15 @@ static int fe_ordinary(Fe *f, const char *name, int wanted) {
     return kind == wanted ? id : -1;
 }
 
-static int fe_find_enum(Fe *f, const char *name, int64_t *out) {
+static int fe_find_enum_typed(Fe *f, const char *name, int64_t *out, int *type) {
     int id = fe_ordinary(f, name, 2);
     if (id < 0) return 0;
     *out = f->symbols.enums[id].val;
+    if (type) *type = f->symbols.enums[id].type;
     return 1;
 }
+
+static int fe_find_enum(Fe *f, const char *name, int64_t *out) { return fe_find_enum_typed(f, name, out, 0); }
 
 static int fe_find_loc(Fe *f, const char *name) { return fe_ordinary(f, name, 0); }
 
@@ -902,7 +967,7 @@ static int fe_pool_literal(Fe *f, int width, int *count) {
     return fe_add_str(f, (const char *)bytes, *count * width, owned);
 }
 
-static int fe_eat_enum_type(Fe *f);
+static int fe_eat_enum_type(Fe *f, int *type);
 static int fe_type_fp(int type);
 static int fe_sizeof_operand(Fe *f, int evaluate);
 static int fe_sizeof_type(Fe *f, int *size);
@@ -1126,6 +1191,21 @@ static int fe_vm_type(Fe *f, int type) {
     return 0;
 }
 
+static int fe_table_reserve(Fe *f, void **table, int *cap, int need, size_t elem);
+
+/* Register a Tape-inserted check at source position POS; its stub __c_trap<n> writes
+   "cx: <reason> at <file>:<line>" to stderr and exits with 125 (2:cc).  Returns n, or -1 on error. */
+static int fe_trap(Fe *f, int kind, const char *pos) {
+    if (!fe_table_reserve(f, (void **)&f->traps, &f->trap_cap, f->ntraps, sizeof *f->traps)) return -1;
+    struct FeTrap *t = &f->traps[f->ntraps];
+    t->kind = kind;
+    if (!pos || !f->runtime || !f->runtime->location || !f->runtime->location(pos, t->where, sizeof t->where))
+        snprintf(t->where, sizeof t->where, "function %s", f->cur_name ? f->cur_name : "(startup)");
+    /* checks of one line share the previous stub */
+    if (f->ntraps && t[-1].kind == kind && !strcmp(t[-1].where, t->where)) return f->ntraps - 1;
+    return f->ntraps++;
+}
+
 static void fe_emit_size(Fe *f, int type, const char *dst, const char *tmp, const char *test) {
     int size = fe_type_size(f, type);
     if (size || fe_zero_sized(f, type)) {
@@ -1138,8 +1218,8 @@ static void fe_emit_size(Fe *f, int type, const char *dst, const char *tmp, cons
     if (extent < 0) fprintf(f->out, "load64 %s r7 %d\n", tmp, -extent - 1);
     else fprintf(f->out, "imm %s %d\n", tmp, extent);
     /* The bound and element size are checked before multiplication. */
-    fprintf(f->out, "mul64 %s %s %s\nimm %s %d\nule64 %s %s %s\njumpz %s __c_arena_fail\n",
-            dst, dst, tmp, tmp, FE_ARENA_CAP, test, dst, tmp, test);
+    fprintf(f->out, "mul64 %s %s %s\nimm %s %d\nule64 %s %s %s\njumpz %s __c_trap%d\n",
+            dst, dst, tmp, tmp, FE_ARENA_CAP, test, dst, tmp, test, fe_trap(f, FE_TRAP_ARENA, f->p));
 }
 
 /* Make room for index `need` in a growable table of `elem`-byte entries. */
@@ -1165,7 +1245,7 @@ static void fe_push_vm(Fe *f, int end_off) {
     a->vm = a->nvms++;
 }
 
-enum { FE_DECL_OPTIONAL = 1, FE_DECL_PARAM = 2, FE_DECL_PROTO = 4 };
+enum { FE_DECL_OPTIONAL = 1, FE_DECL_PARAM = 2, FE_DECL_PROTO = 4, FE_DECL_FIELD = 8 };
 
 static void fe_capture_bound(Fe *f, int off) {
     int keep = f->next_off;
@@ -1174,7 +1254,7 @@ static void fe_capture_bound(Fe *f, int off) {
     if (f->err || !fe_int_type(f->last_type) || !fe_eat(f, "]")) { f->err = 1; return; }
     f->next_off = keep;
     fprintf(f->out, "imm r1 1\nsub64 r1 r0 r1\nimm r2 %d\nult64 r1 r1 r2\n"
-                    "jumpz r1 __c_arena_fail\nstore64 r7 %d r0\n", FE_ARENA_CAP, off);
+                    "jumpz r1 __c_trap%d\nstore64 r7 %d r0\n", FE_ARENA_CAP, fe_trap(f, FE_TRAP_ARENA, f->p), off);
     f->arena.needed = 1;
 }
 
@@ -1209,7 +1289,8 @@ static int fe_array_suffix(Fe *f, int elem, int limit, int flags) {
         uint64_t n = star ? 0 : (uint64_t)fe_iconst(f);
         if (star) extent = fe_prototype_bound(f, 0);
         else if (!f->err && fe_eat(f, "]")) {
-            if (!n || n > (uint64_t)(variable ? -limit : limit)) { f->err = 1; return 0; }
+            /* a GNU zero-length member array is a flexible array member (extent 0) */
+            if ((!n && !(flags & FE_DECL_FIELD)) || n > (uint64_t)(variable ? -limit : limit)) { f->err = 1; return 0; }
             extent = (int)n;
         } else {
             if (!variable || was_err) { f->err = 1; return 0; }
@@ -1343,7 +1424,12 @@ static int fe_eat_type_attrs(Fe *f, struct FeAttrs *attrs, int context) {
             if (!type || !fe_eat(f, ")") || (type & FT_STRUCT)) { f->err = 1; return 0; }
             got = 1; continue;
         }
-        if (!got && fe_eat_enum_type(f)) { got = 1; continue; }
+        int etype = FT_INT;
+        if (!got && fe_eat_enum_type(f, &etype)) {
+            got = 1;
+            if (etype != FT_INT) type = etype;
+            continue;
+        }
         if (!got) {
             const char *tv = f->p;
             char tn[FE_NAME_CAP];
@@ -1490,6 +1576,14 @@ static const char *fe_fn_label(Fe *f, int fi, char label[32]) {
     if (fn->asm_name[0]) return fn->asm_name;
     if (!fn->unit) return fn->name;
     snprintf(label, 32, "__cx_static_fn_%d", fi);
+    return label;
+}
+
+/* The label a definition's body starts at: a weak body gets its own, and the function's name is bound
+   after the last unit to the strong body or, without one, to the first weak body. */
+static const char *fe_def_label(Fe *f, int fi, char label[32]) {
+    if (!f->cur_weak) return fe_fn_label(f, fi, label);
+    snprintf(label, 32, "__cx_weak_fn_%d_%d", fi, f->cur_weak);
     return label;
 }
 
@@ -1740,7 +1834,7 @@ static int fe_decl_shape(Fe *f, int type, char *name, int flags, int limit, int 
         *cb = fe_callback_params(f, type, *cb);
         if (fn_ms_abi && *cb > 0) f->callbacks.cb[*cb].ms_abi = 1;
         type = FT_VOID;
-    } else type = fe_array_suffix(f, type, limit, suffix | (nested ? 0 : flags & FE_DECL_PARAM));
+    } else type = fe_array_suffix(f, type, limit, suffix | (nested ? 0 : flags & (FE_DECL_PARAM | FE_DECL_FIELD)));
     if (nested) type = fe_nested_pointer(f, type, nested);
     if (inner != FT_CHAR) {
         if (fe_type_element(f, inner) != FT_CHAR) { f->err = 1; return 0; }
@@ -1872,9 +1966,11 @@ static int64_t fe_const_unary(Fe *f, int i, int cb, int *result) {
             *result = fe_atomic_call(f, name, 13, 0, &sig, &folded);
             return folded;
         }
-        if (!fe_find_enum(f, name, &v) && !fe_abi_const(f, name, &v) &&
-            (strcmp(name, "NULL") || fe_find_loc(f, name) >= 0 ||
-                                     fe_find_glob(f, name) >= 0)) f->err = 1;
+        int etype = FT_INT;
+        if (fe_find_enum_typed(f, name, &v, &etype)) {
+            if (etype != FT_INT) *result = etype;
+        } else if (!fe_abi_const(f, name, &v) &&
+                   (strcmp(name, "NULL") || fe_find_loc(f, name) >= 0 || fe_find_glob(f, name) >= 0)) f->err = 1;
         return v;
     }
     uint64_t value;
@@ -1964,44 +2060,79 @@ static int64_t fe_iconst(Fe *f) {
     return fe_const_expr(f, 1, -1, 0, &type);
 }
 
-static int fe_eat_enum_type(Fe *f) {
+/* GCC: an enumerator outside int is unsigned int, else long, else unsigned long; the enumeration's
+   underlying type is int while every value fits int, else the first of those that holds them all. */
+static int fe_enum_value_type(int64_t value, int unsigned64) {
+    if (unsigned64 && value < 0) return FT_ULONG;
+    if (value >= -2147483648LL && value <= 2147483647) return FT_INT;
+    return value >= 0 && value <= 4294967295LL ? FT_UINT : FT_LONG;
+}
+
+static int fe_eat_enum_type(Fe *f, int *type) {
     if (!fe_eat(f, "enum")) return 0;
     char tag[FE_NAME_CAP];
     int named = fe_ident(f, tag, sizeof(tag));
     if (!fe_eat(f, "{")) {
         if (named)
             for (int i = f->symbols.nenum_tags; i > 0; i--)
-                if (!strcmp(f->symbols.enum_tags[i - 1].name, tag)) return 1;
+                if (!strcmp(f->symbols.enum_tags[i - 1].name, tag)) {
+                    *type = f->symbols.enum_tags[i - 1].type;
+                    return 1;
+                }
         f->err = 1;
         return 0;
     }
+    int tag_id = -1;
     if (named) {
         int id = f->symbols.nenum_tags;
         struct FeEnumTag *items = fe_reserve(f, f->symbols.enum_tags, &f->symbols.enum_tag_cap, id, sizeof(*items));
         if (!items) return 0;
         f->symbols.enum_tags = items;
         strcpy(items[id].name, tag);
+        items[id].type = FT_INT;
+        tag_id = id;
         f->symbols.nenum_tags++;
     }
-    int64_t value = 0;
+    int64_t value = 0, lo = 0, hi = 0;
+    int vtype = FT_INT, uns64 = 0, first = f->symbols.nenums;
     for (;;) {
         char name[FE_NAME_CAP];
         if (!fe_ident(f, name, sizeof(name))) { f->err = 1; return 0; }
-        if (fe_eat(f, "=")) value = fe_iconst(f);
-        if (f->err || value < -2147483648LL || value > 2147483647) {
-            f->err = 1; return 0;
+        if (fe_eat(f, "=")) {
+            int ctype = FT_INT;
+            value = fe_const_expr(f, 1, -1, 0, &ctype);
+            vtype = fe_enum_value_type(value, (ctype & FT_UNSIGNED) && (ctype & FT_RANK) >= FT_LONG);
+        } else if (vtype == FT_ULONG ? value == 0 : value == INT64_MIN || (vtype == FT_INT && value == 2147483648LL)) {
+            f->err = 1; return 0;  /* the previous value + 1 overflowed its type, as GCC refuses */
+        } else {
+            vtype = fe_enum_value_type(value, vtype == FT_ULONG);
         }
+        if (f->err) return 0;
+        if (vtype == FT_ULONG) uns64 = 1;
+        else if (value < lo) lo = value;
+        else if (value > hi) hi = value;
+        if (uns64 && lo < 0) { f->err = 1; return 0; }  /* no type holds both */
         int i = f->symbols.nenums;
         struct FeEnumerator *items = fe_reserve(f, f->symbols.enums, &f->symbols.enum_cap, i, sizeof(*items));
         if (!items) return 0;
         f->symbols.enums = items;
         strcpy(items[i].name, name);
         items[i].order = ++f->symbols.binding_order;
-        items[i].val = value++;
+        items[i].type = vtype;
+        items[i].val = value;
+        value = (int64_t)((uint64_t)value + 1u);
         f->symbols.nenums++;
-        if (fe_eat(f, "}")) return 1;
-        if (!fe_eat(f, ",")) { f->err = 1; return 0; }
-        if (fe_eat(f, "}")) return 1;
+        int done = fe_eat(f, "}");
+        if (!done && !fe_eat(f, ",")) { f->err = 1; return 0; }
+        if (done || fe_eat(f, "}")) {
+            *type = uns64 ? FT_ULONG : lo >= -2147483648LL && hi <= 2147483647 ? FT_INT
+                  : lo >= 0 && hi <= 4294967295LL ? FT_UINT : FT_LONG;
+            /* as GCC: an enumerator that does not fit int has the enumeration's type */
+            for (int k = first; k < f->symbols.nenums; k++)
+                if (f->symbols.enums[k].type != FT_INT) f->symbols.enums[k].type = *type;
+            if (tag_id >= 0) f->symbols.enum_tags[tag_id].type = *type;
+            return 1;
+        }
     }
 }
 
@@ -2315,8 +2446,8 @@ named_atom: ;
             ty = fe_type_pointer(f, FT_PTR + fe_plain_char(f));
         } else if (f->darwin && !strcmp(name, "errno")) {
             ty = FT_INT;
-        } else if (fe_find_enum(f, name, &value) || fe_abi_const(f, name, &value) ||
-                   !strcmp(name, "NULL")) ty = FT_INT;
+        } else if (fe_find_enum_typed(f, name, &value, &ty)) {
+        } else if (fe_abi_const(f, name, &value) || !strcmp(name, "NULL")) ty = FT_INT;
         else {
             int hint = fe_expect_args(name);
             if (hint && fe_eat_ch(f, '(')) {
@@ -2387,6 +2518,13 @@ static int fe_uneval_unary(Fe *f, int *align, int *bits, int *sig, struct FeAddr
     }
     int a = 0;
     if (fe_align_query(f, &a) || fe_offsetof(f, &a)) { *align = 8; return FT_ULONG; }
+    if (fe_eat(f, "__builtin_frame_address")) {
+        if (!fe_eat_ch(f, '(')) { f->err = 1; return 0; }
+        (void)fe_iconst(f);
+        if (!fe_eat_ch(f, ')')) { f->err = 1; return 0; }
+        *align = 8;
+        return FT_VOID_PTR;
+    }
     int op = 0;
     if (fe_eat(f, "++") || fe_eat(f, "--")) op = 1;
     else if (fe_eat(f, "&") || fe_eat(f, "*") || fe_eat(f, "+") ||
@@ -2624,8 +2762,23 @@ static int fe_attributes(Fe *f, struct FeAttrs *attrs, int context) {
             else attrs->priority[k] = (int)value + 1;
         } else if (!arg && !strcmp(attr, "ms_abi")) {
             attrs->ms_abi = 1;
-        } else if (arg || (strcmp(attr, "unused") && strcmp(attr, "noinline") &&
-                           strcmp(attr, "always_inline"))) f->err = 1; /* inlining hints */
+        } else if (!arg && context == FE_ATTR_FUNCTION && !strcmp(attr, "weak")) {
+            attrs->weak = 1;
+        } else if (arg && (context == FE_ATTR_FUNCTION || context == FE_ATTR_OBJECT) && !strcmp(attr, "section")) {
+            /* .text places a constant object with the code (read-only, executable); .rodata and .data
+               keep the usual placement; any other section is refused by name (2:cc). */
+            char sect[64];
+            int len = fe_parse_str_lit(f, sect, sizeof sect, 1);
+            if (len < 0 || !fe_eat(f, ")")) { f->err = 1; break; }
+            if (!strcmp(sect, ".text")) attrs->text = 1;
+            else if (strcmp(sect, ".rodata") && strcmp(sect, ".data")) {
+                fprintf(stderr, "cx: CXM-tape-section-unsupported: section '%s' (Tape places objects in .text, "
+                        ".rodata or .data only)\n", sect);
+                f->err = 1;
+                break;
+            }
+        } else if (arg || (strcmp(attr, "unused") && strcmp(attr, "noinline") && strcmp(attr, "always_inline") &&
+                           (context != FE_ATTR_FUNCTION || strcmp(attr, "noreturn")))) f->err = 1; /* hints */
         if (!f->err && !fe_eat(f, ",") && *f->p != ')') f->err = 1;
     }
     if (!f->err && !fe_eat(f, ")")) f->err = 1;
@@ -3678,6 +3831,7 @@ static int fe_builtin_address(Fe *f, const char *reg, const char *name, int n) {
     else if ((n == 4 && !strncmp(name, "getc", 4)) || (n == 5 && !strncmp(name, "fgetc", 5)))
         shape = "n1.d0.f0.r0.v0";
     else if (n == 7 && !strncmp(name, "getchar", 7)) shape = "n0.d0.f0.r0.v0";
+    else if (n == 6 && !strncmp(name, "strlen", 6)) shape = "n1.d0.f0.r0.v0";
     else return 0;
     if (f->win_x64) fprintf(f->out, ".lea %s __cxmse.%s.%.*s\n", reg, shape, label ? (int)strlen(label) : n, label ? label : name);
     else fprintf(f->out, ".lea %s %.*s\n", reg, label ? (int)strlen(label) : n, label ? label : name);
@@ -4572,7 +4726,7 @@ static int fe_try_ind_var(Fe *f, const char *init_p, const char *cond_p, const c
     if (!fe_ind_body_clean(body_p, tok)) return 0;
     int hi_off = -1, hi_sz = 0, hi_uns = 0;
     if (!is_const) {
-        if (strcmp(htok, tok) == 0 || !fe_ind_body_clean(body_p, htok)) return 0;
+        if (strcmp(htok, tok) == 0 || !fe_ind_body_clean(body_p, htok) || !fe_ind_body_straight(body_p, htok, le)) return 0;
         int lid = -1;
         for (int i = f->symbols.nlocs - 1; i >= 0; i--)
             if (strcmp(f->symbols.locals[i].name, htok) == 0) { lid = i; break; }
@@ -4598,6 +4752,12 @@ static void fe_postfix_place(Fe *f) {
     while (!f->err) {
         if (fe_eat(f, "[")) {
             int alen = fe_type_is_array(f->last_type) ? fe_type_extent(f, f->last_type) : 0;
+            /* The C89 struct hack: a trailing one-element member array of a struct is indexed past its
+               declared size, like a flexible array member, so it gets no bounds check (2:cc ruling). */
+            if (alen == 1 && f->place && f->place_sid >= 0 && f->place_field >= 0) {
+                FeStruct *rs = f->symbols.structs[f->place_sid];
+                if (!rs->is_union && f->place_field == rs->nfields - 1) alen = 0;
+            }
             fe_rvalue(f);
             int type = f->last_type, cb = f->callbacks.last_cb;
             if (!fe_type_is_pointer(type)) { f->err = 1; return; }
@@ -4619,8 +4779,8 @@ static void fe_postfix_place(Fe *f) {
             if (alen > 0 && f->runtime && !g_fe_no_bounds && !f->in_const_init) {
                 int limit = fe_bounds_limit(alen, g_fe_in_addr_of, f->p);
                 if (!fe_ind_safe(idx_start, idx_end, limit)) {
-                    g_fe_bounds_fail_used = 1;
-                    fprintf(f->out, "imm r2 %d\nult64 r2 r0 r2\njumpz r2 __c_bounds_fail\n", limit);
+                    fprintf(f->out, "imm r2 %d\nult64 r2 r0 r2\njumpz r2 __c_trap%d\n", limit,
+                            fe_trap(f, FE_TRAP_BOUNDS, idx_start));
                 }
             }
             if (fe_pointer_stride(f, type, "r2")) fprintf(f->out, "mul64 r0 r0 r2\n");
@@ -4697,6 +4857,25 @@ static int fe_expect_call(Fe *f, int argc, int emit) {
 }
 
 static int fe_memory_builtin(Fe *f, const char *name) {
+    if (!strcmp(name, "setjmp")) {
+        fe_assign_value(f);
+        if (f->err || !fe_eat(f, ")")) { f->err = 1; return 1; }
+        fprintf(f->out, "call .setjmp\n");
+        fe_tag(f, FT_INT);
+        return 1;
+    }
+    if (!strcmp(name, "longjmp")) {
+        int first = f->next_off;
+        fe_assign_value(f);
+        if (f->err || !fe_eat(f, ",")) { f->err = 1; return 1; }
+        fe_spill_arg(f);
+        fe_assign_value(f);
+        if (f->err || !fe_eat(f, ")")) { f->err = 1; return 1; }
+        f->next_off = first;
+        fprintf(f->out, "mov r1 r0\nload64 r0 r7 %d\ncall .longjmp\n", first);
+        fe_tag(f, FT_VOID);
+        return 1;
+    }
     int op = !strcmp(name, "memset") ? 1 : !strcmp(name, "memcpy") ? 2 : !strcmp(name, "memcmp") ? 3 :
              !strcmp(name, "__cx_sha256_block") ? 4 : 0;
     if (!op) return 0;
@@ -4805,13 +4984,16 @@ enum {
 #define FPX_BIT_OV      (1ULL << 35)
 #define FPX_SLEEP       (1ULL << 36)
 #define FPX_USLEEP      (1ULL << 37)
+#define FPX_RMTREE      (1ULL << 38)
+#define FPX_SIGACTION   (1ULL << 39)
 
 static void fe_sleep_needs_nanosleep(Fe *f, int n);
 
 struct FeLinuxCall {
     const char *name;
     short x64, arm;
-    char min, max, leading_dir, tail_kind, raw, result;
+    char min, max, leading_dir, tail_kind, raw;
+    int result;
 };
 
 /* One Linux syscall ABI row per direct wrapper. Transformations needing C
@@ -4880,10 +5062,14 @@ static const struct FeLinuxCall fe_linux_calls[] = {
     {"__cx_ppoll",271, 73, 3, 3, 0, 0, 0, FT_INT},
     {"__cx_cwd",  79, 17, 2, 2, 0, 0, 0, FT_LONG},
     {"__cx_rng", 318,278, 3, 3, 0, 0, 0, FT_LONG},
+    {"mmap",       9,222, 6, 6, 0, 0, 0, FT_VOID_PTR},
+    {"mprotect",  10,226, 3, 3, 0, 0, 0, FT_INT},
+    {"munmap",    11,215, 2, 2, 0, 0, 0, FT_INT},
     {"__mmap",     9,222, 6, 6, 0, 0, 1, FT_LONG},
     {"__mprotect",10,226, 3, 3, 0, 0, 1, FT_LONG},
     {"__munmap",  11,215, 2, 2, 0, 0, 1, FT_LONG},
     {"__rt_sigaction",13,134, 4, 4, 0, 0, 1, FT_LONG},
+    {"unlinkat", 263, 35, 3, 3, 0, 0, 0, FT_INT},
     {"__cx_system_sc", 0, 0, 6, 6, 0, 0, 3, FT_LONG},
     {"__syscall6", 0,  0, 6, 7, 0, 0, 2, FT_LONG}
 };
@@ -4903,7 +5089,9 @@ static const struct FePosixCall fe_posix_calls[] = {
     {"unsetenv", FPX_ENV, 0}, {"execv", FPX_ENV, 0},
     {"execvp", FPX_EXECVP, 0}, {"realpath", FPX_REALPATH, 0}, {"canonicalize_file_name", FPX_REALPATH, 0},
     {"remove", FPX_REMOVE, 0},
+    {"cx_rmtree", FPX_RMTREE, FT_INT}, {"cx_rmtree_under", FPX_RMTREE, FT_INT},
     {"atexit", FPX_ATEXIT, 0}, {"abort", FPX_ABORT, FT_VOID},
+    {"sigemptyset", FPX_SIGACTION, FT_INT}, {"sigaction", FPX_SIGACTION, FT_INT}, {"raise", FPX_SIGACTION, FT_INT},
     {"sleep", FPX_SLEEP, FT_UINT, "nanosleep"}, {"usleep", FPX_USLEEP, 0, "nanosleep"},
     {"fopen", FPX_FILE, FT_FILE_PTR}, {"fclose", FPX_FILE, 0},
     {"fdopen", FPX_FILE, FT_FILE_PTR}, {"fflush", FPX_FILE, 0},
@@ -4927,10 +5115,13 @@ static const struct FePosixCall fe_posix_calls[] = {
     {"strncpy", FPX_STRING, 0}, {"memchr", FPX_STRING, 0},
     {"memmove", FPX_STRING, 0}, {"atoi", FPX_STRING, 0},
     {"atol", FPX_STRING, 0}, {"strtok", FPX_STRING, 0},
-    {"strspn", FPX_STRING, FT_ULONG}, {"strcspn", FPX_STRING, FT_ULONG}, {"strpbrk", FPX_STRING, FT_PTR},
+    {"strspn", FPX_STRING, FT_ULONG}, {"strcspn", FPX_STRING, FT_ULONG}, {"strpbrk", FPX_STRING, FT_PTR}, {"strcat", FPX_STRING, FT_PTR},
     {"isdigit", FPX_STRING, 0}, {"isalpha", FPX_STRING, 0},
     {"isalnum", FPX_STRING, 0}, {"isspace", FPX_STRING, 0},
     {"isxdigit", FPX_STRING, 0}, {"tolower", FPX_STRING, 0},
+    {"toupper", FPX_STRING, 0}, {"isupper", FPX_STRING, 0}, {"islower", FPX_STRING, 0},
+    {"isblank", FPX_STRING, 0}, {"iscntrl", FPX_STRING, 0}, {"isprint", FPX_STRING, 0},
+    {"isgraph", FPX_STRING, 0}, {"ispunct", FPX_STRING, 0},
     {"cx_sha256_hex", FPX_HASH, FT_VOID}, {"cx_runv_timeout", FPX_RUNV, 0},
     {"cx_path_join", FPX_PATH_JOIN, FT_INT},
     {"__builtin_popcount", FPX_BIT_OV, FT_INT}, {"__builtin_popcountl", FPX_BIT_OV, FT_INT}, {"__builtin_popcountll", FPX_BIT_OV, FT_INT},
@@ -5810,6 +6001,26 @@ static int fe_emit_posix(Fe *f) {
     else if (group == FPX_ABORT) f->p = f->win_pe ? "void abort(void) { _exit(3); }\n" : "void abort(void) { kill(getpid(), 6); _exit(134); }\n";
     else if (group == FPX_CFMAKERAW) f->p = "void cfmakeraw(void *p) { unsigned int *t = (unsigned int *)p; unsigned char *c = (unsigned char *)p; if (!t) return; t[0] &= ~0x5ebu; t[1] &= ~1u; t[2] = (t[2] & ~0x130u) | 0x30u; t[3] &= ~0x804bu; c[22] = 0; c[23] = 1; }\n";
     else if (group == FPX_NET_ENDIAN) f->p = "unsigned short htons(unsigned short x){return (unsigned short)((x<<8)|(x>>8));} unsigned short ntohs(unsigned short x){return (unsigned short)((x<<8)|(x>>8));} unsigned int htonl(unsigned int x){return ((x&0xffu)<<24)|((x&0xff00u)<<8)|((x>>8)&0xff00u)|((x>>24)&0xffu);} unsigned int ntohl(unsigned int x){return ((x&0xffu)<<24)|((x&0xff00u)<<8)|((x>>8)&0xff00u)|((x>>24)&0xffu);}\n";
+    else if (group == FPX_RMTREE) {
+        const struct TapeRuntime *rt = f->runtime ? f->runtime : f->win_rt;
+        f->p = rt && rt->rmtree_source ? rt->rmtree_source(f->win_pe ? 2 : (f->darwin ? 1 : 0)) : 0;
+        if (!f->p) { f->err = 1; return 0; }
+    }
+    else if (group == FPX_SIGACTION) {
+        if (f->win_pe) { f->err = 1; return 0; }
+        f->p = f->darwin
+            ? "static void (*__cx_sig_fn[64])(int);\n"
+              "static void __cx_sig_tramp(int s){if(s>=0&&s<64&&__cx_sig_fn[s])__cx_sig_fn[s](s);}\n"
+              "static int sigemptyset(void *s){if(s)*(unsigned long*)s=0;return 0;}\n"
+              "static int raise(int sig){return kill(getpid(),sig);}\n"
+              "static int sigaction(int sig,const void *act,void *old){unsigned long ka[2],ko[2];unsigned long tr=(unsigned long)__cx_centry(__cx_sig_tramp);void(*prev)(int)=(sig>=0&&sig<64)?__cx_sig_fn[sig]:0;void(*next)(int)=prev;int upd=0;if(act){const unsigned long *a=(const unsigned long*)act;if(a[0]>1UL&&sig>=0&&sig<64){next=(void(*)(int))a[0];upd=1;ka[0]=tr;}else{if(sig>=0&&sig<64){next=0;upd=1;}ka[0]=a[0];}ka[1]=(a[3]&0xffffffffUL)|((a[1]&0xffffffffUL)<<32);}int r=__sigaction(sig,act?ka:0,old?ko:0);if(r!=0)return r;if(upd)__cx_sig_fn[sig]=next;if(old){unsigned long *o=(unsigned long*)old;o[0]=(ko[0]==tr&&prev)?(unsigned long)prev:ko[0];o[1]=(ko[1]>>32)&0xffffffffUL;o[2]=0;o[3]=ko[1]&0xffffffffUL;}return 0;}\n"
+            : "void __tape_linux_sigret(void);\n"
+              "static void (*__cx_sig_fn[64])(int);\n"
+              "static void __cx_sig_tramp(int s){if(s>=0&&s<64&&__cx_sig_fn[s])__cx_sig_fn[s](s);}\n"
+              "static int sigemptyset(void *s){if(s)*(unsigned long*)s=0;return 0;}\n"
+              "static int raise(int sig){return kill(getpid(),sig);}\n"
+              "static int sigaction(int sig,const void *act,void *old){unsigned long ka[4],ko[4];unsigned long tr=(unsigned long)__cx_centry(__cx_sig_tramp);void(*prev)(int)=(sig>=0&&sig<64)?__cx_sig_fn[sig]:0;void(*next)(int)=prev;int upd=0;if(act){const unsigned long *a=(const unsigned long*)act;if(a[0]>1UL&&sig>=0&&sig<64){next=(void(*)(int))a[0];upd=1;ka[0]=tr;}else{if(sig>=0&&sig<64){next=0;upd=1;}ka[0]=a[0];}ka[1]=a[1]|0x04000000UL;ka[2]=(unsigned long)__tape_linux_sigret;ka[3]=a[3];}long r=__rt_sigaction(sig,act?ka:0,old?ko:0,8);if(r<0&&r>-4096){errno=(int)(-r);return -1;}if(upd)__cx_sig_fn[sig]=next;if(old){unsigned long *o=(unsigned long*)old;o[0]=(ko[0]==tr&&prev)?(unsigned long)prev:ko[0];o[1]=ko[1]&~0x04000000UL;o[2]=ko[2];o[3]=ko[3];}return 0;}\n";
+    }
     else {
         const struct TapeRuntime *rt = f->runtime ? f->runtime : f->win_rt;
         if (!rt) {
@@ -6075,6 +6286,22 @@ static void fe_primary(Fe *f) {
         fe_tag(f, FT_LONG | FT_UNSIGNED);
         return;
     }
+    if (fe_eat(f, "__builtin_frame_address")) {
+        int64_t lvl = -1;
+        if (!fe_eat_ch(f, '(')) f->err = 1;
+        else {
+            lvl = fe_iconst(f);
+            if (!fe_eat_ch(f, ')')) f->err = 1;
+        }
+        if (!f->err && lvl != 0) {
+            fprintf(stderr, "cx: CXM-tape-unsupported: __builtin_frame_address(%lld) only supports level 0\n", (long long)lvl);
+            f->err = 1;
+            return;
+        }
+        fprintf(f->out, "mov r0 r7\n");
+        fe_tag(f, FT_VOID_PTR);
+        return;
+    }
     if (fe_eat(f, "_Generic")) { fe_generic(f, 0, 0, 0, 0); fe_postfix_place(f); return; }
     if (f->in_const_init && (*f->p == '*' || *f->p == '&' || fe_is_literal(f->p, '"'))) {
         f->err = 1; return;
@@ -6231,8 +6458,10 @@ named_call: ;
         return;
     }
     int64_t ev;
-    if (fe_find_enum(f, name, &ev) || fe_abi_const(f, name, &ev)) {
+    int etype = FT_INT;
+    if (fe_find_enum_typed(f, name, &ev, &etype) || fe_abi_const(f, name, &ev)) {
         fprintf(f->out, "imm r0 %lld\n", (long long)ev);
+        if (etype != FT_INT) fe_tag(f, etype);
         return;
     }
     int atomic = name[0] == '_' ? fe_atomic_op(name) : 0;
@@ -6367,6 +6596,14 @@ named_call: ;
         fe_tag(f, FT_VOID + FT_PTR);
         int params[] = {FT_FILE_PTR, 0, (FT_PTR + fe_plain_char(f)) | FT_CONST, 0};
         f->callbacks.last_cb = fe_callback_fp(f, 2, 1, 0, 0, FT_INT, 0, params);
+        return;
+    }
+    if (fi < 0 && !strcmp(name, "strlen")) {
+        f->posix_pending |= FPX_STRING;
+        fe_builtin_address(f, "r0", name, 6);
+        fe_tag(f, FT_VOID + FT_PTR);
+        int params[] = {FT_PTR + FT_CHAR, 0};
+        f->callbacks.last_cb = fe_callback_fp(f, 1, 0, 0, 0, FT_ULONG, 0, params);
         return;
     }
     if (fi < 0 && (!strcmp(name, "getc") || !strcmp(name, "fgetc") || !strcmp(name, "getchar"))) {
@@ -6829,9 +7066,9 @@ static void fe_arena_alloc(Fe *f, int type, int addr_off) {
     fe_emit_size(f, type, "r0", "r1", "r2");
     fprintf(f->out, "imm r1 %d\nadd64 r0 r0 r1\nimm r1 %d\nand64 r0 r0 r1\n"
                     ".lea r2 __c_arena_cur\nload64 r1 r2 0\nadd64 r0 r1 r0\n"
-                    "imm r3 %d\nule64 r3 r0 r3\njumpz r3 __c_arena_fail\n"
+                    "imm r3 %d\nule64 r3 r0 r3\njumpz r3 __c_trap%d\n"
                     "store64 r2 0 r0\nstore64 r7 %d r0\n",
-            FE_MAX_ALIGN - 1, -FE_MAX_ALIGN, FE_ARENA_CAP, off);
+            FE_MAX_ALIGN - 1, -FE_MAX_ALIGN, FE_ARENA_CAP, fe_trap(f, FE_TRAP_ARENA, f->p), off);
     fe_arena_addr(f, "r0", "r2");
     fprintf(f->out, "add64 r0 r0 r1\nstore64 r7 %d r0\n", addr_off);
     fe_push_vm(f, off);
@@ -6854,7 +7091,7 @@ static void fe_frame_finish(Fe *f, int fi) {
          * known. Keep r0/r1, the incoming argument base (r3), and the
          * hidden result pointer (r4) live until the parameter copy. */
         char label[32];
-        if (f->runtime && !f->win_pe) fprintf(out, "%s:\n", fe_fn_label(f, fi, label));
+        if (f->runtime && !f->win_pe) fprintf(out, "%s:\n", fe_def_label(f, fi, label));
         else fprintf(out, "__ca_%d:\n", f->fn_scope);
         fprintf(out, "call __tape_get_sp\nmov r3 r7\nimm r2 %d\nsub64 r7 r6 r2\n"
                      "imm r2 %d\nand64 r7 r7 r2\n",
@@ -6862,7 +7099,7 @@ static void fe_frame_finish(Fe *f, int fi) {
         if (f->runtime && !f->win_pe) {
             fputs(f->thread_start ? "call __tape_thread_guard_get\n" :
                   ".lea r2 __stk_guard\nload64 r2 r2 0\n", out);
-            fputs("ult64 r2 r2 r7\njumpz r2 __c_stack_fail\n", out);
+            fprintf(out, "ult64 r2 r2 r7\njumpz r2 __c_trap%d\n", fe_trap(f, FE_TRAP_STACK, f->cur_fn_pos));
         }
         /* win/x86_64 puts the machine frame the shared UNWIND_INFO of Tape bodies reads at rsp, which stays
          * at r7-mf for the whole body: [rsp] the return address, [rsp+8] the caller's r7, [rsp+16] the entry
@@ -6883,8 +7120,8 @@ static void fe_frame_finish(Fe *f, int fi) {
         fprintf(out, ".lea r2 __c_arena_cur\nload64 r5 r2 0\nstore64 r7 %d r5\n", a->entry_off);
         if (a->fixed_bytes) {
             fprintf(out, "imm r6 %d\nadd64 r5 r5 r6\nimm r6 %d\n"
-                         "ule64 r6 r5 r6\njumpz r6 __c_arena_fail\nstore64 r2 0 r5\n",
-                    fe_aligned(a->fixed_bytes, FE_MAX_ALIGN), FE_ARENA_CAP);
+                         "ule64 r6 r5 r6\njumpz r6 __c_trap%d\nstore64 r2 0 r5\n",
+                    fe_aligned(a->fixed_bytes, FE_MAX_ALIGN), FE_ARENA_CAP, fe_trap(f, FE_TRAP_ARENA, f->cur_fn_pos));
         }
         fprintf(out, "store64 r7 %d r5\n", a->start_off);
     }
@@ -8046,13 +8283,13 @@ static void fe_stmt(Fe *f) {
                 int le = g_fe_ind_le[ind_slot];
                 int sz = g_fe_ind_hi_size[ind_slot];
                 int uns = g_fe_ind_hi_uns[ind_slot];
-                g_fe_bounds_fail_used = 1;
+                int trap = fe_trap(f, FE_TRAP_BOUNDS, f->p);
                 if (sz == 4 && !uns) fprintf(f->out, ".ld r0 r7 %d 4\nimm r1 32\nshl64 r0 r0 r1\nshr64 r0 r0 r1\n", g_fe_ind_hi_off[ind_slot]);
                 else if (sz == 4) fprintf(f->out, ".ld r0 r7 %d 4\n", g_fe_ind_hi_off[ind_slot]);
                 else fprintf(f->out, "load64 r0 r7 %d\n", g_fe_ind_hi_off[ind_slot]);
                 fprintf(f->out, "imm r1 %d\n%s r2 r1 r0\njumpz r2 L%d\n",
                         lo, le ? (uns ? "ule64" : "sle64") : (uns ? "ult64" : "slt64"), l_hret);
-                fprintf(f->out, "imm r1 %d\nule64 r2 r0 r1\njumpz r2 __c_bounds_fail\n", lim - le);
+                fprintf(f->out, "imm r1 %d\nule64 r2 r0 r1\njumpz r2 __c_trap%d\n", lim - le, trap);
             }
             fprintf(f->out, "L%d:\nret\nL%d:\n", l_hret, l_hafter);
         }
@@ -8304,6 +8541,47 @@ static int fe_fn_returning_fnptr(Fe *f) {
     return hit;
 }
 
+/* The initializer of a section(".text") object: an integer scalar or an array of integers, from integer
+   constants, written little-endian into a text-placed data record (".str LABEL N:HEX text"), which the
+   lowerers put in the read-only executable segment.  0 after an error. */
+static int fe_text_object(Fe *f, int gid) {
+    struct FeGlobal *g = &f->symbols.globals[gid];
+    int type = g->type, array = fe_type_is_array(type);
+    int elem = array ? fe_type_element(f, type) : type, width = fe_type_size(f, elem);
+    int extent = array ? fe_type_extent(f, type) : 1;
+    if (!fe_int_type(elem) || width < 1 || width > 8 || extent < 0) { f->err = 1; return 0; }
+    int cap = extent ? extent : 4096, n = 0;
+    unsigned char *bytes = calloc((size_t)cap, (size_t)width);
+    if (!bytes) { f->err = 1; return 0; }
+    int braced = fe_eat(f, "{");
+    if (!array && braced) { free(bytes); f->err = 1; return 0; }
+    do {
+        fe_ws(f);
+        if (braced && *f->p == '}') break;
+        if (n == cap) {
+            if (extent) { free(bytes); f->err = 1; return 0; }
+            unsigned char *grown = realloc(bytes, (size_t)cap * 2 * (size_t)width);
+            if (!grown) { free(bytes); f->err = 1; return 0; }
+            memset(grown + (size_t)cap * (size_t)width, 0, (size_t)cap * (size_t)width);
+            bytes = grown;
+            cap *= 2;
+        }
+        uint64_t v = (uint64_t)fe_iconst(f);
+        if (f->err) { free(bytes); return 0; }
+        for (int b = 0; b < width; b++) bytes[(size_t)n * (size_t)width + (size_t)b] = (unsigned char)(v >> (8 * b));
+        n++;
+    } while (braced && fe_eat(f, ","));
+    if ((braced && !fe_eat(f, "}")) || (array && !extent && !n)) { free(bytes); f->err = 1; return 0; }
+    if (array && !extent) g->type = fe_type_array(f, elem, n);
+    int len = (extent ? extent : n) * width;
+    char label[32];
+    fprintf(f->out, ".str %s %d:", fe_global_label(f, gid, label), len);
+    for (int i = 0; i < len; i++) fprintf(f->out, "%02x", bytes[i]);
+    fputs(" text\n", f->out);
+    free(bytes);
+    return !f->err;
+}
+
 static int fe_file_decl(Fe *f) {
     const char *save = f->p;
     if (fe_eat(f, "typedef")) {
@@ -8377,6 +8655,12 @@ static int fe_file_decl(Fe *f) {
         if (effective > g->align) g->align = effective;
         g->cb = cb;
         if (!ext) g->defined = 1;
+        if (attrs.text) {
+            if (ext || g->initialized || !fe_eat(f, "=")) { f->err = 1; return 1; }
+            g->initialized = g->defined = g->text = 1;
+            if (!fe_text_object(f, gid)) return 1;
+            continue;
+        }
         if (fe_eat(f, "=")) {
             if (g->initialized) { f->err = 1; return 1; }
             g->initialized = g->defined = 1;
@@ -8458,7 +8742,7 @@ static int fe_record_attrs_body(Fe *f, int is_union, const char *tag, struct FeA
             if (flexible) { f->err = 1; return -1; }
             int anon = anonymous && *f->p == ';';
             int cb = type_cb;
-            int type = anon || *f->p == ':' ? shape : fe_decl_shape(f, shape, name, 0, FE_OBJECT_CAP, &cb);
+            int type = anon || *f->p == ':' ? shape : fe_decl_shape(f, shape, name, FE_DECL_FIELD, FE_OBJECT_CAP, &cb);
             int arr = fe_type_is_array(type), count = fe_type_extent(f, type);
             int elem = arr ? fe_type_element(f, type) : type;
             int ptr = fe_type_is_pointer(elem), nested = fe_type_sid(f, elem) >= 0;
@@ -8577,7 +8861,6 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
     if (!out) return -1;
     g_tf_fp = out; g_tf_len = 0;
     g_fe_in_addr_of = 0;
-    g_fe_bounds_fail_used = 0;
     g_fe_nind = 0;
 
     Fe f;
@@ -8732,6 +9015,8 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
         if (ret_dbl == FE_FWIDE || fe_type_is_array(ret_type)) { f.err = 1; break; }
         char fname[FE_NAME_CAP];
         while (fe_attributes(&f, &attrs, FE_ATTR_FUNCTION) && !f.err) {}
+        fe_ws(&f);
+        const char *fname_pos = f.p;
         if (!fe_ident(&f, fname, sizeof(fname))) { f.err = 1; break; }
         while (fe_attributes(&f, &attrs, FE_ATTR_FUNCTION) && !f.err) {}
         if (f.err || !fe_eat(&f, "(")) { f.err = 1; break; }
@@ -8846,19 +9131,30 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
             f.err = 1;
             break;
         }
-        if (f.symbols.functions[fi].definition) { f.err = 1; break; }
-        f.symbols.functions[fi].definition = ++f.symbols.ndefinitions;
+        struct FeFunction *def = &f.symbols.functions[fi];
+        /* weak: one strong definition wins over a weak one; a static or renamed weak function is refused, and
+           so is a second weak definition (the linker would pick one by link order, which units do not keep) */
+        if (attrs.weak && def->weak_bodies) {
+            fprintf(stderr, "cx: CXM-weak-multiple: %s has more than one weak definition\n", fname);
+            f.err = 1;
+            break;
+        }
+        if (attrs.weak ? def->unit || def->asm_name[0] : def->strong) { f.err = 1; break; }
+        if (attrs.weak) f.cur_weak = ++def->weak_bodies;
+        else def->strong = 1;
+        if (!def->definition) def->definition = ++f.symbols.ndefinitions;
         if (f.symbols.nlocs != nparams || (variadic && !nparams)) { f.err = 1; break; }
         f.call.va_first = variadic ? nparams : -1;
         if (variadic) f.next_off = FE_MAX_ARGS * 8;
         f.cur_ret_type = ret_type;
         f.cur_ret_record = ret_record;
         f.cur_name = fname;
+        f.cur_fn_pos = fname_pos;
         f.fn_scope = f.lbl_id++;
         char label[32];
         if (f.runtime && !f.win_pe) fprintf(out, "__cb_%d:\n", f.fn_scope);
-        else if (f.hw_stack) fprintf(out, "%s:\njump __ca_%d\n__cb_%d:\n", fe_fn_label(&f, fi, label), f.fn_scope, f.fn_scope);
-        else fprintf(out, "%s:\n", fe_fn_label(&f, fi, label));
+        else if (f.hw_stack) fprintf(out, "%s:\njump __ca_%d\n__cb_%d:\n", fe_def_label(&f, fi, label), f.fn_scope, f.fn_scope);
+        else fprintf(out, "%s:\n", fe_def_label(&f, fi, label));
         int is_main = !f.symbols.functions[fi].unit && strcmp(fname, "main") == 0;
         if (nparams >= 1) fprintf(out, "store64 r7 %d r0\n", f.symbols.locals[0].off);
         if (f.hw_stack) {
@@ -8907,8 +9203,15 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
         fe_block(&f);
         if (is_main || f.cur_ret_type == FT_VOID) fprintf(out, "imm r0 0\n");
         fe_frame_finish(&f, fi);
+        f.cur_weak = 0;
     }
     if (!f.call.main_seen) f.err = 1;
+    for (int i = 0; !f.err && i < f.symbols.nfuncs; i++) {
+        struct FeFunction *fn = &f.symbols.functions[i];
+        char label[32];
+        if (fn->weak_bodies && !fn->strong)
+            fprintf(out, "%s:\njump __cx_weak_fn_%d_1\n", fe_fn_label(&f, i, label), i);
+    }
     if (!f.err && f.static_cross_unit) {
         for (int i = 0; i < f.symbols.nfuncs; i++) {
             struct FeFunction *fn = &f.symbols.functions[i];
@@ -8989,14 +9292,61 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
     if (runtime && !is_win) fputs("__c_stack_fail:\n.lea r0 __c_stack_msg\nimm r1 30\nimm r2 2\n"
                        "call __tape_write_fd\nimm r0 125\ncall __tape_exit\n"
                        ".str __c_stack_msg 30:63783a205461706520737461636b206c696d69742065786365656465640a\n", out);
-    if (f.arena.needed) {
-        fprintf(out, ".bss __c_arena_cur 8\n.bss __c_arena_mem %d\n"
-                     "__c_arena_fail:\nimm r0 125\ncall __tape_exit\n",
-                FE_ARENA_CAP + FE_MAX_ALIGN - 1);
+    if (f.arena.needed)
+        fprintf(out, ".bss __c_arena_cur 8\n.bss __c_arena_mem %d\n", FE_ARENA_CAP + FE_MAX_ALIGN - 1);
+    /* Tape-inserted checks: "cx: <reason> at <file>:<line>" on stderr, then exit status 125. */
+    static const char *const trap_reason[] = {"bounds check failed", "stack limit exceeded", "arena limit exceeded"};
+    /* Share the reason and path across adjacent sites of each kind. A failed
+       stack probe cannot spill to its prospective frame. The write helpers
+       preserve r3 (suffix group) and r4 (byte offset and length). */
+    int previous[3] = {-1, -1, -1};
+    if (runtime && f.ntraps) {
+        fputs("__c_trap_report:\ncall __tape_write_fd\n"
+              "imm r2 8\nshr64 r2 r4 r2\nadd64 r0 r3 r2\n"
+              "imm r1 255\nand64 r1 r4 r1\nimm r2 2\ncall __tape_write_fd\n"
+              "imm r0 125\n", out);
+        fputs(is_win ? "call exit\n" : "call __tape_exit\n", out);
     }
-    if (g_fe_bounds_fail_used) {
-        fputs("__c_bounds_fail:\nimm r0 0\nload64 r0 r0 0\n", out);
+    for (int k = 0; !f.err && k < f.ntraps;) {
+        if (!runtime) {
+            fprintf(out, "__c_trap%d:\nimm r0 125\ncall __tape_exit\n", k++);
+            continue;
+        }
+        char messages[224 + 1];
+        int first = k, used = 0;
+        while (k < f.ntraps) {
+            struct FeTrap *t = &f.traps[k];
+            int split = 0;
+            for (int j = 0; t->where[j]; j++) if (t->where[j] == ':') split = j + 1;
+            int n = snprintf(messages + used, sizeof messages - used, "%s\n", t->where + split);
+            if (n <= 0 || n >= (int)sizeof messages - used) break;
+            int id = previous[t->kind];
+            if (id < 0 || strncmp(t->where, f.traps[id].where, split) ||
+                strchr(f.traps[id].where + split, ':')) {
+                previous[t->kind] = id = k;
+                char prefix[256];
+                int len = snprintf(prefix, sizeof prefix, "cx: %s at ", trap_reason[t->kind]);
+                if (len <= 0 || len + split > (int)sizeof prefix) { f.err = 1; break; }
+                memcpy(prefix + len, t->where, split);
+                len += split;
+                fprintf(out, "__c_reason%d:\n.lea r0 __c_prefix%d\nimm r1 %d\n"
+                             "jump __c_trap_report\n.str __c_prefix%d %d:", id, id, len, id, len);
+                for (int j = 0; j < len; j++) fprintf(out, "%02x", (unsigned char)prefix[j]);
+                fputc('\n', out);
+            }
+            /* The stub writes r2, r3 and r4 first: the x64 lowerer then sees the
+               check's compare result dead at the target and fuses cmp + jcc. */
+            fprintf(out, "__c_trap%d:\nimm r2 2\n.lea r3 __c_trapm%d\nimm r4 %d\njump __c_reason%d\n",
+                    k, first, (used << 8) | n, id);
+            used += n;
+            k++;
+        }
+        if (!used) { f.err = 1; break; }
+        fprintf(out, ".str __c_trapm%d %d:", first, used);
+        for (int i = 0; i < used; i++) fprintf(out, "%02x", (unsigned char)messages[i]);
+        fputc('\n', out);
     }
+    free(f.traps);
     if (!f.err) fe_emit_block_symbols(&f);
     for (int gid = 0; gid < f.symbols.nglobs; gid++) {
         if (!f.symbols.globals[gid].defined) continue;
@@ -9011,11 +9361,12 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
         if (!size && fe_zero_sized(&f, type)) size = 1;
         if (!size) { f.err = 1; break; }
         if (f.symbols.globals[gid].asm_name[0] && !f.symbols.globals[gid].defined) continue;
+        if (f.symbols.globals[gid].text) continue; /* its bytes are in the code segment */
         char label[32];
         fprintf(out, ".bss %s %d\n", fe_global_label(&f, gid, label), size + (align > 8 ? align - 1 : 0));
     }
     /* The public C entry exits without writing the diagnostic return word. */
-    if ((runtime && !is_win) || f.has_stdio || f.c_exit || f.arena.needed) fprintf(out, ".stdio\n");
+    if ((runtime && !is_win) || f.ntraps || f.has_stdio || f.c_exit || f.arena.needed) fprintf(out, ".stdio\n");
     if (f.has_stdio) {
         for (int si = 0; si < f.nstrs; si++) {
             struct FeString *s = &f.strings[si];
