@@ -128,10 +128,11 @@ int cli_test(int argc, char **argv);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_fp_literal)
-/* CXIF v0 module cx_fp_literal src-sha256 d42edf852ff403a3 -- generated, do not edit */
-#ifndef CXIF_cx_fp_literal_d42edf852ff403a3
-#define CXIF_cx_fp_literal_d42edf852ff403a3
+/* CXIF v0 module cx_fp_literal src-sha256 4c668d5f3020fe35 -- generated, do not edit */
+#ifndef CXIF_cx_fp_literal_4c668d5f3020fe35
+#define CXIF_cx_fp_literal_4c668d5f3020fe35
 int64_t fp_dec_strto(const char *s, const char **end, int64_t *a, int64_t *b, int format, int after, int *range, uint64_t *mant);
+void fp_m2_set_dispatch(void *fn);
 int64_t fp_decimal_literal_bits(const char *s, const char **end);
 int64_t fp_decimal_x87(const char *s, const char **end, uint64_t *m);
 int fp_radix_float(const char *p);

@@ -16,6 +16,7 @@
 #pragma cx use compiler.cx_module_io
 #pragma cx use compiler.cx_embed
 #pragma cx use cx_tape
+#pragma cx use cx_fp_literal
 #pragma cx use cx_tape_codec
 #pragma cx use cx_tape_front
 #pragma cx use cx_builtin_abi
@@ -118,7 +119,7 @@ static int cx_streq(const char *a, const char *b) {
     return *a == *b;
 }
 
-static const char *driver_version = "cx 0.5.141 (logic, 6 emit targets, APE)\n";
+static const char *driver_version = "cx 0.5.142 (logic, 6 emit targets, APE)\n";
 
 /* Host callbacks required by src/cxmod.c */
 static char *g_planbuf = 0;
@@ -1924,6 +1925,7 @@ static const char *pp_tape_posix_header(const char *name) {
         "struct stat { int st_dev; unsigned short st_mode, st_nlink; unsigned long st_ino;"
         " unsigned int st_uid, st_gid; int st_rdev; struct timespec st_atim, st_mtim, st_ctim, st_birthtimespec;"
         " long st_size, st_blocks; int st_blksize; unsigned int st_flags, st_gen; int st_lspare; long st_qspare[2]; };\n"
+        "#define st_atimespec st_atim\n#define st_mtimespec st_mtim\n#define st_ctimespec st_ctim\n"
         "#elif defined(__aarch64__)\n"
         "struct stat { unsigned long st_dev, st_ino; unsigned int st_mode, st_nlink, st_uid, st_gid;"
         " unsigned long st_rdev, __pad1; long st_size; int st_blksize, __pad2; long st_blocks;"
@@ -6134,6 +6136,19 @@ static int cx_cli_execute(const char *path, int run, int start, int argc, char *
     return cx_cli_launch(path, av);
 }
 
+static int cx_output_file_in_use(const char *path, int saved_errno) {
+    if (!path || !path[0]) return 0;
+    struct stat st;
+    if (stat(path, &st) != 0 || (st.st_mode & 0170000) != 0100000) return 0;
+    if (saved_errno == ETXTBSY) return 1;
+    int writable = cx_cli_native_windows() && (st.st_mode & 0200) != 0;
+    if (saved_errno == EACCES && writable) return 1;
+    errno = 0;
+    int fd = open(path, O_WRONLY);
+    if (fd >= 0) { close(fd); return 0; }
+    return errno == ETXTBSY || (errno == EACCES && writable);
+}
+
 static int run_publish(char *cache, int run, int start, int argc, char **argv) {
     int fd = open(run_image, O_RDWR);
     int ok = fd >= 0 && fsync(fd) == 0;
@@ -6230,6 +6245,154 @@ static int cli_run_inputs(int argc, char **argv, int i, char **srcs, int *nsrc, 
 int cx_shared_init_self(const char *argv0);
 #endif
 
+#ifdef CX_M2_FP_TAPE
+const unsigned char *cx_shared_lookup(const char *name, size_t *out_len);
+int cx_gunzip_buf(const unsigned char *in, size_t in_len, unsigned char *out, size_t out_cap, size_t *out_len);
+static struct CxtbLoaded g_m2_fp_ld;
+static long long (*g_m2_fp_entry)(void *) = 0;
+
+static const char *g_m2_last_stage = 0;
+static int g_m2_last_errno = 0;
+static uint32_t m2_fp_uid(void) { return (uint32_t)geteuid(); }
+static int64_t m2_fp_mmap(void *a, size_t l, int p, int f, int fd, long o) {
+    if (f & 32) f = (f & ~32) | MAP_ANON;
+    int64_t r = __mmap(a, l, p, f, fd, o);
+    if (r < 0) { g_m2_last_stage = "mmap"; g_m2_last_errno = (int)(-r); }
+    return r;
+}
+static int m2_fp_mprotect(void *a, size_t l, int p) {
+    int r = (int)__mprotect(a, l, p);
+    if (r < 0) { g_m2_last_stage = "mprotect"; g_m2_last_errno = -r; }
+    return r;
+}
+static int m2_fp_munmap(void *a, size_t l) { return (int)__munmap(a, l); }
+static const struct CxtbHostOps *m2_fp_ops(void) {
+    static const struct CxtbHostOps ops = { m2_fp_uid, m2_fp_mmap, m2_fp_mprotect, m2_fp_munmap };
+    return &ops;
+}
+
+static int m2_fp_dir_safe(const char *dir) {
+    struct stat st;
+    if (lstat(dir, &st) != 0) return 0;
+    if (!S_ISDIR(st.st_mode)) return 0;
+    if ((uint32_t)st.st_uid != (uint32_t)geteuid()) return 0;
+    if ((st.st_mode & 0077) != 0) return 0;
+    if (access(dir, R_OK | W_OK | X_OK) != 0) return 0;
+    return 1;
+}
+
+static long long m2_fp_lazy_dispatch(void *req) {
+    if (!g_m2_fp_entry) {
+        size_t tlen = 0;
+        const unsigned char *tbuf = cx_shared_lookup("fp_literal_tape", &tlen);
+        if (!tbuf || tlen == 0) {
+            fprintf(stderr, "cx: CXM-m2-fp-missing fp_literal_tape not found in CXSH0001\n");
+            exit(2);
+        }
+        unsigned char *gunz_buf = 0;
+        const unsigned char *raw_tbuf = tbuf;
+        size_t raw_tlen = tlen;
+        if (tlen >= 2 && tbuf[0] == 0x1f && tbuf[1] == 0x8b) {
+            gunz_buf = (unsigned char *)malloc(524288u);
+            if (!gunz_buf || cx_gunzip_buf(tbuf, tlen, gunz_buf, 524288u, &raw_tlen) != 0 || raw_tlen == 0) {
+                int ge = !gunz_buf ? errno : 0;
+                free(gunz_buf);
+                fprintf(stderr, "cx: CXM-m2-fp-load stage=gunzip errno=%d path=<cxsh>\n", ge);
+                exit(2);
+            }
+            raw_tbuf = gunz_buf;
+        }
+        unsigned char trust_key[32];
+        char thex[65], dom[256], khex[65];
+        cx_sha256_hex(tbuf, tlen, thex);
+        int dn = snprintf(dom, sizeof dom, "CXM2-FP-v1|ver=%s|slice=%d|%s", driver_version, (int)(CX_M2_FP_TAPE), thex);
+        if (dn < 0 || dn >= (int)sizeof dom) {
+            fprintf(stderr, "cx: CXM-m2-fp-load stage=trust errno=0 path=<cxsh>\n");
+            exit(2);
+        }
+        cx_sha256_hex((const unsigned char *)dom, (size_t)dn, khex);
+        for (int ki = 0; ki < 32; ki++) {
+            int hi = khex[ki * 2] >= 'a' ? khex[ki * 2] - 'a' + 10 : khex[ki * 2] - '0';
+            int lo = khex[ki * 2 + 1] >= 'a' ? khex[ki * 2 + 1] - 'a' + 10 : khex[ki * 2 + 1] - '0';
+            trust_key[ki] = (unsigned char)((hi << 4) | lo);
+        }
+
+        char cdir[512];
+        cdir[0] = 0;
+        const char *env_c = getenv("CX_CACHE_DIR");
+        if (env_c && env_c[0]) snprintf(cdir, sizeof cdir, "%s", env_c);
+        else {
+            const char *xdg = getenv("XDG_CACHE_HOME");
+            const char *home = getenv("HOME");
+            if (xdg && xdg[0]) snprintf(cdir, sizeof cdir, "%s/cx", xdg);
+            else if (home && home[0]) snprintf(cdir, sizeof cdir, "%s/.cache/cx", home);
+        }
+        const char *fail_stage = "load";
+        int fail_errno = 0;
+        const char *fail_path = cdir;
+        if (cdir[0]) mkdir(cdir, 0700);
+        for (int temp = 0; temp < 2 && !g_m2_fp_entry; temp++) {
+            char dir[544], cpath[640], tpath[672], tapep[640];
+            if (temp) {
+                const char *td = getenv("TMPDIR");
+                if (!td || !*td) td = getenv("TMP");
+                if (!td || !*td) td = "/tmp";
+                fail_path = td;
+                fail_stage = "write";
+                int n = snprintf(dir, sizeof dir, "%s/cx-m2-fp.XXXXXX", td);
+                if (n < 0 || n >= (int)sizeof dir) { fail_errno = ENAMETOOLONG; break; }
+                if (!mkdtemp(dir)) { fail_errno = errno; break; }
+            } else {
+                if (!cdir[0] || !m2_fp_dir_safe(cdir)) continue;
+                snprintf(dir, sizeof dir, "%s", cdir);
+            }
+            snprintf(cpath, sizeof cpath, "%s/cxtb-fp-%02x%02x%02x%02x%02x%02x%02x%02x.bin", dir,
+                     trust_key[0], trust_key[1], trust_key[2], trust_key[3],
+                     trust_key[4], trust_key[5], trust_key[6], trust_key[7]);
+            if (!temp && tape_cxtb_load(cpath, trust_key, 0, 0, m2_fp_ops(), &g_m2_fp_ld) == 0) {
+                g_m2_fp_entry = (long long (*)(void *))(void *)(g_m2_fp_ld.base + g_m2_fp_ld.entry_off);
+                break;
+            }
+            snprintf(tapep, sizeof tapep, "%s/.fp.%d.tape", dir, (int)getpid());
+            snprintf(tpath, sizeof tpath, "%s.tmp.%d", cpath, (int)getpid());
+            fail_stage = "write";
+            errno = 0;
+            FILE *tf = fopen(tapep, "wb");
+            int wrote = 0;
+            if (tf) {
+                wrote = fwrite(raw_tbuf, 1, raw_tlen, tf) == raw_tlen;
+                int we = errno;
+                if (fclose(tf) != 0) wrote = 0;
+                else if (!wrote) errno = we;
+            }
+            if (!wrote) fail_errno = errno;
+            else if (tape_lower_x64_cxtb(tapep, tpath, trust_key) != 0) {
+                fail_stage = "lower"; fail_errno = errno;
+            } else if (rename(tpath, cpath) != 0) fail_errno = errno;
+            else {
+                g_m2_last_stage = 0;
+                errno = 0;
+                int rc = tape_cxtb_load(cpath, trust_key, temp, 0, m2_fp_ops(), &g_m2_fp_ld);
+                if (!rc) g_m2_fp_entry = (long long (*)(void *))(void *)(g_m2_fp_ld.base + g_m2_fp_ld.entry_off);
+                else {
+                    fail_stage = g_m2_last_stage ? g_m2_last_stage : (rc == -15 ? "trust" : "load");
+                    fail_errno = g_m2_last_stage ? g_m2_last_errno : errno;
+                }
+            }
+            unlink(tapep);
+            unlink(tpath);
+            if (temp) { unlink(cpath); rmdir(dir); }
+        }
+        free(gunz_buf);
+        if (!g_m2_fp_entry) {
+            fprintf(stderr, "cx: CXM-m2-fp-load stage=%s errno=%d path=%s\n", fail_stage, fail_errno, fail_path);
+            exit(2);
+        }
+    }
+    return g_m2_fp_entry(req);
+}
+#endif
+
 int main(int argc, char **argv) {
 #if defined(__MINGW32__)
     /* Descriptor I/O carries raw source, hashes and executable bytes. */
@@ -6237,6 +6400,9 @@ int main(int argc, char **argv) {
 #endif
 #ifdef CX_EXTERNAL_SHARED
     if (argc > 0 && argv[0] && cx_shared_init_self(argv[0]) != 0) return 2;
+#endif
+#ifdef CX_M2_FP_TAPE
+    fp_m2_set_dispatch((void *)m2_fp_lazy_dispatch);
 #endif
     int action = 0;
     int dispatch = cli_dispatch(argc, argv, &action, driver_version);
@@ -6797,12 +6963,18 @@ int main(int argc, char **argv) {
         }
         free(merged);
         cx_timing_mark(CX_PARSE_END);
+        errno = 0;
         int lrc = win ? (is_a64 ? tape_lower_a64_pe64(tape_path, dst) : tape_lower_x64_pe64(tape_path, dst)) :
                   darwin ? darwin_lower(tape_path, dst, is_a64, 0) :
                   is_a64 ? tape_lower_a64_elf(tape_path, dst) : tape_lower_x64_elf(tape_path, dst);
+        int lerr = errno;
         unlink(tape_path);
         if (!run_mode || lrc) run_discard();
         if (lrc != 0) {
+            if (!run_mode && cx_output_file_in_use(dst, lerr)) {
+                fprintf(stderr, "cx: cannot write %s: file in use; stop the running program first\n", dst);
+                return 1;
+            }
             fprintf(stderr, "cx: CXM-tape-unsupported lowerer rejected tape for target=%s\n", target);
             return 1;
         }
@@ -6878,15 +7050,21 @@ int main(int argc, char **argv) {
         if (run_mode && run_stage(cache_exe)) { free(mcode); return 2; }
         cx_timing_link();
         int ew;
+        errno = 0;
         if (os == 2) ew = arm ? cx_emit_pe64_arm64_std(dst, mcode, mlen)
                               : cx_emit_pe64_x86_64_std(dst, mcode, mlen);
         else if (os == 1) ew = arm ? cx_emit_macho64_arm64(dst, mcode, mlen)
                                    : cx_emit_macho64_x86_64(dst, mcode, mlen);
         else ew = cx_emit_elf64_arm64(dst, mcode, mlen);
+        int eerr = errno;
         if (ew != 0 && run_mode) RUN_WRITE_ERROR(dst, "emit");
         free(mcode);
         if (ew != 0) {
             if (run_mode) run_discard();
+            if (!run_mode && cx_output_file_in_use(dst, eerr)) {
+                fprintf(stderr, "cx: cannot write %s: file in use; stop the running program first\n", dst);
+                return 1;
+            }
             fprintf(stderr, "cx: cannot write %s\n", dst); return 2;
         }
         if (!run_mode) { cx_timing_finish(0); return 0; }
@@ -6930,7 +7108,13 @@ int main(int argc, char **argv) {
     }
 
     cx_timing_link();
+    errno = 0;
     if (cx_emit_elf64_x86_64(out_path, code, code_len) != 0) {
+        int eerr = errno;
+        if (cx_output_file_in_use(out_path, eerr)) {
+            fprintf(stderr, "cx: cannot write %s: file in use; stop the running program first\n", out_path);
+            return 1;
+        }
         fprintf(stderr, "cx: cannot write %s\n", out_path);
         return 2;
     }

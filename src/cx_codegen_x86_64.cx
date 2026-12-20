@@ -16,8 +16,9 @@ int cx_merged_unit_at(const char *p);
 int cx_static_cross_unit(const char *name, int caller, int owner);
 int builtin_abi_result(const char *name);
 int builtin_abi_runtime_decl(const char *name);
-int cx_pe64_ms_bridge(unsigned char *o, int cap, int slots);
-int cx_pe64_ms_entry(unsigned char *o, int cap, int nparams, uint32_t dbl, uint32_t flt, int variadic, int *call_disp);
+int cx_pe64_ms_bridge(unsigned char *o, int cap, int slots, int ret);
+int cx_pe64_ms_entry(unsigned char *o, int cap, int nparams, uint32_t dbl, uint32_t flt, int variadic, int ret_size,
+                     int *call_disp);
 const char *cx_linux_time_source(const char *name, int arm, int prelude);
 const char *cx_darwin_time_source(const char *name);
 const char *cx_darwin_fork_source(void);
@@ -4862,9 +4863,18 @@ static void x64_movq_xmm_arg(Cg *g, int xmm, int gpr_idx) {
     eb(g, (unsigned char)(0xc0 | ((xmm & 7) << 3) | gpr_rm[gpr_idx]));
 }
 
-/* win/x86_64: a pointer call goes through __cx_ms_bridge (MS x64), except one whose result is a record,
-   which keeps the CX convention on both sides (plans/win64-unannotated-fnptr-abi-design.md). */
+/* win/x86_64: a pointer call goes through __cx_ms_bridge (MS x64); a record result comes back through the
+   MS hidden pointer or rax (plans/win64-unannotated-fnptr-abi-design.md). */
 static int x64_ms_internal, x64_ms_fast;
+static uint32_t x64_ms_ret;
+static int x64_sret_ring(Cg *g) {
+    if (!g->sret_ring_off) {
+        g->bss_len = (g->bss_len + 7) & ~7;
+        g->sret_ring_off = -1 - g->bss_len;
+        g->bss_len += 8 + 8 * 1024;
+    }
+    return g->sret_ring_off;
+}
 static int x64_ms_record(Cg *g, uint32_t ty) {
     int sid = cx_ty_sid(ty);
     return !cx_ty_ptr(ty) && cx_ty_base(ty) == 6 && sid >= 0 && sid < g->nstructs &&
@@ -4882,8 +4892,17 @@ static void x64_call_indirect(Cg *g, int slots, int n_xmm) {
     x64_op32(g, 0x01ba41u, (uint32_t)slots); /* mov r10d, slots */
     if (g->os_kind == 2 && !x64_ms_internal) {
         char bridge[32];
-        snprintf(bridge, sizeof bridge, "__cx_ms_bridge%d", slots);
-        if (x64_ms_fast) { /* a target inside this image's thunk range with the CXMS header: call its body */
+        int bsz = x64_ms_record(g, x64_ms_ret) ? x64_object_width(g, x64_ms_ret) : 0, off = 0;
+        char kind = !bsz ? 0 : (bsz == 1 || bsz == 2 || bsz == 4 || bsz == 8) ? 'v' : bsz <= 1024 ? 'r' : 'b';
+        x64_ms_ret = 0;
+        if (kind == 'b') { g->bss_len = (g->bss_len + 15) & ~15; off = -1 - g->bss_len; g->bss_len += bsz; }
+        if (kind) { /* r11: the result buffer (b) or the CX result ring (r, v) */
+            eb(g, 0x50);
+            emit_str_addr(g, kind == 'b' ? off : x64_sret_ring(g));
+            X64_BYTES(g, "\x49\x89\xc3\x58"); /* mov r11, rax; pop rax */
+        }
+        snprintf(bridge, sizeof bridge, "__cx_ms_bridge%d%c", slots, kind ? kind : 'n');
+        if (x64_ms_fast && !kind) { /* a target inside this image's thunk range with the CXMS header: call its body */
             X64_BYTES(g, "\x4c\x8d\x1d"); x64_add_fix(g, "__cxms.lo"); e32(g, 0); /* lea r11, [rip+lo] */
             X64_BYTES(g, "\x4c\x39\xd8\x72\x20\x4c\x8d\x1d"); x64_add_fix(g, "__cxms.hi"); e32(g, 0);
             X64_BYTES(g, "\x4c\x39\xd8\x73\x14\x81\x78\xf8\x43\x58\x4d\x53\x75\x0b" /* cmp dword [rax-8], 'CXMS' */
@@ -5002,6 +5021,19 @@ static uint32_t x64_record_param(Cg *g, const char **pos, int allow_byval) {
     return ty;
 }
 
+/* a "(*" parameter such as T (*f)(...) passes a pointer; *params moves to its ',' or ')' */
+static uint32_t x64_inline_fnptr_param(const char **params) {
+    const char *q = *params;
+    while (*q && *q != '(' && *q != ',' && *q != ')') q++;
+    if (*q++ != '(') return 0;
+    while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++;
+    if (*q != '*') return 0;
+    for (int depth = 1; *q && (depth || (*q != ',' && *q != ')')); q++) depth += (*q == '(') - (*q == ')');
+    if (!*q) return 0;
+    *params = q;
+    return cx_ty_make(7, 0, 1, 0, 0) + 1u;
+}
+
 static void x64_indirect_field_call(Cg *g) {
     int sig = x64_fn_signature(g->last_ty);
     if (!sig && cx_ty_ptr(g->last_ty) <= 1 && cx_ty_sid(g->last_ty) > 0 &&
@@ -5013,7 +5045,7 @@ static void x64_indirect_field_call(Cg *g) {
     const char *params = sig ? g->structs[sig - 1].td_fn_params : 0;
     int fixed = params && *x64_origin_space(params) != ')';
     uint32_t result = sig ? g->structs[sig - 1].td_fn_result : cx_ty_make(7, 0, 0, 0, 0);
-    int ms = g->os_kind == 2 && !(sig && g->structs[sig - 1].ms_abi) && !x64_ms_record(g, result);
+    int ms = g->os_kind == 2 && !(sig && g->structs[sig - 1].ms_abi);
     x64_push_rax(g);
     int nargs = 0, flt_args = 0;
     unsigned fp_args = 0;
@@ -5047,6 +5079,10 @@ static void x64_indirect_field_call(Cg *g) {
                             parsed = cx_ty_make(7, 0, 1, 0, sid + 1) + 1u;
                         }
                         g->p = save;
+                    }
+                    if (parsed <= 1) {
+                        params = pstart;
+                        parsed = x64_inline_fnptr_param(&params);
                     }
                     if (parsed <= 1) { cg_refuse(g, "fnptr-call", "parameter type or count"); return; }
                     param = parsed - 1;
@@ -5127,7 +5163,7 @@ static void x64_indirect_field_call(Cg *g) {
             if (fp_args & (1u << fi)) x64_movq_xmm_arg(g, n_xmm++, fi);
         }
         int al_arg = (n_xmm == 0 && (!sig || !x64_sig_is_variadic(g, sig))) ? -1 : n_xmm;
-        x64_ms_internal = !ms; x64_ms_fast = !flt_args;
+        x64_ms_internal = !ms; x64_ms_fast = !flt_args; x64_ms_ret = result;
         x64_call_indirect(g, nargs, al_arg);
         x64_ms_internal = 0;
         int total_clean = (nargs + 1 + stack_args) * 8 + call_pad;
@@ -5156,7 +5192,7 @@ static void x64_indirect_field_call(Cg *g) {
             int pad = (g->flags.stack_depth & 15) ? 8 : 0;
             if (pad) { X64_BYTES(g, "\x48\x83\xec\x08"); }
             int al_arg = (n_xmm == 0 && (!sig || !x64_sig_is_variadic(g, sig))) ? -1 : n_xmm;
-            x64_ms_internal = !ms; x64_ms_fast = !flt_args;
+            x64_ms_internal = !ms; x64_ms_fast = !flt_args; x64_ms_ret = result;
             x64_call_indirect(g, nargs, al_arg);
             x64_ms_internal = 0;
             if (pad) { X64_BYTES(g, "\x48\x83\xc4\x08"); }
@@ -7599,8 +7635,7 @@ named_call:
                     if (g->err) return;
                     if (nargs < 24 && ((arg_f64 >> nargs) & 1)) {
                         x64_convert_float_store(g, x64_scalar_ty(8, 0, ((arg_f32 >> nargs) & 1) ? 2 : 1, 0));
-                        if (g->os_kind == 2 && (li >= 0 || gi >= 0) && ((arg_f32 >> nargs) & 1) &&
-                            !x64_ms_record(g, x64_callback_result(g, li, gi))) x64_ms_float_arg(g);
+                        if (g->os_kind == 2 && (li >= 0 || gi >= 0) && ((arg_f32 >> nargs) & 1)) x64_ms_float_arg(g);
                     }
                     else if (va_fixed >= 0 && nargs >= va_fixed && x64_fp_kind(g->last_ty) == 2)
                         x64_convert_float_store(g, x64_scalar_ty(8, 0, 1, 0));
@@ -8497,10 +8532,9 @@ named_call:
                 x64_named_address(g, li, gi, 0);
                 if (g->err) return;
                 emit_load_rax(g, 0);
-                x64_ms_internal = x64_ms_record(g, x64_callback_result(g, li, gi));
-                x64_ms_fast = !arg_f32;
+                x64_ms_ret = x64_callback_result(g, li, gi);
+                x64_ms_fast = !arg_f32 && !x64_ms_record(g, x64_ms_ret);
                 x64_call_indirect(g, nargs, n_xmm);
-                x64_ms_internal = 0;
             } else {
                 eb(g, 0xe8);
                 if (g->nfixups < MAX_FIXUPS) {
@@ -9454,15 +9488,7 @@ static void parse_unary(Cg *g) {
                 if ((ptrs > 0 || alias_ptr) && eat_ch(g, ')')) {
                     parse_unary(g);
                     if (sid < 0) x64_set_value(g, cx_ty_make(7, 0, ptrs, 0, 0));
-                    else if (fn_alias && g->os_kind == 2 && x64_ms_record(g, g->structs[sid].td_fn_result) &&
-                             (cx_ty_base(g->last_ty) != 7 || (x64_fn_signature(g->last_ty) &&
-                              g->structs[x64_fn_signature(g->last_ty) - 1].ms_abi))) {
-                        /* a host pointer (void *, FARPROC, integer) to a record-returning function: the
-                           MS hidden-pointer result is not carried by this backend until v0.5.141 */
-                        fprintf(stderr, "cx: CXM-win64-fnptr-sret construct=record-return\n");
-                        g->err = 1;
-                        return;
-                    } else if (fn_alias)
+                    else if (fn_alias)
                         x64_set_value(g, cx_ty_make(7, 0, ptrs + !g->structs[sid].td_function, 0,
                             sid + 1));
                     else if (g->structs[sid].td_elem_sz > 0)
@@ -13673,12 +13699,7 @@ static void parse_stmt(Cg *g) {
                     if (bsz > 0) {
                         eb(g, 0x50); /* push src ptr (rax) */
                         if (bsz <= 1024) {
-                            if (!g->sret_ring_off) {
-                                g->bss_len = (g->bss_len + 7) & ~7;
-                                g->sret_ring_off = -1 - g->bss_len;
-                                g->bss_len += 8 + 8 * 1024;
-                            }
-                            emit_str_addr(g, g->sret_ring_off); /* rax = &ring_idx */
+                            emit_str_addr(g, x64_sret_ring(g)); /* rax = &ring_idx */
                             x64_op(g, 0x01c28948u); /* mov rdx, rax */
                             x64_op(g, 0x01028b44u); /* mov r8d, [rdx] */
                             x64_op(g, 0x0101c08341ULL); /* add r8d, 1 */
@@ -16915,11 +16936,11 @@ static int x64_function_offset(Cg *g, const char *name) {
 
 /* win/x86_64: append __cx_ms_bridge when referenced, and bind every address use of a function (lea or
  * data fixup, static initializer) to its MS x64 entry __cxmse.<name>, built by cx_pe64_ms_entry from the
- * function's parameter list.  Record-returning functions keep their body address (CX convention). */
+ * function's parameter list and record result. */
 static int x64_ms_entry_for(Cg *g, char *target) {
     unsigned char buf[1024];
     int fi = x64_function_slot(g, target), disp = 0;
-    if (fi < 0 || x64_ms_record(g, g->funcs[fi].ret_ty)) return 0;
+    if (fi < 0) return 0;
     if (strlen(target) > 55) return cg_refuse(g, "ms_abi", "entry name");
     char name[64];
     snprintf(name, sizeof name, "__cxmse.%s", target);
@@ -16937,7 +16958,8 @@ static int x64_ms_entry_for(Cg *g, char *target) {
             if (*p == ',') p++;
         }
         g->p = save;
-        int len = cx_pe64_ms_entry(buf, (int)sizeof buf, n, dbl, flt, variadic, &disp);
+        int rsz = x64_ms_record(g, fn->ret_ty) ? x64_object_width(g, fn->ret_ty) : 0;
+        int len = cx_pe64_ms_entry(buf, (int)sizeof buf, n, dbl, flt, variadic, rsz, &disp);
         if (len < 0 || !x64_func_room(g) || g->len + 8 + len > MAX_CODE) return cg_refuse(g, "ms_abi", "entry capacity");
         memcpy(g->code + g->len, "CXMS", 4); /* header: magic, then the body's offset from the entry */
         g->len += 8;
@@ -16960,8 +16982,9 @@ static int x64_ms_entries(Cg *g) {
     for (int i = 0; i < g->nfixups; i++) {
         int pos = g->fixups[i].patch_pos;
         if (!strncmp(g->fixups[i].target, "__cx_ms_bridge", 14) && x64_function_slot(g, g->fixups[i].target) < 0) {
-            unsigned char buf[256];
-            int len = cx_pe64_ms_bridge(buf, (int)sizeof buf, atoi(g->fixups[i].target + 14));
+            unsigned char buf[512];
+            char *t = g->fixups[i].target;
+            int len = cx_pe64_ms_bridge(buf, (int)sizeof buf, atoi(t + 14), t[strlen(t) - 1]);
             if (len < 0 || !x64_func_room(g) || g->len + len > MAX_CODE) return cg_refuse(g, "ms_abi", "bridge capacity");
             FnInfo *b = &g->funcs[g->nfuncs++];
             memset(b, 0, sizeof *b);
@@ -18086,7 +18109,7 @@ static int x64_compile_inner(const char *src, unsigned char *out_code, size_t ca
             ? "static void cfmakeraw(void *p) {\n"
               "  unsigned long *f = (unsigned long *)p; unsigned char *b = (unsigned char *)p;\n"
               "  f[0] = (f[0] & ~0x27feul) | 1ul; f[1] &= ~1ul; f[2] = (f[2] & ~0x1300ul) | 0xb00ul;\n"
-              "  f[3] &= ~0xa040059eul; b[48] = 1; b[49] = 0;\n"
+              "  f[3] &= 0x5fbffa61ul; b[48] = 1; b[49] = 0;\n"
               "}\n"
             : "static void cfmakeraw(void *p) {\n"
               "  unsigned int *f = (unsigned int *)p; unsigned char *b = (unsigned char *)p;\n"

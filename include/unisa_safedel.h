@@ -301,7 +301,7 @@ static int _unisa_sd_walk(const char *p, const struct stat *st, const struct sta
         if (!strcmp(v[i], ".git")) rc = _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, p, "contains a .git entry", "");
         else if (_unisa_sd_join(c, p, v[i])) rc = _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, p, "an entry's path is too long", "");
         else if (lstat(c, &cs) != 0) rc = _unisa_sd_say(why, whylen, SAFEDEL_FAILED, c, "cannot lstat: ", strerror(errno));
-        else if (cs.st_dev != root->st_dev) rc = _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, c, "is another file system (a mount point)", "");
+        else if (S_ISDIR(cs.st_mode) && cs.st_dev != root->st_dev) rc = _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, c, "is another file system (a mount point)", "");
         else rc = _unisa_sd_walk(c, &cs, root, depth + 1, cnt, cap, why, whylen);
     }
     _unisa_sd_free(v, n);
@@ -318,7 +318,7 @@ static int _unisa_sd_purge(const char *p, const struct stat *root, int depth, ch
 #else
     char **v; size_t n, i; char c[SAFEDEL_PATHLEN]; struct stat st; int rc = 0;
     if (lstat(p, &st) != 0) return errno == ENOENT ? SAFEDEL_OK : _unisa_sd_say(why, whylen, SAFEDEL_FAILED, p, "cannot lstat: ", strerror(errno));
-    if (st.st_dev != root->st_dev) return _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, p, "is another file system (a mount point)", "");
+    if (S_ISDIR(st.st_mode) && st.st_dev != root->st_dev) return _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, p, "is another file system (a mount point)", "");
     if (!S_ISDIR(st.st_mode)) {
         if (unlink(p) != 0 && errno != ENOENT) return _unisa_sd_say(why, whylen, SAFEDEL_FAILED, p, "cannot unlink: ", strerror(errno));
         return SAFEDEL_OK;
@@ -420,7 +420,7 @@ static int _unisa_sd_run(const char *path, unsigned flags, __u_word max_files, _
         struct stat ps; size_t l = (size_t)(strrchr(t, '/') - t);
         memcpy(sd, t, l ? l : 1); sd[l ? l : 1] = 0;
         if (lstat(sd, &ps) != 0) return _unisa_sd_say(why, whylen, SAFEDEL_FAILED, path, "cannot lstat the parent: ", strerror(errno));
-        if (ps.st_dev != st.st_dev) return _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, path, "is a mount point", "");
+        if (S_ISDIR(st.st_mode) && ps.st_dev != st.st_dev) return _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, path, "is a mount point", "");
     }
     if (islink || !S_ISDIR(st.st_mode)) cnt = 1;
     else {
@@ -584,7 +584,7 @@ static int _unisa_sd_fdwalk(int fd, const char *p, dev_t dev, int depth, int pur
             rc = _unisa_sd_say(why, whylen, SAFEDEL_FAILED, c, "cannot lstat: ", strerror(errno));
             break;
         }
-        if (st.st_dev != dev) { rc = _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, c, "is another file system (a mount point)", ""); break; }
+        if (S_ISDIR(st.st_mode) && st.st_dev != dev) { rc = _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, c, "is another file system (a mount point)", ""); break; }
         if (!purge && ++*cnt > cap) break;
         if (S_ISDIR(st.st_mode)) {
             int cfd = openat(fd, v[i], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -653,7 +653,7 @@ static int unisa_safedel_under(const char *root, const char *path, char *why, in
         if (rc == ENOENT || rc == ENOTDIR) return SAFEDEL_OK;
         return _unisa_sd_say(why, whylen, SAFEDEL_FAILED, shown, "cannot lstat: ", strerror(rc));
     }
-    if (st.st_dev != rs.st_dev) { close(fd); return _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, shown, "is a mount point", ""); }
+    if (S_ISDIR(st.st_mode) && st.st_dev != rs.st_dev) { close(fd); return _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, shown, "is a mount point", ""); }
     if (S_ISLNK(st.st_mode)) {
         close(fd);
         return _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, shown, "is a symbolic link (cx_rmtree_under never removes a link given as the target)", "");
