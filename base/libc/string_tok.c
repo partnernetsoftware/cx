@@ -11,3 +11,6 @@ char *strtok(char *s, const char *set) {
  next = s + strcspn(s, set);
  if (*next) *next++ = 0; else next = 0;
  return s; }
+char *strpbrk(const char *s, const char *accept) {
+ while (*s) { if (strchr(accept, *s)) return (char *)s; s++; }
+ return 0; }
