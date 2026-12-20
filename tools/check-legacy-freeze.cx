@@ -4,6 +4,8 @@
  *   - Legacy-Bugfix: <reason>
  *   - Legacy-Exempt: <id>  (id must exist in facts/legacy-exempt.tsv, be
  *     unexpired vs the VERSION in that commit, and allow every touched frozen file)
+ * Live rows include approved renewals. A retired ID must be present in the
+ * authoring tree, valid then and already expired at the checked head.
  * A row's max_changed_lines column is "-" (no cap), "N" or "N/M": over the checked range, all commits
  * carrying that id together may change at most N lines (added + deleted, git numstat) of the frozen files,
  * at most M of them added.
@@ -23,7 +25,7 @@ typedef struct {
 } ExemptRow;
 
 static ExemptRow g_ex[EX_MAX];
-static int g_nex = 0;
+static int g_nex = 0, g_nrows = 0; /* live prefix, then retired IDs for range totals */
 static long g_changed[EX_MAX], g_added[EX_MAX]; /* per row, over the range being checked */
 
 /* "-", "N" or "N/M"; 0 on a malformed value */
@@ -88,10 +90,15 @@ static int path_in_csv(const char *path, const char *csv) {
     return 0;
 }
 
-static int load_exempt_table(const char *path) {
-    g_nex = 0;
-    FILE *f = fopen(path, "r");
-    if (!f) { fprintf(stderr, "LEGACY_FREEZE FAIL open %s\n", path); return -1; }
+static int find_exempt(const char *id, int count) {
+    for (int i = 0; i < count; i++)
+        if (!strcmp(g_ex[i].id, id)) return i;
+    return -1;
+}
+
+/* Validate the same schema for both sources. With wanted, retain only that row. */
+static int read_exempt_table(FILE *f, const char *path, const char *wanted, ExemptRow *rows) {
+    int count = 0, seen = 0;
     char line[1024];
     int first = 1;
     while (fgets(line, sizeof line, f)) {
@@ -99,7 +106,6 @@ static int load_exempt_table(const char *path) {
             first = 0;
             if (strcmp(line, "id\tplans_path\tallowed_paths\tapprover\texpires_version\ttape_alignment\tmax_changed_lines\n")) {
                 fprintf(stderr, "LEGACY_FREEZE FAIL %s header\n", path);
-                fclose(f);
                 return -1;
             }
             continue;
@@ -110,22 +116,30 @@ static int load_exempt_table(const char *path) {
         if (sscanf(line, "%63[^\t]\t%127[^\t]\t%255[^\t]\t%31[^\t]\t%31[^\t]\t%511[^\t]\t%31[^\t\r\n]",
                    id, pl, al, ap, ex, ta, mc) != 7 || !parse_line_cap(mc, &cap_changed, &cap_added)) {
             fprintf(stderr, "LEGACY_FREEZE FAIL %s malformed row: %s", path, line);
-            fclose(f);
             return -1;
         }
-        if (g_nex >= EX_MAX) {
+        if (++seen > EX_MAX) {
             fprintf(stderr, "LEGACY_FREEZE FAIL exempt table exceeds EX_MAX=%d\n", EX_MAX);
-            fclose(f);
             return -1;
         }
-        snprintf(g_ex[g_nex].id, sizeof g_ex[g_nex].id, "%s", id);
-        snprintf(g_ex[g_nex].plans_path, sizeof g_ex[g_nex].plans_path, "%s", pl);
-        snprintf(g_ex[g_nex].allowed, sizeof g_ex[g_nex].allowed, "%s", al);
-        snprintf(g_ex[g_nex].expires, sizeof g_ex[g_nex].expires, "%s", ex);
-        g_ex[g_nex].max_changed = cap_changed;
-        g_ex[g_nex].max_added = cap_added;
-        g_nex++;
-    }
+        if (wanted && strcmp(wanted, id)) continue;
+        if (wanted && count) return -1;
+        ExemptRow *r = &rows[count++];
+        snprintf(r->id, sizeof r->id, "%s", id);
+        snprintf(r->plans_path, sizeof r->plans_path, "%s", pl);
+        snprintf(r->allowed, sizeof r->allowed, "%s", al);
+        snprintf(r->expires, sizeof r->expires, "%s", ex);
+        r->max_changed = cap_changed;
+        r->max_added = cap_added;
+    } /* Read through EOF even for a single ID: a second match is an error. */
+    return ferror(f) ? -1 : count;
+}
+
+static int load_exempt_table(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) { fprintf(stderr, "LEGACY_FREEZE FAIL open %s\n", path); return -1; }
+    g_nex = read_exempt_table(f, path, 0, g_ex);
+    g_nrows = g_nex;
     fclose(f);
     return g_nex > 0 ? 0 : -1;
 }
@@ -164,10 +178,7 @@ static int evaluate_legacy_change(const char *path, const char *msg, const char 
         if (!quiet) fprintf(stderr, "LEGACY_FREEZE FAIL path=%s missing Legacy-Bugfix: or Legacy-Exempt: <id>\n", path);
         return 1;
     }
-    int idx = -1;
-    for (int i = 0; i < g_nex; i++) {
-        if (strcmp(g_ex[i].id, id) == 0) { idx = i; break; }
-    }
+    int idx = find_exempt(id, g_nrows);
     if (idx < 0) {
         if (!quiet) fprintf(stderr, "LEGACY_FREEZE FAIL path=%s unknown Legacy-Exempt id=%s\n", path, id);
         return 2;
@@ -293,6 +304,39 @@ static int read_commit_version(const char *repo, const char *sha, char *ver, siz
     return parse_ver3(ver, &a, &b, &c);
 }
 
+/* Never use a previous commit's cached row as authorization. Re-read the
+ * authoring tree even when this ID already has a counter in the range. */
+static int resolve_exempt(const char *repo, const char *sha, const char *head_rev,
+                          const char *ver, const char *id) {
+    int idx = find_exempt(id, g_nex);
+    if (idx >= 0) return idx;
+
+    char head_ver[64], cmd[512];
+    if (!read_commit_version(repo, head_rev, head_ver, sizeof head_ver) ||
+        !version_unexpired(ver, head_ver)) return -1;
+    int n = snprintf(cmd, sizeof cmd, "git -C '%s' show %s:facts/legacy-exempt.tsv 2>/dev/null", repo, sha);
+    if (n < 0 || (size_t)n >= sizeof cmd) return -1;
+    FILE *f = popen(cmd, "r");
+    if (!f) return -1;
+    ExemptRow row;
+    int found = read_exempt_table(f, sha, id, &row);
+    if (pclose(f) != 0 || found != 1 || !safe_path(row.plans_path) ||
+        version_unexpired(head_ver, row.expires)) return -1;
+    idx = find_exempt(id, g_nrows);
+    if (idx < 0) {
+        if (g_nrows == EX_MAX) {
+            fprintf(stderr, "LEGACY_FREEZE FAIL range exceeds EX_MAX=%d\n", EX_MAX);
+            return -1;
+        }
+        idx = g_nrows++;
+    } else if (row.max_changed != g_ex[idx].max_changed || row.max_added != g_ex[idx].max_added) {
+        fprintf(stderr, "LEGACY_FREEZE FAIL inconsistent retired caps id=%s\n", id);
+        return -1;
+    }
+    g_ex[idx] = row;
+    return idx;
+}
+
 static int check_commit(const char *repo, const char *sha, const char *head_rev) {
     char cmd[512];
     snprintf(cmd, sizeof cmd, "git -C '%s' diff-tree --no-commit-id --name-only -r --diff-merges=first-parent %s", repo, sha);
@@ -320,24 +364,28 @@ static int check_commit(const char *repo, const char *sha, const char *head_rev)
     if (pclose(mf) != 0) { fprintf(stderr, "LEGACY_FREEZE FAIL git log failed sha=%s\n", sha); return 1; }
     char ver[64], exempt[64];
     const char *commit_ver = 0;
+    int idx = -1;
     if (!has_bugfix_trailer(msg) && extract_exempt_id(msg, exempt, sizeof exempt)) {
         if (!read_commit_version(repo, sha, ver, sizeof ver)) {
             fprintf(stderr, "LEGACY_FREEZE FAIL missing or invalid VERSION commit=%s\n", sha);
             return 1;
         }
         commit_ver = ver;
+        idx = resolve_exempt(repo, sha, head_rev, ver, exempt);
+        if (idx < 0) {
+            fprintf(stderr, "LEGACY_FREEZE FAIL unknown Legacy-Exempt id=%s commit=%s\n", exempt, sha);
+            return 1;
+        }
     }
+    const char *plans_rev = idx >= g_nex ? sha : head_rev;
     for (int i = 0; i < nhits; i++) {
-        if (evaluate_legacy_change(hits[i], msg, commit_ver, repo, head_rev, -1, 0) != 0) {
+        if (evaluate_legacy_change(hits[i], msg, commit_ver, repo, plans_rev, -1, 0) != 0) {
             fprintf(stderr, "LEGACY_FREEZE FAIL commit=%s\n", sha);
             return 1;
         }
     }
     if (commit_ver) {
-        int idx = -1;
-        for (int i = 0; i < g_nex; i++)
-            if (!strcmp(g_ex[i].id, exempt)) idx = i;
-        if (idx < 0 || add_numstat(repo, sha, idx)) return 1;
+        if (add_numstat(repo, sha, idx)) return 1;
         if (line_cap_check(idx, g_changed[idx], g_added[idx], 0)) {
             fprintf(stderr, "LEGACY_FREEZE FAIL commit=%s\n", sha);
             return 1;
@@ -348,7 +396,8 @@ static int check_commit(const char *repo, const char *sha, const char *head_rev)
 
 /* every commit in BASE..HEAD; the line totals start from zero for each range */
 static int check_range(const char *repo, const char *base, const char *head, int *checked) {
-    for (int i = 0; i < g_nex; i++) g_changed[i] = g_added[i] = 0;
+    for (int i = 0; i < g_nrows; i++) g_changed[i] = g_added[i] = 0;
+    g_nrows = g_nex;
     char cmd[512];
     snprintf(cmd, sizeof cmd, "git -C '%s' rev-list %s..%s", repo, base, head);
     FILE *rf = popen(cmd, "r");
@@ -482,6 +531,36 @@ static int run_history_selftest(void) {
         printf("LEGACY_FREEZE MERGE %s clean_merge=%d evil_merge=%d\n",
                failed ? "FAIL" : "PASS", clean_m, evil_m);
     }
+    /* Only commits carrying their own retired row qualify. Even an old-version
+       commit without it must fail, and retirement must not reset the cap. */
+    if (!failed) {
+        char table[384], backend[384];
+        snprintf(path, sizeof path, "%s/facts", repo);
+        snprintf(table, sizeof table, "%s/facts/legacy-exempt.tsv", repo);
+        snprintf(backend, sizeof backend, "%s/src/cx_codegen_x86_64.cx", repo);
+        const char *retired = "fixture\n\nLegacy-Exempt: fixture-retired";
+        ok = mkdir(path, 0700) == 0 && fixture_write(table,
+             "id\tplans_path\tallowed_paths\tapprover\texpires_version\ttape_alignment\tmax_changed_lines\n"
+             "fixture-retired\tplans/p5-tape-ir-design.md\tsrc/cx_codegen_x86_64.cx\tcc\tv0.5.141\tfixture\t2/2\n") &&
+             fixture_lines(backend, 0, 101) && fixture_git(repo, "add", "-A", 0) &&
+             fixture_git(repo, "commit", "-qm", retired) &&
+             fixture_lines(backend, 0, 102) && fixture_git(repo, "add", "-A", 0) &&
+             fixture_git(repo, "commit", "-qm", retired) &&
+             fixture_lines(backend, 0, 103) && fixture_git(repo, "add", "-A", 0) &&
+             fixture_git(repo, "commit", "-qm", retired) &&
+             unlink(table) == 0 && fixture_lines(backend, 0, 104) && fixture_git(repo, "add", "-A", 0) &&
+             fixture_git(repo, "commit", "-qm", retired) &&
+             fixture_write(version, "0.5.141\n") && fixture_lines(backend, 0, 105) &&
+             fixture_git(repo, "add", "-A", 0) && fixture_git(repo, "commit", "-qm", retired);
+        int historical = ok ? check_commit(repo, "HEAD~4", "HEAD") : -1;
+        int removed = ok ? check_commit(repo, "HEAD~1", "HEAD") : -1;
+        int current = ok ? check_commit(repo, "HEAD", "HEAD") : -1;
+        int at_cap = ok ? check_commit(repo, "HEAD~3", "HEAD") : -1;
+        int over = ok ? check_commit(repo, "HEAD~2", "HEAD") : -1;
+        failed = !ok || historical != 0 || at_cap != 0 || over != 1 || removed != 1 || current != 1;
+        printf("LEGACY_FREEZE RETIRED %s historical=%d at_cap=%d over=%d removed=%d current=%d\n",
+               failed ? "FAIL" : "PASS", historical, at_cap, over, removed, current);
+    }
     snprintf(path, sizeof path, "%s/.git", repo);
     snprintf(plans, sizeof plans, "%s/fixture-git-data", repo);
     if ((access(path, F_OK) == 0 && rename(path, plans) != 0) ||
@@ -502,7 +581,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--self-test") == 0) {
             if (run_history_selftest()) return 1;
-            printf("LEGACY_FREEZE PASS selftest=17/17 exempt_rows=%d\n", g_nex);
+            printf("LEGACY_FREEZE PASS selftest=18/18 exempt_rows=%d\n", g_nex);
             return 0;
         } else if (strcmp(argv[i], "--repo") == 0 && i + 1 < argc) {
             repo = argv[++i];

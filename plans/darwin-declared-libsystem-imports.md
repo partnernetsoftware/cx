@@ -133,8 +133,12 @@ Every new POSIX/Darwin operation needed by `cx-pkgs` (`std/sys`, `pkgs/sqlite`, 
 
 ## Resolution Priority & Permanent Gate (`darwin-declared-binds`)
 
-- **Priority contract (Contract #6)**: `user > declared > built-in`.
-  Any symbol declared with `#pragma cx import "libSystem" <sym>` that is not defined by user code MUST resolve to a Mach-O `LC_DYLD_INFO_ONLY` `libSystem` bind thunk on both backends (`default` and `--via-tape`) and both Darwin architectures (`osx/x86_64` and `osx/arm64`), never falling back to inline BSD syscalls or built-in synthetic stubs.
+- **Priority contract (Contract #6, revised v0.5.144)**:
+  - `#pragma cx import "libSystem" <sym>` is scoped per compilation unit.
+  - Inside a declaring unit, calls to `<sym>` ALWAYS bind to `libSystem` via Mach-O `LC_DYLD_INFO_ONLY` (`__cx_dimp.<sym>`), even if another compilation unit defines a user function with the same name (preventing wrapper recursion).
+  - Defining `<sym>` in the SAME compilation unit that also declares `#pragma cx import "libSystem" <sym>` is hard-refused with `CXM-import-defined-locally`.
+  - Prototype compatibility across units is checked by ABI class only (arity, variadic flag, return width/FP class; typedef aliases such as `int` vs `pid_t` match); real ABI mismatches are hard-refused with `CXM-import-proto-mismatch` across all three front-ends.
+  - On non-Darwin targets (`lnx/x86_64`, `lnx/arm64`, `win/*`), the pragma stays fully inert unless the symbol is otherwise unresolved.
 - **Permanent gate**: `darwin-declared-binds` (`tools/check-darwin-declared-binds.cx`, registered in `facts/prepush-gates.tsv`):
   - Cross-compiles `tests/oracle/pT_darwin_import_family.c` across all 4 cells (`default`/`tape` x `x86_64`/`arm64`), parses `LC_DYLD_INFO_ONLY`, and asserts `DARWIN_DECLARED_BINDS n=33/33 backend=<..> arch=<..>` (and that unused declared symbols are not bound).
   - Negative control (`DARWIN_DECLARED_BINDS_NEG PASS shadowed_rejected=1`): verifies that a call without `#pragma cx import` is NOT bound and would be rejected if a declared import were shadowed by a built-in synthetic syscall.
