@@ -17,9 +17,9 @@ const int i_tab[2][3] = {
     { -400 },
 };
 
-long l_tab[2][2] = {
-    { 1000000000000L, -2000000000000L },
-    { 3000000000000L, 4000000000000L },
+long long l_tab[2][2] = {
+    { 1000000000000LL, -2000000000000LL },
+    { 3000000000000LL, 4000000000000LL },
 };
 
 static const unsigned char flat_tab[2][3] = { 1, 2, 3, 4, 5, 6 };
@@ -42,7 +42,7 @@ int main(void) {
     for (i = 0; i < 2; i++) {
         printf("%d %d %d\n", i_tab[i][0], i_tab[i][1], i_tab[i][2]);
     }
-    printf("%ld %ld %ld %ld\n", l_tab[0][0], l_tab[0][1], l_tab[1][0], l_tab[1][1]);
+    printf("%lld %lld %lld %lld\n", l_tab[0][0], l_tab[0][1], l_tab[1][0], l_tab[1][1]);
     printf("%u %u %u %u %u %u\n",
            (unsigned)flat_tab[0][0], (unsigned)flat_tab[0][1], (unsigned)flat_tab[0][2],
            (unsigned)flat_tab[1][0], (unsigned)flat_tab[1][1], (unsigned)flat_tab[1][2]);
