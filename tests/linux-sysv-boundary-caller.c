@@ -1,0 +1,87 @@
+/* CX half of tools/check-linux-sysv-boundary.cx (plans/linux-strict-host-interop.md): loads the host
+ * library built from tests/linux-sysv-boundary-lib.c and crosses the SysV boundary in both directions
+ * with floating, mixed, variadic and small-struct shapes.  One line per case, "<case> 1" when the value
+ * is exact; one case per run (argv: LIBRARY CASE), so a crash names its case.  The native reference
+ * compiler builds the same file with -DSB_REFERENCE as the oracle.
+ * hc3-* are the three regressions found while bringing up S3 (a float argument to the host; a host
+ * calling a CX double callback; a host calling a CX float callback).  A variadic CX callback is refused at
+ * compile time (tests/linux-sysv-boundary-variadic.c). */
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+#ifdef SB_REFERENCE
+#include <dlfcn.h>
+#else
+extern void *dlopen(const char *, int);
+extern void *dlsym(void *, const char *);
+enum { RTLD_NOW = 2 };
+#endif
+
+struct F2 { float a, b; };
+struct FI { float a; int b; };
+
+typedef double (*DF)(float);
+typedef double (*DDD)(double, double);
+typedef double (*DMIX)(int, float, double, int, float);
+typedef float (*FF)(float);
+typedef double (*DVA)(int, ...);
+typedef double (*DF2)(struct F2);
+typedef struct F2 (*F2FF)(float, float);
+typedef double (*DFI)(struct FI);
+typedef struct FI (*FIFI)(float, int);
+typedef double (*DD)(double);
+typedef double (*CDD)(DD);
+typedef double (*CDF)(DF);
+typedef double (*CMIX)(DMIX);
+typedef float (*CFF)(FF);
+typedef double (*CF2)(DF2);
+typedef double (*CMF2)(F2FF);
+typedef double (*CFI)(DFI);
+typedef double (*CMFI)(FIFI);
+
+static double k_d(double a) { return a * 3; }
+static double k_f(float a) { return a * 3; }
+static double k_mix(int a, float b, double c, int d, float e) { return a + b * 2 + c * 4 + d * 8 + e * 16; }
+static float k_rf(float a) { return a + 0.5f; }
+static double k_f2(struct F2 s) { return s.a * 10 + s.b; }
+static struct F2 k_mkf2(float a, float b) { struct F2 r = {a * 2, b * 2}; return r; }
+static double k_fi(struct FI s) { return s.a * 10 + s.b; }
+static struct FI k_mkfi(float a, int b) { struct FI r = {a * 2, b * 2}; return r; }
+
+static void *lib;
+static void *sym(const char *name) { return dlsym(lib, name); }
+
+static const char *want;
+static int is(const char *name) { return !strcmp(want, name); }
+
+/* argv: LIBRARY CASE; runs one case so a crash names it */
+int main(int argc, char **argv) {
+    if (argc != 3) return 2;
+    lib = dlopen(argv[1], RTLD_NOW);
+    if (!lib) return 3;
+    want = argv[2];
+    struct F2 f2 = {1.5f, 2.5f}, mf2;
+    struct FI fi = {1.5f, 7}, mfi;
+    int ok = -1;
+    if (is("hc3-float-arg")) { ok = ((DF)sym("h_f"))(2.5f) == 5.0; }
+    if (is("to-host-double")) { ok = ((DDD)sym("h_dd"))(1.5, 0.25) == 6.25; }
+    if (is("to-host-mixed")) { ok = ((DMIX)sym("h_mix"))(1, 2.5f, 3.25, 4, 5.5f) == 139.0; }
+    if (is("to-host-float-result")) { ok = ((FF)sym("h_rf"))(1.5f) == 1.75f; }
+    if (is("to-host-variadic-double")) { ok = ((DVA)sym("h_va"))(3, 1.5, 2.25, 4.0) == 14.5; }
+    if (is("to-host-variadic-mixed")) { ok = ((DVA)sym("h_vmix"))(4, 10, 2.5, -3, 0.25) == 84.25; }
+    if (is("to-host-struct-f2")) { ok = ((DF2)sym("h_f2"))(f2) == 17.5; }
+    if (is("to-host-struct-f2-result")) { mf2 = ((F2FF)sym("h_mkf2"))(1.5f, 2.5f); ok = mf2.a == 3.0f && mf2.b == 5.0f; }
+    if (is("to-host-struct-fi")) { ok = ((DFI)sym("h_fi"))(fi) == 22.0; }
+    if (is("to-host-struct-fi-result")) { mfi = ((FIFI)sym("h_mkfi"))(1.5f, 7); ok = mfi.a == 3.0f && mfi.b == 14; }
+    if (is("hc3-callback-double")) { CDD cd = (CDD)sym("c_d"); ok = cd(k_d) == 4.5; }
+    if (is("hc3-callback-float")) { CDF cf = (CDF)sym("c_f"); ok = cf(k_f) == 4.5; }
+    if (is("to-cx-mixed")) { CMIX cmix = (CMIX)sym("c_mix"); ok = cmix(k_mix) == 139.0; }
+    if (is("to-cx-float-result")) { CFF crf = (CFF)sym("c_rf"); ok = crf(k_rf) == 3.0f; }
+    if (is("to-cx-struct-f2")) { CF2 cf2 = (CF2)sym("c_f2"); ok = cf2(k_f2) == 17.5; }
+    if (is("to-cx-struct-f2-result")) { CMF2 cmf2 = (CMF2)sym("c_mkf2"); ok = cmf2(k_mkf2) == 35.0; }
+    if (is("to-cx-struct-fi")) { CFI cfi = (CFI)sym("c_fi"); ok = cfi(k_fi) == 22.0; }
+    if (is("to-cx-struct-fi-result")) { CMFI cmfi = (CMFI)sym("c_mkfi"); ok = cmfi(k_mkfi) == 44.0; }
+    if (ok < 0) return 4;
+    printf("%s %d\n", want, ok);
+    return 0;
+}

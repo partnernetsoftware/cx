@@ -4,11 +4,11 @@
 
 | Field | Value |
 |---|---|
-| Active | `v0.5.142` |
+| Active | `v0.5.143` |
 | Latest released | `v0.5.141` |
 | Logic arm (`cx.com`) | Active default (`~/.local/share/cx-lgc/<tag>/cx.com`) |
 | NN arm (`cx-nn.com`) | Paused (no active release target) |
-| Spec version | Current (`v0.5.142`; history lives in `release/` and `git log`) |
+| Spec version | Current (`v0.5.143`; history lives in `release/` and `git log`) |
 
 Single source for what cx is, where things are, what is done and what is next. Rules for agents
 are in `AGENTS.md`. Product vision and positioning: `docs/BLUEPRINT.md` (this file wins on
@@ -45,10 +45,10 @@ This index registers maintained design documents; the roadmap below tracks the r
 
 - Compiler and runtime: `plans/asm-and-builtins.md`, `plans/bootstrap-pin-v0.5.139-eval.md`, `plans/check-native-entry.md`, `plans/cxrt-private-names.md`, `plans/indirect-call-abi.md`,
   `plans/g6-embed-blob.md`, `plans/p5-aot-block-cache.md`, `plans/p5-tape-ir-design.md`,
-  `plans/o1-abi-matrix.md`, `plans/p9-libc-bridge.md`, `plans/win64-unannotated-fnptr-abi-design.md`,
+  `plans/linux-strict-host-interop.md`, `plans/o1-abi-matrix.md`, `plans/p9-libc-bridge.md`, `plans/win64-unannotated-fnptr-abi-design.md`,
   `plans/runtime-single-source.md`, `plans/tape-bench-metric.md`, `plans/threads-design.md`,
   `plans/track-l-thin-slices.md`, `plans/wasm32-design.md`.
-- Interfaces and platforms: `plans/p2-cli-design.md`, `plans/p3-workspace-design.md`,
+- Interfaces and platforms: `plans/darwin-declared-libsystem-imports.md`, `plans/p2-cli-design.md`, `plans/p3-workspace-design.md`,
   `plans/p4-spec-design.md`, `plans/pragma-use-in-if.md`, `plans/p7-borrow-design.md`, `plans/p7-safedel-under.md`, `plans/p7-safety-design.md`,
   `plans/p8-cxc-container.md`, `plans/win-pe-unwind.md`, `plans/win-utf8-argv.md`.
 - Quality and tooling: `plans/devsvc-eval.md`, `plans/north-star.md`, `plans/quality-next.md`,
@@ -60,5 +60,5 @@ Historical releases through `v0.5.141` are archived in `release/notes-v*.md` and
 
 | Version | Scope | Exit gate |
 |---|---|---|
-| v0.5.142 | Active (`F3`, `F4`): earliest base freeze (8-capability complete basis) and Track L M2 (`cx_fp_literal` first Tape-AOT module; slipped from `v0.5.136`) | 8-capability 6-target probe suite green |
-| v0.5.143 | Planned (`F3`/`F4` follow-up): M3 review gate (including Linux dynamic libc S3 review) | M3 readiness review signed off |
+| v0.5.142 | Frozen: Track L M2 on Linux and macOS x86_64 | Release verification and signing |
+| v0.5.143 | Active (`F3`, `F4`): start the libc move into `base/` and review M3 readiness, including Linux dynamic libc S3 | Decide the base seal at freeze; require the completed move and 8/8 capabilities on six targets before sealing |

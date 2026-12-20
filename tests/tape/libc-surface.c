@@ -19,6 +19,7 @@ int main(void) {
     char *end, text[] = "ab:cd", buf[4];
     CHECK(strcspn, strcspn(text, ":") == 2);
     CHECK(strspn, strspn(text, "ba") == 2);
+    CHECK(strpbrk, strpbrk(text, "d:") == text + 2 && !strpbrk(text, ""));
     CHECK(atol, atol(" -4294967297") == -4294967297L);
     CHECK(strtol, strtol("-1fx", &end, 16) == -31 && *end == 'x');
     CHECK(strtoul, strtoul("077!", &end, 0) == 63 && *end == '!');

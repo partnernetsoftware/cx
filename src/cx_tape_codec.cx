@@ -321,6 +321,14 @@ struct TapeLowerFixes {
 /* one x64 UNWIND_INFO for the .pdata entry that starts at code offset OFF */
 struct TapeUnwind { int off, len; unsigned char info[96]; };
 
+/* UNWIND_INFO shared by every win/x86_64 Tape body (and any producer using the same frame): the body
+ * keeps rsp at r9-32 (r9-48 with an arena), with the return address at [rsp], the caller's r9 at
+ * [rsp+8] and the caller's rsp (entry rsp + 8) at [rsp+24].  No frame register: r9 is bumped by the
+ * caller's frame stride around calls, so an unwind from inside a callee or MS stub must not read it.
+ * v1, no prolog, 3 code slots (padded to 4): SAVE_NONVOL r9 at [rsp+8]; PUSH_MACHFRAME (rip = [rsp], rsp = [rsp+24]). */
+static const unsigned char tape_win64_body_unwind[12] = {
+    0x01, 0x00, 0x03, 0x00, 0x00, 0x94, 0x01, 0x00, 0x00, 0x0a, 0x00, 0x00};
+
 struct TapeImage {
     unsigned char *code;
     int len, cap, overflow, entry_fix, has_linux_syscall;
@@ -334,15 +342,124 @@ struct TapeImage {
     /* win/x86_64 PE: UNWIND_INFO of the MS x64 stubs and thunks, by code offset (owned) */
     struct TapeUnwind *unwinds;
     int unwind_n, unwind_cap;
+    /* win/x86_64 PE: [start, end) code ranges of Tape bodies running on their own frame (r9 set,
+     * return address at r9-64), as start/end pairs; their .pdata gets the shared r9 UNWIND_INFO (owned) */
+    int *framed;
+    int framed_n, framed_cap;
 };
 
 /* The driver can observe the start of an AOT sink without timing cache paths. */
 static void (*tape_aot_link_hook)(void);
 void tape_set_aot_link_hook(void (*hook)(void)) { tape_aot_link_hook = hook; }
 
+/* lnx/x86_64 host libraries (plans/linux-strict-host-interop.md option A), shared by both backends: a
+ * program that calls the dynamic loader (dlopen, dlsym, dlclose, dlerror) is written as a dynamically
+ * linked ET_EXEC.  The code generator reserves a table area at the end of the code (mapped r-x) and puts
+ * one 8-byte GOT slot per import in .bss; ld.so binds every slot before the entry (BIND_NOW), so there is
+ * no PLT and no lazy binding.  Area layout, all 8-aligned: 5 program headers (PT_PHDR, PT_INTERP, the two
+ * PT_LOADs, PT_DYNAMIC), the interpreter path, .dynstr, .dynsym, DT_HASH, .rela.dyn (R_X86_64_GLOB_DAT)
+ * and .dynamic.  The program headers sit in the mapped area, so AT_PHDR (base + e_phoff) is readable. */
+enum { TAPE_ELF_DYN_PH = 5, TAPE_ELF_DYN_DT = 14 };
+static const char g_elf_interp[] = "/lib64/ld-linux-x86-64.so.2";
+static const char g_elf_needed[] = "libc.so.6";
+static int64_t g_elf_dyn_at = -1;  /* code offset of the area for the next image, -1 for a static image */
+static uint64_t g_elf_dyn_interp, g_elf_dyn_dynamic;
+
+static size_t elf_al8(size_t n) { return (n + 7) & ~(size_t)7; }
+
+static size_t elf_dynstr_len(int n, const char *const *names) {
+    size_t len = 1 + sizeof g_elf_needed;
+    for (int i = 0; i < n; i++) len += strlen(names[i]) + 1;
+    return len;
+}
+
+/* bytes of the table area for N (at most 4) imports */
+size_t tape_elf_dyn_size(int n, const char *const *names) {
+    return 56 * TAPE_ELF_DYN_PH + elf_al8(sizeof g_elf_interp) + elf_al8(elf_dynstr_len(n, names)) +
+           24 * (size_t)(n + 1) + elf_al8(4 * (size_t)(3 + n + 1)) + 24 * (size_t)n + 16 * TAPE_ELF_DYN_DT;
+}
+
+/* Fill the zeroed table area at CODE + AT, mapped at AREA_VA, and mark the next image dynamic; GOT slot i
+ * of NAMES is at GOT_VA + 8 * i.  The program headers are written with the image, which knows the
+ * segments (tape_elf_dyn_phdrs). */
+void tape_elf_dyn_write(unsigned char *code, size_t at, uint64_t area_va, int n, const char *const *names,
+                        uint64_t got_va) {
+    unsigned char *a = code + at;
+    size_t o = 56 * TAPE_ELF_DYN_PH;
+    g_elf_dyn_at = (int64_t)at;
+    g_elf_dyn_interp = o;
+    memcpy(a + o, g_elf_interp, sizeof g_elf_interp);
+    o += elf_al8(sizeof g_elf_interp);
+    size_t strtab = o, strsz = elf_dynstr_len(n, names), s = 1 + sizeof g_elf_needed, name_at[4] = {0};
+    memcpy(a + o + 1, g_elf_needed, sizeof g_elf_needed);
+    for (int i = 0; i < n && i < 4; i++) {
+        size_t l = strlen(names[i]) + 1;
+        name_at[i] = s;
+        memcpy(a + o + s, names[i], l);
+        s += l;
+    }
+    o += elf_al8(strsz);
+    size_t symtab = o;
+    o += 24;                                                       /* symbol 0 is null */
+    for (int i = 0; i < n; i++, o += 24) {
+        tape_put_u32(a + o, (uint32_t)name_at[i]);
+        a[o + 4] = 0x12;                                           /* STB_GLOBAL, STT_FUNC, undefined */
+    }
+    size_t hash = o;
+    tape_put_u32(a + o, 1);                                        /* one empty bucket: nothing defined here */
+    tape_put_u32(a + o + 4, (uint32_t)(n + 1));                    /* nchain */
+    o += elf_al8(4 * (size_t)(3 + n + 1));
+    size_t rela = o;
+    for (int i = 0; i < n; i++, o += 24) {
+        tape_put_u64(a + o, got_va + 8 * (uint64_t)i);
+        tape_put_u64(a + o + 8, ((uint64_t)(i + 1) << 32) | 6u);   /* R_X86_64_GLOB_DAT */
+    }
+    g_elf_dyn_dynamic = o;
+    /* DT_NEEDED, HASH, STRTAB, SYMTAB, STRSZ, SYMENT, RELA, RELASZ, RELAENT, BIND_NOW, FLAGS, FLAGS_1 */
+    static const uint64_t tags[TAPE_ELF_DYN_DT] = {1, 4, 5, 6, 10, 11, 7, 8, 9, 24, 30, 0x6ffffffbULL, 0, 0};
+    uint64_t vals[TAPE_ELF_DYN_DT] = {1, area_va + hash, area_va + strtab, area_va + symtab, strsz, 24,
+                                      area_va + rela, 24 * (uint64_t)n, 24, 0, 8 /* DF_BIND_NOW */,
+                                      1 /* DF_1_NOW */, 0, 0};
+    for (int i = 0; i < TAPE_ELF_DYN_DT; i++, o += 16) {
+        tape_put_u64(a + o, tags[i]);
+        tape_put_u64(a + o + 8, vals[i]);
+    }
+}
+
+static void elf_put_ph(unsigned char *ph, uint32_t type, uint64_t off, uint64_t vaddr, uint64_t size,
+                       uint64_t align) {
+    tape_put_u32(ph, type);
+    tape_put_u32(ph + 4, 4);                                       /* PF_R */
+    tape_put_u64(ph + 8, off);
+    tape_put_u64(ph + 16, vaddr);
+    tape_put_u64(ph + 24, vaddr);
+    tape_put_u64(ph + 32, size);
+    tape_put_u64(ph + 40, size);
+    tape_put_u64(ph + 48, align);
+}
+
+/* After tape_elf_dyn_write: the code offset of the area (-1 for a static image), consumed by the next
+ * image.  With an area, write its program headers around the two PT_LOADs LOADS (2 x 56 bytes) into the
+ * area at file offset AREA_OFF and vaddr AREA_VA, and point the ELF header at them. */
+int64_t tape_elf_dyn_take(void) {
+    int64_t at = g_elf_dyn_at;
+    g_elf_dyn_at = -1;
+    return at;
+}
+
+void tape_elf_dyn_phdrs(unsigned char *elf, uint64_t area_off, uint64_t area_va, const unsigned char *loads) {
+    unsigned char *p = elf + area_off;
+    elf_put_ph(p, 6, area_off, area_va, 56 * TAPE_ELF_DYN_PH, 8);                          /* PT_PHDR */
+    elf_put_ph(p + 56, 3, area_off + g_elf_dyn_interp, area_va + g_elf_dyn_interp, sizeof g_elf_interp, 1);
+    memcpy(p + 112, loads, 112);                                                            /* PT_LOAD x2 */
+    elf_put_ph(p + 224, 2, area_off + g_elf_dyn_dynamic, area_va + g_elf_dyn_dynamic, 16 * TAPE_ELF_DYN_DT, 8);
+    tape_put_u64(elf + 32, area_off);                                                       /* e_phoff */
+    tape_put_u16(elf + 56, TAPE_ELF_DYN_PH);                                                /* e_phnum */
+}
+
 /* One r-x PT_LOAD for the headers and code, one rw- PT_LOAD for data and bss.
  * data_off must be page aligned (lowerers use 4 KiB on x86_64, 64 KiB on arm64);
- * the program header table follows the data. */
+ * the program header table follows the data, or sits in the dynamic table area (tape_elf_dyn_write). */
 int tape_image_elf(const struct TapeImage *e, const char *path, int machine,
                    uint64_t base, size_t code_off, size_t code_size, size_t data_off) {
     if (tape_aot_link_hook) tape_aot_link_hook();
@@ -382,6 +499,18 @@ int tape_image_elf(const struct TapeImage *e, const char *path, int machine,
     tape_put_u64(ph + 48, page);
     memcpy(elf + code_off, e->code, code_size);
     if (data->length) memcpy(elf + data_off, data->bytes, (size_t)data->length);
+    int64_t dyn_at = tape_elf_dyn_take();
+    if (dyn_at >= 0) {
+        if (machine != 62 || embed_elf_active() || (uint64_t)dyn_at + 56 * TAPE_ELF_DYN_PH > code_size) {
+            free(elf);
+            return -1;
+        }
+        unsigned char loads[112];
+        memcpy(loads, elf + phoff, sizeof loads);
+        memset(elf + phoff, 0, sizeof loads);
+        total = phoff;
+        tape_elf_dyn_phdrs(elf, code_off + (uint64_t)dyn_at, base + code_off + (uint64_t)dyn_at, loads);
+    }
     if (embed_elf_active()) {
         unsigned char *full = embed_elf_extend(elf, total, &total);
         free(elf);
@@ -541,6 +670,16 @@ int tape_pe64_win32_import_kind(const char *name) {
     return 0;
 }
 
+/* insert V into the sorted .pdata boundaries PD of N entries (room for one more), once; the new count */
+static int pe_pd_insert(uint32_t *pd, int n, uint32_t v) {
+    int j = n;
+    while (j > 0 && pd[j - 1] > v) j--;
+    if (j > 0 && pd[j - 1] == v) return n;
+    memmove(pd + j + 1, pd + j, (size_t)(n - j) * sizeof *pd);
+    pd[j] = v;
+    return n + 1;
+}
+
 int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machine,
                     const uint32_t *reloc_rvas, int reloc_count,
                     uint32_t *out_rdata_rva, uint32_t *out_data_rva) {
@@ -563,7 +702,8 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
             if (wa == 0xf81f0ffeu && wc == 0xf84107feu) n_str_lr++;
         }
     }
-    uint32_t *pd_offs = (uint32_t *)malloc((size_t)(e->labels.count + 4u + n_str_lr * 2u) * sizeof(uint32_t));
+    uint32_t *pd_offs = (uint32_t *)malloc((size_t)(e->labels.count + 4u + n_str_lr * 2u + (unsigned)e->framed_n +
+                                                    (unsigned)e->unwind_n) * sizeof(uint32_t));
     if (!pd_offs) return -1;
     int pd_n = 0;
     pd_offs[pd_n++] = 0u;
@@ -594,10 +734,7 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
         /* ARM64 labels store word indices; x64 labels store byte offsets. */
         uint32_t v = (machine == 0x8664) ? (uint32_t)lo : (uint32_t)lo * 4u;
         if (lo > 0 && (size_t)v < code_len) {
-            int j = pd_n;
-            while (j > 0 && pd_offs[j - 1] > v) { pd_offs[j] = pd_offs[j - 1]; j--; }
-            if (j == 0 || pd_offs[j - 1] != v) { pd_offs[j] = v; pd_n++; }
-            else { for (int k = j; k < pd_n; k++) pd_offs[k] = pd_offs[k + 1]; }
+            pd_n = pe_pd_insert(pd_offs, pd_n, v);
         }
     }
     /* Split ARM64 local STR LR,[SP,#-16]! / BL / LDR LR,[SP],#16 call sites into exact 3-word intervals. */
@@ -612,12 +749,17 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
             for (int p = 0; p < 2; p++) {
                 uint32_t v = pts[p];
                 if (v > 0u && (size_t)v < code_len) {
-                    int j = pd_n;
-                    while (j > 0 && pd_offs[j - 1] > v) { pd_offs[j] = pd_offs[j - 1]; j--; }
-                    if (j == 0 || pd_offs[j - 1] != v) { pd_offs[j] = v; pd_n++; }
-                    else { for (int k = j; k < pd_n; k++) pd_offs[k] = pd_offs[k + 1]; }
+                    pd_n = pe_pd_insert(pd_offs, pd_n, v);
                 }
             }
+        }
+    }
+    /* framed Tape body ranges end at their epilogue, and every thunk with UNWIND_INFO starts a range,
+     * labelled or not: both need a .pdata boundary of their own */
+    for (int fi = 0; machine == 0x8664 && fi < e->framed_n / 2 + e->unwind_n; fi++) {
+        uint32_t v = (uint32_t)(fi < e->framed_n / 2 ? e->framed[2 * fi + 1] : e->unwinds[fi - e->framed_n / 2].off);
+        if (v > 0u && (size_t)v < code_len) {
+            pd_n = pe_pd_insert(pd_offs, pd_n, v);
         }
     }
     uint32_t code_end = (uint32_t)code_len;
@@ -653,9 +795,10 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
     }
     /* thunk UNWIND_INFO follows the import block (4-byte aligned) */
     size_t unw_base = ((size_t)PE64_EXT_BASE + ext_sz + 3u) & ~(size_t)3u, unw_sz = 0;
-    if (e->unwind_n > 0) {
+    if (e->unwind_n > 0 || e->framed_n > 0) {
         if (machine != 0x8664) { free(pd_offs); return -1; }
         for (int i = 0; i < e->unwind_n; i++) unw_sz += ((size_t)e->unwinds[i].len + 3u) & ~(size_t)3u;
+        if (e->framed_n > 0) unw_sz += sizeof tape_win64_body_unwind;
         rdata_raw = pe_align(unw_base + unw_sz, 0x200u);
         rdata_vsz = pe_align(rdata_raw, 0x1000u);
     }
@@ -905,18 +1048,23 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
     if (machine == 0x8664) {
         uint32_t *unw_at = e->unwind_n ? malloc((size_t)e->unwind_n * sizeof *unw_at) : 0;
         if (e->unwind_n && !unw_at) { free(pe); free(sorted_rvas); return -1; }
-        for (int i = 0, at = (int)unw_base; i < e->unwind_n; i++) {
+        int at = (int)unw_base;
+        for (int i = 0; i < e->unwind_n; i++) {
             memcpy(rd + at, e->unwinds[i].info, (size_t)e->unwinds[i].len);
             unw_at[i] = (uint32_t)at;
             at += (e->unwinds[i].len + 3) & ~3;
         }
+        uint32_t body_xd = (uint32_t)at;
+        if (e->framed_n > 0) memcpy(rd + at, tape_win64_body_unwind, sizeof tape_win64_body_unwind);
         int matched = 0;
-        for (int pi = 0; pi < n_pd; pi++) {
+        for (int pi = 0, fi = 0; pi < n_pd; pi++) {
             uint32_t b = pd_offs[pi], e_off = (pi + 1 < pd_n) ? pd_offs[pi + 1] : code_end;
             int has_sub40 = (b + 4u <= (uint32_t)code_len &&
                              e->code[b] == 0x48u && e->code[b + 1] == 0x83u &&
                              e->code[b + 2] == 0xecu && e->code[b + 3] == 0x28u);
             uint32_t xd = has_sub40 ? 0x190u : 0x198u;
+            while (fi + 1 < e->framed_n && (uint32_t)e->framed[fi + 1] <= b) fi += 2;
+            if (fi + 1 < e->framed_n && (uint32_t)e->framed[fi] <= b) xd = body_xd;
             for (int i = 0; i < e->unwind_n; i++)
                 if ((uint32_t)e->unwinds[i].off == b) { xd = unw_at[i]; matched++; break; }
             tape_put_u32(pd + (size_t)pi * 12u + 0, text_rva + b);
@@ -1476,6 +1624,7 @@ int tape_lower_centry_target(const struct TapeLowerFixes *f, const struct TapeLo
 void tape_image_free(struct TapeImage *e) {
     tape_lower_data_free(&e->data);
     free(e->unwinds);
+    free(e->framed);
     free(e->labels.slots);
     free(e->fixes.entries);
     free(e->code);

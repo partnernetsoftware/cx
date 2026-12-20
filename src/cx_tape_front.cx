@@ -452,6 +452,8 @@ typedef struct {
     int (*static_cross_unit)(const char *, int, int);
     int win_pe;
     int win_x64; /* win/x86_64: function-pointer values are MS x64 entries (__cxmse.*), pointer calls MS */
+    int sysv_host; /* lnx/x86_64 loading host libraries: pointer values are SysV entries, pointer calls SysV */
+    int sv_args;   /* > 0 while parsing the arguments of a SysV pointer call */
     int (*abi_const)(const char *, int, int64_t *);
     int hw_stack;
 } Fe;
@@ -512,6 +514,7 @@ static void fe_ws(Fe *f) {
         }
         if (p[0] == '#') {
             if (!strncmp(p, "#pragma cx_tape_unit\n", 21)) break;
+            if (!strncmp(p, "#pragma cx_darwin_import", 24)) break;
             const char *q = p + 1;
             while (*q == ' ' || *q == '\t') q++;
             if (strncmp(q, "pragma", 6) == 0 && (q[6] == ' ' || q[6] == '\t')) {
@@ -1571,6 +1574,8 @@ static int fe_callback_compatible(Fe *f, int a, int b) {
 
 static int fe_decl_shape(Fe *f, int type, char *name, int flags, int limit, int *cb);
 static int fe_callback_params(Fe *f, int ret_type, int ret_cb);
+struct FeDarwinImport;
+static const struct FeDarwinImport *fe_dimp_find(const char *name);
 
 static int fe_note_alias_fn(Fe *f, const char *name, int cb, int is_static, int block) {
     int fi = fe_declare_fn(f, name, is_static);
@@ -1580,6 +1585,15 @@ static int fe_note_alias_fn(Fe *f, const char *name, int cb, int is_static, int 
         return -1;
     }
     struct FeFunction *fn = &f->symbols.functions[fi];
+    if (f->darwin && fn->cb && fe_dimp_find(fn->name)) {
+        const FeCallback *prev = &f->callbacks.cb[fn->cb];
+        const FeCallback *cur = &f->callbacks.cb[cb];
+        if (prev->nargs != cur->nargs || prev->variadic != cur->variadic || prev->ret_type != cur->ret_type) {
+            fprintf(stderr, "cx: CXM-import-proto-mismatch conflicting prototype for Darwin libSystem import '%s'\n", fn->name);
+            f->err = 1;
+            return -1;
+        }
+    }
     if (!block && f->callbacks.cb[cb].nargs >= 0) fn->prototype = cb;
     if (!block || !fn->cb) fn->cb = fn->prototype ? fn->prototype : cb;
     return fi;
@@ -3667,12 +3681,33 @@ static int fe_builtin_address(Fe *f, const char *reg, const char *name, int n) {
     return 1;
 }
 
-/* the value of function FI as a pointer: its MS entry on win/x86_64, else its label */
+static int fe_sv_shape(Fe *f, char *out, size_t cap, const FeCallback *sig, int nargs, uint32_t dbl, uint32_t flt);
+
+/* the value of function FI as a pointer: its MS entry on win/x86_64, its SysV entry on lnx/x86_64 with
+ * host libraries, else its label */
 static void fe_fn_address(Fe *f, const char *reg, int fi) {
     char label[32], shape[96];
     const char *target = fe_fn_label(f, fi, label);
     const struct FeFunction *fn = &f->symbols.functions[fi];
     const FeCallback *sig = &f->callbacks.cb[fn->cb];
+    if (f->sysv_host) {
+        if (fn->cb && sig->variadic && f->sv_args) {
+            /* a host caller passes variadic arguments by class; CX reads them by slot */
+            fprintf(stderr, "cx: CXM-sysv-variadic-callback: %s is variadic and cannot be called from host code\n", fn->name);
+            f->err = 1;
+            return;
+        }
+        if (!fn->cb || sig->variadic || !fe_sv_shape(f, shape, sizeof shape, sig, sig->nargs, sig->pdbl, sig->pflt)) {
+            fprintf(f->out, ".lea %s %s\n", reg, target);
+            return;
+        }
+        if (8 + strlen(shape) + 1 + strlen(target) > 63) {
+            fprintf(stderr, "cx: CXM-sysv-fnptr: the SysV entry name of %s exceeds 63 bytes\n", fn->name);
+            f->err = 1;
+        }
+        fprintf(f->out, ".lea %s __cxsve.%s.%s\n", reg, shape, target);
+        return;
+    }
     if (!f->win_x64 || !fn->cb || fn->has_record || !fe_ms_sig_ok(f, sig)) {
         if (f->win_x64 && !fn->cb) {
             fprintf(stderr, "cx: CXM-win64-fnptr: the address of %s needs a prototype on win/x86_64\n", fn->name);
@@ -3688,6 +3723,70 @@ static void fe_fn_address(Fe *f, const char *reg, int fi) {
         f->err = 1;
     }
     fprintf(f->out, ".lea %s __cxmse.%s.%s\n", reg, shape, target);
+}
+
+/* lnx/x86_64 host libraries (plans/linux-strict-host-interop.md): in a program that loads host
+ * libraries, a function-pointer value is the SysV entry __cxsve.<shape>.<label> and a pointer call goes
+ * through the SysV stub __cxsvs.<shape> with the target in r5.  The shape is the result letter, '.', and
+ * one letter per argument: i INTEGER, d double, f float, S<size, 2 hex><class per eightbyte, s SSE or i
+ * INTEGER> a record of up to 16 bytes, M<size, 3 hex> a record in memory; the result is v (integer or
+ * none), d, f or a record letter.  Long double shapes stay in the Tape convention. */
+static int fe_sv_mark(Fe *f, int sid, int base, int *eight, int depth) {
+    if (sid < 0 || depth > 8) return 0;
+    FeStruct *s = f->symbols.structs[sid];
+    for (int i = 0; i < s->nfields; i++) {
+        FeField *fl = &s->fields[i];
+        int type = fl->type, count = 1;
+        if (fl->bits) return 0;
+        while (fe_type_is_array(type)) {
+            int ext = fe_type_extent(f, type);
+            if (ext <= 0) return 0;
+            count *= ext;
+            type = fe_type_element(f, type);
+        }
+        int esid = fe_type_sid(f, type), esz = esid >= 0 ? f->symbols.structs[esid]->size : fe_type_size(f, type);
+        if (esz <= 0) return 0;
+        for (int k = 0; k < count; k++) {
+            int at = base + fl->off + k * esz;
+            if (at < 0 || at + esz > 16) return 0;
+            if (esid >= 0) { if (!fe_sv_mark(f, esid, at, eight, depth + 1)) return 0; continue; }
+            if (at % (esz < 8 ? esz : 8)) return 0;
+            int fp = fe_type_fp(type);
+            if (fp == FE_FWIDE) return 0;
+            if (!fp) eight[at / 8] = 0;
+            else if (eight[at / 8]) eight[at / 8] = 1;
+        }
+    }
+    return 1;
+}
+
+/* the shape letters of TYPE if a record (at most 8 bytes into OUT); 0 otherwise */
+static int fe_sv_record(Fe *f, int type, char *out) {
+    int sid = fe_type_sid(f, type);
+    if (sid < 0) return 0;
+    int size = f->symbols.structs[sid]->size, eight[2] = {-1, -1};
+    if (size > 16 || size <= 0 || !fe_sv_mark(f, sid, 0, eight, 0)) snprintf(out, 8, "M%03x", size & 0xfff);
+    else snprintf(out, 8, "S%02x%c%s", size, eight[0] == 1 ? 's' : 'i', size > 8 ? (eight[1] == 1 ? "s" : "i") : "");
+    return 1;
+}
+
+/* the shape of a call of NARGS arguments of SIG (DBL / FLT: the floating arguments as passed) into OUT;
+ * 0 when it has no SysV shape (long double, or too long for a 63-byte symbol) */
+static int fe_sv_shape(Fe *f, char *out, size_t cap, const FeCallback *sig, int nargs, uint32_t dbl, uint32_t flt) {
+    if (nargs >= FE_MAX_ARGS || sig->ret_dbl == FE_FWIDE || cap < 64) return 0;
+    char *o = out, *end = out + 40;
+    if (!fe_sv_record(f, sig->ret_type, o)) strcpy(o, sig->ret_dbl == FE_F64 ? "d" : sig->ret_dbl == FE_F32 ? "f" : "v");
+    o += strlen(o);
+    *o++ = '.';
+    for (int i = 0; i < nargs; i++) {
+        if (o >= end) return 0;
+        int type = i < sig->nargs ? sig->params[2 * i] : 0;
+        if (type && fe_type_fp(type) == FE_FWIDE) return 0;
+        if (type && fe_sv_record(f, type, o)) { o += strlen(o); continue; }
+        *o++ = (dbl >> i & 1) ? 'd' : (flt >> i & 1) ? 'f' : 'i';
+    }
+    *o = 0;
+    return 1;
 }
 
 static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int implicit_slot) {
@@ -3709,6 +3808,8 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
     /* floating arguments of this call as passed (after conversion and promotion), for __cxms */
     uint32_t ms_dbl = 0, ms_flt = 0;
     int ms_ok = !name && f->win_x64 && fe_ms_sig_ok(f, sig);
+    int sv_ok = !name && f->sysv_host;
+    if (sv_ok) f->sv_args++;
     int type = sig->ret_type, ret = fe_type_sid(f, type);
     int result = base, arg_off[FE_MAX_ARGS];
     int ovf_op = fi < 0 ? fe_overflow_generic(name) : 0, ovf_ty[3] = {0, 0, 0};
@@ -3747,8 +3848,9 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
                 int sid = f->place ? fe_type_sid(f, f->last_type) : -1;
                 int variadic = sig->nargs < 0 || (sig->variadic && nargs >= sig->nargs);
                 if (sid >= 0 && variadic) {
-                    if (ms_ok) {
-                        fputs("cx: CXM-win64-fnptr: a record passed by value through a variadic function pointer\n", stderr);
+                    if (ms_ok || sv_ok) {
+                        fputs(ms_ok ? "cx: CXM-win64-fnptr: a record passed by value through a variadic function pointer\n"
+                                    : "cx: CXM-sysv-fnptr: a record passed by value through a variadic function pointer\n", stderr);
                         f->err = 1;
                         break;
                     }
@@ -3794,6 +3896,7 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
         } while (fe_eat(f, ","));
         if (!fe_eat(f, ")")) f->err = 1;
     }
+    if (sv_ok) f->sv_args--;
     if (ovf_op && !f->err && nargs == 3) {
         /* __builtin_*_overflow(a, b, r) -> __cx_overflow(a, b, r, desc). */
         int rt = fe_type_is_pointer(ovf_ty[2]) ? fe_type_element(f, ovf_ty[2]) & ~FT_QUALS : 0;
@@ -3871,10 +3974,14 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
     } else {
         if (!member || ms_ok) fprintf(f->out, "load64 r5 r7 %d\n", live - stride);
         fprintf(f->out, "imm r2 %d\n", nargs);
+        char sv_shape[96];
         if (ms_ok) {
             char shape[96];
             fe_ms_shape(shape, sizeof shape, nargs, ms_dbl, ms_flt, fe_ms_ret(f, sig), sig->variadic || sig->nargs < 0);
             fprintf(f->out, "call __cxms.%s\n", shape);
+        } else if (sv_ok && fe_sv_shape(f, sv_shape, sizeof sv_shape, sig, nargs, ms_dbl, ms_flt)) {
+            if (member) fprintf(f->out, "load64 r5 r7 %d\n", live - stride);
+            fprintf(f->out, "call __cxsvs.%s\n", sv_shape);
         } else if (member) fprintf(f->out, "callm r7 %d\n", live - stride);
         else if (sig->ms_abi && f->win_pe) fprintf(f->out, "call __tape_ms_abi_call\n");
         else fprintf(f->out, "callr r5\n");
@@ -4814,7 +4921,7 @@ static const struct FePosixCall fe_posix_calls[] = {
     {"strncpy", FPX_STRING, 0}, {"memchr", FPX_STRING, 0},
     {"memmove", FPX_STRING, 0}, {"atoi", FPX_STRING, 0},
     {"atol", FPX_STRING, 0}, {"strtok", FPX_STRING, 0},
-    {"strspn", FPX_STRING, FT_ULONG}, {"strcspn", FPX_STRING, FT_ULONG},
+    {"strspn", FPX_STRING, FT_ULONG}, {"strcspn", FPX_STRING, FT_ULONG}, {"strpbrk", FPX_STRING, FT_PTR},
     {"isdigit", FPX_STRING, 0}, {"isalpha", FPX_STRING, 0},
     {"isalnum", FPX_STRING, 0}, {"isspace", FPX_STRING, 0},
     {"isxdigit", FPX_STRING, 0}, {"tolower", FPX_STRING, 0},
@@ -4952,6 +5059,74 @@ static void fe_darwin_direct(Fe *f, const struct FeDarwinCall *p) {
     fe_tag(f, p->result);
 }
 
+enum { FE_MAX_DIMP = 512 };
+struct FeDarwinImport {
+    char cname[130];
+    char msym[130];
+    int inert;
+    int unit;
+};
+static struct FeDarwinImport g_fe_dimp[FE_MAX_DIMP];
+static int g_fe_ndimp = 0;
+
+static const struct FeDarwinImport *fe_dimp_find(const char *name) {
+    for (int i = 0; i < g_fe_ndimp; i++)
+        if (!strcmp(g_fe_dimp[i].cname, name)) return &g_fe_dimp[i];
+    return 0;
+}
+
+static const struct FeDarwinImport *fe_dimp_find_unit(const char *name, int unit) {
+    for (int i = 0; i < g_fe_ndimp; i++)
+        if (g_fe_dimp[i].unit == unit && !strcmp(g_fe_dimp[i].cname, name)) return &g_fe_dimp[i];
+    return 0;
+}
+
+static int fe_parse_darwin_import_pragma(Fe *f) {
+    int inert = 0;
+    if (!strncmp(f->p, "#pragma cx_darwin_import_inert ", 31)) {
+        f->p += 31;
+        inert = 1;
+    } else if (!strncmp(f->p, "#pragma cx_darwin_import ", 25)) {
+        f->p += 25;
+    } else return 0;
+    char cname[130], msym[130];
+    size_t cn = 0, mn = 0;
+    while (*f->p == ' ' || *f->p == '\t') f->p++;
+    while (*f->p && *f->p != ' ' && *f->p != '\t' && *f->p != '\n' && *f->p != '\r') {
+        if (cn + 1 < sizeof cname) cname[cn++] = *f->p;
+        f->p++;
+    }
+    cname[cn] = 0;
+    msym[0] = 0;
+    if (!inert) {
+        while (*f->p == ' ' || *f->p == '\t') f->p++;
+        while (*f->p && *f->p != ' ' && *f->p != '\t' && *f->p != '\n' && *f->p != '\r') {
+            if (mn + 1 < sizeof msym) msym[mn++] = *f->p;
+            f->p++;
+        }
+        msym[mn] = 0;
+    }
+    while (*f->p && *f->p != '\n') f->p++;
+    if (*f->p == '\n') f->p++;
+    if (!cn) return 1;
+    if (fe_dimp_find_unit(cname, f->unit)) {
+        fprintf(stderr, "cx: CXM-import-dup duplicate #pragma cx import for '%s'\n", cname);
+        f->err = 1;
+        return 1;
+    }
+    if (g_fe_ndimp >= FE_MAX_DIMP) {
+        fprintf(stderr, "cx: CXM-import-cap too many #pragma cx import directives (max=%d)\n", FE_MAX_DIMP);
+        f->err = 1;
+        return 1;
+    }
+    strcpy(g_fe_dimp[g_fe_ndimp].cname, cname);
+    strcpy(g_fe_dimp[g_fe_ndimp].msym, msym);
+    g_fe_dimp[g_fe_ndimp].inert = inert;
+    g_fe_dimp[g_fe_ndimp].unit = f->unit;
+    g_fe_ndimp++;
+    return 1;
+}
+
 static void fe_darwin_bind(Fe *f) {
     fe_sleep_needs_nanosleep(f, f->symbols.nfuncs);
     for (int i = 0; i < f->symbols.nfuncs; i++) {
@@ -4962,6 +5137,35 @@ static void fe_darwin_bind(Fe *f) {
             if (ti >= 0 && f->symbols.functions[ti].definition > 0) continue;
             fe_darwin_refuse(f, fn->asm_name);
             return;
+        }
+        const struct FeDarwinImport *dimp = fe_dimp_find(fn->name);
+        if (dimp && !dimp->inert) {
+            const FeCallback *sig = &f->callbacks.cb[fn->cb];
+            int n = sig->nargs;
+            if (n < 0 || n > 6 || sig->pdbl || sig->pflt || sig->ret_dbl || sig->ret_cb ||
+                fn->has_record || fe_type_sid(f, sig->ret_type) >= 0) {
+                fprintf(stderr, "cx: CXM-import-abi unsupported signature for libSystem import '%s'\n", fn->name);
+                f->err = 1;
+                return;
+            }
+            for (int k = 0; k < n; k++) {
+                if (sig->params[2 * k + 1]) {
+                    fprintf(stderr, "cx: CXM-import-abi callback parameter unsupported for libSystem import '%s'\n", fn->name);
+                    f->err = 1;
+                    return;
+                }
+            }
+            int max_a = sig->variadic ? 6 : n;
+            fprintf(f->out, "%s:\n", fn->name);
+            for (int k = 2; k < max_a; k++)
+                fprintf(f->out, "load64 r%d r7 %d\n", k, k * 8);
+            if (sig->variadic) fprintf(f->out, "call .d.v%d.%s\n", n, dimp->msym);
+            else fprintf(f->out, "call .d.%s\n", dimp->msym);
+            if (sig->ret_type == FT_INT || sig->ret_type == FT_UINT) fe_trunc_r0(f, 4, sig->ret_type == FT_UINT);
+            else if (sig->ret_type == FT_SHORT || sig->ret_type == (FT_SHORT | FT_UNSIGNED)) fe_trunc_r0(f, 2, (sig->ret_type & FT_UNSIGNED) != 0);
+            else if (sig->ret_type == FT_CHAR || sig->ret_type == (FT_CHAR | FT_UNSIGNED)) fe_trunc_r0(f, 1, (sig->ret_type & FT_UNSIGNED) != 0);
+            fputs("ret\n", f->out);
+            continue;
         }
         const struct FeDarwinCall *p = fe_darwin_find_rt(f->runtime, fn->name);
         if (!p) {
@@ -5073,6 +5277,12 @@ static void fe_linux_time_bind(Fe *f) {
 }
 
 static int fe_posix_builtin(Fe *f, const char *name) {
+    const struct FeDarwinImport *dimp = fe_dimp_find_unit(name, f->unit);
+    if (dimp && !dimp->inert) {
+        fprintf(stderr, "cx: CXM-import-no-proto libSystem import '%s' called without prototype\n", name);
+        f->err = 1;
+        return 1;
+    }
     if (f->darwin) {
         const struct FeDarwinCall *p = fe_darwin_find_rt(f->runtime, name);
         if (p) { fe_darwin_direct(f, p); return 1; }
@@ -5086,7 +5296,8 @@ static int fe_posix_builtin(Fe *f, const char *name) {
     for (unsigned i = 0; i < sizeof(fe_posix_calls) / sizeof(fe_posix_calls[0]); i++) {
         const struct FePosixCall *p = &fe_posix_calls[i];
         if (strcmp(p->name, name)) continue;
-        if (f->win_pe && tape_pe64_crt_iat_off(name) >= 0) {
+        /* a Tape FILE * is not a UCRT FILE *: FILE calls (fflush) stay in the Tape runtime */
+        if (f->win_pe && !(p->runtime & FPX_FILE) && tape_pe64_crt_iat_off(name) >= 0) {
             fe_call(f, name, -1, 0, 0, -1);
             fe_tag(f, p->other_result ? p->other_result : fe_builtin_type(f, name));
             return 1;
@@ -6624,8 +6835,11 @@ static void fe_frame_finish(Fe *f, int fi) {
     fprintf(out, "__cr_%d:\n", f->fn_scope);
     if (a->used)
         fprintf(out, ".lea r2 __c_arena_cur\nload64 r1 r7 %d\nstore64 r2 0 r1\n", a->entry_off);
-    if (f->hw_stack)
-        fputs("load64 r6 r7 -16\nload64 r7 r7 -8\ncall __tape_set_sp\n", out);
+    /* win/x86_64 machine frame base: r7-48 with the arena cursors at r7-16 and r7-8 above it, else r7-32 */
+    int mf = a->used ? 48 : 32;
+    if (f->hw_stack && f->win_x64)
+        fprintf(out, "load64 r6 r7 %d\nload64 r7 r7 %d\ncall __tape_set_sp\n", 16 - mf, 8 - mf);
+    else if (f->hw_stack) fputs("load64 r6 r7 -16\nload64 r7 r7 -8\ncall __tape_set_sp\n", out);
     fputs("ret\n", out);
     if (f->hw_stack) {
         /* Emit entry after the body, when all spill and arena sizes are
@@ -6642,9 +6856,20 @@ static void fe_frame_finish(Fe *f, int fi) {
                   ".lea r2 __stk_guard\nload64 r2 r2 0\n", out);
             fputs("ult64 r2 r2 r7\njumpz r2 __c_stack_fail\n", out);
         }
-        fprintf(out, "mov r2 r6\nimm r6 %d\nsub64 r6 r7 r6\ncall __tape_set_sp\n"
-                     "store64 r7 -16 r2\nstore64 r7 -8 r3\n",
-                a->used ? 32 : 16);
+        /* win/x86_64 puts the machine frame the shared UNWIND_INFO of Tape bodies reads at rsp, which stays
+         * at r7-mf for the whole body: [rsp] the return address, [rsp+8] the caller's r7, [rsp+16] the entry
+         * rsp, [rsp+24] the caller's rsp (entry rsp + 8).  The UNWIND_INFO is rsp-based and never reads r9:
+         * a call bumps r7 by the caller's frame stride before entering a callee or an MS stub, which then
+         * saves that bumped value.  A small frame still takes 64 bytes per call. */
+        if (f->win_x64)
+            fprintf(out, "mov r2 r6\nimm r6 %d\nsub64 r6 r7 r6\ncall __tape_set_sp\n"
+                         "store64 r7 %d r2\nstore64 r7 %d r3\nload64 r6 r2 0\nstore64 r7 %d r6\n"
+                         "imm r6 8\nadd64 r6 r2 r6\nstore64 r7 %d r6\n",
+                    mf, 16 - mf, 8 - mf, -mf, 24 - mf);
+        else
+            fprintf(out, "mov r2 r6\nimm r6 %d\nsub64 r6 r7 r6\ncall __tape_set_sp\n"
+                         "store64 r7 -16 r2\nstore64 r7 -8 r3\n",
+                    a->used ? 32 : 16);
     } else fprintf(out, "__ca_%d:\n", f->fn_scope);
     if (a->used) {
         fprintf(out, ".lea r2 __c_arena_cur\nload64 r5 r2 0\nstore64 r7 %d r5\n", a->entry_off);
@@ -8356,6 +8581,13 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
     f.static_cross_unit = runtime ? runtime->static_cross_unit : 0;
     f.win_pe = is_win;
     f.win_x64 = is_win && !runtime->arm64;
+    /* lnx/x86_64 naming the dynamic loader: a dynamic ELF with SysV pointer boundaries */
+    for (const char *s = runtime && !is_win && !runtime->darwin && !runtime->arm64 ? c_src : 0;
+         s && !f.sysv_host && (s = strstr(s, "dl")); s += 2) {
+        int len = !strncmp(s, "dlopen", 6) ? 6 : !strncmp(s, "dlsym", 5) ? 5 : 0;
+        f.sysv_host = len && (s == c_src || !(isalnum((unsigned char)s[-1]) || s[-1] == '_')) &&
+                      !(isalnum((unsigned char)s[len]) || s[len] == '_');
+    }
     f.runtime = runtime;
     f.abi_const = runtime ? runtime->abi_const : 0;
     f.darwin = runtime && runtime->darwin;
@@ -8372,6 +8604,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
 
     /* Only startup and the raw protocol need static scratch. */
     fprintf(out, ".bss __stk %d\n", (f.hw_stack ? FE_HELPER_SPACE : 16 * FE_FRAME_SZ) + FE_MAX_ALIGN - 1);
+    g_fe_ndimp = 0;
     fprintf(out, "__entry:\n"
                  ".lea r7 __stk\nimm r6 %d\nadd64 r7 r7 r6\nimm r6 %d\nand64 r7 r7 r6\n"
                  "jump __c_init\n", FE_MAX_ALIGN - 1, -FE_MAX_ALIGN);
@@ -8382,6 +8615,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
             f.unit++;
             continue;
         }
+        if (fe_parse_darwin_import_pragma(&f)) continue;
         if (f.posix_limit && f.p == f.posix_limit) {
             f.posix_limit = 0;
             f.p = "";
@@ -8401,7 +8635,13 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
                     f.unit = fn->unit;
                     int slot = fe_find_fn(&f, fn->name);
                     if (slot < 0) {
-                        if (f.static_cross_unit && f.static_cross_unit(fn->name, fn->unit, 0))
+                        const struct FeDarwinImport *dimp = fe_dimp_find_unit(fn->name, fn->unit);
+                        if (dimp && dimp->inert) {
+                            fprintf(stderr, "cx: CXM-import-target Darwin libSystem import '%s' called on non-Darwin target\n", fn->name);
+                            f.err = 1;
+                        } else if (dimp && f.darwin) {
+                            /* Bound lazily by fe_darwin_bind() when referenced. */
+                        } else if (f.static_cross_unit && f.static_cross_unit(fn->name, fn->unit, 0))
                             f.err = 1;
                         else if (f.darwin) fe_darwin_refuse(&f, fn->name);
                         else f.err |= builtin_abi_undeclared(fn->name);
@@ -8557,6 +8797,15 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
             break;
         }
         struct FeFunction *fn = &f.symbols.functions[fi];
+        if (f.darwin && fn->cb && fe_dimp_find(fn->name)) {
+            const FeCallback *prev = &f.callbacks.cb[fn->cb];
+            const FeCallback *cur = &f.callbacks.cb[sig];
+            if (prev->nargs != cur->nargs || prev->variadic != cur->variadic || prev->ret_type != cur->ret_type) {
+                fprintf(stderr, "cx: CXM-import-proto-mismatch conflicting prototype for Darwin libSystem import '%s'\n", fn->name);
+                f.err = 1;
+                break;
+            }
+        }
         if (!old_style) fn->prototype = sig;
         if (!old_style || !fn->prototype) {
             fn->cb = sig;
@@ -8627,7 +8876,8 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
         int bounds_off = f.next_off;
         f.next_off += f.arena.nparam_bounds * 8;
         if (f.err || f.next_off > FE_FRAME_SZ - 16) { f.err = 1; break; }
-        f.arena.entry_off = f.hw_stack ? -32 : f.next_off;
+        /* win/x86_64: the arena cursors sit at r7-16 and r7-8, above the machine frame (fe_frame_finish) */
+        f.arena.entry_off = f.hw_stack ? (f.win_x64 ? -16 : -32) : f.next_off;
         f.arena.start_off = f.arena.entry_off + 8;
         f.arena.fixed_bytes = f.arena.used = 0;
         f.arena.vm = f.arena.ngotos = f.arena.nlabels = 0;

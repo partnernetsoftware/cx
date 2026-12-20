@@ -84,6 +84,7 @@ char cxm_own[CXM_MAXEXP][CXM_SYMW]; int cxm_ownl[CXM_MAXEXP]; int cxm_nown;
 /* `#pragma unisa safe` (cxm_safe: its line) and `#pragma unisa unsafe NAME...` of the scanned unit (plans/v0.0.77.md
    P5); cxf_rel: one-line `#define NAME(x) free(x)` releaser macros seen by the scan (blanked lines keep no text) */
 int cxm_safe; char cxm_uns[CXM_MAXEXP][CXM_SYMW]; int cxm_unsl[CXM_MAXEXP]; int cxm_nuns;
+char cxm_imp[CXM_MAXEXP][CXM_SYMW]; int cxm_nimp;
 #define CXF_R 32
 static char cxf_rel[CXF_R][CXM_SYMW]; static int cxf_nrel;
 /* exported and defined names: kind 0 a module's function, 1 a module's type name (typedef, "struct T", enum
@@ -1821,8 +1822,26 @@ int cxm_directive(int u, int mode, int i, int line, int *cond, int seen, int *en
                     if (!(cxm_eqn(s + wb, we - wb, "include") || cxm_eqn(s + wb, we - wb, "libc"))) {
                         cxm_start(u, line); cxm_m("unisa dock takes nothing or include|libc"); return cxm_fail();
                     }
-                    cxm_warn_line(u, line, "CXM-pragma-dock-deprecated: #pragma cx dock qualifier is deprecated (will be rejected in v0.5.139); use bare #pragma cx dock");
+                    cxm_start(u, line); cxm_m("CXM-pragma-dock-removed: #pragma cx dock qualifier has been removed; use bare #pragma cx dock"); return cxm_fail();
                 }
+            } else if (cxm_eqn(s + a, b - a, "import")) {
+                /* `#pragma cx import "libSystem" <c_name> ...`: record <c_name> so the
+                   module rule "declares but does not define" exempts it, and leave the
+                   pragma line intact for the preprocessor and backends. */
+                int q = b;
+                while (q < e && (s[q] == ' ' || s[q] == '\t')) q = q + 1;
+                if (q < e && s[q] == '"') {
+                    q = q + 1;
+                    while (q < e && s[q] != '"' && s[q] != '\n') q = q + 1;
+                    if (q < e && s[q] == '"') q = q + 1;
+                }
+                we = cxm_word(s, q, e, &wb);
+                if (we > wb) {
+                    if (cxm_nimp >= CXM_MAXEXP) { cxm_start(u, line); cxm_m("too many #pragma cx import directives"); return cxm_fail(); }
+                    cxm_cpyn(cxm_imp[cxm_nimp], s + wb, we - wb, CXM_SYMW);
+                    cxm_nimp = cxm_nimp + 1;
+                }
+                return 0;
             } else { cxm_start(u, line); cxm_m("unknown unisa pragma "); cxm_mn(s + a, b - a); return cxm_fail(); }
         }
     }
@@ -1850,7 +1869,7 @@ int cxm_scan(int u, int mode) {
     char *s; int n; int i; int line; int bol; int depth; int cond; int seen; int ib; int iline; int icond; int body; int eq; int last; int q; int e;
     s = cxm_src; n = cxm_nsrc; i = 0; line = 1; bol = 1; depth = 0; cond = 0; seen = 0;
     ib = 0 - 1; iline = 0; icond = 0; body = 0 - 1; eq = 0; last = 0;
-    cxm_nitem = 0; cxm_nmac = 0; cxm_nexp = 0; cxm_modseen = 0; cxm_nown = 0; cxm_safe = 0; cxm_nuns = 0; cxf_nrel = 0;
+    cxm_nitem = 0; cxm_nmac = 0; cxm_nexp = 0; cxm_modseen = 0; cxm_nown = 0; cxm_safe = 0; cxm_nuns = 0; cxm_nimp = 0; cxf_nrel = 0;
     while (i < n) {
         if (s[i] == '\n') { line = line + 1; bol = 1; i = i + 1; continue; }
         if ((s[i] & 255) <= 32) { i = i + 1; continue; }
@@ -2154,6 +2173,11 @@ int cxm_project(int u, int lib) {
                     if (cxm_ibody[j] >= 0 && cxm_dname(s, cxm_ib[j], cxm_ibody[j], &nb2, &nl2, &f2) && nl2 == nl) {
                         int q; q = 0; while (q < nl && s[nb + q] == s[nb2 + q]) q = q + 1; if (q == nl) found = 1;
                     }
+                    j = j + 1;
+                }
+                j = 0;
+                while (j < cxm_nimp && !found) {
+                    if (cxm_eqn(s + nb, nl, cxm_imp[j])) found = 1;
                     j = j + 1;
                 }
                 if (!found) {

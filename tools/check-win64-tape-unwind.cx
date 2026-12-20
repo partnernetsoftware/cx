@@ -1,0 +1,368 @@
+/* Linux model of Windows x64 unwinding through Tape frames (plans/win64-unannotated-fnptr-abi-design.md).
+ * Builds tests/win64-native-edge.c with CX_BIN for win/x86_64 --via-tape and reads the PE's .pdata.
+ * For every Tape function (an entry "jmp prologue" whose prologue starts with "mov r8, rsp") it executes
+ * the prologue on a synthetic stack (return address and caller r9 known) up to the jump into the body.
+ * Then, at every call in the body, it applies the image's UNWIND_INFO as RtlVirtualUnwind does and
+ * requires the caller's rip, rsp and r9 back.  A call into an MS x64 stub (__cxms) is also unwound from
+ * inside the stub (an MS x64 stub, an import or CRT thunk), with r9 clobbered as a host callee may leave it, through the stub and then the body.
+ * It also measures one level of a recursive one-slot function (the G1E depth fixture) from two prologues run
+ * back to back and requires at most 64 bytes, so sum_rec(10000) keeps fitting the 1 MiB stack reserve.
+ * The fixture's fputs/fflush on stderr pass a Tape FILE *, which UCRT would dereference: no call in .text
+ * may reach the import slot of any UCRT function taking a FILE * (ucrt_file_calls=0).
+ * Native Windows decides (win64_native_edge); this check is its red-first model and runs anywhere.
+ * Usage: check-win64-tape-unwind CX_BIN
+ * Prints "WIN64_TAPE_UNWIND PASS bodies=<n> calls=<k> stubs=<s> depth_level=<b> ucrt_file_calls=0
+ * file_imports=<i>" or names each failure. */
+
+#pragma cx use gate_tmp
+
+enum { RSP = 4, RBP = 5, R8 = 8, R9 = 9, STACK_BYTES = 4 << 20 };
+#define STACK_TOP 0x7f0000000000ULL
+#define RA_MARK 0x00000000aaaa0000ULL
+#define R9_MARK 0x00000000bbbb0000ULL
+#define CLOBBER 0x00000000dead0000ULL
+#define CALL_R9 0x00000000cccc0000ULL /* r9 at a call: the body's r9 bumped by its frame stride */
+
+static unsigned char *img;
+static size_t img_n;
+static unsigned long long base;
+static struct { unsigned va, size, raw, rawsz; } sec[16];
+static int nsec;
+static unsigned pdata_rva, pdata_n, import_rva;
+static unsigned char stack[STACK_BYTES];
+
+static unsigned rd32(const unsigned char *p) { return p[0] | p[1] << 8 | p[2] << 16 | (unsigned)p[3] << 24; }
+static unsigned long long rd64(const unsigned char *p) { return rd32(p) | (unsigned long long)rd32(p + 4) << 32; }
+
+/* image byte at RVA, or 0 when outside every section */
+static const unsigned char *at_rva(unsigned rva, unsigned n) {
+    for (int i = 0; i < nsec; i++)
+        if (rva >= sec[i].va && rva + n <= sec[i].va + sec[i].rawsz && sec[i].raw + (rva - sec[i].va) + n <= img_n)
+            return img + sec[i].raw + (rva - sec[i].va);
+    return 0;
+}
+
+/* the synthetic stack: 8-byte cells below STACK_TOP; 0 when out of range */
+static unsigned char *at_stack(unsigned long long a) {
+    return a < STACK_TOP && a >= STACK_TOP - STACK_BYTES + 8 ? stack + (a - (STACK_TOP - STACK_BYTES)) : 0;
+}
+static int load(unsigned long long a, unsigned long long *v) {
+    unsigned char *p = at_stack(a);
+    if (p) { *v = rd64(p); return 1; }
+    const unsigned char *q = a >= base ? at_rva((unsigned)(a - base), 8) : 0;
+    if (q) { *v = rd64(q); return 1; }
+    return 0;
+}
+static int store(unsigned long long a, unsigned long long v) {
+    unsigned char *p = at_stack(a);
+    if (!p) return 0;
+    for (int i = 0; i < 8; i++) p[i] = (unsigned char)(v >> 8 * i);
+    return 1;
+}
+
+static int pe_load(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    static unsigned char buf[8 << 20];
+    img_n = fread(buf, 1, sizeof buf, f);
+    fclose(f);
+    img = buf;
+    if (img_n < 0x200 || img[0] != 'M' || img[1] != 'Z') return 0;
+    unsigned pe = rd32(img + 0x3c);
+    if (pe + 0x108 > img_n || rd32(img + pe) != 0x4550) return 0;
+    unsigned nsect = img[pe + 6] | img[pe + 7] << 8, optsz = img[pe + 20] | img[pe + 21] << 8;
+    const unsigned char *opt = img + pe + 24;
+    if ((opt[0] | opt[1] << 8) != 0x20b || nsect > 16) return 0;
+    base = rd64(opt + 24);
+    import_rva = rd32(opt + 112 + 1 * 8);
+    pdata_rva = rd32(opt + 112 + 3 * 8);
+    pdata_n = rd32(opt + 112 + 3 * 8 + 4) / 12;
+    const unsigned char *s = opt + optsz;
+    for (unsigned i = 0; i < nsect; i++, s += 40) {
+        if ((size_t)(s + 40 - img) > img_n) return 0;
+        sec[i].size = rd32(s + 8); sec[i].va = rd32(s + 12); sec[i].rawsz = rd32(s + 16); sec[i].raw = rd32(s + 20);
+    }
+    nsec = (int)nsect;
+    return pdata_n > 0 && at_rva(pdata_rva, pdata_n * 12) != 0;
+}
+
+/* the RUNTIME_FUNCTION covering RVA: begin, end and UNWIND_INFO rva; 0 when none (a leaf by rule) */
+static int lookup(unsigned rva, unsigned *b, unsigned *e, unsigned *u) {
+    const unsigned char *p = at_rva(pdata_rva, pdata_n * 12);
+    for (unsigned i = 0; i < pdata_n; i++, p += 12)
+        if (rd32(p) <= rva && rva < rd32(p + 4)) { *b = rd32(p); *e = rd32(p + 4); *u = rd32(p + 8); return 1; }
+    return 0;
+}
+
+/* one RtlVirtualUnwind step over integer registers R and RIP; 0 when the data or memory is unusable */
+static int unwind(unsigned long long *rip, unsigned long long r[16]) {
+    unsigned b, e, u;
+    unsigned long long v;
+    if (*rip < base || !lookup((unsigned)(*rip - base), &b, &e, &u)) {
+        if (!load(r[RSP], rip)) return 0;
+        r[RSP] += 8;
+        return 1;
+    }
+    const unsigned char *ui = at_rva(u, 4);
+    if (!ui || (ui[0] & 7) != 1 || (ui[0] >> 3) & 4) return 0; /* v1, not chained */
+    unsigned off = (unsigned)(*rip - base) - b, prolog = ui[1], n = ui[2], freg = ui[3] & 15, foff = ui[3] >> 4;
+    const unsigned char *c = at_rva(u + 4, n * 2);
+    if (n && !c) return 0;
+    unsigned long long frame = r[RSP];
+    if (freg) {
+        /* the establisher frame: the frame register once SET_FPREG has run */
+        int set = 0;
+        for (unsigned i = 0; i < n; i++)
+            if ((c[2 * i + 1] & 15) == 3 && (off >= prolog || c[2 * i] <= off)) set = 1;
+        if (set) frame = r[freg] - 16ULL * foff;
+    }
+    int mach = 0;
+    for (unsigned i = 0; i < n;) {
+        unsigned co = c[2 * i], op = c[2 * i + 1] & 15, info = c[2 * i + 1] >> 4, slots = 1;
+        if (op == 1) slots = info ? 3 : 2;
+        else if (op == 4 || op == 8) slots = 2;
+        else if (op == 5 || op == 9) slots = 3;
+        if (i + slots > n) return 0;
+        int run = off >= prolog || co <= off;
+        if (run) {
+            switch (op) {
+            case 0: if (!load(r[RSP], &v)) return 0; r[info] = v; r[RSP] += 8; break;               /* PUSH_NONVOL */
+            case 1: r[RSP] += info ? rd32(c + 2 * i + 2) : 8u * (c[2 * i + 2] | c[2 * i + 3] << 8); break;
+            case 2: r[RSP] += 8u * info + 8; break;                                                   /* ALLOC_SMALL */
+            case 3: r[RSP] = r[freg] - 16ULL * foff; break;                                           /* SET_FPREG */
+            case 4: if (!load(frame + 8u * (c[2 * i + 2] | c[2 * i + 3] << 8), &v)) return 0; r[info] = v; break;
+            case 5: if (!load(frame + rd32(c + 2 * i + 2), &v)) return 0; r[info] = v; break;
+            case 8: case 9: break;                                                                     /* SAVE_XMM128 */
+            case 10:                                                                                   /* PUSH_MACHFRAME */
+                r[RSP] += info ? 8 : 0;
+                if (!load(r[RSP], rip) || !load(r[RSP] + 24, &v)) return 0;
+                r[RSP] = v;
+                mach = 1;
+                break;
+            default: return 0;
+            }
+        }
+        i += slots;
+    }
+    if (!mach) {
+        if (!load(r[RSP], rip)) return 0;
+        r[RSP] += 8;
+    }
+    return 1;
+}
+
+/* execute the prologue subset from RIP until it jumps to STOP (or, when STOP is 0, until "sub rsp, imm32");
+ * 0 on anything outside the subset */
+static int run_to(unsigned long long rip, unsigned long long stop, unsigned long long r[16]) {
+    int below = 0;
+    for (int steps = 0; steps < 65536; steps++) {
+        if (stop && rip == stop) return 1;
+        const unsigned char *p = rip >= base ? at_rva((unsigned)(rip - base), 16) : 0;
+        if (!p) return 0;
+        int rex = 0, k = 0;
+        if ((p[0] & 0xf0) == 0x40) rex = p[k++];
+        int w = rex & 8, rr = (rex & 4) << 1, rb = (rex & 1) << 3, op = p[k++];
+        if (op == 0xe9) { rip += (unsigned long long)(k + 4) + (long long)(int)rd32(p + k); continue; }
+        if (op == 0xeb) { rip += (unsigned long long)(k + 1) + (long long)(signed char)p[k]; continue; }
+        if (op == 0x76) { rip += (unsigned long long)(k + 1) + (below ? (long long)(signed char)p[k] : 0); continue; }
+        if (op >= 0x50 && op <= 0x57) { r[RSP] -= 8; if (!store(r[RSP], r[(op & 7) | rb])) return 0; rip += k; continue; }
+        if (op == 0xf7 && p[k] == 0x04 && p[k + 1] == 0x24) { rip += k + 6; continue; }                /* test [rsp], imm32 */
+        if (!w) return 0;
+        int m = p[k++], mod = m >> 6, reg = ((m >> 3) & 7) | rr, rm = (m & 7) | rb;
+        long long disp = 0;
+        if (mod != 3 && (m & 7) == 4) { if (p[k++] != 0x24) return 0; }                              /* [rsp] only */
+        if (mod == 1) disp = (signed char)p[k++];
+        else if (mod == 2) { disp = (int)rd32(p + k); k += 4; }
+        else if (mod == 0 && (m & 7) == 5) return 0;
+        unsigned long long ea = r[rm] + (unsigned long long)disp, v;
+        if (op == 0x89) { if (mod == 3) r[rm] = r[reg]; else if (!store(ea, r[reg])) return 0; }
+        else if (op == 0x8b) { if (mod == 3) r[reg] = r[rm]; else if (!load(ea, &v)) return 0; else r[reg] = v; }
+        else if (op == 0x8d && mod != 3) r[reg] = ea;
+        else if (op == 0x39 && mod == 3) below = r[rm] <= r[reg];                                    /* for jbe */
+        else if (op == 0x83 && mod == 3 && (m >> 3 & 7) == 4) { r[rm] &= (unsigned long long)(long long)(signed char)p[k]; k++; }
+        else if (op == 0x81 && mod == 3 && (m >> 3 & 7) == 5 && rm == RSP) { r[RSP] -= rd32(p + k); return !stop; }
+        else if (op == 0x83 && mod == 3 && (m >> 3 & 7) == 5 && rm == RSP) { r[RSP] -= (unsigned long long)(long long)(signed char)p[k]; return !stop; }
+        else return 0;
+        rip += k;
+    }
+    return 0;
+}
+
+static unsigned long long body_r9;
+
+/* stack bytes one level of a recursive one-slot Tape function takes on win/x86_64 (the G1E depth fixture:
+   sum_rec(10000) must fit the 1 MiB PE stack reserve), from two prologues run back to back; -1 on failure */
+static int depth_level(const char *cx) {
+    char dir[512], src[600], exe[600];
+    if (gate_tmp(dir, sizeof dir, "cx-win64-depth")) return -1;
+    snprintf(src, sizeof src, "%s/depth.c", dir);
+    snprintf(exe, sizeof exe, "%s/depth.exe", dir);
+    FILE *f = fopen(src, "w");
+    int ok = f && fputs("static long long sum_rec(long long n) { if (n <= 0) return 0; return n + sum_rec(n - 1); }\n"
+                        "int main(void) { return sum_rec(10000) == 50005000 ? 0 : 1; }\n", f) >= 0 && !fclose(f);
+    char *av[] = {(char *)cx, "--via-tape", "-b", "win/x86_64", src, "-o", exe, 0};
+    ok = ok && !cx_runv_timeout(av, 60, 0, 0) && pe_load(exe);
+    unlink(src); unlink(exe); rmdir(dir);
+    if (!ok) return -1;
+    unsigned text = 0x1000, n = 0;
+    for (int i = 0; i < nsec; i++) if (sec[i].va == text) n = sec[i].rawsz < sec[i].size ? sec[i].rawsz : sec[i].size;
+    const unsigned char *code = at_rva(text, n);
+    for (unsigned at = 0; code && at + 10 <= n; at++) {
+        if (code[at] != 0xe9) continue;
+        long long tgt = (long long)at + 5 + (int)rd32(code + at + 1);
+        if (tgt <= at + 5 || tgt + 3 > n || code[tgt] != 0x49 || code[tgt + 1] != 0x89 || code[tgt + 2] != 0xe0) continue;
+        int self = 0; /* the recursive function calls its own entry */
+        for (unsigned c = at + 5; c + 5 <= (unsigned)tgt; c++)
+            if (code[c] == 0xe8 && (long long)c + 5 + (int)rd32(code + c + 1) == (long long)at) self = 1;
+        if (!self) continue;
+        unsigned long long entry = base + text + at, r[16];
+        memset(r, 0, sizeof r);
+        memset(stack, 0, sizeof stack);
+        r[RSP] = STACK_TOP - 4096;
+        r[R9] = R9_MARK;
+        if (!store(r[RSP], RA_MARK) || !run_to(entry, entry + 5, r)) return -1;
+        unsigned long long first = r[RSP];
+        r[RSP] -= 8;
+        if (!store(r[RSP], entry + 5) || !run_to(entry, entry + 5, r)) return -1;
+        return (int)(first - r[RSP]);
+    }
+    return -1;
+}
+
+/* unwind the Tape body from return site RET with the body's registers BR, r9 holding whatever the call
+   left there (CALL_R9: the caller bumps r9 by its frame stride before a call); 1 when the caller comes
+   back with its rip, rsp and r9 */
+static int unwind_body(unsigned long long ret, const unsigned long long br[16], unsigned long long entry_sp) {
+    unsigned long long r[16], rip = ret;
+    memcpy(r, br, sizeof r);
+    r[R9] = CALL_R9;
+    return unwind(&rip, r) && rip == RA_MARK && r[RSP] == entry_sp + 8 && r[R9] == R9_MARK;
+}
+
+/* RVA of the IAT slot importing NAME from any DLL, or 0 */
+static unsigned iat_slot(const char *name) {
+    size_t nl = strlen(name) + 1;
+    for (unsigned d = import_rva;; d += 20) {
+        const unsigned char *desc = at_rva(d, 20);
+        if (!desc || !rd32(desc + 12)) return 0;
+        unsigned ilt = rd32(desc) ? rd32(desc) : rd32(desc + 16), iat = rd32(desc + 16);
+        for (unsigned k = 0;; k++) {
+            const unsigned char *e = at_rva(ilt + 8 * k, 8);
+            if (!e) return 0;
+            unsigned long long v = rd64(e);
+            if (!v) break;
+            if (v >> 63) continue;
+            const unsigned char *nm = at_rva((unsigned)v + 2, (unsigned)nl);
+            if (nm && !memcmp(nm, name, nl)) return iat + 8 * k;
+        }
+    }
+}
+
+/* "call qword [rip + rel32]" instructions in CODE (at TEXT) whose slot is SLOT */
+static int calls_through(const unsigned char *code, unsigned text, unsigned n, unsigned slot) {
+    int hits = 0;
+    for (unsigned at = 0; slot && at + 6 <= n; at++)
+        if (code[at] == 0xff && code[at + 1] == 0x15 && text + at + 6 + (int)rd32(code + at + 2) == slot) hits++;
+    return hits;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2) { fputs("usage: check-win64-tape-unwind CX_BIN\n", stderr); return 2; }
+    char dir[512], out[600];
+    if (gate_tmp(dir, sizeof dir, "cx-win64-unwind")) return 2;
+    snprintf(out, sizeof out, "%s/edge-tape.exe", dir);
+    char *av[] = {argv[1], "--via-tape", "-b", "win/x86_64", "tests/win64-native-edge.c", "-o", out, 0};
+    int built = !cx_runv_timeout(av, 60, 0, 0) && pe_load(out);
+    unlink(out);
+    rmdir(dir);
+    if (!built) { fputs("WIN64_TAPE_UNWIND FAIL build or PE\n", stderr); return 1; }
+    unsigned text = 0, text_n = 0;
+    for (int i = 0; i < nsec; i++)
+        if (sec[i].va == 0x1000) { text = sec[i].va; text_n = sec[i].rawsz < sec[i].size ? sec[i].rawsz : sec[i].size; }
+    const unsigned char *code = at_rva(text, text_n);
+    if (!code) { fputs("WIN64_TAPE_UNWIND FAIL no .text\n", stderr); return 1; }
+    int bodies = 0, calls = 0, stubs = 0, bad = 0;
+    for (unsigned at = 0; at + 10 <= text_n; at++) {
+        /* a Tape function: "jmp prologue" right before its body, the prologue opening with mov r8, rsp */
+        if (code[at] != 0xe9) continue;
+        long long tgt = (long long)at + 5 + (int)rd32(code + at + 1);
+        if (tgt <= at + 5 || tgt + 3 > text_n || code[tgt] != 0x49 || code[tgt + 1] != 0x89 || code[tgt + 2] != 0xe0) continue;
+        unsigned long long entry = base + text + at, body = entry + 5, r[16];
+        memset(r, 0, sizeof r);
+        memset(stack, 0, sizeof stack);
+        unsigned long long entry_sp = STACK_TOP - 4096;
+        r[RSP] = entry_sp;
+        r[R9] = R9_MARK;
+        if (!store(entry_sp, RA_MARK) || !run_to(entry, body, r)) continue;
+        bodies++;
+        body_r9 = r[R9];
+        /* the body runs to the next prologue; calls are e8 rel32 into the image */
+        for (unsigned c = at + 5; c + 5 <= (unsigned)tgt && c + 5 <= text_n; c++) {
+            if (code[c] != 0xe8) continue;
+            long long dst = (long long)c + 5 + (int)rd32(code + c + 1);
+            unsigned db, de, du;
+            if (dst < 0 || dst >= text_n || !lookup(text + (unsigned)dst, &db, &de, &du) || db != text + (unsigned)dst) continue;
+            unsigned long long ret = base + text + c + 5;
+            calls++;
+            if (!unwind_body(ret, r, entry_sp)) {
+                bad++;
+                fprintf(stderr, "WIN64_TAPE_UNWIND FAIL body=0x%llx call=0x%llx\n", body, ret - 5);
+                continue;
+            }
+            /* an MS x64 stub: push rbp; push r9; mov rbp, rsp ... (or the older push rbp; mov rbp, rsp) */
+            if (code[dst] != 0x55) continue;
+            unsigned long long s[16];
+            memcpy(s, r, sizeof s);
+            s[R9] = CALL_R9; /* the stub is entered with the bumped r9 it saves and restores */
+            s[RSP] -= 8;
+            if (!store(s[RSP], ret) || !run_to(base + text + (unsigned)dst, 0, s)) continue;
+            unsigned b, e, u, site = 0;
+            if (!lookup(text + (unsigned)dst, &b, &e, &u)) continue;
+            for (unsigned q = (unsigned)dst; q + 6 <= e - text && !site; q++) {
+                if (code[q] == 0x41 && code[q + 1] == 0xff && (code[q + 2] == 0xd3 || code[q + 2] == 0xd2)) site = q + 3;
+                else if (code[q] == 0xff && code[q + 1] == 0x15) site = q + 6; /* call [rip+iat] */
+            }
+            if (!site) continue;
+            stubs++;
+            unsigned long long rip = base + text + site;
+            s[R9] = CLOBBER; /* r9 is volatile: the host callee may leave anything there */
+            int ok = unwind(&rip, s) && rip == ret && s[RSP] == r[RSP] && s[R9] == CALL_R9 &&
+                     unwind_body(rip, s, entry_sp);
+            if (!ok) {
+                bad++;
+                fprintf(stderr, "WIN64_TAPE_UNWIND FAIL stub=0x%llx from call=0x%llx\n", base + text + (unsigned)dst, ret - 5);
+            }
+        }
+    }
+    /* every UCRT function that takes a FILE *: a Tape stream reaching one is dereferenced by UCRT */
+    static const char *const file_fns[] = {"fflush", "fputs", "fputc", "putc", "fwrite", "fprintf", "vfprintf",
+                                           "fclose", "ferror", "feof", "clearerr", "setvbuf", "setbuf", "fileno",
+                                           "_fileno", "rewind", "fseek", "ftell", "_fseeki64", "_ftelli64", "fgets",
+                                           "fgetc", "getc", "ungetc", "fread", "fscanf", "vfscanf", "freopen"};
+    int file_calls = 0, file_imports = 0;
+    for (unsigned i = 0; i < sizeof file_fns / sizeof file_fns[0]; i++) {
+        unsigned slot = iat_slot(file_fns[i]);
+        if (!slot) continue;
+        file_imports++;
+        int hits = calls_through(code, text, text_n, slot);
+        if (hits) {
+            bad++;
+            file_calls += hits;
+            fprintf(stderr, "WIN64_TAPE_UNWIND FAIL ucrt %s calls=%d (FILE * calls must stay in the Tape runtime)\n",
+                    file_fns[i], hits);
+        }
+    }
+    if (!file_imports) {
+        bad++;
+        fputs("WIN64_TAPE_UNWIND FAIL no UCRT FILE * import found (the fixed table imports fflush)\n", stderr);
+    }
+    int level = depth_level(argv[1]);
+    if (level < 0 || level > 64) {
+        bad++;
+        fprintf(stderr, "WIN64_TAPE_UNWIND FAIL depth_level=%d (a one-slot recursive frame must take at most 64 bytes)\n", level);
+    }
+    int ok = !bad && bodies > 0 && calls > 0 && stubs > 0;
+    printf("WIN64_TAPE_UNWIND %s bodies=%d calls=%d stubs=%d depth_level=%d ucrt_file_calls=%d file_imports=%d failed=%d\n",
+           ok ? "PASS" : "FAIL", bodies, calls, stubs, level, file_calls, file_imports, bad);
+    return !ok;
+}
