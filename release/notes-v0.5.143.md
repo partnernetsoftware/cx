@@ -9,6 +9,8 @@
 
 ## Behaviour Changes
 
+- Darwin `libSystem` imports now affect only the translation unit that declares them. An `fcntl` import in another file no longer changes how the default backend sets close-on-exec flags.
+
 - The Tape backend now supports `strpbrk` from `<string.h>`.
 
 - On glibc Linux x86_64, programs naming `dlopen` or `dlsym` use the System V ABI for calls through function pointers and callbacks on both backends. Run host library code on the main thread. Passing a variadic CX callback is rejected with `CXM-sysv-variadic-callback`. This support does not extend to musl or Linux arm64.
