@@ -1,0 +1,751 @@
+/* Usage: runner-walltime [--out FILE] [--as-of UTC] [--since UTC] [jobs-page.json...]
+ * No input files: read Actions REST, serial and paced. Files: replay captured jobs pages.
+ * Window admits jobs by completed_at; --since can only narrow the last 7 days.
+ * Take up to 20 completed observations per family; only successes enter latency.
+ * All failures with a known runner are counted for reliability. The first failing
+ * step estimates known infrastructure failure counts in the report header.
+ * --routing-vars FILE additionally previews Option A against a variables API snapshot.
+ * Read-only by default. Stateful modes with --apply can update runner variables.
+ */
+#pragma cx use json.json
+#pragma cx use sys.fs::sy_read_file
+#pragma cx use sys.proc
+#pragma cx use sys.time::sy_wall_s
+#pragma cx use sys.time::sy_sleep_ms
+#pragma cx use runner_labels
+
+#define API_CAP (8 * 1024 * 1024)
+#define JOB_CAP 32768
+#define RUN_CAP 4096
+#define WEEK (7 * 86400)
+
+static const char *const families[] = {"github", "namespace", "m4pro", "cxq"};
+typedef struct { long id, completed, seconds; int family, failed, scope; char workflow[192], job[192], target[24]; } Sample;
+typedef struct { long born; int scope, wf; char target[24], label[64]; } Queued;
+static Queued *queued;
+static int nqueued, queue_capacity;
+typedef struct { long count, median2, p90, failures; } Stats;
+static Sample *samples;
+static int nsamples, capacity, nrun;
+static struct { long id, updated; int scope, active; } runs[RUN_CAP];
+typedef struct { long id, updated; } ReadRun;
+static ReadRun read_runs[RUN_CAP];
+static int read_count;
+static int run_scope;
+static long first, as_of;
+static int excluded[4]; /* skipped conclusion, known infrastructure, invalid time, unmatched family */
+static char *api_buf;
+static int api_calls;
+static const char *state_dir;
+static int guard_only, auto_mode, apply_changes, throttle, release_active, real_queue;
+static long watermark, guard_watermark, last_tick, own_updated[4];
+static int dry_ticks, changed_count, disagree_count, queued_count, p90_count;
+static int save_state(void);
+static int path_in(char *out,int cap,const char *name) {
+    int n=snprintf(out,cap,"%s/%s",state_dir,name);
+    return n>0 && n<cap;
+}
+static int save_number(const char *name,long n) {
+    char tmp[4096],dst[4096]; int len=snprintf(tmp,sizeof(tmp),"%s/%s.tmp",state_dir,name);
+    if (len<0 || len>=(int)sizeof(tmp) || !path_in(dst,sizeof(dst),name)) return 0;
+    FILE *f=fopen(tmp,"w"); if (!f) return 0;
+    int ok=fprintf(f,"%ld\n",n)>0;
+    if (fclose(f)) ok=0;
+    return ok && rename(tmp,dst)==0;
+}
+static long load_number(const char *name) {
+    char path[4096],buf[32],*end;
+    if (!path_in(path,sizeof(path),name)) return -1;
+    FILE *f=fopen(path,"r"); if (!f) return errno==ENOENT?0:-1;
+    int ok=fgets(buf,sizeof(buf),f)!=0 && fgetc(f)==EOF && !ferror(f);
+    fclose(f);
+    if (!ok) return -1;
+    long n=strtol(buf,&end,10);
+    return end!=buf && !strcmp(end,"\n") && n>=0?n:-1;
+}
+
+static int starts(const char *s, const char *p) { return !strncmp(s, p, strlen(p)); }
+static const char *str(const js_val *v, const char *key) {
+    const js_val *x = js_get(v, key);
+    return js_kind(x) == JS_STR ? js_str(x) : "";
+}
+static long id_at(const js_val *v, const char *key) {
+    double n = js_num(js_get(v, key));
+    return n > 0 && n < 9007199254740992.0 && (double)(long)n == n ? (long)n : 0;
+}
+static int digits(const char *s, int n) {
+    int v = 0;
+    for (int i = 0; i < n; i++) { if (s[i] < '0' || s[i] > '9') return -1; v = v * 10 + s[i] - '0'; }
+    return v;
+}
+static int leap(int y) { return y % 4 == 0 && (y % 100 != 0 || y % 400 == 0); }
+static long stamp(const char *s) {
+    static const int md[] = {31,28,31,30,31,30,31,31,30,31,30,31};
+    if (strlen(s) != 20 || s[4]!='-' || s[7]!='-' || s[10]!='T' || s[13]!=':' || s[16]!=':' || s[19]!='Z') return -1;
+    int y=digits(s,4), m=digits(s+5,2), d=digits(s+8,2), h=digits(s+11,2), n=digits(s+14,2), sec=digits(s+17,2);
+    if (y<1970 || m<1 || m>12 || d<1 || d>md[m-1]+(m==2 && leap(y)) || h<0 || h>23 || n<0 || n>59 || sec<0 || sec>59) return -1;
+    long days=0; for (int i=1970;i<y;i++) days+=365+leap(i);
+    for (int i=1;i<m;i++) days+=md[i-1]+(i==2 && leap(y));
+    return (days+d-1)*86400L+h*3600+n*60+sec;
+}
+static int utc_day(long time, char *out, int cap) {
+    static const int md[] = {31,28,31,30,31,30,31,31,30,31,30,31};
+    long days = time / 86400;
+    int y=1970, m=1;
+    while (days >= 365+leap(y)) { days -= 365+leap(y); y++; }
+    while (days >= md[m-1]+(m==2&&leap(y))) { days-=md[m-1]+(m==2&&leap(y)); m++; }
+    return snprintf(out,cap,"%04d-%02d-%02ld",y,m,days+1) < cap;
+}
+static int family_of(const char *s) {
+    if (starts(s,"GitHub Actions ")) return 0;
+    if (starts(s,"nsc-runner-")) return 1;
+    if (starts(s,"m4pro")) return 2;
+    if (starts(s,"cxq-")) return 3;
+    return -1;
+}
+static int release_path(const char *s) {
+    /* Match whole words, including at path/slug boundaries; e.g. design isn't sign. */
+    static const char *const words[]={"release","freeze","sign","signing","publish","tag","tags","tagging"};
+    for (int i=0;s[i];) {
+        while (s[i] && !isalnum((unsigned char)s[i])) i++;
+        int from=i;
+        while (isalnum((unsigned char)s[i])) i++;
+        for (int j=0;j<8;j++) {
+            if ((int)strlen(words[j]) != i-from) continue;
+            int k=0;
+            while (from+k<i && tolower((unsigned char)s[from+k])==words[j][k]) k++;
+            if (from+k==i) return 1;
+        }
+    }
+    return 0;
+}
+static int workflow_class(const char *name) {
+    if (starts(name,"CX Behavioural Gate") || starts(name,"CX ARM64 Behavioural")) return 1;
+    if (!strcmp(name,"CX APE Matrix & Release")) return 2;
+    if (!strcmp(name,"Compile instruction budget")) return 3;
+    if (!strcmp(name,"Tape fixed point and performance")) return 4;
+    if (starts(name,"C99 & POSIX Conformance Suite")) return 5;
+    return 0;
+}
+static int measured_job(int wf, const char *job) {
+    if (wf==1) return starts(job,"linux-") || starts(job,"macos-") || starts(job,"windows-") ||
+                      starts(job,"mac-m4pro (") || starts(job,"nswin-shadow-");
+    if (wf==2) return starts(job,"probe (") || starts(job,"probe-win") || starts(job,"probe-m4pro (") ||
+                      starts(job,"tape-selfhost / ");
+    if (wf==3) return starts(job,"linux-x86_64") || !strcmp(job,"compile-ir");
+    if (wf==4) return starts(job,"tape-check") || !strcmp(job,"tape-selfhost") ||
+                      !strcmp(job,"tape-bench") || !strcmp(job,"l-self-aot");
+    return wf==5 && starts(job,"conformance (");
+}
+static int infra_step(const char *n) {
+    return starts(n,"Set up job") || starts(n,"Complete job") || starts(n,"Post ") ||
+           starts(n,"Probe GitHub") || starts(n,"Fetch pinned") || starts(n,"Fetch and verify cx") ||
+           starts(n,"Checkout ") || starts(n,"Verify cx-pkgs checkout") || starts(n,"Initialize isolated") ||
+           starts(n,"Run actions/checkout") || starts(n,"Run actions/cache") ||
+           starts(n,"Run actions/upload-artifact") || starts(n,"Run actions/download-artifact");
+}
+static int ordinary_failure(const js_val *v) {
+    const js_val *steps=js_get(v,"steps");
+    for (long i=0;i<js_len(steps);i++) {
+        const js_val *s=js_at(steps,i);
+        const char *c=str(s,"conclusion"), *n=str(s,"name");
+        if (!strcmp(c,"failure")) return *n && !infra_step(n);
+        if (!strcmp(c,"timed_out") || !strcmp(c,"startup_failure")) return 0;
+    }
+    return 0;
+}
+static void copy_field(char *dst,int cap,const char *src,int n) {
+    for (int i=0;i<n && i<cap-1;i++) { unsigned char c=src[i]; dst[i]=c<32 || c==127 ? ' ' : c; dst[i+1]=0; }
+}
+static void identify(Sample *s,const char *workflow,const char *job) {
+    static const char *const names[]={"windows-x86_64","windows-arm64","macos-x86_64","macos-arm64","linux-x86_64","linux-arm64"};
+    static const char *const targets[]={"win/x86_64","win/arm64","osx/x86_64","osx/arm64","lnx/x86_64","lnx/arm64"};
+    copy_field(s->workflow,192,workflow,(int)strlen(workflow));
+    const char *cut=strstr(job," (");
+    int len=(int)strlen(job);
+    if (cut && (!strcmp(cut," (hosted)") || !strcmp(cut," (cxq)") || !strcmp(cut," (namespace)"))) len=(int)(cut-job);
+    copy_field(s->job,192,job,len);
+    strcpy(s->target,"unknown");
+    for (int i=0;i<6;i++) {
+        if (strstr(s->job,targets[i]) || strstr(s->job,names[i])) {
+            strcpy(s->target,targets[i]);
+            /* The implicit matrix display name can include the selected runner. */
+            if (workflow_class(workflow)==2 && starts(job,"probe-win")) strcpy(s->job,"probe-win");
+            return;
+        }
+    }
+    if (starts(job,"nswin-shadow-hosted-") || starts(job,"nswin-shadow-namespace-")) {
+        strcpy(s->job,"nswin-shadow"); strcpy(s->target,"win/x86_64");
+    } else if (starts(job,"mac-m4pro (") || starts(job,"probe-m4pro (")) strcpy(s->target,"osx/arm64");
+    else if (starts(job,"macos-26-x86_64")) strcpy(s->target,"osx/x86_64");
+    else if (workflow_class(workflow)==3 || workflow_class(workflow)==4 ||
+             starts(job,"tape-selfhost / ")) strcpy(s->target,"lnx/x86_64");
+}
+static int route_scope(const js_val *r) {
+    const char *ev=str(r,"event"), *b=str(r,"head_branch"), *t=str(r,"display_title");
+    if ((strcmp(ev,"push") && strcmp(ev,"workflow_dispatch")) ||
+        strcmp(str(js_get(r,"head_repository"),"full_name"),"partnernetsoftware/cx") ||
+        release_path(b) || release_path(t)) return 0;
+    if (!strcmp(b,"main")) return 1;
+    if (starts(b,"lane/") || starts(b,"v0.5.")) return 2;
+    return 0;
+}
+static int add_job(const js_val *v) {
+    const char *wf=str(v,"workflow_name"), *job=str(v,"name"), *c=str(v,"conclusion");
+    int kind=workflow_class(wf);
+    if (!measured_job(kind,job) || release_path(job) || release_path(str(v,"head_branch"))) return 1;
+    if (run_scope && !strcmp(str(v,"status"),"queued")) real_queue=1;
+    if (run_scope && kind<=4 && !strcmp(str(v,"status"),"queued") &&
+        !starts(job,"nswin-shadow-") && !starts(job,"mac-m4pro (")) {
+        long born=stamp(str(v,"created_at"));
+        const js_val *labels=js_get(v,"labels"), *label=js_at(labels,0);
+        if (born<0 || as_of-born<=1200 || js_len(labels)!=1 || js_kind(label)!=JS_STR ||
+            strlen(js_str(label))>=sizeof(queued[0].label)) return 1;
+        if (nqueued==JOB_CAP) return 0;
+        if (nqueued==queue_capacity) {
+            int next=queue_capacity?queue_capacity*2:32;
+            Queued *p=realloc(queued,(size_t)next*sizeof(*queued)); if (!p) return 0;
+            queued=p; queue_capacity=next;
+        }
+        Sample key; memset(&key,0,sizeof(key)); identify(&key,wf,job);
+        Queued *q=&queued[nqueued++];
+        q->born=born; q->scope=run_scope; q->wf=kind;
+        strcpy(q->target,key.target); strcpy(q->label,js_str(label));
+        return 1;
+    }
+    if (strcmp(c,"success") && strcmp(c,"failure")) { excluded[0]++; return 1; }
+    int family=family_of(str(v,"runner_name"));
+    if (family<0) { excluded[3]++; return 1; }
+    int failed=strcmp(c,"success")!=0;
+    long born=stamp(str(v,"created_at")), start=stamp(str(v,"started_at")), done=stamp(str(v,"completed_at"));
+    if (done<0 || (!failed && (born<0 || start<born || done<start))) { excluded[2]++; return 1; }
+    if (done<first || done>as_of) return 1;
+    if (failed && !ordinary_failure(v)) excluded[1]++;
+    long id=id_at(v,"id");
+    if (!*wf || !*job || !id || nsamples>=JOB_CAP) return 0;
+    if (nsamples==capacity) {
+        int next=capacity ? capacity*2 : 256;
+        Sample *new_samples=realloc(samples,(size_t)next*sizeof(*samples));
+        if (!new_samples) return 0;
+        samples=new_samples; capacity=next;
+    }
+    Sample *s=&samples[nsamples++]; memset(s,0,sizeof(*s));
+    s->id=id; s->completed=done; s->seconds=failed?0:done-born; s->family=family;
+    s->failed=failed; s->scope=run_scope; identify(s,wf,job);
+    return 1;
+}
+static int jobs(const js_val *root) {
+    const js_val *a=js_get(root,"jobs");
+    if (js_kind(a)!=JS_ARR) return 0;
+    for (long i=0;i<js_len(a);i++) if (!add_job(js_at(a,i))) return 0;
+    return 1;
+}
+static int api(const char *const *av,const char *url) {
+    if (!api_buf) api_buf=malloc(API_CAP);
+    if (throttle || !api_buf || (api_calls++ && sy_sleep_ms(1000))) return 0;
+    sy_spawn_t o; sy_exit_t st; int cut=0;
+    sy_spawn_init(&o); o.argv=av; o.deadline_ms=20000;
+    api_buf[0]=0;
+    if (sy_proc_run_capture(&o,api_buf,API_CAP,&cut,&st) || cut || sy_exit_code(&st)) {
+        if (strstr(api_buf,"HTTP 403") || strstr(api_buf,"HTTP 429")) {
+            long until=sy_wall_s()+600; throttle=1;
+            if (state_dir && !save_number("api-cooldown",until)) fprintf(stderr,"RUNNER_WALLTIME REFUSE cooldown write\n");
+            fprintf(stderr,"RUNNER_WALLTIME API_COOLDOWN until_epoch=%ld\n",until);
+        }
+        fprintf(stderr,"RUNNER_WALLTIME REFUSE API %s (stopped; no retries)\n",url); return 0;
+    }
+    return 1;
+}
+static js_val *request(const char *url) {
+    const char *const av[]={"gh","api","--method","GET",url,0};
+    int ok=api(av,url);
+    if (!ok && state_dir && !guard_only && !throttle) {
+        fprintf(stderr,"RUNNER_WALLTIME retrying one full-tick GET: %s\n",url);
+        ok=api(av,url);
+    }
+    return ok?js_parse(api_buf,(long)strlen(api_buf),0,0):0;
+}
+static int take_runs(const js_val *root) {
+    const js_val *a=js_get(root,"workflow_runs");
+    if (js_kind(a)!=JS_ARR) return 0;
+    for (long i=0;i<js_len(a);i++) {
+        const js_val *r=js_at(a,i);
+        const char *b=str(r,"head_branch"), *title=str(r,"display_title"), *status=str(r,"status");
+        int active=strcmp(status,"completed")!=0;
+        if (release_path(b) || release_path(title) || !strcmp(str(r,"event"),"release")) {
+            if (active && !strcmp(str(js_get(r,"head_repository"),"full_name"),"partnernetsoftware/cx")) release_active=1;
+            continue;
+        }
+        if (starts(title,"shadow:")) continue;
+        if ((!strcmp(status,"queued") || !strcmp(status,"pending") || !strcmp(status,"requested")) && route_scope(r)) real_queue=1;
+        if (!workflow_class(str(r,"name"))) continue;
+        int scope=route_scope(r);
+        if (state_dir && !scope) continue;
+        long id=id_at(r,"id"), updated=stamp(str(r,"updated_at"));
+        if (!id || updated<0) return 0;
+        int j=0; while (j<nrun && runs[j].id!=id) j++;
+        if (j==nrun) {
+            if (nrun==RUN_CAP) return 0;
+            runs[nrun].id=id; runs[nrun].updated=updated; runs[nrun].scope=scope;
+            runs[nrun++].active=active;
+        }
+    }
+    return 1;
+}
+static int get_run_ids(void) {
+    /* Each calendar day is independently paginated to stay below Actions' filtered search cap. */
+    static const char *const files[]={"cx-behav-gate.yml","cx-ape-matrix.yml","compile-ir.yml","ci.yml","conformance.yml"};
+    char lo[16],url[256];
+    for (int w=0;w<5;w++) for (long day=first/86400*86400;day<=as_of;day+=86400) {
+        if (!utc_day(day,lo,sizeof(lo))) return 0;
+        for (int page=1;page<=10;page++) {
+            snprintf(url,sizeof(url),"repos/partnernetsoftware/cx/actions/workflows/%s/runs?created=%sT00:00:00Z..%sT23:59:59Z&per_page=100&page=%d",files[w],lo,lo,page);
+            js_val *root=request(url); const js_val *a=js_get(root,"workflow_runs");
+            if (js_kind(a)!=JS_ARR || js_num(js_get(root,"total_count"))>=1000) {
+                fprintf(stderr,"RUNNER_WALLTIME REFUSE list cap or invalid response %s\n",url);
+                js_free(root); return 0;
+            }
+            long n=js_len(a);
+            int ok=take_runs(root); js_free(root);
+            if (!ok) return 0;
+            if (n<100) break;
+        }
+    }
+    return 1;
+}
+static int live(void) {
+    if (guard_only || state_dir) {
+        js_val *root=request("repos/partnernetsoftware/cx/actions/runs?per_page=100");
+        int ok=take_runs(root); js_free(root); if (!ok) return 0;
+    }
+    if (!guard_only && !get_run_ids()) return 0;
+    int reads=0, dirtied=0;
+    for (int i=nrun-1;i>=0;i--) {
+        if (state_dir && !runs[i].active && runs[i].updated<(guard_only?guard_watermark:watermark)) continue;
+        int pos=0; while (pos<read_count && read_runs[pos].id!=runs[i].id) pos++;
+        if (!guard_only && !runs[i].active && pos<read_count && read_runs[pos].updated==runs[i].updated) continue;
+        int before=nsamples;
+        for (int page=1;;page++) {
+        if (guard_only && reads==5) return 1;
+        reads++;
+        char url[192];
+        snprintf(url,sizeof(url),"repos/partnernetsoftware/cx/actions/runs/%ld/jobs?per_page=100&filter=all&page=%d",runs[i].id,page);
+        run_scope=runs[i].scope;
+        js_val *root=request(url);
+        long all=(long)js_num(js_get(root,"total_count"));
+        int ok=all>=0 && all<=JOB_CAP && jobs(root); js_free(root);
+        if (!ok) {
+            nsamples=before;
+            if (state_dir && !guard_only && dirtied) save_state();
+            return 0;
+        }
+        if (all<=page*100L) break;
+        }
+        if (state_dir && !guard_only) {
+            if (!runs[i].active && runs[i].updated<as_of) {
+                if (pos==RUN_CAP) return 0;
+                if (pos==read_count) read_count++;
+                read_runs[pos].id=runs[i].id; read_runs[pos].updated=runs[i].updated;
+            }
+            if (++dirtied==32) {
+                if (!save_state()) return 0;
+                printf("RUNNER_ROUTER checkpoint runs=%d samples=%d\n",read_count,nsamples);
+                fflush(stdout);
+                dirtied=0;
+            }
+        }
+    }
+    return 1;
+}
+static int cmp_id(const void *a,const void *b) {
+    long x=((const Sample *)a)->id, y=((const Sample *)b)->id;
+    return (x>y)-(x<y);
+}
+static int cmp_class(const Sample *a,const Sample *b) {
+    int z=strcmp(a->workflow,b->workflow); if (z) return z;
+    z=strcmp(a->job,b->job); return z ? z : strcmp(a->target,b->target);
+}
+static int cmp_sample(const void *va,const void *vb) {
+    const Sample *a=va,*b=vb; int z=cmp_class(a,b); if (z) return z;
+    if (a->family!=b->family) return a->family-b->family;
+    if (a->completed!=b->completed) return (b->completed>a->completed)-(b->completed<a->completed);
+    return (b->id>a->id)-(b->id<a->id);
+}
+static int compare_seconds(const void *a,const void *b) {
+    long x=*(const long *)a,y=*(const long *)b;
+    return (x>y)-(x<y);
+}
+static Stats stats_scope(int lo,int hi,int scope) {
+    Stats s={0,0,0,0}; long values[20]; int n=0, seen=0;
+    for (int i=lo;i<hi && seen<20;i++) {
+        if (scope==1 && !samples[i].scope) continue;
+        if (scope==2 && samples[i].scope!=2) continue;
+        if (scope==3 && samples[i].scope!=1) continue;
+        seen++;
+        if (samples[i].failed) s.failures++;
+        else values[n++]=samples[i].seconds;
+    }
+    if (!n) return s;
+    qsort(values,n,sizeof(values[0]),compare_seconds);
+    s.count=n; s.median2=values[(n-1)/2]+values[n/2];
+    s.p90=values[(9*n+9)/10-1]; return s;
+}
+static const char *decision(const Stats *s) {
+    if (s[0].count>=5 && s[1].count>=5 && 2*s[1].p90>3*s[0].p90) return "return_github_p90";
+    int best=-1, has_alt=0, github_wins=0;
+    for (int f=1;f<4;f++) if (s[0].count>=5 && s[f].count>=5) {
+        has_alt=1;
+        if (s[f].median2<s[0].median2 && s[f].median2*10<=s[0].median2*9 && (best<0 || s[f].median2<s[best].median2)) best=f;
+        if (s[0].median2<s[f].median2 && s[0].median2*10<=s[f].median2*9) github_wins=1;
+    }
+    if (best>=0) return families[best];
+    if (!has_alt) return "needs_same_sha_shadow";
+    return github_wins ? "github" : "hold_hysteresis";
+}
+static const struct { const char *var, *target; int scope; } routes[] = {
+    {"CX_LNX_RUNS_ON","lnx/x86_64",1},
+    {"CX_WIN_X64_RUNS_ON","win/x86_64",1},
+    {"CX_MAC_ARM_LANE_RUNS_ON","osx/arm64",2},
+    {"CX_MAC_ARM_MAIN_RUNS_ON","osx/arm64",3}
+};
+typedef struct { long updated, primary[2]; const char *veto; int active, absent, p90, valid; } Route;
+static Route routing[4];
+static int preview, unknown_label;
+static const char *alts[4], *hosted_labels[4];
+static void log_unknown_label(const char *variable,const char *value,long len,long updated) {
+    /* Escape control bytes so an invalid value cannot create a fake receipt line. */
+    long cap=len>256?256:len;
+    printf("ROUTER_LABEL_UNKNOWN\t%.96s\tvalue=\"",variable);
+    for (long j=0;j<cap;j++) {
+        unsigned char c=value[j];
+        if (c=='"' || c=='\\') printf("\\%c",c);
+        else if (c<32 || c>=127) printf("\\x%02x",(unsigned)c);
+        else putchar(c);
+    }
+    printf("\"\tbytes=%ld\tupdated_epoch=%ld\n",len,updated);
+}
+static int matching_label(const char *value,long len,const char *label) {
+    return label && len==(long)strlen(label) && !memcmp(value,label,len);
+}
+static int parse_routes(const js_val *root,Route *dest) {
+    const js_val *arr=js_get(root,"variables");
+    int ok=js_kind(arr)==JS_ARR && js_num(js_get(root,"total_count"))<=js_len(arr);
+    if (!ok) return 0;
+    for (long j=0;j<js_len(arr);j++) {
+        const js_val *v=js_at(arr,j);
+        const char *name=str(v,"name"), *value=str(v,"value");
+        size_t n=strlen(name);
+        if (n<8 || strcmp(name+n-8,"_RUNS_ON")) continue;
+        int safe_name=1;
+        for (size_t k=0;k<n;k++)
+            if (!(name[k]=='_' || (name[k]>='A' && name[k]<='Z') || (name[k]>='0' && name[k]<='9'))) safe_name=0;
+        long len=js_str_len(js_get(v,"value"));
+        if (!matching_label(value,len,runner_label(name,0)) &&
+            !matching_label(value,len,runner_label(name,1))) {
+            unknown_label=1;
+            log_unknown_label(safe_name?name:"invalid_variable_name",value,len,stamp(str(v,"updated_at")));
+        }
+    }
+    for (int i=0;i<4;i++) {
+        memset(&dest[i],0,sizeof(dest[i]));
+        dest[i].absent=1;
+        dest[i].valid=i<2; /* only Linux and Windows have a hosted unset default */
+        dest[i].primary[0]=-1; dest[i].primary[1]=-1;
+        for (long j=0;j<js_len(arr);j++) {
+            const js_val *v=js_at(arr,j);
+            if (strcmp(str(v,"name"),routes[i].var)) continue;
+            const char *value=str(v,"value");
+            long len=js_str_len(js_get(v,"value"));
+            dest[i].absent=0;
+            dest[i].active=matching_label(value,len,alts[i]);
+            dest[i].updated=stamp(str(v,"updated_at"));
+            int hosted=matching_label(value,len,hosted_labels[i]);
+            dest[i].valid=dest[i].updated>=0 && (dest[i].active || hosted);
+            break;
+        }
+    }
+    return ok;
+}
+static int load_routes(const char *path) {
+    unsigned char *data=0; int64_t n=0;
+    if (sy_read_file(path,&data,&n,API_CAP)<0) return 0;
+    js_val *root=js_parse((const char *)data,n,0,0); free(data);
+    int ok=parse_routes(root,routing); js_free(root); return ok;
+}
+static const char variables_url[]="repos/partnernetsoftware/cx/actions/variables?per_page=100";
+static int refresh_routes(Route *dest) {
+    js_val *root=request(variables_url);
+    int ok=parse_routes(root,dest); js_free(root); return ok;
+}
+static int ledger(int i,const char *event,const char *dest,const char *why) {
+    char path[4096]; if (!path_in(path,sizeof(path),"facts/runner-routing-ledger.tsv")) return 0;
+    FILE *f=fopen(path,"a"); if (!f) return 0;
+    if (ftell(f)==0) fputs("epoch\tvariable\tevent\tdestination\treason\n",f);
+    int ok=fprintf(f,"%ld\t%s\t%s\t%s\t%s\n",as_of,routes[i].var,event,dest,why)>0;
+    if (fclose(f)) ok=0;
+    return ok;
+}
+static int change_route(int i,const char *dest,const char *why) {
+    Route now[4]; const Route *before=&routing[i];
+    if (!refresh_routes(now)) return 0;
+    if (unknown_label) return ledger(i,"refused",dest,"unknown_runner_label");
+    if (!now[i].valid || now[i].absent!=before->absent || now[i].active!=before->active || now[i].updated!=before->updated)
+        return ledger(i,"refused",dest,"changed_since_decision");
+    if (!ledger(i,"intent",dest,why)) return 0;
+    char url[256], value[128], name[128];
+    snprintf(url,sizeof(url),"repos/partnernetsoftware/cx/actions/variables%s%s",before->absent?"":"/",before->absent?"":routes[i].var);
+    snprintf(value,sizeof(value),"value=%s",dest);
+    snprintf(name,sizeof(name),"name=%s",routes[i].var);
+    const char *const av[]={"gh","api","--method",before->absent?"POST":"PATCH",url,"-f",value,before->absent?"-f":0,name,0};
+    if (!api(av,url)) { ledger(i,"unconfirmed",dest,why); return 0; }
+    if (!ledger(i,"switched",dest,why)) return 0;
+    if (!refresh_routes(now)) return 0;
+    if (!now[i].valid || now[i].absent || now[i].active!=(!strcmp(dest,alts[i]))) return 0;
+    own_updated[i]=now[i].updated;
+    routing[i].active=now[i].active; routing[i].absent=0; routing[i].updated=now[i].updated;
+    changed_count++;
+    return save_state();
+}
+static void route_class(const Sample *row,const int *bounds) {
+    int wf=workflow_class(row->workflow);
+    for (int i=0;i<4;i++) {
+        Route *r=&routing[i]; if (!r->valid || strcmp(row->target,routes[i].target)) continue;
+        if (wf<1 || wf>4 || (i>0 && wf>2)) continue;
+        if (wf==1 && (starts(row->job,"nswin-shadow-") || !strcmp(row->job,"nswin-shadow") ||
+                       starts(row->job,"mac-m4pro ("))) continue;
+        if (wf==2 && starts(row->job,"probe-m4pro (") && i!=2) continue;
+        Stats h=stats_scope(bounds[0],bounds[1],routes[i].scope);
+        Stats n=stats_scope(bounds[1],bounds[2],routes[i].scope);
+        if (h.count<5 || n.count<5) continue;
+        if (2*n.p90>3*h.p90) r->p90=1;
+        if (wf==1) { r->primary[0]=h.median2; r->primary[1]=n.median2; }
+        else {
+            long from=r->active?n.median2:h.median2, to=r->active?h.median2:n.median2;
+            if (4*to>5*from) r->veto=row->job;
+        }
+    }
+}
+static int queue_guard(int route) {
+    const Route *r=&routing[route];
+    for (int q=0;q<nqueued;q++) {
+        const Queued *j=&queued[q];
+        if ((route && j->wf>2) || strcmp(j->target,routes[route].target) ||
+            j->born<r->updated || (routes[route].scope>1 && j->scope!=4-routes[route].scope)) continue;
+        if (!strcmp(j->label,r->active?alts[route]:hosted_labels[route])) return 1;
+    }
+    return 0;
+}
+static int preview_routes(void) {
+    for (int i=0;i<4;i++) {
+        const Route *r=&routing[i];
+        const char *reason="hold_hysteresis", *dest="-";
+        if (!r->valid) reason="unknown_incumbent";
+        else if (r->p90) {
+            reason=r->active?"p90_would_switch":"p90_hold_hosted";
+            if (r->active) dest=hosted_labels[i];
+        } else if (queue_guard(i)) {
+            reason="queue_would_switch"; dest=r->active?hosted_labels[i]:alts[i];
+        } else if (guard_only) reason="guard_clear";
+        else if (r->primary[0]<0 || r->primary[1]<0) reason="needs_same_sha_shadow";
+        else {
+            long from=r->primary[r->active], to=r->primary[!r->active];
+            if (to<from && 10*to<=9*from) {
+                int own=own_updated[i]>0 && own_updated[i]==r->updated;
+                if (as_of-r->updated<(own?3900:7200)) reason=own?"tick_cooldown":"manual_cooldown";
+                else if (r->veto) reason="disagree";
+                else { reason="median_would_switch"; dest=r->active?hosted_labels[i]:alts[i]; }
+            }
+        }
+        if (state_dir && release_active && strcmp(dest,"-")) { reason="release_hold"; dest="-"; }
+        if (unknown_label && strcmp(dest,"-")) { reason="unknown_label_hold"; dest="-"; }
+        printf("ROUTE_PREVIEW\t%s\t%s\t%s\t%s\n",routes[i].var,reason,dest,r->veto?r->veto:"-");
+        if (!state_dir) continue;
+        if (!strcmp(reason,"disagree")) {
+            disagree_count++;
+            if (!ledger(i,"disagree",dest,r->veto)) return 0;
+        }
+        if (!strcmp(reason,"queue_would_switch")) queued_count++;
+        if (!strcmp(reason,"p90_would_switch")) p90_count++;
+        if (apply_changes && strcmp(dest,"-") && !change_route(i,dest,reason)) return 0;
+        if (!guard_only) printf("SHADOW_PREVIEW\t%s\t%s\t%s\n",routes[i].var,routes[i].target,
+                                release_active||real_queue?"skip_real_or_release_queue":r->active?"hosted":"namespace");
+    }
+    return 1;
+}
+typedef struct {
+    long watermark, guard_watermark, last_tick, own[4], updated[4];
+    int dry, count, reads, active[4], absent[4], valid[4];
+} RouterState;
+static const char state_magic[]="CX_RUNNER_ROUTING_STATE_V2";
+static int save_state(void) {
+    char path[4096],tmp[4096];
+    if (!path_in(path,sizeof(path),"state") || !path_in(tmp,sizeof(tmp),"state.tmp")) return 0;
+    RouterState s; memset(&s,0,sizeof(s));
+    s.watermark=watermark; s.guard_watermark=guard_watermark; s.last_tick=last_tick;
+    s.dry=dry_ticks; s.count=nsamples; s.reads=read_count;
+    for (int i=0;i<4;i++) {
+        s.own[i]=own_updated[i]; s.updated[i]=routing[i].updated;
+        s.active[i]=routing[i].active; s.absent[i]=routing[i].absent; s.valid[i]=routing[i].valid;
+    }
+    FILE *f=fopen(tmp,"wb"); if (!f) return 0;
+    int ok=fwrite(state_magic,1,sizeof(state_magic),f)==sizeof(state_magic) && fwrite(&s,sizeof(s),1,f)==1;
+    if (ok && nsamples) ok=fwrite(samples,sizeof(*samples),nsamples,f)==(size_t)nsamples;
+    if (ok && read_count) ok=fwrite(read_runs,sizeof(*read_runs),read_count,f)==(size_t)read_count;
+    if (fclose(f)) ok=0;
+    return ok && rename(tmp,path)==0;
+}
+static int read_state(void) {
+    char path[4096],magic[sizeof(state_magic)]; RouterState s;
+    if (!path_in(path,sizeof(path),"state")) return 0;
+    FILE *f=fopen(path,"rb");
+    if (!f) return errno==ENOENT;
+    int ok=fread(magic,1,sizeof(magic),f)==sizeof(magic) && !memcmp(magic,state_magic,sizeof(magic)) &&
+           fread(&s,sizeof(s),1,f)==1 && s.count>=0 && s.count<=JOB_CAP && s.reads>=0 && s.reads<=RUN_CAP;
+    if (ok && s.count) {
+        capacity=256; while (capacity<s.count) capacity*=2;
+        samples=malloc((size_t)capacity*sizeof(*samples));
+        ok=samples && fread(samples,sizeof(*samples),s.count,f)==(size_t)s.count;
+    }
+    if (ok && s.reads) ok=fread(read_runs,sizeof(*read_runs),s.reads,f)==(size_t)s.reads;
+    if (ok) ok=fgetc(f)==EOF && !ferror(f);
+    fclose(f);
+    if (!ok) return 0;
+    watermark=s.watermark; guard_watermark=s.guard_watermark; last_tick=s.last_tick; dry_ticks=s.dry;
+    for (int i=0;i<s.reads;i++) if (read_runs[i].updated>=first) read_runs[read_count++]=read_runs[i];
+    for (int i=0;i<s.count;i++) if (samples[i].completed>=first && samples[i].completed<=as_of) samples[nsamples++]=samples[i];
+    for (int i=0;i<4;i++) {
+        own_updated[i]=s.own[i]; routing[i].updated=s.updated[i]; routing[i].active=s.active[i];
+        routing[i].absent=s.absent[i]; routing[i].valid=s.valid[i]; routing[i].primary[0]=-1; routing[i].primary[1]=-1;
+    }
+    return 1;
+}
+static int emit(const char *path) {
+    if (nsamples>1) qsort(samples,nsamples,sizeof(*samples),cmp_id);
+    int kept=0;
+    for (int i=0;i<nsamples;i++) if (!i || samples[i].id!=samples[i-1].id) samples[kept++]=samples[i];
+    if (kept>1) qsort(samples,kept,sizeof(*samples),cmp_sample);
+    nsamples=kept;
+    FILE *f=fopen(path,"w"); if (!f) return 0;
+    fprintf(f,"# completed_from_epoch=%ld as_of_epoch=%ld source=%s api_requests=%d job_rows=%d included=%d excluded_conclusion=%d known_infra_failures=%d excluded_time=%d excluded_runner=%d\n",first,as_of,api_calls?"live":"replay",api_calls,nsamples,kept,excluded[0],excluded[1],excluded[2],excluded[3]);
+    fputs("workflow\tjob\ttarget",f);
+    for (int n=0;n<4;n++) fprintf(f,"\t%s_success_n\t%s_median_s\t%s_p90_s\t%s_failures",families[n],families[n],families[n],families[n]);
+    fputs("\tdecision\tneeds_same_sha_shadow\n",f);
+    for (int i=0;i<kept;) {
+        int j=i, bounds[5]; Stats s[4];
+        for (int n=0;n<4;n++) {
+            bounds[n]=j;
+            while (j<kept && !cmp_class(&samples[i],&samples[j]) && samples[j].family==n) j++;
+            s[n]=stats_scope(bounds[n],j,0);
+        }
+        bounds[4]=j;
+        if (preview) route_class(&samples[i],bounds);
+        const char *decision_text=decision(s); const Sample *row=&samples[i];
+        fprintf(f,"%s\t%s\t%s",row->workflow,row->job,row->target);
+        for (int n=0;n<4;n++) {
+            if (!s[n].count) fprintf(f,"\t0\t-\t-\t%ld",s[n].failures);
+            else fprintf(f,"\t%ld\t%ld.%d\t%ld\t%ld",s[n].count,s[n].median2/2,(int)(s[n].median2%2)*5,s[n].p90,s[n].failures);
+        }
+        fprintf(f,"\t%s\t",decision_text);
+        int need=0;
+        for (int n=1;n<4;n++) if (s[0].count<5 || s[n].count<5) { fprintf(f,"%s%s",need?",":"",families[n]); need++; }
+        if (!need) fputc('-',f);
+        fputc('\n',f);
+        printf("RUNNER_DECISION %s\t%s\t%s\t%s\n",row->workflow,row->job,row->target,decision_text);
+        i=j;
+    }
+    int ok=!ferror(f) && !fflush(f);
+    if (fclose(f)) ok=0;
+    if (ok && preview) ok=preview_routes();
+    return ok;
+}
+static void hourly(void) {
+    long hour=as_of/3600;
+    if (load_number("last-hour")>=hour) return;
+    char path[4096], message[320], line[512]; int changes=0, disagrees=0, unconfirmed=0;
+    if (!path_in(path,sizeof(path),"facts/runner-routing-ledger.tsv")) return;
+    FILE *f=fopen(path,"r");
+    if (f) {
+        while (fgets(line,sizeof(line),f)) {
+            long when=strtol(line,0,10);
+            if (when<as_of-3600) continue;
+            changes+=strstr(line,"\tswitched\t")!=0;
+            disagrees+=strstr(line,"\tdisagree\t")!=0;
+            unconfirmed+=strstr(line,"\tunconfirmed\t")!=0;
+        }
+        fclose(f);
+    }
+    snprintf(message,sizeof(message),
+             "最近一小时切换 %d、veto %d、待核实写入 %d；本轮 p90 候选 %d、排队候选 %d；全量干跑累计 %d/2；影子仅预演。",
+             changes,disagrees,unconfirmed,p90_count,queued_count,dry_ticks);
+    const char *const av[]={"mux","envelope","--allow-external","2:agy-pm","Runner 路由小时摘要",message,0};
+    sy_spawn_t opts; sy_exit_t st;
+    sy_spawn_init(&opts); opts.argv=av; opts.deadline_ms=10000;
+    if (!sy_proc_run(&opts,&st) && !sy_exit_code(&st)) save_number("last-hour",hour);
+}
+int main(int argc,char **argv) {
+    const char *out="facts/runner-walltime.tsv", *lo=0, *vars=0, *labels_path="facts/runner-labels.tsv";
+    int files=0, explicit_time=0;
+    as_of=sy_wall_s();
+    for (int i=1;i<argc;i++) {
+        if (!strcmp(argv[i],"--out") && i+1<argc) out=argv[++i];
+        else if (!strcmp(argv[i],"--as-of") && i+1<argc) { explicit_time=1; as_of=stamp(argv[++i]); }
+        else if (!strcmp(argv[i],"--since") && i+1<argc) lo=argv[++i];
+        else if (!strcmp(argv[i],"--routing-vars") && i+1<argc) vars=argv[++i];
+        else if (!strcmp(argv[i],"--labels") && i+1<argc) labels_path=argv[++i];
+        else if ((!strcmp(argv[i],"--tick") || !strcmp(argv[i],"--guard") || !strcmp(argv[i],"--auto")) && !state_dir && i+1<argc) {
+            guard_only=!strcmp(argv[i],"--guard"); auto_mode=!strcmp(argv[i],"--auto"); state_dir=argv[++i];
+        } else if (!strcmp(argv[i],"--apply")) apply_changes=1;
+        else if (argv[i][0]=='-') return 2;
+        else files++;
+    }
+    first=lo?stamp(lo):as_of-WEEK;
+    if (as_of<WEEK || first<as_of-WEEK || first>as_of) { fprintf(stderr,"RUNNER_WALLTIME REFUSE invalid UTC window\n"); return 2; }
+    if ((state_dir && (vars || files || explicit_time || lo)) || (apply_changes && !state_dir)) return 2;
+    preview=vars || state_dir;
+    if (preview) {
+        int ok=runner_labels_load(labels_path);
+        for (int i=0;i<4 && ok;i++) {
+            alts[i]=runner_label(routes[i].var,1); hosted_labels[i]=runner_label(routes[i].var,0);
+            ok=alts[i] && hosted_labels[i];
+        }
+        if (!ok) { fprintf(stderr,"RUNNER_WALLTIME REFUSE invalid runner label table\n"); return 2; }
+    }
+    int ok=!vars || load_routes(vars);
+    if (state_dir) {
+        long quiet_until=load_number("api-cooldown");
+        if (quiet_until<0 || !read_state()) return 2;
+        if (quiet_until>as_of) return 0;
+        if (auto_mode) guard_only=last_tick && as_of-last_tick<3900;
+        if (apply_changes && dry_ticks<2) {
+            fprintf(stderr,"RUNNER_WALLTIME REFUSE live before two separate dry ticks\n"); return 2;
+        }
+        if (guard_only && (!last_tick || quiet_until>last_tick || as_of-last_tick>=3900)) return 0;
+        if (!guard_only && last_tick && as_of-last_tick<3900) return 0;
+        if (!guard_only) ok=refresh_routes(routing);
+    }
+    if (ok && files) for (int i=1;i<argc && ok;i++) {
+        if (argv[i][0]=='-') { i++; continue; }
+        unsigned char *data=0; int64_t n=0;
+        if (sy_read_file(argv[i],&data,&n,API_CAP)<0) { ok=0; break; }
+        js_val *root=js_parse((const char *)data,n,0,0); free(data);
+        run_scope=route_scope(js_get(root,"run"));
+        ok=jobs(root); js_free(root);
+    } else if (ok) ok=live();
+    if (ok) ok=emit(out);
+    if (ok && state_dir) {
+        if (guard_only) guard_watermark=as_of;
+        else {
+            last_tick=as_of; watermark=as_of; guard_watermark=as_of;
+            if (!apply_changes && dry_ticks<2) dry_ticks++;
+        }
+        ok=save_state();
+        if (ok) {
+            printf("RUNNER_ROUTER %s %s epoch=%ld dry_ticks=%d api_requests=%d switches=%d veto=%d\n",
+                guard_only?"guard":"tick",apply_changes?"live":"dry-run",as_of,dry_ticks,api_calls,changed_count,disagree_count);
+            if (auto_mode) hourly();
+        }
+    }
+    free(api_buf); free(samples); free(queued);
+    if (!ok) { fprintf(stderr,"RUNNER_WALLTIME REFUSE incomplete input or report write failed\n"); return 2; }
+    return 0;
+}
