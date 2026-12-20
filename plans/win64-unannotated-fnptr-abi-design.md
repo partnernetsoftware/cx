@@ -269,10 +269,17 @@ Landed so far:
   `win64_native_edge`): `tests/win64-native-edge.c` on both backends against `win64edge.dll`
   (`tests/win64-native-edge.asm`, `tests/win64-native-edge-host.c`). An assembly callee overwrites its home
   slots and checks alignment, an assembly caller seeds rbx, rbp, rsi, rdi, r12-r15 and both lanes of
-  xmm6-xmm15 around CX callbacks, and a host `__try` catches an exception raised below a CX callback.
-  Expected line: `home=1 nonvol=1 seh=1`. The default backend gates on it. For Tape the compile and the
-  image gate; its run is observed until v0.5.143 (`WIN64_NATIVE_EDGE_TAPE OBSERVED stage=run`); the step logs the
-  run rc, stdout, stderr and the Windows exit status.
+  xmm6-xmm15 around CX callbacks, a host `__try` catches an exception raised below one CX callback and
+  below three nested CX frames, and RtlCaptureStackBackTrace from a host function called by two nested CX
+  frames walks back into its host caller. Expected line on both backends:
+  `home=1 nonvol=1 seh=1 seh2=1 trace=1`; the step logs the Tape run's rc, stdout, stderr and Windows exit
+  status.
+- Windows unwinds Tape frames through .pdata: every Tape body shares one UNWIND_INFO with r9 as frame
+  register (the prologue keeps the return address at r9-64, the caller's rsp at r9-40 and the caller's r9
+  at r9-8; SET_FPREG, SAVE_NONVOL r9, PUSH_MACHFRAME), and every Tape-to-host thunk (`__cxms`, kernel32 and
+  UCRT import thunks, `_write`, `__tape_ms_abi_call`) pushes r9 before setting rbp and records it, since
+  r9 is volatile in the host callee. `tools/check-win64-tape-unwind.cx` replays that unwind on Linux for
+  every call in the fixture's Tape bodies.
 
 Conversion criteria, all in the same commit:
 1. Windows Behavioural runs O-1 strictly: drop `--observe` from `tools/ci-behav-win.cx`, and

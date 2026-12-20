@@ -16,3 +16,33 @@ __declspec(dllexport) int seh_run(SehCb cb, int k) {
 }
 
 __declspec(dllexport) void seh_raise(int k) { RaiseException(0xE0C50000u | (unsigned)k, 0, 0, 0); }
+
+/* trace_here records the caller chain of the CX frames that called it, as RtlCaptureStackBackTrace walks
+ * it (the same .pdata walk a debugger or profiler uses); trace_frame reads it back. */
+static void *trace_buf[32];
+static int trace_n;
+
+__declspec(dllexport) void trace_here(void) { trace_n = RtlCaptureStackBackTrace(0, 32, trace_buf, 0); }
+__declspec(dllexport) int trace_run(SehCb cb, int k) {
+    volatile int r = cb(k); /* a real frame, not a tail call */
+    return r;
+}
+
+static HMODULE module_of(void *p) {
+    HMODULE h = 0;
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)p, &h);
+    return h;
+}
+
+/* the number of frames outside this DLL between trace_here and the return into trace_run, or -1 when the
+ * walk stops before trace_run */
+__declspec(dllexport) int trace_check(void) {
+    HMODULE me = module_of((void *)trace_here);
+    int i = 0;
+    while (i < trace_n && module_of(trace_buf[i]) == me) i++;
+    int start = i;
+    while (i < trace_n && module_of(trace_buf[i]) != me) i++;
+    if (i >= trace_n || i == start) return -1;
+    char *p = (char *)trace_buf[i];
+    return p > (char *)trace_run && p < (char *)trace_run + 256 ? i - start : -1;
+}
