@@ -131,3 +131,10 @@ Every file under `src/` is assigned to exactly one of three categories: **`切�
 | `src/cx_trig_runtime.cx` | 47 | `共享 tape/数据` | M1 | Embedded trig runtime |
 | `src/cxmod.c` | 2,895 | `切片` | 保持 | On gcc/clang C-bootstrap seed path (excluded from M2) |
 | `src/selfhost-sources.txt` | 11 | `切片` | 保持 | Self-host build manifest |
+
+## M3 Admission Criteria (v0.5.143+ Ruling)
+
+- **Measured ratio**: `(shared_gz_bytes) / (5_slice_removed_native_bytes) <= 0.65`
+- **Net APE savings**: `cx.com` net reduction `>= 8 KiB`
+- **Compile-time Ir budget**: Callgrind Ir delta `<= +1%`
+- **Candidate order**: `M3-1 = src/cx_pe64.cx`, `M3-2 = src/cx_macho.cx`
