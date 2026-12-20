@@ -5,7 +5,7 @@
 | Field | Value |
 |---|---|
 | Active | `v0.5.146` |
-| Latest released | `v0.5.144` |
+| Latest released | `v0.5.145` |
 | Logic arm (`cx.com`) | Active default (`~/.local/share/cx-lgc/<tag>/cx.com`) |
 | NN arm (`cx-nn.com`) | Paused (no active release target) |
 | Spec version | Current (`v0.5.146`; history lives in `release/` and `git log`) |
@@ -60,5 +60,5 @@ Historical releases through `v0.5.144` are archived in `release/notes-v*.md` and
 
 | Version | Scope | Exit gate |
 |---|---|---|
-| v0.5.145 | Frozen: enum and PE fixes, Tape traps and non-local jumps | Release verification and signing |
+| v0.5.145 | Released: enum and PE fixes, Tape traps and non-local jumps | Signed public assets verified |
 | v0.5.146 | Active: Windows W2a stack work and Linux arm64 host interoperation | Keep the base seal deferred to v0.5.147 |
