@@ -4,11 +4,11 @@
 
 | Field | Value |
 |---|---|
-| Active | `v0.5.145` |
-| Latest released | `v0.5.143` |
+| Active | `v0.5.146` |
+| Latest released | `v0.5.144` |
 | Logic arm (`cx.com`) | Active default (`~/.local/share/cx-lgc/<tag>/cx.com`) |
 | NN arm (`cx-nn.com`) | Paused (no active release target) |
-| Spec version | Current (`v0.5.145`; history lives in `release/` and `git log`) |
+| Spec version | Current (`v0.5.146`; history lives in `release/` and `git log`) |
 
 Single source for what cx is, where things are, what is done and what is next. Rules for agents
 are in `AGENTS.md`. Product vision and positioning: `docs/BLUEPRINT.md` (this file wins on
@@ -56,9 +56,9 @@ This index registers maintained design documents; the roadmap below tracks the r
 
 ## 3. Roadmap
 
-Historical releases through `v0.5.143` are archived in `release/notes-v*.md` and `git log`.
+Historical releases through `v0.5.144` are archived in `release/notes-v*.md` and `git log`.
 
 | Version | Scope | Exit gate |
 |---|---|---|
-| v0.5.144 | Frozen: Track L M2 on five slices, M3-1 shared PE emission and the libc move into `base/` | Release verification and signing |
-| v0.5.145 | Active: diagnose unsupported Linux arm64 host interoperation | Keep the base seal deferred to v0.5.147 |
+| v0.5.145 | Frozen: enum and PE fixes, Tape traps and non-local jumps | Release verification and signing |
+| v0.5.146 | Active: Windows W2a stack work and Linux arm64 host interoperation | Keep the base seal deferred to v0.5.147 |
