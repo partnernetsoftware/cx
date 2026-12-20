@@ -76,13 +76,14 @@
   - Unaffected: CX's own direct and pointer calls of variadic functions.
 - **Long double** has no SysV shape. Such pointers and calls stay in the Tape convention, which host code
   cannot reach; the default backend refuses long double through pointers as before.
-- **Libc and platforms.** Only glibc and x86-64 are covered. musl (`/lib/ld-musl-x86_64.so.1`) is not
-  wired.
-- **lnx/arm64 refuses dynamic loading.** No dynamic ELF is written there yet (`R_AARCH64_GLOB_DAT`, the
-  AAPCS64 boundary). References to `dlopen` or `dlsym` in function bodies or initializers (not file-scope
-  prototypes, comments or strings) fail before code generation, on both backends, with `cx: CXM-dynamic-elf-target:
-  target=lnx/arm64 symbol=<name>: dynamic loading needs a dynamic ELF, written for lnx/x86_64 only`, and
-  writes no output. Other lnx/arm64 programs are unchanged.
+- **Libc and platforms.** Only glibc is covered, on x86-64 (both backends) and AArch64 (Tape, section 6).
+  musl is not wired.
+- **lnx/arm64 default backend refuses dynamic loading** (2:cc, v0.5.146: Tape only). References to
+  `dlopen` or `dlsym` in function bodies or initializers (not file-scope prototypes, comments or strings)
+  fail before code generation with `cx: CXM-dynamic-elf-target: target=lnx/arm64 symbol=<name>: dynamic
+  loading needs a dynamic ELF, written for lnx/x86_64 and by Tape for lnx/arm64; use --via-tape`, and write
+  no output. Other lnx/arm64 programs are unchanged. `facts/backend-split.tsv` lists `sys.dlcall` on
+  lnx/arm64 as a Tape-only split.
 - **Threads.** Signal handlers and threads created by the CX runtime set their own TLS. Host library code
   must run on the main thread.
 
@@ -105,4 +106,29 @@
   - `sysv-bridge-float-not-narrowed`;
   - `sysv-entry-float-not-widened`;
   - `tape-sysv-stub-sse-one-register`;
-  - `elf-dyn-got-slot-zero`.
+  - `elf-dyn-got-slot-zero`;
+  - `a64-hfa-as-integer-record` (13 lnx/arm64 cases differ);
+  - `a64-bridge-stack-slot-shifted` (`to-host-spill` differs).
+
+## 6. lnx/arm64 (Tape only, v0.5.146)
+
+- **Image.** The same trigger and table writer as section 2 (`tape_elf_dyn_arm64` selects
+  `/lib/ld-linux-aarch64.so.1` and `R_AARCH64_GLOB_DAT`). Each loader import is an AAPCS64 shim: Tape
+  r0..r2 (x19..x21) to x0..x2, `adrp`/`ldr` of its GOT slot at the end of `.bss`, `blr`, x0 to x19.
+- **Boundary.** Pointer values are `__cxsve.<shape>.<label>`, pointer calls go through `__cxsvs.<shape>`,
+  with AAPCS64 shapes: `i`, `d`, `f`, `H<n><f|d>` a homogeneous floating aggregate of one to four members
+  (in v registers), `S<size>` any other record of up to 16 bytes (in x registers), `M<size>` a larger
+  record (the caller's copy passed by reference; a result through x8). An argument that does not fit
+  the eight x or eight v registers goes to the stack by eightbyte (an aggregate exhausts its register
+  class). Variadic arguments follow the same rules (Linux AAPCS64). Records aligned above 8 and long
+  double have no shape and stay in the Tape convention.
+  - The entry saves x19..x28 and d8..d15, spills x0..x8 and d0..d7, builds the Tape argument block and
+    returns by class. The host keeps x19..x28, so the bridge needs no Tape register saves.
+- **Tests.** `tools/check-linux-sysv-boundary.cx` runs the 18 cases of section 5 and the 25 AAPCS64 cases
+  of `tests/linux-a64-boundary-caller.c` against `tests/linux-a64-boundary-lib.c` (aggregates of three
+  and four members, a 12-byte record, a 24-byte record, arguments past the registers in both directions,
+  a data symbol, `libm.so.6` with `cbrt`, `lgamma` and its `signgam`, `dlclose`, a missing symbol)
+  against the aarch64 reference compiler: natively on an arm64 Linux host (Behavioural `linux-arm64`), else
+  under qemu-aarch64 with `QEMU_LD_PREFIX` (Linux x86_64 prepush). It also requires the variadic callback
+  refusal on Tape, the default backend refusal of both callers with no output, and the loader-mention
+  control on both backends.

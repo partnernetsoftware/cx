@@ -514,7 +514,7 @@ typedef struct {
     const char *cur_fn_pos; /* the current function's name in the source, the location of its frame checks */
     int win_pe;
     int win_x64; /* win/x86_64: function-pointer values are MS x64 entries (__cxmse.*), pointer calls MS */
-    int sysv_host; /* lnx/x86_64 loading host libraries: pointer values are SysV entries, pointer calls SysV */
+    int sysv_host; /* Linux loading host libraries: pointer values and calls SysV (1) or AAPCS64 (2) */
     int sv_args;   /* > 0 while parsing the arguments of a SysV pointer call */
     int (*abi_const)(const char *, int, int64_t *);
     int hw_stack;
@@ -3917,10 +3917,55 @@ static int fe_sv_mark(Fe *f, int sid, int base, int *eight, int depth) {
     return 1;
 }
 
-/* the shape letters of TYPE if a record (at most 8 bytes into OUT); 0 otherwise */
+/* AAPCS64 homogeneous floating-point aggregate: every member (through nested records and arrays) of
+ * the one floating type *FP, *COUNT of them in all; 0 for any other member or a bit-field, -1 for long
+ * double, which has no AAPCS64 shape here */
+static int fe_a64_hfa(Fe *f, int sid, int *fp, int *count, int depth) {
+    if (sid < 0 || depth > 8) return 0;
+    FeStruct *s = f->symbols.structs[sid];
+    for (int i = 0; i < s->nfields; i++) {
+        FeField *fl = &s->fields[i];
+        int type = fl->type, n = 1;
+        if (fl->bits) return 0;
+        while (fe_type_is_array(type)) {
+            int ext = fe_type_extent(f, type);
+            if (ext <= 0) return 0;
+            n *= ext;
+            type = fe_type_element(f, type);
+        }
+        int esid = fe_type_sid(f, type);
+        for (int k = 0; k < n; k++) {
+            if (esid >= 0) {
+                int r = fe_a64_hfa(f, esid, fp, count, depth + 1);
+                if (r <= 0) return r;
+                continue;
+            }
+            int t = fe_type_fp(type);
+            if (t == FE_FWIDE) return -1;
+            if (!t || (*fp && *fp != t)) return 0;
+            *fp = t;
+            ++*count;
+        }
+    }
+    return 1;
+}
+
+/* the shape letters of TYPE if a record (at most 8 bytes into OUT); 0 otherwise, -1 for a record with no
+ * host shape.  AAPCS64: H<count><f or d> a homogeneous floating aggregate of up to four members,
+ * S<size, 2 hex> any other record of up to 16 bytes, M<size, 3 hex> a larger one (passed by reference) */
 static int fe_sv_record(Fe *f, int type, char *out) {
     int sid = fe_type_sid(f, type);
     if (sid < 0) return 0;
+    if (f->sysv_host == 2) {
+        FeStruct *s = f->symbols.structs[sid];
+        int fp = 0, count = 0, hfa = fe_a64_hfa(f, sid, &fp, &count, 0);
+        if (hfa < 0 || s->size <= 0 || s->align > 8) return -1;
+        if (hfa && count >= 1 && count <= 4 && s->size == count * (fp == FE_F64 ? 8 : 4))
+            snprintf(out, 8, "H%d%c", count, fp == FE_F64 ? 'd' : 'f');
+        else if (s->size <= 16) snprintf(out, 8, "S%02x", s->size);
+        else snprintf(out, 8, "M%03x", s->size & 0xfff);
+        return 1;
+    }
     int size = f->symbols.structs[sid]->size, eight[2] = {-1, -1};
     if (size > 16 || size <= 0 || !fe_sv_mark(f, sid, 0, eight, 0)) snprintf(out, 8, "M%03x", size & 0xfff);
     else snprintf(out, 8, "S%02x%c%s", size, eight[0] == 1 ? 's' : 'i', size > 8 ? (eight[1] == 1 ? "s" : "i") : "");
@@ -3932,14 +3977,18 @@ static int fe_sv_record(Fe *f, int type, char *out) {
 static int fe_sv_shape(Fe *f, char *out, size_t cap, const FeCallback *sig, int nargs, uint32_t dbl, uint32_t flt) {
     if (nargs >= FE_MAX_ARGS || sig->ret_dbl == FE_FWIDE || cap < 64) return 0;
     char *o = out, *end = out + 40;
-    if (!fe_sv_record(f, sig->ret_type, o)) strcpy(o, sig->ret_dbl == FE_F64 ? "d" : sig->ret_dbl == FE_F32 ? "f" : "v");
+    int rec = fe_sv_record(f, sig->ret_type, o);
+    if (rec < 0) return 0;
+    if (!rec) strcpy(o, sig->ret_dbl == FE_F64 ? "d" : sig->ret_dbl == FE_F32 ? "f" : "v");
     o += strlen(o);
     *o++ = '.';
     for (int i = 0; i < nargs; i++) {
         if (o >= end) return 0;
         int type = i < sig->nargs ? sig->params[2 * i] : 0;
         if (type && fe_type_fp(type) == FE_FWIDE) return 0;
-        if (type && fe_sv_record(f, type, o)) { o += strlen(o); continue; }
+        int arec = type ? fe_sv_record(f, type, o) : 0;
+        if (arec < 0) return 0;
+        if (arec) { o += strlen(o); continue; }
         *o++ = (dbl >> i & 1) ? 'd' : (flt >> i & 1) ? 'f' : 'i';
     }
     *o = 0;
@@ -8900,13 +8949,15 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
     f.static_cross_unit = runtime ? runtime->static_cross_unit : 0;
     f.win_pe = is_win;
     f.win_x64 = is_win && !runtime->arm64;
-    /* lnx/x86_64 naming the dynamic loader: a dynamic ELF with SysV pointer boundaries */
-    for (const char *s = runtime && !is_win && !runtime->darwin && !runtime->arm64 ? c_src : 0;
+    /* Linux naming the dynamic loader: a dynamic ELF with SysV (x86_64) or AAPCS64 (arm64) pointer
+       boundaries */
+    for (const char *s = runtime && !is_win && !runtime->darwin ? c_src : 0;
          s && !f.sysv_host && (s = strstr(s, "dl")); s += 2) {
         int len = !strncmp(s, "dlopen", 6) ? 6 : !strncmp(s, "dlsym", 5) ? 5 : 0;
         f.sysv_host = len && (s == c_src || !(isalnum((unsigned char)s[-1]) || s[-1] == '_')) &&
                       !(isalnum((unsigned char)s[len]) || s[len] == '_');
     }
+    if (f.sysv_host && runtime->arm64) f.sysv_host = 2;
     f.runtime = runtime;
     f.abi_const = runtime ? runtime->abi_const : 0;
     f.darwin = runtime && runtime->darwin;
