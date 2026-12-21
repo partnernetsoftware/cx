@@ -2,10 +2,10 @@
 
 - **Version**: `v0.5.148`
 - **Pinned `cx-pkgs` commit**: `f86a046daf709e593a909c25a2b82d21b364be9e`
-- Release tag: Pending
-- Release assets (six targets): Pending
-- Windows Authenticode signing: Pending
-- Final SHA-256 checksums: Pending
+- Release tag: `v0.5.148` -> `471d23d54bbdbd8b411af2ad2b7ec10daf1a936e`
+- Release assets (six targets): `cx.com` (5782288 bytes), `SHA256SUMS.txt`, `cx.com.prov.tsv`
+- Windows Authenticode signing: Valid, O=PARTNERNET SOFTWARE PTY LTD; Microsoft RFC3161 2026-12-21T22:17:19.5990000Z; run 50912289406, attempt 1
+- Final SHA-256 checksums: `cx.com` `1f842bb884fca1bd99158590bc6f80bc2bf1c93ddfd86e28dc27200a049e3d17`; `SHA256SUMS.txt` `0f1eccf5d7bcc54b05f1b5da2bbfa833480b455a64dfe0313e4380ecb9764138`; `cx.com.prov.tsv` `14306ddaa584d908a17a04c0e44778f1f2f73dc117060c1fa14cd5ed5f952bbc`
 
 Release files: `cx.com`, `SHA256SUMS.txt` and `cx.com.prov.tsv`.
 
@@ -46,12 +46,20 @@ The unsigned six-target `cx.com` is 5,766,528 bytes, 71,488 bytes above the size
 
 ## Freeze evidence
 
+Two temporary ARM64 Tape limits were approved through v0.5.148, expiring in v0.5.149. Both ceilings returned to their original values before release:
+
+- `c78f0a29`: the compilation-time ratio (R4) ceiling rose from 1.535 to 1.620. ARM64 instruction selection and branch relaxation added about 0.9 seconds of compilation time while reducing the image by about 721 KB and self-compilation instructions by 11%. The freeze ceiling and target are both 1.535.
+- `cb323cd4`: the image-size ratio (R7) ceiling rose from 1.323 to 1.335 for additional executable code, including overflow checks, Windows POSIX support, formatted I/O and signal handling. The ceiling returned to 1.323 before freeze.
+
+On native Linux ARM64, the pre-freeze revision `9808ad2c` measured R4 at 1.523089213 (about 0.8% below the target) and R7 at 1.314295735. That run failed the freeze check because the configured R4 ceiling was still 1.620. These measurements do not certify the revised candidate.
+
 The backend inventory covered 157 modules on six targets. Of 942 combinations, 933 compiled with both backends and nine had registered differences. Neither `crypto.blake2s` nor `os.cg` required an exception.
 
 The following full checks also failed on the pre-update revision `879ea073`. They are not counted as passes. [cx #4](https://github.com/partnernetsoftware/cx/issues/4) tracks the five NN layout checks; [cx #5](https://github.com/partnernetsoftware/cx/issues/5) tracks the remaining five:
 
 - `check-workspace` reported 20 nonconforming registrations out of 36 in both runs on the same host. An earlier run reported 32 out of 48 before 12 temporary registrations disappeared.
 - `nn-lower-parity` could not find the expected Tape executable. `nn-behavior-0` through `nn-behavior-3` failed at the same four first cases on both revisions.
+- [Nightly 50910145656](https://github.com/partnernetsoftware/cx/actions/runs/50910145656) concluded with failure (28 of 34 jobs succeeded). The four `nn-behavior-0` through `nn-behavior-3` failures and `nn-lower-parity` matched the earlier [cx #4](https://github.com/partnernetsoftware/cx/issues/4) failures. `nn-behavior-union` could not select successful receipts from those four shards.
 - `real-corpus` and `real-corpus-compile` could not compile `moltbaby/bin/envelope.cx`. The compile-only check passed 27 of 28 cases. `moltbaby-compile` failed 16 of 56.
 - `verify-public-release` rejected the offline differential-oracle summary despite 290 matching results and eight recorded legacy refusals.
 

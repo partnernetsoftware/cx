@@ -5,7 +5,7 @@
 | Field | Value |
 |---|---|
 | Active | `v0.5.149` |
-| Latest released | `v0.5.147` |
+| Latest released | `v0.5.148` |
 | Logic arm (`cx.com`) | Active default (`~/.local/share/cx-lgc/<tag>/cx.com`) |
 | NN arm (`cx-nn.com`) | Paused (no active release target) |
 | Spec version | Current (`v0.5.149`; history lives in `release/` and `git log`) |
@@ -60,5 +60,5 @@ Historical releases through `v0.5.147` are archived in `release/notes-v*.md` and
 
 | Version | Scope | Exit gate |
 |---|---|---|
-| v0.5.148 | Frozen: Tape expression lowering and host driver cache correctness | Release verification and signing |
+| v0.5.148 | Released: Tape expression lowering and host driver cache correctness | Signed public assets verified |
 | v0.5.149 | Active: Windows time handling and Tape performance checks | Native time regressions and candidate performance gates |
