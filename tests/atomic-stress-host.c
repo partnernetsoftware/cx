@@ -232,12 +232,20 @@ static const unsigned char *map_text(int f, size_t *size, int tape) {
     void *reserved = mmap(base, span, PROT_READ, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
     if (reserved == MAP_FAILED || (base && reserved != base)) return MAP_FAILED;
 #ifndef __APPLE__
-    /* Initialized data is read-only here too: the worker owns no global state. */
+    /* Initialized data is read-only here too: the worker owns no global state.
+     * Compact ELF RW p_vaddr may have a non-zero page offset; align mprotect to
+     * the host page boundary while pread still writes at exact data. */
     if (rw.p_filesz) {
+        long pg_l = sysconf(_SC_PAGESIZE);
+        if (pg_l <= 0) return MAP_FAILED;
+        size_t pg = (size_t)pg_l;
         char *data = (char *)reserved + (rw.p_vaddr - p.p_vaddr);
-        if (mprotect(data, rw.p_filesz, PROT_READ | PROT_WRITE) ||
+        uintptr_t da = (uintptr_t)data;
+        uintptr_t page_start = da & ~(uintptr_t)(pg - 1);
+        size_t prot_len = (size_t)(da - page_start) + (size_t)rw.p_filesz;
+        if (mprotect((void *)page_start, prot_len, PROT_READ | PROT_WRITE) ||
             pread(f, data, rw.p_filesz, rw.p_offset) != (ssize_t)rw.p_filesz ||
-            mprotect(data, rw.p_filesz, PROT_READ)) return MAP_FAILED;
+            mprotect((void *)page_start, prot_len, PROT_READ)) return MAP_FAILED;
     }
 #endif
 #ifdef __APPLE__
