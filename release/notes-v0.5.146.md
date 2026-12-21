@@ -29,8 +29,8 @@ Release files: `cx.com`, `SHA256SUMS.txt` and `cx.com.prov.tsv`.
 Windows Tape `rmdir` still reports ENOSYS. The default x86_64 backend rejects stores such as `(&a[0])[2] = 7` with `CXM-group-subscript-store`; use `--via-tape`. The base library seal is deferred to v0.5.149.
 
 ## Size report
-+
-+On native Linux ARM64, sharing the alternate-stack check reduced the Tape-to-default compiler image ratio from 1.717 to 1.698 (5,738,672 / 3,379,680 bytes) in Batch 2. The final batch measured 1.69733 against a limit of 1.700.
+
+On native Linux ARM64, sharing the alternate-stack check reduced the Tape-to-default compiler image ratio from 1.717 to 1.698 (5,738,672 / 3,379,680 bytes) in Batch 2. The final batch measured 1.69733 against a limit of 1.700.
 
 Unsigned cx.com grew from 5,275,168 to 5,325,344 bytes. Linux ARM64 host calls and forward function addresses added 45,408 bytes; return addresses, stack handling and diagnostics added 6,016. Directory and ABI changes added 1,824. The final errno and power changes reduced the package by 3,072. These are batch deltas, not individual function sizes. The mini bootstrap grew from 724,112 to 732,784 bytes.
 
