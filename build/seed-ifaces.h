@@ -309,9 +309,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 e4ffd0aebe564d44 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_e4ffd0aebe564d44
-#define CXIF_cx_tape_front_e4ffd0aebe564d44
+/* CXIF v0 module cx_tape_front src-sha256 c05ff1d5829937c3 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_c05ff1d5829937c3
+#define CXIF_cx_tape_front_c05ff1d5829937c3
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi, weak; int text; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
@@ -368,6 +368,7 @@ enum { FE_MAX_DIMP = 512 };
 struct FeDarwinImport { char cname[130]; char msym[130]; int inert; int unit; int bound; };
 struct FeMerge { long t, e, lf, to; size_t del, del_end; size_t test_end; int imm1, ok, fresh; };
 struct FeMergeRef { long label; int merge, is_t; int refs, refs0; };
+struct FeJumpLine { size_t s, e; long t; int jz0; };
 struct FeScope { int locals, frame_off, typedefs, enums, tags, structs, vm; };
 struct FeInitUnion { int off, type, member, depth; };
 struct FeInit { int gid, start, high, stride, zero_extent, arena_pos, limit; struct FeInitUnion unions[128]; int nunions; };
@@ -418,15 +419,16 @@ int asm_x64_atomic(unsigned char *b, int *n, int cap, int op, int width);
     !defined(CX_SEED_SKIP_cx_tape_codec) && \
     !defined(CX_SEED_SKIP_cx_asm_x86_64) && \
     !defined(CX_SEED_SKIP_cx_lower_x64)
-/* CXIF v0 module cx_lower_x64 src-sha256 57805913eec4f1c2 -- generated, do not edit */
-#ifndef CXIF_cx_lower_x64_57805913eec4f1c2
-#define CXIF_cx_lower_x64_57805913eec4f1c2
+/* CXIF v0 module cx_lower_x64 src-sha256 ce96bfad61b12b3e -- generated, do not edit */
+#ifndef CXIF_cx_lower_x64_ce96bfad61b12b3e
+#define CXIF_cx_lower_x64_ce96bfad61b12b3e
 struct X64FpSlot { int w, has_reg, reg, has_base, breg, has_zext32; int32_t off, bdisp; };
 enum { X64_IMAGE_ELF, X64_IMAGE_CXTB, X64_IMAGE_DARWIN };
 struct X64LblKill { uint32_t off; uint32_t hash; uint8_t kill; };
 struct X64JzLive { struct X64LblKill *lbls; size_t lbl_cap, lbl_len; char *pool; size_t pool_cap, pool_len; uint8_t *l_kill; size_t l_cap; uint8_t *ft_kill; int32_t *ft_jmp; size_t jz_cap, jz_len; uint8_t *push_keep; size_t push_cap, push_len; int *br; int br_n, br_cap; };
 struct X64MsShape { int n, ret, var; uint32_t dbl, flt; };
 enum { X64_RELAX_ROUNDS = 64 };
+struct X64RelaxCur { int i, last; };
 struct X64SvItem { char kind, cls[2]; int size; };
 struct CxtbHotRec { uint32_t magic, ver; uint64_t dev, ino, size; int64_t mtime_sec, mtime_nsec; unsigned char key_digest[32]; };
 int tape_darwin_x64(struct TapeImage *e, const char *tape_path);

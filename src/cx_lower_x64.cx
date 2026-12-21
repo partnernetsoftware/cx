@@ -1197,15 +1197,42 @@ static void x64_ms_tape_arg(struct TapeImage *e, int dst, int a) {
 
 enum { X64_RELAX_ROUNDS = 64 };
 
-/* An offset of the code before relaxation in the relaxed code: less the bytes the short branches before
- * it give up (branch I at offset BR[2 * I], code order; CUM[I] = bytes given up by branches 0..I-1). */
-static int x64_relax_pos(const int *br, const int *cum, int n, int off) {
+/* the index of the first branch at or after OFF (BR in code order) */
+static int x64_relax_idx(const int *br, int n, int off) {
     int lo = 0, hi = n;
     while (lo < hi) {
         int mid = (lo + hi) / 2;
         if (br[2 * mid] < off) lo = mid + 1; else hi = mid;
     }
-    return off - cum[lo];
+    return lo;
+}
+
+/* An offset of the code before relaxation in the relaxed code: less the bytes the short branches before
+ * it give up (branch I at offset BR[2 * I], code order; CUM[I] = bytes given up by branches 0..I-1). */
+static int x64_relax_pos(const int *br, const int *cum, int n, int off) {
+    return off - cum[x64_relax_idx(br, n, off)];
+}
+
+/* x64_relax_pos for offsets that mostly come in code order (fix-ups): from the last offset's branch the
+ * cursor gallops forward (steps 1, 2, 4, ...) and searches the last step, so a near offset costs a few
+ * compares; an offset before the last one (label slots come in hash order) searches all the branches, so
+ * any order is right. */
+struct X64RelaxCur { int i, last; };
+
+static int x64_relax_next(const int *br, const int *cum, int n, struct X64RelaxCur *c, int off) {
+    if (off < c->last) c->i = x64_relax_idx(br, n, off);
+    else {
+        int lo = c->i, hi = c->i, step = 1;
+        while (hi < n && br[2 * hi] < off) { lo = hi + 1; hi += step; step *= 2; }
+        if (hi > n) hi = n;
+        while (lo < hi) {
+            int mid = (lo + hi) / 2;
+            if (br[2 * mid] < off) lo = mid + 1; else hi = mid;
+        }
+        c->i = lo;
+    }
+    c->last = off;
+    return off - cum[c->i];
 }
 
 /* Short branches (2:cc A): the jump and jumpz branches of the operations (rel32: e9 / 0f 8x) whose target
@@ -1218,9 +1245,10 @@ static int x64_relax(struct TapeImage *e, int *br, int nbr, const char **why) {
     *why = 0;
     if (!nbr) return 0;
     int *tgt = malloc((size_t)nbr * sizeof *tgt), *cum = malloc((size_t)(nbr + 1) * sizeof *cum);
+    int *tix = malloc((size_t)nbr * sizeof *tix);
     unsigned char *save = malloc((size_t)nbr), *shrt = malloc((size_t)nbr);
     int n = 0, rc = -1;
-    if (!tgt || !save || !cum || !shrt) { *why = "out of memory"; goto done; }
+    if (!tgt || !save || !cum || !shrt || !tix) { *why = "out of memory"; goto done; }
     for (int i = 0; i < nbr; i++) {
         int p = br[2 * i], fi = br[2 * i + 1];
         if (fi < 0 || fi >= e->fixes.count || p < 0 || p + 5 > e->len || (n && p < br[2 * (n - 1)] + 5)) continue;
@@ -1235,6 +1263,9 @@ static int x64_relax(struct TapeImage *e, int *br, int nbr, const char **why) {
         tgt[n] = t; save[n] = (unsigned char)(jcc ? 4 : 3); shrt[n] = 1;
         n++;
     }
+    /* the branches do not move between rounds, only their sizes: each target's place among them is found
+       once, and a branch's own index is its place */
+    for (int i = 0; i < n; i++) tix[i] = x64_relax_idx(br, n, tgt[i]);
     int rounds = 0;
     for (int changed = 1; changed; rounds++) {
         if (rounds == X64_RELAX_ROUNDS) { *why = "CXM-x64-relax: no fixed point"; goto done; }
@@ -1243,7 +1274,7 @@ static int x64_relax(struct TapeImage *e, int *br, int nbr, const char **why) {
         for (int i = 0; i < n; i++) cum[i + 1] = cum[i] + (shrt[i] ? save[i] : 0);
         for (int i = 0; i < n; i++) {
             if (!shrt[i]) continue;
-            long d = (long)x64_relax_pos(br, cum, n, tgt[i]) - (x64_relax_pos(br, cum, n, br[2 * i]) + 2);
+            long d = (long)(tgt[i] - cum[tix[i]]) - (br[2 * i] - cum[i] + 2);
             if (d < -128 || d > 127) { shrt[i] = 0; changed = 1; }
         }
     }
@@ -1257,7 +1288,7 @@ static int x64_relax(struct TapeImage *e, int *br, int nbr, const char **why) {
         unsigned char op = e->code[p] == 0xe9 ? 0xeb : (unsigned char)(0x70 | (e->code[p + 1] & 0x0f));
         memmove(e->code + w, e->code + r, (size_t)(p - r));
         w += p - r;
-        long d = (long)x64_relax_pos(br, cum, n, tgt[i]) - (w + 2);
+        long d = (long)(tgt[i] - cum[tix[i]]) - (w + 2);
         e->code[w] = op;
         e->code[w + 1] = (unsigned char)(signed char)d;
         w += 2;
@@ -1267,22 +1298,24 @@ static int x64_relax(struct TapeImage *e, int *br, int nbr, const char **why) {
     e->len = w + (e->len - r);
     /* the short branches' fix-ups are resolved; everything else moves */
     int keep = 0;
+    struct X64RelaxCur fc = {0, 0}, lc = {0, 0};
     for (int i = 0, j = 0; i < e->fixes.count; i++) {
         while (j < n && br[2 * j + 1] < i) j++;
         if (j < n && br[2 * j + 1] == i && shrt[j]) continue;
         if (keep != i) memcpy(&e->fixes.entries[keep], &e->fixes.entries[i], sizeof e->fixes.entries[i]);
-        e->fixes.entries[keep].offset = x64_relax_pos(br, cum, n, e->fixes.entries[keep].offset);
+        e->fixes.entries[keep].offset = x64_relax_next(br, cum, n, &fc, e->fixes.entries[keep].offset);
         keep++;
     }
     e->fixes.count = keep;
     for (unsigned i = 0; i < e->labels.capacity; i++)
-        if (e->labels.slots[i].name[0]) e->labels.slots[i].offset = x64_relax_pos(br, cum, n, e->labels.slots[i].offset);
+        if (e->labels.slots[i].name[0])
+            e->labels.slots[i].offset = x64_relax_next(br, cum, n, &lc, e->labels.slots[i].offset);
     for (int i = 0; i < e->framed_n; i++) e->framed[i] = x64_relax_pos(br, cum, n, e->framed[i]);
     for (int i = 0; i < e->unwind_n; i++) e->unwinds[i].off = x64_relax_pos(br, cum, n, e->unwinds[i].off);
     if (e->entry_fix >= 0) e->entry_fix = x64_relax_pos(br, cum, n, e->entry_fix);
     rc = 0;
 done:
-    free(tgt); free(save); free(cum); free(shrt);
+    free(tgt); free(save); free(cum); free(shrt); free(tix);
     return rc;
 }
 
