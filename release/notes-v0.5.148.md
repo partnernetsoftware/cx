@@ -34,11 +34,11 @@ Release files: `cx.com`, `SHA256SUMS.txt` and `cx.com.prov.tsv`.
 ## Known issues
 
 - **Windows file modification times.** If `TZ` differs from the system time zone, `sys.fs`’s `sy_fstat` (UCRT `_fstat64`, [cx-pkgs #229](https://github.com/partnernetsoftware/cx-pkgs/pull/229)) can report an incorrect `st_mtime`. Use `sy_stat` on the file path or unset `TZ` before running the program.
-- **Windows local time with the default backend.** With `TZ` unset, `localtime` and `sys.time`’s `sy_local_fmt` can use UTC instead of the system time zone. For a fixed offset, set `TZ` before starting the program, for example `TZ=XST-5` for UTC+05:00. A fixed offset does not follow daylight saving time. Tape `localtime` used the correct system zone in the earlier tests.
+- **Windows local time with the default backend.** With `TZ` unset, `localtime`, `mktime` and `sys.time`’s `sy_local_fmt` can use UTC instead of the system time zone. For a fixed offset, set `TZ` before starting the program, for example `TZ=XST-5` for UTC+05:00. A fixed offset does not follow daylight saving time. Tape `localtime` used the correct system zone in the earlier tests.
 
 Measured in earlier releases through v0.5.147. The relevant source files are unchanged in the v0.5.148 candidate; it was not retested on native Windows. Both fixes are planned for v0.5.149.
 
-Separately, Windows `--via-tape` can import `_mktime64` from `kernel32.dll` and fail at startup with `0xC0000139`. The `mktime` mapping and the relevant UCRT time imports match v0.5.147; this was not retested on native Windows in v0.5.148. Use the default backend with an explicit `TZ` for programs that call `mktime`.
+On Windows, programs built with Tape that call `mktime` failed at startup in v0.5.147 (`0xC0000139`; the executable imported `mktime` from `kernel32.dll`). The relevant mapping and UCRT import list are unchanged in v0.5.148, which was not retested on native Windows. Workaround: use the default backend with an explicit `TZ`.
 
 ## Size report
 
