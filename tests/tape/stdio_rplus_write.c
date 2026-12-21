@@ -1,9 +1,10 @@
 /* A write on an "r+" stream that has read ahead lands where the program stopped reading, whichever function
  * writes. The whole file is compared after fclose, with no ftell or fflush before, which could hide a
  * misplaced write.
- * SEEK 1 calls fseek(f, 0, SEEK_CUR) first, as C asks for; SEEK 0 writes at once, an extension.
- * NO_PUTC leaves putc out, for a compiler that refuses it by name.
- * Usage: stdio_rplus_write SCRATCH_FILE [standard|extension]   only SEEK 1, or only SEEK 0 */
+ * SEEK 1 calls fseek(f, 0, SEEK_CUR) first, as C asks for. SEEK 0 writes at once, which C leaves undefined;
+ * cx's policy for Tape is that every writing function then writes where the program stopped reading.
+ * Usage: stdio_rplus_write SCRATCH_FILE [standard|extension|report]
+ * standard: only SEEK 1; extension: only SEEK 0; report: as extension, but status 0 whatever the results are */
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
@@ -27,11 +28,7 @@ static int put(FILE *f, int how) {
     if (how == 2) return vput(f, "%s-%d\n", "write", 7) == 8;
     if (how == 3) return fwrite(text, 1, 8, f) == 8;
     for (int i = 0; i < 8; i++)
-#ifdef NO_PUTC
-        if (fputc(text[i], f) != text[i]) return 0;
-#else
         if ((how == 4 ? fputc(text[i], f) : putc(text[i], f)) != text[i]) return 0;
-#endif
     return 1;
 }
 
@@ -76,18 +73,15 @@ int main(int argc, char **argv) {
     static const char *names[] = { "fputs", "fprintf", "vfprintf", "fwrite", "fputc", "putc" };
     /* read ahead; the block used up; nothing read; the end of the file */
     static const int lines[] = { 1, 1024, 0, LINES };
-#ifdef NO_PUTC
-    int functions = 5;
-#else
-    int functions = 6;
-#endif
     int bad = 0, ran = 1, rc;
     if (argc < 2) return 2;
+    int report = argc > 2 && !strcmp(argv[2], "report");
+    int first = argc > 2 && !strcmp(argv[2], "standard"), last = argc > 2 && !first ? 0 : 1;
     for (int i = 0; i < LINES; i++) snprintf(before + i * 8, 9, "%07d\n", i);
     rc = check_tell(argv[1]);
     if (rc) { bad = 1; printf("STDIO_RPLUS FAIL ftell step=%d\n", rc); }
-    for (int how = 0; how < functions; how++)
-        for (int seek = argc > 2 && !strcmp(argv[2], "standard"); seek < (argc > 2 && !strcmp(argv[2], "extension") ? 1 : 2); seek++)
+    for (int how = 0; how < 6; how++)
+        for (int seek = first; seek <= last; seek++)
             for (int k = 0; k < 4; k++)
                 for (int back = 0; back <= (lines[k] > 0); back++) {
                     rc = check(argv[1], how, seek, lines[k], back);
@@ -98,5 +92,5 @@ int main(int argc, char **argv) {
                 }
     remove(argv[1]);
     printf("STDIO_RPLUS %s cases=%d bad=%d\n", bad ? "FAIL" : "PASS", ran, bad);
-    return bad != 0;
+    return bad && !report;
 }

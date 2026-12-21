@@ -57,15 +57,12 @@ static int vput(FILE *f, const char *format, ...) {
     return n;
 }
 
-/* NO_PUTC: for a compiler that refuses putc by name. */
 static int put_ok(FILE *f, int by) {
     if (by == 0) return fputs("ok\n", f) >= 0;
     if (by == 1) return fprintf(f, "%s\n", "ok") == 3;
     if (by == 2) return vput(f, "%s\n", "ok") == 3;
     if (by == 3) return fwrite("ok\n", 1, 3, f) == 3;
-#ifndef NO_PUTC
     if (by == 5) return putc('o', f) == 'o' && putc('k', f) == 'k' && putc('\n', f) == '\n';
-#endif
     return fputc('o', f) == 'o' && fputc('k', f) == 'k' && fputc('\n', f) == '\n';
 }
 
@@ -154,15 +151,10 @@ static int check_file(const char *path) {
 }
 
 int main(int argc, char **argv) {
-#ifdef NO_PUTC
-    int writers = 5;
-#else
-    int writers = 6;
-#endif
     char path[512];
     int ran = 5, rc = check_pipe();
     for (int how = 0; !rc && how < 5; how++)
-        for (int by = 0; !rc && by < writers; by++, ran++)
+        for (int by = 0; !rc && by < 6; by++, ran++)
             if ((rc = check_socket(how, by))) rc += how * 100 + by * 1000;
     snprintf(path, sizeof path, "%s.fifo", argv[0]);
     if (!rc) rc = check_open_peer();
