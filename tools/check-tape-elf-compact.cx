@@ -1,0 +1,403 @@
+/* tools/check-tape-elf-compact.cx -- Verify Tape ELF64 compact RW layout on lnx/x86_64 and lnx/arm64:
+ * - No page-padding file hole (rw_off - rx_fsz < 16)
+ * - Strict p_offset % p_align == p_vaddr % p_align and rw_page >= rx_end_page
+ * - Reject any RWX PT_LOAD
+ * - 4 KiB and 64 KiB RX-end boundary coverage (below and above)
+ * - Same-file-byte COW check under actual host page size (sysconf(_SC_PAGESIZE)) + no-COW negative control
+ * - Dynamic ELF (dlopen) path + 4 ELF negative controls
+ * - Separate static_checks and native_runs counts
+ * Usage: cx -run tools/check-tape-elf-compact.cx -- <cx_bin>
+ */
+#pragma cx use gate_tmp
+#pragma cx use sys.proc
+
+static const char *STATIC_HEAD =
+  "#include <stdint.h>\n"
+  "static unsigned char g_rw[4096] = { 0x11, 0x22, 0x33, 0x44 };\n"
+  "static unsigned char g_bss[4096];\n"
+  "static unsigned long parse_hex(const char *s) {\n"
+  "  unsigned long v = 0;\n"
+  "  while (*s) {\n"
+  "    char c = *s++;\n"
+  "    v <<= 4;\n"
+  "    if (c >= '0' && c <= '9') v |= (unsigned long)(c - '0');\n"
+  "    else if (c >= 'a' && c <= 'f') v |= (unsigned long)(c - 'a' + 10);\n"
+  "    else if (c >= 'A' && c <= 'F') v |= (unsigned long)(c - 'A' + 10);\n"
+  "  }\n"
+  "  return v;\n"
+  "}\n";
+
+static const char *STATIC_MAIN =
+  "int main(int argc, char **argv) {\n"
+  "  for (int i = 0; i < 4096; i++) if (g_bss[i] != 0) return 10;\n"
+  "  if (g_rw[0] != 0x11 || g_rw[3] != 0x44) return 11;\n"
+  "  g_rw[4095] = 0x55;\n"
+  "  g_bss[0] = 0x77; g_bss[4095] = 0x88;\n"
+  "  if (g_rw[4095] != 0x55 || g_bss[0] != 0x77 || g_bss[4095] != 0x88) return 12;\n"
+  "  if (argc >= 4) {\n"
+  "    uintptr_t rx_alias = (uintptr_t)parse_hex(argv[1]);\n"
+  "    uintptr_t rw_alias = (uintptr_t)parse_hex(argv[2]);\n"
+  "    uint64_t pg = (uint64_t)parse_hex(argv[3]);\n"
+  "    if (pg == 0 || (pg & (pg - 1ULL)) != 0) return 13;\n"
+  "    if ((rx_alias & (uintptr_t)(pg - 1)) != (rw_alias & (uintptr_t)(pg - 1))) return 14;\n"
+  "    const volatile unsigned char *rxp = (const volatile unsigned char *)rx_alias;\n"
+  "    volatile unsigned char *rwp = (volatile unsigned char *)rw_alias;\n"
+  "    unsigned char before_rx = *rxp;\n"
+  "    unsigned char before_rw = *rwp;\n"
+  "    if (before_rx != before_rw) return 15;\n"
+  "    unsigned char after_val = (unsigned char)(before_rw ^ 0x5a);\n"
+  "    *rwp = after_val;\n"
+  "    if (*rwp != after_val) return 16;\n"
+  "    if (*rxp != before_rx) return 17;\n"
+  "  }\n"
+  "  return (pad_fn(1) & 0) + 0;\n"
+  "}\n";
+
+static const char *DYN_PROBE =
+  "#include <stdio.h>\n"
+  "void *dlopen(const char *path, int flags);\n"
+  "int dlclose(void *h);\n"
+  "static int g_init = 99;\n"
+  "static int g_bss;\n"
+  "int main(void) {\n"
+  "  if (g_bss != 0 || g_init != 99) return 1;\n"
+  "  void *h = dlopen(NULL, 1);\n"
+  "  if (!h) return 2;\n"
+  "  dlclose(h);\n"
+  "  g_bss = g_init;\n"
+  "  return g_bss == 99 ? 0 : 3;\n"
+  "}\n";
+
+typedef struct {
+  uint64_t rx_va;
+  uint64_t rx_fsz;
+  uint64_t rw_off;
+  uint64_t rw_va;
+  uint64_t gap;
+} ElfInfo;
+
+static uint16_t rd16(const unsigned char *p) {
+  return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+static uint32_t rd32(const unsigned char *p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint64_t rd64(const unsigned char *p) {
+  return (uint64_t)rd32(p) | ((uint64_t)rd32(p + 4) << 32);
+}
+static void wr32(unsigned char *p, uint32_t v) {
+  p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8);
+  p[2] = (unsigned char)(v >> 16); p[3] = (unsigned char)(v >> 24);
+}
+static void wr64(unsigned char *p, uint64_t v) {
+  wr32(p, (uint32_t)v); wr32(p + 4, (uint32_t)(v >> 32));
+}
+
+static int run_av(const char *const *av) {
+  sy_spawn_t opts;
+  sy_exit_t st;
+  sy_spawn_init(&opts);
+  opts.argv = av;
+  opts.deadline_ms = 30000;
+  if (sy_proc_run(&opts, &st) != 0) return -1;
+  return sy_exit_code(&st);
+}
+
+static int write_padded_probe(const char *path, int n_stmts) {
+  FILE *f = fopen(path, "wb");
+  if (!f) return 1;
+  fwrite(STATIC_HEAD, 1, strlen(STATIC_HEAD), f);
+  fprintf(f, "static int pad_fn(int x) {\n");
+  for (int i = 0; i < n_stmts; i++) {
+    fprintf(f, "  x = (x * 3 + %d) ^ (x >> 1);\n", (i & 31) + 1);
+  }
+  fprintf(f, "  return x;\n}\n");
+  fwrite(STATIC_MAIN, 1, strlen(STATIC_MAIN), f);
+  fclose(f);
+  return 0;
+}
+
+static int check_elf_buf(const unsigned char *buf, size_t sz, uint16_t want_machine,
+                         uint64_t want_align, int expect_dyn, int quiet, ElfInfo *info) {
+  if (sz < 64 || memcmp(buf, "\177ELF\002\001\001", 7) != 0 || rd16(buf + 18) != want_machine) {
+    if (!quiet) fprintf(stderr, "TAPE_ELF_COMPACT FAIL bad_hdr\n");
+    return 1;
+  }
+  uint64_t phoff = rd64(buf + 32);
+  uint16_t phent = rd16(buf + 54);
+  uint16_t phnum = rd16(buf + 56);
+  if (phent != 56 || phoff + (uint64_t)phnum * 56ULL > (uint64_t)sz) {
+    if (!quiet) fprintf(stderr, "TAPE_ELF_COMPACT FAIL bad_phdr\n");
+    return 1;
+  }
+
+  int has_rx = 0, has_rw = 0, has_dyn = 0, has_interp = 0;
+  uint64_t rx_va = 0, rx_fsz = 0, rx_msz = 0;
+  uint64_t rw_off = 0, rw_va = 0, rw_align = 0;
+  for (uint16_t i = 0; i < phnum; i++) {
+    const unsigned char *ph = buf + phoff + (uint64_t)i * 56ULL;
+    uint32_t p_type = rd32(ph);
+    uint32_t p_flags = rd32(ph + 4);
+    if (p_type == 2) has_dyn = 1;
+    if (p_type == 3) has_interp = 1;
+    if (p_type != 1) continue;
+    if ((p_flags & 3u) == 3u) {
+      if (!quiet) fprintf(stderr, "TAPE_ELF_COMPACT FAIL rwx_load flags=%u\n", p_flags);
+      return 1;
+    }
+    if (p_flags == 5) {
+      has_rx = 1;
+      rx_va = rd64(ph + 16);
+      rx_fsz = rd64(ph + 32);
+      rx_msz = rd64(ph + 40);
+    } else if (p_flags == 6) {
+      has_rw = 1;
+      rw_off = rd64(ph + 8);
+      rw_va = rd64(ph + 16);
+      rw_align = rd64(ph + 48);
+    }
+  }
+  if (!has_rx || !has_rw) {
+    if (!quiet) fprintf(stderr, "TAPE_ELF_COMPACT FAIL missing_load\n");
+    return 1;
+  }
+  if (expect_dyn && (!has_dyn || !has_interp)) {
+    if (!quiet) fprintf(stderr, "TAPE_ELF_COMPACT FAIL missing_dyn\n");
+    return 1;
+  }
+  if (rw_align != want_align) {
+    if (!quiet) fprintf(stderr, "TAPE_ELF_COMPACT FAIL align\n");
+    return 1;
+  }
+  if ((rw_off % rw_align) != (rw_va % rw_align)) {
+    if (!quiet) fprintf(stderr, "TAPE_ELF_COMPACT FAIL mod_align\n");
+    return 1;
+  }
+  uint64_t rx_end_page = (rx_va + rx_msz + rw_align - 1ULL) & ~(rw_align - 1ULL);
+  uint64_t rw_page = rw_va & ~(rw_align - 1ULL);
+  if (rw_page < rx_end_page) {
+    if (!quiet) fprintf(stderr, "TAPE_ELF_COMPACT FAIL va_overlap\n");
+    return 1;
+  }
+  if (rw_off < rx_fsz || (rw_off - rx_fsz) >= 16ULL) {
+    if (!quiet) fprintf(stderr, "TAPE_ELF_COMPACT FAIL file_hole rw_off=%llu rx_fsz=%llu\n",
+                        (unsigned long long)rw_off, (unsigned long long)rx_fsz);
+    return 1;
+  }
+  if (info) {
+    info->rx_va = rx_va;
+    info->rx_fsz = rx_fsz;
+    info->rw_off = rw_off;
+    info->rw_va = rw_va;
+    info->gap = rw_off - rx_fsz;
+  }
+  return 0;
+}
+
+static unsigned char *read_all(const char *path, size_t *out_sz) {
+  FILE *f = fopen(path, "rb");
+  if (!f) return NULL;
+  fseek(f, 0, SEEK_END);
+  long sz = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  if (sz <= 0) { fclose(f); return NULL; }
+  unsigned char *buf = (unsigned char *)malloc((size_t)sz);
+  if (!buf) { fclose(f); return NULL; }
+  if ((long)fread(buf, 1, (size_t)sz, f) != sz) { free(buf); fclose(f); return NULL; }
+  fclose(f);
+  *out_sz = (size_t)sz;
+  return buf;
+}
+
+static int run_elf_neg_controls(const unsigned char *orig, size_t sz) {
+  unsigned char *mut = (unsigned char *)malloc(sz);
+  if (!mut) return 1;
+  uint64_t phoff = rd64(orig + 32);
+  uint16_t phnum = rd16(orig + 56);
+  uint16_t rw_i = phnum;
+  for (uint16_t i = 0; i < phnum; i++) {
+    const unsigned char *ph = orig + phoff + (uint64_t)i * 56ULL;
+    if (rd32(ph) == 1 && rd32(ph + 4) == 6) { rw_i = i; break; }
+  }
+  if (rw_i >= phnum) { free(mut); return 1; }
+  size_t rw_ph = (size_t)(phoff + (uint64_t)rw_i * 56ULL);
+
+  memcpy(mut, orig, sz);
+  wr32(mut + rw_ph + 4, 7);
+  if (check_elf_buf(mut, sz, 62, 0x1000ULL, 0, 1, NULL) == 0) { free(mut); return 1; }
+
+  memcpy(mut, orig, sz);
+  wr64(mut + rw_ph + 8, rd64(orig + rw_ph + 8) + 4096ULL);
+  if (check_elf_buf(mut, sz, 62, 0x1000ULL, 0, 1, NULL) == 0) { free(mut); return 1; }
+
+  memcpy(mut, orig, sz);
+  wr64(mut + rw_ph + 16, rd64(orig + rw_ph + 16) + 16ULL);
+  if (check_elf_buf(mut, sz, 62, 0x1000ULL, 0, 1, NULL) == 0) { free(mut); return 1; }
+
+  memcpy(mut, orig, sz);
+  wr64(mut + rw_ph + 16, rd64(orig + rw_ph + 16) - 4096ULL);
+  if (check_elf_buf(mut, sz, 62, 0x1000ULL, 0, 1, NULL) == 0) { free(mut); return 1; }
+
+  free(mut);
+  return 0;
+}
+
+static int compile_and_check(const char *cx_bin, const char *target, uint16_t mach, uint64_t align,
+                             const char *src_p, const char *out_p, int expect_dyn,
+                             ElfInfo *info, unsigned char **keep_buf, size_t *keep_sz) {
+  const char *av[8] = { cx_bin, "-b", target, "--via-tape", src_p, "-o", out_p, NULL };
+  if (run_av(av) != 0) {
+    fprintf(stderr, "TAPE_ELF_COMPACT FAIL compile target=%s dyn=%d\n", target, expect_dyn);
+    return 1;
+  }
+  size_t sz = 0;
+  unsigned char *buf = read_all(out_p, &sz);
+  if (!buf) { fprintf(stderr, "TAPE_ELF_COMPACT FAIL read %s\n", out_p); return 1; }
+  int rc = check_elf_buf(buf, sz, mach, align, expect_dyn, 0, info);
+  if (!rc && keep_buf && keep_sz) {
+    *keep_buf = buf;
+    *keep_sz = sz;
+  } else {
+    free(buf);
+  }
+  return rc;
+}
+
+static uint64_t host_page_size(void) {
+  FILE *f = fopen("/proc/self/auxv", "rb");
+  if (!f) return 0;
+  uint64_t kv[2];
+  uint64_t pg = 0;
+  while (fread(kv, sizeof kv, 1, f) == 1) {
+    if (kv[0] == 6ULL) { pg = kv[1]; break; }
+    if (kv[0] == 0ULL) break;
+  }
+  fclose(f);
+  return pg;
+}
+
+static int run_native_cow(const char *bin_p, const ElfInfo *info, int *cow_done, int *cow_neg_ok) {
+  uint64_t pg = host_page_size();
+  if (pg == 0 || (pg & (pg - 1ULL)) != 0) return 1;
+  int same_host_page = (info->rx_fsz > 0 && (info->rw_off / pg) == ((info->rx_fsz - 1ULL) / pg));
+  if (!same_host_page) {
+    const char *rav[2] = { bin_p, NULL };
+    return run_av(rav) == 0 ? 0 : 1;
+  }
+  char rx_hex[32], rw_hex[32], pg_hex[32];
+  snprintf(rx_hex, sizeof rx_hex, "%llx", (unsigned long long)(info->rx_va + info->rw_off));
+  snprintf(rw_hex, sizeof rw_hex, "%llx", (unsigned long long)info->rw_va);
+  snprintf(pg_hex, sizeof pg_hex, "%llx", (unsigned long long)pg);
+  const char *av_ok[5] = { bin_p, rx_hex, rw_hex, pg_hex, NULL };
+  if (run_av(av_ok) != 0) {
+    fprintf(stderr, "TAPE_ELF_COMPACT FAIL cow_same_byte bin=%s\n", bin_p);
+    return 1;
+  }
+  *cow_done = 1;
+  /* Negative control: pass rw_va as both rx_alias and rw_alias (no COW) -> must fail specifically with rc=17. */
+  const char *av_neg[5] = { bin_p, rw_hex, rw_hex, pg_hex, NULL };
+  int neg_rc = run_av(av_neg);
+  if (neg_rc != 17) {
+    fprintf(stderr, "TAPE_ELF_COMPACT FAIL cow_neg_control rc=%d want=17\n", neg_rc);
+    return 1;
+  }
+  *cow_neg_ok = 1;
+  return 0;
+}
+
+int main(int argc, char **argv) {
+  if (argc < 2) {
+    fprintf(stderr, "usage: check-tape-elf-compact.cx <cx_bin>\n");
+    return 2;
+  }
+  const char *cx_bin = argv[1];
+  char dir[512];
+  if (gate_tmp(dir, sizeof dir, "cx-tape-elf-compact") != 0) {
+    fprintf(stderr, "TAPE_ELF_COMPACT REFUSE gate_tmp\n");
+    return 2;
+  }
+  char p_small[640], p_4k[640], p_64k[640], p_dyn[640];
+  char b_x64_s[640], b_x64_4k[640], b_x64_d[640];
+  char b_a64_s[640], b_a64_64k[640], b_a64_d[640];
+  snprintf(p_small, sizeof p_small, "%s/small.c", dir);
+  snprintf(p_4k, sizeof p_4k, "%s/over4k.c", dir);
+  snprintf(p_64k, sizeof p_64k, "%s/over64k.c", dir);
+  snprintf(p_dyn, sizeof p_dyn, "%s/dyn.c", dir);
+  snprintf(b_x64_s, sizeof b_x64_s, "%s/x64_s", dir);
+  snprintf(b_x64_4k, sizeof b_x64_4k, "%s/x64_4k", dir);
+  snprintf(b_x64_d, sizeof b_x64_d, "%s/x64_d", dir);
+  snprintf(b_a64_s, sizeof b_a64_s, "%s/a64_s", dir);
+  snprintf(b_a64_64k, sizeof b_a64_64k, "%s/a64_64k", dir);
+  snprintf(b_a64_d, sizeof b_a64_d, "%s/a64_d", dir);
+
+  if (write_padded_probe(p_small, 1) || write_padded_probe(p_4k, 120) || write_padded_probe(p_64k, 1600)) {
+    return 2;
+  }
+  FILE *f = fopen(p_dyn, "wb");
+  if (!f) return 2;
+  fwrite(DYN_PROBE, 1, strlen(DYN_PROBE), f);
+  fclose(f);
+
+  ElfInfo ix_s, ix_4k, ix_d, ia_s, ia_64k, ia_d;
+  unsigned char *x64_buf = NULL;
+  size_t x64_sz = 0;
+  int static_ok = 0, native_ok = 0, cow_done = 0, cow_neg_ok = 0;
+  int rc = 0;
+
+  if (!compile_and_check(cx_bin, "lnx/x86_64", 62, 0x1000ULL, p_small, b_x64_s, 0, &ix_s, &x64_buf, &x64_sz)) static_ok++; else rc = 1;
+  if (!compile_and_check(cx_bin, "lnx/x86_64", 62, 0x1000ULL, p_4k, b_x64_4k, 0, &ix_4k, NULL, NULL)) static_ok++; else rc = 1;
+  if (!compile_and_check(cx_bin, "lnx/x86_64", 62, 0x1000ULL, p_dyn, b_x64_d, 1, &ix_d, NULL, NULL)) static_ok++; else rc = 1;
+  if (!compile_and_check(cx_bin, "lnx/arm64", 183, 0x10000ULL, p_small, b_a64_s, 0, &ia_s, NULL, NULL)) static_ok++; else rc = 1;
+  if (!compile_and_check(cx_bin, "lnx/arm64", 183, 0x10000ULL, p_64k, b_a64_64k, 0, &ia_64k, NULL, NULL)) static_ok++; else rc = 1;
+  if (!compile_and_check(cx_bin, "lnx/arm64", 183, 0x10000ULL, p_dyn, b_a64_d, 1, &ia_d, NULL, NULL)) static_ok++; else rc = 1;
+
+  if (!rc && !(ix_s.rx_fsz < 4096ULL && ix_4k.rx_fsz > 4096ULL)) {
+    fprintf(stderr, "TAPE_ELF_COMPACT FAIL x64_4k_boundary small=%llu over4k=%llu\n",
+            (unsigned long long)ix_s.rx_fsz, (unsigned long long)ix_4k.rx_fsz);
+    rc = 1;
+  }
+  if (!rc && !(ia_s.rx_fsz < 65536ULL && ia_64k.rx_fsz > 65536ULL)) {
+    fprintf(stderr, "TAPE_ELF_COMPACT FAIL a64_64k_boundary small=%llu over64k=%llu\n",
+            (unsigned long long)ia_s.rx_fsz, (unsigned long long)ia_64k.rx_fsz);
+    rc = 1;
+  }
+
+  const char *host_arch = "other";
+#if defined(__x86_64__)
+  host_arch = "x86_64";
+  if (!rc) {
+    if (!run_native_cow(b_x64_s, &ix_s, &cow_done, &cow_neg_ok)) native_ok++; else rc = 1;
+    if (!run_native_cow(b_x64_4k, &ix_4k, &cow_done, &cow_neg_ok)) native_ok++; else rc = 1;
+    const char *rav[2] = { b_x64_d, NULL };
+    if (run_av(rav) == 0) native_ok++; else rc = 1;
+  }
+#elif defined(__aarch64__)
+  host_arch = "arm64";
+  if (!rc) {
+    if (!run_native_cow(b_a64_s, &ia_s, &cow_done, &cow_neg_ok)) native_ok++; else rc = 1;
+    if (!run_native_cow(b_a64_64k, &ia_64k, &cow_done, &cow_neg_ok)) native_ok++; else rc = 1;
+    const char *rav[2] = { b_a64_d, NULL };
+    if (run_av(rav) == 0) native_ok++; else rc = 1;
+  }
+#endif
+
+  if (!rc && (!cow_done || !cow_neg_ok)) {
+    fprintf(stderr, "TAPE_ELF_COMPACT FAIL cow_not_exercised done=%d neg=%d\n", cow_done, cow_neg_ok);
+    rc = 1;
+  }
+  if (!rc && (!x64_buf || run_elf_neg_controls(x64_buf, x64_sz) != 0)) {
+    fprintf(stderr, "TAPE_ELF_COMPACT FAIL elf_neg_controls\n");
+    rc = 1;
+  }
+
+  free(x64_buf);
+  remove(b_x64_s); remove(b_x64_4k); remove(b_x64_d);
+  remove(b_a64_s); remove(b_a64_64k); remove(b_a64_d);
+  remove(p_small); remove(p_4k); remove(p_64k); remove(p_dyn);
+  rmdir(dir);
+
+  if (rc != 0) return 1;
+  printf("TAPE_ELF_COMPACT PASS host=%s static_checks=%d/6 native_runs=%d/3 cow_same_byte=%d/1 cow_neg=%d/1 elf_neg=4/4\n",
+         host_arch, static_ok, native_ok, cow_done, cow_neg_ok);
+  return 0;
+}

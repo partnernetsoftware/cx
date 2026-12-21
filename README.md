@@ -25,6 +25,8 @@ curl -fsSL https://github.com/partnernetsoftware/cx/releases/latest/download/cx.
 sh cx.com --install          # verifies SHA256, installs to ~/.local/share/cx-lgc/v<VER>/, links ~/.local/bin/cx
 ```
 
+> Agents: start at https://github.com/partnernetsoftware/cx-pkgs/blob/main/docs/AGENT-GUIDE.md
+
 Without a command word, `cx` takes the usual C compiler options; the one difference is that the
 default action is compile-and-run:
 
@@ -42,8 +44,13 @@ cx -E file.c                 # preprocess only
 Meaning-changing options (`-D -U -I -E -o`, and `-x c`) behave as in gcc; options cx does not implement are
 refused with exit code 2, never ignored. `-O0 -O1 -O2 -O3 -Os -Og`, `-g`, warning options `-W...`,
 `-std=c99`, `-pedantic` and `-pipe` are accepted and have no effect; `-Ofast`, `-Wl,...` and others are refused.
-Subcommands are also available: `cx run`, `cx build`, `cx check`, `cx test`, `cx fmt`, `cx pkg`.
+Subcommands are also available: `cx run`, `cx build`, `cx check`, `cx test`, `cx fmt`, `cx pkg`, `cx cache clean`.
 `cx --help` lists everything.
+
+The run cache (`~/.cache/cx/runcache`, `%LOCALAPPDATA%\cx\runcache`, or `CX_RUN_CACHE_DIR`) is trimmed at most once
+a day, after a compile: programs unused for 30 days go, then the least recently used ones until the rest fits
+`CX_RUN_CACHE_MAX_MB` (default 1024). Running programs and those used in the last 20 minutes stay.
+`cx cache clean` empties it at once, except for running programs.
 
 Windows: every executable cx writes, and `cx.com` itself, declares the UTF-8 active code page in
 its manifest, so `argv` and the narrow C library functions use UTF-8. That needs Windows 10 1903

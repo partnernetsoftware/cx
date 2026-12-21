@@ -378,7 +378,8 @@ static int x64_darwin_call(struct TapeImage *e, const char *name, int write_fd, 
     return 0;
 }
 
-enum { X64_IMAGE_ELF, X64_IMAGE_CXTB, X64_IMAGE_DARWIN };
+/* 3 is PE64 and 4 its CXTB; HOSTED is a CXTB whose host calls go through __cx_host */
+enum { X64_IMAGE_ELF, X64_IMAGE_CXTB, X64_IMAGE_DARWIN, X64_IMAGE_HOSTED = 5 };
 
 static int x64_symbol_addr(struct TapeImage *e, int format, int reg, const char *sym) {
     if (format != X64_IMAGE_ELF) {
@@ -1798,10 +1799,67 @@ static int x64_sv_stubs(struct TapeImage *e) {
     return 0;
 }
 
+/* the host calls of a hosted image: cx_host(op, a..f) in the SysV ABI, its address in __cx_host.  The low
+ * word of op is the x86_64 Linux number and the high word the arm64 one, as for __tape_linux_call. */
+static int x64_hosted_call(struct TapeImage *e) {
+    if (x64_symbol_addr(e, X64_IMAGE_CXTB, 11, "__cx_host")) return -1;
+    e1(e, 0x41); e1(e, 0xff); e1(e, 0x13); /* call [r11] */
+    return 0;
+}
+
+static int x64_hosted_stubs(struct TapeImage *e, int is_stdio, int refs) {
+    static const unsigned char save[] = {
+        0x51, 0x52, 0x56, 0x57, 0x41, 0x50, 0x41, 0x51, /* push rcx, rdx, rsi, rdi, r8, r9 */
+        0x41, 0x52, 0x41, 0x53, 0x55,                   /* push r10, r11, rbp */
+        0x48, 0x89, 0xe5, 0x48, 0x83, 0xe4, 0xf0,       /* mov rbp, rsp; and rsp, -16 */
+        0x48, 0x89, 0xd6, 0x48, 0x89, 0xc2              /* mov rsi, rdx (fd); mov rdx, rax (buffer); rcx = count */
+    };
+    static const unsigned char restore[] = {
+        0x48, 0x89, 0xec, 0x5d, 0x41, 0x5b, 0x41, 0x5a, /* mov rsp, rbp; pop rbp, r11, r10 */
+        0x41, 0x59, 0x41, 0x58, 0x5f, 0x5e, 0x5a, 0x59, 0xc3 /* pop r9, r8, rdi, rsi, rdx, rcx; ret */
+    };
+    static const unsigned char enter[] = {
+        0x41, 0x51, 0x52, 0x55,                         /* push r9, rdx, rbp */
+        0x48, 0x89, 0xe5, 0x48, 0x83, 0xe4, 0xf0,       /* mov rbp, rsp; and rsp, -16 */
+        0x48, 0x83, 0xec, 0x10, 0x48, 0x89, 0x3c, 0x24, /* sub rsp, 16; mov [rsp], rdi (r5) */
+        0x49, 0x89, 0xf1, 0x4c, 0x89, 0xc7,             /* mov r9, rsi (r4); mov rdi, r8 (op) */
+        0x49, 0x89, 0xd8, 0x48, 0x89, 0xc6,             /* mov r8, rbx (r3); mov rsi, rax (r0) */
+        0x48, 0x87, 0xca                                /* xchg rcx, rdx (r1, r2) */
+    };
+    static const unsigned char leave[] = {0x48, 0x89, 0xec, 0x5d, 0x5a, 0x41, 0x59, 0xc3}; /* undo; ret */
+    if ((refs & 4) || e->has_linux_syscall) {
+        fputs("REFUSE x64-lower: CXM-hosted-syscall: a hosted image cannot make a system call of its own\n", stderr);
+        return -1;
+    }
+    if (!x64_code_room(e, 256)) return -1;
+    if (is_stdio) {
+        if (tape_lower_label_add(&e->labels, "__tape_exit", e->len)) return -1;
+        e4(e, 0xf0e48348u);    /* and rsp, -16 */
+        x64_mov_rr(e, 6, 0);   /* mov rsi, rax */
+        e1(e, 0x48); e1(e, 0xbf); e8(e, (uint64_t)94 << 32 | 231u); /* mov rdi, exit_group */
+        if (x64_hosted_call(e)) return -1;
+        e1(e, 0x0f); e1(e, 0x0b); /* ud2: the host call does not return */
+        if (tape_lower_label_add(&e->labels, "__tape_write_fd", e->len)) return -1;
+        for (size_t i = 0; i < sizeof save; i++) e1(e, save[i]);
+        e1(e, 0x48); e1(e, 0xbf); e8(e, (uint64_t)64 << 32 | 1u); /* mov rdi, write */
+        if (x64_hosted_call(e)) return -1;
+        for (size_t i = 0; i < sizeof restore; i++) e1(e, restore[i]);
+    }
+    if (refs & 1) {
+        if (tape_lower_label_add(&e->labels, "__tape_linux_call", e->len)) return -1;
+        for (size_t i = 0; i < sizeof enter; i++) e1(e, enter[i]);
+        if (x64_hosted_call(e)) return -1;
+        for (size_t i = 0; i < sizeof leave; i++) e1(e, leave[i]);
+    }
+    return 0;
+}
+
 static int x64_build_image(struct TapeImage *e, const char *tape_path, int format) {
     int darwin = format == X64_IMAGE_DARWIN;
     int win_pe = format == 3;
+    int hosted = format == X64_IMAGE_HOSTED;
     if (win_pe) format = X64_IMAGE_ELF;
+    if (hosted) format = X64_IMAGE_CXTB;
     if (!x64_code_room(e, 64)) return -1;
 
     int raw_write_off = 0, raw_write_end = 0;
@@ -1849,7 +1907,12 @@ static int x64_build_image(struct TapeImage *e, const char *tape_path, int forma
              * Save every nonvolatile register touched by the Tape bank. */
             e4(e, 0xe5894855u); /* push rbp; mov rbp rsp */
             e4(e, 0x89574153u); e1(e, 0xf8); /* push rbx; push r15; mov eax, edi */
-        } else x64_mov_rr(e, 0, 7);
+        } else {
+            if (hosted && (tape_lower_data_add(&e->data, "__cx_host", "8", 1) ||
+                           x64_symbol_addr(e, format, 11, "__cx_host"))) return -1;
+            if (hosted) { e1(e, 0x49); e1(e, 0x89); e1(e, 0x0b); } /* mov [r11], rcx: the host call */
+            x64_mov_rr(e, 0, 7);
+        }
         x64_mov_rr(e, 1, 6); /* mov rcx, rsi */
         x64_mov_rr(e, 15, 2); /* mov r15, rdx */
         e1(e, darwin ? 0xe8 : 0xe9); /* call or tail-jump to entry */
@@ -2795,7 +2858,11 @@ static int x64_build_image(struct TapeImage *e, const char *tape_path, int forma
         x64_jz_live_free(&jz_live); fclose(f);
         return rc ? -1 : 0;
     }
-    if (in.is_stdio) {
+    int refs = tape_lower_linux_refs(&e->fixes);
+    if (hosted) {
+        if (x64_hosted_stubs(e, in.is_stdio, refs)) goto invalid_mem;
+        refs &= 2;
+    } else if (in.is_stdio) {
         if (!x64_code_room(e, 64)) goto invalid_mem;
         int save_len = e->len;
         if (format == X64_IMAGE_ELF) e->len = raw_write_off;
@@ -2820,7 +2887,6 @@ static int x64_build_image(struct TapeImage *e, const char *tape_path, int forma
         e4(e, 0x595a5e5fu); /* pop rdi, rsi, rdx, rcx */
         e1(e, 0xc3);
     }
-    int refs = tape_lower_linux_refs(&e->fixes);
     if (refs && !x64_code_room(e, 64)) goto invalid_mem;
     if (refs & 1) {
         if (win_pe) {
@@ -2926,7 +2992,9 @@ static int x64_write_elf(struct TapeImage *e, const char *out_path) {
         memset(e->code + e->len, 0, area);
         e->len += (int)area;
     }
-    uint64_t data_off = (code_off + (uint64_t)e->len + 4095) & ~4095ULL; /* rw- segment page */
+    uint64_t code_end = code_off + (uint64_t)e->len;
+    uint64_t file_data_off = (code_end + 15ULL) & ~15ULL;
+    uint64_t data_off = ((code_end + 4095ULL) & ~4095ULL) + (file_data_off & 4095ULL); /* rw- segment vaddr offset */
     uint64_t total_sz = data_off + (uint64_t)(e->data.length ? e->data.length : 16);
     for (int i = 0; i < e->fixes.count; i++) {
         const struct TapeLowerFix *fix = &e->fixes.entries[i];
@@ -2967,8 +3035,8 @@ static int x64_write_elf(struct TapeImage *e, const char *out_path) {
     return tape_image_elf(e, out_path, 62, base_vaddr, code_off, e->len, data_off);
 }
 
-static int x64_write_cxtb(struct TapeImage *e, const char *out_path, const unsigned char *key_digest) {
-    /* Emit CXTB v1 block: PIC .text (RX, zero text relocs) + .rodata (R) + .data/.bss/GOT (RW). */
+static int x64_write_cxtb(struct TapeImage *e, const char *out_path, const unsigned char *key_digest, uint32_t target) {
+    /* Emit a CXTB block: PIC .text (RX, zero text relocs) + .rodata (R) + .data/.bss/GOT (RW). */
     uint32_t text_off = 0x4000u;
     uint32_t text_sz = (uint32_t)e->len;
     uint32_t text_span = x64_align16k(text_sz ? text_sz : 1u);
@@ -3045,12 +3113,7 @@ static int x64_write_cxtb(struct TapeImage *e, const char *out_path, const unsig
     }
 
     /* Header (192 bytes: [96..128) sha256, [128..160) key_digest, [160..192) reserved) */
-    memcpy(buf + 0, "CXTB", 4);
-    x64_cxtb_put_u16(buf + 4, 1u); /* format_ver = 1 */
-    x64_cxtb_put_u16(buf + 6, 1u); /* arch_os = lnx/x86_64 */
-    tape_put_u32(buf + 8, 1u);     /* tape_opset = 1 */
-    tape_put_u32(buf + 12, 3u);    /* HAS_ENTRY | PIC_ZERO_TEXT_RELOC */
-    tape_put_u64(buf + 16, (uint64_t)file_sz);
+    tape_cxtb_begin(buf, target, file_sz, key_digest);
     tape_put_u32(buf + 24, text_off);
     tape_put_u32(buf + 28, text_sz);
     tape_put_u32(buf + 32, ro_off);
@@ -3068,8 +3131,6 @@ static int x64_write_cxtb(struct TapeImage *e, const char *out_path, const unsig
     tape_put_u32(buf + 80, strtab_off);
     tape_put_u32(buf + 84, strtab_sz);
     tape_put_u32(buf + 88, entry_sym);
-    tape_put_u32(buf + 92, 0u);
-    if (key_digest) memcpy(buf + 128, key_digest, 32u);
 
     if (text_sz) memcpy(buf + text_off, e->code, text_sz);
     if (e->data.length) memcpy(buf + data_off, e->data.bytes, e->data.length);
@@ -3124,13 +3185,14 @@ static int x64_write_cxtb(struct TapeImage *e, const char *out_path, const unsig
     return wrc;
 }
 
-static int tape_lower_x64_common(const char *tape_path, const char *out_path, int pic_cxtb,
+/* CXTB for the TAPE_CXTB_* TARGET, or an ELF when it is 0 */
+static int tape_lower_x64_common(const char *tape_path, const char *out_path, uint32_t target,
                                  const unsigned char *key_digest) {
     if (!tape_path || !out_path || tape_opset_init() != 0) return 1;
     struct TapeImage *e = calloc(1, sizeof(*e));
     if (!e) return -1;
-    int rc = x64_build_image(e, tape_path, pic_cxtb ? X64_IMAGE_CXTB : X64_IMAGE_ELF);
-    if (!rc) rc = pic_cxtb ? x64_write_cxtb(e, out_path, key_digest) : x64_write_elf(e, out_path);
+    int rc = x64_build_image(e, tape_path, target & TAPE_CXTB_HOSTED ? X64_IMAGE_HOSTED : target ? X64_IMAGE_CXTB : X64_IMAGE_ELF);
+    if (!rc) rc = target ? x64_write_cxtb(e, out_path, key_digest, target) : x64_write_elf(e, out_path);
     tape_image_free(e);
     return rc;
 }
@@ -3139,8 +3201,9 @@ int tape_lower_x64_elf(const char *tape_path, const char *elf_path) {
     return tape_lower_x64_common(tape_path, elf_path, 0, 0);
 }
 
-int tape_lower_x64_cxtb(const char *tape_path, const char *cxtb_path, const unsigned char *key_digest) {
-    return tape_lower_x64_common(tape_path, cxtb_path, 1, key_digest);
+int tape_lower_x64_cxtb(const char *tape_path, const char *cxtb_path, const unsigned char *key_digest, uint32_t target) {
+    if ((target & 255u) != TAPE_CXTB_X64) return -1;
+    return tape_lower_x64_common(tape_path, cxtb_path, target, key_digest);
 }
 
 /* Windows x64 >4 KiB guard-page stack probe (__chkstk equivalent). */
@@ -3621,18 +3684,14 @@ int tape_lower_x64_cxtb_win(const char *tape_path, const char *cxtb_path, const 
             }
         }
     }
-    if (!rc) rc = tape_image_cxtb_win(e, cxtb_path, key_digest, 3u);
+    if (!rc) rc = tape_image_cxtb_win(e, cxtb_path, key_digest, TAPE_CXTB_WIN_X64);
     tape_image_free(e);
     return rc;
 }
 
-/* Product CXTB v1 W^X loader (single implementation shared by cx run and check-tape-block-cache). */
-static uint16_t cxtb_rd_u16(const unsigned char *p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
+/* Product CXTB W^X loader (single implementation shared by cx run and check-tape-block-cache). */
 static uint32_t cxtb_rd_u32(const unsigned char *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-static uint64_t cxtb_rd_u64(const unsigned char *p) {
-    return (uint64_t)cxtb_rd_u32(p) | ((uint64_t)cxtb_rd_u32(p + 4) << 32);
 }
 
 struct CxtbHotRec {
@@ -3692,19 +3751,11 @@ void tape_cxtb_unload(struct CxtbLoaded *ld) {
     if (ld) memset(ld, 0, sizeof(*ld));
 }
 
-static int cxtb_host_is_x64(void) {
-#if defined(CX_M2_FP_TAPE) && (CX_M2_FP_TAPE == 4 || CX_M2_FP_TAPE == 5)
-    return 0;
-#else
-    return 1;
-#endif
-}
-
 int tape_cxtb_load(const char *path, const unsigned char *expect_key, int force_fallback,
                    const char *idx_path, const struct CxtbHostOps *ops, struct CxtbLoaded *out) {
     memset(out, 0, sizeof(*out));
     if (!ops || !ops->uid_fn || !ops->mmap_fn || !ops->mprotect_fn || !ops->munmap_fn) return -1;
-    if (!cxtb_host_is_x64()) return -6;
+    if ((ops->target & 255u) != TAPE_CXTB_X64) return TAPE_CXTB_BAD_TARGET; /* no icache step here */
     uint32_t uid = ops->uid_fn();
     int fd = open(path, O_RDONLY | O_NOFOLLOW);
     if (fd < 0) return -1;
@@ -3717,11 +3768,8 @@ int tape_cxtb_load(const char *path, const unsigned char *expect_key, int force_
 
     unsigned char hdr[192];
     if (cxtb_read_exact(fd, hdr, 192) != 0) { close(fd); return -5; }
-    if (memcmp(hdr, "CXTB", 4) != 0 || cxtb_rd_u16(hdr + 4) != 1 || cxtb_rd_u16(hdr + 6) != 1 ||
-        (cxtb_rd_u32(hdr + 12) & 2u) == 0 || cxtb_rd_u64(hdr + 16) != (uint64_t)fsz || cxtb_rd_u32(hdr + 92) != 0) {
-        close(fd); return -6;
-    }
-    if (expect_key && memcmp(hdr + 128, expect_key, 32) != 0) { close(fd); return -15; }
+    int refused = tape_cxtb_check(hdr, (uint64_t)fsz, ops->target, expect_key);
+    if (refused) { close(fd); return refused; }
 
     uint32_t text_off = cxtb_rd_u32(hdr + 24), text_sz = cxtb_rd_u32(hdr + 28);
     uint32_t ro_off = cxtb_rd_u32(hdr + 32), ro_sz = cxtb_rd_u32(hdr + 36);

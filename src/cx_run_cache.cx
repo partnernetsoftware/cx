@@ -1,0 +1,288 @@
+#pragma cx module cx_run_cache
+#pragma cx use compiler.cx_cli_host
+#pragma cx export run_cache_touch
+#pragma cx export run_cache_collect
+#pragma cx export run_cache_clean
+
+/* Keeps the run cache bounded.  An entry is <cache>/<digest>/, or one rc-<digest>* file of the layout up
+ * to v0.5.147; any other name in the cache is left alone.  The mtime of an entry is its last use.
+ *
+ * A cache miss collects at most once a day: entries unused for 30 days go, then the least recently used
+ * ones until the rest fits CX_RUN_CACHE_MAX_MB (1024 by default).  An entry whose program is running
+ * stays, so that the program can start itself again; when the running programs cannot be listed, nothing
+ * is removed.  A pass that takes too long stops, and the next miss continues it.
+ *
+ * .gc.lock keeps a second cx from doing the same work.  It does not protect the entries: a run that finds
+ * its image gone compiles again, and an entry used since the scan is kept. */
+
+enum {
+    RC_TOUCH = 600,             /* a hit renews an older mtime, so most warm runs write nothing */
+    RC_RECENT = 1200,           /* > RC_TOUCH: a pass never takes what a run is about to start */
+    RC_DAY = 86400,
+    RC_STALE_LOCK = 600,        /* the owner died */
+    RC_BUDGET_US = 500000,     /* for removing, counted after the scan, so every pass makes progress */
+    RC_PATH = 1200
+};
+
+struct RcEntry { char name[96]; long long used, bytes; int busy; };
+struct RcList { struct RcEntry *at; int n, cap; };
+struct RcLive { char *at; int n, cap; };     /* n digests of 64 bytes */
+
+static int rc_path(char *out, const char *dir, const char *name) {
+    int n = snprintf(out, RC_PATH, "%s/%s", dir, name);
+    return n > 0 && n < RC_PATH;
+}
+
+static int rc_hex64(const char *s) {
+    for (int i = 0; i < 64; i++) if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f'))) return 0;
+    return 1;
+}
+
+/* The digest in an entry's name, or 0 for a name that is not the cache's. */
+static const char *rc_digest(const char *name) {
+    size_t n = strlen(name);
+    if (n == 64 && rc_hex64(name)) return name;
+    return n > 67 && n < sizeof ((struct RcEntry *)0)->name && !strncmp(name, "rc-", 3) && rc_hex64(name + 3) && name[67] == '.' ? name + 3 : 0;
+}
+
+/* The mtime of PATH, -1 when it is gone. */
+static long long rc_used(const char *path) {
+    struct stat st;
+    return stat(path, &st) ? -1 : (long long)st.st_mtime;
+}
+
+/* Bytes of the files in directory PATH.  A recent subdirectory is a build in progress. */
+static long long rc_measure(const char *path, long long now, int *busy) {
+    DIR *d = opendir(path);
+    struct dirent *e;
+    long long sum = 0;
+    while (d && (e = readdir(d))) {
+        char child[RC_PATH];
+        struct stat st;
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || !rc_path(child, path, e->d_name)) continue;
+        int kind = cli_host_kind(child);
+        if (kind < 1 || stat(child, &st)) continue;
+        if (kind == 1) sum += (long long)st.st_size;
+        else if (now - (long long)st.st_mtime < RC_RECENT) *busy = 1;
+    }
+    if (d) closedir(d);
+    return sum;
+}
+
+static int rc_scan(const char *dir, long long now, struct RcList *list) {
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    if (!d) return 0;
+    int ok = 1;
+    while (ok && (e = readdir(d))) {
+        char path[RC_PATH];
+        struct stat st;
+        if (!rc_digest(e->d_name) || !rc_path(path, dir, e->d_name)) continue;
+        int kind = cli_host_kind(path);
+        if (kind < 1 || stat(path, &st)) continue;
+        if (list->n == list->cap) {
+            int cap = list->cap ? list->cap * 2 : 256;
+            struct RcEntry *at = (struct RcEntry *)realloc(list->at, (size_t)cap * sizeof *at);
+            if (!at) { ok = 0; break; }
+            list->at = at;
+            list->cap = cap;
+        }
+        struct RcEntry *x = &list->at[list->n++];
+        snprintf(x->name, sizeof x->name, "%s", e->d_name);
+        x->used = (long long)st.st_mtime;
+        x->busy = 0;
+        x->bytes = kind == 1 ? (long long)st.st_size : rc_measure(path, now, &x->busy);
+    }
+    closedir(d);
+    return ok;
+}
+
+static int rc_live_add(struct RcLive *live, const char *path) {
+    size_t n = strlen(path);
+    for (size_t i = 0; i + 64 <= n; i++) {
+        if (!rc_hex64(path + i)) continue;
+        if (live->n == live->cap) {
+            int cap = live->cap ? live->cap * 2 : 64;
+            char *at = (char *)realloc(live->at, (size_t)cap * 64);
+            if (!at) return 0;
+            live->at = at;
+            live->cap = cap;
+        }
+        memcpy(live->at + (size_t)live->n++ * 64, path + i, 64);
+        return 1;
+    }
+    return 1;
+}
+
+/* The digests among the running programs' paths; 0 when they cannot be listed.  Windows needs no list:
+ * it refuses to delete them. */
+static int rc_live(const char *dir, int win, struct RcLive *live) {
+    char path[RC_PATH], line[4096];
+    if (win) return 1;
+    int n = cli_host_readlink("/proc/self/exe", line, sizeof line - 1);
+    if (n > 0) {
+        DIR *d = opendir("/proc");
+        struct dirent *e;
+        if (!d) return 0;
+        int ok = 1;
+        while (ok && (e = readdir(d))) {
+            if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+            snprintf(path, sizeof path, "/proc/%s/exe", e->d_name);
+            n = cli_host_readlink(path, line, sizeof line - 1);
+            if (n <= 0) continue;           /* ended, or another user's */
+            line[n] = 0;
+            ok = rc_live_add(live, line);
+        }
+        closedir(d);
+        return ok;
+    }
+    /* macOS: ps prints the whole path of each executable */
+    if (!rc_path(path, dir, ".gc.ps")) return 0;
+    char *av[] = {"/bin/sh", "-c", "exec /bin/ps -axww -o comm= >\"$1\"", "sh", path, 0};
+    int ok = cli_host_exec_wait(av[0], av) == 0;
+    FILE *f = ok ? fopen(path, "rb") : 0;
+    ok = f != 0;
+    while (ok && fgets(line, sizeof line, f)) ok = rc_live_add(live, line);
+    if (f) fclose(f);
+    unlink(path);
+    return ok;
+}
+
+static int rc_is_live(const struct RcLive *live, const char *digest) {
+    for (int i = 0; i < live->n; i++) if (!memcmp(live->at + (size_t)i * 64, digest, 64)) return 1;
+    return 0;
+}
+
+/* Remove PATH: a file, or a directory of files and stage directories.  Stops at the first refusal:
+ * Windows does not delete the image of a running program. */
+static int rc_remove(const char *path, int depth) {
+    int kind = cli_host_kind(path);
+    if (kind == 1) return unlink(path) == 0;
+    if (kind != 2 || depth > 1) return 0;
+    DIR *d = opendir(path);
+    struct dirent *e;
+    if (!d) return 0;
+    int ok = 1;
+    while (ok && (e = readdir(d))) {
+        char child[RC_PATH];
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        ok = rc_path(child, path, e->d_name) && rc_remove(child, depth + 1);
+    }
+    closedir(d);
+    return ok && rmdir(path) == 0;
+}
+
+/* Hold <dir>/.gc.lock: 1 when taken. */
+static int rc_lock(const char *path, long long now) {
+    for (int tries = 0; tries < 2; tries++) {
+        int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (fd >= 0) { close(fd); return 1; }
+        long long made = rc_used(path);
+        if (made < 0 || (now - made < RC_STALE_LOCK && made - now < RC_STALE_LOCK) || unlink(path)) return 0;
+    }
+    return 0;
+}
+
+/* AT[I] sinks to its place in a heap of N entries, least recently used first.  A heap orders only what is
+ * removed, and has no slow input. */
+static void rc_sink(struct RcEntry *at, int i, int n) {
+    struct RcEntry x;
+    x = at[i];
+    for (;;) {
+        int c = 2 * i + 1;
+        if (c >= n) break;
+        if (c + 1 < n && at[c + 1].used < at[c].used) c++;
+        if (at[c].used >= x.used) break;
+        at[i] = at[c];
+        i = c;
+    }
+    at[i] = x;
+}
+
+/* A run is about to start the program at IMAGE: its directory was used now.  Making and removing a
+ * subdirectory sets the mtime on every host. */
+void run_cache_touch(const char *image) {
+    char dir[RC_PATH], mark[RC_PATH];
+    const char *end = strrchr(image, '/');
+    if (!end || end - image >= RC_PATH) return;
+    memcpy(dir, image, (size_t)(end - image));
+    dir[end - image] = 0;
+    long long used = rc_used(dir), now = (long long)time(0);
+    if (used < 0 || (now - used < RC_TOUCH && used <= now) || !rc_path(mark, dir, ".used")) return;
+    mkdir(mark, 0700);
+    rmdir(mark);
+}
+
+static long long rc_limit(void) {
+    const char *s = getenv("CX_RUN_CACHE_MAX_MB");
+    long long mb = 0;
+    int n = 0;
+    while (s && s[n] >= '0' && s[n] <= '9' && n < 9) mb = mb * 10 + (s[n++] - '0');
+    return (n && !s[n] ? mb : 1024) << 20;
+}
+
+/* One pass after a miss.  Never reports anything: the program that is being run does not depend on it. */
+void run_cache_collect(const char *dir, int win) {
+    char stamp[RC_PATH], lock[RC_PATH];
+    long long now = (long long)time(0);
+    if (!rc_path(stamp, dir, ".gc.stamp") || !rc_path(lock, dir, ".gc.lock")) return;
+    long long last = rc_used(stamp);
+    if (now <= 0 || (last >= 0 && last <= now && now - last < RC_DAY) || !rc_lock(lock, now)) return;
+    struct RcList list = {0, 0, 0};
+    struct RcLive live = {0, 0, 0};
+    long long total = 0, limit = rc_limit();
+    int done = rc_scan(dir, now, &list) && rc_live(dir, win, &live);
+    int any = list.n;
+    for (int i = list.n - 1; done && i >= 0; i--) {
+        total += list.at[i].bytes;
+        rc_sink(list.at, i, list.n);
+    }
+    long long begin = cli_host_mono_us();
+    while (done && list.n) {
+        struct RcEntry oldest, *x = &oldest;
+        char path[RC_PATH];
+        oldest = list.at[0];
+        list.at[0] = list.at[--list.n];
+        if (list.n) rc_sink(list.at, 0, list.n);
+        /* oldest first: nothing after this one is due either */
+        if ((now - x->used <= 30LL * RC_DAY && total <= limit) || now - x->used < RC_RECENT) break;
+        if (x->busy || rc_is_live(&live, rc_digest(x->name)) || !rc_path(path, dir, x->name)) continue;
+        if (rc_used(path) == x->used && rc_remove(path, 0)) total -= x->bytes;
+        long long t = cli_host_mono_us();
+        if (begin < 0 || t < begin || t - begin > RC_BUDGET_US) done = !list.n;
+    }
+    free(list.at);
+    free(live.at);
+    if (done && any) {          /* an empty cache stays empty */
+        int fd = open(stamp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd >= 0) { if (write(fd, "\n", 1) != 1) unlink(stamp); close(fd); }
+    }
+    unlink(lock);
+}
+
+/* cx cache clean: everything but running programs and builds in progress. */
+int run_cache_clean(const char *dir, int win) {
+    char lock[RC_PATH], path[RC_PATH];
+    long long now = (long long)time(0), bytes = 0;
+    int removed = 0, kept = 0;
+    if (!rc_path(lock, dir, ".gc.lock") || !rc_lock(lock, now)) {
+        fprintf(stderr, "cx cache clean: another cx is cleaning %s\n", dir);
+        return 1;
+    }
+    struct RcList list = {0, 0, 0};
+    struct RcLive live = {0, 0, 0};
+    int ok = rc_scan(dir, now, &list) && rc_live(dir, win, &live);
+    for (int i = 0; ok && i < list.n; i++) {
+        struct RcEntry *x = &list.at[i];
+        /* an image published this second is about to start */
+        int due = !x->busy && (x->used + 2 < now || x->used > now) && !rc_is_live(&live, rc_digest(x->name)) && rc_path(path, dir, x->name);
+        if (due && rc_remove(path, 0)) { removed++; bytes += x->bytes; }
+        else kept++;
+    }
+    free(list.at);
+    free(live.at);
+    unlink(lock);
+    if (!ok) { fprintf(stderr, "cx cache clean: cannot read %s or list the running programs\n", dir); return 1; }
+    printf("cx cache clean: %s: removed %d entries, %lld bytes; kept %d running or just built\n", dir, removed, bytes, kept);
+    return 0;
+}

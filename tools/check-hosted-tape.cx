@@ -1,0 +1,452 @@
+/* The compiler as one hosted Tape: a single front-end output, lowered for both Linux architectures, that
+ * reaches the system only through the host call passed to its entry (src/cx_host_call.cx).
+ * Usage: check-hosted-tape CX EMPTY_SCRATCH_DIR [QEMU_AARCH64]
+ * On x86_64 with QEMU the arm64 half runs in a copy of this program built for lnx/arm64.  Built for arm64,
+ * this program needs --cx-internal (the instruction-cache builtin). */
+#pragma cx use tape_lower_proto
+#pragma cx use compiler.cx_tape_codec
+#pragma cx use compiler.cx_tape_wire
+#pragma cx use compiler.cx_lower_x64
+#pragma cx use compiler.cx_lower_a64
+#pragma cx use compiler.cx_host_call
+
+static const char *const targets[6] = {"lnx/x86_64", "lnx/arm64", "osx/x86_64", "osx/arm64", "win/x86_64", "win/arm64"};
+static int controls;
+
+static void fail(const char *stage, const char *detail) {
+    fprintf(stderr, "HOSTED_TAPE FAIL stage=%s %s\n", stage, detail ? detail : "");
+    exit(1);
+}
+
+static void path(char *dst, const char *dir, const char *file) {
+    int n = snprintf(dst, 1024, "%s/%s", dir, file);
+    if (n <= 0 || n >= 1024) fail("path", file);
+}
+
+/* ---- the loader side: what a host does ---- */
+static uint32_t h_uid(void) { return (uint32_t)geteuid(); }
+static int64_t h_map(void *a, size_t n, int p, int f, int fd, long o) { return __mmap(a, n, p, f, fd, o); }
+static int h_protect(void *a, size_t n, int p) { return (int)__mprotect(a, n, p); }
+static int h_unmap(void *a, size_t n) { return (int)__munmap(a, n); }
+static void *w_alloc(size_t n) { int64_t r = __mmap(0, n, 3, 34, -1, 0); return r < 0 ? 0 : (void *)(uintptr_t)r; }
+static int w_rx(void *a, size_t n) { return (int)__mprotect(a, n, 5); }
+static int w_r(void *a, size_t n) { return (int)__mprotect(a, n, 1); }
+static void w_free(void *a, size_t n) { __munmap(a, n); }
+static int w_unwind(void *base, size_t n) { (void)base; (void)n; return 0; }
+static void w_unwound(void *base) { (void)base; }
+static int w_flush(void *a, size_t n) {
+#if defined(__aarch64__)
+    __cx_icache_sync(a, n);
+#endif
+    (void)a; (void)n;
+    return 0;
+}
+#if defined(__aarch64__)
+#define host_call host_call_lnx_arm64
+#else
+#define host_call host_call_lnx_x64
+#endif
+
+/* load IMAGE as WANT; the entry point in *ENTRY; 0 or the loader's refusal */
+static int load(const char *image, const unsigned char *key, uint32_t want, unsigned char **entry) {
+    if ((want & 255u) == TAPE_CXTB_A64) {
+        static const struct CxtbWinOps ops = {w_alloc, w_rx, w_r, w_free, w_unwind, w_unwound, w_flush};
+        void *base = 0;
+        size_t span = 0;
+        int rc = tape_cxtb_load_win(image, key, want, &ops, &base, &span);
+        if (!rc) *entry = (unsigned char *)base + 0x4000;
+        return rc;
+    }
+    struct CxtbHostOps ops = {h_uid, h_map, h_protect, h_unmap, 0};
+    struct CxtbLoaded ld;
+    ops.target = want;
+    int rc = tape_cxtb_load(image, key, 0, 0, &ops, &ld);
+    if (!rc) *entry = ld.base + ld.entry_off;
+    return rc;
+}
+
+static uint32_t self_target(void) { return (uint32_t)host_call(TAPE_CXTB_HOST_TARGET, 0, 0, 0, 0, 0, 0); }
+
+static int enter(const char *image, const char *hex, int argc, char **argv) {
+    unsigned char key[32], *entry = 0;
+    if (tape_parse_hex(hex, 32, key)) return 2;
+    int rc = load(image, key, self_target() | TAPE_CXTB_HOSTED, &entry);
+    if (rc) {
+        fprintf(stderr, "HOSTED_REFUSED %s\n", tape_cxtb_refusal(rc));
+        return 3;
+    }
+    int64_t (*fn)(int64_t, char **, char **, int64_t (*)(uint64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t)) =
+        (int64_t (*)(int64_t, char **, char **, int64_t (*)(uint64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t)))(void *)entry;
+    fflush(stdout);
+    return (int)(fn(argc, argv, (char **)environ, host_call) & 255);
+}
+
+/* ---- the gate ---- */
+static char *slurp(const char *file, size_t *n) {
+    char *b = cx_read(file, n);
+    if (!b || !*n) fail("read", file);
+    return b;
+}
+
+static void spit(const char *file, const void *b, size_t n) {
+    unlink(file);
+    FILE *f = fopen(file, "wb");
+    if (!f || fwrite(b, 1, n, f) != n || fclose(f) || chmod(file, 0600)) fail("write", file);
+}
+
+static int same(const char *a, const char *b) {
+    size_t n = 0, m = 0;
+    char *x = slurp(a, &n), *y = slurp(b, &m);
+    int ok = n == m && !memcmp(x, y, n);
+    free(x);
+    free(y);
+    return ok;
+}
+
+/* run AV; its exit status, and its output in LOG */
+static int run(char **av, char *log, size_t cap) {
+    char *out = 0;
+    size_t n = 0;
+    int rc = cx_runv_timeout(av, 60, &out, &n);
+    if (n >= cap) n = cap - 1;
+    if (out) memcpy(log, out, n);
+    log[out ? n : 0] = 0;
+    free(out);
+    return rc;
+}
+
+/* The exact cx_main.cx with the internal switch set, stopping at the Tape instead of lowering it. */
+static void front_driver(const char *dst) {
+    FILE *in = fopen("src/cx_main.cx", "r"), *out = fopen(dst, "wx");
+    if (!in || !out) fail("driver-open", dst);
+    static char line[65536];
+    int anchors = 0;
+    while (fgets(line, sizeof line, in)) {
+        if (!strcmp(line, "static int g_cx_hosted = 0;\n")) {
+            anchors++;
+            fputs("static int g_cx_hosted = 1;\n", out);
+            continue;
+        }
+        if (!strcmp(line, "        if (tape_compile_with_runtime(merged, tape_path, win ? &win_rt : &runtime) != 0) {\n")) {
+            anchors += 16;
+            fputs("        run_discard(); return tape_compile_with_runtime(merged, out_path, &runtime);\n", out);
+        }
+        if (!strncmp(line, "#pragma cx use cx_", 18)) fprintf(out, "#pragma cx use compiler.%s", line + 15);
+        else fputs(line, out);
+    }
+    if (anchors != 17 || ferror(in) || ferror(out) || fclose(in) || fclose(out)) fail("driver-source", dst);
+}
+
+/* rewrite the digest of an edited image, so that only the header check can refuse it */
+static void seal(unsigned char *b, size_t n) {
+    unsigned char *h = malloc(n - 32);
+    char hex[65];
+    if (!h) fail("seal", 0);
+    memcpy(h, b, 96);
+    memcpy(h + 96, b + 128, n - 128);
+    cx_sha256_hex(h, n - 32, hex);
+    if (tape_parse_hex(hex, 32, b + 96)) fail("seal", 0);
+    free(h);
+}
+
+/* every way an image can be the wrong one, each refused by name before anything is mapped */
+static void header_controls(const char *image, const char *bad, const unsigned char *key, uint32_t want) {
+    static const struct { const char *name, *why; int at, value; } edits[] = {
+        {"magic", "magic", 0, 'X'}, {"old-version", "version", 4, 1}, {"next-version", "version", 4, 3},
+        {"other-arch", "target", 6, 0}, {"other-os", "target", 7, 2}, {"unhosted-flag", "hosted", 12, 3},
+        {"unknown-flag", "header", 12, 15}, {"opset", "header", 8, 2}, {"reserved", "header", 92, 1},
+        {"size", "header", 16, -1}, {"key", "key", 128, -1}
+    };
+    size_t n = 0;
+    unsigned char *b = (unsigned char *)slurp(image, &n), *entry = 0;
+    for (size_t i = 0; i < sizeof edits / sizeof edits[0]; i++) {
+        unsigned char keep = b[edits[i].at];
+        b[edits[i].at] = (unsigned char)(edits[i].at == 6 ? 3 - keep : edits[i].value < 0 ? keep ^ 1 : edits[i].value);
+        seal(b, n);
+        spit(bad, b, n);
+        int rc = load(bad, key, want, &entry);
+        if (!rc || strcmp(tape_cxtb_refusal(rc), edits[i].why)) fail("header-control", edits[i].name);
+        b[edits[i].at] = keep;
+        controls++;
+    }
+    /* the two v1 layouts, digest valid: u16 version, u16 host; and u32 version, u32 host */
+    for (int form = 0; form < 2; form++) {
+        unsigned char keep[24];
+        memcpy(keep, b, 24);
+        memset(b + 4, 0, 20);
+        b[4] = 1;
+        b[form ? 8 : 6] = (unsigned char)(form ? 5 : 1);
+        b[form ? 12 : 8] = 1;
+        seal(b, n);
+        spit(bad, b, n);
+        if (load(bad, key, want, &entry) != TAPE_CXTB_BAD_VERSION) fail("header-control", "v1-layout");
+        memcpy(b, keep, 24);
+        controls++;
+    }
+    seal(b, n);
+    b[n / 2] ^= 1;
+    spit(bad, b, n);
+    if (load(bad, key, want, &entry) != -9) fail("header-control", "flipped-byte");
+    b[n / 2] ^= 1;
+    /* a host that passes no host call, and a host of the other architecture */
+    spit(bad, b, n);
+    if (load(bad, key, want & 0xffffu, &entry) != TAPE_CXTB_BAD_HOSTED) fail("header-control", "host-without-call");
+    if (load(bad, key, want ^ 3u, &entry) != TAPE_CXTB_BAD_TARGET) fail("header-control", "foreign-host");
+    if (load(bad, key, want, &entry)) fail("header-control", "restored-image");
+    free(b);
+    controls += 3;
+}
+
+/* values above 127 in plain char: the answer belongs to the target the program is built for */
+static const char char_program[] =
+    "#ifdef __CX_HOSTED__\n#error the hosted switch reached a user program\n#endif\n"
+    "#if '\\377' < 0\n#define PP 1\n#else\n#define PP 0\n#endif\n"
+    "#ifdef __CHAR_UNSIGNED__\n#define CU 1\n#else\n#define CU 0\n#endif\n"
+    "static char table[4] = {'\\200', '\\351', 127, '\\377'};\n"
+    "static int constant = '\\351';\n"
+    "struct bits { char low : 8; };\n"
+    "static int pick(char c) {\n"
+    "    switch (c) { case '\\200': return 1; case '\\351': return 2; case '\\377': return 3; case 127: return 4; }\n"
+    "    return 9;\n}\n"
+    "static int raw(int c) { switch (c) { case -128: return 1; case 128: return 2; case -1: return 3; case 255: return 4; } return 9; }\n"
+    "int main(void) {\n"
+    "    volatile char v = (char)200, w = (char)100;\n"
+    "    struct bits b; b.low = (char)129;\n"
+    "    char *p = \"\\303\\251\"; long wide = v; unsigned mixed = v; int neg = 0;\n"
+    "    for (int i = 0; i < 4; i++) neg += table[i] < 0;\n"
+    "    printf(\"%d %d %d%d %d %d %d %ld %u %d %d %d %d %d\\n\", PP, CU, raw(table[0]), raw(table[3]), neg,\n"
+    "           v < w, v > 127, wide, mixed, v >> 1, v / 3, b.low, p[0] == 195, p[1]);\n"
+    "    printf(\"constants %d %d%d%d%d\\n\", constant, pick(table[0]), pick(table[1]), pick(table[2]), pick(table[3]));\n"
+    "    return 0;\n}\n";
+/* the output, checked for its meaning too: plain char is unsigned on lnx/arm64 */
+static const char char_signed[] = "1 0 13 3 1 0 -56 4294967240 -28 -18 -127 0 -87\nconstants -23 1243\n";
+static const char char_unsigned[] = "0 1 24 0 0 1 200 200 100 66 129 1 169\nconstants 233 1243\n";
+
+/* what the host call converts, the plain char of the profile, and an exit that does not return through the entry */
+static const char host_program[] =
+    "#include <sys/stat.h>\n#include <fcntl.h>\n#include <errno.h>\n#include <unistd.h>\n"
+    "static void leave(int code) { fputs(\"leaving\\n\", stderr); exit(code); }\n"
+    "static char high = '\\351';\n"
+    "int main(int argc, char **argv) {\n"
+    "    struct stat s, l;\n"
+    "#if defined(__CX_HOSTED__)\n" /* plain char is unsigned in the shared Tape, on every host */
+    "#if '\\351' != 233 || !defined(__CHAR_UNSIGNED__)\n"
+    "    return 3;\n"
+    "#endif\n"
+    "    char now = (char)(argc + 230);\n"
+    "    if (now != 233 || high != 233 || '\\351' != 233) return 4;\n"
+    "#endif\n"
+    "    if (argc != 3 || stat(argv[1], &s) || lstat(argv[2], &l)) return 1;\n"
+    "    printf(\"%lx %lx %o %lu %u %u %lx %ld %ld %ld %ld %ld\\n\", (long)s.st_dev, (long)s.st_ino, (int)s.st_mode, (long)s.st_nlink,\n"
+    "           (int)s.st_uid, (int)s.st_gid, (long)s.st_rdev, (long)s.st_size, (long)s.st_blksize, (long)s.st_blocks,\n"
+    "           (long)s.st_mtime, (long)s.st_ctime);\n"
+    "    int a = open(argv[1], O_RDONLY | O_DIRECTORY), ea = errno, b = open(argv[2], O_RDONLY | O_NOFOLLOW), eb = errno;\n"
+    "    printf(\"%d %d %d %d %d\\n\", S_ISLNK(l.st_mode), a, ea, b, eb);\n"
+    "    int c = open(argv[1], O_RDONLY), fine = c >= 0 && !fstat(c, &l) && l.st_size == s.st_size && l.st_mode == s.st_mode;\n"
+    "    printf(\"%d\\n\", fine);\n"
+    "    fflush(stdout);\n"
+    "    leave(37);\n    return 0;\n}\n";
+
+/* a front-end refusal of the hosted build, by name */
+static void front_refusal(char *driver, const char *dir, const char *source, const char *target, const char *why) {
+    char src[1024], out[1024], log[4096];
+    path(src, dir, "refuse.cx");
+    path(out, dir, "refuse.tape");
+    spit(src, source, strlen(source));
+    char *av[] = {driver, "--via-tape", "-b", (char *)target, "-o", out, src, 0};
+    int rc = run(av, log, sizeof log);
+    if (!rc || !strstr(log, why)) fail(why, log);
+    controls++;
+}
+
+int main(int argc, char **argv) {
+    if (argc > 4 && !strcmp(argv[1], "--enter")) return enter(argv[2], argv[3], argc - 4, argv + 4);
+    if (argc != 3 && argc != 4) return 2;
+    char *cx = argv[1], *dir = argv[2], *qemu = argc == 4 && argv[3][0] ? argv[3] : 0;
+    static char log[65536];
+    char driver[1024], src[1024], tape[1024], image[2][1024], arm[1024], native[1024], output[1024], bad[1024], user[1024];
+    path(driver, dir, "front");
+    path(src, dir, "front.cx");
+    path(tape, dir, "compiler.tape");
+    path(image[0], dir, "x64.cxtb");
+    path(image[1], dir, "arm64.cxtb");
+    path(arm, dir, "gate.arm64");
+    path(native, dir, "native");
+    path(output, dir, "hosted");
+    path(bad, dir, "bad");
+    path(user, dir, "char.cx");
+    char root[1024], from[1024], to[1024];
+    if (!getcwd(root, sizeof root)) fail("cwd", 0);
+    static const char *const links[] = {"cxroot.tsv", "std.lock.tsv", "src", "cli"};
+    for (int i = 0; i < 4; i++) {
+        path(from, root, links[i]);
+        path(to, dir, links[i]);
+        if (symlink(from, to)) fail("module-root", links[i]);
+    }
+    FILE *f = fopen("src/selfhost-sources.txt", "r");
+    char files[48][128];
+    int ns = 0;
+    while (f && ns < 48 && fgets(files[ns], 128, f)) {
+        files[ns][strcspn(files[ns], "\n")] = 0;
+        ns++;
+    }
+    if (!f || fclose(f) || !ns || ns == 48 || strcmp(files[0], "src/cx_main.cx")) fail("manifest", 0);
+
+    /* 1. the driver, then the Tape of the unmodified compiler */
+    front_driver(src);
+    char *av[72] = {cx, "-O2", "-b", "lnx/x86_64", "-o", driver, src};
+    for (int i = 1; i < ns; i++) av[6 + i] = files[i];
+    if (run(av, log, sizeof log)) fail("build-driver", log);
+    char *fv[72] = {driver, "--via-tape", "-O2", "-b", "lnx/x86_64", "-o", tape};
+    for (int i = 0; i < ns; i++) fv[7 + i] = files[i];
+    if (run(fv, log, sizeof log)) fail("front", log);
+    size_t bytes = 0;
+    char hex[65], *text = slurp(tape, &bytes);
+    cx_sha256_hex(text, bytes, hex);
+    free(text);
+    unsigned char key[32];
+    if (tape_parse_hex(hex, 32, key)) fail("digest", 0);
+
+    /* 2. what the hosted front end must refuse */
+    front_refusal(driver, dir, "int main(void) { long double x = 1; return (int)x; }\n", "lnx/x86_64", "CXM-hosted-long-double");
+    front_refusal(driver, dir, "struct s { int a, b; }; int f(struct s x) { return x.a; }\n"
+                  "int main(void) { int (*p)(struct s) = f; struct s v = {0, 1}; return p(v); }\n", "lnx/x86_64", "CXM-hosted-record");
+    front_refusal(driver, dir, "int main(void) { return 0; }\n", "lnx/arm64", "CXM-hosted-target");
+
+    /* 3. one Tape, two images; each refuses every wrong host */
+    if (tape_lower_x64_cxtb(tape, image[0], key, TAPE_CXTB_LNX_X64 | TAPE_CXTB_HOSTED)) fail("lower", "lnx/x86_64");
+    if (tape_lower_a64_cxtb_unix(tape, image[1], key, TAPE_CXTB_LNX_A64 | TAPE_CXTB_HOSTED)) fail("lower", "lnx/arm64");
+    if (chmod(image[1], 0400)) fail("mode", image[1]); /* the x86_64 loader reads private files only */
+    header_controls(image[0], bad, key, TAPE_CXTB_LNX_X64 | TAPE_CXTB_HOSTED);
+    header_controls(image[1], bad, key, TAPE_CXTB_LNX_A64 | TAPE_CXTB_HOSTED);
+    /* an image that would make its own system call is not hosted */
+    static const char restorer[] = ".unit 0 1:61\nmain:\n.lea r0 __tape_linux_sigret\nret\n.end\n";
+    spit(src, restorer, sizeof restorer - 1);
+    if (!tape_lower_x64_cxtb(src, bad, key, TAPE_CXTB_LNX_X64 | TAPE_CXTB_HOSTED) ||
+        !tape_lower_a64_cxtb_unix(src, bad, key, TAPE_CXTB_LNX_A64 | TAPE_CXTB_HOSTED)) fail("own-syscall", 0);
+    controls += 2;
+
+    /* 4. the images on this machine and, for arm64, under QEMU */
+    char self[64];
+    snprintf(self, sizeof self, "/proc/%d/exe", (int)getpid());
+    int here = self_target() == TAPE_CXTB_LNX_A64;
+    char *host[2][3] = {{0, 0, 0}, {0, 0, 0}};
+    host[here][0] = self;
+    if (!here && qemu) {
+        char *bv[] = {cx, "--cx-internal", "-O2", "-b", "lnx/arm64", "-o", arm, "tools/check-hosted-tape.cx", 0};
+        if (run(bv, log, sizeof log)) fail("build-arm64-host", log);
+        host[1][0] = qemu;
+        host[1][1] = arm;
+    }
+    int ran[2] = {0, 0}, equal = 0;
+    spit(user, char_program, sizeof char_program - 1);
+    for (int a = 0; a < 2; a++) {
+        if (!host[a][0]) continue;
+        char *ev[80];
+        int n = 0;
+        for (int i = 0; host[a][i]; i++) ev[n++] = host[a][i];
+        ev[n++] = "--enter";
+        int at = n;
+        ev[n++] = image[1 - a];
+        ev[n++] = hex;
+        ev[n++] = cx;
+        int args = n;
+        ev[n] = 0;
+        ev[n++] = "--version";
+        ev[n] = 0;
+        if (run(ev, log, sizeof log) != 3 || !strstr(log, "HOSTED_REFUSED target")) fail("foreign-image", log);
+        controls++;
+        ev[at] = image[a];
+        if (run(ev, log, sizeof log)) fail("version", log);
+        /* the host decides the default target */
+        n = args;
+        ev[n++] = "-o";
+        ev[n++] = output;
+        ev[n++] = user;
+        ev[n] = 0;
+        char *nv[] = {cx, "-b", (char *)targets[a], "-o", native, user, 0};
+        if (run(ev, log, sizeof log) || run(nv, log, sizeof log)) fail("default-target", log);
+        if (!same(native, output)) fail("default-target", targets[a]);
+        /* A block cached for x86_64 is not entered on arm64: the run may fail there for want of an x86_64
+         * loader, but no signal may end it. */
+        if (a) {
+            char cache[1024], pin[1100];
+            path(cache, dir, "blocks");
+            snprintf(pin, sizeof pin, "CX_CACHE_DIR=%s", cache);
+            if (mkdir(cache, 0700)) fail("block-cache", cache);
+            char *bv[90] = {"env", "CX_TAPE_BLOCK_CACHE=1", pin};
+            for (int i = 0; i < args; i++) bv[3 + i] = ev[i];
+            char *tail[] = {"--via-tape", "-b", "lnx/x86_64", "-run", user, 0};
+            for (int i = 0; i < 6; i++) bv[3 + args + i] = tail[i];
+            int rc = run(bv, log, sizeof log);
+            if (rc < 0 || rc >= 126) fail("foreign-block", log);
+            controls++;
+        }
+        for (int t = 0; t < 6; t++)
+            for (int via = 0; via < 2; via++) {
+                char *cv[10];
+                int c = 0;
+                n = args;
+                cv[c++] = cx;
+                if (via) ev[n++] = cv[c++] = "--via-tape";
+                ev[n++] = cv[c++] = "-b";
+                ev[n++] = cv[c++] = (char *)targets[t];
+                ev[n++] = cv[c++] = "-o";
+                ev[n++] = output;
+                cv[c++] = native;
+                ev[n++] = cv[c++] = user;
+                ev[n] = cv[c] = 0;
+                if (run(cv, log, sizeof log)) fail("native-char", log);
+                if (run(ev, log, sizeof log)) fail("hosted-char", log);
+                if (!same(native, output)) fail("char-differs", targets[t]);
+                equal++;
+                char *xv[3] = {output, 0, 0};
+                if (t == 1 && !here) {
+                    if (!qemu) continue;
+                    xv[0] = qemu;
+                    xv[1] = output;
+                }
+                if (t > 1 || (t == 0 && here)) continue;
+                if (run(xv, log, sizeof log) || strncmp(log, t ? char_unsigned : char_signed, strlen(t ? char_unsigned : char_signed))) fail("char-meaning", log);
+            }
+        ran[a] = 1;
+    }
+
+    /* 5. the host-call layer itself: a program of the hosted profile against the ordinary one */
+    char probe[1024], link[1024], ptape[1024], pimage[1024], want[4096];
+    path(probe, dir, "probe.cx");
+    path(link, dir, "link");
+    path(ptape, dir, "probe.tape");
+    path(pimage, dir, "probe.cxtb");
+    spit(probe, host_program, sizeof host_program - 1);
+    if (symlink(probe, link)) fail("probe-link", link);
+    char *pv[] = {cx, "-b", (char *)targets[here], "-o", native, probe, 0};
+    char *qv[] = {driver, "--via-tape", "-b", "lnx/x86_64", "-o", ptape, probe, 0};
+    char *rv[] = {native, probe, link, 0};
+    if (run(pv, log, sizeof log) || run(qv, log, sizeof log)) fail("probe-build", log);
+    if (run(rv, want, sizeof want) != 37 || !strstr(want, "\n1 -1 20 -1 40\n1\nleaving\n")) fail("probe-native", want);
+    for (int a = 0; a < 2; a++) {
+        if (!host[a][0]) continue;
+        unlink(pimage);
+        if (a ? tape_lower_a64_cxtb_unix(ptape, pimage, key, TAPE_CXTB_LNX_A64 | TAPE_CXTB_HOSTED)
+              : tape_lower_x64_cxtb(ptape, pimage, key, TAPE_CXTB_LNX_X64 | TAPE_CXTB_HOSTED)) fail("probe-lower", targets[a]);
+        char *ev[10];
+        int n = 0;
+        for (int i = 0; host[a][i]; i++) ev[n++] = host[a][i];
+        char *tail[] = {"--enter", pimage, hex, "probe", probe, link, 0};
+        for (int i = 0; i < 7; i++) ev[n + i] = tail[i];
+        if (run(ev, log, sizeof log) != 37 || strcmp(log, want)) fail("probe-host-call", log);
+        controls++;
+    }
+
+    /* 6. the image builds the compiler: the same bytes as the native compiler makes */
+    char *sv[80] = {self, "--enter", image[here], hex, cx, "-O2", "-b", "lnx/x86_64", "-o", output};
+    for (int i = 0; i < ns; i++) sv[10 + i] = files[i];
+    av[5] = native;
+    av[6] = files[0];
+    if (run(av, log, sizeof log)) fail("native-self", log);
+    if (run(sv, log, sizeof log)) fail("hosted-self", log);
+    if (!same(native, output)) fail("self-differs", 0);
+    printf("HOSTED_TAPE PASS tape=%s bytes=%ld x86_64=%d arm64=%d equal=%d controls=%d\n", hex, (long)bytes, ran[0], ran[1], equal, controls);
+    return 0;
+}

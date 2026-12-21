@@ -1,5 +1,7 @@
 # AGENTS.md — rules for every agent working in this repository
 
+> Writing cx programs or changing std/pkgs rather than the compiler? Read cx-pkgs docs/AGENT-GUIDE.md first (section 0 gets you running in 5 minutes). This file is the rules for compiler work only.
+
 Read this file and `prd.md` before any work. Each rule exists because it was broken before.
 When a rule says "checked by", that check must stay green; if the check does not exist yet,
 building it is part of the next version. A rule without a check is a defect in this file.

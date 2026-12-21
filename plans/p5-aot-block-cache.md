@@ -17,7 +17,7 @@ Today (`v0.5.125`), `cx run --via-tape` lowers the entire merged program monolit
 
 ---
 
-## 1. Block Binary Format (`CXTB` v1)
+## 1. Block Binary Format (`CXTB` v2)
 
 Every cached block is a single immutable, little-endian, self-contained **data file** (mode `0600`, never `chmod +x`). To support direct file `mmap` on both 4 KiB (x86_64/Linux) and 16 KiB (Apple Silicon / ARM64) hosts, `.text`, `.rodata`, and `.data` file offsets are **16 KiB-aligned** (`0x4000`).
 
@@ -26,10 +26,11 @@ Every cached block is a single immutable, little-endian, self-contained **data f
 | Offset | Size | Field | Description |
 |---:|---:|---|---|
 | 0 | 4 | `magic` | `"CXTB"` (`0x42545843`) |
-| 4 | 2 | `format_ver` | `1` (bump on any incompatible layout change) |
-| 6 | 2 | `arch_os` | Enum: `1=lnx/x86_64`, `2=lnx/arm64`, `3=win/x86_64`, `4=win/arm64`, `5=osx/x86_64`, `6=osx/arm64` |
+| 4 | 2 | `format_ver` | `2` (bump on any incompatible layout change; it is part of every cache key) |
+| 6 | 1 | `arch` | `1=x86_64`, `2=arm64` |
+| 7 | 1 | `os_abi` | `1=Linux`, `2=Darwin`, `3=Windows` |
 | 8 | 4 | `tape_opset` | Tape minor/opset version used to lower this block |
-| 12 | 4 | `flags` | Bit 0: `HAS_ENTRY`; Bit 1: `PIC_ZERO_TEXT_RELOC` (must be `1` in v1); reserved bits must be 0 |
+| 12 | 4 | `flags` | Bit 0: `HAS_ENTRY`; Bit 1: `PIC_ZERO_TEXT_RELOC` (both must be `1`); Bit 2: `HOSTED`; reserved bits must be 0 |
 | 16 | 8 | `file_size` | Exact total file size in bytes (must equal `fstat.st_size`) |
 | 24 | 4 | `text_off` | 16 KiB-aligned offset to `.text` (RX, position-independent, zero text relocs) |
 | 28 | 4 | `text_size` | Byte length of `.text` (cap: `<= 64 MiB`, headroom for `cx.com` compiler blocks) |
@@ -47,13 +48,17 @@ Every cached block is a single immutable, little-endian, self-contained **data f
 | 76 | 4 | `export_count` | Number of exported symbols (cap: `<= 65536`) |
 | 80 | 4 | `strtab_off` | Offset to NUL-terminated UTF-8 string table |
 | 84 | 4 | `strtab_size` | Byte length of string table (cap: `<= 16 MiB`; last byte must be `0x00`) |
-| 88 | 4 | `entry_sym` | Export index of block entry point (`0xffffffff` if library block) |
+| 88 | 4 | `entry_sym` | Export index of the block entry point (`0xffffffff` when there is no export table; the C-ABI entry is the start of `.text`) |
 | 92 | 4 | `reserved` | Must be `0` |
 | 96 | 32 | `sha256` | SHA-256 of bytes `[0..96)` concatenated with `[128..file_size)` |
 | 128 | 32 | `key_digest` | Binary cache key, included in the content digest |
 | 160 | 32 | reserved | Zero on write |
 
-The v1 writer already emits 192 bytes; this is not a format bump. See src/cx_lower_x64.cx at 3a1f490b:840-865,886-893 for the key and digest. The Linux loader (1044-1065) skips a full rehash on a matching non-forced hot index (device, inode, size, mtime seconds and expected key); this is not a claim of per-hit content verification.
+Every writer (`x64_write_cxtb`, `tape_image_cxtb_win`, `darwin_save`) starts the header with `tape_cxtb_begin`, and every loader (`tape_cxtb_load`, `tape_cxtb_load_win`, `dj_read`) checks it with `tape_cxtb_check` before it maps anything. A loader states the one target it runs; an image for another architecture, another OS ABI or another format version, v1 included, is refused by name (`tape_cxtb_refusal`: `magic`, `version`, `target`, `hosted`, `header`, `key`).
+
+A `HOSTED` image makes no system call of its own. Its entry takes a fourth argument, the host call `int64_t (*)(uint64_t op, int64_t a, ... int64_t f)` in the platform C ABI; the low word of `op` is the x86_64 Linux number and the high word the arm64 one, and structures and flags have the x86_64 Linux layout. src/cx_host_call.cx is the Linux side. A loader that passes no host call refuses such an image, and the other way round. Only the compiler's own Tape is built this way (`struct TapeRuntime.hosted`); tools/check-hosted-tape.cx checks it.
+
+The Linux loader's hot path skips a full rehash on a matching non-forced hot index (device, inode, size, mtime seconds and expected key); this is not a claim of per-hit content verification.
 
 ### 1.2 Position-Independent Layout & GOT Addressing (Zero Text Relocations)
 
@@ -70,7 +75,7 @@ Because the relative distance from `.text` to `.rodata` and to the per-block `GO
   - arm64: `ADRP x9, got_slot; LDR x9, [x9, :lo12:got_slot]; BLR x9` (or per-block veneer)
 - **Result**: `.text` has **zero relocations**. On the Linux fast path it can be `mmap`'d directly from the file as `PROT_READ|PROT_EXEC` (`MAP_PRIVATE`), and physical pages are shared across all processes.
 
-Darwin arm64 (arch_os=6) instead uses one process MAP_JIT arena for text, a separate read-only constant mapping and ordinary RW data/BSS/GOT. Its block context in x28 supplies section bases and cross-block entry/context pairs; preserve x27 for envp. Include the x28 ABI in canonical options for target 6 only. No MAP_FIXED overlays or linear address assumption. Darwin x86_64 is target 5. The internal bank and native argument bank in facts/tape-lower-abi.tsv are distinct.
+Darwin arm64 instead uses one process MAP_JIT arena for text, a separate read-only constant mapping and ordinary RW data/BSS/GOT. Its block context in x28 supplies section bases and cross-block entry/context pairs; preserve x27 for envp. Include the x28 ABI in canonical options for that target only. No MAP_FIXED overlays or linear address assumption. The internal bank and native argument bank in facts/tape-lower-abi.tsv are distinct.
 
 ### 1.3 Section Tables
 
@@ -92,7 +97,7 @@ Darwin arm64 (arch_os=6) instead uses one process MAP_JIT arena for text, a sepa
 ### 1.4 Structural Validation (Fail-Closed)
 
 Before allocating or mapping any executable memory, the loader verifies:
-1. `file_size >= 192`, `magic == "CXTB"`, `format_ver == 1`, `arch_os == current_host`, `(flags & 2) != 0`, `reserved == 0`.
+1. `file_size >= 192`, `magic == "CXTB"`, `format_ver == 2`, `arch` and `os_abi` name the current host, `flags` is `3`, or `7` when the loader passes a host call, `reserved == 0`.
 2. `text_off`, `rodata_off`, `data_off` are 16 KiB-aligned; every `(off, size)` range is non-overlapping and strictly within `[192, file_size]` (overflow-safe `off <= file_size && size <= file_size - off`).
 3. `strtab_size > 0 && strtab[strtab_size - 1] == '\0'`; all `name_off < strtab_size`.
 4. Every `RelocEntry` has `src_sec == 2 || src_sec == 4` (zero `.text`/`.rodata` relocations) and `offset + 8` stays strictly inside its source section.
@@ -106,7 +111,7 @@ Each block's cache key is a 64-hex-char SHA-256 digest computed over a canonical
 
 ```
 key = SHA256(
-    "CXTB-KEY-v1\0"
+    "CXTB-KEY-v2\0"
   || u32(tape_ver) || u32(tape_opset)
   || lp_str(target_triple)          // e.g. "lnx/x86_64"
   || lp_str(cx_version_and_build)   // e.g. "v0.5.126+<g3_self_sha256>"

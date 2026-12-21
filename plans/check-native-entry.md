@@ -272,10 +272,9 @@ shared core. It is split into:
   (category "replaced by stricter", the refusal assertion replaced by a detection assertion).
 - Native cells (existing): `macos-arm64` on self-hosted m4pro and `macos-x86_64` on `macos-15-intel`
   (`tools/ci-lane-matrix.cx:71-72`, `cx-behav-gate.yml` `mac-m4pro` job `:633`, entry
-  `ci-behav-gate.cx unix-checks`, `:676`); `windows-x86_64` on `windows-latest` and `windows-arm64` on
-  `windows-11-arm` (`tools/ci-lane-matrix.cx:63-64`, driver `tools/ci-behav-win.cx`); `windows-host.yml`
-  `native` job on `windows-2025` (`:69-71`). The heap gate is added to `unix-checks` (M1) and to
-  `ci-behav-win.cx` (M2). Wine results are not evidence.
+  `ci-behav-gate.cx unix-checks`, `:676`); Windows x86_64 and arm64 use the Behavioural matrix in
+  `tools/ci-lane-matrix.cx` and the native driver `tools/ci-behav-win.cx`. The heap gate is added to
+  `unix-checks` (M1) and `ci-behav-win.cx` (M2). Wine results are not evidence.
 - Windows register preservation: a heap-free AV under `--check` must still end with 0xC0000005 after the
   handler returns `CONTINUE_SEARCH`; a mutant that drops the rsi/rdi save is added to `check-mutation`, and
   if no test kills it, that is reported as a gap rather than hidden (R6).

@@ -1,0 +1,402 @@
+/* The run cache stays bounded and `cx cache clean` empties it, neither at the cost of a program that is
+ * running or about to run.  Run it from the repository root: one check builds changed compilers in the
+ * scratch directory.  Linux and macOS; tools/win-run-diag.cx has the Windows half.
+ * Usage: check-run-cache-gc.cx CX_BIN SCRATCH_DIR
+ */
+#pragma cx use sys.proc
+#pragma cx use sys.fs
+
+static int fails;
+static char cache[600], cx[1024];
+
+static void fail(const char *what, const char *detail) {
+    fprintf(stderr, "RUN_CACHE_GC FAIL %s: %s\n", what, detail);
+    fails++;
+}
+
+static int spit(const char *path, const char *text) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    int bad = fputs(text, f) < 0;
+    return fclose(f) || bad;
+}
+
+/* PATH, and all below it, was last used SECONDS ago.  touch -t takes a civil date, here in UTC. */
+static void age(const char *path, long seconds) {
+    char when[64], *av[] = {"env", "TZ=UTC0", "find", (char *)path, "-exec", "touch", "-c", "-t", when, "{}", "+", 0};
+    long t = (long)time(0) - seconds, z = t / 86400 + 719468, s = t % 86400;
+    long era = z / 146097, doe = z % 146097, yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    long doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
+    long day = doy - (153 * mp + 2) / 5 + 1, month = mp < 10 ? mp + 3 : mp - 9;
+    snprintf(when, sizeof when, "%04ld%02ld%02ld%02ld%02ld.%02ld", yoe + era * 400 + (month <= 2), month, day,
+             s / 3600, s / 60 % 60, s % 60);
+    if (cx_runv_timeout(av, 30, 0, 0)) fail("touch", path);
+}
+
+static const char *in_cache(const char *name) {
+    static char path[4][800];
+    static int turn;
+    turn = (turn + 1) % 4;
+    snprintf(path[turn], sizeof path[turn], "%s/%s", cache, name);
+    return path[turn];
+}
+
+/* An image of the v0.5.147 layout: C repeated names it. */
+static const char *old_image(int c, long bytes, long seconds) {
+    static char path[8][800];
+    static int turn;
+    char name[80], *p = path[turn = (turn + 1) % 8];
+    memset(name, c, 67);
+    memcpy(name, "rc-", 3);
+    strcpy(name + 67, ".bin");
+    snprintf(p, sizeof path[0], "%s", in_cache(name));
+    FILE *f = fopen(p, "wb");
+    if (!f || fseek(f, bytes - 1, SEEK_SET) || fputc(1, f) != 1 || fclose(f)) fail("write", p);
+    age(p, seconds);
+    return p;
+}
+
+static void present(const char *what, const char *path, int want) {
+    if ((access(path, F_OK) == 0) != want) fail(what, path);
+}
+
+static void run(const char *src, const char *want) {
+    char *av[] = {cx, "-run", (char *)src, 0}, *out = 0;
+    size_t n = 0;
+    if (cx_runv_timeout(av, 20, &out, &n) || !out || strcmp(out, want)) fail(src, out ? out : "no output");
+    free(out);
+}
+
+/* The key directory that holds NAME. */
+static int key_of(const char *name, char *key, size_t cap) {
+    DIR *d = opendir(cache);
+    struct dirent *e;
+    int found = 0;
+    while (d && (e = readdir(d))) {
+        char p[900];
+        snprintf(p, sizeof p, "%s/%s/%s", cache, e->d_name, name);
+        if (access(p, X_OK)) continue;
+        found++;
+        snprintf(key, cap, "%s/%s", cache, e->d_name);
+    }
+    if (d) closedir(d);
+    return found;
+}
+
+/* Start SRC and wait until it says it is up; it starts itself again once the file "go" exists. */
+static const char waits[] =
+    "#include <stdio.h>\n#include <unistd.h>\n#include <fcntl.h>\n"
+    "int main(int argc, char **argv) {\n"
+    "    char *again[] = {argv[0], \"again\", 0};\n"
+    "    if (argc == 2) return 23;\n"
+    "    close(open(\"up\", O_CREAT | O_WRONLY, 0600));\n"
+    "    for (int i = 0; i < 1500 && access(\"go\", 0); i++) usleep(20000);\n"
+    "    execv(argv[0], again);\n"
+    "    return 90;\n}\n";
+
+static int start(const char *src) {
+    unlink("up");
+    unlink("go");
+    char *av[] = {cx, "-run", (char *)src, 0};
+    int pid = sy_spawn(av);
+    if (pid <= 1) fail("spawn", src);
+    for (int i = 0; i < 1000 && access("up", F_OK); i++) usleep(20000);
+    return pid;
+}
+
+static void finish(int pid, const char *what) {
+    int exited = 0, code = -1;
+    if (spit("go", "") || sy_wait_status(pid, 0, &exited, &code, 0) != pid || !exited || code != 23) fail(what, "the running program could not start itself again");
+}
+
+static int cleaned(const char *want) {
+    char *av[] = {cx, "cache", "clean", 0}, *out = 0;
+    size_t n = 0;
+    int rc = cx_runv_timeout(av, 30, &out, &n), removed = -1;
+    const char *p = out ? strstr(out, ": removed ") : 0;
+    if (rc || !p || (want && !strstr(out, want))) fail("cx cache clean", out ? out : "no output");
+    else removed = atoi(p + 10);
+    free(out);
+    return removed;
+}
+
+/* A cache far over its cap shrinks to it within a few misses, though one pass stops after a while. */
+static void backlog(void) {
+    enum { MANY = 20000 };
+    char name[96], src[32], text[64], home[600];
+    snprintf(home, sizeof home, "%s", cache);
+    strcat(cache, "-big");
+    if (mkdir(cache, 0700) || setenv("CX_RUN_CACHE_DIR", cache, 1)) { fail("mkdir", cache); return; }
+    for (int i = 0; i < MANY; i++) {
+        snprintf(name, sizeof name, "rc-%064d.bin", i);
+        int fd = open(in_cache(name), O_WRONLY | O_CREAT, 0600);
+        if (fd < 0 || close(fd)) { fail("open", name); return; }
+    }
+    age(cache, 40 * 86400);
+    int left = 0;
+    for (int i = 0; i < 6; i++) {
+        snprintf(src, sizeof src, "big%d.c", i);
+        snprintf(text, sizeof text, "int main(void) { puts(\"%d\"); return 0; }\n", i);
+        if (spit(src, text)) return;
+        snprintf(text, sizeof text, "%d\n", i);
+        run(src, text);
+    }
+    DIR *d = opendir(cache);
+    struct dirent *e;
+    while (d && (e = readdir(d))) left += !strncmp(e->d_name, "rc-", 3);
+    if (d) closedir(d);
+    if (left) { snprintf(text, sizeof text, "%d of %d left", left, MANY); fail("backlog", text); }
+    present("backlog", in_cache(".gc.stamp"), 1);
+    strcpy(cache, home);
+    setenv("CX_RUN_CACHE_DIR", cache, 1);
+}
+
+/* The output of a child started by sy_spawn_pipe; 0 when it did not end with status 0. */
+static int collect(int pid, int fd, char *buf, int cap) {
+    int n = 0, got, exited = 0, code = -1;
+    while (n < cap - 1 && (got = (int)sy_read(fd, buf + n, cap - 1 - n)) > 0) n += got;
+    buf[n] = 0;
+    sy_close(fd);
+    return sy_wait_status(pid, 0, &exited, &code, 0) == pid && exited && !code;
+}
+
+/* 160 runs of four cached programs, eight at a time, each eight around two that empty the cache. */
+static void race(void) {
+    char name[32], text[96], want[4][16], key[800], buf[1200];
+    int good = 0, removed = 0;
+    for (int i = 0; i < 4; i++) {
+        snprintf(name, sizeof name, "race%d.c", i);
+        snprintf(text, sizeof text, "int main(void) { puts(\"race-%d\"); return 0; }\n", i);
+        snprintf(want[i], sizeof want[i], "race-%d\n", i);
+        if (spit(name, text)) fail("write", name);
+        run(name, want[i]);
+    }
+    for (int round = 0; round < 20; round++) {
+        int pid[10], fd[10];
+        /* old enough to be cleaned, too fresh to be renewed */
+        for (int i = 0; i < 4; i++) {
+            snprintf(name, sizeof name, "race%d", i);
+            if (key_of(name, key, sizeof key)) age(key, 60);
+        }
+        for (int i = 0; i < 10; i++) {
+            int cleaner = i == 2 || i == 7;
+            snprintf(name, sizeof name, "race%d.c", i % 4);
+            char *program[] = {cx, "-run", name, 0}, *clean[] = {cx, "cache", "clean", 0};
+            pid[i] = sy_spawn_pipe(cleaner ? clean : program, 0, 0, &fd[i], 0);
+            if (pid[i] <= 1) { fail("race", "spawn"); return; }
+        }
+        for (int i = 0; i < 10; i++) {
+            int ok = collect(pid[i], fd[i], buf, sizeof buf);
+            if (i == 2 || i == 7) {
+                /* the second cleaner may find the first one at work */
+                char *p = strstr(buf, ": removed ");
+                if (p) removed += atoi(p + 10);
+            } else good += ok && !strcmp(buf, want[i % 4]);
+        }
+    }
+    printf("RUN_CACHE_RACE correct=%d/160 removed=%d\n", good, removed);
+    if (good != 160 || removed < 4) fail("race", "runs were wrong or nothing was removed meanwhile");
+}
+
+static char *slurp(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    char *text = n > 0 ? (char *)malloc((size_t)n + 1) : 0;
+    rewind(f);
+    if (text && fread(text, 1, (size_t)n, f) != (size_t)n) { free(text); text = 0; }
+    if (text) text[n] = 0;
+    fclose(f);
+    return text;
+}
+
+/* TEXT with its only OLD replaced. */
+static char *changed(char *text, const char *old, const char *new_text) {
+    char *at = text ? strstr(text, old) : 0;
+    if (!at || strstr(at + 1, old)) { fail("source anchor", old); free(text); return 0; }
+    size_t head = (size_t)(at - text), size = strlen(text) + strlen(new_text) + 1;
+    char *out = (char *)malloc(size);
+    if (out) {
+        memcpy(out, text, head);
+        snprintf(out + head, size - head, "%s%s", new_text, at + strlen(old));
+    }
+    free(text);
+    return out;
+}
+
+/* Another cx takes the image between the probe of a hit and exec.  No run hits that window reliably, so a
+ * compiler built from a copy of the sources moves the image away right there; the product has no switch
+ * for it.  RETRY 0 also removes the recompilation, and must then be seen to fail.  The same compilers stop
+ * a collecting pass after one entry, which the product does only when removing takes long. */
+static int taken_build(const char *scratch, int retry, int *fd) {
+    char root[600], dir[640], path[700], exe[700];
+    snprintf(root, sizeof root, "%s/%s", scratch, retry ? "taken" : "taken-no-retry");
+    snprintf(dir, sizeof dir, "%s/", root);
+    snprintf(exe, sizeof exe, "%s/cx", root);
+    char *copy[] = {"cp", "-R", "src", "cli", "include", "cxroot.tsv", "std.lock.tsv", dir, 0};
+    char *text = 0, *list = 0, *av[40] = {cx, "-o", exe};
+    if (mkdir(root, 0700) || cx_runv_timeout(copy, 20, 0, 0)) { fail("copy", root); return -1; }
+    snprintf(path, sizeof path, "%s/src/cx_main.cx", root);
+    text = changed(slurp(path), "        else if (cache_hit)\n            cached_rc = cx_cli_execute(",
+                   "        else if (cache_hit) {\n            char moved[600];\n"
+                   "            snprintf(moved, sizeof moved, \"%s.moved\", cache_exe);\n"
+                   "            rename(cache_exe, moved);\n        }\n"
+                   "        if (cache_hit > 0)\n            cached_rc = cx_cli_execute(");
+    if (text && !retry) text = changed(text, "access(cache_exe, 0)) cache_hit = 0;", "0) cache_hit = 0;");
+    if (!text || spit(path, text)) { fail("change", path); free(text); return -1; }
+    free(text);
+    snprintf(path, sizeof path, "%s/src/cx_run_cache.cx", root);
+    text = changed(slurp(path), "RC_BUDGET_US = 500000,", "RC_BUDGET_US = -1,");
+    if (!text || spit(path, text)) { fail("change", path); free(text); return -1; }
+    free(text);
+    list = slurp("src/selfhost-sources.txt");
+    int k = 3;
+    for (char *p = list ? strtok(list, " \n") : 0; p && k < 39; p = strtok(0, " \n")) av[k++] = p;
+    av[k] = 0;
+    int pid = sy_spawn_pipe(av, root, 0, fd, 0);
+    if (pid <= 1) fail("spawn", root);
+    free(list);
+    return pid;
+}
+
+/* A pass that stopped early leaves no stamp, and each following miss goes on where it stopped. */
+static void short_passes(const char *exe, const char *root) {
+    char path[700], text[64];
+    const char *old[4];
+    for (int i = 0; i < 4; i++) old[i] = old_image('a' + i, 10, (40 - i) * 86400L);
+    for (int i = 0; i < 4; i++) {
+        snprintf(path, sizeof path, "%s/pass%d.c", root, i);
+        snprintf(text, sizeof text, "int main(void) { return %d; }\n", 40 + i);
+        char *av[] = {(char *)exe, "-run", path, 0};
+        if (spit(path, text) || cx_runv_timeout(av, 20, 0, 0) != 40 + i) fail("short pass", path);
+        for (int k = 0; k < 4; k++) present("short pass", old[k], k > i);
+    }
+}
+
+static void taken_image(const char *scratch, int retry, int pid, int fd) {
+    char root[600], path[700], exe[700], key[800], image[900], moved[920], home[600], log[4096];
+    char *out = 0;
+    size_t n = 0;
+    snprintf(root, sizeof root, "%s/%s", scratch, retry ? "taken" : "taken-no-retry");
+    snprintf(exe, sizeof exe, "%s/cx", root);
+    if (pid <= 1) return;
+    if (!collect(pid, fd, log, sizeof log)) { fail("build", log); return; }
+
+    snprintf(home, sizeof home, "%s", cache);
+    snprintf(cache, sizeof cache, "%s/cache", root);
+    snprintf(path, sizeof path, "%s/moved.c", root);
+    if (mkdir(cache, 0700) || setenv("CX_RUN_CACHE_DIR", cache, 1) ||
+        spit(path, "int main(int argc, char **argv) { printf(\"%d %s\\n\", argc, argv[argc - 1]); return 23; }\n")) fail("setup", root);
+    for (int tape = 0; tape < 2; tape++) {
+        char *run_it[] = {exe, "run", tape ? "--via-tape" : "--engine=logic", path, "--", "two words", 0};
+        for (int warm = 0; warm < 2; warm++) {
+            out = 0;
+            int rc = cx_runv_timeout(run_it, 20, &out, &n);
+            int right = rc == 23 && out && !strcmp(out, "2 two words\n");
+            if (right != (!warm || retry)) fail(retry || !warm ? "image taken before exec" : "negative control passed", out ? out : "no output");
+            free(out);
+        }
+        /* it did happen, and the image is back exactly when the program was compiled again */
+        if (key_of("moved.moved", key, sizeof key) != 1) { fail("image was not moved", root); break; }
+        snprintf(image, sizeof image, "%s/moved", key);
+        snprintf(moved, sizeof moved, "%s/moved.moved", key);
+        present(retry ? "image compiled again" : "negative control", image, retry);
+        unlink(moved);
+    }
+    if (retry) {
+        unlink(in_cache(".gc.stamp"));
+        short_passes(exe, root);
+    }
+    strcpy(cache, home);
+}
+
+int main(int argc, char **argv) {
+    if (argc != 3 || argv[2][0] != '/') {
+        fprintf(stderr, "usage: check-run-cache-gc.cx CX_BIN SCRATCH_DIR\n");
+        return 2;
+    }
+    if (!realpath(argv[1], cx)) return 2;
+    /* the two builds are the longest part of this check: run them side by side */
+    int fd[2] = {-1, -1}, pid_retry = taken_build(argv[2], 1, &fd[0]), pid_plain = taken_build(argv[2], 0, &fd[1]);
+    taken_image(argv[2], 1, pid_retry, fd[0]);
+    taken_image(argv[2], 0, pid_plain, fd[1]);
+    if (chdir(argv[2]) || !getcwd(cache, 500)) return 2;
+    strcat(cache, "/cache");
+    if (mkdir(cache, 0700) || setenv("CX_RUN_CACHE_DIR", cache, 1) || setenv("CX_RUN_CACHE_MAX_MB", "2", 1)) return 2;
+    const char *stamp = in_cache(".gc.stamp"), *lock = in_cache(".gc.lock");
+    char stamp_at[800], lock_at[800], key[800], hot[800];
+    snprintf(stamp_at, sizeof stamp_at, "%s", stamp);
+    snprintf(lock_at, sizeof lock_at, "%s", lock);
+    enum { MB = 1000000, DAY = 86400 };
+    if (spit("waits.c", waits) || spit("one.c", "int main(void) { puts(\"one\"); return 0; }\n") ||
+        spit("two.c", "int main(void) { puts(\"two\"); return 0; }\n") || spit("three.c", "int main(void) { puts(\"three\"); return 0; }\n") ||
+        spit("four.c", "int main(void) { puts(\"four\"); return 0; }\n")) return 2;
+
+    /* age and cap: least recently used first, without the running program, without other people's files */
+    int pid = start("waits.c");
+    if (key_of("waits", key, sizeof key) != 1) fail("start", "waits.c");
+    age(key, 40 * DAY);
+    const char *a = old_image('a', 10, 31 * DAY), *b = old_image('b', MB, 5 * DAY), *c = old_image('c', MB, 3 * DAY), *d = old_image('d', MB, 2 * DAY);
+    char foreign[800], shortname[800];
+    snprintf(foreign, sizeof foreign, "%s", in_cache("notes.txt"));
+    snprintf(shortname, sizeof shortname, "%s", in_cache("rc-1.bin"));
+    if (spit(foreign, "mine\n") || spit(shortname, "mine\n")) return 2;
+    age(foreign, 90 * DAY);
+    age(shortname, 90 * DAY);
+    unlink(stamp_at);
+    run("one.c", "one\n");
+    present("unused for 31 days", a, 0);
+    present("least recently used over the cap", b, 0);
+    present("within the cap", c, 1);
+    present("within the cap", d, 1);
+    present("not a cache entry", foreign, 1);
+    present("not a cache entry", shortname, 1);
+    present("stamp", stamp_at, 1);
+    present("lock left behind", lock_at, 0);
+    finish(pid, "collect");
+
+    /* once a day, one at a time, and a dead owner's lock does not stop it for good */
+    a = old_image('a', 10, 31 * DAY);
+    run("two.c", "two\n");
+    present("second pass on one day", a, 1);
+    age(stamp_at, 2 * DAY);
+    if (spit(lock_at, "")) return 2;
+    run("three.c", "three\n");
+    present("another cx holds the lock", a, 1);
+    age(lock_at, DAY);
+    run("four.c", "four\n");
+    present("stale lock", a, 0);
+    present("stale lock left behind", lock_at, 0);
+
+    /* a hit renews the entry and starts the same image */
+    struct stat before, after;
+    if (key_of("one", key, sizeof key) != 1) fail("key", "one");
+    snprintf(hot, sizeof hot, "%s/one", key);
+    age(key, 5 * DAY);
+    if (stat(hot, &before)) fail("stat", hot);
+    run("one.c", "one\n");
+    if (stat(hot, &after) || before.st_ino != after.st_ino || before.st_mtime != after.st_mtime) fail("warm run", hot);
+    if (stat(key, &after) || time(0) - after.st_mtime > 60) fail("a hit does not renew", key);
+
+    /* no usable stamp: every run still works */
+    if (unlink(stamp_at) || mkdir(stamp_at, 0700)) return 2;
+    age(stamp_at, 2 * DAY);
+    if (spit("five.c", "int main(void) { puts(\"five\"); return 0; }\n")) return 2;
+    run("five.c", "five\n");
+    rmdir(stamp_at);
+
+    /* clean: everything but the running program */
+    pid = start("waits.c");
+    age(cache, 60);             /* so that only running keeps its image */
+    if (cleaned("; kept 1 ") < 6) fail("clean", "removed too little");
+    present("clean", c, 0);
+    present("clean", foreign, 1);
+    if (key_of("one", key, sizeof key) || key_of("waits", key, sizeof key) != 1) fail("clean", "wrong entries left");
+    finish(pid, "clean");
+    backlog();
+    race();
+    if (fails) return 1;
+    printf("RUN_CACHE_GC PASS age=1 cap=1 running=2 daily=1 lock=2 renew=1 clean=1 backlog=1 short_pass=4 taken=2 taken_neg=2 race=160\n");
+    return 0;
+}
