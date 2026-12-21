@@ -31,6 +31,8 @@ In a matched Linux ARM64 self-build, folding deferred immediates reduced the Tap
 
 The unsigned six-target `cx.com` grew from 5,325,344 to 5,452,800 bytes across the release, including expanded Windows host support. The mini bootstrap grew from 732,784 to 750,768 bytes.
 
+The bootstrap compiler is temporarily pinned to v0.5.145 to avoid the v0.5.146 macOS directory-reading regression. The pin will move to v0.5.147 after publication.
+
 ## Verification
 
 All 13 previously recorded pointer-width refusals were resolved without extending their deadlines. The Linux x86_64 width matrix matched all 400 cases. The backend comparison now checks the module inventory: 151 modules across six targets, with 897 dual successes, seven registered splits and two known dual failures. CI retired Namespace runner labels in favor of GitHub-hosted runners.
