@@ -1,0 +1,388 @@
+/* tools/check-l0-reachable-ops.cx -- Static L0 host-op source-caller coverage gate (cx#9 r2).
+ * Verifies:
+ *   1. Every op in the explicit caller-to-op map whose source-level caller appears in
+ *      src/selfhost-sources.txt (outside strings/comments) is present in BOTH
+ *      facts/cx-host-ops.tsv and src/cx_l0_core.cx (l0_ops[], outside comments), with
+ *      exact 64-bit packed op hex matching (a64 << 32) | x64.
+ *   2. Reverse coverage: every row of facts/cx-host-ops.tsv (all 38 rows: 35 linux + 3 l0)
+ *      is accounted for by either a source-caller mapping or an explicit runtime/L0 reason.
+ *   3. No silent shrinking: unreadable manifest entries, overlong paths, or >MAX_SRCS
+ *      manifest entries fail explicitly.
+ *   4. Built-in negative controls:
+ *      - single-op removal of getcwd from both tables -> missing==1, exact op=="getcwd";
+ *      - single-op removal of getcwd from l0_ops[] only -> missing==1, exact op=="getcwd";
+ *      - renamed op removal (openat from both tables, called via open/fopen) -> missing==1, exact op=="openat";
+ *      - x64=-1 op removal (read from both tables) -> missing==1, exact op=="read";
+ *      - missing manifest file -> explicit error (rc < 0). */
+#pragma cx use gate_tmp
+
+#define MAX_OPS 128
+#define MAX_SRCS 128
+
+struct OpRow {
+    char hex[20];
+    char name[64];
+    unsigned long long x64;
+    unsigned long long a64;
+    char kind[16];
+};
+
+struct CallerMap {
+    const char *op_name;
+    const char *callers; /* comma-separated source-level call names, or 0 if runtime/L0-only */
+    const char *reason;  /* non-null if runtime/L0-only (not called directly by name in L2) */
+};
+
+/* Explicit mapping covering all 38 rows of facts/cx-host-ops.tsv. */
+static const struct CallerMap g_caller_map[] = {
+    { "read",          "read,fread,fgets,fgetc,getc",            0 },
+    { "write",         "write,fwrite,printf,fprintf,puts,fputs", 0 },
+    { "close",         "close,fclose",                           0 },
+    { "fstat",         "fstat",                                  0 },
+    { "lseek",         "lseek,fseek,ftell",                      0 },
+    { "mmap",          "mmap,__mmap,malloc,calloc,realloc",      0 },
+    { "mprotect",      "mprotect,__mprotect",                    0 },
+    { "munmap",        "munmap,__munmap,free",                   0 },
+    { "ioctl",         "ioctl,isatty",                           "src/cx_tape_front.cx:3057 / src/cx_codegen_x86_64.cx:8325 (isatty)" },
+    { "getpid",        "getpid",                                 0 },
+    { "clone",         "fork,clone",                             "src/cx_asm_x86_64.cx:18 / src/cx_asm_arm64.cx:31 (Tape clone)" },
+    { "execve",        "execve,execv,execvp",                    0 },
+    { "wait4",         "waitpid,wait4,wait",                     "src/cx_cli_host.cx:181,221 (waitpid)" },
+    { "kill",          "kill",                                   "src/cx_cli_host.cx:223,229 (kill)" },
+    { "fcntl",         "fcntl",                                  "src/cx_codegen_x86_64.cx:8198 / src/cx_tape_front.cx (fcntl builtin)" },
+    { "fsync",         "fsync",                                  0 },
+    { "getcwd",        "getcwd",                                 0 },
+    { "geteuid",       "geteuid",                                0 },
+    { "setpgid",       "setpgid",                                "src/cx_cli_host.cx:196,217 (setpgid)" },
+    { "getdents64",    "getdents64,opendir,readdir",             0 },
+    { "clock_gettime", "clock_gettime,time",                     0 },
+    { "exit_group",    "exit,_exit,exit_group",                  0 },
+    { "openat",        "open,fopen,openat",                      0 },
+    { "mkdirat",       "mkdir,mkdirat",                          0 },
+    { "newfstatat",    "stat,lstat,newfstatat",                  0 },
+    { "unlinkat",      "unlink,rmdir,remove,unlinkat",           0 },
+    { "renameat",      "rename,renameat",                        0 },
+    { "fchmodat",      "chmod,fchmodat",                         0 },
+    { "faccessat",     "access,faccessat",                       0 },
+    { "ppoll",         "poll,ppoll",                             "src/cx_codegen_arm64.cx:3915 / src/cx_tape_front.cx (ppoll)" },
+    { "dup3",          "dup2,dup3",                              "src/cx_tape_runtime.src:208 (dup2 -> dup3)" },
+    { "pipe2",         "pipe,pipe2",                             "src/cx_tape_front.cx:5394 (pipe2)" },
+    { "prlimit64",     "prlimit64,setrlimit,getrlimit",          "src/cx_tape_front.cx:10393 (prlimit64 RLIMIT_STACK)" },
+    { "getrandom",     "getrandom",                              "no caller found in src/; retained host-op table entry" },
+    { "readlinkat",    "readlink,readlinkat,realpath",           0 },
+    { "host_target",   "__cx_host_call",                         "L0 host_target op" },
+    { "blob",          "__cx_host_call",                         "L0 blob op" },
+    { "spawn",         "__cx_host_call",                         "L0 spawn op" },
+    { 0, 0, 0 }
+};
+
+static char *slurp_file(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return 0; }
+    long sz = ftell(f);
+    if (sz < 0) { fclose(f); return 0; }
+    rewind(f);
+    char *buf = malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return 0; }
+    size_t got = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    if (got != (size_t)sz) { free(buf); return 0; }
+    buf[sz] = 0;
+    return buf;
+}
+
+static int is_id_ch(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+
+/* Return 1 if src contains identifier call `name(` outside strings and comments. */
+static int mentions_call(const char *src, const char *name) {
+    size_t nlen = strlen(name);
+    const char *p = src;
+    while (*p) {
+        if (*p == '/' && p[1] == '/') {
+            p += 2;
+            while (*p && *p != '\n') p++;
+        } else if (*p == '/' && p[1] == '*') {
+            p += 2;
+            while (*p && !(*p == '*' && p[1] == '/')) p++;
+            if (*p) p += 2;
+        } else if (*p == '"' || *p == '\'') {
+            char q = *p++;
+            while (*p && *p != q) {
+                if (*p == '\\' && p[1]) p += 2;
+                else p++;
+            }
+            if (*p) p++;
+        } else if (is_id_ch(*p)) {
+            const char *s = p;
+            while (is_id_ch(*p)) p++;
+            if ((size_t)(p - s) == nlen && !memcmp(s, name, nlen)) {
+                const char *q = p;
+                while (*q == ' ' || *q == '\t') q++;
+                if (*q == '(') return 1;
+            }
+        } else {
+            p++;
+        }
+    }
+    return 0;
+}
+
+static int mentions_any_caller(char **srcs, int nsrcs, const char *csv) {
+    if (!csv) return 0;
+    const char *p = csv;
+    while (*p) {
+        const char *comma = strchr(p, ',');
+        size_t len = comma ? (size_t)(comma - p) : strlen(p);
+        if (len > 0 && len < 64) {
+            char name[64];
+            memcpy(name, p, len);
+            name[len] = 0;
+            for (int i = 0; i < nsrcs; i++) {
+                if (mentions_call(srcs[i], name)) return 1;
+            }
+        }
+        if (!comma) break;
+        p = comma + 1;
+    }
+    return 0;
+}
+
+static int load_host_ops(const char *tsv_text, struct OpRow *rows, int cap) {
+    const char *p = strchr(tsv_text, '\n');
+    if (!p) return -1;
+    int n = 0;
+    for (p++; *p; ) {
+        const char *nl = strchr(p, '\n');
+        if (n >= cap) return -1;
+        unsigned long long op_val = 0, x64 = 0, a64 = 0;
+        char args[128];
+        if (sscanf(p, "%18s\t%63[^\t]\t%127[^\t]\t%llu\t%llu\t%15[^\r\n]",
+                   rows[n].hex, rows[n].name, args, &x64, &a64, rows[n].kind) != 6)
+            return -1;
+        if (strlen(rows[n].hex) != 18 || sscanf(rows[n].hex, "%llx", &op_val) != 1) return -1;
+        if (op_val != ((a64 << 32) | x64)) return -1;
+        rows[n].x64 = x64;
+        rows[n].a64 = a64;
+        n++;
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return n;
+}
+
+/* Search l0_ops[] in src/cx_l0_core.cx while skipping C comments. */
+static int core_has_op(const char *core_text, const char *hex) {
+    const char *q = strstr(core_text, "static const uint64_t l0_ops[] = {");
+    if (!q) return 0;
+    const char *end = strstr(q, "};");
+    if (!end) return 0;
+    size_t hlen = strlen(hex);
+    const char *p = q;
+    while (p < end) {
+        if (*p == '/' && p + 1 < end && p[1] == '/') {
+            p += 2;
+            while (p < end && *p != '\n') p++;
+        } else if (*p == '/' && p + 1 < end && p[1] == '*') {
+            p += 2;
+            while (p + 1 < end && !(*p == '*' && p[1] == '/')) p++;
+            if (p + 1 < end) p += 2;
+        } else if (p + hlen <= end && !memcmp(p, hex, hlen) &&
+                   (p == q || !is_id_ch(p[-1])) &&
+                   (p + hlen == end || !is_id_ch(p[hlen]))) {
+            return 1;
+        } else {
+            p++;
+        }
+    }
+    return 0;
+}
+
+/* Remove only the exact single occurrence of `needle` (preserving all other ops on the same line). */
+static char *erase_exact_token(const char *text, const char *needle) {
+    size_t n = strlen(text), k = strlen(needle);
+    char *out = malloc(n + 1);
+    if (!out) return 0;
+    memcpy(out, text, n + 1);
+    char *hit = strstr(out, needle);
+    if (hit) memset(hit, ' ', k);
+    return out;
+}
+
+static char *remove_tsv_row(const char *text, const char *op_name) {
+    char pat[80];
+    snprintf(pat, sizeof pat, "\t%s\t", op_name);
+    size_t n = strlen(text);
+    char *out = malloc(n + 1);
+    if (!out) return 0;
+    char *dst = out;
+    const char *p = text;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p + 1) : strlen(p);
+        const char *hit = strstr(p, pat);
+        if (!(hit && hit < p + len)) {
+            memcpy(dst, p, len);
+            dst += len;
+        }
+        p += len;
+    }
+    *dst = 0;
+    return out;
+}
+
+static int check_coverage(const char *host_ops_tsv, const char *l0_core_text,
+                          const char *manifest_text, const struct CallerMap *map, int quiet,
+                          int *out_checked, int *out_missing, int *out_unmapped, int *out_unjustified,
+                          char *first_missing, size_t first_cap) {
+    struct OpRow ops[MAX_OPS];
+    int nops = load_host_ops(host_ops_tsv, ops, MAX_OPS);
+    if (nops <= 0) return -1;
+
+    char *srcs[MAX_SRCS];
+    int nsrcs = 0;
+    const char *mp = manifest_text;
+    while (*mp) {
+        const char *nl = strchr(mp, '\n');
+        size_t len = nl ? (size_t)(nl - mp) : strlen(mp);
+        while (len > 0 && (mp[len - 1] == '\r' || mp[len - 1] == ' ' || mp[len - 1] == '\t')) len--;
+        if (len > 0 && mp[0] != '#') {
+            if (len >= 256 || nsrcs >= MAX_SRCS) {
+                if (!quiet) fprintf(stderr, "L0_REACHABLE_OPS FAIL manifest cap/path\n");
+                for (int i = 0; i < nsrcs; i++) free(srcs[i]);
+                return -2;
+            }
+            char path[256];
+            memcpy(path, mp, len);
+            path[len] = 0;
+            char *buf = slurp_file(path);
+            if (!buf) {
+                if (!quiet) fprintf(stderr, "L0_REACHABLE_OPS FAIL unreadable manifest source: %s\n", path);
+                for (int i = 0; i < nsrcs; i++) free(srcs[i]);
+                return -3;
+            }
+            srcs[nsrcs++] = buf;
+        }
+        if (!nl) break;
+        mp = nl + 1;
+    }
+
+    int checked = 0, missing = 0, unmapped = 0, unjustified = 0;
+    if (first_missing && first_cap) first_missing[0] = 0;
+
+    /* Forward check: EVERY mapped op must exist in BOTH tables (regardless of called),
+     * and any op with called==0 must have a non-empty reason. */
+    for (int m = 0; map[m].op_name; m++) {
+        checked++;
+        int called = mentions_any_caller(srcs, nsrcs, map[m].callers);
+        if (!called && (!map[m].reason || !map[m].reason[0])) {
+            unjustified++;
+            if (!quiet) fprintf(stderr, "L0_REACHABLE_OPS UNJUSTIFIED op=%s\n", map[m].op_name);
+        }
+        int found = 0;
+        for (int j = 0; j < nops; j++) {
+            if (!strcmp(ops[j].name, map[m].op_name) &&
+                core_has_op(l0_core_text, ops[j].hex)) {
+                found = 1;
+                break;
+            }
+        }
+        if (!found) {
+            missing++;
+            if (first_missing && first_cap && !first_missing[0])
+                snprintf(first_missing, first_cap, "%s", map[m].op_name);
+            if (!quiet) fprintf(stderr, "L0_REACHABLE_OPS MISSING op=%s\n", map[m].op_name);
+        }
+    }
+
+    /* Reverse check: every row of facts/cx-host-ops.tsv must be covered in map. */
+    for (int j = 0; j < nops; j++) {
+        int mapped = 0;
+        for (int m = 0; map[m].op_name; m++) {
+            if (!strcmp(ops[j].name, map[m].op_name)) { mapped = 1; break; }
+        }
+        if (!mapped) {
+            unmapped++;
+            if (!quiet) fprintf(stderr, "L0_REACHABLE_OPS UNMAPPED host_op=%s\n", ops[j].name);
+        }
+    }
+
+    for (int i = 0; i < nsrcs; i++) free(srcs[i]);
+    if (out_checked) *out_checked = checked;
+    if (out_missing) *out_missing = missing;
+    if (out_unmapped) *out_unmapped = unmapped;
+    if (out_unjustified) *out_unjustified = unjustified;
+    return (missing == 0 && unmapped == 0 && unjustified == 0) ? 0 : 1;
+}
+
+static int run_neg_remove(const char *host_ops, const char *l0_core, const char *manifest,
+                          const char *op_name, const char *op_hex, int remove_tsv) {
+    char *mut_ops = remove_tsv ? remove_tsv_row(host_ops, op_name) : strdup(host_ops);
+    char *mut_core = erase_exact_token(l0_core, op_hex);
+    int ch = 0, mi = 0, un = 0, uj = 0;
+    char first[64];
+    int rc = check_coverage(mut_ops, mut_core, manifest, g_caller_map, 1, &ch, &mi, &un, &uj, first, sizeof first);
+    free(mut_ops);
+    free(mut_core);
+    return rc == 1 && mi == 1 && !strcmp(first, op_name);
+}
+
+int main(void) {
+    char *host_ops = slurp_file("facts/cx-host-ops.tsv");
+    char *l0_core = slurp_file("src/cx_l0_core.cx");
+    char *manifest = slurp_file("src/selfhost-sources.txt");
+    if (!host_ops || !l0_core || !manifest) {
+        fprintf(stderr, "L0_REACHABLE_OPS FAIL read inputs\n");
+        return 2;
+    }
+
+    int checked = 0, missing = 0, unmapped = 0, unjustified = 0;
+    char first[64];
+    int rc = check_coverage(host_ops, l0_core, manifest, g_caller_map, 0,
+                            &checked, &missing, &unmapped, &unjustified, first, sizeof first);
+    if (rc < 0) {
+        free(host_ops); free(l0_core); free(manifest);
+        fprintf(stderr, "L0_REACHABLE_OPS FAIL rc=%d neg=skipped\n", rc);
+        return 1;
+    }
+
+    int neg_getcwd_both = run_neg_remove(host_ops, l0_core, manifest, "getcwd", "0x000000110000004f", 1);
+    int neg_getcwd_core = run_neg_remove(host_ops, l0_core, manifest, "getcwd", "0x000000110000004f", 0);
+    int neg_openat_both = run_neg_remove(host_ops, l0_core, manifest, "openat", "0x0000003800000101", 1);
+    int neg_read_both   = run_neg_remove(host_ops, l0_core, manifest, "read",   "0x0000003f00000000", 1);
+    int neg_clone_both  = run_neg_remove(host_ops, l0_core, manifest, "clone",  "0x000000dc00000038", 1);
+
+    /* Negative control: uncalled op with reason==0 must fail (unjustified >= 1) */
+    struct CallerMap bad_map[2];
+    bad_map[0].op_name = "clone";
+    bad_map[0].callers = "fork,clone";
+    bad_map[0].reason = 0;
+    bad_map[1].op_name = 0; bad_map[1].callers = 0; bad_map[1].reason = 0;
+    int u_ch = 0, u_mi = 0, u_un = 0, u_uj = 0;
+    int u_rc = check_coverage(host_ops, l0_core, manifest, bad_map, 1, &u_ch, &u_mi, &u_un, &u_uj, first, sizeof first);
+    int neg_unjustified = (u_rc == 1 && u_uj == 1);
+
+    /* Negative control: missing manifest file must fail explicitly */
+    int m_ch = 0, m_mi = 0, m_un = 0, m_uj = 0;
+    int neg_missing_src = (check_coverage(host_ops, l0_core, "src/does_not_exist_cx9.cx\n", g_caller_map, 1,
+                                          &m_ch, &m_mi, &m_un, &m_uj, first, sizeof first) == -3);
+
+    free(host_ops);
+    free(l0_core);
+    free(manifest);
+
+    int neg_ok = neg_getcwd_both && neg_getcwd_core && neg_openat_both &&
+                 neg_read_both && neg_clone_both && neg_unjustified && neg_missing_src;
+    if (rc != 0 || !neg_ok) {
+        fprintf(stderr, "L0_REACHABLE_OPS FAIL checked=%d missing=%d unmapped=%d unjustified=%d neg=%d/%d/%d/%d/%d/%d/%d\n",
+                checked, missing, unmapped, unjustified,
+                neg_getcwd_both, neg_getcwd_core, neg_openat_both,
+                neg_read_both, neg_clone_both, neg_unjustified, neg_missing_src);
+        return 1;
+    }
+    printf("L0_REACHABLE_OPS PASS checked=%d missing=0 unmapped=0 unjustified=0 neg=7/7\n", checked);
+    return 0;
+}
