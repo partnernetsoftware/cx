@@ -87,11 +87,12 @@ int cli_pkg_main(int argc, char **argv);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_cli_host)
-/* CXIF v0 module cx_cli_host src-sha256 579070e27f6999ae -- generated, do not edit */
-#ifndef CXIF_cx_cli_host_579070e27f6999ae
-#define CXIF_cx_cli_host_579070e27f6999ae
+/* CXIF v0 module cx_cli_host src-sha256 9416d50a5b77a834 -- generated, do not edit */
+#ifndef CXIF_cx_cli_host_9416d50a5b77a834
+#define CXIF_cx_cli_host_9416d50a5b77a834
 const char *cli_host_path(const char *self, char *path, int cap);
 int cli_host_kind(const char *path);
+int cli_host_replace_output(const char *from, const char *to);
 int cli_host_readlink(const char *path, char *out, int cap);
 long long cli_host_mono_us(void);
 int cli_host_exec_wait(const char *path, char **args);
@@ -237,11 +238,12 @@ const char *tape_opset_rows(void);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_embed) && \
+    !defined(CX_SEED_SKIP_cx_cli_host) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_codec src-sha256 65f8ddb1b665014b -- generated, do not edit */
-#ifndef CXIF_cx_tape_codec_65f8ddb1b665014b
-#define CXIF_cx_tape_codec_65f8ddb1b665014b
+/* CXIF v0 module cx_tape_codec src-sha256 e797d0042abb7983 -- generated, do not edit */
+#ifndef CXIF_cx_tape_codec_e797d0042abb7983
+#define CXIF_cx_tape_codec_e797d0042abb7983
 enum { TAPE_THREAD_START = 1, TAPE_THREAD_GET, TAPE_THREAD_SET };
 enum { TAPE_LEAF_RESERVE = 512 };
 enum { WIN_STACK_GUARANTEE_BYTES = 65536, WIN_STACK_ARG_X64_BYTES = 13, WIN_STACK_ARG_A64_WORDS = 3 };
@@ -325,6 +327,7 @@ void tape_image_free(struct TapeImage *e);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_embed) && \
+    !defined(CX_SEED_SKIP_cx_cli_host) && \
     !defined(CX_SEED_SKIP_cx_fp_literal) && \
     !defined(CX_SEED_SKIP_cx_string_literal) && \
     !defined(CX_SEED_SKIP_cx_tape_stdio_gen) && \
@@ -442,6 +445,7 @@ int asm_x64_atomic(unsigned char *b, int *n, int cap, int op, int width);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_embed) && \
+    !defined(CX_SEED_SKIP_cx_cli_host) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec) && \
     !defined(CX_SEED_SKIP_cx_asm_x86_64) && \
@@ -470,6 +474,7 @@ int tape_cxtb_load(const char *path, const unsigned char *expect_key, int force_
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_embed) && \
+    !defined(CX_SEED_SKIP_cx_cli_host) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec) && \
     !defined(CX_SEED_SKIP_cx_asm_arm64) && \
@@ -490,6 +495,7 @@ int tape_lower_a64_cxtb_unix(const char *tape_path, const char *cxtb_path, const
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_embed) && \
+    !defined(CX_SEED_SKIP_cx_cli_host) && \
     !defined(CX_SEED_SKIP_cx_fp_literal) && \
     !defined(CX_SEED_SKIP_cx_string_literal) && \
     !defined(CX_SEED_SKIP_cx_tape_stdio_gen) && \
