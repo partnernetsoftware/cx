@@ -5,7 +5,7 @@
 | Field | Value |
 |---|---|
 | Active | `v0.5.147` |
-| Latest released | `v0.5.145` |
+| Latest released | `v0.5.146` |
 | Logic arm (`cx.com`) | Active default (`~/.local/share/cx-lgc/<tag>/cx.com`) |
 | NN arm (`cx-nn.com`) | Paused (no active release target) |
 | Spec version | Current (`v0.5.147`; history lives in `release/` and `git log`) |
@@ -60,5 +60,5 @@ Historical releases through `v0.5.145` are archived in `release/notes-v*.md` and
 
 | Version | Scope | Exit gate |
 |---|---|---|
-| v0.5.146 | Frozen: Linux arm64 Tape host interoperation, Windows errno and power corrections | Release verification and signing |
+| v0.5.146 | Released: Linux arm64 Tape host interoperation, Windows errno and power corrections | Signed public assets verified |
 | v0.5.147 | Active: ARM64 Tape code size and Windows calls with stack arguments | Keep the base seal deferred to v0.5.149 |
