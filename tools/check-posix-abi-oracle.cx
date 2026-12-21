@@ -7,11 +7,32 @@
  * backend probe, which never sees them. On Windows they carry win=0 and are
  * reported as not applicable (no such signal or flag), never as PASS.
  *
+ * The reference probe is built by the reference compiler of TGT (tools/target_ref.cx): the native cc,
+ * or for lnx/arm64 on another Linux host aarch64-linux-gnu-gcc with its own headers (-static), run, as
+ * are the cx probes, under qemu-aarch64.  The probe stops with #error unless it is compiled for TGT's
+ * architecture, so host headers can never stand in for the target's (O_NOFOLLOW is 32768 on AArch64,
+ * 131072 on x86_64).
+ *
+ * Every target column must give each errno row its own value; the only shared values are the
+ * platform aliases of PAO_ALIASES (Linux EAGAIN=EWOULDBLOCK, ENOTSUP=EOPNOTSUPP, EDEADLK=EDEADLOCK;
+ * Darwin EAGAIN=EWOULDBLOCK; UCRT EDEADLK=EDEADLOCK).  EBADMSG once shared 104 with ECONNRESET on
+ * Windows: a Linux value copied into the win column.
+ *
+ * On Windows the native compiler's <errno.h> (UCRT) is the reference for every errno row except
+ * the cx extensions UCRT lacks (ESHUTDOWN, ESTALE, EDQUOT), checked for uniqueness only.  The
+ * reference, the default and the --via-tape probes must print the win column exactly, and both cx
+ * probes must print the pinned strerror texts of ENOSYS and ELOOP, then make two real failing calls,
+ * open() of a 1100-character name and rmdir() of a directory holding a file.  The default backend
+ * reaches UCRT _open and _rmdir and must report the errno of the native probe making the same calls;
+ * Tape refuses names over 1023 UTF-16 units with ENAMETOOLONG and has no rmdir (ENOSYS, the UCRT
+ * 40, not the Linux 38), each as the win column gives it.
+ *
  * Usage:
  *   check-posix-abi-oracle [--target TGT] <cx> <scratch>
  */
+#pragma cx use target_ref
 
-enum { PAO_MAX_CONSTS = 512, PAO_EXPECTED_CONSTS = 147, PAO_EXPECTED_SYS = 146, PAO_EXPECTED_TAPE = 5, PAO_PATH = 1024 };
+enum { PAO_MAX_CONSTS = 512, PAO_EXPECTED_CONSTS = 148, PAO_EXPECTED_SYS = 147, PAO_EXPECTED_TAPE = 5, PAO_PATH = 1024 };
 
 typedef struct {
     char name[48];
@@ -22,6 +43,204 @@ typedef struct {
 
 static PaoConst g_pao[PAO_MAX_CONSTS];
 static int g_npao = 0;
+
+/* Column (0 lnx_x86_64 .. 4 win) bitmask, then the two names that may share a value there. */
+static const struct { int cols; const char *a, *b; } PAO_ALIASES[] = {
+    {0x0f, "EAGAIN", "EWOULDBLOCK"},
+    {0x03, "ENOTSUP", "EOPNOTSUPP"},
+    {0x13, "EDEADLK", "EDEADLOCK"},
+};
+/* cx errno extensions with no UCRT definition: not in the Windows reference probe. */
+static const char *const PAO_WIN_CX_ONLY[] = {"ESHUTDOWN", "ESTALE", "EDQUOT"};
+static const char PAO_WIN_STRERROR[] =
+    "strerror(ENOSYS)=Function not implemented\n"
+    "strerror(ELOOP)=Too many levels of symbolic links\n";
+
+static long long pao_col(const PaoConst *c, int col) {
+    return col == 0 ? c->v_lx : col == 1 ? c->v_la : col == 2 ? c->v_ox : col == 3 ? c->v_oa : c->v_win;
+}
+
+static int pao_alias(int col, const char *x, const char *y) {
+    for (size_t k = 0; k < sizeof PAO_ALIASES / sizeof PAO_ALIASES[0]; k++)
+        if ((PAO_ALIASES[k].cols >> col & 1) &&
+            ((!strcmp(x, PAO_ALIASES[k].a) && !strcmp(y, PAO_ALIASES[k].b)) ||
+             (!strcmp(x, PAO_ALIASES[k].b) && !strcmp(y, PAO_ALIASES[k].a))))
+            return 1;
+    return 0;
+}
+
+/* Number of errno values shared outside PAO_ALIASES, each printed as a FAIL line. */
+static int pao_errno_unique(void) {
+    static const char *const cols[] = {"lnx_x86_64", "lnx_arm64", "osx_x86_64", "osx_arm64", "win"};
+    int bad = 0;
+    for (int col = 0; col < 5; col++)
+        for (int i = 0; i < g_npao; i++) {
+            if (strcmp(g_pao[i].cat, "errno") || g_pao[i].tape) continue;
+            for (int j = i + 1; j < g_npao; j++) {
+                if (strcmp(g_pao[j].cat, "errno") || g_pao[j].tape) continue;
+                if (pao_col(&g_pao[i], col) != pao_col(&g_pao[j], col)) continue;
+                if (pao_alias(col, g_pao[i].name, g_pao[j].name)) continue;
+                fprintf(stderr, "POSIX_ABI_ORACLE FAIL errno_dup column=%s value=%lld names=%s,%s\n",
+                        cols[col], pao_col(&g_pao[i], col), g_pao[i].name, g_pao[j].name);
+                bad++;
+            }
+        }
+    return bad;
+}
+
+static int pao_win_cx_only(const char *name) {
+    for (size_t k = 0; k < sizeof PAO_WIN_CX_ONLY / sizeof PAO_WIN_CX_ONLY[0]; k++)
+        if (!strcmp(name, PAO_WIN_CX_ONLY[k])) return 1;
+    return 0;
+}
+
+static void print_line_diffs(const char *tgt, const char *backend,
+                             const char *ref, size_t rlen, const char *got, size_t glen);
+
+/* Run AV, its output with every CR dropped (Windows text-mode stdout). */
+static int pao_run_out(char **av, char **out, size_t *n) {
+    *out = NULL; *n = 0;
+    int rc = cx_runv_timeout(av, 15, out, n);
+    size_t k = 0;
+    for (size_t i = 0; *out && i < *n; i++)
+        if ((*out)[i] != '\r') (*out)[k++] = (*out)[i];
+    if (*out) (*out)[k] = 0;
+    *n = k;
+    return rc;
+}
+
+/* Windows: the native <errno.h> against the win column, and the cx probes against both plus the
+ * pinned strerror texts.  Returns the number of checked rows, or -1 after FAIL lines. */
+static int pao_win_errno(const char *tgt, const char *cx_bin, const char *scratch) {
+    char rsrc[PAO_PATH], xsrc[PAO_PATH], rbin[PAO_PATH], dbin[PAO_PATH], tbin[PAO_PATH];
+    snprintf(rsrc, sizeof rsrc, "%s/pao_werr_ref.c", scratch);
+    snprintf(xsrc, sizeof xsrc, "%s/pao_werr_cx.c", scratch);
+    snprintf(rbin, sizeof rbin, "%s/pao_werr_ref.exe", scratch);
+    snprintf(dbin, sizeof dbin, "%s/pao_werr_def.exe", scratch);
+    snprintf(tbin, sizeof tbin, "%s/pao_werr_tape.exe", scratch);
+    FILE *rf = fopen(rsrc, "wb"), *xf = fopen(xsrc, "wb");
+    if (!rf || !xf) {
+        if (rf) fclose(rf);
+        if (xf) fclose(xf);
+        return -1;
+    }
+    size_t cap = (size_t)g_npao * 80 + sizeof PAO_WIN_STRERROR + 128, len = 0;
+    char *want = (char *)malloc(cap);
+    if (!want) { fclose(rf); fclose(xf); return -1; }
+    fputs("#include <stdio.h>\n#include <string.h>\n#include <errno.h>\n#include <fcntl.h>\n"
+          "#include <io.h>\n#include <direct.h>\n"
+          "#define OPEN_RD(p) _open(p, _O_RDONLY)\n#define CLOSE(fd) _close(fd)\n"
+          "#define RMDIR(p) _rmdir(p)\n"
+          "int main(void) {\n", rf);
+    fputs("#define OPEN_RD(p) open(p, O_RDONLY)\n#define CLOSE(fd) close(fd)\n"
+          "#define RMDIR(p) rmdir(p)\n"
+          "int main(void) {\n", xf);
+    int rows = 0;
+    for (int i = 0; i < g_npao; i++) {
+        const PaoConst *c = &g_pao[i];
+        if (strcmp(c->cat, "errno") || c->tape || pao_win_cx_only(c->name)) continue;
+        fprintf(rf, "#ifdef %s\n  printf(\"%s=%%lld\\n\", (long long)(%s));\n#else\n  puts(\"%s=undefined\");\n#endif\n",
+                c->name, c->name, c->name, c->name);
+        fprintf(xf, "  printf(\"%s=%%lld\\n\", (long long)(%s));\n", c->name, c->name);
+        len += (size_t)snprintf(want + len, cap - len, "%s=%lld\n", c->name, c->v_win);
+        rows++;
+    }
+    size_t errno_len = len;
+    memcpy(want + len, PAO_WIN_STRERROR, sizeof PAO_WIN_STRERROR);
+    len += sizeof PAO_WIN_STRERROR - 1;
+    long long enametoolong = -1, enosys = -1;
+    for (int i = 0; i < g_npao; i++) {
+        if (!strcmp(g_pao[i].name, "ENAMETOOLONG")) enametoolong = g_pao[i].v_win;
+        if (!strcmp(g_pao[i].name, "ENOSYS")) enosys = g_pao[i].v_win;
+    }
+    char tape_calls[96];
+    snprintf(tape_calls, sizeof tape_calls, "open_long=-1 errno=%lld\nrmdir=-1 errno=%lld\n", enametoolong, enosys);
+    fputs("  printf(\"strerror(ENOSYS)=%s\\n\", strerror(ENOSYS));\n"
+          "  printf(\"strerror(ELOOP)=%s\\n\", strerror(ELOOP));\n", xf);
+    for (int w = 0; w < 2; w++) {
+        FILE *o = w ? xf : rf;
+        fputs("  static char p[1300];\n  int k = snprintf(p, 200, \"%s\\\\\", \"", o);
+        for (const char *s = scratch; *s; s++) {
+            if (*s == '\\' || *s == '"') fputc('\\', o);
+            fputc(*s, o);
+        }
+        fputs("\");\n", o);
+        fputs("  if (k < 0 || k >= 200) return 3;\n"
+              "  memset(p + k, 'a', 1100);\n  p[k + 1100] = 0;\n"
+              "  errno = 0;\n  int fd = OPEN_RD(p);\n"
+              "  printf(\"open_long=%d errno=%d\\n\", fd < 0 ? -1 : fd, fd < 0 ? errno : 0);\n"
+              "  if (fd >= 0) CLOSE(fd);\n"
+              "  memcpy(p + k, \"pao_rmdir\", 10);\n"
+              "  errno = 0;\n  int rd = RMDIR(p);\n"
+              "  printf(\"rmdir=%d errno=%d\\n\", rd, rd ? errno : 0);\n"
+              "  return 0;\n}\n", o);
+    }
+    fclose(rf);
+    fclose(xf);
+    int fails = 0;
+    char *out = NULL, *log = NULL;
+    size_t n = 0, ln = 0;
+    /* Provision once in the native harness. Tape mkdir itself is ENOSYS. */
+    char dir[PAO_PATH], child[PAO_PATH], fe[PAO_PATH];
+    if (snprintf(dir, sizeof dir, "%s/pao_rmdir", scratch) >= (int)sizeof dir ||
+        snprintf(child, sizeof child, "%s/f", dir) >= (int)sizeof child ||
+        snprintf(fe, sizeof fe, "/Fe:%s", rbin) >= (int)sizeof fe || mkdir(dir, 0700)) return -1;
+    FILE *fixture = fopen(child, "wb");
+    if (!fixture || fclose(fixture)) return -1;
+    char *b_ref[] = {"cl.exe", "/nologo", "/Od", rsrc, fe, NULL};
+    int rc = pao_run_out(b_ref, &log, &ln);
+    if (rc) fprintf(stderr, "POSIX_ABI_ORACLE FAIL cl rc=%d %.500s\n", rc, log ? log : "");
+    free(log);
+    if (rc == 0) {
+        char *r_ref[] = {rbin, NULL};
+        rc = pao_run_out(r_ref, &out, &n);
+    }
+    /* the native probe prints the errno rows then its real-call lines, which the default backend
+     * must repeat after the pinned strerror texts */
+    if (rc || n < errno_len || memcmp(out, want, errno_len) || n - errno_len > 96 ||
+        !strstr(out + errno_len, "open_long=-1 ") || !strstr(out + errno_len, "rmdir=-1 ")) {
+        fprintf(stderr, "POSIX_ABI_ORACLE FAIL win_errno target=%s backend=ucrt rc=%d\n", tgt, rc);
+        if (out) print_line_diffs(tgt, "ucrt", want, errno_len, out, n);
+        free(out);
+        unlink(rsrc); unlink(xsrc); unlink(rbin); free(want);
+        return -1;
+    }
+    char ucrt_calls[97];
+    memcpy(ucrt_calls, out + errno_len, n - errno_len);
+    ucrt_calls[n - errno_len] = 0;
+    printf("POSIX_ABI_ORACLE INFO target=%s ucrt %s", tgt, ucrt_calls);
+    free(out);
+    static const char *const names[] = {"default", "tape"};
+    for (int b = 0; b < 2; b++) {
+        char *bin = b ? tbin : dbin;
+        char *av_d[] = {(char *)cx_bin, "-b", (char *)tgt, "-o", bin, xsrc, NULL};
+        char *av_t[] = {(char *)cx_bin, "-b", (char *)tgt, "--via-tape", "-o", bin, xsrc, NULL};
+        rc = pao_run_out(b ? av_t : av_d, &log, &ln);
+        if (rc) fprintf(stderr, "POSIX_ABI_ORACLE FAIL win_errno_compile target=%s backend=%s rc=%d first=%.200s\n",
+                        tgt, names[b], rc, log ? log : "");
+        free(log);
+        out = NULL; n = 0;
+        const char *calls = b ? tape_calls : ucrt_calls;
+        size_t cl = strlen(calls);
+        memcpy(want + len, calls, cl + 1);
+        if (rc == 0) {
+            char *rv[] = {bin, NULL};
+            rc = pao_run_out(rv, &out, &n);
+            if (rc || n != len + cl || memcmp(out, want, len + cl)) {
+                fprintf(stderr, "POSIX_ABI_ORACLE FAIL win_errno target=%s backend=%s rc=%d\n", tgt, names[b], rc);
+                if (out) print_line_diffs(tgt, names[b], want, len + cl, out, n);
+                rc = 1;
+            }
+        }
+        free(out);
+        unlink(bin);
+        fails += rc != 0;
+    }
+    if (unlink(child) || rmdir(dir)) fails++;
+    unlink(rsrc); unlink(xsrc); unlink(rbin);
+    free(want);
+    return fails ? -1 : rows;
+}
 
 static const char *host_tgt(void) {
 #if defined(_WIN32)
@@ -92,6 +311,7 @@ static int load_table(const char *path) {
         fprintf(stderr, "POSIX_ABI_ORACLE FAIL count=%d expected=%d\n", g_npao, PAO_EXPECTED_CONSTS);
         return -4;
     }
+    if (pao_errno_unique()) return -9;
     int ntape = 0;
     for (int i = 0; i < g_npao; i++) ntape += g_pao[i].tape;
     if (ntape != PAO_EXPECTED_TAPE) {
@@ -217,7 +437,10 @@ int main(int argc, char **argv) {
             fprintf(stderr, "POSIX_ABI_ORACLE FAIL win_probe target=%s def_rc=%d tape_rc=%d\n", tgt, rc_d, rc_t);
             return 1;
         }
-        printf("POSIX_ABI_ORACLE PASS target=%s mode=schema_and_win_probe consts=%d win_net=16 addrinfo=48/8/24/32 def=0 tape=0 diffs=0\n", tgt, g_npao);
+        int werr = pao_win_errno(tgt, cx_bin, scratch);
+        if (werr < 0) return 1;
+        printf("POSIX_ABI_ORACLE PASS target=%s mode=schema_and_win_probe consts=%d win_net=16 addrinfo=48/8/24/32 def=0 tape=0 diffs=0 errno_unique=1 ucrt_errno=%d==default==tape strerror=ENOSYS,ELOOP\n",
+               tgt, g_npao, werr);
         printf("POSIX_ABI_ORACLE NOT_APPLICABLE target=%s scope_tape=%d win=0 (no Windows signal/flag; checked on the four POSIX cells)\n", tgt, PAO_EXPECTED_TAPE);
         return 0;
     }
@@ -230,9 +453,16 @@ int main(int argc, char **argv) {
     snprintf(b_def, sizeof b_def, "%s/pao_def", scratch);
     snprintf(b_tape, sizeof b_tape, "%s/pao_tape", scratch);
 
-    /* 1. Build & run host cc reference probe using real system headers */
+    /* 1. Build & run the reference probe using the target's real system headers */
+    const char *ref_cc = 0, *runner = 0;
+    if (target_ref_select(tgt, &ref_cc, &runner)) {
+        fprintf(stderr, "POSIX_ABI_ORACLE FAIL reference compiler for target=%s\n", tgt);
+        return 2;
+    }
     FILE *sf = fopen(cc_src, "wb");
     if (!sf) return 2;
+    fprintf(sf, "#if !defined(%s)\n#error reference probe not compiled for %s\n#endif\n",
+            strstr(tgt, "arm64") ? "__aarch64__" : "__x86_64__", tgt);
     fputs("#define _GNU_SOURCE\n"
           "#include <stdio.h>\n#include <errno.h>\n#include <fcntl.h>\n"
           "#include <signal.h>\n#include <sys/socket.h>\n#include <sys/stat.h>\n"
@@ -250,13 +480,13 @@ int main(int argc, char **argv) {
     fputs("  return 0;\n}\n", sf);
     fclose(sf);
 
-    char *av_cc[] = { "cc", "-O0", cc_src, "-o", b_ref, NULL };
+    char *av_cc[] = { (char *)ref_cc, "-O0", cc_src, "-o", b_ref, runner ? "-static" : NULL, NULL };
     char *l0 = NULL; size_t n0 = 0;
     int r_cc = cx_runv_timeout(av_cc, 15, &l0, &n0);
     free(l0);
     if (r_cc) { unlink(cc_src); fprintf(stderr, "POSIX_ABI_ORACLE FAIL cc_compile target=%s rc=%d\n", tgt, r_cc); return 1; }
 
-    char *run_ref[] = { b_ref, NULL };
+    char *run_ref[] = { runner ? (char *)runner : b_ref, runner ? b_ref : NULL, NULL };
     char *o_ref = NULL; size_t s_ref = 0;
     r_cc = cx_runv_timeout(run_ref, 5, &o_ref, &s_ref);
     unlink(cc_src); unlink(b_ref);
@@ -338,7 +568,8 @@ int main(int argc, char **argv) {
     }
     free(l1); free(l2);
 
-    char *run_def[] = { b_def, NULL }, *run_tape[] = { b_tape, NULL };
+    char *run_def[] = { runner ? (char *)runner : b_def, runner ? b_def : NULL, NULL };
+    char *run_tape[] = { runner ? (char *)runner : b_tape, runner ? b_tape : NULL, NULL };
     char *o_def = NULL, *o_tape = NULL; size_t s_def = 0, s_tape = 0;
     r_def = cx_runv_timeout(run_def, 5, &o_def, &s_def);
     r_tape = cx_runv_timeout(run_tape, 5, &o_tape, &s_tape);

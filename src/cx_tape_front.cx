@@ -514,7 +514,7 @@ typedef struct {
     const char *cur_fn_pos; /* the current function's name in the source, the location of its frame checks */
     int win_pe;
     int win_x64; /* win/x86_64: function-pointer values are MS x64 entries (__cxmse.*), pointer calls MS */
-    int sysv_host; /* lnx/x86_64 loading host libraries: pointer values are SysV entries, pointer calls SysV */
+    int sysv_host; /* Linux loading host libraries: pointer values and calls SysV (1) or AAPCS64 (2) */
     int sv_args;   /* > 0 while parsing the arguments of a SysV pointer call */
     int (*abi_const)(const char *, int, int64_t *);
     int hw_stack;
@@ -1669,7 +1669,7 @@ static int fe_callback_compatible(Fe *f, int a, int b) {
 static int fe_decl_shape(Fe *f, int type, char *name, int flags, int limit, int *cb);
 static int fe_callback_params(Fe *f, int ret_type, int ret_cb);
 struct FeDarwinImport;
-static const struct FeDarwinImport *fe_dimp_find(const char *name);
+static struct FeDarwinImport *fe_dimp_find(const char *name);
 static const struct FeDarwinImport *fe_dimp_find_unit(const char *name, int unit);
 
 static int fe_note_alias_fn(Fe *f, const char *name, int cb, int is_static, int block) {
@@ -3917,10 +3917,55 @@ static int fe_sv_mark(Fe *f, int sid, int base, int *eight, int depth) {
     return 1;
 }
 
-/* the shape letters of TYPE if a record (at most 8 bytes into OUT); 0 otherwise */
+/* AAPCS64 homogeneous floating-point aggregate: every member (through nested records and arrays) of
+ * the one floating type *FP, *COUNT of them in all; 0 for any other member or a bit-field, -1 for long
+ * double, which has no AAPCS64 shape here */
+static int fe_a64_hfa(Fe *f, int sid, int *fp, int *count, int depth) {
+    if (sid < 0 || depth > 8) return 0;
+    FeStruct *s = f->symbols.structs[sid];
+    for (int i = 0; i < s->nfields; i++) {
+        FeField *fl = &s->fields[i];
+        int type = fl->type, n = 1;
+        if (fl->bits) return 0;
+        while (fe_type_is_array(type)) {
+            int ext = fe_type_extent(f, type);
+            if (ext <= 0) return 0;
+            n *= ext;
+            type = fe_type_element(f, type);
+        }
+        int esid = fe_type_sid(f, type);
+        for (int k = 0; k < n; k++) {
+            if (esid >= 0) {
+                int r = fe_a64_hfa(f, esid, fp, count, depth + 1);
+                if (r <= 0) return r;
+                continue;
+            }
+            int t = fe_type_fp(type);
+            if (t == FE_FWIDE) return -1;
+            if (!t || (*fp && *fp != t)) return 0;
+            *fp = t;
+            ++*count;
+        }
+    }
+    return 1;
+}
+
+/* the shape letters of TYPE if a record (at most 8 bytes into OUT); 0 otherwise, -1 for a record with no
+ * host shape.  AAPCS64: H<count><f or d> a homogeneous floating aggregate of up to four members,
+ * S<size, 2 hex> any other record of up to 16 bytes, M<size, 3 hex> a larger one (passed by reference) */
 static int fe_sv_record(Fe *f, int type, char *out) {
     int sid = fe_type_sid(f, type);
     if (sid < 0) return 0;
+    if (f->sysv_host == 2) {
+        FeStruct *s = f->symbols.structs[sid];
+        int fp = 0, count = 0, hfa = fe_a64_hfa(f, sid, &fp, &count, 0);
+        if (hfa < 0 || s->size <= 0 || s->align > 8) return -1;
+        if (hfa && count >= 1 && count <= 4 && s->size == count * (fp == FE_F64 ? 8 : 4))
+            snprintf(out, 8, "H%d%c", count, fp == FE_F64 ? 'd' : 'f');
+        else if (s->size <= 16) snprintf(out, 8, "S%02x", s->size);
+        else snprintf(out, 8, "M%03x", s->size & 0xfff);
+        return 1;
+    }
     int size = f->symbols.structs[sid]->size, eight[2] = {-1, -1};
     if (size > 16 || size <= 0 || !fe_sv_mark(f, sid, 0, eight, 0)) snprintf(out, 8, "M%03x", size & 0xfff);
     else snprintf(out, 8, "S%02x%c%s", size, eight[0] == 1 ? 's' : 'i', size > 8 ? (eight[1] == 1 ? "s" : "i") : "");
@@ -3932,14 +3977,18 @@ static int fe_sv_record(Fe *f, int type, char *out) {
 static int fe_sv_shape(Fe *f, char *out, size_t cap, const FeCallback *sig, int nargs, uint32_t dbl, uint32_t flt) {
     if (nargs >= FE_MAX_ARGS || sig->ret_dbl == FE_FWIDE || cap < 64) return 0;
     char *o = out, *end = out + 40;
-    if (!fe_sv_record(f, sig->ret_type, o)) strcpy(o, sig->ret_dbl == FE_F64 ? "d" : sig->ret_dbl == FE_F32 ? "f" : "v");
+    int rec = fe_sv_record(f, sig->ret_type, o);
+    if (rec < 0) return 0;
+    if (!rec) strcpy(o, sig->ret_dbl == FE_F64 ? "d" : sig->ret_dbl == FE_F32 ? "f" : "v");
     o += strlen(o);
     *o++ = '.';
     for (int i = 0; i < nargs; i++) {
         if (o >= end) return 0;
         int type = i < sig->nargs ? sig->params[2 * i] : 0;
         if (type && fe_type_fp(type) == FE_FWIDE) return 0;
-        if (type && fe_sv_record(f, type, o)) { o += strlen(o); continue; }
+        int arec = type ? fe_sv_record(f, type, o) : 0;
+        if (arec < 0) return 0;
+        if (arec) { o += strlen(o); continue; }
         *o++ = (dbl >> i & 1) ? 'd' : (flt >> i & 1) ? 'f' : 'i';
     }
     *o = 0;
@@ -5262,11 +5311,12 @@ struct FeDarwinImport {
     char msym[130];
     int inert;
     int unit;
+    int bound;
 };
 static struct FeDarwinImport g_fe_dimp[FE_MAX_DIMP];
 static int g_fe_ndimp = 0;
 
-static const struct FeDarwinImport *fe_dimp_find(const char *name) {
+static struct FeDarwinImport *fe_dimp_find(const char *name) {
     for (int i = 0; i < g_fe_ndimp; i++)
         if (!strcmp(g_fe_dimp[i].cname, name)) return &g_fe_dimp[i];
     return 0;
@@ -5320,8 +5370,49 @@ static int fe_parse_darwin_import_pragma(Fe *f) {
     strcpy(g_fe_dimp[g_fe_ndimp].msym, msym);
     g_fe_dimp[g_fe_ndimp].inert = inert;
     g_fe_dimp[g_fe_ndimp].unit = f->unit;
+    g_fe_dimp[g_fe_ndimp].bound = 0;
     g_fe_ndimp++;
     return 1;
+}
+
+static void fe_darwin_bind_dimp(Fe *f, struct FeFunction *fn, struct FeDarwinImport *dimp) {
+    if (dimp->bound) return;
+    dimp->bound = 1;
+    const FeCallback *sig = &f->callbacks.cb[fn->cb];
+    int n = sig->nargs;
+    if (n < 0 || n > 6 || sig->pdbl || sig->pflt || sig->ret_dbl || sig->ret_cb ||
+        fn->has_record || fe_type_sid(f, sig->ret_type) >= 0) {
+        fprintf(stderr, "cx: CXM-import-abi unsupported signature for libSystem import '%s'\n", fn->name);
+        f->err = 1;
+        return;
+    }
+    for (int k = 0; k < n; k++) {
+        if (sig->params[2 * k + 1]) {
+            fprintf(stderr, "cx: CXM-import-abi callback parameter unsupported for libSystem import '%s'\n", fn->name);
+            f->err = 1;
+            return;
+        }
+    }
+    int max_a = sig->variadic ? 6 : n;
+    fprintf(f->out, "__cx_dimp.%s:\n", fn->name);
+    if (!fn->definition) fprintf(f->out, "%s:\n", fn->name);
+    for (int k = 2; k < max_a; k++)
+        fprintf(f->out, "load64 r%d r7 %d\n", k, k * 8);
+    if (sig->variadic) fprintf(f->out, "call .d.v%d.%s\n", n, dimp->msym);
+    else fprintf(f->out, "call .d.%s\n", dimp->msym);
+    if (sig->ret_type == FT_INT || sig->ret_type == FT_UINT) fe_trunc_r0(f, 4, sig->ret_type == FT_UINT);
+    else if (sig->ret_type == FT_SHORT || sig->ret_type == (FT_SHORT | FT_UNSIGNED)) fe_trunc_r0(f, 2, (sig->ret_type & FT_UNSIGNED) != 0);
+    else if (sig->ret_type == FT_CHAR || sig->ret_type == (FT_CHAR | FT_UNSIGNED)) fe_trunc_r0(f, 1, (sig->ret_type & FT_UNSIGNED) != 0);
+    fputs("ret\n", f->out);
+}
+
+static void fe_darwin_bind_imports(Fe *f) {
+    for (int i = 0; i < f->symbols.nfuncs && !f->err; i++) {
+        struct FeFunction *fn = &f->symbols.functions[i];
+        if (!fn->referenced || fn->unit) continue;
+        struct FeDarwinImport *dimp = fe_dimp_find(fn->name);
+        if (dimp && !dimp->inert) fe_darwin_bind_dimp(f, fn, dimp);
+    }
 }
 
 static void fe_darwin_bind(Fe *f) {
@@ -5329,34 +5420,10 @@ static void fe_darwin_bind(Fe *f) {
     for (int i = 0; i < f->symbols.nfuncs; i++) {
         struct FeFunction *fn = &f->symbols.functions[i];
         if (!fn->referenced || fn->unit) continue;
-        const struct FeDarwinImport *dimp = fe_dimp_find(fn->name);
+        struct FeDarwinImport *dimp = fe_dimp_find(fn->name);
         if (dimp && !dimp->inert) {
-            const FeCallback *sig = &f->callbacks.cb[fn->cb];
-            int n = sig->nargs;
-            if (n < 0 || n > 6 || sig->pdbl || sig->pflt || sig->ret_dbl || sig->ret_cb ||
-                fn->has_record || fe_type_sid(f, sig->ret_type) >= 0) {
-                fprintf(stderr, "cx: CXM-import-abi unsupported signature for libSystem import '%s'\n", fn->name);
-                f->err = 1;
-                return;
-            }
-            for (int k = 0; k < n; k++) {
-                if (sig->params[2 * k + 1]) {
-                    fprintf(stderr, "cx: CXM-import-abi callback parameter unsupported for libSystem import '%s'\n", fn->name);
-                    f->err = 1;
-                    return;
-                }
-            }
-            int max_a = sig->variadic ? 6 : n;
-            fprintf(f->out, "__cx_dimp.%s:\n", fn->name);
-            if (!fn->definition) fprintf(f->out, "%s:\n", fn->name);
-            for (int k = 2; k < max_a; k++)
-                fprintf(f->out, "load64 r%d r7 %d\n", k, k * 8);
-            if (sig->variadic) fprintf(f->out, "call .d.v%d.%s\n", n, dimp->msym);
-            else fprintf(f->out, "call .d.%s\n", dimp->msym);
-            if (sig->ret_type == FT_INT || sig->ret_type == FT_UINT) fe_trunc_r0(f, 4, sig->ret_type == FT_UINT);
-            else if (sig->ret_type == FT_SHORT || sig->ret_type == (FT_SHORT | FT_UNSIGNED)) fe_trunc_r0(f, 2, (sig->ret_type & FT_UNSIGNED) != 0);
-            else if (sig->ret_type == FT_CHAR || sig->ret_type == (FT_CHAR | FT_UNSIGNED)) fe_trunc_r0(f, 1, (sig->ret_type & FT_UNSIGNED) != 0);
-            fputs("ret\n", f->out);
+            fe_darwin_bind_dimp(f, fn, dimp);
+            if (f->err) return;
             continue;
         }
         if (fn->definition) continue;
@@ -6302,6 +6369,22 @@ static void fe_primary(Fe *f) {
         fe_tag(f, FT_VOID_PTR);
         return;
     }
+    if (fe_eat(f, "__builtin_return_address")) {
+        int64_t lvl = -1;
+        if (!fe_eat_ch(f, '(')) f->err = 1;
+        else {
+            lvl = fe_iconst(f);
+            if (!fe_eat_ch(f, ')')) f->err = 1;
+        }
+        if (!f->err && lvl != 0) {
+            fprintf(stderr, "cx: CXM-tape-unsupported: __builtin_return_address(%lld) only supports level 0\n", (long long)lvl);
+            f->err = 1;
+            return;
+        }
+        fprintf(f->out, "call .ret_addr\n");
+        fe_tag(f, FT_VOID_PTR);
+        return;
+    }
     if (fe_eat(f, "_Generic")) { fe_generic(f, 0, 0, 0, 0); fe_postfix_place(f); return; }
     if (f->in_const_init && (*f->p == '*' || *f->p == '&' || fe_is_literal(f->p, '"'))) {
         f->err = 1; return;
@@ -6619,6 +6702,34 @@ named_call: ;
         fprintf(f->out, ".lea r0 __pe_iat_%s\nload64 r0 r0 0\n", name);
         fe_tag(f, FT_VOID + FT_PTR);
         return;
+    }
+    if (fi < 0) {
+        size_t nl = strlen(name);
+        int found_later = 0, is_static = 0, depth = 0, seen_static = 0;
+        for (const char *q = f->p; *q; q++) {
+            if (*q == 34 || *q == 39) { char qt = *q++; while (*q && *q != qt) { if (*q == 92 && q[1]) q++; q++; } if (!*q) break; continue; }
+            if (*q == 47 && q[1] == 47) { while (*q && *q != 10) q++; if (!*q) break; continue; }
+            if (*q == 47 && q[1] == 42) { q += 2; while (*q && !(*q == 42 && q[1] == 47)) q++; if (!*q) break; continue; }
+            if (*q == 123) { depth++; seen_static = 0; continue; }
+            if (*q == 125) { if (depth > 0) depth--; seen_static = 0; continue; }
+            if (depth == 0) {
+                if (*q == 59) { seen_static = 0; continue; }
+                if (!strncmp(q, "static", 6) && (q == f->p || !((q[-1]>=97&&q[-1]<=122)||(q[-1]>=65&&q[-1]<=90)||(q[-1]>=48&&q[-1]<=57)||q[-1]==95)) && !((q[6]>=97&&q[6]<=122)||(q[6]>=65&&q[6]<=90)||(q[6]>=48&&q[6]<=57)||q[6]==95)) {
+                    seen_static = 1; q += 5; continue;
+                }
+                if (!strncmp(q, name, nl) && (q == f->p || !((q[-1]>=97&&q[-1]<=122)||(q[-1]>=65&&q[-1]<=90)||(q[-1]>=48&&q[-1]<=57)||q[-1]==95)) && !((q[nl]>=97&&q[nl]<=122)||(q[nl]>=65&&q[nl]<=90)||(q[nl]>=48&&q[nl]<=57)||q[nl]==95)) {
+                    const char *r = q + nl;
+                    while (*r == 32 || *r == 9 || *r == 10 || *r == 13) r++;
+                    if (*r == 40) {
+                        int d = 1; r++;
+                        while (*r && d > 0) { if (*r == 40) d++; else if (*r == 41) d--; r++; }
+                        while (*r == 32 || *r == 9 || *r == 10 || *r == 13) r++;
+                        if (*r == 123) { found_later = 1; is_static = seen_static; break; }
+                    }
+                }
+            }
+        }
+        if (found_later) fi = fe_declare_fn(f, name, (is_static && f->unit) ? 1 : 0);
     }
     if (fi >= 0) {
         if (f->darwin && f->audit_calls && !private_fn && !calendar) f->symbols.functions[fi].referenced = 1;
@@ -7097,24 +7208,32 @@ static void fe_frame_finish(Fe *f, int fi) {
                      "imm r2 %d\nand64 r7 r7 r2\n",
                 f->peak, -FE_MAX_ALIGN);
         if (f->runtime && !f->win_pe) {
+            /* The limit applies to Tape's own stacks (the main thread and threads Tape starts): a frame
+               below the guard traps unless the entry sp (r6) is more than 64 KiB below the guard, checked
+               in __c_sk<n> off the hot path.  Such an entry sp is another stack (sigaltstack, a coroutine
+               or raw clone stack), where no limit is known (2:cc).  The 64 KiB cover the few bytes between
+               a caller's frame and its callee's entry sp on an own stack that is just overflowing. */
             fputs(f->thread_start ? "call __tape_thread_guard_get\n" :
                   ".lea r2 __stk_guard\nload64 r2 r2 0\n", out);
-            fprintf(out, "ult64 r2 r2 r7\njumpz r2 __c_trap%d\n", fe_trap(f, FE_TRAP_STACK, f->cur_fn_pos));
+            /* "mov r2 r6" before the resume label: x86_64 then sees r2 dead on the fall-through and keeps
+               the compare and branch fused */
+            fprintf(out, "ult64 r2 r2 r7\njumpz r2 __c_sk%d\nmov r2 r6\n__c_sr%d:\n", f->fn_scope, f->fn_scope);
         }
+        const char *entry_sp = f->runtime && !f->win_pe ? "" : "mov r2 r6\n";
         /* win/x86_64 puts the machine frame the shared UNWIND_INFO of Tape bodies reads at rsp, which stays
          * at r7-mf for the whole body: [rsp] the return address, [rsp+8] the caller's r7, [rsp+16] the entry
          * rsp, [rsp+24] the caller's rsp (entry rsp + 8).  The UNWIND_INFO is rsp-based and never reads r9:
          * a call bumps r7 by the caller's frame stride before entering a callee or an MS stub, which then
          * saves that bumped value.  A small frame still takes 64 bytes per call. */
         if (f->win_x64)
-            fprintf(out, "mov r2 r6\nimm r6 %d\nsub64 r6 r7 r6\ncall __tape_set_sp\n"
+            fprintf(out, "%simm r6 %d\nsub64 r6 r7 r6\ncall __tape_set_sp\n"
                          "store64 r7 %d r2\nstore64 r7 %d r3\nload64 r6 r2 0\nstore64 r7 %d r6\n"
                          "imm r6 8\nadd64 r6 r2 r6\nstore64 r7 %d r6\n",
-                    mf, 16 - mf, 8 - mf, -mf, 24 - mf);
+                    entry_sp, mf, 16 - mf, 8 - mf, -mf, 24 - mf);
         else
-            fprintf(out, "mov r2 r6\nimm r6 %d\nsub64 r6 r7 r6\ncall __tape_set_sp\n"
+            fprintf(out, "%simm r6 %d\nsub64 r6 r7 r6\ncall __tape_set_sp\n"
                          "store64 r7 -16 r2\nstore64 r7 -8 r3\n",
-                    a->used ? 32 : 16);
+                    entry_sp, a->used ? 32 : 16);
     } else fprintf(out, "__ca_%d:\n", f->fn_scope);
     if (a->used) {
         fprintf(out, ".lea r2 __c_arena_cur\nload64 r5 r2 0\nstore64 r7 %d r5\n", a->entry_off);
@@ -7126,6 +7245,13 @@ static void fe_frame_finish(Fe *f, int fi) {
         fprintf(out, "store64 r7 %d r5\n", a->start_off);
     }
     fprintf(out, "jump __cb_%d\n", f->fn_scope);
+    if (f->hw_stack && f->runtime && !f->win_pe) {
+        /* r2 (the entry sp the resumed prologue expects) is written first, so the hot compare and branch
+           stay fused on x86_64.  The test is the shared __c_sko: r5 = 0 on an own stack (trap), else 1.
+           Four Tape instructions per function instead of ten (Linux arm64 image ratio, 2:cc). */
+        fprintf(out, "__c_sk%d:\nmov r2 r6\ncall __c_sko\njumpz r5 __c_trap%d\njump __c_sr%d\n", f->fn_scope,
+                fe_trap(f, FE_TRAP_STACK, f->cur_fn_pos), f->fn_scope);
+    }
     for (int i = 0; i < a->ngotos; i++) {
         FeJump *g = &a->gotos[i];
         int to = fe_goto_target(f, g->name);
@@ -7978,7 +8104,11 @@ static void fe_assign_or_decl(Fe *f) {
             /* The two arena cursors moved below the native frame pointer.
              * Keep their space out of the inline object budget: a page-sized
              * array must still spill to the arena, not consume every slot. */
-            int fixed = size > FE_FRAME_SZ - at - (f->hw_stack ? 16 : 0);
+            /* An object of 64 bytes or more also goes to the arena when it would leave less than 1 KiB
+               of frame for the later scalars, temporaries and call slots (ctr.ctreg: two HTTP records
+               and a few pointers left no slot for the next call's arguments). */
+            int headroom = size >= 64 ? 1024 : 0;
+            int fixed = size > FE_FRAME_SZ - at - (f->hw_stack ? 16 : 0) - headroom;
             if (!fixed && !vla) f->next_off = at;
             int words = !fixed && size ? fe_aligned(size, 8) / 8 : 1;
             int id = fe_add_loc(f, name, words, 0, type, effective, cb);
@@ -8872,13 +9002,25 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
     f.static_cross_unit = runtime ? runtime->static_cross_unit : 0;
     f.win_pe = is_win;
     f.win_x64 = is_win && !runtime->arm64;
-    /* lnx/x86_64 naming the dynamic loader: a dynamic ELF with SysV pointer boundaries */
-    for (const char *s = runtime && !is_win && !runtime->darwin && !runtime->arm64 ? c_src : 0;
+    /* Linux naming the dynamic loader: a dynamic ELF with SysV (x86_64) or AAPCS64 (arm64) pointer
+       boundaries */
+    for (const char *s = runtime && !is_win && !runtime->darwin ? c_src : 0;
          s && !f.sysv_host && (s = strstr(s, "dl")); s += 2) {
         int len = !strncmp(s, "dlopen", 6) ? 6 : !strncmp(s, "dlsym", 5) ? 5 : 0;
         f.sysv_host = len && (s == c_src || !(isalnum((unsigned char)s[-1]) || s[-1] == '_')) &&
                       !(isalnum((unsigned char)s[len]) || s[len] == '_');
     }
+    /* Machine code placed with section(".text") follows the platform convention: pointer calls and
+       function-pointer values cross it as they cross a host library */
+    for (const char *s = runtime && !is_win && !runtime->darwin ? c_src : 0;
+         s && !f.sysv_host && (s = strstr(s, "section")); s += 7) {
+        const char *q = s + 7;
+        while (*q == ' ' || *q == '\t') q++;
+        if (*q++ != '(') continue;
+        while (*q == ' ' || *q == '\t') q++;
+        f.sysv_host = !strncmp(q, "\".text\"", 7);
+    }
+    if (f.sysv_host && runtime->arm64) f.sysv_host = 2;
     f.runtime = runtime;
     f.abi_const = runtime ? runtime->abi_const : 0;
     f.darwin = runtime && runtime->darwin;
@@ -8984,6 +9126,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
                 if (numeric_count == 7 || !fe_numeric_next(&f, &numeric_done, &numeric_source[numeric_count])) break;
                 numeric_count++;
             }
+            if (fe_parse_darwin_import_pragma(&f)) continue;
         }
         f.symbols.nlocs = 0;
         f.cur_name = 0;
@@ -9234,6 +9377,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
             }
         }
     }
+    if (f.darwin && !f.err) fe_darwin_bind_imports(&f);
     f.symbols.nlocs = 0;
     f.next_off = 16;
     f.symbols.fn_base = 0;
@@ -9300,6 +9444,14 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
        stack probe cannot spill to its prospective frame. The write helpers
        preserve r3 (suffix group) and r4 (byte offset and length). */
     int previous[3] = {-1, -1, -1};
+    /* __c_sko: is the entry sp (r2) of a frame below the guard on another stack?  r5 = 1 when it is more
+       than 64 KiB below the guard (run on), else 0 (trap).  r2 is kept; r6 is free (the resumed prologue
+       sets it). */
+    if (runtime && !is_win && f.hw_stack)
+        fputs(f.thread_start ? "__c_sko:\nmov r6 r2\ncall __tape_thread_guard_get\nmov r5 r2\nmov r2 r6\n"
+                               "imm r6 65536\nsub64 r5 r5 r6\nult64 r5 r2 r5\nret\n"
+                             : "__c_sko:\n.lea r5 __stk_guard\nload64 r5 r5 0\n"
+                               "imm r6 65536\nsub64 r5 r5 r6\nult64 r5 r2 r5\nret\n", out);
     if (runtime && f.ntraps) {
         fputs("__c_trap_report:\ncall __tape_write_fd\n"
               "imm r2 8\nshr64 r2 r4 r2\nadd64 r0 r3 r2\n"

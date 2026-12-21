@@ -70,8 +70,12 @@ Opcodes `0..71` are frozen and never renumbered. Operand shape characters:
 
 On Linux x86_64 and arm64, `cx --via-tape` uses native stack frames sized
 for each C function. Recursion is limited by available stack space, not
-by a frame count. The runtime stack guard prints `cx: Tape stack limit
-exceeded` to stderr and exits with status 125.
+by a frame count. The runtime stack guard prints `cx: stack limit exceeded at
+<file>:<line>` to stderr and exits with status 125. It guards Tape's own
+stacks only (the main thread and threads Tape starts): Tape code entered on
+another stack (a sigaltstack, a coroutine or raw clone stack) runs without a
+limit. Machine code placed with `section(".text")` is called by the platform
+convention (SysV or AAPCS64), as host library code is.
 
 `tape_compile` and `tape_c_to_asm` are for prototype protocol tests only.
 They use 16 unguarded frames without the runtime. Without `.stdio`, native

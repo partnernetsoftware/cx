@@ -490,6 +490,10 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
                 if (!strcmp(sym, ".memset")) memory |= 2;
                 if (!strcmp(sym, ".memcmp")) memory |= 4;
             }
+            if (op == 29 && !strcmp(sym, ".ret_addr")) {
+                a64_w(e, 0xaa1e03f3u); /* mov x19, x30 (caller's x30 is saved/restored around every Tape call) */
+                break;
+            }
             if (op == 29 && (!strcmp(sym, ".ror32") || !strcmp(sym, ".rol32"))) {
                 int left = sym[3] == 'l';
                 if (prev_count && count_labels == e->labels.count) {
@@ -827,15 +831,360 @@ int tape_darwin_a64(struct TapeImage *e, const char *tape_path) {
     return 0;
 }
 
+/* lnx/arm64 host boundary (plans/linux-strict-host-interop.md section 6).  Shape items: i INTEGER, d
+ * double, f float (binary32 bits in the Tape slot), H<n><f|d> a homogeneous floating aggregate of n
+ * members, S<size> another record of up to 16 bytes, M<size> a larger record (by reference); the result
+ * is v, i, d, f or a record item.  A record argument's Tape slot holds its address. */
+struct A64SvItem { char kind; char fp; int n, size; };
+
+static int a64_sv_item(const char **pp, struct A64SvItem *it) {
+    const char *p = *pp;
+    memset(it, 0, sizeof *it);
+    it->kind = *p;
+    if (*p == 'i' || *p == 'd' || *p == 'f' || *p == 'v') { *pp = p + 1; return 0; }
+    if (*p == 'H' && p[1] >= '1' && p[1] <= '4' && (p[2] == 'f' || p[2] == 'd')) {
+        it->n = p[1] - '0';
+        it->fp = p[2];
+        it->size = it->n * (p[2] == 'd' ? 8 : 4);
+        *pp = p + 3;
+        return 0;
+    }
+    int digits = *p == 'S' ? 2 : *p == 'M' ? 3 : 0;
+    if (!digits) return -1;
+    for (int k = 1; k <= digits; k++) {
+        int c = p[k], v = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+        if (v < 0) return -1;
+        it->size = it->size * 16 + v;
+    }
+    if (it->size <= 0 || (*p == 'S' && it->size > 16)) return -1;
+    *pp = p + 1 + digits;
+    return 0;
+}
+
+/* RET, '.', then up to 31 arguments; END gets the first byte after the arguments */
+static int a64_sv_parse(const char *s, struct A64SvItem *ret, struct A64SvItem *arg, const char **end) {
+    if (a64_sv_item(&s, ret) || *s++ != '.') return -1;
+    int n = 0;
+    while (*s && *s != '.') {
+        if (n == 31 || a64_sv_item(&s, &arg[n]) || arg[n].kind == 'v') return -1;
+        n++;
+    }
+    if (end) *end = s;
+    return n;
+}
+
+static void a64_sv_mem(struct TapeImage *e, uint32_t op, int rt, int rn, int off) {
+    uint32_t w = a64_encode_mem_offset(op, rt, rn, off);
+    if (w) { a64_w(e, w); return; }
+    a64_mov_imm64(e, 17, (uint64_t)(int64_t)off);
+    a64_w(e, 0x8b110000u | ((uint32_t)rn << 5) | 17u);           /* add x17, xn, x17 */
+    a64_w(e, a64_encode_mem_offset(op, rt, 17, 0));
+}
+
+static void a64_sv_add(struct TapeImage *e, int rd, int rn, int off) {
+    uint32_t w = a64_encode_add_offset(rd, rn, off);
+    if (w) { a64_w(e, w); return; }
+    a64_mov_imm64(e, 17, (uint64_t)(int64_t)off);
+    a64_w(e, 0x8b110000u | ((uint32_t)rn << 5) | (uint32_t)rd);  /* add xd, xn, x17 */
+}
+
+enum { A64_LDX = 0xf9400000, A64_LDW = 0xb9400000, A64_LDH = 0x79400000, A64_LDB = 0x39400000,
+       A64_LDD = 0xfd400000, A64_LDS = 0xbd400000, A64_ST = 0x00400000 };
+
+/* x<rt> = the N (1..8) bytes at [rn + off], zero-extended; clobbers x16 */
+static void a64_sv_load_part(struct TapeImage *e, int rt, int rn, int off, int n) {
+    if (n == 8) { a64_sv_mem(e, A64_LDX, rt, rn, off); return; }
+    int done = 0, first = 1;
+    static const int widths[3] = {4, 2, 1};
+    static const uint32_t ops[3] = {A64_LDW, A64_LDH, A64_LDB};
+    for (int k = 0; k < 3; k++) {
+        if (n - done < widths[k]) continue;
+        int t = first ? rt : 16;
+        a64_sv_mem(e, ops[k], t, rn, off + done);
+        if (!first) a64_w(e, 0xaa000000u | (16u << 16) | ((uint32_t)(8 * done) << 10) | ((uint32_t)rt << 5) | (uint32_t)rt);
+        first = 0;                                                  /* orr xt, xt, x16, lsl #8*done */
+        done += widths[k];
+    }
+}
+
+/* the N (1..8) low bytes of x<rt> to [rn + off]; clobbers x16 */
+static void a64_sv_store_part(struct TapeImage *e, int rt, int rn, int off, int n) {
+    if (n == 8) { a64_sv_mem(e, A64_LDX ^ A64_ST, rt, rn, off); return; }
+    a64_w(e, 0xaa0003f0u | ((uint32_t)rt << 16));                  /* mov x16, xt */
+    static const int widths[3] = {4, 2, 1};
+    static const uint32_t ops[3] = {A64_LDW, A64_LDH, A64_LDB};
+    for (int k = 0, done = 0; k < 3; k++) {
+        if (n - done < widths[k]) continue;
+        a64_sv_mem(e, ops[k] ^ A64_ST, 16, rn, off + done);
+        a64_w(e, 0xd340fe10u | ((uint32_t)(8 * widths[k]) << 16)); /* lsr x16, x16, #8*width */
+        done += widths[k];
+    }
+}
+
+/* copy SIZE bytes from [src + soff] to [dst + doff] in eightbytes (the last one partial); uses x15, x16 */
+static void a64_sv_copy(struct TapeImage *e, int dst, int doff, int src, int soff, int size) {
+    for (int k = 0; k < size; k += 8) {
+        int n = size - k < 8 ? size - k : 8;
+        a64_sv_load_part(e, 15, src, soff + k, n);
+        a64_sv_store_part(e, 15, dst, doff + k, n);
+    }
+}
+
+/* __cxsvs.<shape>: call the AAPCS64 function in Tape r5 (x24) with this call's Tape arguments (slots
+ * 0 and 1 in x19 and x20, slot a >= 2 at [x26 + 8a]); the record result buffer is Tape r4 (x23).  The
+ * host keeps x19..x28, so Tape r0..r7 survive the call.  Frame below x29: the stack arguments at sp,
+ * then copies of the records passed by reference. */
+static int a64_sv_call_stub(struct TapeImage *e, const char *shape) {
+    struct A64SvItem ret, arg[31];
+    int n = a64_sv_parse(shape, &ret, arg, 0);
+    if (n < 0) return -1;
+    /* classify: register or stack (slot words) per argument */
+    int ngrn = 0, nsrn = 0, words = 0, copy_bytes = 0, reg[31], at[31], copy_at[31];
+    for (int p = 0; p < n; p++) {
+        const struct A64SvItem *it = &arg[p];
+        int w = (it->size + 7) / 8;
+        reg[p] = -1; at[p] = -1; copy_at[p] = -1;
+        if (it->kind == 'i' || it->kind == 'M') {
+            if (it->kind == 'M') { copy_at[p] = copy_bytes; copy_bytes += (it->size + 15) & ~15; }
+            if (ngrn < 8) reg[p] = ngrn++; else at[p] = words++;
+        } else if (it->kind == 'd' || it->kind == 'f') {
+            if (nsrn < 8) reg[p] = nsrn++; else at[p] = words++;
+        } else if (it->kind == 'H') {
+            if (nsrn + it->n <= 8) { reg[p] = nsrn; nsrn += it->n; } else { nsrn = 8; at[p] = words; words += w; }
+        } else {
+            if (ngrn + w <= 8) { reg[p] = ngrn; ngrn += w; } else { ngrn = 8; at[p] = words; words += w; }
+        }
+    }
+    int stack = (8 * words + 15) & ~15, frame = stack + copy_bytes;
+    a64_w(e, 0xa9bf7bfdu);                                          /* stp x29, x30, [sp, #-16]! */
+    a64_w(e, 0x910003fdu);                                          /* mov x29, sp */
+    if (frame) a64_sv_add(e, 31, 31, -frame);
+#define SV_SRC(a) ((a) == 0 ? 19 : (a) == 1 ? 20 : -1)
+    for (int p = 0; p < n; p++) {
+        const struct A64SvItem *it = &arg[p];
+        int src = SV_SRC(p);
+        if (src < 0) { a64_sv_mem(e, A64_LDX, 9, 26, 8 * p); src = 9; } /* x9 = slot p */
+        if (it->kind == 'M') {
+            a64_sv_add(e, 10, 31, stack + copy_at[p]);              /* x10 = the copy */
+            a64_sv_copy(e, 10, 0, src, 0, it->size);
+            src = 10;
+        }
+        if (it->kind == 'i' || it->kind == 'M') {
+            if (reg[p] >= 0) a64_w(e, 0xaa0003e0u | ((uint32_t)src << 16) | (uint32_t)reg[p]);
+            else a64_sv_mem(e, A64_LDX ^ A64_ST, src, 31, 8 * at[p]);
+        } else if (it->kind == 'd' || it->kind == 'f') {
+            if (reg[p] >= 0)
+                a64_w(e, (it->kind == 'd' ? 0x9e670000u : 0x1e270000u) | ((uint32_t)src << 5) | (uint32_t)reg[p]);
+            else a64_sv_mem(e, (it->kind == 'd' ? A64_LDX : A64_LDW) ^ A64_ST, src, 31, 8 * at[p]);
+        } else if (it->kind == 'H' && reg[p] >= 0) {
+            int esz = it->fp == 'd' ? 8 : 4;
+            for (int k = 0; k < it->n; k++)
+                a64_sv_mem(e, esz == 8 ? A64_LDD : A64_LDS, reg[p] + k, src, esz * k);
+        } else if (reg[p] >= 0) {
+            for (int k = 0; k < (it->size + 7) / 8; k++)
+                a64_sv_load_part(e, reg[p] + k, src, 8 * k, it->size - 8 * k < 8 ? it->size - 8 * k : 8);
+        } else a64_sv_copy(e, 31, 8 * at[p], src, 0, it->size);
+    }
+#undef SV_SRC
+    if (ret.kind == 'M') a64_w(e, 0xaa1703e8u);                    /* mov x8, x23 (result buffer) */
+    a64_w(e, 0xd63f0300u);                                          /* blr x24 */
+    if (ret.kind == 'd') a64_w(e, 0x9e660013u);                    /* fmov x19, d0 */
+    else if (ret.kind == 'f') a64_w(e, 0x1e260013u);               /* fmov w19, s0 */
+    else if (ret.kind == 'H') {
+        int esz = ret.fp == 'd' ? 8 : 4;
+        for (int k = 0; k < ret.n; k++) a64_sv_mem(e, (esz == 8 ? A64_LDD : A64_LDS) ^ A64_ST, k, 23, esz * k);
+    } else if (ret.kind == 'S') {
+        for (int k = 0; k < (ret.size + 7) / 8; k++)
+            a64_sv_store_part(e, k, 23, 8 * k, ret.size - 8 * k < 8 ? ret.size - 8 * k : 8);
+    } else if (ret.kind != 'M') a64_w(e, 0xaa0003f3u);              /* mov x19, x0 */
+    a64_w(e, 0x910003bfu);                                          /* mov sp, x29 */
+    a64_w(e, 0xa8c17bfdu);                                          /* ldp x29, x30, [sp], #16 */
+    a64_w(e, 0xd65f03c0u);                                          /* ret */
+    return e->overflow ? -1 : 0;
+}
+
+/* __cxsve.<shape>.<label>: AAPCS64 entry of the Tape function LABEL.  Saves x19..x28 and d8..d15 (the
+ * Tape bank and what Tape code may clobber), spills x0..x8 and d0..d7, builds the Tape argument block
+ * at sp with Tape r7 (x26) pointing at it, and returns the result by class.  Below the 160-byte save
+ * area at x29: LOCAL bytes holding the spills (x0..x7 at +0, d0..d7 at +64, x8 at +128), the record
+ * result buffer at +136 (32 bytes), and 32 bytes per record copied out of registers. */
+static int a64_sv_entry_thunk(struct TapeImage *e, const char *shape, const char *body) {
+    struct A64SvItem ret, arg[31];
+    int n = a64_sv_parse(shape, &ret, arg, 0);
+    if (n < 0) return -1;
+    int copies = 0;
+    for (int p = 0; p < n; p++) copies += arg[p].kind == 'H' || arg[p].kind == 'S';
+    int local = (168 + 32 * copies + 15) & ~15, block = ((n > 2 ? n : 2) * 8 + 15) & ~15;
+    const int SAVE = 160, BUF = 136;
+    a64_w(e, a64_pair(0xa9800000u, 29, 30, -SAVE));                 /* stp x29, x30, [sp, #-160]! */
+    a64_w(e, 0x910003fdu);                                          /* mov x29, sp */
+    for (int r = 19; r <= 27; r += 2) a64_w(e, a64_pair(0xa9000000u, r, r + 1, 16 + (r - 19) * 8));
+    for (int r = 8; r <= 14; r += 2) a64_w(e, a64_pair(0x6d000000u, r, r + 1, 96 + (r - 8) * 8));
+    a64_sv_add(e, 31, 31, -local);                                  /* sp = local base */
+    for (int r = 0; r < 8; r += 2) a64_w(e, a64_pair(0xa9000000u, r, r + 1, 8 * r));
+    for (int r = 0; r < 8; r += 2) a64_w(e, a64_pair(0x6d000000u, r, r + 1, 64 + 8 * r));
+    a64_w(e, 0xf90043e8u);                                          /* str x8, [sp, #128] */
+    a64_w(e, 0x910003eau);                                          /* mov x10, sp (local base) */
+    a64_sv_add(e, 31, 31, -block);                                  /* the Tape argument block at sp */
+    int ngrn = 0, nsrn = 0, ov = 0, copy = 0;
+    for (int a = 0; a < n; a++) {
+        const struct A64SvItem *it = &arg[a];
+        int w = (it->size + 7) / 8;
+        if (it->kind == 'i' || it->kind == 'M') {
+            if (ngrn < 8) a64_sv_mem(e, A64_LDX, 9, 10, 8 * ngrn++);
+            else a64_sv_mem(e, A64_LDX, 9, 29, SAVE + 8 * ov++);
+        } else if (it->kind == 'd' || it->kind == 'f') {
+            uint32_t op = it->kind == 'd' ? A64_LDX : A64_LDW;      /* a float: its binary32 bits */
+            if (nsrn < 8) a64_sv_mem(e, op, 9, 10, 64 + 8 * nsrn++);
+            else a64_sv_mem(e, op, 9, 29, SAVE + 8 * ov++);
+        } else if (it->kind == 'H' && nsrn + it->n <= 8) {
+            int esz = it->fp == 'd' ? 8 : 4, at = BUF + 32 + 32 * copy++;
+            for (int k = 0; k < it->n; k++) {
+                a64_sv_mem(e, esz == 8 ? A64_LDX : A64_LDW, 9, 10, 64 + 8 * nsrn++);
+                a64_sv_mem(e, (esz == 8 ? A64_LDX : A64_LDW) ^ A64_ST, 9, 10, at + esz * k);
+            }
+            a64_sv_add(e, 9, 10, at);
+        } else if (it->kind == 'S' && ngrn + w <= 8) {
+            int at = BUF + 32 + 32 * copy++;
+            for (int k = 0; k < w; k++) {
+                a64_sv_mem(e, A64_LDX, 9, 10, 8 * ngrn++);
+                a64_sv_mem(e, A64_LDX ^ A64_ST, 9, 10, at + 8 * k);
+            }
+            a64_sv_add(e, 9, 10, at);
+        } else {
+            if (it->kind == 'H') nsrn = 8; else ngrn = 8;
+            a64_sv_add(e, 9, 29, SAVE + 8 * ov);                    /* on the caller's stack */
+            ov += w;
+        }
+        a64_sv_mem(e, A64_LDX ^ A64_ST, 9, 31, 8 * a);              /* block slot a */
+    }
+    if (ret.kind == 'H' || ret.kind == 'S') a64_sv_add(e, 23, 10, BUF);
+    else if (ret.kind == 'M') a64_sv_mem(e, A64_LDX, 23, 10, 128);
+    if (n > 0) a64_w(e, 0xf94003f3u);                              /* ldr x19, [sp] */
+    if (n > 1) a64_w(e, 0xf94007f4u);                              /* ldr x20, [sp, #8] */
+    a64_w(e, 0x910003fau);                                          /* mov x26, sp */
+    a64_add_patch(e, 2, body, 0);                                   /* bl body */
+    a64_sv_add(e, 10, 29, -local);                                  /* x10 = local base */
+    if (ret.kind == 'd') a64_w(e, 0x9e670260u);                    /* fmov d0, x19 */
+    else if (ret.kind == 'f') a64_w(e, 0x1e270260u);               /* fmov s0, w19 */
+    else if (ret.kind == 'H') {
+        int esz = ret.fp == 'd' ? 8 : 4;
+        for (int k = 0; k < ret.n; k++) a64_sv_mem(e, esz == 8 ? A64_LDD : A64_LDS, k, 10, BUF + esz * k);
+    } else if (ret.kind == 'S') {
+        a64_sv_mem(e, A64_LDX, 0, 10, BUF);
+        if (ret.size > 8) a64_sv_mem(e, A64_LDX, 1, 10, BUF + 8);
+    } else if (ret.kind == 'M') a64_sv_mem(e, A64_LDX, 0, 10, 128);
+    else a64_w(e, 0xaa1303e0u);                                     /* mov x0, x19 */
+    a64_w(e, 0x910003bfu);                                          /* mov sp, x29 */
+    for (int r = 14; r >= 8; r -= 2) a64_w(e, a64_pair(0x6d400000u, r, r + 1, 96 + (r - 8) * 8));
+    for (int r = 27; r >= 19; r -= 2) a64_w(e, a64_pair(0xa9400000u, r, r + 1, 16 + (r - 19) * 8));
+    a64_w(e, a64_pair(0xa8c00000u, 29, 30, SAVE));                  /* ldp x29, x30, [sp], #160 */
+    a64_w(e, 0xd65f03c0u);                                          /* ret */
+    return e->overflow ? -1 : 0;
+}
+
+/* one __cxsvs stub per call shape and one __cxsve entry per function address taken */
+static int a64_sv_stubs(struct TapeImage *e) {
+    int n = e->fixes.count;
+    for (int i = 0; i < n; i++) {
+        char name[64];
+        memcpy(name, e->fixes.entries[i].name, 64);
+        int entry = !strncmp(name, "__cxsve.", 8);
+        if (!entry && strncmp(name, "__cxsvs.", 8)) continue;
+        if (tape_lower_label_find(&e->labels, name) >= 0) continue;
+        struct A64SvItem ret, arg[31];
+        const char *end = 0;
+        int ok = a64_sv_parse(name + 8, &ret, arg, &end) >= 0;
+        const char *body = entry && ok && *end == '.' && end[1] ? end + 1 : 0;
+        if (!ok || (entry ? !body : *end != 0)) {
+            fprintf(stderr, "REFUSE a64-lower: malformed AAPCS64 symbol %s\n", name);
+            return -1;
+        }
+        if (entry && tape_lower_label_find(&e->labels, body) < 0) {
+            fprintf(stderr, "REFUSE a64-lower: AAPCS64 entry %s has no function %s\n", name, body);
+            return -1;
+        }
+        char shape[64];
+        size_t len = (size_t)(end - (name + 8));
+        memcpy(shape, name + 8, len);
+        shape[len] = 0;
+        if (tape_lower_label_add(&e->labels, name, e->len) ||
+            (entry ? a64_sv_entry_thunk(e, shape, body) : a64_sv_call_stub(e, shape)))
+            return -1;
+    }
+    return 0;
+}
+
+/* lnx/arm64 host libraries (plans/linux-strict-host-interop.md): a Tape program that calls the dynamic
+ * loader gets one AAPCS64 shim per loader import (Tape r0..r2 = x19..x21 to x0..x2, result x0 to x19)
+ * calling through a GOT slot at the end of .bss, and the ELF table area at the end of the code
+ * (tape_elf_dyn_write).  Programs that do not call the loader are unchanged. */
+static const char *const a64_lx_dl[4] = {"dlopen", "dlsym", "dlclose", "dlerror"};
+
+static int a64_lx_shims(struct TapeImage *e, const char **names, int *ldr_word) {
+    int n = 0;
+    for (int k = 0; k < 4; k++) {
+        int refd = 0;
+        for (int i = 0; i < e->fixes.count && !refd; i++)
+            refd = e->fixes.entries[i].kind == 2 && !strcmp(e->fixes.entries[i].name, a64_lx_dl[k]);
+        if (!refd || tape_lower_label_find(&e->labels, a64_lx_dl[k]) >= 0) continue;
+        if (tape_lower_label_add(&e->labels, a64_lx_dl[k], e->len)) return -1;
+        a64_w(e, 0xa9bf7bfdu); /* stp x29, x30, [sp, #-16]! */
+        a64_w(e, 0x910003fdu); /* mov x29, sp */
+        a64_w(e, 0xaa1303e0u); /* mov x0, x19 */
+        a64_w(e, 0xaa1403e1u); /* mov x1, x20 */
+        a64_w(e, 0xaa1503e2u); /* mov x2, x21 */
+        ldr_word[n] = e->len;
+        a64_w(e, 0x90000010u); /* adrp x16, GOT slot (patched) */
+        a64_w(e, 0xf9400210u); /* ldr x16, [x16, #lo12] (patched) */
+        a64_w(e, 0xd63f0200u); /* blr x16 */
+        a64_w(e, 0xaa0003f3u); /* mov x19, x0 */
+        a64_w(e, 0xa8c17bfdu); /* ldp x29, x30, [sp], #16 */
+        a64_w(e, 0xd65f03c0u); /* ret */
+        names[n++] = a64_lx_dl[k];
+    }
+    return e->overflow ? -1 : n;
+}
+
 int tape_lower_a64_elf(const char *tape_path, const char *elf_path) {
     if (!tape_path || !elf_path || tape_opset_init() != 0) return 1;
     struct TapeImage *e = calloc(1, sizeof(*e));
     if (!e) return -1;
     int rc = a64_build_image(e, tape_path, 0, 0);
+    const char *lx_names[4];
+    int lx_ldr[4], lx_n = 0, lx_at = 0;
+    if (!rc) {
+        lx_n = a64_sv_stubs(e) ? -1 : a64_lx_shims(e, lx_names, lx_ldr);
+        if (lx_n < 0) rc = -1;
+        else if (lx_n) {
+            tape_elf_dyn_arm64();
+            size_t area = tape_elf_dyn_size(lx_n, lx_names);
+            while ((A64_CODE_OFF + (size_t)e->len * 4) & 7) a64_w(e, 0);
+            lx_at = e->len;
+            for (size_t w = 0; w < (area + 3) / 4; w++) a64_w(e, 0);
+            if (e->overflow) rc = -1;
+        }
+    }
     if (!rc) {
         size_t data_off = ((size_t)A64_CODE_OFF + (size_t)e->len * 4 + A64_DATA_OFF - 1)
                           & ~(A64_DATA_OFF - 1);
         rc = a64_patch_image(e, data_off);
+        if (!rc && lx_n) {
+            /* the GOT goes at the end of .bss, which starts right after the data */
+            size_t bss_at = data_off + (size_t)(e->data.length ? e->data.length : 16);
+            size_t got = (bss_at + (size_t)e->data.bss + 7) & ~(size_t)7;
+            e->data.bss = (int)(got + 8 * (size_t)lx_n - bss_at);
+            uint32_t *words = (uint32_t *)e->code;
+            for (int i = 0; i < lx_n; i++) {
+                size_t slot = got + 8 * (size_t)i, pc = A64_CODE_OFF + (size_t)lx_ldr[i] * 4;
+                uint32_t pages = (uint32_t)((int64_t)(slot >> 12) - (int64_t)(pc >> 12));
+                words[lx_ldr[i]] |= ((pages & 3u) << 29) | ((pages & 0x1ffffcu) << 3);
+                words[lx_ldr[i] + 1] |= (uint32_t)((slot & 4095u) >> 3) << 10;
+            }
+            tape_elf_dyn_write(e->code, (size_t)lx_at * 4,
+                               A64_VADDR_BASE + A64_CODE_OFF + (uint64_t)lx_at * 4, lx_n, lx_names,
+                               A64_VADDR_BASE + got);
+        }
         if (!rc) rc = tape_image_elf(e, elf_path, 183, A64_VADDR_BASE, A64_CODE_OFF,
                                      (size_t)e->len * 4, data_off);
     }
