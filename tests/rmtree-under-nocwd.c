@@ -7,6 +7,8 @@
  *   guard's getcwd and malloc go through at functions that fail on request: malloc for the path, getcwd itself, and
  *   a path that does not open.  A definition named getcwd would not do: it is the program's own, and the runtime
  *   does not call it.  An image without a malloc import reports that case as not-reached.
+ *   The same slots stand in for a cwd on a volume without a drive path (a directory mapped into a Hyper-V
+ *   container): it is accepted only when it is on another volume than the root and not below it.
  * Prints "RMTREE_UNDER_NOCWD PASS cases=N malloc=tested|not-reached|none" and returns 0, or names the failed case. */
 
 static int g_mode, g_getcwd_calls, g_malloc_calls;
@@ -14,7 +16,8 @@ static int g_mode, g_getcwd_calls, g_malloc_calls;
 #define SEP "\\"
 #define TEMP_ENV "TEMP"
 #define NATIVE __attribute__((ms_abi))
-enum { M_NONE, M_MALLOC, M_GETCWD, M_CANON };
+enum { M_NONE, M_MALLOC, M_GETCWD, M_CANON, M_FINAL_FAILS, M_FINAL_DEVICE, M_FINAL_UNC };
+enum { V_SAME, V_OTHER, V_UNKNOWN };
 extern void *LoadLibraryA(const char *name);
 extern void *GetProcAddress(void *module, const char *name);
 typedef void *(NATIVE *ModuleFn)(const char *);
@@ -25,6 +28,12 @@ static const char k_nowhere[] = "C:\\cx-no-such-directory";
 typedef char *(NATIVE *GetcwdFn)(char *, int);
 typedef unsigned int (NATIVE *GetDirFn)(unsigned int, unsigned short *);
 typedef void *(NATIVE *MallocFn)(unsigned long long);
+typedef unsigned int (NATIVE *FinalFn)(void *, unsigned short *, unsigned int, unsigned int);
+typedef int (NATIVE *InfoFn)(void *, unsigned char *);
+static FinalFn g_final;
+static InfoFn g_info;
+static int g_volume; /* what the cwd's volume serial looks like */
+static unsigned char g_cwd_id[52]; /* the real GetFileInformationByHandle of the cwd */
 static GetcwdFn g_getcwd;
 static GetDirFn g_getdir;
 static MallocFn g_malloc_fn;
@@ -52,6 +61,27 @@ static unsigned int NATIVE bad_getdir(unsigned int cap, unsigned short *w) {
 static void *NATIVE bad_malloc(unsigned long long n) {
     if (g_mode == M_MALLOC && g_malloc_calls++ == 0) { errno = 12; return 0; }
     return g_malloc_fn(n);
+}
+
+/* 1 when H is the cwd: the same volume serial and file index */
+static int is_cwd(void *h) {
+    unsigned char b[52];
+    return g_info(h, b) && !memcmp(b + 28, g_cwd_id + 28, 4) && !memcmp(b + 44, g_cwd_id + 44, 8);
+}
+static unsigned int NATIVE bad_final(void *h, unsigned short *w, unsigned int cap, unsigned int flags) {
+    const char *s = g_mode == M_FINAL_UNC ? "\\\\?\\UNC\\host\\share\\d" : "\\\\?\\ContainerMappedDirectories\\d";
+    unsigned int n = (unsigned int)strlen(s), i;
+    if (g_mode < M_FINAL_FAILS || !is_cwd(h)) return g_final(h, w, cap, flags);
+    if (g_mode == M_FINAL_FAILS) return 0;
+    if (cap <= n) return n + 1;
+    for (i = 0; i <= n; i++) w[i] = (unsigned char)s[i];
+    return n;
+}
+static int NATIVE bad_info(void *h, unsigned char *b) {
+    int ok = g_info(h, b);
+    if (g_mode < M_FINAL_FAILS || g_volume == V_SAME || !is_cwd(h)) return ok;
+    b[28] ^= 0xff; /* also when the call fails: a guard that ignored the failure would see another volume */
+    return g_volume == V_UNKNOWN ? 0 : ok;
 }
 
 static unsigned int u32(const unsigned char *p) {
@@ -82,16 +112,20 @@ static void *hook(void **at, void *fn) {
 }
 static int hook_all(void) {
     void *kernel = LoadLibraryA("kernel32.dll");
-    void **m, **c, **w;
+    void **m, **c, **w, **f, **i;
     if (!kernel) return -1;
     g_module = (ModuleFn)GetProcAddress(kernel, "GetModuleHandleA");
     g_protect = (ProtectFn)GetProcAddress(kernel, "VirtualProtect");
     if (!g_module || !g_protect) return -1;
     m = slot("malloc"); c = slot("_getcwd"); w = slot("GetCurrentDirectoryW");
+    f = slot("GetFinalPathNameByHandleW"); i = slot("GetFileInformationByHandle");
+    if (!f || !i) return -1;
     /* the saved functions are set before a slot changes: the hooks may run at once */
     if (m) { g_malloc_fn = (MallocFn)*m; if (!hook(m, (void *)bad_malloc)) return -1; }
     if (c) { g_getcwd = (GetcwdFn)*c; if (!hook(c, (void *)bad_getcwd)) return -1; }
     if (w) { g_getdir = (GetDirFn)*w; if (!hook(w, (void *)bad_getdir)) return -1; }
+    g_final = (FinalFn)*f; if (!hook(f, (void *)bad_final)) return -1;
+    g_info = (InfoFn)*i; if (!hook(i, (void *)bad_info)) return -1;
     return c || w ? 0 : -1;
 }
 #else
@@ -139,6 +173,38 @@ static void refused(const char *name, int mode, int want_e, int want_getcwd) {
     }
 }
 
+#ifdef _WIN32
+extern void *CreateFileW(const unsigned short *, unsigned int, unsigned int, void *, unsigned int, unsigned int, void *);
+extern int CloseHandle(void *);
+/* make D the cwd and remember which object it is; 1, or 0 */
+static int enter(const char *d) {
+    unsigned short w[4096];
+    void *h;
+    int ok, i = 0;
+    if (chdir(d)) return 0;
+    do w[i] = (unsigned char)d[i]; while (d[i++]);
+    h = CreateFileW(w, 0x80, 7, 0, 3, 0x02000000, 0);
+    if (h == (void *)(long long)-1) return 0;
+    ok = g_info(h, g_cwd_id);
+    CloseHandle(h);
+    return ok;
+}
+/* the cwd has no drive path but is on another volume: the tree is deleted */
+static void accepted(const char *name, int mode) {
+    g_volume = V_OTHER;
+    g_mode = mode;
+    int rc = cx_rmtree_under(g_root, g_tree);
+    g_mode = 0;
+    g_cases++;
+    if (rc != 0 || access(g_tree, 0) == 0) {
+        fprintf(stderr, "RMTREE_UNDER_NOCWD FAIL case=%s rc=%d\n", name, rc);
+        g_fail = 1;
+        cx_rmtree_under(g_root, g_tree);
+    }
+    if (!plant()) { fprintf(stderr, "RMTREE_UNDER_NOCWD FAIL case=%s setup\n", name); g_fail = 1; }
+}
+#endif
+
 int main(void) {
     char t[4096];
     const char *raw = getenv(TEMP_ENV);
@@ -157,6 +223,23 @@ int main(void) {
     refused("malloc", M_MALLOC, 12, 0);
     refused("getcwd", M_GETCWD, 5, 1);
     refused("canonical", M_CANON, 0, 1);
+    char in[4096], away[4096];
+    /* AWAY is the cwd and nothing else: not the temp directory, whose final path the rules also read */
+    snprintf(in, sizeof in, "%s\\in", g_root);
+    snprintf(away, sizeof away, "%s-cwd", g_root);
+    if (mkdir(in, 0700) || mkdir(away, 0700) || !enter(away)) { fprintf(stderr, "RMTREE_UNDER_NOCWD FAIL cwd setup\n"); return 2; }
+    g_volume = V_SAME;
+    refused("no-drive-path-same-volume", M_FINAL_FAILS, 0, 1);
+    refused("device-path-same-volume", M_FINAL_DEVICE, 0, 1);
+    g_volume = V_UNKNOWN;
+    refused("no-drive-path-unknown-volume", M_FINAL_FAILS, 0, 1);
+    g_volume = V_OTHER;
+    refused("unc-other-volume", M_FINAL_UNC, 0, 1);
+    accepted("no-drive-path-other-volume", M_FINAL_FAILS);
+    accepted("device-path-other-volume", M_FINAL_DEVICE);
+    if (!enter(in)) { fprintf(stderr, "RMTREE_UNDER_NOCWD FAIL cwd setup\n"); return 2; }
+    refused("no-drive-path-below-root", M_FINAL_FAILS, 0, 1);
+    if (chdir(t) || rmdir(in) || rmdir(away)) { fprintf(stderr, "RMTREE_UNDER_NOCWD FAIL cwd setup\n"); return 2; }
 #else
     char d[4096];
     snprintf(d, sizeof d, "%s/d", g_root);

@@ -415,7 +415,10 @@ Races are made deterministic with an injection hook, following the existing
   It includes a root that is the current directory, or an ancestor of it: 3, nothing deleted.
   `tests/rmtree-under-nocwd.c` runs on every target and both backends: a cwd that cannot be determined is
   refused with 3, `errno` is the one of the failure, and nothing is deleted. On Windows that includes a cwd
-  whose final path is not a drive path (UNC). A drive root is an ordinary cwd.
+  whose final path is a UNC path. A drive root is an ordinary cwd. A cwd whose final path cannot be read or
+  has no drive letter (a directory mapped into a Hyper-V container) is compared by object instead of by text: it
+  is accepted only when it is on another volume than the root (`GetFileInformationByHandle`) and no directory
+  its path passes through is the root. `%TMP%` and `%TEMP%` have no such fallback.
   `tests/check-rmtree-guard.cx` checks statically that the Windows builds of both backends carry the
   handle walk instead of the refusal.
 - U2c (cc's follow-ups after U2b):
