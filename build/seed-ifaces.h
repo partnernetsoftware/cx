@@ -87,9 +87,9 @@ int cli_pkg_main(int argc, char **argv);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_cli_host)
-/* CXIF v0 module cx_cli_host src-sha256 c0584235c5dbdb2b -- generated, do not edit */
-#ifndef CXIF_cx_cli_host_c0584235c5dbdb2b
-#define CXIF_cx_cli_host_c0584235c5dbdb2b
+/* CXIF v0 module cx_cli_host src-sha256 579070e27f6999ae -- generated, do not edit */
+#ifndef CXIF_cx_cli_host_579070e27f6999ae
+#define CXIF_cx_cli_host_579070e27f6999ae
 const char *cli_host_path(const char *self, char *path, int cap);
 int cli_host_kind(const char *path);
 int cli_host_readlink(const char *path, char *out, int cap);
@@ -101,16 +101,16 @@ int cli_host_run(const char *exe, const char *file, int seconds, int timeout);
 
 #if !defined(CX_SEED_SKIP_cx_cli_host) && \
     !defined(CX_SEED_SKIP_cx_run_cache)
-/* CXIF v0 module cx_run_cache src-sha256 ec75e7b69d3245c8 -- generated, do not edit */
-#ifndef CXIF_cx_run_cache_ec75e7b69d3245c8
-#define CXIF_cx_run_cache_ec75e7b69d3245c8
+/* CXIF v0 module cx_run_cache src-sha256 30a36f32578bf7e0 -- generated, do not edit */
+#ifndef CXIF_cx_run_cache_30a36f32578bf7e0
+#define CXIF_cx_run_cache_30a36f32578bf7e0
 enum { RC_TOUCH = 600, RC_RECENT = 1200, RC_DAY = 86400, RC_STALE_LOCK = 600, RC_BUDGET_US = 500000, RC_PATH = 1200 };
 struct RcEntry { char name[96]; long long used, bytes; int busy; };
 struct RcList { struct RcEntry *at; int n, cap; };
 struct RcLive { char *at; int n, cap; };
 void run_cache_touch(const char *image);
-void run_cache_collect(const char *dir, int win);
-int run_cache_clean(const char *dir, int win);
+void run_cache_collect(const char *dir, int win, const char *version);
+int run_cache_clean(const char *dir, int win, const char *version);
 #endif
 #endif
 
@@ -173,9 +173,9 @@ int sl_read(const char **pp, unsigned char *out, int cap, int width);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_tape_stdio_gen)
-/* CXIF v0 module cx_tape_stdio_gen src-sha256 0d90cf8378c1be64 -- generated, do not edit */
-#ifndef CXIF_cx_tape_stdio_gen_0d90cf8378c1be64
-#define CXIF_cx_tape_stdio_gen_0d90cf8378c1be64
+/* CXIF v0 module cx_tape_stdio_gen src-sha256 2c60763a73f821a8 -- generated, do not edit */
+#ifndef CXIF_cx_tape_stdio_gen_2c60763a73f821a8
+#define CXIF_cx_tape_stdio_gen_2c60763a73f821a8
 const char *tape_stdio_text(int part);
 const char *tape_alloc_arena_text(void);
 #endif
@@ -239,9 +239,9 @@ const char *tape_opset_rows(void);
 #if !defined(CX_SEED_SKIP_cx_embed) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_codec src-sha256 e4411a905556210e -- generated, do not edit */
-#ifndef CXIF_cx_tape_codec_e4411a905556210e
-#define CXIF_cx_tape_codec_e4411a905556210e
+/* CXIF v0 module cx_tape_codec src-sha256 65f8ddb1b665014b -- generated, do not edit */
+#ifndef CXIF_cx_tape_codec_65f8ddb1b665014b
+#define CXIF_cx_tape_codec_65f8ddb1b665014b
 enum { TAPE_THREAD_START = 1, TAPE_THREAD_GET, TAPE_THREAD_SET };
 enum { TAPE_LEAF_RESERVE = 512 };
 enum { WIN_STACK_GUARANTEE_BYTES = 65536, WIN_STACK_ARG_X64_BYTES = 13, WIN_STACK_ARG_A64_WORDS = 3 };
@@ -333,9 +333,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 38b7f9ec7fc5d83c -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_38b7f9ec7fc5d83c
-#define CXIF_cx_tape_front_38b7f9ec7fc5d83c
+/* CXIF v0 module cx_tape_front src-sha256 6bda4cc97690b4d4 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_6bda4cc97690b4d4
+#define CXIF_cx_tape_front_6bda4cc97690b4d4
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi, weak; int text; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };

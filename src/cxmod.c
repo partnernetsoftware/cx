@@ -34,6 +34,9 @@
 int cxm_rd(char *path, char *buf, int cap);
 int cxm_wr(char *path, char *buf, int n);
 int cxm_say(int fd, char *s, int n);
+/* Tells the driver what an answer depended on: 'L' PATH is no symbolic link, 'C' the entries of PATH like NAME.
+   'G': PATH is written by this module and named by its content, so its sources stand for it. */
+void cxm_dep(int kind, const char *path, const char *name, int len);
 
 #define CXM_MAXU 256
 #define CXM_MAXUSE 48
@@ -511,6 +514,26 @@ static int cxm_sameid(const char *pa, const char *pb, const struct stat *a, cons
 #endif
 }
 
+/* The device, inode, size, and mtime and ctime in seconds and nanoseconds of a regular file; 0 for anything else. */
+int cxm_identity(const char *path, long long id[7]) {
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
+    id[0] = (long long)st.st_dev; id[1] = (long long)st.st_ino; id[2] = (long long)st.st_size;
+#if defined(_WIN32)
+    return 0;
+#elif defined(__UNISA__)
+    id[3] = st.st_mtime; id[4] = st.st_mtime_nsec;
+    id[5] = st.st_ctime; id[6] = st.st_ctime_nsec;
+#elif defined(__APPLE__)
+    id[3] = st.st_mtimespec.tv_sec; id[4] = st.st_mtimespec.tv_nsec;
+    id[5] = st.st_ctimespec.tv_sec; id[6] = st.st_ctimespec.tv_nsec;
+#else
+    id[3] = st.st_mtim.tv_sec; id[4] = st.st_mtim.tv_nsec;
+    id[5] = st.st_ctim.tv_sec; id[6] = st.st_ctim.tv_nsec;
+#endif
+    return id[1] != 0;
+}
+
 /* A lexical alias can still have different relative use dependencies. The
    caller checks those before merging units. An absent identity isn't equal. */
 int cxm_samefile(char *a, char *b) {
@@ -619,6 +642,7 @@ int cxm_is_symlink(char *path) {
         0x20000;
 #endif
     int fd = open(path, nofollow, 0);
+    cxm_dep('L', path, 0, 0);
     if (fd >= 0) { close(fd); return 0; }
     if (errno == 40 || errno == 62) return 1;
 #endif
@@ -906,6 +930,7 @@ static int cxm_candidates(int u, int line, char *w, int n, char *path, char *pic
     char dir[CXM_PATHW];
     if (slash) cxm_cpyn(dir, path, slash, CXM_PATHW);
     else cxm_cpy(dir, ".", CXM_PATHW);
+    cxm_dep('C', dir, path + slash, len - slash);
     DIR *dp = opendir(dir);
     if (!dp) {
         if (hint || errno == ENOENT) return found;
@@ -2375,6 +2400,7 @@ int cxm_put(char *path) {
     k = cxm_cache_dir(path, tmp);
     if (k) { cxm_start(0 - 1, 0); cxm_m("cannot use the interface cache directory "); cxm_m(path); cxm_m(" (it must be a directory the invoking user owns)"); return cxm_fail(); }
     path[d] = '/';
+    cxm_dep('G', path, 0, 0);
     if (cxm_same(path)) return 0;
     k = cxm_cpy(tmp, path, CXM_PATHW - 40);
     tmp[k] = '.'; k = k + 1;

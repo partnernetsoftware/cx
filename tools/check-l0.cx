@@ -1,0 +1,783 @@
+/* L0 (src/cx_l0_core.cx with its Linux layer, Track L T1): built by cx, it enters the compiler's hosted image and
+ * reproduces the native compiler byte for byte; it refuses every wrong image by the name tape_cxtb_check
+ * gives, and every host call outside facts/cx-host-ops.tsv.  It holds no compiler code.
+ * Usage: check-l0 CX EMPTY_SCRATCH_DIR [QEMU_AARCH64]
+ * With QEMU the lnx/arm64 slice is built beside the lnx/x86_64 one, on the same shared section, and run.
+ * Reports, without a threshold: L0 size, and its read, hash and map times for the compiler image. */
+#pragma cx use hosted_front
+#pragma cx use thin_pack
+#pragma cx use compiler.cx_tape_codec
+#pragma cx use compiler.cx_tape_wire
+#pragma cx use compiler.cx_lower_x64
+#pragma cx use compiler.cx_lower_a64
+
+static int controls;
+static const uint32_t want = TAPE_CXTB_LNX_X64 | TAPE_CXTB_HOSTED;
+
+static void fail(const char *stage, const char *detail) {
+    fprintf(stderr, "L0 FAIL stage=%s %s\n", stage, detail ? detail : "");
+    exit(1);
+}
+
+static void path(char *dst, const char *dir, const char *file) {
+    int n = snprintf(dst, 1024, "%s/%s", dir, file);
+    if (n <= 0 || n >= 1024) fail("path", file);
+}
+
+static int run(char **av, char *log, size_t cap) {
+    char *out = 0;
+    size_t n = 0;
+    int rc = cx_runv_timeout(av, 60, &out, &n);
+    if (n >= cap) n = cap - 1;
+    if (out) memcpy(log, out, n);
+    log[out ? n : 0] = 0;
+    free(out);
+    return rc;
+}
+
+static char *slurp(const char *file, size_t *n) {
+    char *b = cx_read(file, n);
+    if (!b || !*n) fail("read", file);
+    return b;
+}
+
+static void spit(const char *file, const void *b, size_t n, int mode) {
+    unlink(file);
+    FILE *f = fopen(file, "wb");
+    if (!f || (n && fwrite(b, 1, n, f) != n) || fclose(f) || chmod(file, mode)) fail("write", file);
+}
+
+static int same(const char *a, const char *b) {
+    size_t n = 0, m = 0;
+    char *x = slurp(a, &n), *y = slurp(b, &m);
+    int ok = n == m && !memcmp(x, y, n);
+    free(x);
+    free(y);
+    return ok;
+}
+
+/* rewrite the digest of an edited image, so that only the header check can refuse it */
+static void seal(unsigned char *b, size_t n) {
+    unsigned char *h = malloc(n - 32);
+    char hex[65];
+    if (!h) fail("seal", 0);
+    memcpy(h, b, 96);
+    memcpy(h + 96, b + 128, n - 128);
+    cx_sha256_hex(h, n - 32, hex);
+    if (tape_parse_hex(hex, 32, b + 96)) fail("seal", 0);
+    free(h);
+}
+
+/* L0 refuses IMAGE with exit code CODE and the name WHY */
+static void refused(char *l0, const char *image, const char *hex, int code, const char *why, const char *name) {
+    char log[4096], expect[128];
+    char *av[] = {l0, "--enter", (char *)image, (char *)hex, "cx", "--version", 0};
+    snprintf(expect, sizeof expect, "L0_REFUSED %s\n", why);
+    int rc = run(av, log, sizeof log);
+    if (rc != code || strcmp(log, expect)) {
+        fprintf(stderr, "L0 control %s: rc=%d want=%d output=%s", name, rc, code, log);
+        fail("control", name);
+    }
+    controls++;
+}
+
+/* the header checks of L0 against tape_cxtb_check, one edit at a time */
+static void header_controls(char *l0, const char *image, const char *bad, const char *hex, const unsigned char *key) {
+    static const struct { const char *name; int at, value; } edits[] = {
+        {"magic", 0, 'X'}, {"old-version", 4, 1}, {"next-version", 4, 3}, {"other-arch", 6, 2},
+        {"other-os", 7, 2}, {"unhosted-flag", 12, 3}, {"unknown-flag", 12, 15}, {"opset", 8, 2},
+        {"reserved", 92, 1}, {"size", 16, -1}, {"key", 128, -1}
+    };
+    size_t n = 0;
+    unsigned char *b = (unsigned char *)slurp(image, &n);
+    for (size_t i = 0; i < sizeof edits / sizeof edits[0]; i++) {
+        unsigned char keep = b[edits[i].at];
+        b[edits[i].at] = (unsigned char)(edits[i].value < 0 ? keep ^ 1 : edits[i].value);
+        seal(b, n);
+        spit(bad, b, n, 0400);
+        int rc = tape_cxtb_check(b, (uint64_t)n, want, key);
+        if (!rc) fail("twin", edits[i].name);
+        refused(l0, bad, hex, rc == TAPE_CXTB_BAD_KEY ? 6 : 4, tape_cxtb_refusal(rc), edits[i].name);
+        b[edits[i].at] = keep;
+    }
+    /* the two v1 layouts, digest valid */
+    for (int form = 0; form < 2; form++) {
+        unsigned char keep[24];
+        memcpy(keep, b, 24);
+        memset(b + 4, 0, 20);
+        b[4] = 1;
+        b[form ? 8 : 6] = (unsigned char)(form ? 5 : 1);
+        b[form ? 12 : 8] = 1;
+        seal(b, n);
+        spit(bad, b, n, 0400);
+        refused(l0, bad, hex, 4, "version", form ? "v1-u32" : "v1-u16");
+        memcpy(b, keep, 24);
+    }
+    seal(b, n);
+    /* a flipped byte in every section; a truncated, an empty and a shared-mode file; the wrong key */
+    static const char *const where[] = {"flip-text", "flip-data", "flip-tail"};
+    size_t at[3] = {0x4000u + 17u, (size_t)(b[40] | b[41] << 8 | b[42] << 16) + 3u, n - 1};
+    for (int i = 0; i < 3; i++) {
+        b[at[i]] ^= 1;
+        spit(bad, b, n, 0400);
+        refused(l0, bad, hex, 5, "digest", where[i]);
+        b[at[i]] ^= 1;
+    }
+    spit(bad, b, n - 4096, 0400);
+    refused(l0, bad, hex, 4, "header", "truncated");
+    spit(bad, b, 0, 0400);
+    refused(l0, bad, hex, 3, "file-size", "empty");
+    spit(bad, b, n, 0644);
+    refused(l0, bad, hex, 3, "file-mode", "group-readable");
+    char other[65];
+    memcpy(other, hex, 65);
+    other[0] = other[0] == '0' ? '1' : '0';
+    spit(bad, b, n, 0400);
+    refused(l0, bad, other, 6, "key", "wrong-key");
+    free(b);
+}
+
+/* the op column of facts/cx-host-ops.tsv equals the l0_ops table of src/cx_l0_core.cx, in order */
+static void op_table(void) {
+    size_t n = 0, m = 0;
+    char *facts = slurp("facts/cx-host-ops.tsv", &n), *src = slurp("src/cx_l0_core.cx", &m);
+    char *p = strstr(facts, "\n"), *q = strstr(src, "static const uint64_t l0_ops[] = {");
+    if (!p || !q || strncmp(facts, "op\tname\targs\tx86_64\tarm64\tkind\n", 31)) fail("op-table", "header");
+    char *end = strstr(q, "};");
+    int rows = 0;
+    for (p++; *p; rows++) {
+        char *tab = strchr(p, '\t'), *nl = strchr(p, '\n');
+        if (!tab || !nl || tab > nl) fail("op-table", "row");
+        q = strstr(q, "0x");
+        if (!q || q > end || (size_t)(tab - p) != 18 || strncmp(q, p, 18)) fail("op-table", p);
+        q += 18;
+        /* op is (arm64 << 32) | x86_64, as a 64-bit value in a register: no byte order is involved */
+        char name[64], args[128];
+        unsigned long long x64 = 0, a64 = 0, op = 0;
+        if (sscanf(p, "%llx", &op) != 1 || sscanf(tab + 1, "%63[^\t]\t%127[^\t]\t%llu\t%llu\t", name, args, &x64, &a64) != 4 ||
+            op != (a64 << 32 | x64))
+            fail("op-packing", p);
+        p = nl + 1;
+    }
+    if (strstr(q, "0x") && strstr(q, "0x") < end) fail("op-table", "extra-l0-op");
+    printf("L0_HOST_OPS rows=%d\n", rows);
+    free(facts);
+    /* facts/cx-l0-members.tsv, column name, equals l0_members, in order */
+    facts = slurp("facts/cx-l0-members.tsv", &n);
+    q = strstr(src, "static const char *const l0_members[] = {");
+    p = strchr(facts, '\n');
+    if (!p || !q || strncmp(facts, "name\tcontent\tencoding\n", 22)) fail("member-table", "header");
+    end = strstr(q, "};");
+    for (p++; *p; p = strchr(p, '\n') + 1) {
+        char *tab = strchr(p, '\t');
+        q = strchr(q, '"');
+        if (!tab || !q || q > end || strncmp(q + 1, p, (size_t)(tab - p)) || q[1 + (tab - p)] != '"') fail("member-table", p);
+        q += 2 + (tab - p);
+    }
+    if (strchr(q, '"') && strchr(q, '"') < end) fail("member-table", "extra-l0-member");
+    free(facts);
+    /* facts/cx-l0-limits.tsv: the lock wait equals L0_LOCK_WAIT_MS */
+    facts = slurp("facts/cx-l0-limits.tsv", &n);
+    char want[64];
+    p = strstr(facts, "\nlock_wait\t");
+    if (!p || snprintf(want, sizeof want, "L0_LOCK_WAIT_MS = %ld }", strtol(p + 11, 0, 10)) <= 0 || !strstr(src, want))
+        fail("limit-table", "lock_wait");
+    free(facts);
+    free(src);
+}
+
+static int64_t mono_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+/* the target numbers L0's two architecture files and the codec-free host layer use, against the codec's */
+static void arch_constants(void) {
+    static const struct { const char *file; uint32_t value; const char *spelled; } rows[] = {
+        {"src/cx_l0_x64.cx", TAPE_CXTB_LNX_X64 | TAPE_CXTB_HOSTED, "l0_arch_target = 0x%x;"},
+        {"src/cx_l0_a64.cx", TAPE_CXTB_LNX_A64 | TAPE_CXTB_HOSTED, "l0_arch_target = 0x%x;"},
+        {"src/cx_host_call.cx", TAPE_CXTB_HOST_TARGET, "HOST_TARGET_OP = 0x%x,"},
+        {"src/cx_host_call.cx", TAPE_CXTB_LNX_X64, "HOST_LNX_X64 = 0x%x,"},
+        {"src/cx_host_call.cx", TAPE_CXTB_LNX_A64, "HOST_LNX_A64 = 0x%x }"}
+    };
+    for (size_t i = 0; i < sizeof rows / sizeof rows[0]; i++) {
+        char want[64];
+        size_t n = 0;
+        char *src = slurp(rows[i].file, &n);
+        snprintf(want, sizeof want, rows[i].spelled, rows[i].value);
+        if (!strstr(src, want)) fail("arch-constant", want);
+        free(src);
+    }
+}
+
+/* The lnx/arm64 slice on the shared section the lnx/x86_64 one uses, under QEMU: cold, it installs the image
+ * this host lowers for arm64 (F3); warm, it maps it; the compiler it runs makes, for the host's default
+ * target arm64, what the native compiler makes.  Its cold start in nanoseconds. */
+static void cached_image(const char *dir, char *out);
+static long long arm64_slice(char *cx, const char *dir, char *qemu, char *tcxa, const char *tape, const unsigned char *key) {
+    static char log[65536];
+    char cachea[1024], aenv[1100], aimage[1024], acached[1024], hello[1024], aout[1024], nout[1024];
+    path(cachea, dir, "cache-a64");
+    path(aimage, dir, "compiler.a64.cxtb");
+    path(hello, dir, "hello.c");
+    path(aout, dir, "hello.thin-a64");
+    path(nout, dir, "hello.native-a64");
+    if (mkdir(cachea, 0700)) fail("mkdir", cachea);
+    snprintf(aenv, sizeof aenv, "CX_RUN_CACHE_DIR=%s", cachea);
+    if (tape_lower_a64_cxtb_unix(tape, aimage, key, TAPE_CXTB_LNX_A64 | TAPE_CXTB_HOSTED)) fail("lower-a64", aimage);
+    char *acold[] = {"env", aenv, qemu, tcxa, "--version", 0};
+    int64_t a0 = mono_ns();
+    if (run(acold, log, sizeof log) || !strstr(log, "cx 0.")) fail("a64-cold", log);
+    long long cold = mono_ns() - a0;
+    cached_image(cachea, acached);
+    if (!same(acached, aimage)) fail("a64-cold-image", acached);
+    char *awarm[] = {"env", aenv, "CX_L0_TIMING=1", qemu, tcxa, "--version", 0};
+    if (run(awarm, log, sizeof log) || !strstr(log, "L0_VERIFY stamp\nL0_LOAD mapped\n") || !strstr(log, "cx 0."))
+        fail("a64-warm", log);
+    static const char hello_src[] = "#include <stdio.h>\nint main(void) { char c = (char)200; printf(\"%d\\n\", c); return 0; }\n";
+    spit(hello, hello_src, sizeof hello_src - 1, 0600);
+    char *ac[] = {"env", aenv, qemu, tcxa, "-o", aout, hello, 0};
+    char *nc[] = {cx, "-b", "lnx/arm64", "-o", nout, hello, 0};
+    if (run(ac, log, sizeof log) || run(nc, log, sizeof log) || !same(aout, nout)) fail("a64-compile", log);
+    controls += 3;
+    return cold;
+}
+
+/* S3 guard (a): a hosted x86_64 image runs unchanged on Linux, macOS and Windows, so it must not address
+ * through fs or gs (no TLS, no stack canary).  Linear disassembly of .text with objdump; a .text holding
+ * mov rax, fs:0x28 is the control. */
+static int segment_refs(const char *dir, const char *image, const char *name) {
+    static char log[1 << 16];
+    char text[1024], cmd[4096];
+    path(text, dir, name);
+    size_t n = 0;
+    unsigned char *b = (unsigned char *)slurp(image, &n);
+    uint32_t off = b[24] | b[25] << 8 | b[26] << 16 | (uint32_t)b[27] << 24, len = b[28] | b[29] << 8 | b[30] << 16 | (uint32_t)b[31] << 24;
+    if ((size_t)off + len > n) fail("segment-scan", image);
+    spit(text, b + off, len, 0600);
+    free(b);
+    snprintf(cmd, sizeof cmd, "objdump -D -b binary -m i386:x86-64 '%s' | grep -c '%%[fg]s:' || true", text);
+    char *av[] = {"sh", "-c", cmd, 0};
+    if (run(av, log, sizeof log)) fail("segment-scan", log);
+    return (int)strtol(log, 0, 10);
+}
+
+static void no_segment_prefix(const char *dir, const char *image, const char *l1image) {
+    static const unsigned char control[] = {
+        'C', 'X', 'T', 'B', 2, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        32, 0, 0, 0, 9, 0, 0, 0, /* .text at 32, 9 bytes */
+        0x64, 0x48, 0x8b, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00 /* mov rax, fs:0x28 */
+    };
+    char fake[1024];
+    path(fake, dir, "fs-control.cxtb");
+    spit(fake, control, sizeof control, 0600);
+    if (segment_refs(dir, fake, "fs-control.text") != 1) fail("segment-control", "fs:0x28 not seen");
+    if (segment_refs(dir, image, "compiler.text")) fail("segment-prefix", image);
+    if (segment_refs(dir, l1image, "l1.text")) fail("segment-prefix", l1image);
+    controls += 3;
+}
+
+/* the one compiler image in the cache directory DIR */
+static void cached_image(const char *dir, char *out) {
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    int found = 0;
+    while (d && (e = readdir(d)))
+        if (!strncmp(e->d_name, "cxtb-l2-", 8) && strlen(e->d_name) > 12 && !strcmp(e->d_name + strlen(e->d_name) - 4, ".bin")) {
+            path(out, dir, e->d_name);
+            found++;
+        }
+    if (!d || closedir(d) || found != 1) fail("cached-image", dir);
+}
+
+/* XOR the packed op of the one __syscall6 in TAPE with MASK, after the front end has packed it */
+static void flip_op(const char *tape, const char *mask) {
+    static const char pack[] = "or64 r6 r6 r0\n";
+    size_t n = 0;
+    char *t = slurp(tape, &n), *at = strstr(t, pack);
+    if (!at || strstr(at + 1, pack)) fail("flip-op", "the packing of one __syscall6");
+    at += sizeof pack - 1;
+    FILE *f = fopen(tape, "wb");
+    if (!f || fwrite(t, 1, (size_t)(at - t), f) != (size_t)(at - t) || fprintf(f, "imm r0 %s\nxor64 r6 r6 r0\n", mask) < 0 ||
+        fwrite(at, 1, n - (size_t)(at - t), f) != n - (size_t)(at - t) || fclose(f))
+        fail("flip-op", tape);
+    free(t);
+}
+
+/* facts/cx-l0-os.tsv names L0's OS interface: the core declares every row and no other l0_os_ function, and
+ * every OS layer named in a row defines that function, so a layer that misses one fails here, not at run time.
+ * "-" is a layer that does not exist yet. */
+/* the name of the l0_os_ function a line of SRC at L declares (';') or defines ('{'), as KIND; 0 for none */
+static int os_line(const char *l, char *name, size_t cap, char *kind) {
+    if (*l == ' ' || *l == '\t' || *l == '/' || *l == '*' || *l == '#') return 0;
+    const char *eol = strchr(l, '\n'), *at = strstr(l, "l0_os_");
+    if (!at || (eol && at > eol) || (at > l && at[-1] != ' ' && at[-1] != '*')) return 0;
+    size_t n = strspn(at, "abcdefghijklmnopqrstuvwxyz_0123456789");
+    if (at[n] != '(' || n >= cap) return 0;
+    const char *semi = strchr(at, ';'), *brace = strchr(at, '{');
+    *kind = brace && (!semi || brace < semi) && (!eol || brace < eol) ? '{' : semi && (!eol || semi < eol) ? ';' : 0;
+    if (!*kind) return 0;
+    memcpy(name, at, n);
+    name[n] = 0;
+    return 1;
+}
+
+/* whether SRC has a line that KIND-s NAME */
+static int os_has(const char *src, const char *name, char kind) {
+    for (const char *l = src; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : 0) {
+        char got[64], k = 0;
+        if (os_line(l, got, sizeof got, &k) && k == kind && !strcmp(got, name)) return 1;
+    }
+    return 0;
+}
+
+static void os_table(void) {
+    size_t n = 0, m = 0;
+    char *facts = slurp("facts/cx-l0-os.tsv", &n), *core = slurp("src/cx_l0_core.cx", &m), *p = strchr(facts, '\n');
+    char names[64][64];
+    int rows = 0;
+    if (!p || strncmp(facts, "name\targs\tmeaning\tlnx\twin\n", 25)) fail("os-table", "header");
+    for (p++; *p && rows < 64; p = strchr(p, '\n') + 1, rows++) {
+        char args[128], meaning[256], file[2][128];
+        if (sscanf(p, "%63[^\t]\t%127[^\t]\t%255[^\t]\t%127[^\t]\t%127[^\t\n]", names[rows], args, meaning, file[0], file[1]) != 5)
+            fail("os-table", p);
+        if (!os_has(core, names[rows], ';')) fail("os-table-core", names[rows]);
+        for (int k = 0; k < 2; k++) {
+            if (!strcmp(file[k], "-")) continue;
+            size_t ln = 0;
+            char *src = slurp(file[k], &ln);
+            if (!os_has(src, names[rows], '{')) fail("os-table-layer", names[rows]);
+            free(src);
+        }
+    }
+    /* no l0_os_ declaration in the core outside the table */
+    for (const char *l = core; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : 0) {
+        char got[64], k = 0;
+        if (!os_line(l, got, sizeof got, &k) || k != ';') continue;
+        int i = 0;
+        while (i < rows && strcmp(names[i], got)) i++;
+        if (i == rows) fail("os-table-unlisted", got);
+    }
+    printf("L0_OS_TABLE rows=%d\n", rows);
+    free(facts);
+    free(core);
+}
+
+/* no compiler code in the slice: names only the front end, lowerer or driver print; the compiler is the control */
+static int compiler_marks(const char *file) {
+    static const char *const marks[] = {"x64-lower", "a64-lower", "CXM-", "--via-tape", "tape_compile"};
+    size_t n = 0;
+    char *b = slurp(file, &n);
+    int hits = 0;
+    for (size_t i = 0; i < sizeof marks / sizeof marks[0]; i++)
+        for (size_t at = 0, k = strlen(marks[i]); at + k <= n; at++)
+            if (!memcmp(b + at, marks[i], k)) { hits++; break; }
+    free(b);
+    return hits;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 3 && argc != 4) return 2;
+    char *cx = argv[1], *dir = argv[2], *qemu = argc == 4 && argv[3][0] ? argv[3] : 0;
+    static char log[65536];
+    char l0[1024], tape[1024], image[1024], bad[1024], native[1024], output[1024], probe[1024], ptape[1024], pimage[1024];
+    path(l0, dir, "cx-l0");
+    path(tape, dir, "compiler.tape");
+    path(image, dir, "compiler.cxtb");
+    path(bad, dir, "bad.cxtb");
+    path(native, dir, "native");
+    path(output, dir, "hosted");
+    path(probe, dir, "probe.cx");
+    path(ptape, dir, "probe.tape");
+    path(pimage, dir, "probe.cxtb");
+
+    /* 1. L0, built by cx; its host calls are the table */
+    char *lv[] = {cx, "-O2", "-b", "lnx/x86_64", "-o", l0, "src/cx_l0_core.cx", "src/cx_l0_lnx.cx", "src/cx_l0_x64.cx", "src/cx_inflate.cx", 0};
+    if (run(lv, log, sizeof log)) fail("build-l0", log);
+    char l0a[1024];
+    path(l0a, dir, "cx-l0-a64");
+    char *la[] = {cx, "--cx-internal", "-O2", "-b", "lnx/arm64", "-o", l0a, "src/cx_l0_core.cx", "src/cx_l0_lnx.cx", "src/cx_l0_a64.cx", "src/cx_inflate.cx", 0};
+    if (run(la, log, sizeof log)) fail("build-l0-a64", log);
+    arch_constants();
+    struct stat st;
+    if (stat(l0, &st)) fail("build-l0", l0);
+    op_table();
+    os_table();
+    if (compiler_marks(l0)) fail("compiler-code", l0);
+    if (compiler_marks(cx) < 3) fail("compiler-code-control", cx);
+    controls += 2;
+
+    /* 2. the compiler's hosted image */
+    char root[1024], from[1024], to[1024];
+    if (!getcwd(root, sizeof root)) fail("cwd", 0);
+    static const char *const links[] = {"cxroot.tsv", "std.lock.tsv", "src", "cli"};
+    for (int i = 0; i < 4; i++) {
+        path(from, root, links[i]);
+        path(to, dir, links[i]);
+        if (symlink(from, to)) fail("module-root", links[i]);
+    }
+    char files[48][128];
+    int ns = 0;
+    if (hosted_front_build(cx, dir, files, &ns, log, sizeof log)) fail("front", log);
+    size_t bytes = 0;
+    char hex[65], *text = slurp(tape, &bytes);
+    cx_sha256_hex(text, bytes, hex);
+    free(text);
+    unsigned char key[32];
+    if (tape_parse_hex(hex, 32, key)) fail("digest", 0);
+    if (tape_lower_x64_cxtb(tape, image, key, want) || chmod(image, 0400)) fail("lower", image);
+
+    char front[1024];
+    path(front, dir, "front");
+    long long read_ns = -1, hash_ns = -1, map_ns = -1;
+    if (!qemu) { /* sections 3 to 5 belong to the lnx/x86_64 run */
+    /* 3. it runs, and builds the compiler as the native compiler does */
+    char *vv[] = {"env", "CX_L0_TIMING=1", l0, "--enter", image, hex, "cx", "--version", 0};
+    if (run(vv, log, sizeof log) || !strstr(log, "cx 0.")) fail("version", log);
+    const char *r = strstr(log, "L0_READ_NS "), *h = strstr(log, "L0_HASH_NS "), *m = strstr(log, "L0_MAP_NS ");
+    if (!r || !h || !m) fail("timing", log);
+    read_ns = strtol(r + 11, 0, 10);
+    hash_ns = strtol(h + 11, 0, 10);
+    map_ns = strtol(m + 10, 0, 10);
+    char *av[72] = {cx, "-O2", "-b", "lnx/x86_64", "-o", native};
+    char *sv[80] = {l0, "--enter", image, hex, "cx", "-O2", "-b", "lnx/x86_64", "-o", output};
+    for (int i = 0; i < ns; i++) av[6 + i] = sv[10 + i] = files[i];
+    if (run(av, log, sizeof log)) fail("native-self", log);
+    if (run(sv, log, sizeof log)) fail("hosted-self", log);
+    if (!same(native, output)) fail("self-differs", 0);
+
+    /* 4. every wrong image, by name */
+    header_controls(l0, image, bad, hex, key);
+
+    /* 5. host calls outside the table: an unknown number, and host_target with one bit wrong in either half */
+    static const char unknown[] = "int main(void) { return (int)__syscall6(4660, 0, 0, 0, 0, 0, 0); }\n";
+    static const char target[] = "int main(void) { return (int)__syscall6(8323073, 0, 0, 0, 0, 0, 0); }\n";
+    static const struct { const char *name, *source, *flip, *expect; int rc; } probes[] = {
+        {"unknown-op", unknown, 0, "L0_REFUSED CXH-unknown-op 0x0000123400001234\n", 9},
+        {"host-target", target, 0, "", 1}, /* TAPE_CXTB_LNX_X64 & 255 */
+        {"host-target-low-bit", target, "1", "L0_REFUSED CXH-unknown-op 0x007f0001007f0000\n", 9},
+        {"host-target-high-bit", target, "4294967296", "L0_REFUSED CXH-unknown-op 0x007f0000007f0001\n", 9}
+    };
+    for (size_t i = 0; i < sizeof probes / sizeof probes[0]; i++) {
+        spit(probe, probes[i].source, strlen(probes[i].source), 0600);
+        char *qv[] = {front, "--via-tape", "-b", "lnx/x86_64", "-o", ptape, probe, 0};
+        if (run(qv, log, sizeof log)) fail("probe-front", log);
+        if (probes[i].flip) flip_op(ptape, probes[i].flip);
+        size_t pn = 0;
+        char phex[65], *ptext = slurp(ptape, &pn);
+        unsigned char pkey[32];
+        cx_sha256_hex(ptext, pn, phex);
+        free(ptext);
+        unlink(pimage);
+        if (tape_parse_hex(phex, 32, pkey) || tape_lower_x64_cxtb(ptape, pimage, pkey, want) || chmod(pimage, 0400))
+            fail("probe-lower", pimage);
+        char *pv[] = {l0, "--enter", pimage, phex, "probe", 0};
+        int rc = run(pv, log, sizeof log);
+        if (rc != probes[i].rc || strcmp(log, probes[i].expect)) {
+            fprintf(stderr, "L0 probe %s: rc=%d output=%s", probes[i].name, rc, log);
+            fail("probe", probes[i].name);
+        }
+        controls++;
+    }
+
+    /* the host-call builtin belongs to the hosted profile only: a user program cannot spell it */
+    static const char host_call[] = "int main(void) { return (int)__cx_host_call(1, 1, 0, 0, 0, 0, 0); }\n";
+    spit(probe, host_call, sizeof host_call - 1, 0600);
+    char *hv[] = {cx, "--via-tape", "-b", "lnx/x86_64", "-o", ptape, probe, 0};
+    if (run(hv, log, sizeof log) == 0 || !strstr(log, "cx: CXM-reserved-prefix __cx_host_call at "))
+        fail("host-call-unhosted", log);
+    controls++;
+    }
+
+    /* 6. L1, the host lowerer as a hosted image: under L0 it lowers the compiler, and itself, to the bytes the
+     * native lowerer makes (F2 within one host) */
+    /* one L1 Tape per architecture, each with its own lowerer only */
+    char l1tape[1024], l1image[1024], again[1024], l1atape[1024], l1a64[1024];
+    path(l1tape, dir, "l1.tape");
+    path(l1image, dir, "l1.cxtb");
+    path(l1atape, dir, "l1.a64.tape");
+    path(l1a64, dir, "l1.a64.cxtb");
+    path(again, dir, "again.cxtb");
+    char *fv[] = {front, "--via-tape", "-O2", "-b", "lnx/x86_64", "-o", l1tape, "src/cx_l1_main.cx", "src/cx_l1_x64.cx", 0};
+    char *fa[] = {front, "--via-tape", "-O2", "-b", "lnx/x86_64", "-o", l1atape, "src/cx_l1_main.cx", "src/cx_l1_a64.cx", 0};
+    if (run(fv, log, sizeof log) || run(fa, log, sizeof log)) fail("l1-front", log);
+    size_t l1n = 0, l1an = 0;
+    char l1hex[65], l1ahex[65], *l1text = slurp(l1tape, &l1n), *l1atext = slurp(l1atape, &l1an);
+    unsigned char l1key[32], l1akey[32];
+    cx_sha256_hex(l1text, l1n, l1hex);
+    cx_sha256_hex(l1atext, l1an, l1ahex);
+    /* each carries one lowerer: its entry label is there, the other's is not */
+    if (!strstr(l1text, "\ntape_lower_x64_cxtb:\n") || strstr(l1text, "\ntape_lower_a64_cxtb_unix:\n") ||
+        !strstr(l1atext, "\ntape_lower_a64_cxtb_unix:\n") || strstr(l1atext, "\ntape_lower_x64_cxtb:\n"))
+        fail("l1-one-lowerer", 0);
+    free(l1text);
+    free(l1atext);
+    if (tape_parse_hex(l1hex, 32, l1key) || tape_lower_x64_cxtb(l1tape, l1image, l1key, want) || chmod(l1image, 0400))
+        fail("l1-lower", l1image);
+    /* the arm64 L1, lowered on this host (F3) */
+    if (tape_parse_hex(l1ahex, 32, l1akey) ||
+        tape_lower_a64_cxtb_unix(l1atape, l1a64, l1akey, TAPE_CXTB_LNX_A64 | TAPE_CXTB_HOSTED) || chmod(l1a64, 0400))
+        fail("l1-lower-a64", l1a64);
+    if (!qemu) no_segment_prefix(dir, image, l1image);
+    const char *inputs[2][3] = {{tape, hex, image}, {l1tape, l1hex, l1image}};
+    for (int i = 0; !qemu && i < 2; i++) {
+        unlink(again);
+        char *xv[] = {l0, "--enter", l1image, l1hex, "cx-l1", "lower", (char *)inputs[i][0], again, (char *)inputs[i][1], 0};
+        if (run(xv, log, sizeof log)) fail("l1-run", log);
+        if (!same(again, inputs[i][2])) fail("l1-differs", i ? "l1" : "compiler");
+    }
+
+    /* 7. the thin artifact: L0 and its shared section; cold, the image L1 installs is the native one; warm,
+     * the same; the compiler through it builds itself */
+    char thin[1024], tcx[1024], tsh[1024], cache[2][1024], cenv[2][1100], cached[1024], shared[1024];
+    char thina[1024], tcxa[1024], tsha[1024];
+    path(thin, dir, "thin");
+    path(tcx, thin, "cx");
+    path(tsh, thin, "cx.sh");
+    path(thina, dir, "thin-a64");
+    path(tcxa, thina, "cx");
+    path(tsha, thina, "cx.sh");
+    path(shared, dir, "cx.sh");
+    path(cache[0], dir, "cache0");
+    path(cache[1], dir, "cache1");
+    if (mkdir(thin, 0700) || mkdir(thina, 0700) || mkdir(cache[0], 0700) || mkdir(cache[1], 0700)) fail("mkdir", thin);
+    for (int i = 0; i < 2; i++) snprintf(cenv[i], sizeof cenv[i], "CX_RUN_CACHE_DIR=%s", cache[i]);
+    size_t vn = 0;
+    char *version = slurp("VERSION", &vn);
+    version[strcspn(version, "\n")] = 0;
+    const char *l0s[2] = {l0, l0a}, *outs[2] = {tcx, tcxa};
+    if (thin_pack(shared, l1image, l1hex, l1a64, l1ahex, tape, hex, version, l0s, outs, 2, log, sizeof log))
+        fail("thin-pack", log);
+    struct stat ts;
+    if (stat(tsh, &ts)) fail("thin-pack", tsh);
+    if (!same(tsh, tsha) || !same(tsh, shared)) fail("thin-shared-not-shared", tsha); /* one section, both slices */
+    if (qemu) {
+        long long a64_cold_ns = arm64_slice(cx, dir, qemu, tcxa, tape, key);
+        struct stat as, la1, l1x;
+        if (stat(l0a, &as) || stat(l1a64, &la1) || stat(l1image, &l1x)) fail("image", l0a);
+        printf("L0_A64 PASS size=%lld l1_image=%lld l1_x64_image=%lld shared=%lld cold_ns=%lld controls=%d\n",
+               (long long)as.st_size, (long long)la1.st_size, (long long)l1x.st_size, (long long)ts.st_size, a64_cold_ns,
+               controls);
+        return 0;
+    }
+    char *cold[] = {"env", cenv[0], tcx, "--version", 0};
+    int64_t t0 = mono_ns();
+    if (run(cold, log, sizeof log) || !strstr(log, "cx 0.")) fail("thin-cold", log);
+    int64_t cold_ns = mono_ns() - t0;
+    cached_image(cache[0], cached);
+    if (!same(cached, image)) fail("thin-cold-image", cached);
+    char *cold2[] = {"env", cenv[1], tcx, "--version", 0};
+    if (run(cold2, log, sizeof log)) fail("thin-cold-2", log);
+    char other[1024];
+    cached_image(cache[1], other);
+    if (!same(cached, other)) fail("thin-deterministic", other); /* two independent cold installs */
+    controls++;
+    char *warm[] = {"env", cenv[0], "CX_L0_TIMING=1", tcx, "--version", 0};
+    t0 = mono_ns();
+    if (run(warm, log, sizeof log) || !strstr(log, "cx 0.")) fail("thin-warm", log);
+    int64_t warm_ns = mono_ns() - t0;
+    char *wh = strstr(log, "L0_HASH_NS ");
+    long long warm_hash = wh ? strtol(wh + 11, 0, 10) : -1;
+    if (!strstr(log, "L0_VERIFY stamp\nL0_LOAD mapped\n")) fail("thin-warm-stamp", log);
+    char *wfull[] = {"env", cenv[0], "CX_L0_TIMING=1", "CX_CACHE_VERIFY=full", tcx, "--version", 0};
+    if (run(wfull, log, sizeof log) || !strstr(log, "L0_VERIFY full\nL0_LOAD copy\n")) fail("thin-verify-full", log);
+    controls += 2;
+    char *tv[80] = {"env", cenv[0], tcx, "-O2", "-b", "lnx/x86_64", "-o", output};
+    for (int i = 0; i < ns; i++) tv[8 + i] = files[i];
+    unlink(output);
+    if (run(tv, log, sizeof log)) fail("thin-self", log);
+    if (!same(native, output)) fail("thin-self-differs", 0);
+    /* the run cache's collector keeps the current compiler image, and a warm start still maps it; cx cache
+     * clean removes it, and the next cold start installs the same bytes */
+    char gcsrc[1100];
+    snprintf(gcsrc, sizeof gcsrc, "%s/gc-miss.c", dir);
+    spit(gcsrc, "int main(void) { return 0; }\n", 29, 0600);
+    char *gm[] = {"env", cenv[0], tcx, "-run", gcsrc, 0};
+    if (run(gm, log, sizeof log)) fail("thin-gc-miss", log);
+    cached_image(cache[0], cached);
+    char *gw[] = {"env", cenv[0], "CX_L0_TIMING=1", tcx, "--version", 0};
+    if (run(gw, log, sizeof log) || !strstr(log, "L0_VERIFY stamp\nL0_LOAD mapped\n")) fail("thin-gc-warm", log);
+    char *gcl[] = {"env", cenv[0], tcx, "cache", "clean", 0};
+    if (run(gcl, log, sizeof log)) fail("thin-clean", log);
+    if (!access(cached, F_OK)) fail("thin-clean-kept", cached);
+    if (run(cold, log, sizeof log)) fail("thin-clean-cold", log);
+    cached_image(cache[0], cached);
+    if (!same(cached, image)) fail("thin-clean-relowered", cached);
+    controls += 2;
+    /* CXH_SPAWN: cx test runs each case as a child in its own group, through the host */
+    char tdir[1024], tcase[1100];
+    path(tdir, dir, "tests");
+    if (mkdir(tdir, 0700)) fail("mkdir", tdir);
+    static const char *const cases[2][2] = {{"pass_test.c", "int main(void) { return 0; }\n"},
+                                            {"fail_test.c", "int main(void) { return 3; }\n"}};
+    for (int i = 0; i < 2; i++) {
+        snprintf(tcase, sizeof tcase, "%s/%s", tdir, cases[i][0]);
+        spit(tcase, cases[i][1], strlen(cases[i][1]), 0600);
+    }
+    char *tt[] = {"env", cenv[0], tcx, "test", tdir, 0};
+    int trc = run(tt, log, sizeof log);
+    if (trc == 0 || !strstr(log, "CX_TEST total=2 pass=1 fail=1 refuse=0")) fail("thin-spawn-test", log);
+    controls++;
+    /* a damaged cached image is refused, said once, and lowered again to the same bytes */
+    size_t cn = 0;
+    unsigned char *cb = (unsigned char *)slurp(cached, &cn);
+    cb[cn / 2] ^= 1;
+    spit(cached, cb, cn, 0400);
+    free(cb);
+    if (run(cold, log, sizeof log) || !strstr(log, "cx: the cached compiler image was refused (digest); lowering it again\n"))
+        fail("thin-damaged-cache", log);
+    if (!same(cached, image)) fail("thin-relowered", cached);
+    controls++;
+    /* rewritten in place with its mtime put back: the ctime in the stamp still tells, the warm run hashes */
+    char ref[1024], sh_cmd[4096];
+    path(ref, dir, "mtime-ref");
+    size_t inn = 0;
+    unsigned char *orig = (unsigned char *)slurp(cached, &inn);
+    unsigned flipped = orig[0x4000 + 17] ^ 1u;
+    free(orig);
+    snprintf(sh_cmd, sizeof sh_cmd,
+             "touch -r '%s' '%s' && chmod 600 '%s' && printf '\\%03o' | dd of='%s' bs=1 seek=%d conv=notrunc 2>/dev/null && "
+             "chmod 400 '%s' && touch -r '%s' '%s'", cached, ref, cached, flipped, cached, 0x4000 + 17, cached, ref, cached);
+    char *inplace[] = {"sh", "-c", sh_cmd, 0};
+    if (run(inplace, log, sizeof log)) fail("thin-in-place", log);
+    if (run(cold, log, sizeof log) || !strstr(log, "cx: the cached compiler image was refused (digest); lowering it again\n"))
+        fail("thin-in-place-warm", log);
+    if (!same(cached, image)) fail("thin-in-place-relowered", cached);
+    controls++;
+    /* a damaged shared section: the TOC, and the compiler Tape member on a cold start */
+    size_t sn = 0;
+    unsigned char *sb = (unsigned char *)slurp(tsh, &sn);
+    size_t toc = 0, l2at = 0;
+    for (int i = 7; i >= 0; i--) toc = toc << 8 | sb[sn - 64 + 8 + i];
+    for (int i = 7; i >= 0; i--) l2at = l2at << 8 | sb[toc + 3 * 64 + 16 + i]; /* entry 3: l2.tape */
+    static const struct { const char *name, *expect; } shdamage[] = {
+        {"toc", "L0_REFUSED shared-digest\n"}, {"l2-member", "L0_REFUSED shared-digest l2.tape\n"}
+    };
+    for (int i = 0; i < 2; i++) {
+        size_t at = i ? l2at + 1000 : toc + 5;
+        sb[at] ^= 1;
+        spit(tsh, sb, sn, 0444);
+        unlink(cached);
+        int rc = run(cold, log, sizeof log);
+        if (rc != 8 || strcmp(log, shdamage[i].expect)) {
+            fprintf(stderr, "L0 shared %s: rc=%d output=%s", shdamage[i].name, rc, log);
+            fail("thin-shared", shdamage[i].name);
+        }
+        sb[at] ^= 1;
+        controls++;
+    }
+    spit(tsh, sb, sn, 0444);
+    free(sb);
+    /* CXH_BLOB: only l2.tape, and only for reading */
+    static const char blob[] =
+        "#include <sys/mman.h>\n#include <errno.h>\n#include <unistd.h>\n"
+        "static long blob(const char *n) { return __syscall6(8323074, (long)n, 0, 0, 0, 0, 0); }\n"
+        "int main(int argc, char **argv) {\n"
+        "    long fd = blob(argv[1]);\n"
+        "    char b[4];\n"
+        "    long r = read((int)fd, b, 4), w = write((int)fd, \"x\", 1);\n"
+        "    int we = errno;\n"
+        "    long m = (long)mmap(0, 4096, 3 /* PROT_READ | PROT_WRITE */, 1 /* MAP_SHARED */, (int)fd, 0);\n"
+        "    printf(\"ro %d %d %d %d\\n\", fd >= 0, r == 4, w < 0 && we == EPERM, m == -1);\n"
+        "    return 0;\n}\n";
+    spit(probe, blob, sizeof blob - 1, 0600);
+    char *bv[] = {front, "--via-tape", "-b", "lnx/x86_64", "-o", ptape, probe, 0};
+    if (run(bv, log, sizeof log)) fail("blob-front", log);
+    size_t bn = 0;
+    char bhex[65], *btext = slurp(ptape, &bn);
+    unsigned char bkey[32];
+    cx_sha256_hex(btext, bn, bhex);
+    free(btext);
+    unlink(pimage);
+    if (tape_parse_hex(bhex, 32, bkey) || tape_lower_x64_cxtb(ptape, pimage, bkey, want) || chmod(pimage, 0400))
+        fail("blob-lower", pimage);
+    char *rv[] = {tcx, "--enter", pimage, bhex, "probe", "l2.tape", 0};
+    if (run(rv, log, sizeof log) || strcmp(log, "ro 1 1 1 1\n")) fail("blob-read-only", log);
+    char *uv[] = {tcx, "--enter", pimage, bhex, "probe", "keys", 0};
+    if (run(uv, log, sizeof log) != 8 || strcmp(log, "L0_REFUSED CXH-unknown-member keys\n")) fail("blob-member", log);
+    controls += 2;
+
+    /* 8. cache step 3: no usable directory (a file, a read-only directory); the image is lowered into memory */
+    char nofile[1024], rodir[1024], nenv[1100];
+    path(nofile, dir, "not-a-dir");
+    path(rodir, dir, "read-only");
+    spit(nofile, "x", 1, 0600);
+    if (mkdir(rodir, 0500)) fail("mkdir", rodir);
+    const char *unusable[2] = {nofile, rodir};
+    for (int i = 0; i < 2; i++) {
+        snprintf(nenv, sizeof nenv, "CX_RUN_CACHE_DIR=%s", unusable[i]);
+        char *av3[] = {"env", nenv, tcx, "--version", 0};
+        if (run(av3, log, sizeof log) || !strstr(log, "cx: no usable cache directory (set CX_RUN_CACHE_DIR); lowering the "
+                                                    "compiler into memory for this run\n") || !strstr(log, "cx 0."))
+            fail("thin-step-3", log);
+        controls++;
+    }
+    char *ev3[80] = {"env", nenv, tcx, "-O2", "-b", "lnx/x86_64", "-o", output};
+    for (int i = 0; i < ns; i++) ev3[8 + i] = files[i];
+    unlink(output);
+    if (run(ev3, log, sizeof log) || !same(native, output)) fail("thin-step-3-self", log);
+    /* after step 3, the compiler's own open of that prefix is a real system call */
+    char *an[] = {"env", nenv, tcx, "-o", output, "/proc/cx-l0-anon/l2.cxtb.c", 0};
+    if (run(an, log, sizeof log) != 2 || !strstr(log, "cx: /proc/cx-l0-anon/l2.cxtb.c: No such file or directory\n"))
+        fail("thin-step-3-prefix", log);
+    controls++;
+
+    /* 9. eight first runs at once: one lowering, one image, every run right */
+    char par[1024], script[4096];
+    path(par, dir, "cache-par");
+    if (mkdir(par, 0700)) fail("mkdir", par);
+    snprintf(script, sizeof script,
+             "for i in 1 2 3 4 5 6 7 8; do (CX_RUN_CACHE_DIR='%s' '%s' --version > '%s/out.'$i 2>&1; echo $? > '%s/rc.'$i) & done; wait",
+             par, tcx, dir, dir);
+    char *pv8[] = {"sh", "-c", script, 0};
+    if (run(pv8, log, sizeof log)) fail("thin-parallel", log);
+    for (int i = 1; i <= 8; i++) {
+        char f[1100], g[1100];
+        snprintf(f, sizeof f, "%s/rc.%d", dir, i);
+        snprintf(g, sizeof g, "%s/out.%d", dir, i);
+        size_t a = 0, b2 = 0;
+        char *rc8 = slurp(f, &a), *out8 = slurp(g, &b2);
+        if (strcmp(rc8, "0\n") || !strstr(out8, "cx 0.") || strstr(out8, "refused") || strstr(out8, "waited")) fail("thin-parallel-run", out8);
+        free(rc8);
+        free(out8);
+    }
+    cached_image(par, other);
+    if (!same(other, image)) fail("thin-parallel-image", other);
+    controls++;
+
+    /* 10. a version outside [0-9.] cannot name a cache file */
+    char bad_thin[1024], bad_cx[1024];
+    path(bad_thin, dir, "thin-bad-version");
+    path(bad_cx, bad_thin, "cx");
+    char bad_shared[1024];
+    path(bad_shared, bad_thin, "shared");
+    const char *bad_outs[1] = {bad_cx};
+    if (mkdir(bad_thin, 0700) ||
+        thin_pack(bad_shared, l1image, l1hex, l1a64, l1ahex, tape, hex, "0.5.148/../x", l0s, bad_outs, 1, log, sizeof log))
+        fail("thin-pack-bad", log);
+    char *bvv[] = {"env", cenv[0], bad_cx, "--version", 0};
+    if (run(bvv, log, sizeof log) != 8 || strcmp(log, "L0_REFUSED shared-keys version 0.5.148/../x\n")) fail("thin-version", log);
+    controls++;
+
+    /* 11. a host that forbids written code to become executable: refused by name (systemd's
+     * MemoryDenyWriteExecute; reported as skipped where no user manager runs) */
+    char *probe_sd[] = {"systemd-run", "--user", "-q", "--wait", "--pipe", "true", 0};
+    const char *wx = "skipped";
+    if (!run(probe_sd, log, sizeof log)) {
+        char *sd[] = {"systemd-run", "--user", "-q", "-p", "MemoryDenyWriteExecute=yes", "--wait", "--pipe",
+                      "--setenv", cenv[0], tcx, "--version", 0};
+        if (run(sd, log, sizeof log) == 0 || !strstr(log, "L0_REFUSED CXL0-no-exec-memory: ")) fail("thin-no-exec", log);
+        wx = "refused";
+        controls++;
+    }
+
+    struct stat is, ls, cs;
+    if (stat(image, &is) || stat(l1image, &ls) || stat(l0, &cs)) fail("image", image);
+    printf("L0_NO_EXEC_MEMORY %s\n", wx);
+    printf("L0 PASS size=%lld image=%lld l1_tape=%lld l1_image=%lld shared=%lld read_ns=%lld hash_ns=%lld map_ns=%lld "
+           "thin_cold_ns=%lld thin_warm_ns=%lld thin_warm_hash_ns=%lld controls=%d\n",
+           (long long)cs.st_size, (long long)is.st_size, (long long)l1n, (long long)ls.st_size, (long long)ts.st_size,
+           read_ns, hash_ns, map_ns, (long long)cold_ns, (long long)warm_ns, warm_hash, controls);
+    return 0;
+}

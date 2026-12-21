@@ -5,7 +5,8 @@
 #pragma cx export run_cache_clean
 
 /* Keeps the run cache bounded.  An entry is <cache>/<digest>/, or one rc-<digest>* file of the layout up
- * to v0.5.147; any other name in the cache is left alone.  The mtime of an entry is its last use.
+ * to v0.5.147; Track L's compiler images have a rule of their own (rc_l2); any other name in the cache is
+ * left alone.  The mtime of an entry is its last use.
  *
  * A cache miss collects at most once a day: entries unused for 30 days go, then the least recently used
  * ones until the rest fits CX_RUN_CACHE_MAX_MB (1024 by default).  An entry whose program is running
@@ -183,6 +184,82 @@ static int rc_lock(const char *path, long long now) {
     return 0;
 }
 
+/* Track L's compiler images (src/cx_l0_core.cx): cxtb-l2-<version>-<key16>.bin with its .stamp and .lock.
+ * They are not run-cache entries: no LRU pass takes a warm compiler away.  A pass keeps the files of the
+ * current version and of the newest older one and removes the rest; a name whose version is not digits and
+ * dots, compared by numeric segment, or whose key is not 16 hex digits, is stale.  A pass also hashes every
+ * image of the current version in full, as an install does, and removes one whose digest does not match;
+ * its next run lowers it again.  cx cache clean removes them all.  A file Windows will not delete because a
+ * program has it open is skipped. */
+static int rc_l2_name(const char *name, char *ver, size_t cap) {
+    if (strncmp(name, "cxtb-l2-", 8)) return -1;
+    const char *v = name + 8, *dot = strrchr(name, '.'), *dash = dot ? dot - 17 : 0;
+    if (!dot || dash < v + 1 || *dash != '-' || (strcmp(dot, ".bin") && strcmp(dot, ".stamp") && strcmp(dot, ".lock")))
+        return 0;
+    for (const char *p = dash + 1; p < dot; p++)
+        if (!((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f'))) return 0;
+    if ((size_t)(dash - v) >= cap) return 0;
+    for (const char *p = v; p < dash; p++)
+        if ((*p < '0' || *p > '9') && *p != '.') return 0;
+    memcpy(ver, v, (size_t)(dash - v));
+    ver[dash - v] = 0;
+    return 1;
+}
+
+static int rc_ver_cmp(const char *a, const char *b) {
+    while (*a || *b) {
+        long x = 0, y = 0;
+        while (*a >= '0' && *a <= '9') x = x * 10 + (*a++ - '0');
+        while (*b >= '0' && *b <= '9') y = y * 10 + (*b++ - '0');
+        if (x != y) return x < y ? -1 : 1;
+        if (*a == '.') a++;
+        if (*b == '.') b++;
+    }
+    return 0;
+}
+
+/* the digest of a CXTB image over [0,96) and [128,size) equals the one it carries at 96 */
+static int rc_l2_intact(const char *path) {
+    size_t n = 0;
+    unsigned char *b = (unsigned char *)cx_read(path, &n);
+    int ok = 0;
+    if (b && n >= 192) {
+        char hex[65], want[65];
+        for (int i = 0; i < 32; i++) snprintf(want + 2 * i, 3, "%02x", b[96 + i]);
+        memmove(b + 32, b, 96); /* the covered bytes, contiguous: the first 96 slide up against the key */
+        cx_sha256_hex(b + 32, n - 32, hex);
+        ok = !memcmp(hex, want, 64);
+    }
+    free(b);
+    return ok;
+}
+
+/* REMOVED and BYTES count what goes, IN_USE what Windows would not delete */
+static void rc_l2(const char *dir, const char *current, int clean, int *removed, long long *bytes, int *in_use) {
+    char older[32] = "", ver[32], path[RC_PATH];
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    if (!d || !current) { if (d) closedir(d); return; }
+    while ((e = readdir(d)))
+        if (rc_l2_name(e->d_name, ver, sizeof ver) == 1 && rc_ver_cmp(ver, current) < 0 &&
+            (!older[0] || rc_ver_cmp(ver, older) > 0))
+            snprintf(older, sizeof older, "%s", ver);
+    closedir(d);
+    if (!(d = opendir(dir))) return;
+    while ((e = readdir(d))) {
+        int kind = rc_l2_name(e->d_name, ver, sizeof ver);
+        if (kind < 0 || !rc_path(path, dir, e->d_name)) continue;
+        int keep = !clean && kind == 1 && (!rc_ver_cmp(ver, current) || (older[0] && !rc_ver_cmp(ver, older)));
+        if (keep && !rc_ver_cmp(ver, current) && strstr(e->d_name, ".bin") && !rc_l2_intact(path)) keep = 0;
+        struct stat st;
+        long long size = stat(path, &st) ? 0 : (long long)st.st_size;
+        if (keep) continue;
+        if (unlink(path) == 0) { (*removed)++; *bytes += size; }
+        else (*in_use)++;
+    }
+    closedir(d);
+}
+
 /* AT[I] sinks to its place in a heap of N entries, least recently used first.  A heap orders only what is
  * removed, and has no slow input. */
 static void rc_sink(struct RcEntry *at, int i, int n) {
@@ -221,8 +298,9 @@ static long long rc_limit(void) {
     return (n && !s[n] ? mb : 1024) << 20;
 }
 
-/* One pass after a miss.  Never reports anything: the program that is being run does not depend on it. */
-void run_cache_collect(const char *dir, int win) {
+/* One pass after a miss.  Never reports anything: the program that is being run does not depend on it.
+ * VERSION is the running cx's, digits and dots. */
+void run_cache_collect(const char *dir, int win, const char *version) {
     char stamp[RC_PATH], lock[RC_PATH];
     long long now = (long long)time(0);
     if (!rc_path(stamp, dir, ".gc.stamp") || !rc_path(lock, dir, ".gc.lock")) return;
@@ -253,6 +331,9 @@ void run_cache_collect(const char *dir, int win) {
     }
     free(list.at);
     free(live.at);
+    int l2_removed = 0, l2_in_use = 0;
+    long long l2_bytes = 0;
+    rc_l2(dir, version, 0, &l2_removed, &l2_bytes, &l2_in_use);
     if (done && any) {          /* an empty cache stays empty */
         int fd = open(stamp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
         if (fd >= 0) { if (write(fd, "\n", 1) != 1) unlink(stamp); close(fd); }
@@ -261,10 +342,10 @@ void run_cache_collect(const char *dir, int win) {
 }
 
 /* cx cache clean: everything but running programs and builds in progress. */
-int run_cache_clean(const char *dir, int win) {
+int run_cache_clean(const char *dir, int win, const char *version) {
     char lock[RC_PATH], path[RC_PATH];
     long long now = (long long)time(0), bytes = 0;
-    int removed = 0, kept = 0;
+    int removed = 0, kept = 0, in_use = 0;
     if (!rc_path(lock, dir, ".gc.lock") || !rc_lock(lock, now)) {
         fprintf(stderr, "cx cache clean: another cx is cleaning %s\n", dir);
         return 1;
@@ -281,8 +362,11 @@ int run_cache_clean(const char *dir, int win) {
     }
     free(list.at);
     free(live.at);
+    if (ok) rc_l2(dir, version, 1, &removed, &bytes, &in_use);
     unlink(lock);
     if (!ok) { fprintf(stderr, "cx cache clean: cannot read %s or list the running programs\n", dir); return 1; }
     printf("cx cache clean: %s: removed %d entries, %lld bytes; kept %d running or just built\n", dir, removed, bytes, kept);
+    /* Windows does not delete a compiler image a running cx has mapped; POSIX does, and the mapping stays */
+    if (in_use) printf("cx cache clean: %d compiler image files in use, not removed\n", in_use);
     return 0;
 }
