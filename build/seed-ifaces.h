@@ -173,18 +173,18 @@ int sl_read(const char **pp, unsigned char *out, int cap, int width);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_tape_stdio_gen)
-/* CXIF v0 module cx_tape_stdio_gen src-sha256 4ffd346c240d14c2 -- generated, do not edit */
-#ifndef CXIF_cx_tape_stdio_gen_4ffd346c240d14c2
-#define CXIF_cx_tape_stdio_gen_4ffd346c240d14c2
+/* CXIF v0 module cx_tape_stdio_gen src-sha256 0d90cf8378c1be64 -- generated, do not edit */
+#ifndef CXIF_cx_tape_stdio_gen_0d90cf8378c1be64
+#define CXIF_cx_tape_stdio_gen_0d90cf8378c1be64
 const char *tape_stdio_text(int part);
 const char *tape_alloc_arena_text(void);
 #endif
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_builtin_abi)
-/* CXIF v0 module cx_builtin_abi src-sha256 16ee7f9e657ad2f1 -- generated, do not edit */
-#ifndef CXIF_cx_builtin_abi_16ee7f9e657ad2f1
-#define CXIF_cx_builtin_abi_16ee7f9e657ad2f1
+/* CXIF v0 module cx_builtin_abi src-sha256 f8326d382ab39848 -- generated, do not edit */
+#ifndef CXIF_cx_builtin_abi_f8326d382ab39848
+#define CXIF_cx_builtin_abi_f8326d382ab39848
 int builtin_unsigned_char(int os_kind, int arm64);
 const char *builtin_abi_time_decls(void);
 const char *builtin_abi_header_decls(int header);
@@ -333,9 +333,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 1cd9820c35db0650 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_1cd9820c35db0650
-#define CXIF_cx_tape_front_1cd9820c35db0650
+/* CXIF v0 module cx_tape_front src-sha256 9c4ab70f252e100e -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_9c4ab70f252e100e
+#define CXIF_cx_tape_front_9c4ab70f252e100e
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi, weak; int text; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
@@ -474,9 +474,9 @@ int tape_cxtb_load(const char *path, const unsigned char *expect_key, int force_
     !defined(CX_SEED_SKIP_cx_tape_codec) && \
     !defined(CX_SEED_SKIP_cx_asm_arm64) && \
     !defined(CX_SEED_SKIP_cx_lower_a64)
-/* CXIF v0 module cx_lower_a64 src-sha256 e8c5549b8ce862bd -- generated, do not edit */
-#ifndef CXIF_cx_lower_a64_e8c5549b8ce862bd
-#define CXIF_cx_lower_a64_e8c5549b8ce862bd
+/* CXIF v0 module cx_lower_a64 src-sha256 00ae2819ebc3386c -- generated, do not edit */
+#ifndef CXIF_cx_lower_a64_00ae2819ebc3386c
+#define CXIF_cx_lower_a64_00ae2819ebc3386c
 enum { A64_MAX_WORDS = 1 << 22 };
 struct A64SvItem { char kind; char fp; int n, size; };
 enum { A64_LDX = 0xf9400000, A64_LDW = 0xb9400000, A64_LDH = 0x79400000, A64_LDB = 0x39400000, A64_LDD = 0xfd400000, A64_LDS = 0xbd400000, A64_ST = 0x00400000 };
