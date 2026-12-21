@@ -221,9 +221,9 @@ const char *tape_opset_rows(void);
 #if !defined(CX_SEED_SKIP_cx_embed) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_codec src-sha256 d3bf0b965cd188e3 -- generated, do not edit */
-#ifndef CXIF_cx_tape_codec_d3bf0b965cd188e3
-#define CXIF_cx_tape_codec_d3bf0b965cd188e3
+/* CXIF v0 module cx_tape_codec src-sha256 914db3d2e74555c4 -- generated, do not edit */
+#ifndef CXIF_cx_tape_codec_914db3d2e74555c4
+#define CXIF_cx_tape_codec_914db3d2e74555c4
 enum { TAPE_THREAD_START = 1, TAPE_THREAD_GET, TAPE_THREAD_SET };
 enum { WIN_STACK_GUARANTEE_BYTES = 65536, WIN_STACK_ARG_X64_BYTES = 13, WIN_STACK_ARG_A64_WORDS = 3 };
 enum { TAPE_LOWER_DATA_CAP = 16 << 20, TAPE_LOWER_SYM_CAP = 8192 };
@@ -369,10 +369,11 @@ int tape_c_to_asm(const char *c_src, const char *tape_out_path);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_asm_arm64)
-/* CXIF v0 module cx_asm_arm64 src-sha256 62e8b811da9a8a06 -- generated, do not edit */
-#ifndef CXIF_cx_asm_arm64_62e8b811da9a8a06
-#define CXIF_cx_asm_arm64_62e8b811da9a8a06
+/* CXIF v0 module cx_asm_arm64 src-sha256 c070ffcb266c6c8e -- generated, do not edit */
+#ifndef CXIF_cx_asm_arm64_c070ffcb266c6c8e
+#define CXIF_cx_asm_arm64_c070ffcb266c6c8e
 const uint32_t *asm_a64_linux_thread_start(int *words);
+uint32_t a64_encode_logical_fields(uint64_t v);
 int a64_encode_const(uint32_t *out, int rd, uint64_t v);
 uint32_t a64_encode_add_offset(int rd, int rn, int off);
 uint32_t a64_encode_mem_offset(uint32_t op, int rt, int rn, int off);
@@ -429,9 +430,9 @@ int tape_cxtb_load(const char *path, const unsigned char *expect_key, int force_
     !defined(CX_SEED_SKIP_cx_tape_codec) && \
     !defined(CX_SEED_SKIP_cx_asm_arm64) && \
     !defined(CX_SEED_SKIP_cx_lower_a64)
-/* CXIF v0 module cx_lower_a64 src-sha256 c1e17718cdc67f05 -- generated, do not edit */
-#ifndef CXIF_cx_lower_a64_c1e17718cdc67f05
-#define CXIF_cx_lower_a64_c1e17718cdc67f05
+/* CXIF v0 module cx_lower_a64 src-sha256 db3930a505abab99 -- generated, do not edit */
+#ifndef CXIF_cx_lower_a64_db3930a505abab99
+#define CXIF_cx_lower_a64_db3930a505abab99
 enum { A64_MAX_WORDS = 1 << 22 };
 struct A64SvItem { char kind; char fp; int n, size; };
 enum { A64_LDX = 0xf9400000, A64_LDW = 0xb9400000, A64_LDH = 0x79400000, A64_LDB = 0x39400000, A64_LDD = 0xfd400000, A64_LDS = 0xbd400000, A64_ST = 0x00400000 };

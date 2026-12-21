@@ -356,6 +356,47 @@ static int a64_cxtb_entry(struct TapeImage *e) {
     return bl_idx;
 }
 
+/* Deferred immediates: "imm rN k" is not emitted until rN is read by something that cannot take k as an
+ * operand, or control flow joins (label, branch, call, return).  add, sub, and, orr, eor and compares
+ * take k as an immediate when it encodes, and a register overwritten first never gets its mov. */
+static void a64_mat_reg(struct TapeImage *e, uint32_t *pend, const int64_t *pval, int r) {
+    if (!(*pend >> r & 1)) return;
+    *pend &= ~(1u << r);
+    a64_mov_imm64(e, r, (uint64_t)pval[r]);
+}
+
+static void a64_mat_all(struct TapeImage *e, uint32_t *pend, const int64_t *pval) {
+    for (int r = 0; r < 32 && *pend; r++) a64_mat_reg(e, pend, pval, r);
+}
+
+/* the folded form of ALU or compare OP (vr: d, n, m) when an operand is a deferred immediate; 0 if none */
+static uint32_t a64_fold_imm(int op, const int *vr, uint32_t pend, const int64_t *pval) {
+    int d = vr[0], n = vr[1], m = vr[2];
+    int mp = pend >> m & 1, np = pend >> n & 1;
+    if ((op == 2 || op == 5 || op == 6 || op == 7) && !mp && np) { int t = n; n = m; m = t; mp = 1; np = 0; }
+    if (!mp || np) return 0;
+    int64_t k = pval[m];
+    if (op == 2 || op == 3) {
+        if (op == 3) {
+            if (k == INT64_MIN) return 0;
+            k = -k;
+        }
+        if (k < -16773120 || k > 16773120) return 0;
+        return a64_encode_add_offset(d, n, (int)k);
+    }
+    if (op == 5 || op == 6 || op == 7) {
+        uint32_t fields = a64_encode_logical_fields((uint64_t)k);
+        if (!fields) return 0;
+        uint32_t base = op == 6 ? 0x92000000u : op == 7 ? 0xb2000000u : 0xd2000000u;
+        return base | fields | ((uint32_t)n << 5) | (uint32_t)d;
+    }
+    if (op >= 15 && op <= 20) {
+        if (k >= 0 && k <= 4095) return 0xf100001fu | ((uint32_t)k << 10) | ((uint32_t)n << 5);       /* cmp n, #k */
+        if (k < 0 && k >= -4095) return 0xb100001fu | ((uint32_t)(-k) << 10) | ((uint32_t)n << 5);   /* cmn n, #-k */
+    }
+    return 0;
+}
+
 static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwin, int cxtb) {
     int win_pe = (darwin == 2);
     darwin = (darwin == 1);
@@ -369,7 +410,17 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
     int read_rc, op;
     int count_imm = 0;
     unsigned count_labels = 0;
+    uint32_t pend = 0;
+    int64_t pval[32];
     while ((read_rc = tape_lower_next(&in, e, f, 1, &op)) > 0) {
+        if (read_rc == 2) {
+            /* a label was bound at e->len: every path into it needs the deferred immediates */
+            if (pend) {
+                a64_mat_all(e, &pend, pval);
+                e->labels.slots[e->labels.last_slot].offset = e->len;
+            }
+            continue;
+        }
         int *vr = in.regs;
         int64_t *im = in.imm;
         const char *sym = in.sym;
@@ -380,13 +431,43 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
         }
         int prev_count = count_imm;
         count_imm = 0;
+        if (op != 0) {
+            uint32_t uses = 0, defs = 0;
+            int simple = 1;
+            if (op == 1) { uses = 1u << vr[1]; defs = 1u << vr[0]; }
+            else if (op >= 2 && op <= 20) { uses = 1u << vr[1] | 1u << vr[2]; defs = 1u << vr[0]; }
+            else if (op == 21 || op == 23) { uses = 1u << vr[1]; defs = 1u << vr[0]; }
+            else if (op == 22 || op == 24) uses = 1u << vr[0] | 1u << vr[1];
+            else if (op == 25) defs = 1u << vr[0];
+            else if (op == 26) uses = 1u << vr[0];
+            else simple = 0;
+            if (!simple) a64_mat_all(e, &pend, pval);
+            else if (pend & (uses | defs)) {
+                uint32_t folded = (op >= 2 && op <= 7) || (op >= 15 && op <= 20) ? a64_fold_imm(op, vr, pend, pval) : 0;
+                if (folded) {
+                    a64_w(e, folded);
+                    if (op >= 15 && op <= 20) {
+                        static const uint32_t inv[6] = {10u, 12u, 2u, 8u, 1u, 0u};
+                        a64_w(e, 0x9a9f07e0u | (inv[op - 15] << 12) | (uint32_t)vr[0]);
+                    }
+                    pend &= ~defs;
+                    continue;
+                }
+                for (int r = 0; r < 32; r++) if (uses >> r & 1) a64_mat_reg(e, &pend, pval, r);
+                pend &= ~defs;
+            }
+        }
         switch (op) {
         case 0:
             if (vr[0] == 20 && im[0] > 0 && im[0] < 32) {
                 count_imm = (int)im[0];
                 count_labels = e->labels.count;
+                pend &= ~(1u << 20);
+                a64_mov_imm64(e, vr[0], (uint64_t)im[0]);
+                break;
             }
-            a64_mov_imm64(e, vr[0], (uint64_t)im[0]);
+            pend |= 1u << vr[0];
+            pval[vr[0]] = im[0];
             break;
         case 1: a64_w(e, 0xaa0003e0u | ((uint32_t)vr[1] << 16) | (uint32_t)vr[0]); break;
         case 2: a64_w(e, 0x8b000000u | ((uint32_t)vr[2] << 16) | ((uint32_t)vr[1] << 5) | (uint32_t)vr[0]); break;
@@ -651,6 +732,7 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
         }
         if (e->overflow) goto invalid_tape;
     }
+    a64_mat_all(e, &pend, pval);
     if (read_rc < 0) goto invalid_tape;
     if (memory && a64_memory_bodies(e, memory)) goto invalid_tape;
     /* section(".text") objects: their bytes go with the code, 16-aligned, bound as code labels (words) */
