@@ -23,6 +23,8 @@ curl -fsSL https://github.com/partnernetsoftware/cx/releases/latest/download/cx.
 sh cx.com --install          # 校验 SHA256，装到 ~/.local/share/cx-lgc/v<VER>/，并链接 ~/.local/bin/cx
 ```
 
+> Agents: start at https://github.com/partnernetsoftware/cx-pkgs/blob/main/docs/AGENT-GUIDE.md
+
 没有子命令时，`cx` 接受常见 C 编译器的选项；唯一的区别是默认动作为编译后运行：
 
 ```sh
@@ -37,7 +39,11 @@ cx -E file.c                 # 只做预处理
 会改变程序含义的选项（`-D -U -I -E -o` 与 `-x c`）与 gcc 相同；cx 尚未实现的选项以退出码 2 拒绝，
 绝不忽略。`-O0 -O1 -O2 -O3 -Os -Og`、`-g`、警告选项 `-W...`、`-std=c99`、`-pedantic`、`-pipe` 接受但不起作用；
 `-Ofast`、`-Wl,...` 等会被拒绝。也可以用子命令：`cx run`、`cx build`、
-`cx check`、`cx test`、`cx fmt`、`cx pkg`。`cx --help` 列出全部。
+`cx check`、`cx test`、`cx fmt`、`cx pkg`、`cx cache clean`。`cx --help` 列出全部。
+
+运行缓存（`~/.cache/cx/runcache`、`%LOCALAPPDATA%\cx\runcache` 或 `CX_RUN_CACHE_DIR`）每天最多清理一次，在编译之后进行：
+先删 30 天未用的程序，再按最久未用的顺序删到总量不超过 `CX_RUN_CACHE_MAX_MB`（默认 1024）。
+正在运行的程序和最近 20 分钟内用过的程序保留。`cx cache clean` 立即清空，只保留正在运行的程序。
 
 <a id="arms"></a>
 ## 两臂一库

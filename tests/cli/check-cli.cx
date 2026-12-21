@@ -44,6 +44,7 @@ static const char *help =
     "  check FILE...\n"
     "  fmt\n"
     "  pkg fetch|check|update [DIR]\n"
+    "  cache clean\n"
     "  help [CMD]\n"
     "  version\n"
     "exit codes: 0 success, 1 program/source failure, 2 usage/refusal, 124 timeout, "
@@ -87,34 +88,108 @@ static void check(const char *name, char **args, int rc, const char *out, const 
     } else printf("CLI_PASS %s\n", name);
 }
 
-static int is_cache_bin(const char *name) {
-    size_t len = strlen(name);
-    return !strncmp(name, "rc-", 3) && len > 7 && !strcmp(name + len - 4, ".bin");
+/* Direct manifests are command indexes, not images. A stage or a link must not
+ * disappear from the leak check just because its name ends in .dm. */
+static int direct_index(const char *dir, const char *name, int clean) {
+    char path[2048], head[6144];
+    struct stat st;
+    if (strncmp(name, "rc-", 3) || strspn(name + 3, "0123456789abcdef") != 64 ||
+        strcmp(name + 67, ".dm")) return 0;
+    if (snprintf(path, sizeof path, "%s/%s", dir, name) >= (int)sizeof path ||
+        lstat(path, &st) || !S_ISREG(st.st_mode)) return -1;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -1;
+    size_t n = strlen(dir);
+    int ok = fgets(head, sizeof head, fp) && !strncmp(head, "cxdm1\t", 6) &&
+        !strncmp(head + 6, dir, n) && head[6+n] == '/' &&
+        strspn(head + 7+n, "0123456789abcdef") == 64 && head[71+n] == '/' &&
+        head[72+n] != '\n' && head[72+n + strcspn(head + 72+n, "/\t\n")] == '\n';
+    int files = 0, ended = 0;
+    while (ok && fgets(head, sizeof head, fp)) {
+        if (!strcmp(head, "end\n")) { ended = 1; break; }
+        char *nl = strchr(head, '\n');
+        if (!nl || head[1] != '\t') { ok = 0; break; }
+        *nl = 0;
+        char *field = head + 2, *sep = strchr(field, '\t');
+        if (!sep || !sep[1]) { ok = 0; break; }
+        *sep++ = 0;
+        char *extra = strchr(sep, '\t');
+        if (head[0] == 'F') {
+            const char *delims = ":::.:.";
+            ok = !extra;
+            for (int i = 0; ok && i < 7; i++) {
+                if (*field == '-') field++;
+                size_t digits = strspn(field, "0123456789");
+                ok = digits && field[digits] == delims[i];
+                field += digits + 1;
+            }
+            files++;
+        } else if (head[0] == 'C') {
+            ok = *field && extra && extra != sep && !strchr(extra + 1, '\t');
+        } else ok = strchr("DNL", head[0]) && !*field && !extra;
+    }
+    ok = ok && files && ended && ftell(fp) == st.st_size && !ferror(fp);
+    if (fclose(fp) || !ok || (clean && unlink(path))) return -1;
+    return 1;
 }
 
-static int is_paired_sha256(const char *dir, const char *name) {
-    size_t len = strlen(name);
-    if (strncmp(name, "rc-", 3) || len <= 14 || strcmp(name + len - 11, ".bin.sha256")) return 0;
-    char pair[1536];
-    int n = snprintf(pair, sizeof pair, "%s/%.*s", dir, (int)(len - 7), name);
-    return n > 0 && (size_t)n < sizeof pair && access(pair, F_OK) == 0;
-}
-
-static int cache_artifact(const char *dir, char *out, size_t cap) {
+static int clear_indexes(const char *dir) {
     DIR *d = opendir(dir);
-    if (!d) return 0;
-    int count = 0;
+    if (!d) return -1;
     struct dirent *e;
     while ((e = readdir(d))) {
-        if (strncmp(e->d_name, "rc-", 3)) continue;
-        if (is_paired_sha256(dir, e->d_name)) continue;
-        if (!is_cache_bin(e->d_name)) { closedir(d); return 0; }
-        int n = snprintf(out, cap, "%s/%s", dir, e->d_name);
-        if (n <= 0 || (size_t)n >= cap) { closedir(d); return 0; }
-        count++;
+        if (direct_index(dir, e->d_name, 1) < 0) { closedir(d); return -1; }
+    }
+    return closedir(d);
+}
+
+/* <cache>/<digest>/<name> plus a digest sidecar for Tape images.  The number of images, the last one's
+ * path in OUT; -1 for anything else, such as a stage left behind. */
+static int cache_walk(const char *dir, char *out, size_t cap) {
+    DIR *d = opendir(dir);
+    if (!d) return -1;
+    int count = 0;
+    struct dirent *e, *f;
+    while (count >= 0 && (e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        int index = direct_index(dir, e->d_name, 0);
+        if (index < 0) { count = -1; break; }
+        if (index) continue;
+        char key[1536], file[2048], pair[2100];
+        struct stat st;
+        if (strlen(e->d_name) != 64 || strspn(e->d_name, "0123456789abcdef") != 64 ||
+            snprintf(key, sizeof key, "%s/%s", dir, e->d_name) >= (int)sizeof key ||
+            stat(key, &st) || (st.st_mode & 0170777) != 0040700) { count = -1; break; }
+        DIR *k = opendir(key);
+        if (!k) { count = -1; break; }
+        while (count >= 0 && (f = readdir(k))) {
+            if (!strcmp(f->d_name, ".") || !strcmp(f->d_name, "..")) continue;
+            size_t len = strlen(f->d_name);
+            snprintf(file, sizeof file, "%s/%s", key, f->d_name);
+            if (stat(file, &st) || (st.st_mode & 0170000) != 0100000) count = -1;
+            else if (len > 7 && !strcmp(f->d_name + len - 7, ".sha256")) {
+                snprintf(pair, sizeof pair, "%.*s", (int)(strlen(file) - 7), file);
+                if (access(pair, F_OK)) count = -1;
+            } else {
+                if (out && snprintf(out, cap, "%s", file) >= (int)cap) count = -1;
+                else count++;
+            }
+        }
+        closedir(k);
     }
     closedir(d);
-    return count == 1;
+    return count;
+}
+
+static int cache_artifact(const char *dir, char *out, size_t cap) { return cache_walk(dir, out, cap) == 1; }
+static int key_count(const char *dir) { return cache_walk(dir, 0, 0); }
+
+/* 0 when the image and its key directory are gone, as unlink. */
+static int drop_artifact(const char *file) {
+    char key[2048];
+    if (snprintf(key, sizeof key, "%s", file) >= (int)sizeof key || unlink(file)) return -1;
+    *strrchr(key, '/') = 0;
+    return rmdir(key);
 }
 
 /* Release all eight cold writers together. Hold the resulting executable
@@ -149,26 +224,11 @@ static int cache_race(const char *cache, const char *dir) {
             if (!status && capture(out[i],buf,sizeof buf) && ftell(out[i])==8 && !memcmp(buf,"race-ok\n",8)) good++;
             fclose(out[i]);
         }
-        if (!cache_artifact(cache,file,sizeof file) || unlink(file)) return 1;
+        if (!cache_artifact(cache,file,sizeof file) || drop_artifact(file)) return 1;
     }
     unlink(src);
     printf("CLI_CACHE_RACE correct=%d/160\n",good);
     return good!=160;
-}
-
-static int key_count(const char *dir) {
-    DIR *d = opendir(dir);
-    if (!d) return -1;
-    int n = 0;
-    struct dirent *e;
-    while ((e = readdir(d))) {
-        if (strncmp(e->d_name, "rc-", 3)) continue;
-        if (is_paired_sha256(dir, e->d_name)) continue;
-        if (!is_cache_bin(e->d_name)) { closedir(d); return -1; }
-        n++;
-    }
-    closedir(d);
-    return n;
 }
 
 static void cache_alias(char *src, char *cache) {
@@ -184,8 +244,9 @@ static void cache_alias(char *src, char *cache) {
     check("alias-public-bypass",(char *[]){"-run","--arm=auto",src,NULL},17,"","");
     if (key_count(alias)!=1 || chmod(alias,0700) || setenv("CX_RUN_CACHE_DIR",cache,1)) exit(2);
     check("dir-before-alias",(char *[]){"-run",src,NULL},17,"","");
-    if (key_count(alias)!=1 || unlink(image) || rmdir(alias) || unsetenv("CX_RUN_CACHE") ||
-        !cache_artifact(cache,image,sizeof image) || unlink(image)) exit(2);
+    if (clear_indexes(alias)) exit(2);
+    if (key_count(alias)!=1 || drop_artifact(image) || rmdir(alias) || unsetenv("CX_RUN_CACHE") ||
+        !cache_artifact(cache,image,sizeof image) || drop_artifact(image)) exit(2);
 }
 
 static void cache_options(char *src, char *cache) {
@@ -272,6 +333,8 @@ int main(int argc, char **argv) {
     check("version-alias", (char *[]){"--version", NULL}, 0, version_line, "");
     check("hlep", (char *[]){"hlep", NULL}, 2, "", "cx: unknown command; did you mean help\n");
     check("fmt", (char *[]){"fmt", NULL}, 2, "", "cx: fmt not implemented\n");
+    check("cache", (char *[]){"cache", NULL}, 2, "", "usage: cx cache clean\n");
+    check("cache other", (char *[]){"cache", "prune", NULL}, 2, "", "usage: cx cache clean\n");
     check("pkg", (char *[]){"pkg", NULL}, 2, "", "usage: cx pkg fetch|check|update [DIR]\n");
     check("build-missing", (char *[]){"build", (char *)source, NULL}, 2, "", "usage: cx build FILE... -o OUT [-b TARGET]\n");
     check("run-missing", (char *[]){"run", "-b", "lnx/x86_64", NULL}, 2, "", "usage: cx run [cx-flags] FILE [FILE...] [--] [ARGS...]\n");
@@ -280,6 +343,7 @@ int main(int argc, char **argv) {
     if (!cache_artifact(cache, cold, sizeof cold) || stat(cold, &a) || chmod(cold, 0500)) return 2;
     char script_args[2048];
     if (snprintf(script_args, sizeof script_args, "0=%s\n1=cli-unknown-argument\n", cold) >= (int)sizeof script_args) return 2;
+    if (strcmp(strrchr(cold, '/'), "/argv")) { printf("CLI_FAIL image name %s\n", cold); failed++; }
     check("script-argv", (char *[]){(char *)source, "cli-unknown-argument", NULL}, 0, script_args, "");
     check("argv-default", (char *[]){"run", (char *)source, "-o", "--", "-b", "", "two words", "雪", NULL},
           0, "0=tests/cli/argv.cx\n1=-o\n2=--\n3=-b\n4=\n5=two words\n6=雪\n", "");
@@ -293,14 +357,18 @@ int main(int argc, char **argv) {
     check("argv", (char *[]){"run", "--no-bounds-check", (char *)source, "-o", "--", "-b", "", "two words", "雪", NULL},
           0, "0=tests/cli/argv.cx\n1=-o\n2=--\n3=-b\n4=\n5=two words\n6=雪\n", "");
     if (key_count(cache)!=2) { puts("CLI_FAIL bounds aliases default"); failed++; }
-    if (unlink(cold)) return 2;
-    if (!cache_artifact(cache,file,sizeof file) || unlink(file)) return 2;
+    if (drop_artifact(cold)) return 2;
+    if (!cache_artifact(cache,file,sizeof file) || drop_artifact(file)) return 2;
     check("modern-cold", (char *[]){"run", (char *)source, "-o", "", NULL}, 0,
           "0=tests/cli/argv.cx\n1=-o\n2=\n", "");
-    if (!cache_artifact(cache, file, sizeof file) || unlink(file)) return 2;
+    if (!cache_artifact(cache, file, sizeof file) || drop_artifact(file)) return 2;
     if (cache_race(cache,argv[2])) failed++;
     if (setenv("CX_RUN_CACHE_DIR",command_file,1) || setenv("TMPDIR",cache,1)) return 2;
     check("private-run",(char *[]){"run",command_file,NULL},17,"","");
+    char stamp[1600];
+    snprintf(stamp, sizeof stamp, "%s/.gc.stamp", cache);
+    unlink(stamp);
+    if (clear_indexes(cache)) return 2;
     if (rmdir(cache) || mkdir(cache,0700) || setenv("CX_RUN_CACHE_DIR",cache,1)) return 2;
     cache_alias(command_file,cache);
     cache_options(command_file,cache);

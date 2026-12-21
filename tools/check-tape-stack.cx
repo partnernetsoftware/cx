@@ -1,0 +1,257 @@
+/* Tape expression stack (spec/tape-v1.md section 3.1): tpush rS SLOT / tpop rD SLOT.
+ *  1. Lowering: a nested push/pop program, with a call between push and pop, lowers on x86_64 and
+ *     arm64 and the x86_64 ELF returns the right value.
+ *  2. Contract: each breach is refused by both lowerers with CXM-tape-stack: a pop of another slot,
+ *     a label, jump, ret or non-trap jumpz while a push is live, a load64/store64/.ld/.st through r7
+ *     on a live slot, a second push of a live slot, 17 nested pushes, a push live at .end.
+ *  3. C front end: binary operators whose right operand hides control flow behind a macro, holds
+ *     "&&" and "?" in string literals, nests deeper than the stack, calls functions (qsort's
+ *     comparator among them), or holds ||, && and ?: print what cc prints, natively and (with
+ *     --qemu) on arm64.
+ * Usage: check-tape-stack <cx> <scratch> [--qemu QEMU]
+ * Prints TAPE_STACK PASS lower=2 refused=N front=M, or FAIL lines; exit 0, 1, 2. */
+#pragma cx use compiler.cx_tape_codec
+#pragma cx use compiler.cx_tape_wire
+#pragma cx use compiler.cx_lower_x64
+#pragma cx use compiler.cx_lower_a64
+
+static const char *g_dir;
+static int g_fail;
+
+static int write_file(const char *path, const char *text) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    fputs(text, f);
+    return fclose(f);
+}
+
+/* Lower TAPE for arch (0 x86_64, 1 arm64) with stderr sent to a file; 0 when the lowering
+ * succeeds, else 1, with the diagnostic in diag. */
+static int lower(const char *tape, int arch, char *diag, size_t cap) {
+    char tp[512], out[512], err[512];
+    snprintf(tp, sizeof tp, "%s/stack.tape", g_dir);
+    snprintf(out, sizeof out, "%s/stack.%s", g_dir, arch ? "a64" : "x64");
+    snprintf(err, sizeof err, "%s/stack.err", g_dir);
+    if (write_file(tp, tape)) return -1;
+    fflush(stderr);
+    int saved = dup(2), fd = open(err, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (saved < 0 || fd < 0 || dup2(fd, 2) < 0) return -1;
+    close(fd);
+    int rc = arch ? tape_lower_a64_elf(tp, out) : tape_lower_x64_elf(tp, out);
+    fflush(stderr);
+    if (dup2(saved, 2) < 0) return -1;
+    close(saved);
+    diag[0] = 0;
+    FILE *f = fopen(err, "rb");
+    if (f) {
+        size_t n = fread(diag, 1, cap - 1, f);
+        diag[n] = 0;
+        fclose(f);
+    }
+    return rc ? 1 : 0;
+}
+
+/* Run the x86_64 ELF lowered last and return the eight bytes it writes (r0 at ret; its low byte is
+ * also the exit status). */
+static int run_x64(int64_t *value) {
+    char path[512];
+    snprintf(path, sizeof path, "%s/stack.x64", g_dir);
+    char *av[] = {path, 0};
+    char *out = 0;
+    size_t n = 0;
+    cx_runv_timeout(av, 10, &out, &n);
+    if (n != 8) { free(out); return -1; }
+    memcpy(value, out, 8);
+    free(out);
+    return 0;
+}
+
+#define HEAD ".unit 0 1:61\n.bss frame 512\nmain:\n.lea r7 frame\n"
+
+static const char *const g_good =
+    HEAD
+    "imm r0 5\ntpush r0 0\n"
+    "imm r0 7\ntpush r0 8\n"
+    "call seven\n"           /* r0 = 7: a call while two values are live */
+    "tpop r1 8\nadd64 r0 r0 r1\n"
+    "tpop r1 0\nmul64 r0 r0 r1\n"
+    "ret\n"
+    "seven:\nimm r0 7\nret\n.end\n";
+
+static const struct { const char *name, *tape; } g_bad[] = {
+    {"pop_other_slot", HEAD "tpush r0 0\ntpush r0 8\ntpop r1 0\ntpop r1 8\nret\n.end\n"},
+    {"label_inside", HEAD "tpush r0 0\nL1:\ntpop r1 0\nret\n.end\n"},
+    {"jump_inside", HEAD "tpush r0 0\njump L1\nL1:\ntpop r1 0\nret\n.end\n"},
+    {"ret_inside", HEAD "tpush r0 0\nret\ntpop r1 0\nret\n.end\n"},
+    {"jumpz_non_trap", HEAD "tpush r0 0\njumpz r0 L1\ntpop r1 0\nL1:\nret\n.end\n"},
+    {"load_live_slot", HEAD "tpush r0 16\nload64 r1 r7 16\ntpop r1 16\nret\n.end\n"},
+    {"st_live_slot", HEAD "tpush r0 16\n.st r7 20 r0 4\ntpop r1 16\nret\n.end\n"},
+    {"push_live_slot", HEAD "tpush r0 0\ntpush r0 0\ntpop r1 0\ntpop r1 0\nret\n.end\n"},
+    {"live_at_end", HEAD "tpush r0 0\nret\n.end\n"},
+};
+
+static int check_lowering(int *refused) {
+    char diag[2048];
+    for (int arch = 0; arch < 2; arch++) {
+        if (lower(g_good, arch, diag, sizeof diag) != 0) {
+            printf("TAPE_STACK FAIL lower good arch=%s %.200s\n", arch ? "arm64" : "x86_64", diag);
+            g_fail++;
+        }
+        if (!arch) {
+            int64_t v = 0;
+            if (run_x64(&v) != 0 || v != 70) { /* (7 + 7) * 5 */
+                printf("TAPE_STACK FAIL run good x86_64 got=%lld want=70\n", (long long)v);
+                g_fail++;
+            }
+        }
+    }
+    /* 17 nested pushes */
+    char deep[4096];
+    size_t n = (size_t)snprintf(deep, sizeof deep, "%s", HEAD);
+    for (int i = 0; i < 17; i++) n += (size_t)snprintf(deep + n, sizeof deep - n, "tpush r0 %d\n", i * 8);
+    for (int i = 16; i >= 0; i--) n += (size_t)snprintf(deep + n, sizeof deep - n, "tpop r1 %d\n", i * 8);
+    snprintf(deep + n, sizeof deep - n, "ret\n.end\n");
+    int cases = (int)(sizeof g_bad / sizeof g_bad[0]);
+    for (int i = 0; i <= cases; i++) {
+        const char *name = i < cases ? g_bad[i].name : "depth_17";
+        const char *tape = i < cases ? g_bad[i].tape : deep;
+        for (int arch = 0; arch < 2; arch++) {
+            int rc = lower(tape, arch, diag, sizeof diag);
+            if (rc != 1 || !strstr(diag, "CXM-tape-stack")) {
+                printf("TAPE_STACK FAIL %s arch=%s rc=%d %.200s\n", name, arch ? "arm64" : "x86_64", rc, diag);
+                g_fail++;
+            } else (*refused)++;
+        }
+    }
+    /* 16 nested pushes are within the limit */
+    n = (size_t)snprintf(deep, sizeof deep, "%s", HEAD);
+    for (int i = 0; i < 16; i++) n += (size_t)snprintf(deep + n, sizeof deep - n, "imm r0 %d\ntpush r0 %d\n", i + 1, i * 8);
+    n += (size_t)snprintf(deep + n, sizeof deep - n, "imm r0 0\n");
+    for (int i = 15; i >= 0; i--) n += (size_t)snprintf(deep + n, sizeof deep - n, "tpop r1 %d\nadd64 r0 r0 r1\n", i * 8);
+    snprintf(deep + n, sizeof deep - n, "ret\n.end\n");
+    int64_t v = 0;
+    if (lower(deep, 0, diag, sizeof diag) != 0 || run_x64(&v) != 0 || v != 136) {
+        printf("TAPE_STACK FAIL depth_16 got=%lld want=136 %.200s\n", (long long)v, diag);
+        g_fail++;
+    }
+    return 0;
+}
+
+static const struct { const char *name, *src; } g_front[] = {
+    {"macro_hidden_and",
+     "#include <stdio.h>\n#define BOTH(a, b) ((a) && (b))\n#define PICK(c, a, b) ((c) ? (a) : (b))\n"
+     "int main(void) { int x = 3, y = 0, z = 4;\n"
+     "  int r = x * 10 + BOTH(x, z) - PICK(y, 7, 2) * (z + BOTH(y, x));\n"
+     "  printf(\"%d\\n\", r); return 0; }\n"},
+    {"string_and_question",
+     "#include <stdio.h>\n#include <string.h>\n"
+     "int main(void) { int n = 2;\n"
+     "  long r = n * 100 + (long)strlen(\"a && b ? c : d\") - (long)strlen(\"?&&\") * (n + 1);\n"
+     "  printf(\"%ld\\n\", r); return 0; }\n"},
+    {"deeper_than_stack",
+     "#include <stdio.h>\n"
+     "static int v(int i) { return i; }\n"
+     "int main(void) { int a = 1;\n"
+     "  int r = v(1)+(v(2)+(v(3)+(v(4)+(v(5)+(v(6)+(v(7)+(v(8)+(v(9)+(v(10)+(v(11)+(v(12)+(v(13)+(v(14)+(v(15)+(v(16)+(v(17)+(v(18)+(v(19)+(v(20)*a)))))))))))))))))));\n"
+     "  printf(\"%d\\n\", r); return 0; }\n"},
+    {"calls_between",
+     "#include <stdio.h>\n#include <stdlib.h>\n"
+     "static int cmp(const void *a, const void *b) {\n"
+     "  int x = *(const int *)a, y = *(const int *)b; return (x > y) - (x < y) + 0 * (x * 3 + y * 5 - (x + y) * 4);\n}\n"
+     "static long f(long x) { return x * 3 + 1; }\n"
+     "int main(void) { int v[6] = {5, 3, 9, 1, 7, 2}; qsort(v, 6, sizeof v[0], cmp);\n"
+     "  long r = f(2) * 100 + f(f(1)) - f(3) * (f(4) - v[0]) + v[5];\n"
+     "  printf(\"%ld %d %d\\n\", r, v[0], v[5]); return 0; }\n"},
+    {"variadic_call_operand",
+     "#include <stdarg.h>\n#include <stdio.h>\n"
+     "static double dsum(int n, ...) { va_list ap; va_start(ap, n); double s = 0;\n"
+     "  for (int i = 0; i < n; i++) s += va_arg(ap, double); va_end(ap); return s; }\n"
+     "static float fh(int n, ...) { return n + 0.5f; }\n"
+     "static double (*gd)(int, ...) = dsum;\n"
+     "int main(void) { double c = gd(2, 0.5, 1.0) + fh(1) * gd(1, 2.0) - fh(3);\n"
+     "  long k = (long)(c * 4) + (long)gd(3, 1.0, 2.0, 3.0) * 10;\n"
+     "  printf(\"%.3f %ld\\n\", c, k); return 0; }\n"},
+    {"control_in_operand",
+     "#include <stdio.h>\n"
+     "static int g(int x) { return x - 2; }\n"
+     "int main(void) { int s = 0;\n"
+     "  for (int i = 0; i < 5; i++) s = s * 3 + (g(i) || i > 3) - (i ? g(i) * 2 : 1) + (i && g(i) ? 5 : 6);\n"
+     "  printf(\"%d\\n\", s); return 0; }\n"},
+};
+
+static int read_all(const char *path, char *buf, size_t cap) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    size_t n = fread(buf, 1, cap - 1, f);
+    buf[n] = 0;
+    fclose(f);
+    return 0;
+}
+
+static int run_out(char **av, char *out, size_t cap) {
+    char *o = 0;
+    size_t n = 0;
+    int rc = cx_runv_timeout(av, 30, &o, &n);
+    if (n >= cap) n = cap - 1;
+    if (o) memcpy(out, o, n);
+    out[n] = 0;
+    free(o);
+    return rc;
+}
+
+static int check_front(const char *cx, const char *qemu, int *passed) {
+    for (size_t i = 0; i < sizeof g_front / sizeof g_front[0]; i++) {
+        char src[512], ref[512], x64[512], a64[512], want[256], got[256];
+        snprintf(src, sizeof src, "%s/%s.c", g_dir, g_front[i].name);
+        snprintf(ref, sizeof ref, "%s/%s.ref", g_dir, g_front[i].name);
+        snprintf(x64, sizeof x64, "%s/%s.x64", g_dir, g_front[i].name);
+        snprintf(a64, sizeof a64, "%s/%s.a64", g_dir, g_front[i].name);
+        if (write_file(src, g_front[i].src)) return 2;
+        char *cc[] = {"cc", "-w", "-o", ref, src, 0};
+        char *run_ref[] = {ref, 0};
+        if (run_out(cc, got, sizeof got) || run_out(run_ref, want, sizeof want)) {
+            printf("TAPE_STACK FAIL reference %s\n", g_front[i].name);
+            g_fail++;
+            continue;
+        }
+        char *bx[] = {(char *)cx, "--via-tape", "-b", "lnx/x86_64", "-o", x64, src, 0};
+        char *rx[] = {x64, 0};
+        if (run_out(bx, got, sizeof got) || run_out(rx, got, sizeof got) || strcmp(got, want)) {
+            printf("TAPE_STACK FAIL x86_64 %s got=[%.80s] want=[%.80s]\n", g_front[i].name, got, want);
+            g_fail++;
+        } else (*passed)++;
+        if (!qemu) continue;
+        char *ba[] = {(char *)cx, "--via-tape", "-b", "lnx/arm64", "-o", a64, src, 0};
+        char *ra[] = {(char *)qemu, a64, 0};
+        if (run_out(ba, got, sizeof got) || run_out(ra, got, sizeof got) || strcmp(got, want)) {
+            printf("TAPE_STACK FAIL arm64 %s got=[%.80s] want=[%.80s]\n", g_front[i].name, got, want);
+            g_fail++;
+        } else (*passed)++;
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 3 && !(argc == 5 && !strcmp(argv[3], "--qemu"))) {
+        fprintf(stderr, "usage: check-tape-stack <cx> <scratch> [--qemu QEMU]\n");
+        return 2;
+    }
+    if (tape_opset_init()) return 2;
+    char dir[512];
+    snprintf(dir, sizeof dir, "%s/cx-tape-stack-%d", argv[2], (int)getpid());
+    if (mkdir(dir, 0700)) return 2;
+    g_dir = dir;
+    int refused = 0, front = 0;
+    check_lowering(&refused);
+    if (check_front(argv[1], argc == 5 ? argv[4] : 0, &front)) return 2;
+    char rm[600];
+    snprintf(rm, sizeof rm, "%s", dir);
+    char *av[] = {"rm", "-rf", rm, 0};
+    char *o = 0;
+    size_t n = 0;
+    cx_runv_timeout(av, 10, &o, &n);
+    free(o);
+    if (g_fail) return 1;
+    printf("TAPE_STACK PASS lower=2 refused=%d front=%d\n", refused, front);
+    return 0;
+}

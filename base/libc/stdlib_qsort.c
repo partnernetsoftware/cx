@@ -1,31 +1,83 @@
-static void cx_qswap(char *a, char *b, size_t sz) { size_t k = 0; while (k < sz) { char t = a[k]; a[k] = b[k]; b[k] = t; k++; } }
+static void cx_qswap(char *a, char *b, size_t sz) {
+  if (a == b) return;
+  size_t k = 0;
+  while (k < sz) { char t = a[k]; a[k] = b[k]; b[k] = t; k++; }
+}
+static void cx_qheap_sift(char *a, size_t root, size_t n, size_t sz, int (*cmp)(const void *, const void *)) {
+  while (1) {
+    size_t child = root * 2 + 1;
+    if (child >= n) break;
+    if (child + 1 < n && (int)cmp(a + child * sz, a + (child + 1) * sz) < 0) child++;
+    if ((int)cmp(a + root * sz, a + child * sz) >= 0) break;
+    cx_qswap(a + root * sz, a + child * sz, sz);
+    root = child;
+  }
+}
+static void cx_qheapsort(char *a, size_t n, size_t sz, int (*cmp)(const void *, const void *)) {
+  if (n < 2) return;
+  size_t start = n / 2;
+  while (start > 0) { start--; cx_qheap_sift(a, start, n, sz, cmp); }
+  size_t end = n;
+  while (end > 1) {
+    end--;
+    cx_qswap(a, a + end * sz, sz);
+    cx_qheap_sift(a, 0, end, sz, cmp);
+  }
+}
+static int cx_qlog2(size_t n) {
+  int r = 0;
+  while (n > 1) { n >>= 1; r++; }
+  return r;
+}
 void qsort(void *base, size_t nmemb, size_t size, int (*cmp)(const void *, const void *)) {
   if (!base || nmemb < 2 || size == 0 || !cmp) return;
-  char *a = (char *)base; size_t ls[64], hs[64]; int sp = 0;
-  ls[sp] = 0; hs[sp] = nmemb - 1; sp++;
+  char *a = (char *)base;
+  size_t ls[64], hs[64];
+  int ds[64];
+  int sp = 0;
+  ls[sp] = 0; hs[sp] = nmemb - 1; ds[sp] = 2 * cx_qlog2(nmemb); sp++;
   while (sp > 0) {
-    sp--; size_t lo = ls[sp], hi = hs[sp];
+    sp--;
+    size_t lo = ls[sp], hi = hs[sp];
+    int depth = ds[sp];
     while (hi > lo) {
       if (hi - lo < 16) {
         for (size_t i = lo + 1; i <= hi; i++) {
-          size_t j = i; while (j > lo && (int)cmp(a+(j-1)*size, a+j*size) > 0) { cx_qswap(a+(j-1)*size, a+j*size, size); j--; }
+          size_t j = i;
+          while (j > lo && (int)cmp(a + (j - 1) * size, a + j * size) > 0) {
+            cx_qswap(a + (j - 1) * size, a + j * size, size);
+            j--;
+          }
         }
         break;
       }
-      size_t m = lo + (hi - lo) / 2;
-      if ((int)cmp(a+m*size, a+lo*size) < 0) cx_qswap(a+m*size, a+lo*size, size);
-      if ((int)cmp(a+hi*size, a+lo*size) < 0) cx_qswap(a+hi*size, a+lo*size, size);
-      if ((int)cmp(a+m*size, a+hi*size) < 0) cx_qswap(a+m*size, a+hi*size, size);
-      char *piv = a + hi * size; size_t i = lo, j = hi;
-      while (1) {
-        while (i < hi && (int)cmp(a+i*size, piv) < 0) i++;
-        while (j > lo && (int)cmp(a+j*size, piv) > 0) j--;
-        if (i >= j) break; cx_qswap(a+i*size, a+j*size, size); i++; j--;
+      if (depth <= 0) {
+        cx_qheapsort(a + lo * size, hi - lo + 1, size, cmp);
+        break;
       }
-      cx_qswap(a+i*size, a+hi*size, size);
+      depth--;
+      size_t m = lo + (hi - lo) / 2;
+      if ((int)cmp(a + m * size, a + lo * size) < 0) cx_qswap(a + m * size, a + lo * size, size);
+      if ((int)cmp(a + hi * size, a + lo * size) < 0) cx_qswap(a + hi * size, a + lo * size, size);
+      if ((int)cmp(a + hi * size, a + m * size) < 0) cx_qswap(a + hi * size, a + m * size, size);
+      cx_qswap(a + m * size, a + (hi - 1) * size, size);
+      char *piv = a + (hi - 1) * size;
+      size_t i = lo, j = hi - 1;
+      while (1) {
+        do { i++; } while ((int)cmp(a + i * size, piv) < 0);
+        do { j--; } while ((int)cmp(a + j * size, piv) > 0);
+        if (i >= j) break;
+        cx_qswap(a + i * size, a + j * size, size);
+      }
+      cx_qswap(a + i * size, a + (hi - 1) * size, size);
       size_t lsz = i > lo ? i - lo : 0, rsz = hi > i ? hi - i : 0;
-      if (lsz < rsz) { if (i+1 < hi) { ls[sp]=i+1; hs[sp]=hi; sp++; } if (i > lo) hi=i-1; else break; }
-      else { if (i > lo+1) { ls[sp]=lo; hs[sp]=i-1; sp++; } if (i+1 < hi) lo=i+1; else break; }
+      if (lsz < rsz) {
+        if (i + 1 < hi) { ls[sp] = i + 1; hs[sp] = hi; ds[sp] = depth; sp++; }
+        if (i > lo) hi = i - 1; else break;
+      } else {
+        if (i > lo + 1) { ls[sp] = lo; hs[sp] = i - 1; ds[sp] = depth; sp++; }
+        if (i + 1 < hi) lo = i + 1; else break;
+      }
     }
   }
 }

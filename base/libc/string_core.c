@@ -26,9 +26,33 @@ char *strrchr(const char *s, int c) { unsigned char ch = (unsigned char)c; const
 char *strncpy(char *d, const char *s, unsigned long n) {
  unsigned long i = 0; while (i < n && *s) d[i++] = *s++;
  while (i < n) d[i++] = 0; return d; }
+/* Aligned 8-byte word read under cx Tape flat memory model (no TBAA).
+ * memchr only calls this when n >= 8, so it never reads past [p, p + n). */
+static unsigned long __cx_memchr_u64(const unsigned char *p) {
+ return *(const unsigned long *)p;
+}
 void *memchr(const void *p, int c, unsigned long n) {
  const unsigned char *s = p; unsigned char ch = (unsigned char)c;
- for (unsigned long i = 0; i < n; i++) if (s[i] == ch) return (void *)(s + i); return 0; }
+ while (n && ((unsigned long)s & 7UL)) {
+  if (*s == ch) return (void *)s;
+  s++; n--;
+ }
+ if (n >= 8) {
+  unsigned long ones = 0x0101010101010101UL;
+  unsigned long highs = 0x8080808080808080UL;
+  unsigned long mask = ones * (unsigned long)ch;
+  while (n >= 8) {
+   unsigned long w = __cx_memchr_u64(s) ^ mask;
+   if (((w - ones) & ~w & highs) != 0) break;
+   s += 8; n -= 8;
+  }
+ }
+ while (n) {
+  if (*s == ch) return (void *)s;
+  s++; n--;
+ }
+ return 0;
+}
 void *memmove(void *p, const void *q, unsigned long n) {
  unsigned char *d = p; const unsigned char *s = q;
  if ((unsigned long)d > (unsigned long)s && (unsigned long)d - (unsigned long)s < n) {

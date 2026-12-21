@@ -14,6 +14,14 @@ int main(int argc, char **argv) {
     if (argc > 1) {
         if (!strcmp(argv[1], "out")) { printf("one two\n"); return 7; }
         if (!strcmp(argv[1], "err")) { fprintf(stderr, "to stderr\n"); return 0; }
+        if (!strcmp(argv[1], "tail")) {
+            char block[1024];
+            memset(block, 'x', sizeof block);
+            for (int i = 0; i < 200; i++)
+                if (fwrite(block, 1, sizeof block, stdout) != sizeof block) return 4;
+            printf("\nFAIL\n");
+            return 7;
+        }
         if (!strcmp(argv[1], "slow")) { struct timespec d = {8, 0}; nanosleep(&d, 0); return 0; }
         return 3;
     }
@@ -26,6 +34,13 @@ int main(int argc, char **argv) {
     char *b[] = {argv[0], "err", 0};
     rc = cx_runv_timeout(b, 0, &out, &n);
     if (rc || n != 10 || !out || strcmp(out, "to stderr\n")) return fail("err", rc, n);
+    free(out);
+    char *tail[] = {argv[0], "tail", 0};
+    rc = cx_runv_timeout(tail, 10, &out, &n);
+    if (rc != 7 || !out || n != 204806 || strcmp(out + 204800, "\nFAIL\n"))
+        return fail("tail", rc, n);
+    for (size_t i = 0; i < 204800; i++)
+        if (out[i] != 'x') return fail("prefix", rc, i);
     free(out);
     char *c[] = {argv[0], "slow", 0};
     long t0 = (long)time(0);

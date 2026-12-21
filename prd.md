@@ -4,11 +4,11 @@
 
 | Field | Value |
 |---|---|
-| Active | `v0.5.147` |
-| Latest released | `v0.5.146` |
+| Active | `v0.5.148` |
+| Latest released | `v0.5.147` |
 | Logic arm (`cx.com`) | Active default (`~/.local/share/cx-lgc/<tag>/cx.com`) |
 | NN arm (`cx-nn.com`) | Paused (no active release target) |
-| Spec version | Current (`v0.5.147`; history lives in `release/` and `git log`) |
+| Spec version | Current (`v0.5.148`; history lives in `release/` and `git log`) |
 
 Single source for what cx is, where things are, what is done and what is next. Rules for agents
 are in `AGENTS.md`. Product vision and positioning: `docs/BLUEPRINT.md` (this file wins on
@@ -45,7 +45,7 @@ This index registers maintained design documents; the roadmap below tracks the r
 
 - Compiler and runtime: `plans/asm-and-builtins.md`, `plans/bootstrap-pin-v0.5.139-eval.md`, `plans/check-native-entry.md`, `plans/cxrt-private-names.md`, `plans/indirect-call-abi.md`,
   `plans/g6-embed-blob.md`, `plans/p5-aot-block-cache.md`, `plans/p5-tape-ir-design.md`,
-  `plans/linux-strict-host-interop.md`, `plans/o1-abi-matrix.md`, `plans/p9-libc-bridge.md`, `plans/win64-unannotated-fnptr-abi-design.md`,
+  `plans/linux-strict-host-interop.md`, `plans/o1-abi-matrix.md`, `plans/p9-libc-bridge.md`, `plans/q09-sigaction.md`, `plans/win64-unannotated-fnptr-abi-design.md`,
   `plans/runtime-single-source.md`, `plans/tape-bench-metric.md`, `plans/threads-design.md`, `plans/win-invalid-parameter.md`,
   `plans/track-l-thin-slices.md`, `plans/wasm32-design.md`.
 - Interfaces and platforms: `plans/darwin-declared-libsystem-imports.md`, `plans/p2-cli-design.md`, `plans/p3-workspace-design.md`,
@@ -56,9 +56,9 @@ This index registers maintained design documents; the roadmap below tracks the r
 
 ## 3. Roadmap
 
-Historical releases through `v0.5.145` are archived in `release/notes-v*.md` and `git log`.
+Historical releases through `v0.5.146` are archived in `release/notes-v*.md` and `git log`.
 
 | Version | Scope | Exit gate |
 |---|---|---|
-| v0.5.146 | Released: Linux arm64 Tape host interoperation, Windows errno and power corrections | Signed public assets verified |
-| v0.5.147 | Active: ARM64 Tape code size and Windows calls with stack arguments | Keep the base seal deferred to v0.5.149 |
+| v0.5.147 | Released: macOS directory reading, ARM64 Tape code size and Windows host calls | Signed public assets verified |
+| v0.5.148 | Active: Tape expression lowering and host driver cache correctness | Keep the base seal deferred to v0.5.149 |
