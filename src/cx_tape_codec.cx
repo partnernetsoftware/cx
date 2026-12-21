@@ -4,6 +4,9 @@
 
 /* Shared text instructions and lowering support. */
 enum { TAPE_THREAD_START = 1, TAPE_THREAD_GET, TAPE_THREAD_SET };
+/* Bytes every Tape stack check keeps below the frame it admits (the guard words and a started thread's
+   floor include them), so a leaf body that fits them runs without a check of its own. */
+enum { TAPE_LEAF_RESERVE = 512 };
 static const char *tape_thread_names[] = {
     "__builtin_cx_thread_start", "__tape_thread_guard_get", "__tape_thread_guard_set"
 };
@@ -14,12 +17,13 @@ int tape_linux_thread_op(const char *name) {
     return 0;
 }
 
-#define TAPE_OPSET1_COUNT 72
+/* Opset 2: the 72 frozen opset-1 opcodes plus the expression stack pair tpush (72) and tpop (73). */
+#define TAPE_OPSET_COUNT 74
 
 /* Index the embedded name/shape pairs. No files are needed at runtime. */
-static const char *g_op_name[TAPE_OPSET1_COUNT];
-static const char *g_op_shape[TAPE_OPSET1_COUNT];
-static int g_op_shape_len[TAPE_OPSET1_COUNT];
+static const char *g_op_name[TAPE_OPSET_COUNT];
+static const char *g_op_shape[TAPE_OPSET_COUNT];
+static int g_op_shape_len[TAPE_OPSET_COUNT];
 static int g_op_count = 0;
 static short g_op_ht[256];
 
@@ -34,7 +38,7 @@ int tape_opset_init(void) {
     for (int i = 0; i < 256; i++) g_op_ht[i] = -1;
     const char *p = tape_opset_rows();
     int count = 0;
-    while (*p && count < TAPE_OPSET1_COUNT) {
+    while (*p && count < TAPE_OPSET_COUNT) {
         g_op_name[count] = p;
         unsigned slot = tape_op_hash(p);
         while (g_op_ht[slot] >= 0) slot = (slot + 1u) & 255u;
@@ -45,7 +49,7 @@ int tape_opset_init(void) {
         count++;
         p += strlen(p) + 1;
     }
-    if (*p || count != TAPE_OPSET1_COUNT) return -1;
+    if (*p || count != TAPE_OPSET_COUNT) return -1;
     g_op_count = count;
     return 0;
 }
@@ -1550,6 +1554,8 @@ static long tape_a64_operand(const char *s) {
     return negative ? -value : value;
 }
 
+enum { TAPE_STACK_DEPTH = 16 };
+
 struct TapeLowerInput {
     char scratch[1024];
     int line_no, is_stdio, saw_entry;
@@ -1557,7 +1563,138 @@ struct TapeLowerInput {
     int regs[4];
     int64_t imm[2];
     const char *sym;
+    /* expression stack: tape_lower_next yields tpush as store64 and tpop as load64 with stack_op set;
+     * st_slot holds the frame slots of the live pushes, innermost last */
+    int stack_op, st_depth;
+    int64_t st_slot[TAPE_STACK_DEPTH];
 };
+
+/* 1 when [off, off + width) overlaps a live expression stack slot */
+static int tape_stack_touch(const struct TapeLowerInput *in, int64_t off, int64_t width) {
+    for (int i = 0; i < in->st_depth; i++)
+        if (off < in->st_slot[i] + 8 && in->st_slot[i] < off + width) return 1;
+    return 0;
+}
+
+static int tape_stack_refuse(struct TapeLowerInput *in, const char *why) {
+    in->reason = why;
+    return -1;
+}
+
+/* The expression stack contract (spec/tape-v1.md section 3.1): pushes and pops pair LIFO on one
+ * slot each, the stack is empty at every label, jump, ret and the end of the tape, a branch taken
+ * inside an expression leaves only for a noreturn trap block, and nothing else addresses a live slot
+ * by r7 and offset. */
+static int tape_stack_check(struct TapeLowerInput *in, int *op, int r7) {
+    in->stack_op = 0;
+    if (*op == 72 || *op == 73) {
+        int64_t slot = in->imm[0];
+        if (*op == 72) {
+            if (in->st_depth == TAPE_STACK_DEPTH || slot < 0 || tape_stack_touch(in, slot, 8))
+                return tape_stack_refuse(in, "CXM-tape-stack push on a live slot or deeper than 16");
+            in->st_slot[in->st_depth++] = slot;
+            in->regs[1] = in->regs[0];
+            in->regs[0] = r7;
+            *op = 22;
+        } else {
+            if (!in->st_depth || in->st_slot[in->st_depth - 1] != slot)
+                return tape_stack_refuse(in, "CXM-tape-stack pop does not match the innermost push");
+            in->st_depth--;
+            in->regs[1] = r7;
+            *op = 21;
+        }
+        in->stack_op = 1;
+        return 0;
+    }
+    if (!in->st_depth) return 0;
+    switch (*op) {
+    case 27: case 37:
+        return tape_stack_refuse(in, "CXM-tape-stack jump or ret inside an expression");
+    case 28:
+        if (!in->sym || strncmp(in->sym, "__c_trap", 8))
+            return tape_stack_refuse(in, "CXM-tape-stack branch inside an expression to a non-trap label");
+        return 0;
+    case 21: case 23:
+        return in->regs[1] == r7 && tape_stack_touch(in, in->imm[0], *op == 21 ? 8 : in->imm[1])
+            ? tape_stack_refuse(in, "CXM-tape-stack load from a live slot") : 0;
+    case 22: case 24:
+        return in->regs[0] == r7 && tape_stack_touch(in, in->imm[0], *op == 22 ? 8 : in->imm[1])
+            ? tape_stack_refuse(in, "CXM-tape-stack store to a live slot") : 0;
+    }
+    return 0;
+}
+
+/* Operations a lowerer may keep an expression stack value in a register across: inline integer, memory
+ * and floating-point work. A call of any kind does not qualify (the callee's own expressions use the
+ * same registers), nor a write to r7 (a frame bump around a call moves the slots). A jumpz to a trap
+ * block leaves for good. */
+int tape_stack_keeps(int op, int writes_r7, const char *sym) {
+    int writes_dst = (op >= 0 && op <= 21) || op == 23 || op == 25 || op >= 48;
+    if (writes_dst && writes_r7) return 0;
+    return (op >= 0 && op <= 26) || op == 47 || (op >= 48 && op <= 71) ||
+           (op == 28 && sym && !strncmp(sym, "__c_trap", 8));
+}
+
+/* Pre-scan of a Tape text for the expression stack: *keep gets one byte per tpush in file order, 1
+ * when no operation before its tpop fails tape_stack_keeps. Rewinds F. 0, or -1 (then *keep is 0). */
+int tape_stack_scan(FILE *f, uint8_t **keep, size_t *n) {
+    size_t cap = 0, live[TAPE_STACK_DEPTH];
+    int depth = 0;
+    char line[1024];
+    *keep = 0;
+    *n = 0;
+    while (fgets(line, sizeof line, f)) {
+        size_t len = strlen(line);
+        if (len == sizeof line - 1 && line[len - 1] != '\n') {
+            /* a long record (.str) or an overlong line: pass over it, outside or inside an expression */
+            int c;
+            while ((c = fgetc(f)) != EOF && c != '\n') {}
+            if (memcmp(line, ".str ", 5)) for (int d = 0; d < depth && d < TAPE_STACK_DEPTH; d++) (*keep)[live[d]] = 0;
+            continue;
+        }
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (!strncmp(p, "tpush ", 6)) {
+            if (*n == cap) {
+                cap = cap ? cap * 2 : 4096;
+                uint8_t *k = realloc(*keep, cap);
+                if (!k) { free(*keep); *keep = 0; *n = 0; fseek(f, 0, SEEK_SET); return -1; }
+                *keep = k;
+            }
+            if (depth < TAPE_STACK_DEPTH) live[depth] = *n;
+            depth++;
+            (*keep)[(*n)++] = 1;
+            continue;
+        }
+        if (!strncmp(p, "tpop ", 5)) {
+            if (depth) depth--;
+            continue;
+        }
+        if (!depth) continue;
+        /* the first three whitespace-separated tokens, truncated like %31s %31s %63s (no scanf: libc-pull) */
+        char t0[32], t1[32], t2[64];
+        char *tok[3] = {t0, t1, t2};
+        static const size_t tcap[3] = {32, 32, 64};
+        int nt = 0;
+        while (nt < 3) {
+            while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\v' || *p == '\f') p++;
+            if (!*p) break;
+            size_t k = 0;
+            while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r' && *p != '\v' && *p != '\f') {
+                if (k + 1 < tcap[nt]) tok[nt][k++] = *p;
+                p++;
+            }
+            tok[nt++][k] = 0;
+        }
+        if (nt < 1 || t0[strlen(t0) - 1] == ':') continue;
+        const char *shape;
+        int op = tape_find_op(t0, &shape);
+        if (op < 0 || !tape_stack_keeps(op, nt > 1 && !strcmp(t1, "r7"), nt > 2 ? t2 : 0))
+            for (int d = 0; d < depth && d < TAPE_STACK_DEPTH; d++) (*keep)[live[d]] = 0;
+    }
+    fseek(f, 0, SEEK_SET);
+    return 0;
+}
 
 /* Internal r0..r7, not native argument registers (facts/tape-lower-abi.tsv). */
 int tape_lower_next(struct TapeLowerInput *in, struct TapeImage *e, FILE *f,
@@ -1571,6 +1708,7 @@ int tape_lower_next(struct TapeLowerInput *in, struct TapeImage *e, FILE *f,
             in->item = "text";
             in->reason = "cannot read tape record or record limit";
         }
+        if (rc == 0 && in->st_depth) return tape_stack_refuse(in, "CXM-tape-stack live push at the end of the tape");
         if (rc <= 0) return rc;
         in->line_no++;
         if (a64) {
@@ -1592,7 +1730,8 @@ int tape_lower_next(struct TapeLowerInput *in, struct TapeImage *e, FILE *f,
         if (!nt) continue;
         in->item = p = toks[0];
         if (p[0] == '.') {
-            if (strcmp(p, ".end") == 0) return 0;
+            if (strcmp(p, ".end") == 0)
+                return in->st_depth ? tape_stack_refuse(in, "CXM-tape-stack live push at the end of the tape") : 0;
             if (strcmp(p, ".unit") == 0 || strcmp(p, ".global") == 0 ||
                 strcmp(p, ".extern") == 0 || strcmp(p, ".gdef") == 0) continue;
             if (strcmp(p, ".stdio") == 0) { in->is_stdio = 1; continue; }
@@ -1608,6 +1747,7 @@ int tape_lower_next(struct TapeLowerInput *in, struct TapeImage *e, FILE *f,
         }
         if (t0_end - p > 1 && t0_end[-1] == ':') {
             t0_end[-1] = 0;
+            if (in->st_depth) return tape_stack_refuse(in, "CXM-tape-stack label inside an expression");
             if (!a64 && !strcmp(p, "__entry")) in->saw_entry = 1;
             unsigned before = e->labels.count;
             if (tape_lower_label_add(&e->labels, p, e->len)) return -1;
@@ -1641,6 +1781,7 @@ int tape_lower_next(struct TapeLowerInput *in, struct TapeImage *e, FILE *f,
                 in->imm[ni++] = a64 ? tape_a64_operand(arg) : strtol(arg, 0, 10);
             } else if (kind == 'L' || kind == 's') in->sym = arg;
         }
+        if (tape_stack_check(in, &op, a64 ? 26 : x64_regs[7])) return -1;
         *opcode = op;
         return 1;
     }

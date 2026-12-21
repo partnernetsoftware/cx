@@ -1,0 +1,180 @@
+/* Usage: check-tape-mov-fold CX
+ * The "mov r1 r0" fold (2:cc (a)): when one load wrote r0 and the next operation only writes r0, both
+ * lowerers make the load write r1 and drop the mov.  On lnx/x86_64 natively and lnx/arm64 natively or under
+ * the qemu-aarch64 runner of tools/target_ref.cx:
+ *   - Tape programs, each lowered for both targets, must return what the Tape interpreter returns: folds
+ *     before imm, loads, .lea and every binary operation (the result read back through r1, either
+ *     operand order); negative controls where r0 stays live (read by the next operation, a store, a call,
+ *     ret, or across a label); a load that reads r1 itself; 32-bit sign- and 8-bit zero-extending loads.
+ *   - tests/tape-mov-fold/matrix.c, every C binary operator over each integer width with pending left
+ *     operands, built with --via-tape, must print what the C reference prints.
+ * Prints "TAPE_MOV_FOLD PASS programs=N/N x64=1 a64=1 matrix=2/2 a64_runner=<native|qemu>" or names every
+ * difference. */
+#pragma cx use tape_lower_proto
+#pragma cx use compiler.cx_tape_codec
+#pragma cx use compiler.cx_tape_wire
+#pragma cx use compiler.cx_lower_x64
+#pragma cx use compiler.cx_lower_a64
+#pragma cx use gate_tmp
+#pragma cx use target_ref
+
+/* slot holds 1000 at 0, -5 as a 32-bit word at 8 and 0xfe at 16 */
+#define PRE ".unit 0 1:61\n.bss slot 32\nmain:\n.lea r2 slot\nimm r3 1000\nstore64 r2 0 r3\n" \
+            "imm r3 -5\n.st r2 8 r3 4\nimm r3 254\n.st r2 16 r3 1\n"
+
+static const struct { const char *name, *body; } fixed[] = {
+    {"fold_imm", "load64 r0 r2 0\nmov r1 r0\nimm r0 2\nadd64 r0 r1 r0\nret\n"},
+    {"fold_load", "load64 r0 r2 0\nmov r1 r0\nload64 r0 r2 0\nsub64 r0 r1 r0\nimm r3 7\nadd64 r0 r0 r3\nret\n"},
+    {"fold_lea", "load64 r0 r2 0\nmov r1 r0\n.lea r0 slot\nload64 r0 r0 0\nadd64 r0 r0 r1\nret\n"},
+    {"fold_mov", "load64 r0 r2 0\nmov r1 r0\nmov r0 r2\nload64 r0 r0 0\nadd64 r0 r1 r0\nret\n"},
+    {"live_add", "load64 r0 r2 0\nmov r1 r0\nadd64 r0 r0 r1\nret\n"},
+    {"live_store", "load64 r0 r2 0\nmov r1 r0\nstore64 r2 24 r0\nload64 r0 r2 24\nadd64 r0 r0 r1\nret\n"},
+    {"live_call", "load64 r0 r2 0\nmov r1 r0\ncall addf\nret\naddf:\nadd64 r0 r0 r1\nret\n"},
+    {"live_ret", "load64 r0 r2 0\nmov r1 r0\nret\n"},
+    {"live_label", "load64 r0 r2 0\nmov r1 r0\nnext:\nadd64 r0 r0 r1\nret\n"},
+    {"live_mov", "load64 r0 r2 0\nmov r1 r0\nmov r0 r0\nadd64 r0 r0 r1\nret\n"},
+    {"base_r1", ".lea r1 slot\nload64 r0 r1 0\nmov r1 r0\nimm r0 2\nadd64 r0 r1 r0\nret\n"},
+    {"sext32", ".ld r0 r2 8 4\nimm r1 32\nshl64 r0 r0 r1\nshr64 r0 r0 r1\nmov r1 r0\nimm r0 3\nadd64 r0 r1 r0\n"
+               "imm r3 100\nadd64 r0 r0 r3\nret\n"},
+    {"zext8", ".ld r0 r2 16 1\nmov r1 r0\nimm r0 1\nadd64 r0 r1 r0\nret\n"},
+};
+static const char *binops[] = {"add64", "sub64", "mul64", "xor64", "and64", "or64", "shl64", "shr64", "lshr64",
+                               ".div", ".mod", ".udiv", ".umod", "slt64", "sle64", "ult64", "ule64", "eq", "ne"};
+enum { NFIXED = (int)(sizeof fixed / sizeof fixed[0]), NBIN = (int)(sizeof binops / sizeof binops[0]),
+       NPROG = NFIXED + 2 * NBIN };
+
+static void prog_text(int i, char *out, size_t cap) {
+    if (i < NFIXED) { snprintf(out, cap, PRE "%s.end\n", fixed[i].body); return; }
+    i -= NFIXED;
+    /* the folded value comes back through r1 as the first or the second operand */
+    const char *op = binops[i / 2];
+    snprintf(out, cap, PRE "imm r3 3\nload64 r0 r2 0\nmov r1 r0\n%s r0 %s\nimm r3 255\nand64 r0 r0 r3\nret\n.end\n",
+             op, i % 2 ? "r3 r1" : "r1 r3");
+}
+
+static void prog_name(int i, char *out, size_t cap) {
+    if (i < NFIXED) snprintf(out, cap, "%s", fixed[i].name);
+    else snprintf(out, cap, "bin_%s_%s", binops[(i - NFIXED) / 2] + (binops[(i - NFIXED) / 2][0] == '.'),
+                  (i - NFIXED) % 2 ? "rhs" : "lhs");
+}
+
+/* run ELF (under RUNNER when set): the 8 bytes it writes and its exit code */
+static int run_elf(const char *runner, const char *elf, int64_t *val, int *rc) {
+    int pfd[2];
+    if (pipe(pfd) != 0) return -1;
+    pid_t ch = fork();
+    if (ch < 0) return -1;
+    if (ch == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], 1);
+        close(pfd[1]);
+        char *av[3];
+        int k = 0;
+        if (runner) av[k++] = (char *)runner;
+        av[k++] = (char *)elf;
+        av[k] = 0;
+        execvp(av[0], av);
+        _exit(127);
+    }
+    close(pfd[1]);
+    *val = 0;
+    ssize_t nr = read(pfd[0], val, 8);
+    close(pfd[0]);
+    int st = 0;
+    waitpid(ch, &st, 0);
+    *rc = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    return nr == 8 ? 0 : -1;
+}
+
+static int one_prog(const char *dir, int i, int x64, const char *runner, int a64) {
+    char text[1024], name[64], pt1[1024], pb[1024], pt2[1024], pelf[1024];
+    prog_text(i, text, sizeof text);
+    prog_name(i, name, sizeof name);
+    snprintf(pt1, sizeof pt1, "%s/p.tape", dir);
+    snprintf(pb, sizeof pb, "%s/p.tapebin", dir);
+    snprintf(pt2, sizeof pt2, "%s/p.dec.tape", dir);
+    snprintf(pelf, sizeof pelf, "%s/p.elf", dir);
+    FILE *f = fopen(pt1, "wb");
+    if (!f) return 0;
+    fputs(text, f);
+    fclose(f);
+    int64_t want = 0;
+    if (tape_asm_to_bin(pt1, pb) || tape_read_bin(pb, pt2) || proto_exec_tape_text(pt2, &want)) {
+        fprintf(stderr, "TAPE_MOV_FOLD DIFF prog=%s interp\n", name);
+        return 0;
+    }
+    int ok = 1;
+    for (int t = 0; t < 2; t++) {
+        if (t == 0 ? !x64 : !a64) continue;
+        int64_t got = 0;
+        int rc = -1;
+        unlink(pelf);
+        int lr = t == 0 ? tape_lower_x64_elf(pt2, pelf) : tape_lower_a64_elf(pt2, pelf);
+        if (lr || run_elf(t == 0 ? 0 : runner, pelf, &got, &rc) || got != want || rc != (int)(want & 0xff)) {
+            fprintf(stderr, "TAPE_MOV_FOLD DIFF prog=%s target=%s lower=%d got=%lld rc=%d want=%lld\n", name,
+                    t == 0 ? "x64" : "a64", lr, (long long)got, rc, (long long)want);
+            ok = 0;
+        }
+    }
+    unlink(pt1); unlink(pb); unlink(pt2); unlink(pelf);
+    return ok;
+}
+
+/* matrix.c through CX --via-tape for TARGET against the C reference CC (RUNNER for arm64 guests) */
+static int one_matrix(const char *cx, const char *dir, const char *target, const char *cc, const char *runner) {
+    char bin[1024], ref[1024];
+    snprintf(bin, sizeof bin, "%s/matrix", dir);
+    snprintf(ref, sizeof ref, "%s/matrix-ref", dir);
+    const char *src = "tests/tape-mov-fold/matrix.c";
+    char *build[] = {(char *)cx, "--via-tape", "-b", (char *)target, (char *)src, "-o", bin, 0};
+    char *cbuild[] = {(char *)cc, "-std=c99", "-O0", "-w", "-static", (char *)src, "-o", ref, 0};
+    char *out = 0, *rout = 0;
+    size_t n = 0, rn = 0;
+    int ok = 0;
+    if (cx_runv_timeout(build, 60, &out, &n) || cx_runv_timeout(cbuild, 60, &rout, &rn)) {
+        fprintf(stderr, "TAPE_MOV_FOLD DIFF matrix target=%s build: %.*s%.*s\n", target, (int)(n > 200 ? 200 : n),
+                out ? out : "", (int)(rn > 200 ? 200 : rn), rout ? rout : "");
+    } else {
+        free(out); free(rout);
+        out = rout = 0;
+        n = rn = 0;
+        char *run[3] = {0}, *rrun[3] = {0};
+        int k = 0;
+        if (runner) { run[k] = (char *)runner; rrun[k++] = (char *)runner; }
+        run[k] = bin;
+        rrun[k] = ref;
+        int rc = cx_runv_timeout(run, 30, &out, &n), rrc = cx_runv_timeout(rrun, 30, &rout, &rn);
+        ok = !rc && !rrc && n && n == rn && !memcmp(out, rout, n);
+        if (!ok)
+            fprintf(stderr, "TAPE_MOV_FOLD DIFF matrix target=%s rc=%d ref_rc=%d got='%.*s' want='%.*s'\n", target, rc,
+                    rrc, (int)(n > 80 ? 80 : n), out ? out : "", (int)(rn > 80 ? 80 : rn), rout ? rout : "");
+    }
+    free(out); free(rout);
+    unlink(bin); unlink(ref);
+    return ok;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2) { fputs("usage: check-tape-mov-fold CX\n", stderr); return 2; }
+    const char *host = target_ref_host();
+    if (strcmp(host, "lnx/x86_64") && strcmp(host, "lnx/arm64")) {
+        fprintf(stderr, "TAPE_MOV_FOLD requires a Linux host, got %s\n", host);
+        return 2;
+    }
+    if (tape_opset_init() != 0 || load_lower_abi("facts/tape-lower-abi.tsv") < 0) return 2;
+    char dir[960];
+    if (gate_tmp(dir, sizeof dir, "cx-mov-fold")) return 2;
+    int x64 = !strcmp(host, "lnx/x86_64");
+    const char *xcc = 0, *xrunner = 0, *acc = 0, *runner = 0;
+    if (x64 && target_ref_select("lnx/x86_64", &xcc, &xrunner)) return 2;
+    if (target_ref_select("lnx/arm64", &acc, &runner)) return 2;
+    int progs = 0, matrix = 0;
+    for (int i = 0; i < NPROG; i++) progs += one_prog(dir, i, x64, runner, 1);
+    if (x64) matrix += one_matrix(argv[1], dir, "lnx/x86_64", xcc, 0);
+    matrix += one_matrix(argv[1], dir, "lnx/arm64", acc, runner);
+    rmdir(dir);
+    int ok = progs == NPROG && matrix == 1 + x64;
+    printf("TAPE_MOV_FOLD %s programs=%d/%d x64=%d a64=1 matrix=%d/%d a64_runner=%s\n", ok ? "PASS" : "FAIL", progs,
+           NPROG, x64, matrix, 1 + x64, runner ? "qemu" : "native");
+    return !ok;
+}

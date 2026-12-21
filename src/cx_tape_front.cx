@@ -148,14 +148,68 @@ static int fe_ind_safe(const char *idx_start, const char *idx_end, int limit) {
     }
     return 0;
 }
-static char g_tf_buf[65536];
+static char g_tf_static[65536];
+static char *g_tf_buf = g_tf_static;
+static size_t g_tf_cap = sizeof g_tf_static;
 static size_t g_tf_len = 0;
+/* Expression stack (tpush/tpop): while a push is pending the text stays in the buffer, so a push whose
+ * operand evaluation emits control flow can be rewritten as store64 (spec/tape-v1.md section 3.1).
+ * g_tf_events counts the lines that end the expression stack's straight-line region: labels, jump,
+ * ret, and jumpz to anything but a trap block. */
+static int g_tf_hold = 0, g_tf_oom = 0;
+/* A function body is held in the buffer from g_fe_body_pos while g_fe_body_hold (one hold level), so
+ * fe_frame_finish can rewrite its merges, tell a leaf and place the entry in front of it (no jump back). */
+static int g_fe_body_hold = 0;
+static size_t g_fe_body_pos = 0;
+static unsigned g_tf_events = 0;
+static char g_tf_line[24], g_tf_last;
+static size_t g_tf_line_n = 0;
+static void tf_line_end(void) {
+    const char *l = g_tf_line;
+    size_t n = g_tf_line_n < sizeof g_tf_line ? g_tf_line_n : sizeof g_tf_line;
+    int label = g_tf_line_n && g_tf_last == ':' && l[0] != '.';
+    int jump = n >= 5 && !memcmp(l, "jump ", 5);
+    int ret = n >= 3 && !memcmp(l, "ret", 3) && (n == 3 || l[3] == ' ');
+    /* "jumpz rN __c_trap..." leaves for a noreturn trap block */
+    int jumpz = n >= 6 && !memcmp(l, "jumpz ", 6) && !(n >= 17 && !memcmp(l + 9, "__c_trap", 8));
+    if (label || jump || ret || jumpz) g_tf_events++;
+    g_tf_line_n = 0;
+}
+static void tf_scan(const char *s, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] == '\n') { tf_line_end(); continue; }
+        if (g_tf_line_n < sizeof g_tf_line) g_tf_line[g_tf_line_n] = s[i];
+        g_tf_line_n++;
+        g_tf_last = s[i];
+    }
+}
 static void tf_buf_flush(void) {
+    if (g_tf_hold) return;
     if (g_tf_fp && g_tf_len) { fwrite(g_tf_buf, 1, g_tf_len, g_tf_fp); g_tf_len = 0; }
 }
+/* Room for n more bytes: flush, or grow while a push is pending. */
+static int tf_buf_room(size_t n) {
+    if (g_tf_len + n <= g_tf_cap) return 1;
+    tf_buf_flush();
+    if (g_tf_len + n <= g_tf_cap) return 1;
+    if (!g_tf_hold) return 0;
+    size_t cap = g_tf_cap * 2;
+    while (cap < g_tf_len + n) cap *= 2;
+    char *nb = g_tf_buf == g_tf_static ? malloc(cap) : realloc(g_tf_buf, cap);
+    if (!nb) { g_tf_oom = 1; return 0; }
+    if (g_tf_buf == g_tf_static) memcpy(nb, g_tf_static, g_tf_len);
+    g_tf_buf = nb;
+    g_tf_cap = cap;
+    return 1;
+}
 static void tf_buf_write(const char *s, size_t n) {
-    if (g_tf_len + n > sizeof g_tf_buf) tf_buf_flush();
-    if (n > sizeof g_tf_buf) { fwrite(s, 1, n, g_tf_fp); return; }
+    /* the expression stack's events matter only while a push is pending, not for a held body */
+    if (g_tf_hold > g_fe_body_hold) tf_scan(s, n);
+    if (!tf_buf_room(n)) {
+        if (g_tf_hold) return;
+        fwrite(s, 1, n, g_tf_fp);
+        return;
+    }
     memcpy(g_tf_buf + g_tf_len, s, n);
     g_tf_len += n;
 }
@@ -164,8 +218,9 @@ static void tf_put_i64(long long v) {
     if (v < 0) { char m = '-'; tf_buf_write(&m, 1); uv = (unsigned long long)(-(v + 1)) + 1u; }
     else uv = (unsigned long long)v;
     do { d[n++] = (char)('0' + (uv % 10u)); uv /= 10u; } while (uv);
-    if (g_tf_len + (size_t)n > sizeof g_tf_buf) tf_buf_flush();
-    while (n > 0) g_tf_buf[g_tf_len++] = d[--n];
+    char r[24];
+    for (int i = 0; i < n; i++) r[i] = d[n - 1 - i];
+    tf_buf_write(r, (size_t)n);
 }
 static int tf_fprintf(FILE *fp, const char *fmt, ...) {
     if (fp == g_tf_fp) {
@@ -246,6 +301,10 @@ enum { FE_MAX_ARGS = 32 };
 #define FE_VA_LOCAL (-2)
 #define FE_VA_PARAM (-3)
 #define FE_MAX_ALIGN 64
+/* Every stack check keeps this much below the frame it admits (the guard words hold it), so a leaf -- a
+   body that calls nothing, has no arena and needs at most this many bytes of machine stack -- runs
+   without a check of its own (2:cc) */
+#define FE_LEAF_RESERVE TAPE_LEAF_RESERVE
 /* Object layout uses signed bit offsets; two maximal objects still fit. */
 #define FE_OBJECT_CAP (64 * 1024 * 1024)
 #define FE_ARENA_CAP (16 * 1024 * 1024)
@@ -257,6 +316,38 @@ static void tf_lbl(FILE *out, int id) { fprintf(out, "L%d:\n", id); }
 static void tf_ld64(FILE *out, int off) { fprintf(out, "load64 r0 r7 %d\n", off); }
 static void tf_st64(FILE *out, int off) { fprintf(out, "store64 r7 %d r0\n", off); }
 static void tf_jmp_lbl(FILE *out, int a, int b) { fprintf(out, "jump L%d\nL%d:\n", a, b); }
+
+/* Expression stack: r0 kept in frame slot SLOT while the next operand is evaluated. tf_push writes
+ * "tpush r0 SLOT" and holds the text; tf_pop reads it back into register R as "tpop" when nothing in
+ * between left the straight line, else rewrites the push as store64 and reads it with load64, so the
+ * stack is empty at every label, jump and ret (spec/tape-v1.md section 3.1). Pushes nest LIFO. */
+struct TfPush { size_t pos; unsigned events; int slot, stack; };
+static struct TfPush tf_push(FILE *out, int slot) {
+    struct TfPush p = {g_tf_len, g_tf_events, slot, out == g_tf_fp && g_tf_hold - g_fe_body_hold < 16};
+    if (!p.stack) { fprintf(out, "store64 r7 %d r0\n", slot); return p; }
+    if (g_tf_hold == g_fe_body_hold) g_tf_line_n = 0;
+    g_tf_hold++;
+    fprintf(out, "tpush r0 %d\n", slot);
+    return p;
+}
+static void tf_pop(FILE *out, struct TfPush p, int r) {
+    if (!p.stack) { fprintf(out, "load64 r%d r7 %d\n", r, p.slot); return; }
+    int stack = g_tf_events == p.events;
+    if (!stack) {
+        /* still held: the push text is in the buffer at p.pos */
+        char was[32], now[40];
+        int wl = snprintf(was, sizeof was, "tpush r0 %d\n", p.slot);
+        int nl = snprintf(now, sizeof now, "store64 r7 %d r0\n", p.slot);
+        if (!g_tf_oom && tf_buf_room((size_t)(nl - wl)) && !memcmp(g_tf_buf + p.pos, was, (size_t)wl)) {
+            memmove(g_tf_buf + p.pos + nl, g_tf_buf + p.pos + wl, g_tf_len - p.pos - (size_t)wl);
+            memcpy(g_tf_buf + p.pos, now, (size_t)nl);
+            g_tf_len += (size_t)(nl - wl);
+        } else g_tf_oom = 1;
+    }
+    g_tf_hold--;
+    if (stack) fprintf(out, "tpop r%d %d\n", r, p.slot);
+    else fprintf(out, "load64 r%d r7 %d\n", r, p.slot);
+}
 
 enum {
     FT_CHAR = 1, FT_SCHAR, FT_SHORT, FT_INT, FT_LONG, FT_LLONG,
@@ -325,6 +416,12 @@ struct FeFunction {
     int strong, weak_bodies; /* a strong definition seen; weak definitions emitted (the first is the fallback) */
     int prototype; /* Visible file-scope signature; old-style definitions have only an ABI cb. */
     int referenced, ref_unit, implicit_arity;
+    /* a function value was taken (its address escapes to pointer calls or host code) */
+    int addr_taken;
+    /* fn_scope + 1 of a body whose entry was emitted without a stack check (fe_frame_finish), else 0: a
+       function value then names its checked entry __ck<scope>, emitted after the last unit */
+    int leaf_entry;
+    const char *leaf_pos;
 };
 
 struct FeGlobal {
@@ -1579,6 +1676,17 @@ static const char *fe_fn_label(Fe *f, int fi, char label[32]) {
     return label;
 }
 
+/* The label a function value names.  A pointer call or host code may enter it from any depth: a function
+   whose value is taken before its body keeps its stack check (fe_leaf_body), and one emitted without it
+   is entered through its checked entry __ck<n> (emitted after the last unit), so all its values agree. */
+static const char *fe_fn_value_label(Fe *f, int fi, char label[32]) {
+    struct FeFunction *fn = &f->symbols.functions[fi];
+    fn->addr_taken = 1;
+    if (!fn->leaf_entry) return fe_fn_label(f, fi, label);
+    snprintf(label, 32, "__ck%d", fn->leaf_entry - 1);
+    return label;
+}
+
 /* The label a definition's body starts at: a weak body gets its own, and the function's name is bound
    after the last unit to the strong body or, without one, to the first weak body. */
 static const char *fe_def_label(Fe *f, int fi, char label[32]) {
@@ -1609,7 +1717,7 @@ static void fe_centry(Fe *f) {
         return;
     }
     const FeCallback *sig = &f->callbacks.cb[f->symbols.functions[fi].cb];
-    const char *target = fe_fn_label(f, fi, label);
+    const char *target = fe_fn_value_label(f, fi, label);
     if (sig->nargs > 4 || sig->variadic || sig->pdbl || sig->pflt || sig->ret_dbl ||
         strlen(target) > 57) {
         f->err = 1;
@@ -3842,6 +3950,15 @@ static int fe_builtin_address(Fe *f, const char *reg, const char *name, int n) {
     else if (n == 7 && !strncmp(name, "getchar", 7)) shape = "n0.d0.f0.r0.v0";
     else if (n == 6 && !strncmp(name, "strlen", 6)) shape = "n1.d0.f0.r0.v0";
     else return 0;
+    char vlabel[32];
+    if (!label) {
+        char fname[FE_NAME_CAP];
+        memcpy(fname, name, (size_t)n);
+        fname[n] = 0;
+        int fi = fe_find_fn(f, fname);
+        if (fi >= 0 && f->symbols.functions[fi].leaf_entry) label = fe_fn_value_label(f, fi, vlabel);
+        else if (fi >= 0) f->symbols.functions[fi].addr_taken = 1;
+    }
     if (f->win_x64) fprintf(f->out, ".lea %s __cxmse.%s.%.*s\n", reg, shape, label ? (int)strlen(label) : n, label ? label : name);
     else fprintf(f->out, ".lea %s %.*s\n", reg, label ? (int)strlen(label) : n, label ? label : name);
     return 1;
@@ -3853,7 +3970,7 @@ static int fe_sv_shape(Fe *f, char *out, size_t cap, const FeCallback *sig, int 
  * host libraries, else its label */
 static void fe_fn_address(Fe *f, const char *reg, int fi) {
     char label[32], shape[96];
-    const char *target = fe_fn_label(f, fi, label);
+    const char *target = fe_fn_value_label(f, fi, label);
     const struct FeFunction *fn = &f->symbols.functions[fi];
     const FeCallback *sig = &f->callbacks.cb[fn->cb];
     if (f->sysv_host) {
@@ -7243,11 +7360,14 @@ static void fe_binary(Fe *f, int min_prec) {
             if (!fe_type_fp(lt) && !fe_type_is_pointer(lt) && fe_try_rhs_local(f, prec + 1)) {
                 fe_compute(f, op, lt);
             } else {
-                int slot = fe_spill_arg(f);
+                int slot = f->next_off;
+                if (slot > FE_FRAME_SZ - 8) { f->err = 1; return; }
+                fe_slots(f, slot + 8);
+                struct TfPush push = tf_push(f->out, slot);
                 fe_binary(f, prec + 1);
                 fe_rvalue(f);
                 if (f->err) return;
-                fprintf(f->out, "load64 r1 r7 %d\n", slot);
+                tf_pop(f->out, push, 1);
                 int wide = fe_type_fp(lt) == FE_FWIDE || f->last_dbl == FE_FWIDE;
                 if (!wide) f->next_off = slot;
                 fe_compute(f, op, lt);
@@ -7526,6 +7646,256 @@ static void fe_arena_alloc(Fe *f, int type, int addr_off) {
     fe_push_vm(f, off);
 }
 
+/* A body that may run without a stack check of its own (2:cc): it calls nothing -- no function, helper
+   or runtime call, so nothing below it can grow the stack --, has no arena (alloca, VLA), is not a weak
+   body, no function value of it was taken before (a later one names the checked entry __ck<n>), and its
+   frame with alignment and the two link words fits FE_LEAF_RESERVE, which every check keeps below the
+   frame it admits.  The held body text runs from g_fe_body_pos to END. */
+static int fe_leaf_body(Fe *f, int fi, size_t end) {
+    if (f->cur_weak || f->arena.used || f->symbols.functions[fi].addr_taken ||
+        f->peak + 16 + FE_MAX_ALIGN - 1 > FE_LEAF_RESERVE || g_tf_oom)
+        return 0;
+    for (size_t i = g_fe_body_pos; i < end; ) {
+        const char *l = g_tf_buf + i;
+        const char *nl = memchr(l, '\n', end - i);
+        size_t n = nl ? (size_t)(nl - l) : end - i;
+        if (n >= 5 && !memcmp(l, "call ", 5) &&
+            !(n == 18 && (!memcmp(l + 5, "__tape_set_sp", 13) || !memcmp(l + 5, "__tape_get_sp", 13))))
+            return 0;
+        i += n + 1;
+    }
+    return 1;
+}
+
+/* "L<n>" at P (N bytes, up to a ':' or the end): n, else -1. */
+static long fe_line_label(const char *p, size_t n) {
+    if (n < 2 || p[0] != 'L' || p[1] < '0' || p[1] > '9') return -1;
+    long v = 0;
+    for (size_t i = 1; i < n; i++) {
+        if (p[i] < '0' || p[i] > '9' || v > 100000000L) return -1;
+        v = v * 10 + (p[i] - '0');
+    }
+    return v;
+}
+
+static int fe_line_is(const char *p, size_t n, const char *s) {
+    size_t k = strlen(s);
+    return n >= k && !memcmp(p, s, k);
+}
+
+/* The label a "jump L<n>" or "jumpz rK L<n>" line names, else -1; *jz0 is set for "jumpz r0". */
+static long fe_line_target(const char *p, size_t n, int *jz0) {
+    *jz0 = 0;
+    if (fe_line_is(p, n, "jump ")) return fe_line_label(p + 5, n - 5);
+    if (n > 9 && fe_line_is(p, n, "jumpz r") && p[8] == ' ') {
+        *jz0 = p[7] == '0';
+        return fe_line_label(p + 9, n - 9);
+    }
+    return -1;
+}
+
+/* An operation that writes r0 without reading it (r0 is dead before it). */
+static int fe_line_sets_r0(const char *p, size_t n) {
+    static const char *ops[] = {"imm r0 ", ".lea r0 ", "mov r0 r", "load64 r0 r", ".ld r0 r", "add64 r0 r",
+                                "sub64 r0 r", "mul64 r0 r", "xor64 r0 r", "and64 r0 r", "or64 r0 r", "eq r0 r",
+                                "ne r0 r", "slt64 r0 r", "sle64 r0 r", "ult64 r0 r", "ule64 r0 r"};
+    for (unsigned i = 0; i < sizeof ops / sizeof ops[0]; i++) {
+        size_t k = strlen(ops[i]);
+        if (!fe_line_is(p, n, ops[i])) continue;
+        if (!strcmp(ops[i], "imm r0 ") || !strcmp(ops[i], ".lea r0 ")) return 1;
+        /* every register operand after the destination is another register */
+        for (size_t j = k - 1; j + 1 < n; j++)
+            if (p[j] == 'r' && (j == 0 || p[j - 1] == ' ') && p[j + 1] == '0' && (j + 2 == n || p[j + 2] == ' '))
+                return 0;
+        return 1;
+    }
+    return 0;
+}
+
+/* Short-circuit merges in a condition (2:cc): "&&" and "||" leave 0 or 1 in r0 at their merge, which a
+ * condition tests again: "jump LE / LT: imm r0 K / LE: jumpz r0 LF".  Only "jumpz r0 LT" reaches LT, so r0
+ * is already 0 there (or already 0 standing for an "||" that holds).  Those jumps go straight on: to LF when K
+ * is 0 (r0 stays 0), past the merge's test when K is 1, if r0 is dead there (a new label when there is none).
+ * LT's block and the jump over it go, and the other path falls into the test.  The merges of a body lie in
+ * it, so the held body text [FROM, end) is rewritten in place when the body is complete. */
+struct FeMerge {
+    long t, e, lf, to;      /* LT, LE, LF and where the jumps to LT go */
+    size_t del, del_end;    /* "jump LE / LT: / imm r0 K" lines */
+    size_t test_end;        /* end of the "jumpz r0 LF" line */
+    int imm1, ok, fresh;
+};
+struct FeMergeRef { long label; int merge, is_t; int refs, refs0; };
+
+static int fe_merge_ref_cmp(const void *a, const void *b) {
+    long x = ((const struct FeMergeRef *)a)->label, y = ((const struct FeMergeRef *)b)->label;
+    return x < y ? -1 : x > y;
+}
+
+static struct FeMergeRef *fe_merge_ref(struct FeMergeRef *r, int n, long label) {
+    int lo = 0, hi = n;
+    while (lo < hi) {
+        int mid = (lo + hi) / 2;
+        if (r[mid].label < label) lo = mid + 1; else hi = mid;
+    }
+    return lo < n && r[lo].label == label ? &r[lo] : 0;
+}
+
+/* the line [p, e) of the buffer that ends at the newline at E-1 begins at the returned offset */
+static size_t fe_line_start(size_t from, size_t nl_at) {
+    size_t s = nl_at;
+    while (s > from && g_tf_buf[s - 1] != '\n') s--;
+    return s;
+}
+
+/* the label a "L<n>:" line [s, e) defines (e at its newline), else -1 */
+static long fe_line_def(size_t s, size_t e) {
+    return e > s + 1 && g_tf_buf[e - 1] == ':' ? fe_line_label(g_tf_buf + s, e - s - 1) : -1;
+}
+
+static void fe_thread_merges(Fe *f, size_t from) {
+    size_t end = g_tf_len;
+    struct FeMerge *m = 0;
+    int n = 0, cap = 0;
+    /* 1. candidates: "jump LE / LT: / imm r0 K / LE: / jumpz r0 LF" around each "\nimm r0 K\nL" */
+    for (size_t i = from; i + 11 < end; i++) {
+        if (g_tf_buf[i] != '\n' || g_tf_buf[i + 1] != 'i' || memcmp(g_tf_buf + i + 1, "imm r0 ", 7) ||
+            (g_tf_buf[i + 8] != '0' && g_tf_buf[i + 8] != '1') || g_tf_buf[i + 9] != '\n' || g_tf_buf[i + 10] != 'L')
+            continue;
+        size_t imm_s = i + 1, t_s = fe_line_start(from, i), j_s = t_s > from ? fe_line_start(from, t_s - 1) : t_s;
+        if (t_s == from || j_s == t_s) continue;
+        long t = fe_line_def(t_s, i);
+        int jz0;
+        long e = fe_line_target(g_tf_buf + j_s, t_s - 1 - j_s, &jz0);
+        if (t < 0 || e < 0 || !fe_line_is(g_tf_buf + j_s, t_s - 1 - j_s, "jump ")) continue;
+        size_t e_s = i + 10, e_e = e_s;
+        while (e_e < end && g_tf_buf[e_e] != '\n') e_e++;
+        if (e_e >= end || fe_line_def(e_s, e_e) != e) continue;
+        size_t z_s = e_e + 1, z_e = z_s;
+        while (z_e < end && g_tf_buf[z_e] != '\n') z_e++;
+        if (z_e >= end) continue;
+        long lf = fe_line_target(g_tf_buf + z_s, z_e - z_s, &jz0);
+        if (lf < 0 || !jz0) continue;
+        if (n == cap) {
+            cap = cap ? cap * 2 : 16;
+            struct FeMerge *g = realloc(m, (size_t)cap * sizeof *g);
+            if (!g) { free(m); g_tf_oom = 1; return; }
+            m = g;
+        }
+        m[n].t = t; m[n].e = e; m[n].lf = lf; m[n].to = -1;
+        m[n].del = j_s; m[n].del_end = imm_s + 9; m[n].test_end = z_e + 1;
+        m[n].imm1 = g_tf_buf[i + 8] == '1'; m[n].ok = 0; m[n].fresh = 0;
+        n++;
+    }
+    if (!n) return;
+    /* 2. references of every LT and LE in the body: all jumps to LT must be "jumpz r0", LE has only ours */
+    struct FeMergeRef *r = malloc((size_t)n * 2 * sizeof *r);
+    if (!r) { free(m); g_tf_oom = 1; return; }
+    for (int k = 0; k < n; k++) {
+        r[2 * k].label = m[k].t; r[2 * k].merge = k; r[2 * k].is_t = 1; r[2 * k].refs = r[2 * k].refs0 = 0;
+        r[2 * k + 1].label = m[k].e; r[2 * k + 1].merge = k; r[2 * k + 1].is_t = 0;
+        r[2 * k + 1].refs = r[2 * k + 1].refs0 = 0;
+    }
+    qsort(r, (size_t)n * 2, sizeof *r, fe_merge_ref_cmp);
+    for (size_t s = from; s < end; ) {
+        const char *nlp = memchr(g_tf_buf + s, '\n', end - s);
+        size_t e = nlp ? (size_t)(nlp - g_tf_buf) : end;
+        if (g_tf_buf[s] == 'j') {
+            int jz0;
+            long t = fe_line_target(g_tf_buf + s, e - s, &jz0);
+            struct FeMergeRef *x = t >= 0 ? fe_merge_ref(r, n * 2, t) : 0;
+            /* a label may head several entries (shared LE / LT): count on the first */
+            if (x) { x->refs++; x->refs0 += jz0; }
+        }
+        s = e + 1;
+    }
+    for (int k = 0; k < n; k++) {
+        struct FeMergeRef *t = fe_merge_ref(r, n * 2, m[k].t), *e = fe_merge_ref(r, n * 2, m[k].e);
+        if (!t || !e || t->refs < 1 || t->refs != t->refs0 || e->refs != 1) continue;
+        if (m[k].imm1) {
+            /* past the test: an existing label there, or a new one; r0 must be dead */
+            size_t q = m[k].test_end, q_e = q;
+            long x = -1;
+            for (;;) {
+                q_e = q;
+                while (q_e < end && g_tf_buf[q_e] != '\n') q_e++;
+                if (q_e >= end || q_e == q || g_tf_buf[q_e - 1] != ':') break;
+                if (q == m[k].test_end) x = fe_line_def(q, q_e);
+                q = q_e + 1;
+            }
+            if (q_e >= end || !fe_line_sets_r0(g_tf_buf + q, q_e - q)) continue;
+            if (x >= 0) m[k].to = x;
+            else { m[k].to = f->lbl_id++; m[k].fresh = 1; }
+        } else m[k].to = m[k].lf;
+        m[k].ok = 1;
+    }
+    /* redirect table: LT -> target, sorted by LT */
+    int nred = 0;
+    for (int k = 0; k < n; k++) if (m[k].ok) { r[nred].label = m[k].t; r[nred].merge = k; nred++; }
+    qsort(r, (size_t)nred, sizeof *r, fe_merge_ref_cmp);
+    if (!nred) { free(r); free(m); return; }
+    /* 3. rewrite: drop the merges' blocks, retarget the jumps, add the new labels (into a scratch buffer
+       kept across bodies, so a large body is not mapped afresh each time) */
+    static char *out;
+    static size_t out_cap;
+    size_t cap_out = (end - from) * 2 + (size_t)n * 24 + 1;
+    if (cap_out > out_cap) {
+        char *grown = realloc(out, cap_out);
+        if (!grown) { free(r); free(m); g_tf_oom = 1; return; }
+        out = grown;
+        out_cap = cap_out;
+    }
+    size_t on = 0;
+    int k = 0;
+    for (size_t s = from; s < end; ) {
+        const char *nlp = memchr(g_tf_buf + s, '\n', end - s);
+        size_t e = nlp ? (size_t)(nlp - g_tf_buf) + 1 : end;
+        while (k < n && !m[k].ok) k++;
+        if (k < n && s >= m[k].del && s < m[k].del_end) { s = e; continue; }
+        long t = -1;
+        int jz0 = 0;
+        if (g_tf_buf[s] == 'j') t = fe_line_target(g_tf_buf + s, e - s - (nlp ? 1 : 0), &jz0);
+        struct FeMergeRef *x = t >= 0 ? fe_merge_ref(r, nred, t) : 0;
+        if (x) {
+            int hops = 0;
+            while (x && hops++ < 64) { t = m[x->merge].to; x = fe_merge_ref(r, nred, t); }
+            size_t head = e - s;
+            while (head > 0 && g_tf_buf[s + head - 1] != ' ') head--;
+            memcpy(out + on, g_tf_buf + s, head);
+            on += head;
+            on += (size_t)sprintf(out + on, "L%ld\n", t);
+        } else {
+            memcpy(out + on, g_tf_buf + s, e - s);
+            on += e - s;
+        }
+        if (k < n && e == m[k].test_end) {
+            if (m[k].fresh) on += (size_t)sprintf(out + on, "L%ld:\n", m[k].to);
+            k++;
+        }
+        s = e;
+    }
+    /* the buffer holds the body (no flush while held) */
+    g_tf_len = from;
+    if (tf_buf_room(on)) {
+        memcpy(g_tf_buf + g_tf_len, out, on);
+        g_tf_len += on;
+    } else g_tf_oom = 1;
+    free(r); free(m);
+}
+
+/* Swap the held text [a, b) with [b, c) in the output buffer. */
+static int fe_tf_rotate(size_t a, size_t b, size_t c) {
+    if (a > b || b > c || c > g_tf_len) return 0;
+    if (a == b || b == c) return 1;
+    /* [b, c) is the short entry: only it goes through a copy */
+    char *tmp = malloc(c - b);
+    if (!tmp) return 0;
+    memcpy(tmp, g_tf_buf + b, c - b);
+    memmove(g_tf_buf + a + (c - b), g_tf_buf + a, b - a);
+    memcpy(g_tf_buf + a, tmp, c - b);
+    free(tmp);
+    return 1;
+}
+
 static void fe_frame_finish(Fe *f, int fi) {
     FeArena *a = &f->arena;
     FILE *out = f->out;
@@ -7538,6 +7908,9 @@ static void fe_frame_finish(Fe *f, int fi) {
         fprintf(out, "load64 r6 r7 %d\nload64 r7 r7 %d\ncall __tape_set_sp\n", 16 - mf, 8 - mf);
     else if (f->hw_stack) fputs("load64 r6 r7 -16\nload64 r7 r7 -8\ncall __tape_set_sp\n", out);
     fputs("ret\n", out);
+    if (g_fe_body_hold) fe_thread_merges(f, g_fe_body_pos);
+    size_t entry_pos = g_tf_len;
+    int leaf = g_fe_body_hold && fe_leaf_body(f, fi, entry_pos);
     if (f->hw_stack) {
         /* Emit entry after the body, when all spill and arena sizes are
          * known. Keep r0/r1, the incoming argument base (r3), and the
@@ -7548,7 +7921,12 @@ static void fe_frame_finish(Fe *f, int fi) {
         fprintf(out, "call __tape_get_sp\nmov r3 r7\nimm r2 %d\nsub64 r7 r6 r2\n"
                      "imm r2 %d\nand64 r7 r7 r2\n",
                 f->peak, -FE_MAX_ALIGN);
-        if (f->runtime && !f->win_pe) {
+        if (leaf) {
+            /* a leaf: its caller's check kept FE_LEAF_RESERVE bytes for it (fe_leaf_body) */
+            struct FeFunction *fn = &f->symbols.functions[fi];
+            fn->leaf_entry = f->fn_scope + 1;
+            fn->leaf_pos = f->cur_fn_pos;
+        } else if (f->runtime && !f->win_pe) {
             /* The limit applies to Tape's own stacks (the main thread and threads Tape starts): a frame
                below the guard traps unless the entry sp (r6) is more than 64 KiB below the guard, checked
                in __c_sk<n> off the hot path.  Such an entry sp is another stack (sigaltstack, a coroutine
@@ -7574,7 +7952,7 @@ static void fe_frame_finish(Fe *f, int fi) {
         else
             fprintf(out, "%simm r6 %d\nsub64 r6 r7 r6\ncall __tape_set_sp\n"
                          "store64 r7 -16 r2\nstore64 r7 -8 r3\n",
-                    entry_sp, a->used ? 32 : 16);
+                    (leaf ? "mov r2 r6\n" : entry_sp), a->used ? 32 : 16);
     } else fprintf(out, "__ca_%d:\n", f->fn_scope);
     if (a->used) {
         fprintf(out, ".lea r2 __c_arena_cur\nload64 r5 r2 0\nstore64 r7 %d r5\n", a->entry_off);
@@ -7585,8 +7963,13 @@ static void fe_frame_finish(Fe *f, int fi) {
         }
         fprintf(out, "store64 r7 %d r5\n", a->start_off);
     }
-    fprintf(out, "jump __cb_%d\n", f->fn_scope);
-    if (f->hw_stack && f->runtime && !f->win_pe) {
+    if (g_fe_body_hold) {
+        /* move the entry in front of the held body, which it falls through into */
+        g_fe_body_hold = 0;
+        if (!fe_tf_rotate(g_fe_body_pos, entry_pos, g_tf_len)) f->err = 1;
+        g_tf_hold--;
+    } else fprintf(out, "jump __cb_%d\n", f->fn_scope);
+    if (f->hw_stack && f->runtime && !f->win_pe && !leaf) {
         /* r2 (the entry sp the resumed prologue expects) is written first, so the hot compare and branch
            stay fused on x86_64.  The test is the shared __c_sko: r5 = 0 on an own stack (trap), else 1.
            Four Tape instructions per function instead of ten (Linux arm64 image ratio, 2:cc). */
@@ -9330,7 +9713,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
     /* The caller owns the source through emission. */
     FILE *out = fopen(tape_out_path, "w");
     if (!out) return -1;
-    g_tf_fp = out; g_tf_len = 0;
+    g_tf_fp = out; g_tf_len = 0; g_tf_hold = 0; g_tf_oom = 0; g_fe_body_hold = 0;
     g_fe_in_addr_of = 0;
     g_fe_nind = 0;
 
@@ -9650,7 +10033,13 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
         f.cur_fn_pos = fname_pos;
         f.fn_scope = f.lbl_id++;
         char label[32];
-        if (f.runtime && !f.win_pe) fprintf(out, "__cb_%d:\n", f.fn_scope);
+        if (f.runtime && !f.win_pe) {
+            /* the body stays in the buffer until fe_frame_finish puts the entry in front of it */
+            g_tf_hold++;
+            g_fe_body_hold = 1;
+            g_fe_body_pos = g_tf_len;
+            fprintf(out, "__cb_%d:\n", f.fn_scope);
+        }
         else if (f.hw_stack) fprintf(out, "%s:\njump __ca_%d\n__cb_%d:\n", fe_def_label(&f, fi, label), f.fn_scope, f.fn_scope);
         else fprintf(out, "%s:\n", fe_def_label(&f, fi, label));
         int is_main = !f.symbols.functions[fi].unit && strcmp(fname, "main") == 0;
@@ -9745,8 +10134,8 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
               "call .d.pthread_get_stackaddr_np\njumpz r0 __c_stack_fail\nstore64 r7 24 r0\n"
               "load64 r0 r7 16\ncall .d.pthread_get_stacksize_np\nload64 r1 r7 24\n"
               "imm r2 16384\nult64 r3 r2 r0\njumpz r3 __c_stack_fail\n"
-              "ule64 r3 r0 r1\njumpz r3 __c_stack_fail\nsub64 r1 r1 r0\nadd64 r1 r1 r2\n"
-              ".lea r3 __stk_guard\nstore64 r3 0 r1\n", out);
+              "ule64 r3 r0 r1\njumpz r3 __c_stack_fail\nsub64 r1 r1 r0\nadd64 r1 r1 r2\n", out);
+        fprintf(out, "imm r2 %d\nadd64 r1 r1 r2\n.lea r3 __stk_guard\nstore64 r3 0 r1\n", FE_LEAF_RESERVE);
         if (f.has_stdio)
             fputs("call .d.__error\n.lea r1 __cx_errno\nstore64 r1 0 r0\nimm r1 0\n.st r0 0 r1 4\n", out);
     } else if (runtime && !is_win) {
@@ -9761,7 +10150,8 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
                      "sub64 r1 r1 r3\njumpz r1 __c_top\nimm r3 16\nadd64 r0 r0 r3\njump __c_aux\n"
                      "__c_top:\nload64 r1 r0 8\n.lea r3 __stk_guard\nload64 r2 r3 0\n"
                      "imm r0 16384\nadd64 r1 r1 r0\nult64 r0 r2 r1\njumpz r0 __c_unlimited\n"
-                     "sub64 r0 r1 r2\njump __c_store_guard\n__c_unlimited:\nimm r0 0\n__c_store_guard:\nstore64 r3 0 r0\n", (261LL << 32) | 302);
+                     "sub64 r0 r1 r2\nimm r2 %d\nadd64 r0 r0 r2\njump __c_store_guard\n"
+                     "__c_unlimited:\nimm r0 0\n__c_store_guard:\nstore64 r3 0 r0\n", (261LL << 32) | 302, FE_LEAF_RESERVE);
         if (f.thread_start) fputs("call __tape_thread_guard_set\n", out);
     }
     fe_emit_global_init(&f);
@@ -9793,6 +10183,21 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
                        ".str __c_stack_msg 30:63783a205461706520737461636b206c696d69742065786365656465640a\n", out);
     if (f.arena.needed)
         fprintf(out, ".bss __c_arena_cur 8\n.bss __c_arena_mem %d\n", FE_ARENA_CAP + FE_MAX_ALIGN - 1);
+    /* The checked entry __ck<n> of a leaf whose function value was taken after its body, the one address
+       every value of it names (static initializers included: they run above).  The entry sp (r6) must lie
+       above the guard, which keeps FE_LEAF_RESERVE below it for the leaf's frame.  r2, r5 and r6 are free
+       at an entry (the prologue sets them). */
+    for (int i = 0; !f.err && i < f.symbols.nfuncs; i++) {
+        struct FeFunction *fn = &f.symbols.functions[i];
+        if (!fn->leaf_entry || !fn->addr_taken) continue;
+        char label[32];
+        const char *target = fe_fn_label(&f, i, label);
+        int n = fn->leaf_entry - 1;
+        fprintf(out, "__ck%d:\ncall __tape_get_sp\n%sult64 r2 r2 r6\njumpz r2 __cks%d\njump %s\n"
+                     "__cks%d:\nmov r2 r6\ncall __c_sko\njumpz r5 __c_trap%d\njump %s\n",
+                n, f.thread_start ? "call __tape_thread_guard_get\n" : ".lea r2 __stk_guard\nload64 r2 r2 0\n",
+                n, target, n, fe_trap(&f, FE_TRAP_STACK, fn->leaf_pos), target);
+    }
     /* Tape-inserted checks: "cx: <reason> at <file>:<line>" on stderr, then exit status 125. */
     static const char *const trap_reason[] = {"bounds check failed", "stack limit exceeded", "arena limit exceeded"};
     /* Share the reason and path across adjacent sites of each kind. A failed
@@ -9914,7 +10319,11 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
     free(f.arena.gotos);
     free(f.arena.labels);
     fprintf(out, ".end\n");
+    if (g_tf_hold || g_tf_oom) f.err = 1; /* an unmatched push, or a push rewrite that did not fit */
+    g_tf_hold = 0;
     tf_buf_flush(); g_tf_fp = 0;
+    if (g_tf_buf != g_tf_static) free(g_tf_buf);
+    g_tf_buf = g_tf_static; g_tf_cap = sizeof g_tf_static; g_tf_oom = 0;
     fclose(out);
     if (f.err && f.p && *f.p) fprintf(stderr, "cx: Tape parser stopped near %.48s\n", f.p);
     free(f.file_runtime);
