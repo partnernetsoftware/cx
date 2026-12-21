@@ -9,7 +9,7 @@ Default-backend review owner: `2:ompccwjcgm`.
 ## 1. Motivation
 
 Today, Darwin `libSystem` bindings are duplicated across three separate hand-maintained allowlists:
-1. Tape front-end: `fe_darwin_calls[]` in `src/cx_tape_front.cx` (110 entries + 7 internal `.d.` calls).
+1. Tape front-end: `fe_darwin_calls[]` in `src/cx_tape_front.cx` (109 entries + 7 internal `.d.` calls).
 2. Default x86_64 backend: `src/cx_codegen_x86_64.cx` (syscall/libSystem dispatch + Mach-O import table).
 3. Default arm64 backend: `src/cx_codegen_arm64.cx` (syscall/libSystem dispatch + Mach-O import table).
 

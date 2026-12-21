@@ -410,9 +410,17 @@ Races are made deterministic with an injection hook, following the existing
 ## 8. Tests and gates in cx
 
 - U2b: the Windows cases live in `tests/win-rmtree-under.c`, which `tools/ci-behav-win.cx` builds
-  with the fresh native compiler and runs on `windows-latest` and `windows-11-arm`
-  (`WIN_RMTREE_UNDER PASS cases=N short83=tested|untested`). `tests/check-rmtree-guard.cx` checks
-  statically that both Windows builds carry the handle walk instead of the refusal.
+  with the fresh native compiler, once per backend (default and `--via-tape`), and runs on
+  `windows-latest` and `windows-11-arm` (`WIN_RMTREE_UNDER PASS cases=N short83=tested|untested`).
+  It includes a root that is the current directory, or an ancestor of it: 3, nothing deleted.
+  `tests/rmtree-under-nocwd.c` runs on every target and both backends: a cwd that cannot be determined is
+  refused with 3, `errno` is the one of the failure, and nothing is deleted. On Windows that includes a cwd
+  whose final path is a UNC path. A drive root is an ordinary cwd. A cwd whose final path cannot be read or
+  has no drive letter (a directory mapped into a Hyper-V container) is compared by object instead of by text: it
+  is accepted only when it is on another volume than the root (`GetFileInformationByHandle`) and no directory
+  its path passes through is the root. `%TMP%` and `%TEMP%` have no such fallback.
+  `tests/check-rmtree-guard.cx` checks statically that the Windows builds of both backends carry the
+  handle walk instead of the refusal.
 - U2c (cc's follow-ups after U2b):
   - **Test hook.** `cx_rmtree_under_test_hook` is for tests only. `tests/check-rmtree-guard.cx`
     walks cx and `$CX_PKGS` and refuses any assignment to it outside a `tests` directory, with a

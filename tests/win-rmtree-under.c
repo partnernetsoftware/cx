@@ -278,6 +278,22 @@ int main(void) {
         check("name-255-chars", exists(lp(l, b)) ? cx_rmtree_under(g_root, a) : -1, 0, !exists(a));
     }
 
+    /* a root that is the current directory or an ancestor of it is refused; from elsewhere it is allowed */
+    {
+        char w0[4096];
+        cat(a, g_root, "wd"); mkdir(a, 0700);
+        cat(b, a, "in"); mkdir(b, 0700);
+        cat(c, a, "x"); mkdir(c, 0700);
+        int in = getcwd(w0, sizeof w0) != 0 && chdir(a) == 0;
+        check("root-is-cwd", in ? cx_rmtree_under(a, c) : -1, 3, exists(c));
+        in = in && chdir(b) == 0;
+        check("root-above-cwd", in ? cx_rmtree_under(a, c) : -1, 3, exists(c));
+        check("target-above-cwd", in ? cx_rmtree_under(g_root, a) : -1, 3, exists(b) && exists(c));
+        check("cwd-restored", in ? chdir(w0) : -1, 0, 1);
+        check("root-not-cwd", cx_rmtree_under(a, c), 0, !exists(c) && exists(b));
+        rmdir(b); rmdir(a);
+    }
+
     /* the old interface still refuses everything on Windows */
     cat(a, g_root, "old"); mkdir(a, 0700);
     check("cx_rmtree-refuses", cx_rmtree(a), 3, exists(a));

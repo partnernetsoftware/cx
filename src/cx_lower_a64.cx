@@ -67,7 +67,7 @@ static int a64_elf_entry(struct TapeImage *e) {
     a64_w(e, 0xd2800808u); /* mov x8, #64 (SYS_write) */
     a64_w(e, 0xd4000001u); /* svc #0 */
     a64_w(e, 0x92401e60u); /* and x0, x19, #0xff */
-    a64_w(e, 0xd2800ba8u); /* mov x8, #93 (SYS_exit) */
+    a64_w(e, 0xd2800bc8u); /* mov x8, #94 (exit_group: exit or a trap on a thread Tape started ends the process) */
     a64_w(e, 0xd4000001u); /* svc #0 */
     return start_bl_idx;
 }
@@ -356,6 +356,63 @@ static int a64_cxtb_entry(struct TapeImage *e) {
     return bl_idx;
 }
 
+/* Deferred immediates: "imm rN k" is not emitted until rN is read by something that cannot take k as an
+ * operand, or control flow joins (label, branch, call, return).  add, sub, and, orr, eor and compares
+ * take k as an immediate when it encodes, and a register overwritten first never gets its mov. */
+static void a64_mat_reg(struct TapeImage *e, uint32_t *pend, const int64_t *pval, int r) {
+    if (!(*pend >> r & 1)) return;
+    *pend &= ~(1u << r);
+    a64_mov_imm64(e, r, (uint64_t)pval[r]);
+}
+
+/* the lowest set bit of nonzero M (de Bruijn) */
+static int a64_low_bit(uint32_t m) {
+    static const unsigned char pos[32] = {0, 1, 28, 2, 29, 14, 24, 3, 30, 22, 20, 15, 25, 17, 4, 8,
+                                          31, 27, 13, 23, 21, 19, 16, 7, 26, 12, 18, 6, 11, 5, 10, 9};
+    return pos[((m & (0u - m)) * 0x077cb531u) >> 27];
+}
+
+/* the deferred immediates of the registers in MASK, lowest register first */
+static void a64_mat_mask(struct TapeImage *e, uint32_t *pend, const int64_t *pval, uint32_t mask) {
+    for (uint32_t m = *pend & mask; m; m &= m - 1) {
+        int r = a64_low_bit(m);
+        a64_mov_imm64(e, r, (uint64_t)pval[r]);
+    }
+    *pend &= ~mask;
+}
+
+static void a64_mat_all(struct TapeImage *e, uint32_t *pend, const int64_t *pval) {
+    a64_mat_mask(e, pend, pval, ~0u);
+}
+
+/* the folded form of ALU or compare OP (vr: d, n, m) when an operand is a deferred immediate; 0 if none */
+static uint32_t a64_fold_imm(int op, const int *vr, uint32_t pend, const int64_t *pval) {
+    int d = vr[0], n = vr[1], m = vr[2];
+    int mp = pend >> m & 1, np = pend >> n & 1;
+    if ((op == 2 || op == 5 || op == 6 || op == 7) && !mp && np) { int t = n; n = m; m = t; mp = 1; np = 0; }
+    if (!mp || np) return 0;
+    int64_t k = pval[m];
+    if (op == 2 || op == 3) {
+        if (op == 3) {
+            if (k == INT64_MIN) return 0;
+            k = -k;
+        }
+        if (k < -16773120 || k > 16773120) return 0;
+        return a64_encode_add_offset(d, n, (int)k);
+    }
+    if (op == 5 || op == 6 || op == 7) {
+        uint32_t fields = a64_encode_logical_fields((uint64_t)k);
+        if (!fields) return 0;
+        uint32_t base = op == 6 ? 0x92000000u : op == 7 ? 0xb2000000u : 0xd2000000u;
+        return base | fields | ((uint32_t)n << 5) | (uint32_t)d;
+    }
+    if (op >= 15 && op <= 20) {
+        if (k >= 0 && k <= 4095) return 0xf100001fu | ((uint32_t)k << 10) | ((uint32_t)n << 5);       /* cmp n, #k */
+        if (k < 0 && k >= -4095) return 0xb100001fu | ((uint32_t)(-k) << 10) | ((uint32_t)n << 5);   /* cmn n, #-k */
+    }
+    return 0;
+}
+
 static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwin, int cxtb) {
     int win_pe = (darwin == 2);
     darwin = (darwin == 1);
@@ -369,7 +426,17 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
     int read_rc, op;
     int count_imm = 0;
     unsigned count_labels = 0;
+    uint32_t pend = 0;
+    int64_t pval[32];
     while ((read_rc = tape_lower_next(&in, e, f, 1, &op)) > 0) {
+        if (read_rc == 2) {
+            /* a label was bound at e->len: every path into it needs the deferred immediates */
+            if (pend) {
+                a64_mat_all(e, &pend, pval);
+                e->labels.slots[e->labels.last_slot].offset = e->len;
+            }
+            continue;
+        }
         int *vr = in.regs;
         int64_t *im = in.imm;
         const char *sym = in.sym;
@@ -380,13 +447,43 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
         }
         int prev_count = count_imm;
         count_imm = 0;
+        if (op != 0 && pend) {
+            uint32_t uses = 0, defs = 0;
+            int simple = 1;
+            if (op == 1) { uses = 1u << vr[1]; defs = 1u << vr[0]; }
+            else if (op >= 2 && op <= 20) { uses = 1u << vr[1] | 1u << vr[2]; defs = 1u << vr[0]; }
+            else if (op == 21 || op == 23) { uses = 1u << vr[1]; defs = 1u << vr[0]; }
+            else if (op == 22 || op == 24) uses = 1u << vr[0] | 1u << vr[1];
+            else if (op == 25) defs = 1u << vr[0];
+            else if (op == 26) uses = 1u << vr[0];
+            else simple = 0;
+            if (!simple) a64_mat_all(e, &pend, pval);
+            else if (pend & (uses | defs)) {
+                uint32_t folded = (op >= 2 && op <= 7) || (op >= 15 && op <= 20) ? a64_fold_imm(op, vr, pend, pval) : 0;
+                if (folded) {
+                    a64_w(e, folded);
+                    if (op >= 15 && op <= 20) {
+                        static const uint32_t inv[6] = {10u, 12u, 2u, 8u, 1u, 0u};
+                        a64_w(e, 0x9a9f07e0u | (inv[op - 15] << 12) | (uint32_t)vr[0]);
+                    }
+                    pend &= ~defs;
+                    continue;
+                }
+                a64_mat_mask(e, &pend, pval, uses);
+                pend &= ~defs;
+            }
+        }
         switch (op) {
         case 0:
             if (vr[0] == 20 && im[0] > 0 && im[0] < 32) {
                 count_imm = (int)im[0];
                 count_labels = e->labels.count;
+                pend &= ~(1u << 20);
+                a64_mov_imm64(e, vr[0], (uint64_t)im[0]);
+                break;
             }
-            a64_mov_imm64(e, vr[0], (uint64_t)im[0]);
+            pend |= 1u << vr[0];
+            pval[vr[0]] = im[0];
             break;
         case 1: a64_w(e, 0xaa0003e0u | ((uint32_t)vr[1] << 16) | (uint32_t)vr[0]); break;
         case 2: a64_w(e, 0x8b000000u | ((uint32_t)vr[2] << 16) | ((uint32_t)vr[1] << 5) | (uint32_t)vr[0]); break;
@@ -651,6 +748,7 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
         }
         if (e->overflow) goto invalid_tape;
     }
+    a64_mat_all(e, &pend, pval);
     if (read_rc < 0) goto invalid_tape;
     if (memory && a64_memory_bodies(e, memory)) goto invalid_tape;
     /* section(".text") objects: their bytes go with the code, 16-aligned, bound as code labels (words) */
@@ -1242,18 +1340,117 @@ static int a64_write_pe64(struct TapeImage *e, const char *pe_path) {
         w2[win_wf_woff + 10] = 0xd65f03c0u; /* ret */
         e->len += 11;
     }
-    /* __cxw4.<name>: a later definition of <name> wins.  win/arm64 has no host import thunk; it is Known
-       issue K-W64A1 of plans/win64-unannotated-fnptr-abi-design.md, refused by name. */
+    /* __cxw4.<name> and __cxwi.<shape>.<name>: a later definition wins; otherwise bind to kernel32.dll IAT. */
+    enum { WIN_IMPORT_CAP = 64 };
+    const char *win_imports[WIN_IMPORT_CAP];
+    int win_woff[WIN_IMPORT_CAP], win_import_of[WIN_IMPORT_CAP], win_n = 0, win_thunks = 0;
     for (int i = 0; i < e->fixes.count; i++) {
         struct TapeLowerFix *fix = &e->fixes.entries[i];
-        if (strncmp(fix->name, "__cxw4.", 7) || tape_lower_label_find(&e->labels, fix->name) >= 0) continue;
-        int def = tape_lower_label_find(&e->labels, fix->name + 7);
-        if (def < 0) {
-            fprintf(stderr, "REFUSE a64-lower: win/arm64 host import %s is not supported (K-W64A1)\n", fix->name + 7);
+        int is_w4 = !strncmp(fix->name, "__cxw4.", 7);
+        int is_wi = !is_w4 && !strncmp(fix->name, "__cxwi.", 7);
+        if ((!is_w4 && !is_wi) || tape_lower_label_find(&e->labels, fix->name) >= 0) continue;
+        const char *name = fix->name + 7;
+        int nargs = 4, ret_kind = 0;
+        unsigned dbl_m = 0, flt_m = 0;
+        if (is_wi) {
+            const char *q = fix->name + 7;
+            if (*q++ != 'n') { fprintf(stderr, "REFUSE a64-lower: malformed Win32 shape %s\n", fix->name); return -1; }
+            nargs = 0;
+            while (*q >= '0' && *q <= '9') { nargs = nargs * 10 + (*q - '0'); q++; }
+            if (*q != '.' || q[1] != 'd') { fprintf(stderr, "REFUSE a64-lower: malformed Win32 shape %s\n", fix->name); return -1; }
+            q += 2; dbl_m = 0;
+            while ((*q >= '0' && *q <= '9') || (*q >= 'a' && *q <= 'f') || (*q >= 'A' && *q <= 'F')) {
+                unsigned d = (*q <= '9') ? (unsigned)(*q - '0') : (unsigned)((*q | 32) - 'a' + 10);
+                dbl_m = (dbl_m << 4) | d; q++;
+            }
+            if (*q != '.' || q[1] != 'f') { fprintf(stderr, "REFUSE a64-lower: malformed Win32 shape %s\n", fix->name); return -1; }
+            q += 2; flt_m = 0;
+            while ((*q >= '0' && *q <= '9') || (*q >= 'a' && *q <= 'f') || (*q >= 'A' && *q <= 'F')) {
+                unsigned d = (*q <= '9') ? (unsigned)(*q - '0') : (unsigned)((*q | 32) - 'a' + 10);
+                flt_m = (flt_m << 4) | d; q++;
+            }
+            if (*q != '.' || q[1] != 'r') { fprintf(stderr, "REFUSE a64-lower: malformed Win32 shape %s\n", fix->name); return -1; }
+            q += 2; ret_kind = 0;
+            while (*q >= '0' && *q <= '9') { ret_kind = ret_kind * 10 + (*q - '0'); q++; }
+            if (*q != '.' || q[1] != 'v') { fprintf(stderr, "REFUSE a64-lower: malformed Win32 shape %s\n", fix->name); return -1; }
+            q += 2;
+            while (*q >= '0' && *q <= '9') q++;
+            if (*q != '.' || !q[1] || nargs < 0 || nargs > 20) {
+                fprintf(stderr, "REFUSE a64-lower: malformed Win32 import %s\n", fix->name);
+                return -1;
+            }
+            name = q + 1;
+        }
+        int def = tape_lower_label_find(&e->labels, name);
+        if (def >= 0) {
+            if (tape_lower_label_add(&e->labels, fix->name, def) != 0) return -1;
+            continue;
+        }
+        int k = 0;
+        if (win_thunks == WIN_IMPORT_CAP) {
+            fprintf(stderr, "REFUSE a64-lower: more than %d Win32 import thunks\n", WIN_IMPORT_CAP);
             return -1;
         }
-        if (tape_lower_label_add(&e->labels, fix->name, def) != 0) return -1;
+        while (k < win_n && strcmp(win_imports[k], name)) k++;
+        if (k == win_n) {
+            win_imports[win_n++] = name;
+        }
+        int woff = e->len;
+        if ((e->len + 96) * 4 > e->cap) {
+            int ncap = e->cap ? e->cap * 2 : 4096;
+            while (ncap < (e->len + 96) * 4) ncap *= 2;
+            unsigned char *nc = realloc(e->code, (size_t)ncap);
+            if (!nc) return -1;
+            e->code = nc; e->cap = ncap;
+        }
+        uint32_t *w2 = (uint32_t *)e->code;
+        int n = 0;
+        w2[woff + n++] = 0xd10203ffu; /* sub sp, sp, #128 */
+        w2[woff + n++] = 0xa9077bfdu; /* stp x29, x30, [sp, #112] */
+        w2[woff + n++] = 0x9101c3fdu; /* add x29, sp, #112 */
+        int ireg = 0, freg = 0, stk_off = 0;
+        for (int a = 0; a < nargs; a++) {
+            int is_d = (dbl_m >> a) & 1u;
+            int is_f = (flt_m >> a) & 1u;
+            if (a == 0) w2[woff + n++] = 0xaa1303e9u; /* mov x9, x19 */
+            else if (a == 1) w2[woff + n++] = 0xaa1403e9u; /* mov x9, x20 */
+            else w2[woff + n++] = 0xf9400349u | ((uint32_t)a << 10); /* ldr x9, [x26, #a*8] */
+            if (is_d || is_f) {
+                if (freg < 8) {
+                    if (is_d) w2[woff + n++] = 0x9e670120u | (uint32_t)freg; /* fmov d<freg>, x9 */
+                    else w2[woff + n++] = 0x1e270120u | (uint32_t)freg;      /* fmov s<freg>, w9 */
+                    freg++;
+                } else {
+                    w2[woff + n++] = 0xf90003e9u | ((uint32_t)(stk_off / 8) << 10); /* str x9, [sp, #stk_off] */
+                    stk_off += 8;
+                }
+            } else {
+                if (ireg < 8) {
+                    w2[woff + n++] = 0xaa0903e0u | (uint32_t)ireg; /* mov x<ireg>, x9 */
+                    ireg++;
+                } else {
+                    w2[woff + n++] = 0xf90003e9u | ((uint32_t)(stk_off / 8) << 10); /* str x9, [sp, #stk_off] */
+                    stk_off += 8;
+                }
+            }
+        }
+        int iat_pos = woff + n;
+        w2[woff + n++] = 0xd503201fu; /* adrp x16, iat (patched below) */
+        w2[woff + n++] = 0xd503201fu; /* ldr x16, [x16, #off] */
+        w2[woff + n++] = 0xd63f0200u; /* blr x16 */
+        if (ret_kind == 1) w2[woff + n++] = 0x9e660013u; /* fmov x19, d0 */
+        else if (ret_kind == 2) w2[woff + n++] = 0x1e260013u; /* fmov w19, s0 */
+        else w2[woff + n++] = 0xaa0003f3u; /* mov x19, x0 */
+        w2[woff + n++] = 0xa9477bfdu; /* ldp x29, x30, [sp, #112] */
+        w2[woff + n++] = 0x910203ffu; /* add sp, sp, #128 */
+        w2[woff + n++] = 0xd65f03c0u; /* ret */
+        e->len += n;
+        if (tape_lower_label_add(&e->labels, fix->name, woff) != 0) return -1;
+        win_woff[win_thunks] = iat_pos;
+        win_import_of[win_thunks++] = k;
     }
+    e->win_imports = win_imports;
+    e->win_import_n = win_n;
     int crt_woff[32], crt_iat_offs[32], crt_n = 0;
     for (int i = 0; i < e->fixes.count; i++) {
         struct TapeLowerFix *fix = &e->fixes.entries[i];
@@ -1351,20 +1548,24 @@ static int a64_write_pe64(struct TapeImage *e, const char *pe_path) {
             if (tape_lower_label_add(&e->labels, "__tape_ms_abi_call", ms_woff) != 0) return -1;
         }
     }
-    enum { WIN_ENTRY_WORDS = 45 };
-    int win_entry_woff = e->len;
-    if ((e->len + WIN_ENTRY_WORDS) * 4 > e->cap) {
+    enum { WIN_ENTRY_WORDS = 45 + 4 };
+    /* Keep the leaf callback's RET outside the noreturn entry's unwind interval. */
+    int win_entry_woff = e->len + 1;
+    if (tape_lower_label_add(&e->labels, "__cx_invalid_parameter_leaf", e->len) != 0) return -1;
+    if ((win_entry_woff + WIN_ENTRY_WORDS) * 4 > e->cap) {
         int ncap = e->cap ? e->cap * 2 : 4096;
-        while (ncap < (e->len + WIN_ENTRY_WORDS) * 4) ncap *= 2;
+        while (ncap < (win_entry_woff + WIN_ENTRY_WORDS) * 4) ncap *= 2;
         unsigned char *nc = realloc(e->code, (size_t)ncap);
         if (!nc) return -1;
         e->code = nc; e->cap = ncap;
     }
-    e->len += WIN_ENTRY_WORDS;
+    e->len = win_entry_woff + WIN_ENTRY_WORDS;
     /* The PE unwind layout includes the entry branch target and scans
        instruction triples. Give both passes the same entry boundary. */
     uint32_t *words = (uint32_t *)e->code;
     memset(words + win_entry_woff, 0, WIN_ENTRY_WORDS * sizeof *words);
+    words[win_entry_woff - 1] = 0xd65f03c0u; /* ret (invalid-parameter callback) */
+    words[win_entry_woff] = 0xa9be7bfdu; /* stp x29, x30, [sp, #-32]!; reserve xdata in both passes */
     words[0] = a64_encode_branch(0x14000000u, win_entry_woff, 26);
     struct TapePeLayout layout;
     struct TapeImage pe_img = *e;
@@ -1385,6 +1586,14 @@ static int a64_write_pe64(struct TapeImage *e, const char *pe_path) {
         uint32_t ilo = (uint32_t)(pd & 3), ihi = (uint32_t)((pd >> 2) & 0x7ffff);
         words[crt_woff[i] + 0] = 0x90000010u | (ilo << 29) | (ihi << 5);
         words[crt_woff[i] + 1] = 0xf9400210u | (((iat_rva & 0xfffu) >> 3) << 10);
+    }
+    for (int i = 0; i < win_thunks; i++) {
+        uint32_t iat_rva = rdata_rva + tape_pe64_ext_iat_off(win_import_of[i]);
+        uint32_t pc_rva = 0x1000u + (uint32_t)win_woff[i] * 4u;
+        int32_t pd = (int32_t)((iat_rva >> 12) - (pc_rva >> 12));
+        uint32_t ilo = (uint32_t)(pd & 3), ihi = (uint32_t)((pd >> 2) & 0x7ffff);
+        words[win_woff[i] + 0] = 0x90000010u | (ilo << 29) | (ihi << 5);
+        words[win_woff[i] + 1] = 0xf9400210u | (((iat_rva & 0xfffu) >> 3) << 10);
     }
     for (int i = 0; i < e->fixes.count; i++) {
         struct TapeLowerFix *fix = &e->fixes.entries[i];
@@ -1433,11 +1642,12 @@ static int a64_write_pe64(struct TapeImage *e, const char *pe_path) {
         int ca_ioff = tape_pe64_crt_iat_off("_configure_narrow_argv");
         int pc_ioff = tape_pe64_crt_iat_off("__p___argc");
         int pv_ioff = tape_pe64_crt_iat_off("__p___argv");
-        if (sm_ioff < 0 || fm_ioff < 0 || ca_ioff < 0 || pc_ioff < 0 || pv_ioff < 0) return -1;
+        int ip_ioff = tape_pe64_crt_iat_off("_set_invalid_parameter_handler");
+        if (sm_ioff < 0 || fm_ioff < 0 || ca_ioff < 0 || pc_ioff < 0 || pv_ioff < 0 || ip_ioff < 0) return -1;
         uint32_t *ew = words + win_entry_woff;
         int k = 0;
         /* Reserve 64 KiB thread stack guarantee (consistent with win/x86_64 CPUID 0xD.0 ECX max XSAVE/AMX + CONTEXT headroom). */
-        ew[k++] = 0xa9be7bfdu; /* stp x29, x30, [sp, #-32]! */
+        k++; /* prologue already emitted before layout */
         ew[k++] = 0x910003fdu; /* mov x29, sp */
         ew[k++] = 0x9000001au; /* adrp x26, #0 (overwritten by __tape_entry) */
         win_stack_arg_a64(ew + k);
@@ -1449,6 +1659,16 @@ static int a64_write_pe64(struct TapeImage *e, const char *pe_path) {
             ew[k++] = 0x90000010u | (((uint32_t)pd & 3u) << 29) | ((((uint32_t)pd >> 2) & 0x7ffffu) << 5);
             ew[k++] = 0xf9400210u | (((g_rva & 0xfffu) >> 3) << 10);
             ew[k++] = 0xd63f0200u; /* blr x16 (SetThreadStackGuarantee) */
+        }
+        {
+            uint32_t ip_rva = rdata_rva + (uint32_t)ip_ioff;
+            ew[k] = win_invalid_handler_a64_addr((-1 - k) * 4);
+            k++;
+            uint32_t pc_rva = 0x1000u + (uint32_t)(win_entry_woff + k) * 4u;
+            int32_t pd = (int32_t)((ip_rva >> 12) - (pc_rva >> 12));
+            ew[k++] = 0x90000010u | (((uint32_t)pd & 3u) << 29) | ((((uint32_t)pd >> 2) & 0x7ffffu) << 5);
+            ew[k++] = 0xf9400210u | (((ip_rva & 0xfffu) >> 3) << 10);
+            ew[k++] = 0xd63f0200u; /* blr x16 (_set_invalid_parameter_handler) */
         }
         for (int fd = 0; fd < 3; fd++) {
             uint32_t sm_rva = rdata_rva + (uint32_t)sm_ioff;
