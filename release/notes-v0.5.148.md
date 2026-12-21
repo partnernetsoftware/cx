@@ -46,10 +46,12 @@ The unsigned six-target `cx.com` is 5,766,528 bytes, 71,488 bytes above the size
 
 ## Freeze evidence
 
-Two temporary ARM64 Tape limits apply to v0.5.148 and expire in v0.5.149:
+Two temporary ARM64 Tape limits were approved through v0.5.148, expiring in v0.5.149. Both ceilings returned to their original values before release:
 
-- `c78f0a29`: the compilation-time ratio (R4) ceiling rose from 1.535 to 1.620. ARM64 instruction selection and branch relaxation added about 0.9 seconds of compilation time while reducing the image by about 721 KB and self-compilation instructions by 11%. The freeze target remains 1.535.
+- `c78f0a29`: the compilation-time ratio (R4) ceiling rose from 1.535 to 1.620. ARM64 instruction selection and branch relaxation added about 0.9 seconds of compilation time while reducing the image by about 721 KB and self-compilation instructions by 11%. The freeze ceiling and target are both 1.535.
 - `cb323cd4`: the image-size ratio (R7) ceiling rose from 1.323 to 1.335 for additional executable code, including overflow checks, Windows POSIX support, formatted I/O and signal handling. The ceiling returned to 1.323 before freeze.
+
+On native Linux ARM64, the pre-freeze revision `9808ad2c` measured R4 at 1.523089213 (about 0.8% below the target) and R7 at 1.314295735. That run failed the freeze check because the configured R4 ceiling was still 1.620. These measurements do not certify the revised candidate.
 
 The backend inventory covered 157 modules on six targets. Of 942 combinations, 933 compiled with both backends and nine had registered differences. Neither `crypto.blake2s` nor `os.cg` required an exception.
 
