@@ -2,6 +2,7 @@
  * every operand type and every result type, over boundary values of each width. */
 #include <stdio.h>
 #include <limits.h>
+#include <stdint.h>
 
 typedef signed char t0;
 typedef unsigned char t1;
@@ -9,8 +10,10 @@ typedef short t2;
 typedef unsigned short t3;
 typedef int t4;
 typedef unsigned int t5;
-typedef long t6;
-typedef unsigned long t7;
+/* Use intptr_t/uintptr_t (64-bit on both LP64 cx and LLP64 Windows host cc)
+ * instead of long/unsigned long, which differ in width between LP64 and LLP64. */
+typedef intptr_t t6;
+typedef uintptr_t t7;
 typedef long long t8;
 typedef unsigned long long t9;
 
@@ -41,23 +44,24 @@ ROW(t0) ROW(t1) ROW(t2) ROW(t3) ROW(t4) ROW(t5) ROW(t6) ROW(t7) ROW(t8) ROW(t9)
     f_##A##_t5(); f_##A##_t6(); f_##A##_t7(); f_##A##_t8(); f_##A##_t9();
 
 struct S { short s; unsigned u; };
-static long g_long;
+static long long g_ll;
 
 int main(void) {
     CALL(t0) CALL(t1) CALL(t2) CALL(t3) CALL(t4) CALL(t5) CALL(t6) CALL(t7) CALL(t8) CALL(t9)
     /* Each operand and the result pointer are evaluated exactly once. */
-    int i = INT_MAX - 1, n = 0, out[4] = {0, 0, 0, 0};
+    long long i = (long long)INT_MAX - 1;
+    int n = 0, out[4] = {0, 0, 0, 0};
     int o1 = __builtin_add_overflow(i++, 1, &out[n++]);
     int o2 = __builtin_add_overflow(i++, 1, &out[n++]);
-    printf("once %d %d %d %d %d %d\n", o1, o2, out[0], out[1], i, n);
+    printf("once %d %d %d %d %lld %d\n", o1, o2, out[0], out[1], i, n);
     /* Members, globals and constant operands. */
     struct S s = {SHRT_MAX, 0u};
     int o3 = __builtin_mul_overflow(s.s, 3, &s.s);
     int o4 = __builtin_sub_overflow(s.u, 1, &s.u);
-    int o5 = __builtin_mul_overflow(LONG_MIN, -1L, &g_long);
-    int o6 = __builtin_add_overflow(-5, 5u, &g_long);
+    int o5 = __builtin_mul_overflow(LLONG_MIN, -1LL, &g_ll);
+    int o6 = __builtin_add_overflow(-5, 5u, &g_ll);
     printf("member %d %d %d %u\n", o3, o4, s.s, s.u);
-    printf("global %d %d %ld\n", o5, o6, g_long);
+    printf("global %d %d %lld\n", o5, o6, g_ll);
     if (__builtin_sub_overflow(0, 1, &s.u)) printf("cond %u\n", s.u);
     return 0;
 }
