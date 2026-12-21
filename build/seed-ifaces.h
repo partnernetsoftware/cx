@@ -222,9 +222,9 @@ const char *tape_opset_rows(void);
 #if !defined(CX_SEED_SKIP_cx_embed) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_codec src-sha256 746cd61c4ce6183f -- generated, do not edit */
-#ifndef CXIF_cx_tape_codec_746cd61c4ce6183f
-#define CXIF_cx_tape_codec_746cd61c4ce6183f
+/* CXIF v0 module cx_tape_codec src-sha256 71f65e1631b40092 -- generated, do not edit */
+#ifndef CXIF_cx_tape_codec_71f65e1631b40092
+#define CXIF_cx_tape_codec_71f65e1631b40092
 enum { TAPE_THREAD_START = 1, TAPE_THREAD_GET, TAPE_THREAD_SET };
 enum { TAPE_LEAF_RESERVE = 512 };
 enum { WIN_STACK_GUARANTEE_BYTES = 65536, WIN_STACK_ARG_X64_BYTES = 13, WIN_STACK_ARG_A64_WORDS = 3 };
@@ -248,6 +248,7 @@ struct CxtbHostOps { uint32_t (*uid_fn)(void); int64_t (*mmap_fn)(void *addr, si
 struct CxtbLoaded { unsigned char *base; size_t span; uint32_t entry_off; uint32_t export_count; int64_t load_ns; int64_t hash_ns; int used_direct_mmap; int was_hot_hit; const struct CxtbHostOps *ops; };
 enum { TAPE_STACK_DEPTH = 16 };
 struct TapeLowerInput { char scratch[1024]; int line_no, is_stdio, saw_entry; const char *item, *reason; int regs[4]; int64_t imm[2]; const char *sym; int stack_op, st_depth; int64_t st_slot[TAPE_STACK_DEPTH]; };
+struct TapeScanIn { char buf[65536]; size_t pos, end; int eof; };
 int tape_linux_thread_op(const char *name);
 int tape_opset_init(void);
 int tape_find_op(const char *name, const char **shape);
@@ -308,9 +309,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 420f599d902f15d0 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_420f599d902f15d0
-#define CXIF_cx_tape_front_420f599d902f15d0
+/* CXIF v0 module cx_tape_front src-sha256 e4ffd0aebe564d44 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_e4ffd0aebe564d44
+#define CXIF_cx_tape_front_e4ffd0aebe564d44
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi, weak; int text; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
