@@ -1,12 +1,15 @@
 char *strstr(const char *text, const char *needle) {
- if (!*needle) return (char *)text;
- while (*text) {
-  const char *a = text, *b = needle;
+ char first = *needle;
+ if (!first) return (char *)text;
+ for (;; text++) {
+  while (*text != first) {
+   if (!*text) return (char *)0;
+   text++;
+  }
+  const char *a = text + 1, *b = needle + 1;
   while (*b && *a == *b) { a++; b++; }
   if (!*b) return (char *)text;
-  text++;
  }
- return (char *)0;
 }
 int strncmp(const char *a, const char *b, unsigned long n) {
  while (n) {

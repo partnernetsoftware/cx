@@ -5341,6 +5341,373 @@ static void pp_prune_calendar(char *src) {
     memset(begin, ' ', sizeof pp_calendar - 1);
 }
 
+/* A function the program defines is the one its calls reach, whichever comes first (C99 6.2.2).
+ * Backends answer library names themselves, so in the merged plan a definition of such a name and
+ * every use of it become __cx_own_NAME, in capitals because runtime selection searches the plan for
+ * library names. Built-in text keeps the library name, and so does a unit that
+ * imports it from libSystem. Members, tags, directives and literals are not uses. */
+typedef struct {
+    const char *s;
+    size_t at, end;
+    int kind;                   /* 0 end, 1 identifier, 2 string, 3 other literal, 4 punctuation, 5 directive */
+    int bol;
+} CxOwnTok;
+
+enum { OWN_QUOTE = 34 };
+
+static int own_next(CxOwnTok *t) {
+    const char *s = t->s;
+    size_t i = t->end;
+    for (;;) {
+        while (s[i] == ' ' || (s[i] >= '\t' && s[i] <= '\r')) t->bol |= s[i++] == '\n';
+        if (s[i] == '/' && s[i + 1] == '*') {
+            for (i += 2; s[i] && !(s[i] == '*' && s[i + 1] == '/'); i++) {}
+            i += s[i] ? 2 : 0;
+        } else if (s[i] == '/' && s[i + 1] == '/') {
+            while (s[i] && s[i] != '\n') i++;
+        } else break;
+    }
+    t->at = i;
+    int bol = t->bol;
+    t->bol = 0;
+    if (!s[i]) { t->end = i; return t->kind = 0; }
+    if (s[i] == '#' && bol) {
+        while (s[i] && (s[i] != '\n' || s[i - 1] == '\\')) i++;
+        t->end = i;
+        return t->kind = 5;
+    }
+    if (s[i] == OWN_QUOTE || s[i] == '\'') {
+        char q = s[i++];
+        while (s[i] && s[i] != q) i += s[i] == '\\' && s[i + 1] ? 2 : 1;
+        t->end = i + (s[i] != 0);
+        return t->kind = q == OWN_QUOTE ? 2 : 3;
+    }
+    if (s[i] >= '0' && s[i] <= '9') {
+        while (pp_idch(s[i]) || s[i] == '.') i++;
+        t->end = i;
+        return t->kind = 3;
+    }
+    if (pp_idch(s[i])) {
+        while (pp_idch(s[i])) i++;
+        t->end = i;
+        return t->kind = 1;
+    }
+    t->end = i + 1;
+    return t->kind = 4;
+}
+
+static int own_is(const CxOwnTok *t, const char *word) {
+    size_t n = strlen(word);
+    return t->end - t->at == n && !strncmp(t->s + t->at, word, n);
+}
+
+static int own_attr(const CxOwnTok *t) {
+    return own_is(t, "__attribute__") || own_is(t, "__attribute") || own_is(t, "__declspec") ||
+           own_is(t, "_Alignas") || own_is(t, "__asm__") || own_is(t, "asm");
+}
+
+static void own_skip_parens(CxOwnTok *t) {
+    int depth = 0;
+    while (own_next(t)) {
+        depth += (t->s[t->at] == '(') - (t->s[t->at] == ')');
+        if (depth <= 0) return;
+    }
+}
+
+typedef struct { size_t begin, name, body; int len, unit, local; } CxOwnDef;
+
+/* The function a file-scope declarator [begin,body) names: name(...), (name)(...) or (*name(...))(...). */
+static int own_declarator(const char *s, CxOwnDef *d) {
+    CxOwnTok t = { s, d->begin, d->begin, 4, 0 };
+    d->local = 0;
+    while (own_next(&t) && t.at < d->body) {
+        if (t.kind == 4 && s[t.at] == '=') return 0;
+        if (t.kind != 1) continue;
+        if (own_attr(&t)) { own_skip_parens(&t); continue; }
+        d->local |= own_is(&t, "static");
+        CxOwnTok a = t, b;
+        own_next(&a);
+        int wrapped = s[a.at] == ')';
+        if (wrapped) own_next(&a);
+        if (s[a.at] != '(') continue;
+        b = a;
+        own_next(&b);
+        if (s[b.at] == '*') continue;           /* TYPE (*name... */
+        if (b.kind == 1 && !wrapped) {
+            CxOwnTok e = b;
+            own_next(&e);
+            if (s[e.at] == ')' && own_next(&e) && s[e.at] == '(') continue;     /* TYPE (name)(... */
+        }
+        d->name = t.at;
+        d->len = (int)(t.end - t.at);
+        return builtin_abi_reserved(s + t.at, d->len);
+    }
+    return 0;
+}
+
+static const char *own_user_path(size_t off) {
+    int lo = 0, hi = cx_nsegs;
+    while (lo < hi) {
+        int m = lo + (hi - lo) / 2;
+        if (cx_segs[m].off <= off) lo = m + 1;
+        else hi = m;
+    }
+    return lo ? cx_segs[lo - 1].path : 0;
+}
+
+/* Package sources under CX_PKGS supply library functions by design; the program does not. */
+static int own_from_package(const char *path) {
+    char root[4096];
+    const char *base = getenv("CX_PKGS");
+    int fixed = !base || !*base;
+    if (fixed) base = getenv("HOME");
+    if (fixed && (!base || !*base)) base = getenv("USERPROFILE");
+    if (!base || !*base) return 0;
+    int n = snprintf(root, sizeof root, "%s%s", base, fixed ? "/repos/cx-pkgs" : "");
+    if (n <= 0 || (size_t)n >= sizeof root) return 0;
+    while (n > 1 && (root[n - 1] == '/' || root[n - 1] == '\\')) n--;
+    for (int i = 0; i < n; i++)
+        if (path[i] != root[i] && !(path[i] == '/' && root[i] == '\\')) return 0;
+    return path[n] == '/' || path[n] == '\\';
+}
+
+static int own_imported(const char *s, int unit, size_t name, int len) {
+    static const char mark[] = "#pragma cx_darwin_import ";
+    if (pp_target_os != 1 || unit >= cx_unit_count) return 0;
+    const char *p = s + (unit ? cx_unit_end[unit - 1] : 0), *end = s + cx_unit_end[unit];
+    while ((p = strstr(p, mark)) && p < end) {
+        p += sizeof mark - 1;
+        if (!strncmp(p, s + name, (size_t)len) && p[len] == ' ') return 1;
+    }
+    return 0;
+}
+
+/* One change to the plan: DEL bytes at AT give way to DEF's new name, quoted old name or prototype. */
+enum { OWN_NAME, OWN_FUNC, OWN_PROTO };
+typedef struct { size_t at; int del, kind, def; } CxOwnEdit;
+typedef struct {
+    const char *s;
+    CxOwnDef *defs; int ndefs, defs_cap;
+    CxOwnEdit *edits; int nedits, edits_cap;
+    int failed;
+} CxOwn;
+
+static void own_edit(CxOwn *o, size_t at, int del, int kind, int def) {
+    if (o->nedits == o->edits_cap) {
+        int cap = o->edits_cap ? o->edits_cap * 2 : 64;
+        CxOwnEdit *grown = (CxOwnEdit *)realloc(o->edits, (size_t)cap * sizeof *grown);
+        if (!grown) { o->failed = 1; return; }
+        o->edits = grown;
+        o->edits_cap = cap;
+    }
+    int k = o->nedits++;
+    for (; k && o->edits[k - 1].at > at; k--) o->edits[k] = o->edits[k - 1];
+    CxOwnEdit *e = &o->edits[k];
+    e->at = at; e->del = del; e->kind = kind; e->def = def;
+}
+
+/* The offset of the brace closing the one before I, or of the end of the text. */
+static size_t own_body_end(const char *s, size_t i) {
+    for (int depth = 1; s[i]; i++) {
+        char c = s[i];
+        if (c > '/' && c < '{') continue;
+        if (c == '{') depth++;
+        else if (c == '}') { if (!--depth) return i; }
+        else if (c == OWN_QUOTE || c == '\'') {
+            for (i++; s[i] && s[i] != c; i++) if (s[i] == '\\' && s[i + 1]) i++;
+            if (!s[i]) return i;
+        } else if (c == '/' && s[i + 1] == '*') {
+            for (i += 2; s[i] && !(s[i] == '*' && s[i + 1] == '/'); i++) {}
+            if (!s[i]) return i;
+            i++;
+        } else if ((c == '/' && s[i + 1] == '/') || (c == '#' && s[i - 1] == '\n')) {
+            while (s[i + 1] && s[i + 1] != '\n') i++;
+        }
+    }
+    return i;
+}
+
+static void own_find_definitions(CxOwn *o) {
+    int unit = 0, started = 0;
+    CxOwnDef d;
+    memset(&d, 0, sizeof d);
+    CxOwnTok t = { o->s, 0, 0, 4, 1 };
+    while (own_next(&t)) {
+        while (unit < cx_unit_count && t.at >= cx_unit_end[unit]) { unit++; started = 0; }
+        if (t.kind == 5) continue;
+        if (!started) { d.begin = t.at; started = 1; }
+        if (t.kind != 4) continue;
+        char c = o->s[t.at];
+        if (c == '{') {
+            d.body = t.at;
+            d.unit = unit;
+            started = 0;
+            size_t limit = unit < cx_unit_count ? cx_unit_end[unit] : (size_t)-1;
+            t.end = own_body_end(o->s, t.end);
+            if (t.end > limit) t.end = limit;
+            else if (o->s[t.end]) t.end++;
+            if (!own_declarator(o->s, &d) || !own_user_path(d.name)) continue;
+            /* Importing and defining a name in one unit stays an error for the backend to report. */
+            if (own_imported(o->s, unit, d.name, d.len)) continue;
+            if (o->ndefs == o->defs_cap) {
+                int cap = o->defs_cap ? o->defs_cap * 2 : 16;
+                CxOwnDef *grown = (CxOwnDef *)realloc(o->defs, (size_t)cap * sizeof *grown);
+                if (!grown) { o->failed = 1; return; }
+                o->defs = grown;
+                o->defs_cap = cap;
+            }
+            o->defs[o->ndefs++] = d;
+        } else if (c == ';') started = 0;
+    }
+}
+
+/* The definition that name [AT,AT+LEN) means in UNIT, or -1; *FIRST is the name's first definition. */
+static int own_meaning(CxOwn *o, size_t at, int len, int unit, int *first) {
+    int found = -1;
+    *first = -1;
+    for (int i = 0; i < o->ndefs; i++) {
+        CxOwnDef *d = &o->defs[i];
+        if (d->len != len || strncmp(o->s + at, o->s + d->name, (size_t)len)) continue;
+        if (*first < 0) *first = i;
+        if (d->unit == unit) return i;
+        if (!d->local && found < 0) found = i;
+    }
+    return found >= 0 && own_imported(o->s, unit, at, len) ? -1 : found;
+}
+
+static void own_find_uses(CxOwn *o) {
+    int units = cx_unit_count + 1, unit = 0, depth = 0, paren = 0, started = 0, assigned = 0, tag = 0, inside = -1;
+    char *known = (char *)calloc((size_t)units, (size_t)o->ndefs);
+    char record[256];
+    if (!known) { o->failed = 1; return; }
+    const char *s = o->s;
+    size_t begin = 0;
+    CxOwnTok t = { s, 0, 0, 4, 1 }, p1 = t, p2 = t;
+    p1.at = p1.end = p2.at = p2.end = 0;
+    while (own_next(&t) && !o->failed) {
+        while (unit < cx_unit_count && t.at >= cx_unit_end[unit]) {
+            unit++; depth = paren = started = assigned = tag = 0; inside = -1;
+        }
+        if (t.kind == 5) continue;
+        if (!started) { begin = t.at; started = 1; paren = assigned = 0; }
+        if (tag && own_attr(&t)) { own_skip_parens(&t); continue; }
+        char c = t.kind == 4 ? s[t.at] : 0;
+        if (t.kind == 1) {
+            int len = (int)(t.end - t.at), first;
+            if (own_is(&t, "struct") || own_is(&t, "union") || own_is(&t, "enum")) tag = s[t.at] == 'e' ? 1 : 2;
+            else if (tag && p1.kind == 1 && (own_is(&p1, "struct") || own_is(&p1, "union") || own_is(&p1, "enum"))) {}
+            else {
+                tag = 0;
+                int member = (p1.kind == 4 && p1.end && s[p1.at] == '.' && !(p1.at && s[p1.at - 1] == '.')) ||
+                             (p1.kind == 4 && p1.end && s[p1.at] == '>' && p1.at && s[p1.at - 1] == '-') ||
+                             (depth && depth <= 256 && record[depth - 1]);
+                int def = member || !own_user_path(t.at) ? -1 : own_meaning(o, t.at, len, unit, &first);
+                if (def >= 0) {
+                    char *mark = &known[(size_t)unit * (size_t)o->ndefs + (size_t)first];
+                    if (!*mark && (depth || paren || assigned)) own_edit(o, begin, 0, OWN_PROTO, def);
+                    *mark = 1;
+                    own_edit(o, t.at, len, OWN_NAME, def);
+                } else if (inside >= 0 && own_is(&t, "__func__")) own_edit(o, t.at, len, OWN_FUNC, inside);
+            }
+        } else {
+            int is_record = tag == 2 && c == '{';
+            tag = 0;
+            if (t.kind == 2 && p1.end && s[p1.at] == '(' &&
+                (own_is(&p2, "asm") || own_is(&p2, "__asm__") || own_is(&p2, "__asm") || own_is(&p2, "alias") || own_is(&p2, "__alias__"))) {
+                int first, def = own_meaning(o, t.at + 1, (int)(t.end - t.at) - 2, unit, &first);
+                if (def >= 0 && own_user_path(t.at)) own_edit(o, t.at + 1, o->defs[def].len, OWN_NAME, def);
+            }
+            if (c == '(') paren++;
+            else if (c == ')' && paren) paren--;
+            else if (c == '=' && !depth) assigned = 1;
+            else if (c == '{') {
+                if (!depth)
+                    for (int i = 0; i < o->ndefs; i++) if (o->defs[i].body == t.at) inside = i;
+                if (depth < 256) record[depth] = (char)is_record;
+                depth++;
+            } else if (c == '}' && depth) {
+                depth--;
+                if (!depth) {
+                    /* A record body or an initializer does not end its declaration. */
+                    if (inside >= 0 || (!assigned && !record[0])) started = 0;
+                    inside = -1;
+                }
+            } else if (c == ';' && !depth) started = 0;
+        }
+        p2 = p1;
+        p1 = t;
+    }
+    free(known);
+}
+
+static void own_name(char **out, size_t *len, size_t *cap, const char *src, const CxOwnDef *d) {
+    sb_append(out, len, cap, "__cx_own_", 9);
+    for (int i = 0; i < d->len; i++) {
+        char c = src[d->name + (size_t)i];
+        if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+        sb_append(out, len, cap, &c, 1);
+    }
+}
+
+static char *own_reserved_functions(char *src) {
+    size_t length = strlen(src);
+    CxOwn o;
+    memset(&o, 0, sizeof o);
+    o.s = src;
+    own_find_definitions(&o);
+    if (o.ndefs && !o.failed) own_find_uses(&o);
+    char *out = 0;
+    size_t len = 0, cap = length + 4096, from = 0;
+    if (o.ndefs && !o.failed) {
+        out = (char *)malloc(cap);
+        if (!out) o.failed = 1;
+    }
+    if (!out) {
+        if (o.failed) { fprintf(stderr, "cx: out of memory\n"); pp_error = 1; }
+        free(o.defs); free(o.edits);
+        return src;
+    }
+    for (int i = 0; i < o.ndefs; i++) {
+        const char *path = own_user_path(o.defs[i].name);
+        if (!o.defs[i].local && !own_from_package(path))
+            fprintf(stderr, "cx: %s: warning: program defines reserved library function %.*s\n",
+                    cxm_original_path((char *)path), o.defs[i].len, src + o.defs[i].name);
+    }
+    out[0] = 0;
+    char quote = OWN_QUOTE;
+    int unit = 0, seg = 0;
+    for (int i = 0; i <= o.nedits; i++) {
+        size_t at = i < o.nedits ? o.edits[i].at : length;
+        /* An offset on the edit itself keeps the new text on its right. */
+        while (unit < cx_unit_count && cx_unit_end[unit] <= at) { cx_unit_end[unit] = cx_unit_end[unit] - from + len; unit++; }
+        while (seg < cx_nsegs && cx_segs[seg].off <= at) { cx_segs[seg].off = cx_segs[seg].off - from + len; seg++; }
+        sb_append(&out, &len, &cap, src + from, at - from);
+        from = at;
+        if (i == o.nedits) break;
+        CxOwnEdit *e = &o.edits[i];
+        CxOwnDef *d = &o.defs[e->def];
+        from += (size_t)e->del;
+        if (e->kind == OWN_NAME) own_name(&out, &len, &cap, src, d);
+        else if (e->kind == OWN_FUNC) {
+            sb_append(&out, &len, &cap, &quote, 1);
+            sb_append(&out, &len, &cap, src + d->name, (size_t)d->len);
+            sb_append(&out, &len, &cap, &quote, 1);
+        } else {
+            CxOwnTok t = { src, d->begin, d->begin, 4, 0 };
+            while (own_next(&t) && t.at < d->body) {
+                if (t.kind == 5) continue;
+                if (t.at == d->name) own_name(&out, &len, &cap, src, d);
+                else sb_append(&out, &len, &cap, src + t.at, t.end - t.at);
+                if (src[t.end] != '.') sb_append(&out, &len, &cap, " ", 1);
+            }
+            sb_append(&out, &len, &cap, "; ", 2);
+        }
+    }
+    free(o.defs); free(o.edits); free(src);
+    cx_unit_source = out;
+    return out;
+}
+
 /* Keep built-in math definitions only when expanded user code names one. */
 static void pp_prune_math_runtime(char *src, size_t len) {
     if (pp_math_begin == pp_math_end) return;
@@ -7232,6 +7599,7 @@ int main(int argc, char **argv) {
     }
 
     char *merged = merge_planned_units(g_planbuf, via_tape);
+    if (merged && !pp_error && !preproc_mode) merged = own_reserved_functions(merged);
     int tls_refused = merged && !pp_error && !preproc_mode && pp_refuse_language_tls(merged);
     int dyn_refused = merged && !pp_error && !preproc_mode && !tls_refused && pp_target_os == 0 && pp_arm64 &&
                       !via_tape && pp_refuse_dynamic_elf(merged, target);
@@ -7323,7 +7691,7 @@ int main(int argc, char **argv) {
                 /* Full cache key: version + lowerer/codec build_id + opset + target + flags + merged.
                  * CX_TAPE_CACHE_BUILD_ID is a test-only override hook for key-miss negative control. */
                 const char *bid = getenv("CX_TAPE_CACHE_BUILD_ID");
-                if (!bid || !bid[0]) bid = "cx_tape_codec:c06b4c9ce8b98168+cx_lower_x64:186d028abce2538b";
+                if (!bid || !bid[0]) bid = "cx_tape_codec:c06b4c9ce8b98168+cx_lower_x64:e920a6ff45815fe5";
                 size_t mlen_k = strlen(merged);
                 size_t khdr_cap = 256 + strlen(bid) + strlen(target);
                 char *kbuf = malloc(khdr_cap + mlen_k + 1);
