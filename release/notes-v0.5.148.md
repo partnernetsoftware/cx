@@ -30,6 +30,7 @@ Release files: `cx.com`, `SHA256SUMS.txt` and `cx.com.prov.tsv`.
 - The default backends implement type-generic overflow built-ins. Plain `char` conversions and single-byte character constants now follow the target's signedness.
 - On Linux and macOS, the default backend supports `signal` and `sigaction` with `<signal.h>`, including three-argument `SA_SIGINFO` handlers. Tape passes the signal number, signal information and context through a trampoline. On Windows, both backends reject native signal handlers with `CXM-signal-no-native`.
 - The run cache now bounds retained compiler images. On Windows, rebuilding a Tape executable at the same path uses native file replacement.
+- An installed cx can build with --via-tape without the original cx.com, and on Linux a program can be rebuilt while it is running.
 
 ## Known issues
 
