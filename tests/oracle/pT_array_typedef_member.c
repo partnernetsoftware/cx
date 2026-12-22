@@ -47,7 +47,7 @@ int main(void) {
     for (i = 0; i < (int)sizeof f; i++) ((unsigned char *)&f)[i] = (unsigned char)(i + 1);
     p++;
     *p = same(f);
-    for (i = 0; i < (int)sizeof frames; i++) sum = sum * 3 + ((unsigned char *)frames)[i];
-    printf("data %d %d %d %d\n", (int)((char *)p - (char *)frames), f.kind == p->kind, last(1, f, 10), sum);
+    for (i = 0; i < (int)sizeof frames; i++) sum = sum * 3 + ((unsigned char *)&frames)[i];
+    printf("data %d %d %d %d\n", p == &frames[1], f.kind == p->kind, last(1, f, 10), sum);
     return 0;
 }

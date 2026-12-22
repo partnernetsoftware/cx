@@ -27,7 +27,6 @@ static ColorP at(int i) { return colors + i; }
 static int digits(const Color *p, int n) { int s = 0; while (n--) s = s * 10 + *p++; return s; }
 static int array_digits(Color p[]) { return p[1] * 100 + p[2] * 10 + p[3]; }
 static void put(Color *p, Color c) { *p = c; }
-static int span(void *from, void *to) { return (int)((char *)to - (char *)from); }
 
 int main(void) {
     Color local[4] = { RED, GREEN, BLUE, LAST }, one = GREEN, *p = local;
@@ -40,13 +39,13 @@ int main(void) {
     printf("members %d %d %d %d\n", (int)offsetof(struct Item, color), (int)offsetof(struct Item, next),
            (int)offsetof(struct Item, list), (int)offsetof(struct Item, link));
     printf("read %d %d %d %d\n", p[1], p[3], digits(local, 4), array_digits(colors));
-    p++; p += 2; printf("step %d %d %d\n", *p, (int)(p - local), span(local, p));
+    p++; p += 2; printf("step %d %d %d\n", *p, (int)(p - local), p == &local[3]);
     memset(local, 0, sizeof local); local[1] = LAST; p = local; p[2] = BLUE; *(p + 3) = GREEN;
     printf("write %d%d%d%d\n", local[0], local[1], local[2], local[3]);
     memcpy(local, raw, sizeof raw); printf("int storage %d%d%d%d\n", local[0], local[1], local[2], local[3]);
     put(&one, LAST); put(blank + 1, BLUE); printf("out %d %d%d%d\n", one, blank[0], blank[1], blank[2]);
     printf("negative %d %d %d %d\n", levels[0], levels[1], levels[2], levels[0] < 0);
-    printf("grid %d %d %d\n", grid[1][0], grid[1][2], span(grid, grid[1]));
+    printf("grid %d %d %d\n", grid[1][0], grid[1][2], (int)sizeof grid[1]);
     item.link = item.list; item.link++; *item.link = GREEN;
     printf("item %d %d %d%d%d %d\n", item.color, item.next, item.list[0], item.list[1], item.list[2], item.link[1]);
     printf("cast %d %d %d %d\n", *((ColorP)v + 1), ((ColorP)v)[3], (int)((ColorP)&colors[3] - (ColorP)v), *((Color *)v + 2));

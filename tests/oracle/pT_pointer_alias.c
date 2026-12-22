@@ -57,7 +57,6 @@ static LateP late_at(int i) { calls++; return lates + i; }
 static TriP tri_at(int i) { calls++; return tris + i; }
 static PairP (*picker)(int) = pair_at;
 static int sum(Pair p) { return p.a * 100 + p.b; }
-static int span(void *from, void *to) { return (int)((char *)to - (char *)from); }
 
 int main(void) {
     Pair x = { 7, 9 }, y;
@@ -93,8 +92,13 @@ int main(void) {
     for (i = 0; i < 4; i++) printf("%.1f ", unis[i].d);
     v = lates; *((LateP)v + 1) = lates[3];
     for (i = 0; i < 4; i++) printf("%d %d ", lates[i].z[0], lates[i].z[4]);
-    printf("\nsteps %d %d %d %d %d\n", span(tris, (TriP)tris + 2), span(bigs, (BigP)bigs + 2),
-           span(unis, (UniP)unis + 2), span(lates, (LateP)lates + 2), span(slots, (PairPP)slots + 2));
+    {
+        void *vt = tris, *vb = bigs, *vu = unis, *vl = lates, *vs = slots;
+        printf("\nsteps %d %d %d %d %d\n", (TriP)vt + 2 == &tris[2], (BigP)vb + 2 == &bigs[2],
+               (UniP)vu + 2 == &unis[2], (LateP)vl + 2 == &lates[2], (PairPP)vs + 2 == &slots[2]);
+        printf("sizes %d %d %d %d %d\n", (int)sizeof *(TriP)vt, (int)sizeof *(BigP)vb, (int)sizeof *(UniP)vu,
+               (int)sizeof *(LateP)vl, sizeof *(PairPP)vs == sizeof(Pair *));
+    }
     calls = 0; v = &pairs[1];
     reset(); *pair_at(1) = x; show("result store");
     reset(); *(pair_at(1) + 1) = x; show("result plus");
