@@ -19,13 +19,14 @@
 #pragma cx use cx_pkgs_lock::pkgs_check
 #pragma cx use sys.time::sy_mono_ns
 #pragma cx use prepush_slots
+#pragma cx use prepush_calibration
 #pragma cx use sys.time::sy_wall_s
 
 #define MAX_PATH 4096
 #define MAX_ARGV 64
-#define EXPECTED_GATES 255
-#define MAIN_GATES 226
-#define CI_GATES 190
+#define EXPECTED_GATES 256
+#define MAIN_GATES 227
+#define CI_GATES 191
 /* syntax-matrix-0..3: modulo shards I/4 of one matrix, unioned by check_syntax_union(). */
 #define SYNTAX_PARTS 4
 #define TOTAL_SECONDS 86
@@ -44,7 +45,7 @@ typedef struct {
     int ordinal;
     int procs; /* facts/prepush-gate-procs.tsv */
     int pid;
-    long started, mono;
+    long started, mono, oom_start;
 } GateRow;
 
 static GateRow rows[EXPECTED_GATES];
@@ -83,9 +84,28 @@ typedef struct { int rc, sig, timed, limit; } Termination;
 static Termination ended;
 static int tracking;
 
+static long oom_kill_count(void) {
+    FILE *f = fopen("/proc/vmstat", "r");
+    if (!f) return -1;
+    char line[128];
+    long count = -1;
+    while (fgets(line, sizeof line, f)) {
+        if (sscanf(line, "oom_kill %ld", &count) == 1) break;
+    }
+    fclose(f);
+    return count;
+}
+
+/* Host-wide counter: evidence of concurrent memory pressure, not attribution. */
+static const char *oom_evidence(long start, long end) {
+    if (start < 0 || end < start) return "UNKNOWN";
+    return end > start ? "ENVIRONMENT" : "UNCHANGED";
+}
+
 static void begin_gate(GateRow *r) {
     r->started = sy_wall_s();
     r->mono = sy_mono_ns();
+    r->oom_start = oom_kill_count();
     memset(&ended,0,sizeof ended);
     ended.rc = -1;
     tracking = 1;
@@ -119,11 +139,13 @@ static int result(GateRow *r, const char *log, int ok, int worker_status) {
     }
     int setup = ended.rc<0 && ended.sig==0;
     if (setup) ended.rc=125;
+    long oom_end = oom_kill_count();
     FILE *f = fopen(tmp,"w");
     if (!f) return 0;
-    int n = fprintf(f,"gate=%s status=%s rc=%d signal=%d timeout=%d start_unix_s=%ld end_unix_s=%ld elapsed_s=%ld.%09ld limit_s=%d command_limit_s=%d source=%s\n",
+    int n = fprintf(f,"gate=%s status=%s rc=%d signal=%d timeout=%d start_unix_s=%ld end_unix_s=%ld elapsed_s=%ld.%09ld limit_s=%d command_limit_s=%d oom_kill_start=%ld oom_kill_end=%ld oom_evidence=%s source=%s\n",
                     r->id,ok ? "PASS" : "FAIL",ended.rc,ended.sig,ended.timed,r->started,end,
                     elapsed/1000000000L,elapsed%1000000000L,r->seconds,ended.limit,
+                    r->oom_start, oom_end, oom_evidence(r->oom_start, oom_end),
                     worker_status>=0 ? "worker" : setup ? "setup" : "command");
     return !fclose(f) && n>0 && !rename(tmp,path);
 }
@@ -368,6 +390,34 @@ static const char *audit_file(const char *key, int release_arm) {
     return path;
 }
 
+/* the release a version's no-test-shrink table is kept against: VERSION A.B.C (C > 0) gives refs/tags/vA.B.(C-1) */
+static int test_base_of(const char *version, char *out, size_t cap) {
+    unsigned long a, b, c;
+    char tail[4];
+    int fields = sscanf(version, "%lu.%lu.%lu%3s", &a, &b, &c, tail);
+    size_t digits = strspn(version, "0123456789.");
+    if (fields != 3 || !c || digits != strcspn(version, "\n") || strchr(version, '\n') != version + digits ||
+        version[digits + 1]) return 0;
+    int n = snprintf(out, cap, "refs/tags/v%lu.%lu.%lu", a, b, c - 1);
+    return n > 0 && (size_t)n < cap;
+}
+
+static int test_base_selftest(void) {
+    static const struct { const char *version, *want; } t[] = {
+        {"0.5.149\n", "refs/tags/v0.5.148"}, {"0.5.1\n", "refs/tags/v0.5.0"}, {"1.2.10\n", "refs/tags/v1.2.9"},
+        {"0.5.0\n", 0}, {"0.5\n", 0}, {"0.5.149", 0}, {"0.5.149\nx", 0}, {"0.5.149x\n", 0}, {"", 0},
+    };
+    int ok = 0, n = (int)(sizeof t / sizeof t[0]);
+    for (int i = 0; i < n; i++) {
+        char out[64];
+        int got = test_base_of(t[i].version, out, sizeof out);
+        if (t[i].want ? got && !strcmp(out, t[i].want) : !got) ok++;
+        else fprintf(stderr, "PREPUSH_TEST_BASE_SELFTEST case=%d\n", i + 1);
+    }
+    printf("PREPUSH_TEST_BASE_SELFTEST %s cases=%d/%d\n", ok == n ? "PASS" : "FAIL", ok, n);
+    return ok == n ? 0 : 1;
+}
+
 static const char *expand(const char *s) {
     if (s[0] != '@') return s;
     if (!strcmp(s, "@host")) return s;
@@ -389,7 +439,16 @@ static const char *expand(const char *s) {
     }
     if (!strcmp(s, "@test-base")) {
         const char *base = getenv("CX_AUDIT_TEST_BASE");
-        if (!base) return "refs/tags/v0.5.130";
+        if (!base) {
+            /* the previous release of this tree's VERSION */
+            static char derived[64];
+            char version[64] = "";
+            FILE *vf = fopen("VERSION", "r");
+            size_t got = vf ? fread(version, 1, sizeof version - 1, vf) : 0;
+            if (vf) fclose(vf);
+            version[got] = 0;
+            return test_base_of(version, derived, sizeof derived) ? derived : 0;
+        }
         return *base && *base != '-' ? base : 0;
     }
     if (!strcmp(s, "@audit-repo")) {
@@ -1048,7 +1107,8 @@ static int run_gates(void) {
 /* An isolated gate still uses the same recipe, timeout and receipt checks. */
 static int run_single(const char *id, const char *candidate, int nightly) {
     for (int i = 1; i < EXPECTED_GATES; i++) {
-        if (strcmp(id, rows[i].id) || !(nightly ? rows[i].full_only : rows[i].audit_only)) continue;
+        /* Nightly runs full rows and the audit rows facts/nightly-audit.tsv marks run (tools/nightly-full.cx). */
+        if (strcmp(id, rows[i].id) || !(nightly ? rows[i].full_only || rows[i].audit_only : rows[i].audit_only)) continue;
         if (strlen(candidate) >= sizeof g3 || access(candidate, X_OK) != 0) return 2;
         if (candidate != g3) strcpy(g3, candidate);
         char log[MAX_PATH], report[MAX_PATH], before[65], after[65];
@@ -1204,8 +1264,12 @@ static int result_test(const char *exe, const char *ape) {
         fputs(line,stdout);
         if (ok!=(i==0) || !strstr(line,want[i]) || !strstr(line,ids[i]) ||
             !strstr(line," start_unix_s=") || !strstr(line," end_unix_s=") ||
-            !strstr(line," elapsed_s=") || !strstr(line,i==2 ? " limit_s=1 " : " limit_s=5 ")) return 1;
+            !strstr(line," elapsed_s=") || !strstr(line,i==2 ? " limit_s=1 " : " limit_s=5 ") ||
+            !strstr(line," oom_kill_start=") || !strstr(line," oom_kill_end=") ||
+            !strstr(line," oom_evidence=")) return 1;
     }
+    if (strcmp(oom_evidence(42,43),"ENVIRONMENT") || strcmp(oom_evidence(42,42),"UNCHANGED") ||
+        strcmp(oom_evidence(-1,42),"UNKNOWN") || strcmp(oom_evidence(42,41),"UNKNOWN")) return 1;
     if (worker_control()) return 1;
     if (mutation_receipt_control()) return 1;
     int rc=exec_control(exe,ape);
@@ -1339,30 +1403,59 @@ static int scale_timeout_seconds(int base_sec, int cal_milli) {
     return s;
 }
 
-static int effective_gate_seconds(int base_sec, int cal_milli, int is_ci, int n_shards, int is_check_union) {
-    if (!is_ci || n_shards <= 1 || is_check_union) return base_sec;
-    return scale_timeout_seconds(base_sec, cal_milli);
+static int scale_shard_gate(int ci, int n_shards, int check_union) {
+    return ci && n_shards > 1 && !check_union;
+}
+
+/* Hosted CI must retain the fact-table cross-gen timeout even in scaled shards. */
+static int prepush_gate_seconds(const char *id, int base, int cal, int local, int shard_scaled) {
+    if (!strcmp(id, "cross-gen")) return local ? scale_timeout_seconds(base, cal) : base;
+    return shard_scaled ? scale_timeout_seconds(base, cal) : base;
+}
+
+static int host_calibration_milli(long long us) {
+    long long ref = ps_calibration_ref_us();
+    if (us <= ref) return 1000;
+    if (us >= ref * CAL_MAX_MILLI / 1000) return CAL_MAX_MILLI;
+    return (int)(us * 1000 / ref);
+}
+
+static int cross_gen_calibration_selftest(void) {
+    if (host_calibration_milli(11250) != 1000 ||
+        host_calibration_milli(18750) != 1250 ||
+        host_calibration_milli(27250) != 1500 ||
+        prepush_gate_seconds("cross-gen", 35, 1250, 1, 0) != 44 ||
+        prepush_gate_seconds("cross-gen", 35, 1500, 1, 1) != 53 ||
+        prepush_gate_seconds("cross-gen", 35, 1500, 0, 1) != 35 ||
+        prepush_gate_seconds("cross-gen", 35, 1500, 0, 0) != 35 ||
+        prepush_gate_seconds("cx-lint", 30, 1250, 0, 1) != 38 ||
+        prepush_gate_seconds("cx-lint", 30, 1250, 1, 0) != 30) {
+        fprintf(stderr, "CROSS_GEN_CALIBRATION_SELFTEST FAIL\n");
+        return 1;
+    }
+    printf("CROSS_GEN_CALIBRATION_SELFTEST PASS cases=9/9\n");
+    return 0;
 }
 
 static int calibration_scale_selftest(void) {
     int m = 0, ok = 0;
-    if (effective_gate_seconds(30, 1000, 1, 6, 0) != 30 ||
-        effective_gate_seconds(30, 1250, 1, 6, 0) != 38) {
+    if (prepush_gate_seconds("cx-lint", 30, 1000, 0, scale_shard_gate(1, 6, 0)) != 30 ||
+        prepush_gate_seconds("cx-lint", 30, 1250, 0, scale_shard_gate(1, 6, 0)) != 38) {
         fprintf(stderr, "PREPUSH_CALIBRATION_SCALE_SELFTEST FAIL cx-lint\n");
         return 1;
     }
-    if (parse_calibration_milli(0, &m) == 0 && m == 1000 && effective_gate_seconds(15, m, 1, 6, 0) == 15) ok++;
-    if (parse_calibration_milli("", &m) == 0 && m == 1000 && effective_gate_seconds(15, m, 1, 6, 0) == 15) ok++;
-    if (parse_calibration_milli("1.0", &m) == 0 && m == 1000 && effective_gate_seconds(15, m, 1, 6, 0) == 15) ok++;
-    if (parse_calibration_milli("0.75", &m) == 0 && m == 1000 && effective_gate_seconds(15, m, 1, 6, 0) == 15) ok++;
-    if (parse_calibration_milli("1.25", &m) == 0 && m == 1250 && effective_gate_seconds(15, m, 1, 6, 0) == 19) ok++;
-    if (parse_calibration_milli("1.25", &m) == 0 && effective_gate_seconds(85, m, 1, 6, 0) == 90) ok++;
-    if (parse_calibration_milli("2.0", &m) == 0 && m == 1500 && effective_gate_seconds(15, m, 1, 6, 0) == 23) ok++;
-    if (parse_calibration_milli("2.0", &m) == 0 && effective_gate_seconds(65, m, 1, 6, 0) == 90) ok++;
-    /* Dispatch negative controls: non-sharded CI, full/audit/nightly/Tape, and check-union must NOT scale. */
-    if (effective_gate_seconds(15, 1250, 1, 1, 0) == 15) ok++;
-    if (effective_gate_seconds(75, 1500, 0, 1, 0) == 75) ok++;
-    if (effective_gate_seconds(15, 1250, 1, 6, 1) == 15) ok++;
+    if (parse_calibration_milli(0, &m) == 0 && m == 1000) ok++;
+    if (parse_calibration_milli("", &m) == 0 && m == 1000) ok++;
+    if (parse_calibration_milli("1.0", &m) == 0 && m == 1000) ok++;
+    if (parse_calibration_milli("0.75", &m) == 0 && m == 1000) ok++;
+    if (parse_calibration_milli("1.25", &m) == 0 && m == 1250 && scale_timeout_seconds(15, m) == 19) ok++;
+    if (parse_calibration_milli("1.25", &m) == 0 && scale_timeout_seconds(85, m) == 90) ok++;
+    if (parse_calibration_milli("2.0", &m) == 0 && m == 1500 && scale_timeout_seconds(15, m) == 23) ok++;
+    if (parse_calibration_milli("2.0", &m) == 0 && scale_timeout_seconds(65, m) == 90) ok++;
+    /* Non-sharded CI, full/audit/nightly/Tape, and check-union do not scale other gates. */
+    if (!scale_shard_gate(1, 1, 0)) ok++;
+    if (!scale_shard_gate(0, 1, 0)) ok++;
+    if (!scale_shard_gate(1, 6, 1)) ok++;
     /* Invalid calibration strings must be rejected. */
     if (parse_calibration_milli("-1.0", &m) != 0) ok++;
     if (parse_calibration_milli("0", &m) != 0) ok++;
@@ -1466,7 +1559,9 @@ static int receipt_self_test(void) {
 
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--self-test-receipt")) return receipt_self_test();
-    if (argc == 2 && !strcmp(argv[1], "--calibration-selftest")) return calibration_scale_selftest();
+    if (argc == 2 && !strcmp(argv[1], "--test-base-selftest")) return test_base_selftest();
+    if (argc == 2 && !strcmp(argv[1], "--calibration-selftest"))
+        return calibration_scale_selftest() || cross_gen_calibration_selftest();
     if (argc>=3 && !strcmp(argv[1],"--gate-exec")) {
         if (dup2(1,2)<0) return 125;
         execvp(argv[2],argv+2);
@@ -1540,6 +1635,19 @@ int main(int argc, char **argv) {
     for (int i = first; i < argc; i++) {
         if (argv[i][0] != '/' || strchr(argv[i], '\'')) {
             fprintf(stderr, "REFUSE prepush expected absolute path without single quotes: %s\n", argv[i]);
+            return 2;
+        }
+    }
+    const char *gha = getenv("GITHUB_ACTIONS");
+    int local = !gha || strcmp(gha, "true");
+    int batch = !tape && !audit && !nightly && !candidate_selftest && !check_union;
+    if (local && batch) {
+        char dir[96];
+        int n = snprintf(dir, sizeof dir, "/var/tmp/cx-prepush-slots-%u", (unsigned)geteuid());
+        if (n < 0 || n >= (int)sizeof dir) return 2;
+        /* The descriptor stays open until exit, but never leaks into gate executables. */
+        if (ps_host_acquire(dir, 1) < 0) {
+            fprintf(stderr, "REFUSE PREPUSH_HOST_SLOTS directory=%s\n", dir);
             return 2;
         }
     }
@@ -1635,19 +1743,25 @@ int main(int argc, char **argv) {
         return 2;
     }
     {
-        if (ci_mode && shards > 1 && !check_union && !audit && !nightly) {
+        int shard_scaled = scale_shard_gate(ci_mode, shards, check_union) && !audit && !nightly;
+        if (shard_scaled || (local && batch)) {
             const char *cal_env = getenv("CX_PREPUSH_CALIBRATION");
             int cal_milli = 1000;
             if (parse_calibration_milli(cal_env, &cal_milli) != 0) {
                 fprintf(stderr, "REFUSE prepush invalid CX_PREPUSH_CALIBRATION=%s\n", cal_env ? cal_env : "");
                 return 2;
             }
+            if (local && batch && (!cal_env || !*cal_env)) {
+                long long us = ps_calibrate_workload_us();
+                if (us < 0) { fprintf(stderr, "REFUSE prepush host calibration clock\n"); return 2; }
+                cal_milli = host_calibration_milli(us);
+            }
             if (cal_milli > 1000) {
                 int scaled_n = 0, base_sum = 0, eff_sum = 0;
                 for (int i = 0; i < EXPECTED_GATES; i++) {
                     if (!selected(i)) continue;
                     int base_s = rows[i].seconds;
-                    int eff_s = effective_gate_seconds(base_s, cal_milli, ci_mode, shards, check_union);
+                    int eff_s = prepush_gate_seconds(rows[i].id, base_s, cal_milli, local, shard_scaled);
                     base_sum += base_s;
                     eff_sum += eff_s;
                     if (eff_s != base_s) { rows[i].seconds = eff_s; scaled_n++; }

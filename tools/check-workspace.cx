@@ -22,6 +22,194 @@ static int path_exists(const char *p) {
     return lstat(p, &st) == 0;
 }
 
+
+/* Read-only ownership hints for a flagged checkout.  Git is never run on it: a stranger's repository may
+ * name programs in its own config.  Every file is reached from a directory descriptor one name at a time,
+ * each opened with O_NOFOLLOW (no symlink on the way or at the end), and read only when fstat of that
+ * same descriptor says it is a regular file whose bytes all arrive.  A linked worktree is read only when
+ * its gitdir is <the audited repository's .git>/worktrees/<name> and that directory's gitdir names this
+ * checkout back, with commondir ../..; the checkout and the repository are themselves opened from / one
+ * name at a time; nothing outside
+ * the checkout or that repository is read.  A commit is only hexadecimal, a branch only printable text
+ * under refs/; anything else is "?". */
+static int is_sha(const char *s) {
+    size_t n = strlen(s);
+    if (n != 40 && n != 64) return 0;
+    for (size_t i = 0; i < n; i++)
+        if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f'))) return 0;
+    return 1;
+}
+
+static int is_ref_name(const char *s) {
+    if (strncmp(s, "refs/", 5) || strstr(s, "..") || strstr(s, "//") || strlen(s) > 200) return 0;
+    for (; *s; s++)
+        if ((unsigned char)*s <= ' ' || *s == 127 || *s == '\\' || *s == '"') return 0;
+    return 1;
+}
+
+/* DIR joined with REL (REL absolute stays as is) */
+static int join_path(char *out, size_t cap, const char *dir, const char *rel) {
+    int n = rel[0] == '/' ? snprintf(out, cap, "%s", rel) : snprintf(out, cap, "%s/%s", dir, rel);
+    return n > 0 && (size_t)n < cap;
+}
+
+/* REL below directory descriptor DIRFD, one name at a time, never through a symlink; -1 when refused */
+static int open_below(int dirfd, const char *rel, int want_dir) {
+    char buf[4096];
+    if (dirfd < 0 || !*rel || rel[0] == '/' || strlen(rel) >= sizeof buf) return -1;
+    strcpy(buf, rel);
+    int fd = openat(dirfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    char *name = buf;
+    while (fd >= 0) {
+        char *slash = strchr(name, '/');
+        if (slash) *slash = 0;
+        if (!*name || !strcmp(name, ".") || !strcmp(name, "..")) { close(fd); return -1; }
+        int last = !slash;
+        int flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | (last && !want_dir ? O_NONBLOCK : O_DIRECTORY);
+        int next = openat(fd, name, flags);
+        close(fd);
+        fd = next;
+        if (last) break;
+        name = slash + 1;
+    }
+    return fd;
+}
+
+/* absolute PATH from / one name at a time, never through a symlink; -1 when refused */
+static int open_abs_dir(const char *path) {
+    if (path[0] != '/') return -1;
+    int root = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (root < 0 || !path[1]) return root;
+    int fd = open_below(root, path + 1, 1);
+    close(root);
+    return fd;
+}
+
+/* the whole of regular file REL below DIRFD, shorter than CAP, first line only */
+static int read_below(int dirfd, const char *rel, char *out, size_t cap) {
+    int fd = open_below(dirfd, rel, 0);
+    if (fd < 0) return 0;
+    struct stat st;
+    size_t got = 0;
+    int ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && (size_t)st.st_size < cap;
+    while (ok && got < (size_t)st.st_size) {
+        ssize_t n = read(fd, out + got, (size_t)st.st_size - got);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) ok = 0;
+        else got += (size_t)n;
+    }
+    char extra;
+    if (ok && read(fd, &extra, 1) != 0) ok = 0;  /* grew while read */
+    close(fd);
+    if (!ok) return 0;
+    out[got] = 0;
+    return 1;
+}
+
+static void first_line(char *s) {
+    s[strcspn(s, "\r\n")] = 0;
+}
+
+/* the commit of REF in GITFD, else in COMMONFD (when not -1), loose or packed */
+static int resolve_ref(int gitfd, int commonfd, const char *ref, char sha[65]) {
+    char text[4096];
+    static char packed[1 << 16];
+    int dirs[2] = {gitfd, commonfd};
+    for (int i = 0; i < 2; i++) {
+        if (dirs[i] < 0) continue;
+        if (read_below(dirs[i], ref, text, sizeof text)) {
+            first_line(text);
+            if (is_sha(text)) { strcpy(sha, text); return 1; }
+            return 0;
+        }
+    }
+    for (int i = 0; i < 2; i++) {
+        if (dirs[i] < 0 || !read_below(dirs[i], "packed-refs", packed, sizeof packed)) continue;
+        for (char *line = packed; line && *line;) {
+            char *nl = strchr(line, '\n');
+            if (nl) *nl = 0;
+            char *sp = strchr(line, ' ');
+            if (sp && line[0] != '#' && line[0] != '^') {
+                *sp = 0;
+                if (!strcmp(sp + 1, ref) && is_sha(line)) { strcpy(sha, line); return 1; }
+            }
+            line = nl ? nl + 1 : 0;
+        }
+    }
+    return 0;
+}
+
+/* GIT is the .git of a checkout: a directory, or a file "gitdir: PATH" of a worktree linked from
+ * TRUSTED (the audited repository's .git; NULL for a .git found under /tmp or ~/.cache) */
+static void git_owner(const char *git, const char *trusted, char head[13], char branch[201]) {
+    char base[4096], text[4096], sha[65] = "";
+    strcpy(head, "?");
+    strcpy(branch, "?");
+    snprintf(base, sizeof base, "%s", git);
+    char *slash = strrchr(base, '/');
+    if (!slash || strcmp(slash, "/.git")) return;
+    *slash = 0;
+    int bfd = open_abs_dir(base);
+    if (bfd < 0) return;
+    int gfd = open_below(bfd, ".git", 1), cfd = -1, tfd = -1;
+    if (gfd < 0 && trusted && read_below(bfd, ".git", text, sizeof text) && !strncmp(text, "gitdir: ", 8)) {
+        first_line(text);
+        size_t tl = strlen(trusted), gl = strlen(text + 8);
+        /* the gitdir holds the whole prefix and a name after it before any pointer is formed past it */
+        const char *name = gl > tl + 11 ? text + 8 + tl + 11 : 0;
+        if (name && !strncmp(text + 8, trusted, tl) && !strncmp(text + 8 + tl, "/worktrees/", 11) &&
+            !strchr(name, '/') && strcmp(name, ".") && strcmp(name, "..") &&
+            (tfd = open_abs_dir(trusted)) >= 0) {
+            char rel[512], back[4096];
+            if (snprintf(rel, sizeof rel, "worktrees/%s", name) < (int)sizeof rel) gfd = open_below(tfd, rel, 1);
+            /* the repository's own record of the worktree must name this checkout */
+            snprintf(back, sizeof back, "%s/.git", base);
+            if (gfd >= 0 && !(read_below(gfd, "gitdir", text, sizeof text) && (first_line(text), !strcmp(text, back)))) {
+                close(gfd);
+                gfd = -1;
+            }
+            if (gfd >= 0 && read_below(gfd, "commondir", text, sizeof text)) {
+                first_line(text);
+                if (!strcmp(text, "../..")) cfd = tfd;
+            }
+        }
+    }
+    close(bfd);
+    if (gfd >= 0 && read_below(gfd, "HEAD", text, sizeof text)) {
+        first_line(text);
+        if (!strncmp(text, "ref: ", 5)) {
+            const char *ref = text + 5;
+            if (is_ref_name(ref)) {
+                snprintf(branch, 201, "%s", strncmp(ref, "refs/heads/", 11) ? ref : ref + 11);
+                if (resolve_ref(gfd, cfd, ref, sha)) snprintf(head, 13, "%s", sha);
+            }
+        } else if (is_sha(text)) {
+            strcpy(branch, "detached");
+            snprintf(head, 13, "%s", text);
+        }
+    }
+    if (gfd >= 0) close(gfd);
+    if (tfd >= 0) close(tfd);
+}
+
+/* the checkout holding GIT: its HEAD, branch, last change and owner, on a line of its own after BAD_* */
+static void print_owner(const char *label, const char *git, const char *trusted) {
+    char head[13], branch[201], when[32] = "?", base[4096];
+    git_owner(git, trusted, head, branch);
+    snprintf(base, sizeof base, "%s", git);
+    char *slash = strrchr(base, '/');
+    if (slash && slash != base) *slash = 0;
+    struct stat st;
+    long uid = -1;
+    if (lstat(base, &st) == 0) {
+        time_t t = st.st_mtime;
+        struct tm tmv;
+        if (gmtime_r(&t, &tmv)) strftime(when, sizeof when, "%Y-%m-%dT%H:%M:%SZ", &tmv);
+        uid = (long)st.st_uid;
+    }
+    printf("BAD_%s_OWNER %s head=%s branch=%s mtime=%s uid=%ld\n", label, base, head, branch, when, uid);
+}
+
 static void scan_dir(const char *dir, int depth, int under_cx, const char *label, long *hits) {
     if (depth > 3) return;
     DIR *d = opendir(dir);
@@ -45,6 +233,7 @@ static void scan_dir(const char *dir, int depth, int under_cx, const char *label
         if (strcmp(name, ".git") == 0) {
             if (under_cx) {
                 printf("BAD_%s_GIT %s\n", label, sub);
+                print_owner(label, sub, 0);
                 (*hits)++;
             }
             free(sub);
@@ -140,6 +329,10 @@ static int check_worktrees(const char *repo_abs, long *wt_count, long *bad_wt) {
                     version = wt + primary_len + scope_len;
                 if (!version || !*version || strchr(version, '/') || strstr(version, "..")) {
                     printf("BAD_WORKTREE %s\n", wt);
+                    char git[4096], trusted[4096];
+                    if (join_path(git, sizeof git, wt, ".git") && snprintf(trusted, sizeof trusted, "%.*s/.git",
+                                                                           (int)primary_len, primary) < (int)sizeof trusted)
+                        print_owner("WORKTREE", git, trusted);
                     (*bad_wt)++;
                 }
             }
@@ -194,6 +387,144 @@ static int self_test(const char *fallback) {
     return 0;
 }
 
+/* git_owner on fixtures it builds and removes itself: a branch, a detached HEAD, a branch only in
+ * packed-refs, a linked worktree whose .git file points at a gitdir with a commondir, and HEADs that are
+ * missing, hold a control byte, name a ref outside the repository, hold no commit, or are a symlink. */
+struct OwnerFile { const char *path; const char *text; };
+static int owner_case(const char *root, const char *git, const struct OwnerFile *files, int n, const char *trusted,
+                      const char *want_head, const char *want_branch) {
+    char path[4096], head[13], branch[201], text[4096], trusted_path[4096];
+    for (int i = 0; i < n; i++) {
+        if (!join_path(path, sizeof path, root, files[i].path)) return 0;
+        char dir[4096];
+        snprintf(dir, sizeof dir, "%s", path);
+        for (char *s = dir + strlen(root) + 1; (s = strchr(s, '/')); s++) {
+            *s = 0;
+            mkdir(dir, 0700);
+            *s = '/';
+        }
+        /* '@' a symlink to the rest, '|' a FIFO; "~/" stands for the fixture root */
+        const char *tilde = strstr(files[i].text, "~/");
+        if (tilde) snprintf(text, sizeof text, "%.*s%s/%s", (int)(tilde - files[i].text), files[i].text, root, tilde + 2);
+        else snprintf(text, sizeof text, "%s", files[i].text);
+        if (text[0] == '@') {
+            if (symlink(text + 1, path) != 0) return 0;
+        } else if (text[0] == '|') {
+            if (mkfifo(path, 0600) != 0) return 0;
+        } else {
+            FILE *f = fopen(path, "wb");
+            if (!f || fputs(text, f) < 0 || fclose(f)) return 0;
+        }
+    }
+    if (!join_path(path, sizeof path, root, git)) return 0;
+    if (trusted && !join_path(trusted_path, sizeof trusted_path, root, trusted)) return 0;
+    git_owner(path, trusted ? trusted_path : 0, head, branch);
+    int ok = !strcmp(head, want_head) && !strcmp(branch, want_branch);
+    if (!ok) fprintf(stderr, "CHECK_WORKSPACE_OWNER case=%s head=%s branch=%s\n", git, head, branch);
+    return ok;
+}
+
+static void remove_tree(const char *dir) {
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != 0) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        char sub[4096];
+        if (!join_path(sub, sizeof sub, dir, de->d_name)) continue;
+        struct stat st;
+        if (lstat(sub, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) remove_tree(sub);
+        else unlink(sub);
+    }
+    closedir(d);
+    rmdir(dir);
+}
+
+static int owner_self_test(const char *fallback) {
+    const char *parent = getenv("TMPDIR");
+    if (!parent || !*parent) parent = fallback;
+    char root[4096];
+    char made[4096];
+    int n = snprintf(made, sizeof made, "%s/cx-workspace-owner.XXXXXX", parent);
+    if (n < 0 || n >= (int)sizeof made || !mkdtemp(made)) return 2;
+    /* the fixtures sit below a path without symlinks: some temporary directories are reached through one */
+    if (!realpath(made, root)) { rmdir(made); return 2; }
+    static const char sha[] = "0123456789abcdef0123456789abcdef01234567\n";
+    const struct OwnerFile branch[] = {{"a/.git/HEAD", "ref: refs/heads/feat/x\n"}, {"a/.git/refs/heads/feat/x", sha}};
+    const struct OwnerFile detached[] = {{"b/.git/HEAD", "89abcdef0123456789abcdef0123456789abcdef\n"}};
+    const struct OwnerFile packed[] = {{"c/.git/HEAD", "ref: refs/heads/main\n"},
+                                       {"c/.git/packed-refs", "# pack-refs with: peeled\nfedcba9876543210fedcba9876543210fedcba98 refs/heads/main\n"}};
+    const struct OwnerFile linked[] = {{"main/.git/refs/heads/wt", sha}, {"main/.git/worktrees/w/HEAD", "ref: refs/heads/wt\n"},
+                                       {"main/.git/worktrees/w/commondir", "../..\n"},
+                                       {"main/.git/worktrees/w/gitdir", "~/w/.git\n"},
+                                       {"w/.git", "gitdir: ~/main/.git/worktrees/w\n"}};
+    /* the checkout reached through a symlink on its own path */
+    const struct OwnerFile via_link[] = {{"real/x/.git/HEAD", "ref: refs/heads/main\n"}, {"real/x/.git/refs/heads/main", sha},
+                                         {"lnk", "@real"}};
+    /* a gitdir of the right shape whose registration names another checkout */
+    const struct OwnerFile other[] = {{"m6/.git/refs/heads/wt", sha}, {"m6/.git/worktrees/w/HEAD", "ref: refs/heads/wt\n"},
+                                      {"m6/.git/worktrees/w/commondir", "../..\n"},
+                                      {"m6/.git/worktrees/w/gitdir", "~/elsewhere/.git\n"},
+                                      {"w6/.git", "gitdir: ~/m6/.git/worktrees/w\n"}};
+    /* a .git file under /tmp: no audited repository vouches for its gitdir */
+    const struct OwnerFile untrusted[] = {{"m2/.git/refs/heads/wt", sha}, {"m2/.git/worktrees/w/HEAD", "ref: refs/heads/wt\n"},
+                                          {"m2/.git/worktrees/w/commondir", "../..\n"},
+                                          {"w2/.git", "gitdir: ~/m2/.git/worktrees/w\n"}};
+    /* a gitdir outside the audited repository, and a commondir leading out of it */
+    const struct OwnerFile outside[] = {{"o/HEAD", "ref: refs/heads/wt\n"}, {"o/refs/heads/wt", sha},
+                                        {"m3/.git/config", "[core]\n"}, {"w3/.git", "gitdir: ~/o\n"}};
+    const struct OwnerFile common_out[] = {{"o4/refs/heads/wt", sha}, {"m4/.git/worktrees/w/HEAD", "ref: refs/heads/wt\n"},
+                                           {"m4/.git/worktrees/w/commondir", "../../../../o4\n"},
+                                           {"m4/.git/worktrees/w/gitdir", "~/w4/.git\n"},
+                                           {"w4/.git", "gitdir: ~/m4/.git/worktrees/w\n"}};
+    /* refs is a symlink to a directory outside: the link on the way is not followed */
+    const struct OwnerFile ancestor[] = {{"o5/heads/feat", sha}, {"p/.git/HEAD", "ref: refs/heads/feat\n"},
+                                         {"p/.git/refs", "@../../o5"}};
+    const struct OwnerFile fifo[] = {{"q/.git/HEAD", "|"}};
+    const struct OwnerFile none[] = {{"e/.git/config", "[core]\n"}};
+    const struct OwnerFile control[] = {{"f/.git/HEAD", "ref: refs/heads/a\001b\n"}};
+    const struct OwnerFile escape[] = {{"g/.git/HEAD", "ref: ../../etc/passwd\n"}};
+    const struct OwnerFile nocommit[] = {{"h/.git/HEAD", "ref: refs/heads/gone\n"}};
+    const struct OwnerFile garbage[] = {{"i/.git/HEAD", "not a head\n"}};
+    const struct OwnerFile link[] = {{"j/.git/x", "ref: refs/heads/main\n"}, {"j/.git/HEAD", "@x"}};
+    int ok = owner_case(root, "a/.git", branch, 2, 0, "0123456789ab", "feat/x") +
+             owner_case(root, "b/.git", detached, 1, 0, "89abcdef0123", "detached") +
+             owner_case(root, "c/.git", packed, 2, 0, "fedcba987654", "main") +
+             owner_case(root, "w/.git", linked, 5, "main/.git", "0123456789ab", "wt") +
+             owner_case(root, "e/.git", none, 1, 0, "?", "?") +
+             owner_case(root, "f/.git", control, 1, 0, "?", "?") +
+             owner_case(root, "g/.git", escape, 1, 0, "?", "?") +
+             owner_case(root, "h/.git", nocommit, 1, 0, "?", "gone") +
+             owner_case(root, "i/.git", garbage, 1, 0, "?", "?") +
+             owner_case(root, "j/.git", link, 2, 0, "?", "?") +
+             owner_case(root, "k/.git", 0, 0, 0, "?", "?") +
+             owner_case(root, "w2/.git", untrusted, 4, 0, "?", "?") +
+             owner_case(root, "w3/.git", outside, 4, "m3/.git", "?", "?") +
+             owner_case(root, "w4/.git", common_out, 5, "m4/.git", "?", "wt") +
+             owner_case(root, "p/.git", ancestor, 3, 0, "?", "feat") +
+             owner_case(root, "q/.git", fifo, 1, 0, "?", "?") +
+             owner_case(root, "lnk/x/.git", via_link, 3, 0, "?", "?") +
+             owner_case(root, "w6/.git", other, 5, "m6/.git", "?", "?");
+    /* an audited repository path near the buffer's length with a short gitdir */
+    {
+        static char longer[4096];
+        memset(longer, 'a', 4090);
+        longer[0] = '/';
+        longer[4090] = 0;
+        char head[13], branch[201], path[4096];
+        const struct OwnerFile short_gitdir[] = {{"w8/.git", "gitdir: /x/worktrees/w\n"}};
+        ok += owner_case(root, "w8/.git", short_gitdir, 1, 0, "?", "?");
+        if (join_path(path, sizeof path, root, "w8/.git")) {
+            git_owner(path, longer, head, branch);
+            ok += !strcmp(head, "?") && !strcmp(branch, "?");
+        }
+    }
+    remove_tree(root);
+    printf("CHECK_WORKSPACE_OWNER_SELF_TEST %s cases=%d/20\n", ok == 20 ? "PASS" : "FAIL", ok);
+    return ok == 20 ? 0 : 2;
+}
+
 int main(int argc, char **argv) {
     const char *repo_arg = ".";
     const char *tmp_dir = "/tmp";
@@ -213,6 +544,10 @@ int main(int argc, char **argv) {
             fprintf(stderr, "REFUSE check-workspace unknown argument: %s\n", argv[i]);
             return 2;
         }
+    }
+    if (run_self_test && owner_self_test(tmp_dir) != 0) {
+        fprintf(stderr, "REFUSE check-workspace ownership hints self-test failed\n");
+        return 2;
     }
     if (run_self_test && self_test(tmp_dir) != 0) {
         fprintf(stderr, "REFUSE check-workspace isolated negative control failed\n");
