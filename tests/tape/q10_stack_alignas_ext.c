@@ -1,5 +1,5 @@
 /* q10 default-backend extension test: stack alignments of 128 to 4096, frames past a page, arguments on the
- * stack and the return address of a function that realigns its frame.
+ * stack, an aligned va_list and the return address of a function that realigns its frame.
  * Tape refuses >64 with CXM-tape-unsupported; the default backends take powers of two <= 4096. */
 #include <stdio.h>
 #include <stdint.h>
@@ -44,6 +44,20 @@ static double mixed(int n, ...) {
     return (uintptr_t)&sum % 512 ? -1 : sum;
 }
 
+static int aligned_list(int n, ...) {
+    _Alignas(64) va_list ap;
+    _Alignas(32) va_list again;
+    char t[16];
+    va_start(ap, n);
+    int sum = va_arg(ap, int);
+    va_copy(again, ap);
+    sum += va_arg(ap, int) + va_arg(again, int);
+    vsnprintf(t, sizeof t, "%d", again);
+    va_end(again);
+    va_end(ap);
+    return sum == 5 && t[0] == '7' && t[1] == 0;
+}
+
 static void *plain_return(void) { return __builtin_return_address(0); }
 static void *wide_return(void) {
     alignas(64) volatile char b[4];
@@ -58,6 +72,7 @@ int main(void) {
     if (small_wide(1, 2, 3, 4, 5, 6, 7, 8, 9) != 285) return 4;
     if (many_pages(1, 2, 3, 4, 5, 6, 7, 8, 9) != 285) return 5;
     if (mixed(10, 1, 2.5, 3, 4.5, 5, 6.5, 7, 8.5, 9, 10.5) != 57.5) return 6;
+    if (!aligned_list(5, 1, 2, 7)) return 8;
     /* both calls are in this function, a few instructions apart */
     long apart = (long)((char *)wide_return() - (char *)plain_return());
     if (apart == 0 || apart < -256 || apart > 256) return 7;
