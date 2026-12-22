@@ -51,7 +51,7 @@ This index registers maintained design documents; the roadmap below tracks the r
 - Interfaces and platforms: `plans/darwin-declared-libsystem-imports.md`, `plans/p2-cli-design.md`, `plans/p3-workspace-design.md`,
   `plans/p4-spec-design.md`, `plans/pragma-use-in-if.md`, `plans/p7-borrow-design.md`, `plans/p7-safedel-under.md`, `plans/p7-safety-design.md`,
   `plans/p8-cxc-container.md`, `plans/win-pe-unwind.md`, `plans/win-utf8-argv.md`.
-- Quality and tooling: `plans/devsvc-eval.md`, `plans/north-star.md`, `plans/quality-next.md`,
+- Quality and tooling: `plans/devsvc-eval.md`, `plans/nightly-audit-artifacts.md`, `plans/north-star.md`, `plans/quality-next.md`,
   `plans/reuse-design.md`, `plans/test-strategy.md`, `plans/unisacc-tools-triage.md`.
 
 ## 3. Roadmap
