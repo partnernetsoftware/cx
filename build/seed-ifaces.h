@@ -183,9 +183,9 @@ const char *tape_alloc_arena_text(void);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_builtin_abi)
-/* CXIF v0 module cx_builtin_abi src-sha256 07df1b623ad41bb1 -- generated, do not edit */
-#ifndef CXIF_cx_builtin_abi_07df1b623ad41bb1
-#define CXIF_cx_builtin_abi_07df1b623ad41bb1
+/* CXIF v0 module cx_builtin_abi src-sha256 37e4d8024a2e59ec -- generated, do not edit */
+#ifndef CXIF_cx_builtin_abi_37e4d8024a2e59ec
+#define CXIF_cx_builtin_abi_37e4d8024a2e59ec
 int builtin_unsigned_char(int os_kind, int arm64);
 const char *builtin_abi_time_decls(void);
 const char *builtin_abi_header_decls(int header);
@@ -198,6 +198,9 @@ const char *builtin_abi_records(int os_kind);
 int builtin_abi_reserved(const char *name, int len);
 int builtin_abi_result(const char *name);
 int builtin_abi_syscall_result(const char *name);
+const char *builtin_abi_slots(const char *name, int *fixed);
+const char *builtin_abi_slots_params(const char *name);
+const char *builtin_fmt_slots_source(void);
 const char *builtin_fmt_source(void);
 int builtin_abi_imported(const char *table, const char *name);
 int builtin_abi_implicit_decl(const char *name, int compatible);
