@@ -262,16 +262,19 @@ Landed so far:
   parent direct)) / calls by `max_inc_ps` in `facts/win-fnptr-bench.tsv` (500 ps); `--replay LOG`
   recomputes the timing verdict of the last logged sweep only (no binary comparison, no
   receipt): red there exits 1. The gate logs the runner CPU identifier. A build or run
-  failure fails at once, and a red sweep with any of the eight candidate executables
-  differing from its parent counterpart fails without a retry. If all eight match byte
-  for byte, the sweep is `ENVIRONMENT` and runs once more in the same job; green then
-  passes. Red again is `ENVIRONMENT`: it exits 0 only when
-  `facts/win-fnptr-bench-receipts.tsv` holds a `WIN_FNPTR_BENCH PASS` receipt (head, run,
-  CPU, the receipt line) for the same eight PE SHA-256s, printed as
-  `WIN_FNPTR_BENCH_REFERENCE`; without one it exits 2, and a malformed table fails. The
-  table starts empty: the integrator adds a row from a passing lane log, checked by an
-  independent reviewer against that log. Whenever the first sweep was `ENVIRONMENT`, a
-  `WIN_FNPTR_BENCH_ENVIRONMENT` line (CPU, both increments, identical=8/8, reference,
+  failure fails at once. A red sweep has two references: the eight parent executables, and
+  the rows of `facts/win-fnptr-bench-receipts.tsv`, each a `WIN_FNPTR_BENCH PASS` receipt
+  (head, run, parent revision, CPU, the receipt line) with its eight PE SHA-256s; a row
+  counts only against the parent revision it was measured with. If the candidate's eight
+  executables match neither, it fails without a retry; a malformed table fails too. If
+  they match either, byte for byte, the sweep is `ENVIRONMENT` and runs once more in the
+  same job; green then passes. Red again is `ENVIRONMENT`: it exits 0 only with a matching
+  receipt, printed as `WIN_FNPTR_BENCH_REFERENCE`; without one it exits 2. The table holds
+  the previous public release (v0.5.149): when the bench executables change, the
+  integrator adds a row from a passing lane log, checked by an independent reviewer
+  against that log. The gate is the last Windows measurement, a step of its own
+  (`win_fnptr_bench`), so a red timing hides no other result. Whenever the first sweep was `ENVIRONMENT`, a
+  `WIN_FNPTR_BENCH_ENVIRONMENT` line (CPU, both increments, both comparisons, reference,
   final verdict, exit) goes to `win-fnptr-environment.txt`, which the Windows fail-late
   step prints and adds to the job summary; the lane receipt quotes it. Three lanes in a
   row reporting `ENVIRONMENT` on the same CPU model open a calibration item.
