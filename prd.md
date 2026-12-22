@@ -4,11 +4,11 @@
 
 | Field | Value |
 |---|---|
-| Active | `v0.5.148` |
-| Latest released | `v0.5.147` |
+| Active | `v0.5.149` |
+| Latest released | `v0.5.148` |
 | Logic arm (`cx.com`) | Active default (`~/.local/share/cx-lgc/<tag>/cx.com`) |
 | NN arm (`cx-nn.com`) | Paused (no active release target) |
-| Spec version | Current (`v0.5.148`; history lives in `release/` and `git log`) |
+| Spec version | Current (`v0.5.149`; history lives in `release/` and `git log`) |
 
 Single source for what cx is, where things are, what is done and what is next. Rules for agents
 are in `AGENTS.md`. Product vision and positioning: `docs/BLUEPRINT.md` (this file wins on
@@ -51,14 +51,14 @@ This index registers maintained design documents; the roadmap below tracks the r
 - Interfaces and platforms: `plans/darwin-declared-libsystem-imports.md`, `plans/p2-cli-design.md`, `plans/p3-workspace-design.md`,
   `plans/p4-spec-design.md`, `plans/pragma-use-in-if.md`, `plans/p7-borrow-design.md`, `plans/p7-safedel-under.md`, `plans/p7-safety-design.md`,
   `plans/p8-cxc-container.md`, `plans/win-pe-unwind.md`, `plans/win-utf8-argv.md`.
-- Quality and tooling: `plans/devsvc-eval.md`, `plans/north-star.md`, `plans/quality-next.md`,
+- Quality and tooling: `plans/devsvc-eval.md`, `plans/nightly-audit-artifacts.md`, `plans/north-star.md`, `plans/quality-next.md`,
   `plans/reuse-design.md`, `plans/test-strategy.md`, `plans/unisacc-tools-triage.md`.
 
 ## 3. Roadmap
 
-Historical releases through `v0.5.146` are archived in `release/notes-v*.md` and `git log`.
+Historical releases through `v0.5.147` are archived in `release/notes-v*.md` and `git log`.
 
 | Version | Scope | Exit gate |
 |---|---|---|
-| v0.5.147 | Released: macOS directory reading, ARM64 Tape code size and Windows host calls | Signed public assets verified |
-| v0.5.148 | Active: Tape expression lowering and host driver cache correctness | Keep the base seal deferred to v0.5.149 |
+| v0.5.148 | Released: Tape expression lowering and host driver cache correctness | Signed public assets verified |
+| v0.5.149 | Active: Windows time handling and Tape performance checks | Native time regressions and candidate performance gates |

@@ -38,6 +38,8 @@ typedef double (*CF2)(DF2);
 typedef double (*CMF2)(F2FF);
 typedef double (*CFI)(DFI);
 typedef double (*CMFI)(FIFI);
+typedef int (*IDIRTY)(_Bool, unsigned char, short, int);
+typedef int (*CDIRTY)(IDIRTY);
 
 static double k_d(double a) { return a * 3; }
 static double k_f(float a) { return a * 3; }
@@ -47,6 +49,7 @@ static double k_f2(struct F2 s) { return s.a * 10 + s.b; }
 static struct F2 k_mkf2(float a, float b) { struct F2 r = {a * 2, b * 2}; return r; }
 static double k_fi(struct FI s) { return s.a * 10 + s.b; }
 static struct FI k_mkfi(float a, int b) { struct FI r = {a * 2, b * 2}; return r; }
+static int k_dirty(_Bool b, unsigned char c, short s, int i) { return b * 1000 + (7 == c) * 100 + (s == -2) * 10 + (5 == i); }
 
 static void *lib;
 static void *sym(const char *name) { return dlsym(lib, name); }
@@ -81,6 +84,7 @@ int main(int argc, char **argv) {
     if (is("to-cx-struct-f2-result")) { CMF2 cmf2 = (CMF2)sym("c_mkf2"); ok = cmf2(k_mkf2) == 35.0; }
     if (is("to-cx-struct-fi")) { CFI cfi = (CFI)sym("c_fi"); ok = cfi(k_fi) == 22.0; }
     if (is("to-cx-struct-fi-result")) { CMFI cmfi = (CMFI)sym("c_mkfi"); ok = cmfi(k_mkfi) == 44.0; }
+    if (is("to-cx-dirty-registers")) { CDIRTY cdirty = (CDIRTY)sym("c_dirty"); ok = cdirty(k_dirty) == 1111111; }
     if (ok < 0) return 4;
     printf("%s %d\n", want, ok);
     return 0;

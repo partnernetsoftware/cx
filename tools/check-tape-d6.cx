@@ -293,6 +293,8 @@ static int build_limits_text(const char *text, size_t n, long init_time, long in
                  (row[0] < *time_cap || row[1] < *size_cap);
         }
         if (row[2] != 3000 || row[3] != 1000) ok = 0;
+        long seen[2] = {row[0], row[1]};
+        tape_raise_row(g_build_raise, g_build_nraise, seen, 2);
         *time_cap = row[0]; *size_cap = row[1];
         *time_goal = row[2]; *size_goal = row[3];
         rows++;
@@ -473,10 +475,117 @@ static int build_time_ok(long measured, long reference, long tc, long tg, int fr
     return within_ratio(measured, reference, tc) && (!freeze || tc <= tg);
 }
 
-static long min5_long(long v[5]) {
-    long m = v[0];
-    for (int i = 1; i < 5; i++) if (v[i] < m) m = v[i];
-    return m;
+enum { R4_SAMPLES = 3, R4_MAX_SAMPLES = 6 };
+
+typedef struct {
+    long default_ns, tape_ns;
+} BuildSample;
+
+static double compile_ratio(BuildSample s) { return (double)s.tape_ns / s.default_ns; }
+
+static BuildSample median_build_sample(const BuildSample samples[R4_SAMPLES]) {
+    BuildSample a = samples[0], b = samples[1], c = samples[2];
+    double x = compile_ratio(a), y = compile_ratio(b), z = compile_ratio(c);
+    if ((x <= y && y <= z) || (z <= y && y <= x)) return b;
+    if ((y <= x && x <= z) || (z <= x && x <= y)) return a;
+    return c;
+}
+
+static int format_build_samples(char *buf, size_t cap, const BuildSample samples[R4_SAMPLES]) {
+    size_t used = 0;
+    for (int i = 0; i < R4_SAMPLES; i++) {
+        BuildSample s = samples[i];
+        int n = snprintf(buf + used, cap - used,
+            "TAPE_BUILD_SAMPLE pair=%d/%d default_ns=%ld tape_ns=%ld compile_ratio=%.9f\n",
+            i + 1, R4_SAMPLES, s.default_ns, s.tape_ns, compile_ratio(s));
+        if (n < 0 || (size_t)n >= cap - used) return 0;
+        used += n;
+    }
+    return 1;
+}
+
+enum R4Decision { R4_IMPROVEMENT, R4_FLAT, R4_REGRESSION, R4_RESAMPLE, R4_REFUSE };
+enum { R4_NOISE_BP = 50, R4_MAX_BP = 100 };
+
+static double paired_delta(BuildSample parent, BuildSample candidate) {
+    return compile_ratio(candidate) / compile_ratio(parent) - 1.0;
+}
+
+/* Median of paired changes; six samples use the mean of the two middle
+ * changes. Compare basis-point thresholds on the original ratios with a
+ * tolerance far below the clock's useful resolution. */
+static enum R4Decision decide_r4(const double *delta, int n, double *median) {
+    double ordered[R4_MAX_SAMPLES];
+    for (int i = 0; i < n; i++) {
+        int j = i;
+        while (j > 0 && ordered[j - 1] > delta[i]) { ordered[j] = ordered[j - 1]; j--; }
+        ordered[j] = delta[i];
+    }
+    *median = (ordered[(n - 1) / 2] + ordered[n / 2]) * 0.5;
+    if (*median < -1e-12) return R4_IMPROVEMENT;
+    if (*median <= R4_NOISE_BP / 10000.0 + 1e-12) return R4_FLAT;
+    if (*median <= R4_MAX_BP / 10000.0 + 1e-12) return R4_REGRESSION;
+    if (n == R4_SAMPLES && ordered[0] <= R4_NOISE_BP / 10000.0 + 1e-12) return R4_RESAMPLE;
+    return R4_REFUSE;
+}
+
+#if defined(__aarch64__)
+static enum R4Decision report_relative_build_samples(const BuildSample *parent,
+                                                     const BuildSample *candidate, int from, int n) {
+    double delta[R4_MAX_SAMPLES], median;
+    for (int i = 0; i < n; i++) {
+        BuildSample p = parent[i], c = candidate[i];
+        delta[i] = paired_delta(p, c);
+        if (i < from) continue;
+        printf("TAPE_BUILD_PAIR pair=%d order=%s parent_default_ns=%ld parent_tape_ns=%ld "
+               "candidate_default_ns=%ld candidate_tape_ns=%ld ratio_delta_pct=%+.6f\n",
+               i + 1, i % 2 ? "candidate,parent" : "parent,candidate",
+               p.default_ns, p.tape_ns, c.default_ns, c.tape_ns, delta[i] * 100.0);
+    }
+    enum R4Decision result = decide_r4(delta, n, &median);
+    const char *trend = result == R4_IMPROVEMENT ? "IMPROVEMENT" : result == R4_FLAT ? "FLAT" : "REGRESSION";
+    printf("TAPE_BUILD_RELATIVE pairs=%d/%d median_delta_pct=%+.6f trend=%s verdict=%s\n",
+           n, n, median * 100.0, trend,
+           result == R4_RESAMPLE ? "RESAMPLE" : result == R4_REFUSE ? "FAIL" : "PASS");
+    return result;
+}
+#endif
+
+static int build_samples_selftest(void) {
+    /* Pair median 1.50 passes; independent medians, min/min, and arithmetic mean fail. */
+    const BuildSample samples[R4_SAMPLES] = {{12000, 18000}, {10000, 20000}, {15000, 19500}};
+    char text[512];
+    static const char expected[] =
+        "TAPE_BUILD_SAMPLE pair=1/3 default_ns=12000 tape_ns=18000 compile_ratio=1.500000000\n"
+        "TAPE_BUILD_SAMPLE pair=2/3 default_ns=10000 tape_ns=20000 compile_ratio=2.000000000\n"
+        "TAPE_BUILD_SAMPLE pair=3/3 default_ns=15000 tape_ns=19500 compile_ratio=1.300000000\n";
+    if (!format_build_samples(text, sizeof text, samples) || strcmp(text, expected)) return 0;
+    for (int i = 0; i < R4_SAMPLES; i++) for (int step = 1; step < R4_SAMPLES; step++) {
+        BuildSample ordered[R4_SAMPLES] = {samples[i], samples[(i + step) % 3], samples[(i + 2 * step) % 3]};
+        BuildSample s = median_build_sample(ordered);
+        if (s.default_ns != 12000 || s.tape_ns != 18000 ||
+            !build_time_ok(s.tape_ns, s.default_ns, 1535, 1535, 0) ||
+            !build_time_ok(s.tape_ns, s.default_ns, 1535, 1535, 1) ||
+            build_time_ok(s.tape_ns, s.default_ns, 1499, 1535, 0)) return 0;
+    }
+    /* Each compiler's median ratio is 2, but the median paired change is +50%. */
+    double median;
+    const double relative[] = {
+        paired_delta((BuildSample){1000, 1000}, (BuildSample){1000, 2000}),
+        paired_delta((BuildSample){1000, 2000}, (BuildSample){1000, 3000}),
+        paired_delta((BuildSample){1000, 4000}, (BuildSample){1000, 1000})
+    };
+    const double flat[] = {-0.001, 0.005, 0.03}, better[] = {-0.01, -0.02, 0.01};
+    const double advisory[] = {0.005, 0.01, 0.03}, hard[] = {0.006, 0.010001, 0.02};
+    const double recovery[] = {0.005, 0.012, 0.014, 0.004, 0.008, 0.011};
+    const double still_red[] = {0.005, 0.012, 0.014, 0.004, 0.011, 0.02};
+    return decide_r4(relative, 3, &median) == R4_RESAMPLE && median == 0.5 &&
+           decide_r4(flat, 3, &median) == R4_FLAT &&
+           decide_r4(better, 3, &median) == R4_IMPROVEMENT &&
+           decide_r4(advisory, 3, &median) == R4_REGRESSION &&
+           decide_r4(hard, 3, &median) == R4_REFUSE &&
+           decide_r4(recovery, 6, &median) == R4_REGRESSION && median > 0.0094 && median < 0.0096 &&
+           decide_r4(still_red, 6, &median) == R4_REFUSE;
 }
 
 static int build_ratios(long default_ns, long tape_ns, char *native, char *tape) {
@@ -533,7 +642,72 @@ static int build_ratios(long default_ns, long tape_ns, char *native, char *tape)
     return pass ? 0 : 1;
 }
 
-static int run_selfhost(const char *cx, const char *dir) {
+#if defined(__aarch64__)
+/* Keep source roots distinct. Compare each parent's timed build with its own
+ * fixed point (default) or first result (Tape), never the candidate's bytes. */
+static int measure_parent(const char *cx, const char *src, const char *pkgs, const char *cwd,
+                          const char *dir, int round, BuildSample *sample) {
+    const char *previous = getenv("CX_PKGS");
+    char *saved = previous && strcmp(previous, pkgs) ? strdup(previous) : 0;
+    int switch_pkgs = !previous || strcmp(previous, pkgs) != 0;
+    if ((previous && switch_pkgs && !saved) || chdir(src)) { free(saved); return 1; }
+    int env_rc = switch_pkgs ? setenv("CX_PKGS", pkgs, 1) : 0;
+    char *av[64] = {(char *)cx, "--via-tape", "-O2", "-b", "lnx/arm64", "-o", 0};
+    char srcs[48][128], paths[2][640], first_tape[640];
+    FILE *f = fopen("src/selfhost-sources.txt", "r");
+    int ok = !env_rc && f != 0, n = 0;
+    if (f) {
+        while (n < 48 && fgets(srcs[n], sizeof srcs[n], f)) {
+            size_t len = strcspn(srcs[n], "\r\n");
+            if (len == sizeof srcs[n] - 1) { ok = 0; break; }
+            srcs[n][len] = 0;
+            if (len) { av[n + 7] = srcs[n]; n++; }
+        }
+        if (!n || ferror(f) || fgetc(f) != EOF) ok = 0;
+        fclose(f);
+    }
+    snprintf(first_tape, sizeof first_tape, "%s/parent-tape-0", dir);
+    for (int j = 0; ok && j < 2; j++) {
+        int tape = (round + j) % 2;
+        snprintf(paths[tape], sizeof paths[tape], "%s/parent-%s-%d", dir, tape ? "tape" : "default", round);
+        av[6] = paths[tape];
+        av[1] = tape ? "--via-tape" : (char *)cx;
+        char *log = 0;
+        size_t bytes = 0;
+        long start = sy_mono_ns();
+        int rc = cx_runv_timeout(av + !tape, 30, &log, &bytes);
+        long end = sy_mono_ns();
+        if (rc || start < 0 || end <= start ||
+            (!tape ? compare_images(paths[tape], (char *)cx) :
+             round && compare_images(paths[tape], first_tape))) {
+            fprintf(stderr, "TAPE_BUILD FAIL parent pair=%d backend=%s rc=%d\n%s\n",
+                    round + 1, tape ? "tape" : "default", rc, log ? log : "");
+            ok = 0;
+        } else if (tape) sample->tape_ns = end - start;
+        else sample->default_ns = end - start;
+        free(log);
+        if (!tape || round) unlink(paths[tape]);
+    }
+    if (switch_pkgs && (saved ? setenv("CX_PKGS", saved, 1) : unsetenv("CX_PKGS"))) ok = 0;
+    free(saved);
+    return chdir(cwd) || !ok;
+}
+#endif
+
+static int run_selfhost(const char *cx, const char *dir, const char *parent_cx,
+                        const char *parent_src, const char *parent_pkgs) {
+#if defined(__aarch64__)
+    BuildSample parent[R4_MAX_SAMPLES];
+    char cwd[4096];
+    if (parent_cx && (!getcwd(cwd, sizeof cwd) ||
+        measure_parent(parent_cx, parent_src, parent_pkgs, cwd, dir, 0, &parent[0])))
+        return 1;
+#else
+    if (parent_cx || parent_src || parent_pkgs) {
+        fprintf(stderr, "TAPE_BUILD FAIL paired parent requires native ARM64\n");
+        return 2;
+    }
+#endif
     FILE *f = fopen("src/selfhost-sources.txt", "r");
     if (!f) return 2;
     char *av[64];
@@ -587,7 +761,7 @@ static int run_selfhost(const char *cx, const char *dir) {
         long long start = sy_mono_ns();
         int rc = cx_runv_timeout(av, 30, &log, &n);
         long long end = sy_mono_ns();
-        if (rc || start < 0 || end < start) {
+        if (rc || start < 0 || end <= start) {
             fprintf(stderr, "TAPE_SELFHOST FAIL compile or fixed point t%d rc=%d\n%s\n",
                     i + 1, rc, log ? log : "");
             free(log);
@@ -598,11 +772,15 @@ static int run_selfhost(const char *cx, const char *dir) {
         if (!i) {
             long meas_def = default_ns, meas_tape = (long)(end - start);
 #if defined(__aarch64__)
-            /* Alternate default and --via-tape across 5 paired samples and take min-of-5
-             * to reject shared ARM64 runner wall-clock jitter without relaxing compile_max_milli. */
-            long d_arr[5], t_arr[5];
-            d_arr[0] = meas_def; t_arr[0] = meas_tape;
-            for (int r = 1; r < 5; r++) {
+            /* Alternate the order within same-host pairs. Use a real pair, not independent
+             * reductions of default and Tape times. */
+            BuildSample samples[R4_MAX_SAMPLES];
+            samples[0].default_ns = meas_def;
+            samples[0].tape_ns = meas_tape;
+            int n_samples = R4_SAMPLES, relative_ok = 1;
+            for (int r = 1; r < n_samples; r++) {
+                if (parent_cx && r % 2 == 0 &&
+                    measure_parent(parent_cx, parent_src, parent_pkgs, cwd, dir, r, &parent[r])) return 1;
                 char def_r[640], tape_r[640];
                 snprintf(def_r, sizeof def_r, "%s/default_r%d", dir, r);
                 snprintf(tape_r, sizeof tape_r, "%s/t1_r%d", dir, r);
@@ -617,7 +795,7 @@ static int run_selfhost(const char *cx, const char *dir) {
                         free(o2);
                         if (rc_d || s_d < 0 || e_d <= s_d || compare_images(def_r, native)) { unlink(def_r); return 1; }
                         unlink(def_r);
-                        d_arr[r] = e_d - s_d;
+                        samples[r].default_ns = e_d - s_d;
                     } else {
                         av[output] = tape_r;
                         char *o3 = 0; size_t b3 = 0;
@@ -627,15 +805,31 @@ static int run_selfhost(const char *cx, const char *dir) {
                         free(o3);
                         if (rc_t || s_t < 0 || e_t <= s_t || compare_images(tape_r, images[0])) { unlink(tape_r); return 1; }
                         unlink(tape_r);
-                        t_arr[r] = e_t - s_t;
+                        samples[r].tape_ns = e_t - s_t;
                     }
+                }
+                if (parent_cx && r % 2 &&
+                    measure_parent(parent_cx, parent_src, parent_pkgs, cwd, dir, r, &parent[r])) return 1;
+                if (parent_cx && r + 1 == n_samples) {
+                    enum R4Decision result = report_relative_build_samples(parent, samples,
+                        n_samples == R4_SAMPLES ? 0 : R4_SAMPLES, n_samples);
+                    if (result == R4_RESAMPLE) n_samples = R4_MAX_SAMPLES;
+                    else relative_ok = result != R4_REFUSE;
                 }
             }
             av[output] = images[0];
-            meas_def = min5_long(d_arr);
-            meas_tape = min5_long(t_arr);
+            char receipt[512];
+            if (!format_build_samples(receipt, sizeof receipt, samples)) return 1;
+            fputs(receipt, stdout);
+            BuildSample median = median_build_sample(samples);
+            meas_def = median.default_ns;
+            meas_tape = median.tape_ns;
 #endif
-            if (build_ratios(meas_def, meas_tape, native, images[0])) return 1;
+            int absolute_rc = build_ratios(meas_def, meas_tape, native, images[0]);
+#if defined(__aarch64__)
+            if (!relative_ok) return 1;
+#endif
+            if (absolute_rc) return 1;
         }
         av[0] = images[i];
     }
@@ -1059,6 +1253,10 @@ static int run_bench(const char *cx, const char *dir) {
 
 /* --ratchet: the build ratchet table of this host's target with its raise rows, no measurement */
 static int run_ratchet(void) {
+    if (!build_samples_selftest()) {
+        fprintf(stderr, "TAPE_RATCHET FAIL R4 paired median or sample receipt\n");
+        return 1;
+    }
     long tc, sc, tg, sg;
     char current[64], raise_sum[256];
     if (!tape_raise_current(current, sizeof current)) {
@@ -1077,8 +1275,13 @@ static int run_ratchet(void) {
 
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--ratchet")) return run_ratchet();
+    if (argc == 2 && !strcmp(argv[1], "--r4-self-test")) {
+        if (!build_samples_selftest()) return 1;
+        printf("TAPE_R4_SELFTEST PASS\n");
+        return 0;
+    }
     if (argc < 4 || !argv[1][0] || !argv[2][0] || argv[3][0] != '/') {
-        fprintf(stderr, "usage: check-tape-d6 --ratchet | --selfhost|--libc-surface|--depth|--real-corpus|--bench <cx|pkgs> <abs-scratch> [cx]\n");
+        fprintf(stderr, "usage: check-tape-d6 --ratchet | --r4-self-test | --selfhost|--libc-surface|--depth|--real-corpus|--bench <cx|pkgs> <abs-scratch> [cx]\n");
         return 2;
     }
     if (load_baseline("facts/tape-d6-baseline.tsv") != 0) {
@@ -1088,7 +1291,13 @@ int main(int argc, char **argv) {
     char dir[512];
     snprintf(dir, sizeof(dir), "%s/cx-tape-d6.XXXXXX", argv[3]);
     if (!mkdtemp(dir)) { fprintf(stderr, "TAPE_D6 FAIL mkdtemp\n"); return 2; }
-    if (strcmp(argv[1], "--selfhost") == 0) return run_selfhost(argv[2], dir);
+    if (strcmp(argv[1], "--selfhost") == 0) {
+        if (argc == 4) return run_selfhost(argv[2], dir, 0, 0, 0);
+        if (argc == 7 && argv[4][0] == '/' && argv[5][0] == '/' && argv[6][0] == '/')
+            return run_selfhost(argv[2], dir, argv[4], argv[5], argv[6]);
+        fprintf(stderr, "TAPE_BUILD FAIL expected absolute parent compiler, source and cx-pkgs paths\n");
+        return 2;
+    }
     if (strcmp(argv[1], "--libc-surface") == 0 && argc == 5) return run_libc_surface(argv[2], dir, argv[4]);
     if (strcmp(argv[1], "--depth") == 0) return depth_outputs(argv[2], dir, 0);
     if (strcmp(argv[1], "--real-corpus") == 0) return run_real_corpus(argv[2], dir);

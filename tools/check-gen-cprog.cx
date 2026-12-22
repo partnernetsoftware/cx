@@ -2,7 +2,9 @@
  * Compiles each generated UB-free C99 program with BOTH host cc and cx (native or cross+qemu),
  * compares exact stdout + exit code, and supports --self-test negative control.
  * Usage: check-gen-cprog <cx_bin> [--seed N] [--count M] [--target T] [--qemu Q] [--cc CC] [--ubsan] [--self-test]
- * Additional modes: [--external-returns | --posix-failure-returns]
+ * Additional modes: [--typed | --external-returns | --posix-failure-returns]
+ * --typed runs M seeded programs of typed operands and implicit conversions (gen-cprog --typed), each with both backends,
+ * after a table program has shown that the generator knows the common type of every pair of types.
  * --external-returns runs the fixed Linux native oracle and M seeded variants.
  * --posix-failure-returns runs the fixed failure oracle (open only on Windows).
  */
@@ -10,6 +12,8 @@
 #pragma cx use gate_tmp
 #pragma cx use gen_cprog_impl::gc_parse_u64
 #pragma cx use gen_cprog_impl::gen_cprog_file
+#pragma cx use gen_cprog_impl::gen_cprog_typed
+#pragma cx use gen_cprog_impl::gen_cprog_typed_table
 #pragma cx use gen_cprog_impl::gen_cprog_external_returns
 #pragma cx use gen_cprog_impl::gen_cprog_external_returns_fixture
 
@@ -22,12 +26,16 @@ static void gc_strip_cr(char *s) {
     *w = 0;
 }
 
-static int run_capture(char *const argv[], char *out, size_t cap, int *exit_rc) {
+enum { GC_OUT_CAP = 65536 };
+
+static int run_capture(char *const argv[], char *out, size_t cap, int *exit_rc, int *over_cap) {
+    if (over_cap) *over_cap = 0;
 #if defined(__CX__) || defined(__UNISA__)
     char *buf = 0;
     size_t n = 0;
     int rc = cx_runv_timeout((char **)argv, 15, &buf, &n);
     if (buf && n > 0) {
+        if (n >= cap && over_cap) *over_cap = 1;
         size_t cp = n < cap - 1 ? n : cap - 1;
         memcpy(out, buf, cp);
         out[cp] = 0;
@@ -58,6 +66,14 @@ static int run_capture(char *const argv[], char *out, size_t cap, int *exit_rc) 
         if (n <= 0) break;
         pos += (size_t)n;
     }
+    if (pos + 1 == cap) {
+        char drain[256];
+        ssize_t extra = read(pfd[0], drain, sizeof drain);
+        if (extra > 0) {
+            if (over_cap) *over_cap = 1;
+            while (read(pfd[0], drain, sizeof drain) > 0) {}
+        }
+    }
     out[pos] = 0;
     gc_strip_cr(out);
     close(pfd[0]);
@@ -68,8 +84,15 @@ static int run_capture(char *const argv[], char *out, size_t cap, int *exit_rc) 
 #endif
 }
 
-static int fixed_oracle;
+static int fixed_oracle, typed_programs, via_tape;
 static char work_dir[1024], b_cc[1088], b_cx[1088];
+
+/* the program and, of a typed one that crashed, the file it writes beside itself */
+static void remove_program(const char *path) {
+    char text[1100];
+    remove(path);
+    if (typed_programs && snprintf(text, sizeof text, "%s.txt", path) < (int)sizeof text) remove(text);
+}
 
 static int scratch(void) {
     if (gate_tmp(work_dir, sizeof work_dir, "cx-gen-cprog")) return 2;
@@ -88,15 +111,17 @@ static int finish(int result) {
     return result;
 }
 
-static int check_one(const char *cx_bin, const char *cc_bin, const char *target, const char *qemu,
-                     const char *c_path, uint64_t seed, int ubsan) {
-    char out_cc[512], out_cx[512];
-    int rc_cc = 0, rc_cx = 0;
+static char gc_out_cc[GC_OUT_CAP], gc_out_cx[GC_OUT_CAP];
 
-    char *av_cc[10];
+/* C_PATH by the reference compiler as b_cc; 0, or 3 when it does not build */
+static int build_reference(const char *cc_bin, const char *qemu, const char *c_path, uint64_t seed, int ubsan) {
+    char *out_cc = gc_out_cc;
+    int rc_cc = 0;
+    char *av_cc[11];
     int nr = 0;
     av_cc[nr++] = (char *)cc_bin;
     av_cc[nr++] = "-O0";
+    av_cc[nr++] = "-ffp-contract=off"; /* a * b + c rounds twice, as in cx */
     if (qemu) av_cc[nr++] = "-static";
     if (ubsan) {
         av_cc[nr++] = "-std=c99";
@@ -107,22 +132,33 @@ static int check_one(const char *cx_bin, const char *cc_bin, const char *target,
     av_cc[nr++] = "-o";
     av_cc[nr++] = b_cc;
     av_cc[nr] = 0;
-    if (run_capture(av_cc, out_cc, sizeof(out_cc), &rc_cc) != 0 || rc_cc != 0) {
+    if (run_capture(av_cc, out_cc, GC_OUT_CAP, &rc_cc, 0) != 0 || rc_cc != 0) {
         fprintf(stderr, "REF_ERROR seed=%llu rc=%d out=%s\n", (unsigned long long)seed, rc_cc, out_cc);
         remove(b_cc);
         return 3;
     }
+    return 0;
+}
 
-    char *av_cx[8];
+static int check_one(const char *cx_bin, const char *cc_bin, const char *target, const char *qemu,
+                     const char *c_path, uint64_t seed, int ubsan) {
+    char *out_cc = gc_out_cc, *out_cx = gc_out_cx;
+    int rc_cc = 0, rc_cx = 0, ov_cc = 0, ov_cx = 0;
+
+    int built = build_reference(cc_bin, qemu, c_path, seed, ubsan);
+    if (built) return built;
+
+    char *av_cx[9];
     int nc = 0;
     av_cx[nc++] = (char *)cx_bin;
+    if (via_tape) av_cx[nc++] = "--via-tape";
     if (target) { av_cx[nc++] = "-b"; av_cx[nc++] = (char *)target; }
     av_cx[nc++] = (char *)c_path;
     av_cx[nc++] = "-o";
     av_cx[nc++] = b_cx;
     av_cx[nc] = 0;
-    if (run_capture(av_cx, out_cx, sizeof(out_cx), &rc_cx) != 0 || rc_cx != 0) {
-        fprintf(stderr, "REFUSE seed=%llu rc=%d out=%s\n", (unsigned long long)seed, rc_cx, out_cx);
+    if (run_capture(av_cx, out_cx, GC_OUT_CAP, &rc_cx, 0) != 0 || rc_cx != 0) {
+        fprintf(stderr, "REFUSE seed=%llu%s rc=%d out=%s\n", (unsigned long long)seed, via_tape ? " backend=tape" : "", rc_cx, out_cx);
         remove(b_cc); remove(b_cx);
         return 2;
     }
@@ -132,14 +168,33 @@ static int check_one(const char *cx_bin, const char *cc_bin, const char *target,
     if (qemu) { rv_cx[0] = (char *)qemu; rv_cx[1] = b_cx; rv_cx[2] = 0; }
     else      { rv_cx[0] = b_cx; rv_cx[1] = 0; }
 
-    run_capture(rv_cc, out_cc, sizeof(out_cc), &rc_cc);
-    run_capture(rv_cx, out_cx, sizeof(out_cx), &rc_cx);
-    remove(b_cc); remove(b_cx);
+    run_capture(rv_cc, out_cc, GC_OUT_CAP, &rc_cc, &ov_cc);
+    run_capture(rv_cx, out_cx, GC_OUT_CAP, &rc_cx, &ov_cx);
+    remove_program(b_cc); remove_program(b_cx);
+    if (ov_cc || ov_cx) {
+        fprintf(stderr, "REFUSE over-cap output >= %d bytes seed=%llu cc_over=%d cx_over=%d\n",
+                GC_OUT_CAP, (unsigned long long)seed, ov_cc, ov_cx);
+        return 2;
+    }
 
     if (fixed_oracle && rc_cc != 0) {
         fprintf(stderr, "REF_ERROR %s seed=%llu rc=%d out=%s\n",
                 c_path, (unsigned long long)seed, rc_cc, out_cc);
         return 3;
+    }
+    if (typed_programs && rc_cc != 0) {
+        fprintf(stderr, "REF_ERROR seed=%llu rc=%d out=%s\n", (unsigned long long)seed, rc_cc, out_cc);
+        return 3;
+    }
+    if (typed_programs && (rc_cx || strcmp(out_cc, out_cx))) { /* the lines that differ, not both outputs */
+        fprintf(stderr, "DIFF seed=%llu backend=%s cx_rc=%d\n", (unsigned long long)seed, via_tape ? "tape" : "default", rc_cx);
+        for (char *a = out_cc, *b = out_cx; !rc_cx && (*a || *b); ) {
+            int m = (int)strcspn(a, "\n"), n = (int)strcspn(b, "\n");
+            if (m != n || memcmp(a, b, m)) fprintf(stderr, "    want [%.*s] got [%.*s]\n", m, a, n, b);
+            a += m + (a[m] == '\n');
+            b += n + (b[n] == '\n');
+        }
+        return 1;
     }
     if (rc_cc != rc_cx || strcmp(out_cc, out_cx) != 0) {
         fprintf(stderr, "DIFF seed=%llu cc_rc=%d cx_rc=%d cc_out='%s' cx_out='%s'\n",
@@ -152,7 +207,7 @@ static int check_one(const char *cx_bin, const char *cc_bin, const char *target,
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "Usage: check-gen-cprog <cx_bin> [--seed N] [--count M] [--target T] [--qemu Q] [--cc CC] [--ubsan] [--self-test]\n");
-        fprintf(stderr, "Additional modes: --external-returns, --posix-failure-returns\n");
+        fprintf(stderr, "Additional modes: --typed, --external-returns, --posix-failure-returns\n");
         return 2;
     }
     const char *cx_bin = argv[1];
@@ -177,6 +232,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--cc") == 0 && i + 1 < argc) cc_bin = argv[++i];
         else if (strcmp(argv[i], "--ubsan") == 0) ubsan = 1;
         else if (strcmp(argv[i], "--self-test") == 0) self_test = 1;
+        else if (!strcmp(argv[i], "--typed")) typed_programs = 1;
         else if (!strcmp(argv[i], "--external-returns")) external_returns = 1;
         else if (!strcmp(argv[i], "--posix-failure-returns")) posix_failure_returns = 1;
     }
@@ -245,20 +301,35 @@ int main(int argc, char **argv) {
         }
         fixed_oracle = 0;
     }
+    if (typed_programs && (external_returns || count < 1)) {
+        fprintf(stderr, "--typed takes a positive count and no other mode\n");
+        return finish(2);
+    }
+    if (typed_programs) {
+        int pairs = gen_cprog_typed_table(c_path, 0), r = pairs > 0 ? 0 : 3;
+        for (via_tape = 0; !r && via_tape < 2; via_tape++) r = check_one(cx_bin, cc_bin, target, qemu, c_path, 0, ubsan);
+        via_tape = 0;
+        remove(c_path);
+        printf("GEN_CPROG_TYPED_TABLE %s pairs=%d\n", r ? "FAIL" : "PASS", pairs);
+        if (r) return finish(1);
+    }
     if (!external_returns)
     for (int i = 0; i < count; i++) {
         uint64_t s = seed + (uint64_t)i;
-        if (gen_cprog_file(s, c_path) != 0) {
+        if ((typed_programs ? gen_cprog_typed(s, c_path) : gen_cprog_file(s, c_path)) != 0) {
             remove(c_path);
             fprintf(stderr, "FAIL gen seed=%llu\n", (unsigned long long)s);
             return finish(2);
         }
-        int r = check_one(cx_bin, cc_bin, target, qemu, c_path, s, ubsan);
+        for (via_tape = 0; via_tape <= typed_programs; via_tape++) {
+            int r = check_one(cx_bin, cc_bin, target, qemu, c_path, s, ubsan);
+            if (r == 0) same++;
+            else if (r == 1) diff++;
+            else if (r == 2) refuse++;
+            else referr++;
+        }
+        via_tape = 0;
         remove(c_path);
-        if (r == 0) same++;
-        else if (r == 1) diff++;
-        else if (r == 2) refuse++;
-        else referr++;
     }
 
     if (diff > 0 || refuse > 0 || referr > 0) {
@@ -266,8 +337,8 @@ int main(int argc, char **argv) {
             fprintf(stderr, "GEN_CPROG_EXTERNAL_RETURNS FAIL fixed=1 seeded=%d same=%d diff=%d refuse=%d ref_error=%d\n",
                     count, same, diff, refuse, referr);
         else
-        fprintf(stderr, "GEN_CPROG FAIL target=%s seed=%llu count=%d same=%d diff=%d refuse=%d ref_error=%d\n",
-                target ? target : "host", (unsigned long long)seed, count, same, diff, refuse, referr);
+        fprintf(stderr, "GEN_CPROG%s FAIL target=%s seed=%llu count=%d same=%d diff=%d refuse=%d ref_error=%d\n",
+                typed_programs ? "_TYPED" : "", target ? target : "host", (unsigned long long)seed, count, same, diff, refuse, referr);
         return finish(1);
     }
 
@@ -279,8 +350,47 @@ int main(int argc, char **argv) {
         int nr = check_one(cx_bin, cc_bin, target, qemu, c_path, 0, ubsan);
         remove(c_path);
         if (nr != 1) {
-            fprintf(stderr, "FAIL self-test negative control did not detect diff (r=%d)\n", nr);
+            fprintf(stderr, "FAIL self-test negative control 1 did not detect diff (r=%d)\n", nr);
             return finish(1);
+        }
+        /* Control 2: diff past old 511-byte cap must be detected, never truncated to PASS */
+        f = fopen(c_path, "w");
+        if (!f) return finish(2);
+        fprintf(f, "#include <stdio.h>\nint main(int argc, char **argv) { (void)argc; for (int i = 0; i < 600; i++) putchar(65); puts(argv[0]); return 0; }\n");
+        fclose(f);
+        nr = check_one(cx_bin, cc_bin, target, qemu, c_path, 0, ubsan);
+        remove(c_path);
+        if (nr != 1) {
+            fprintf(stderr, "FAIL self-test negative control 2 (>511B diff) did not detect diff (r=%d)\n", nr);
+            return finish(1);
+        }
+        /* Control 3: over-cap output (>= GC_OUT_CAP) must be refused (r==2), never truncated */
+        f = fopen(c_path, "w");
+        if (!f) return finish(2);
+        fprintf(f, "#include <stdio.h>\nint main(void) { for (int i = 0; i < %d; i++) putchar(66); return 0; }\n", GC_OUT_CAP + 16);
+        fclose(f);
+        nr = check_one(cx_bin, cc_bin, target, qemu, c_path, 0, ubsan);
+        remove(c_path);
+        if (nr != 2) {
+            fprintf(stderr, "FAIL self-test negative control 3 (over-cap) did not refuse (r=%d)\n", nr);
+            return finish(1);
+        }
+        /* a table that names a wrong type builds, runs to its end and reports exactly the pairs it is wrong about */
+        for (int wrong = 1; typed_programs && wrong <= 2; wrong++) {
+            const char *want = wrong == 1 ? "TYPE_TABLE bad=23 pairs=169\n" : "TYPE_TABLE bad=2 pairs=169\n";
+            int rc = -1, over = 0;
+            if (gen_cprog_typed_table(c_path, wrong) > 0 && !build_reference(cc_bin, qemu, c_path, 0, ubsan)) {
+                char *rv[] = {qemu ? (char *)qemu : b_cc, qemu ? b_cc : 0, 0};
+                run_capture(rv, gc_out_cc, GC_OUT_CAP, &rc, &over);
+            }
+            remove(c_path);
+            remove_program(b_cc);
+            const char *last = strstr(gc_out_cc, "TYPE_TABLE ");
+            if (rc != 1 || over || !last || strcmp(last, want)) {
+                fprintf(stderr, "FAIL self-test wrong type table %d rc=%d out=%s\n", wrong, rc, gc_out_cc);
+                return finish(1);
+            }
+            printf("GEN_CPROG_NEG type_table=%d rc=1 %s", wrong, want);
         }
     }
     if (finish(0)) return 2;
@@ -290,8 +400,8 @@ int main(int argc, char **argv) {
                target ? target : "host", (unsigned long long)seed, (long long)count + 1, same);
         printf("GEN_CPROG_EXTERNAL_RETURNS PASS fixed=1 seeded=%d\n", count);
     } else
-    printf("GEN_CPROG PASS target=%s seed=%llu count=%d same=%d diff=0 refuse=0\n",
-           target ? target : "host", (unsigned long long)seed, count, same);
-    if (self_test) printf("GEN_CPROG_NEG PASS controls=1\n");
+    printf("GEN_CPROG%s PASS target=%s seed=%llu count=%d same=%d diff=0 refuse=0\n",
+           typed_programs ? "_TYPED" : "", target ? target : "host", (unsigned long long)seed, count, same);
+    if (self_test) printf("GEN_CPROG_NEG PASS controls=%d\n", typed_programs ? 5 : 3);
     return 0;
 }

@@ -260,7 +260,22 @@ Landed so far:
   the four loop times over the rounds of a layout (a shared-VM neighbour only adds time), and bounds the
   median over the layouts of the per-call increment ((cand pointer - cand direct) - (parent pointer -
   parent direct)) / calls by `max_inc_ps` in `facts/win-fnptr-bench.tsv` (500 ps); `--replay LOG`
-  recomputes a verdict from the logged pairs. The relative 1.05x ratchet is retired: on a
+  recomputes the timing verdict of the last logged sweep only (no binary comparison, no
+  receipt): red there exits 1. The gate logs the runner CPU identifier. A build or run
+  failure fails at once, and a red sweep with any of the eight candidate executables
+  differing from its parent counterpart fails without a retry. If all eight match byte
+  for byte, the sweep is `ENVIRONMENT` and runs once more in the same job; green then
+  passes. Red again is `ENVIRONMENT`: it exits 0 only when
+  `facts/win-fnptr-bench-receipts.tsv` holds a `WIN_FNPTR_BENCH PASS` receipt (head, run,
+  CPU, the receipt line) for the same eight PE SHA-256s, printed as
+  `WIN_FNPTR_BENCH_REFERENCE`; without one it exits 2, and a malformed table fails. The
+  table starts empty: the integrator adds a row from a passing lane log, checked by an
+  independent reviewer against that log. Whenever the first sweep was `ENVIRONMENT`, a
+  `WIN_FNPTR_BENCH_ENVIRONMENT` line (CPU, both increments, identical=8/8, reference,
+  final verdict, exit) goes to `win-fnptr-environment.txt`, which the Windows fail-late
+  step prints and adds to the job summary; the lane receipt quotes it. Three lanes in a
+  row reporting `ENVIRONMENT` on the same CPU model open a calibration item.
+  The relative 1.05x ratchet is retired: on a
   3-4 cycle loop a single layout moves the ratio of one build from 945 to 1467 (3c56049d, AMD Family 23
   Model 1), while the paired increment of the 760fbcc2 fast path measured 249-266 ps. The
   legacy bridge is generated per slot count and its entry saves only `xmm6` and `xmm7`, the nonvolatile

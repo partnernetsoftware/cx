@@ -19,13 +19,14 @@
 #pragma cx use cx_pkgs_lock::pkgs_check
 #pragma cx use sys.time::sy_mono_ns
 #pragma cx use prepush_slots
+#pragma cx use prepush_calibration
 #pragma cx use sys.time::sy_wall_s
 
 #define MAX_PATH 4096
 #define MAX_ARGV 64
-#define EXPECTED_GATES 247
-#define MAIN_GATES 218
-#define CI_GATES 182
+#define EXPECTED_GATES 260
+#define MAIN_GATES 231
+#define CI_GATES 195
 /* syntax-matrix-0..3: modulo shards I/4 of one matrix, unioned by check_syntax_union(). */
 #define SYNTAX_PARTS 4
 #define TOTAL_SECONDS 86
@@ -44,7 +45,7 @@ typedef struct {
     int ordinal;
     int procs; /* facts/prepush-gate-procs.tsv */
     int pid;
-    long started, mono;
+    long started, mono, oom_start;
 } GateRow;
 
 static GateRow rows[EXPECTED_GATES];
@@ -83,9 +84,28 @@ typedef struct { int rc, sig, timed, limit; } Termination;
 static Termination ended;
 static int tracking;
 
+static long oom_kill_count(void) {
+    FILE *f = fopen("/proc/vmstat", "r");
+    if (!f) return -1;
+    char line[128];
+    long count = -1;
+    while (fgets(line, sizeof line, f)) {
+        if (sscanf(line, "oom_kill %ld", &count) == 1) break;
+    }
+    fclose(f);
+    return count;
+}
+
+/* Host-wide counter: evidence of concurrent memory pressure, not attribution. */
+static const char *oom_evidence(long start, long end) {
+    if (start < 0 || end < start) return "UNKNOWN";
+    return end > start ? "ENVIRONMENT" : "UNCHANGED";
+}
+
 static void begin_gate(GateRow *r) {
     r->started = sy_wall_s();
     r->mono = sy_mono_ns();
+    r->oom_start = oom_kill_count();
     memset(&ended,0,sizeof ended);
     ended.rc = -1;
     tracking = 1;
@@ -119,11 +139,13 @@ static int result(GateRow *r, const char *log, int ok, int worker_status) {
     }
     int setup = ended.rc<0 && ended.sig==0;
     if (setup) ended.rc=125;
+    long oom_end = oom_kill_count();
     FILE *f = fopen(tmp,"w");
     if (!f) return 0;
-    int n = fprintf(f,"gate=%s status=%s rc=%d signal=%d timeout=%d start_unix_s=%ld end_unix_s=%ld elapsed_s=%ld.%09ld limit_s=%d command_limit_s=%d source=%s\n",
+    int n = fprintf(f,"gate=%s status=%s rc=%d signal=%d timeout=%d start_unix_s=%ld end_unix_s=%ld elapsed_s=%ld.%09ld limit_s=%d command_limit_s=%d oom_kill_start=%ld oom_kill_end=%ld oom_evidence=%s source=%s\n",
                     r->id,ok ? "PASS" : "FAIL",ended.rc,ended.sig,ended.timed,r->started,end,
                     elapsed/1000000000L,elapsed%1000000000L,r->seconds,ended.limit,
+                    r->oom_start, oom_end, oom_evidence(r->oom_start, oom_end),
                     worker_status>=0 ? "worker" : setup ? "setup" : "command");
     return !fclose(f) && n>0 && !rename(tmp,path);
 }
@@ -368,6 +390,34 @@ static const char *audit_file(const char *key, int release_arm) {
     return path;
 }
 
+/* the release a version's no-test-shrink table is kept against: VERSION A.B.C (C > 0) gives refs/tags/vA.B.(C-1) */
+static int test_base_of(const char *version, char *out, size_t cap) {
+    unsigned long a, b, c;
+    char tail[4];
+    int fields = sscanf(version, "%lu.%lu.%lu%3s", &a, &b, &c, tail);
+    size_t digits = strspn(version, "0123456789.");
+    if (fields != 3 || !c || digits != strcspn(version, "\n") || strchr(version, '\n') != version + digits ||
+        version[digits + 1]) return 0;
+    int n = snprintf(out, cap, "refs/tags/v%lu.%lu.%lu", a, b, c - 1);
+    return n > 0 && (size_t)n < cap;
+}
+
+static int test_base_selftest(void) {
+    static const struct { const char *version, *want; } t[] = {
+        {"0.5.149\n", "refs/tags/v0.5.148"}, {"0.5.1\n", "refs/tags/v0.5.0"}, {"1.2.10\n", "refs/tags/v1.2.9"},
+        {"0.5.0\n", 0}, {"0.5\n", 0}, {"0.5.149", 0}, {"0.5.149\nx", 0}, {"0.5.149x\n", 0}, {"", 0},
+    };
+    int ok = 0, n = (int)(sizeof t / sizeof t[0]);
+    for (int i = 0; i < n; i++) {
+        char out[64];
+        int got = test_base_of(t[i].version, out, sizeof out);
+        if (t[i].want ? got && !strcmp(out, t[i].want) : !got) ok++;
+        else fprintf(stderr, "PREPUSH_TEST_BASE_SELFTEST case=%d\n", i + 1);
+    }
+    printf("PREPUSH_TEST_BASE_SELFTEST %s cases=%d/%d\n", ok == n ? "PASS" : "FAIL", ok, n);
+    return ok == n ? 0 : 1;
+}
+
 static const char *expand(const char *s) {
     if (s[0] != '@') return s;
     if (!strcmp(s, "@host")) return s;
@@ -389,7 +439,16 @@ static const char *expand(const char *s) {
     }
     if (!strcmp(s, "@test-base")) {
         const char *base = getenv("CX_AUDIT_TEST_BASE");
-        if (!base) return "refs/tags/v0.5.130";
+        if (!base) {
+            /* the previous release of this tree's VERSION */
+            static char derived[64];
+            char version[64] = "";
+            FILE *vf = fopen("VERSION", "r");
+            size_t got = vf ? fread(version, 1, sizeof version - 1, vf) : 0;
+            if (vf) fclose(vf);
+            version[got] = 0;
+            return test_base_of(version, derived, sizeof derived) ? derived : 0;
+        }
         return *base && *base != '-' ? base : 0;
     }
     if (!strcmp(s, "@audit-repo")) {
@@ -450,7 +509,10 @@ static int starts(const char *s, const char *prefix) {
     return strncmp(s, prefix, strlen(prefix)) == 0;
 }
 
-static int check_log(const char *log, const char *receipt, int rc) {
+/* PICK, when not NULL, gets the last line counted as the receipt's record (RECEIPT_LINE bytes), else "" */
+#define RECEIPT_LINE 2048
+static int check_log_pick(const char *log, const char *receipt, int rc, char *pick) {
+    if (pick) pick[0] = 0;
     if (!strcmp(receipt, "-")) return rc == 0;
     int tcc = !strcmp(receipt, "TCC_ORACLE_PARITY");
     const char *import_suite = !strcmp(receipt, "PP_ORACLE_PARITY") ? "PP_ORACLE" :
@@ -458,13 +520,16 @@ static int check_log(const char *log, const char *receipt, int rc) {
     if (rc != 0) return 0;
     FILE *f = fopen(log, "r");
     if (!f) return 0;
-    char line[2048];
+    char line[RECEIPT_LINE];
     int records = 0, tally = 0, diffs = 0, b2_ratchet = 0, mut_expected = 0, mut_summaries = 0;
     int matrix_count = 0, matrix_union = 0, matrix_parts[SYNTAX_PARTS] = {0};
     int import_rows = 0, import_total = -1, import_accounted = -1;
     int import_refused = -1, import_expected = -1;
+    int fresh = 1; /* the piece fgets returns starts a physical line */
     while (fgets(line, sizeof line, f)) {
-        int a, b, c;
+        int a, b, c, records0 = records, piece = !fresh;
+        fresh = strchr(line, '\n') != 0;
+        if (piece) continue; /* the rest of a line longer than the buffer: never a line start */
         if (starts(line, "HISTORY_UNCHECKED ")) {
             /* a ratchet's append-only check did not run (no .git): never a pass */
             fprintf(stderr, "PREPUSH_RECEIPT FAIL receipt=%s %s", receipt, line);
@@ -590,6 +655,7 @@ static int check_log(const char *log, const char *receipt, int rc) {
                 tally++;
             }
         } else if (starts(line, receipt) && starts(line + strlen(receipt), " PASS")) records++;
+        if (pick && records > records0) strcpy(pick, line);
     }
     int ok = !ferror(f) && records == 1;
     fclose(f);
@@ -610,6 +676,75 @@ static int check_log(const char *log, const char *receipt, int rc) {
         printf("PREPUSH_SYNTAX_PARITY shard0=%d shard1=%d shard2=%d shard3=%d registered=%d skipped=0\n",
                (matrix_count + 3) / 4, (matrix_count + 2) / 4, (matrix_count + 1) / 4, matrix_count / 4, matrix_count);
     return ok && (!tcc || !diffs);
+}
+
+static int check_log(const char *log, const char *receipt, int rc) {
+    return check_log_pick(log, receipt, rc, 0);
+}
+
+/* check_log for a gate, keeping the line it counted in LOG.receipt for the PREPUSH_GATE line */
+static int gate_check(const char *log, const char *receipt, int rc) {
+    char pick[RECEIPT_LINE], path[MAX_PATH + 16];
+    int ok = check_log_pick(log, receipt, rc, pick);
+    snprintf(path, sizeof path, "%s.receipt", log);
+    FILE *f = pick[0] ? fopen(path, "w") : 0;
+    if (f) {
+        fputs(pick, f);
+        fclose(f);
+    }
+    return ok;
+}
+
+/* the receipt line of a gate's log, for its PREPUSH_GATE line: the line check_log counted as the receipt's
+ * record (kept by gate_check in LOG.receipt), else the last line whose first word is the receipt; "-" for a gate without a
+ * receipt, "none" when there is no such line or no log.  At most RECEIPT_SHOW bytes: a longer line keeps
+ * RECEIPT_SHOW - 3 and ends in "...".  '"', '\\' and control bytes become '?'; a final CR or LF is dropped.
+ * OUT holds RECEIPT_SHOW + 1 bytes. */
+#define RECEIPT_SHOW 160
+static void receipt_show(const char *s, size_t n, int longer, char *out) {
+    if (n && s[n - 1] == '\n') n--;
+    if (n && s[n - 1] == '\r') n--;
+    if (longer || n > RECEIPT_SHOW) { n = RECEIPT_SHOW - 3; longer = 1; }
+    for (size_t i = 0; i < n; i++) {
+        unsigned char b = (unsigned char)s[i];
+        out[i] = b < 0x20 || b == 0x7f || b == '"' || b == '\\' ? '?' : (char)b;
+    }
+    strcpy(out + n, longer ? "..." : "");
+}
+
+static void receipt_text(const char *log, const char *receipt, char *out) {
+    strcpy(out, strcmp(receipt, "-") ? "none" : "-");
+    if (!strcmp(receipt, "-")) return;
+    char kept[RECEIPT_LINE], path[MAX_PATH + 16];
+    snprintf(path, sizeof path, "%s.receipt", log);
+    FILE *f = fopen(path, "r");
+    if (f) {
+        size_t n = fread(kept, 1, sizeof kept - 1, f);
+        fclose(f);
+        kept[n] = 0;
+        if (n) {
+            receipt_show(kept, n, n == sizeof kept - 1 && kept[n - 1] != '\n', out);
+            return;
+        }
+    }
+    f = fopen(log, "r");
+    if (!f) return;
+    size_t rl = strlen(receipt), n = 0;
+    char cur[RECEIPT_SHOW + 2];
+    int c, longer = 0;
+    do {
+        c = fgetc(f);
+        if (c != '\n' && c != EOF) {
+            if (n < sizeof cur) cur[n++] = (char)c;
+            else longer = 1;
+            continue;
+        }
+        if (n >= rl && !strncmp(cur, receipt, rl) && (n == rl || cur[rl] == ' ' || cur[rl] == '\t' || cur[rl] == '\r'))
+            receipt_show(cur, n, longer, out);
+        n = 0;
+        longer = 0;
+    } while (c != EOF);
+    fclose(f);
 }
 
 static int check_version(const char *log) {
@@ -803,9 +938,9 @@ static int gate(char *recipe, const char *receipt, const char *log, int sec) {
         ccv[n++] = "-o"; ccv[n++] = trial; ccv[n] = 0;
         if (run(0, log, 12, ccv) != 0) return 0;
         av[split] = trial;
-        return check_log(log, receipt, run(0, log, sec, av + split));
+        return gate_check(log, receipt, run(0, log, sec, av + split));
     }
-    return check_log(log, receipt, run_command(0, log, sec, av, !strcmp(receipt,"CX_LINT")));
+    return gate_check(log, receipt, run_command(0, log, sec, av, !strcmp(receipt,"CX_LINT")));
 }
 
 static int gate_paths(const char *id, char *dir, char *log, char *report) {
@@ -949,7 +1084,10 @@ static int run_gates(void) {
         }
         int is_trunc = !ok && was_budget_truncated(log);
         if (is_trunc) { truncated[i] = 1; budget_exhausted = 1; }
-        printf("PREPUSH_GATE id=%s status=%s log=%s\n", rows[i].id, ok ? "PASS" : (is_trunc ? "TRUNCATED" : "FAIL"), log);
+        char shown[RECEIPT_SHOW + 1];
+        receipt_text(log, rows[i].receipt, shown);
+        printf("PREPUSH_GATE id=%s status=%s log=%s receipt=\"%s\"\n", rows[i].id,
+               ok ? "PASS" : (is_trunc ? "TRUNCATED" : "FAIL"), log, shown);
         fflush(stdout);
         if (!ok) {
             if (!is_trunc) show_log_tail(log, 20);
@@ -969,7 +1107,8 @@ static int run_gates(void) {
 /* An isolated gate still uses the same recipe, timeout and receipt checks. */
 static int run_single(const char *id, const char *candidate, int nightly) {
     for (int i = 1; i < EXPECTED_GATES; i++) {
-        if (strcmp(id, rows[i].id) || !(nightly ? rows[i].full_only : rows[i].audit_only)) continue;
+        /* Nightly runs full rows and the audit rows facts/nightly-audit.tsv marks run (tools/nightly-full.cx). */
+        if (strcmp(id, rows[i].id) || !(nightly ? rows[i].full_only || rows[i].audit_only : rows[i].audit_only)) continue;
         if (strlen(candidate) >= sizeof g3 || access(candidate, X_OK) != 0) return 2;
         if (candidate != g3) strcpy(g3, candidate);
         char log[MAX_PATH], report[MAX_PATH], before[65], after[65];
@@ -1125,8 +1264,12 @@ static int result_test(const char *exe, const char *ape) {
         fputs(line,stdout);
         if (ok!=(i==0) || !strstr(line,want[i]) || !strstr(line,ids[i]) ||
             !strstr(line," start_unix_s=") || !strstr(line," end_unix_s=") ||
-            !strstr(line," elapsed_s=") || !strstr(line,i==2 ? " limit_s=1 " : " limit_s=5 ")) return 1;
+            !strstr(line," elapsed_s=") || !strstr(line,i==2 ? " limit_s=1 " : " limit_s=5 ") ||
+            !strstr(line," oom_kill_start=") || !strstr(line," oom_kill_end=") ||
+            !strstr(line," oom_evidence=")) return 1;
     }
+    if (strcmp(oom_evidence(42,43),"ENVIRONMENT") || strcmp(oom_evidence(42,42),"UNCHANGED") ||
+        strcmp(oom_evidence(-1,42),"UNKNOWN") || strcmp(oom_evidence(42,41),"UNKNOWN")) return 1;
     if (worker_control()) return 1;
     if (mutation_receipt_control()) return 1;
     int rc=exec_control(exe,ape);
@@ -1260,30 +1403,59 @@ static int scale_timeout_seconds(int base_sec, int cal_milli) {
     return s;
 }
 
-static int effective_gate_seconds(int base_sec, int cal_milli, int is_ci, int n_shards, int is_check_union) {
-    if (!is_ci || n_shards <= 1 || is_check_union) return base_sec;
-    return scale_timeout_seconds(base_sec, cal_milli);
+static int scale_shard_gate(int ci, int n_shards, int check_union) {
+    return ci && n_shards > 1 && !check_union;
+}
+
+/* Hosted CI must retain the fact-table cross-gen timeout even in scaled shards. */
+static int prepush_gate_seconds(const char *id, int base, int cal, int local, int shard_scaled) {
+    if (!strcmp(id, "cross-gen")) return local ? scale_timeout_seconds(base, cal) : base;
+    return shard_scaled ? scale_timeout_seconds(base, cal) : base;
+}
+
+static int host_calibration_milli(long long us) {
+    long long ref = ps_calibration_ref_us();
+    if (us <= ref) return 1000;
+    if (us >= ref * CAL_MAX_MILLI / 1000) return CAL_MAX_MILLI;
+    return (int)(us * 1000 / ref);
+}
+
+static int cross_gen_calibration_selftest(void) {
+    if (host_calibration_milli(11250) != 1000 ||
+        host_calibration_milli(18750) != 1250 ||
+        host_calibration_milli(27250) != 1500 ||
+        prepush_gate_seconds("cross-gen", 35, 1250, 1, 0) != 44 ||
+        prepush_gate_seconds("cross-gen", 35, 1500, 1, 1) != 53 ||
+        prepush_gate_seconds("cross-gen", 35, 1500, 0, 1) != 35 ||
+        prepush_gate_seconds("cross-gen", 35, 1500, 0, 0) != 35 ||
+        prepush_gate_seconds("cx-lint", 30, 1250, 0, 1) != 38 ||
+        prepush_gate_seconds("cx-lint", 30, 1250, 1, 0) != 30) {
+        fprintf(stderr, "CROSS_GEN_CALIBRATION_SELFTEST FAIL\n");
+        return 1;
+    }
+    printf("CROSS_GEN_CALIBRATION_SELFTEST PASS cases=9/9\n");
+    return 0;
 }
 
 static int calibration_scale_selftest(void) {
     int m = 0, ok = 0;
-    if (effective_gate_seconds(30, 1000, 1, 6, 0) != 30 ||
-        effective_gate_seconds(30, 1250, 1, 6, 0) != 38) {
+    if (prepush_gate_seconds("cx-lint", 30, 1000, 0, scale_shard_gate(1, 6, 0)) != 30 ||
+        prepush_gate_seconds("cx-lint", 30, 1250, 0, scale_shard_gate(1, 6, 0)) != 38) {
         fprintf(stderr, "PREPUSH_CALIBRATION_SCALE_SELFTEST FAIL cx-lint\n");
         return 1;
     }
-    if (parse_calibration_milli(0, &m) == 0 && m == 1000 && effective_gate_seconds(15, m, 1, 6, 0) == 15) ok++;
-    if (parse_calibration_milli("", &m) == 0 && m == 1000 && effective_gate_seconds(15, m, 1, 6, 0) == 15) ok++;
-    if (parse_calibration_milli("1.0", &m) == 0 && m == 1000 && effective_gate_seconds(15, m, 1, 6, 0) == 15) ok++;
-    if (parse_calibration_milli("0.75", &m) == 0 && m == 1000 && effective_gate_seconds(15, m, 1, 6, 0) == 15) ok++;
-    if (parse_calibration_milli("1.25", &m) == 0 && m == 1250 && effective_gate_seconds(15, m, 1, 6, 0) == 19) ok++;
-    if (parse_calibration_milli("1.25", &m) == 0 && effective_gate_seconds(85, m, 1, 6, 0) == 90) ok++;
-    if (parse_calibration_milli("2.0", &m) == 0 && m == 1500 && effective_gate_seconds(15, m, 1, 6, 0) == 23) ok++;
-    if (parse_calibration_milli("2.0", &m) == 0 && effective_gate_seconds(65, m, 1, 6, 0) == 90) ok++;
-    /* Dispatch negative controls: non-sharded CI, full/audit/nightly/Tape, and check-union must NOT scale. */
-    if (effective_gate_seconds(15, 1250, 1, 1, 0) == 15) ok++;
-    if (effective_gate_seconds(75, 1500, 0, 1, 0) == 75) ok++;
-    if (effective_gate_seconds(15, 1250, 1, 6, 1) == 15) ok++;
+    if (parse_calibration_milli(0, &m) == 0 && m == 1000) ok++;
+    if (parse_calibration_milli("", &m) == 0 && m == 1000) ok++;
+    if (parse_calibration_milli("1.0", &m) == 0 && m == 1000) ok++;
+    if (parse_calibration_milli("0.75", &m) == 0 && m == 1000) ok++;
+    if (parse_calibration_milli("1.25", &m) == 0 && m == 1250 && scale_timeout_seconds(15, m) == 19) ok++;
+    if (parse_calibration_milli("1.25", &m) == 0 && scale_timeout_seconds(85, m) == 90) ok++;
+    if (parse_calibration_milli("2.0", &m) == 0 && m == 1500 && scale_timeout_seconds(15, m) == 23) ok++;
+    if (parse_calibration_milli("2.0", &m) == 0 && scale_timeout_seconds(65, m) == 90) ok++;
+    /* Non-sharded CI, full/audit/nightly/Tape, and check-union do not scale other gates. */
+    if (!scale_shard_gate(1, 1, 0)) ok++;
+    if (!scale_shard_gate(0, 1, 0)) ok++;
+    if (!scale_shard_gate(1, 6, 1)) ok++;
     /* Invalid calibration strings must be rejected. */
     if (parse_calibration_milli("-1.0", &m) != 0) ok++;
     if (parse_calibration_milli("0", &m) != 0) ok++;
@@ -1297,8 +1469,99 @@ static int calibration_scale_selftest(void) {
     return 0;
 }
 
+/* fixed logs and the receipt text each must give */
+static int receipt_self_test(void) {
+    static char long_pass[400], long_want[RECEIPT_SHOW + 1], at160[RECEIPT_SHOW + 3],
+        want160[RECEIPT_SHOW + 1], at161[RECEIPT_SHOW + 3], want161[RECEIPT_SHOW + 1];
+    memset(long_pass, 'a', sizeof long_pass - 2);
+    memcpy(long_pass, "X PASS ", 7);
+    long_pass[sizeof long_pass - 2] = '\n';
+    memcpy(long_want, long_pass, RECEIPT_SHOW - 3);
+    strcpy(long_want + RECEIPT_SHOW - 3, "...");
+    memcpy(at160, long_pass, RECEIPT_SHOW);                                    /* 160 bytes, then CR LF */
+    strcpy(at160 + RECEIPT_SHOW, "\r\n");
+    memcpy(want160, long_pass, RECEIPT_SHOW);
+    want160[RECEIPT_SHOW] = 0;
+    memcpy(at161, long_pass, RECEIPT_SHOW + 1);                                /* 161 bytes */
+    strcpy(at161 + RECEIPT_SHOW + 1, "\n");
+    memcpy(want161, long_want, sizeof want161);
+    static const struct { const char *text, *receipt, *want; } t[] = {
+        {"X PASS cells=3 shapes=2\n", "X", "X PASS cells=3 shapes=2"},
+        {"noise\nX PASS a=1\nX FAIL b=2\n", "X", "X PASS a=1"},                /* the counted line */
+        {"noise\nX FAIL n=2\n", "X", "X FAIL n=2"},                            /* no PASS: the last one */
+        {"XY PASS\nwhy X PASS\n", "X", "none"},                                 /* a word at the line start */
+        {"", "X", "none"},                                                       /* empty log */
+        {0, "X", "none"},                                                        /* no log */
+        {"X PASS\n", "-", "-"},                                                  /* a gate without a receipt */
+        {"X PASS a=\"b\"\tc\\d\r\n", "X", "X PASS a=?b??c?d"},                 /* quotes, tab, backslash, CR */
+        {long_pass, "X", long_want},                                             /* cut, and marked */
+        {at160, "X", want160},                                                   /* exactly the limit */
+        {at161, "X", want161},                                                   /* one byte over */
+        {"CHECK_RUN_ARGS\tpass=4\tfail=0\nCHECK_RUN_ARGS SELF_TEST PASS controls=4\n", "CHECK_RUN_ARGS",
+         "CHECK_RUN_ARGS?pass=4?fail=0"},                                       /* its record, not the later tally */
+        {"CHECK_RUN_ARGS SELF_TEST PASS controls=4\nCHECK_RUN_ARGS\tpass=3\tfail=1\n", "CHECK_RUN_ARGS",
+         "CHECK_RUN_ARGS?pass=3?fail=1"},                                       /* no record: the last line */
+        {"X PASS z", "X", "X PASS z"},                                          /* no final newline */
+    };
+    const int n = (int)(sizeof t / sizeof t[0]);
+    char dir[MAX_PATH], log[MAX_PATH], got[RECEIPT_SHOW + 1];
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || *tmp != '/' || !path_join(dir, tmp, "cx-receipt.XXXXXX") || !mkdtemp(dir)) return 2;
+    int ok = 0;
+    for (int i = 0; i < n; i++) {
+        char name[16];
+        snprintf(name, sizeof name, "log%d", i);
+        if (!path_join(log, dir, name)) return 2;
+        if (t[i].text) {
+            FILE *f = fopen(log, "w");
+            if (!f || fputs(t[i].text, f) < 0 || fclose(f)) return 2;
+        }
+        gate_check(log, t[i].receipt, 0);
+        receipt_text(log, t[i].receipt, got);
+        if (!strcmp(got, t[i].want)) ok++;
+        else fprintf(stderr, "PREPUSH_RECEIPT_SELFTEST FAIL case=%d want=\"%s\" got=\"%s\"\n", i + 1, t[i].want, got);
+        if (t[i].text) unlink(log);
+        char kept[MAX_PATH + 16];
+        snprintf(kept, sizeof kept, "%s.receipt", log);
+        unlink(kept);
+    }
+    /* a physical line longer than check_log's buffer: a receipt inside it is neither counted nor shown, and
+       the next physical line still is */
+    static char inside[3200], before[3200 + 16];
+    memset(inside, 'n', sizeof inside - 2);
+    memcpy(inside + RECEIPT_LINE - 1, "X PASS fake\n", 12);
+    inside[sizeof inside - 2] = '\n';
+    snprintf(before, sizeof before, "%sX PASS real\n", inside);
+    static const struct { const char *text; int ok; const char *want; } c[] = {
+        {inside, 0, "none"},
+        {before, 1, "X PASS real"},
+    };
+    const int m = (int)(sizeof c / sizeof c[0]);
+    for (int i = 0; i < m; i++) {
+        char name[16], kept[MAX_PATH + 16];
+        snprintf(name, sizeof name, "long%d", i);
+        if (!path_join(log, dir, name)) return 2;
+        FILE *f = fopen(log, "w");
+        if (!f || fputs(c[i].text, f) < 0 || fclose(f)) return 2;
+        int verdict = gate_check(log, "X", 0);
+        receipt_text(log, "X", got);
+        if (verdict == c[i].ok && !strcmp(got, c[i].want)) ok++;
+        else fprintf(stderr, "PREPUSH_RECEIPT_SELFTEST FAIL case=%d ok=%d want_ok=%d want=\"%s\" got=\"%s\"\n", n + i + 1,
+                     verdict, c[i].ok, c[i].want, got);
+        unlink(log);
+        snprintf(kept, sizeof kept, "%s.receipt", log);
+        unlink(kept);
+    }
+    rmdir(dir);
+    printf("PREPUSH_RECEIPT_SELFTEST %s cases=%d/%d\n", ok == n + m ? "PASS" : "FAIL", ok, n + m);
+    return ok == n + m ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
-    if (argc == 2 && !strcmp(argv[1], "--calibration-selftest")) return calibration_scale_selftest();
+    if (argc == 2 && !strcmp(argv[1], "--self-test-receipt")) return receipt_self_test();
+    if (argc == 2 && !strcmp(argv[1], "--test-base-selftest")) return test_base_selftest();
+    if (argc == 2 && !strcmp(argv[1], "--calibration-selftest"))
+        return calibration_scale_selftest() || cross_gen_calibration_selftest();
     if (argc>=3 && !strcmp(argv[1],"--gate-exec")) {
         if (dup2(1,2)<0) return 125;
         execvp(argv[2],argv+2);
@@ -1372,6 +1635,19 @@ int main(int argc, char **argv) {
     for (int i = first; i < argc; i++) {
         if (argv[i][0] != '/' || strchr(argv[i], '\'')) {
             fprintf(stderr, "REFUSE prepush expected absolute path without single quotes: %s\n", argv[i]);
+            return 2;
+        }
+    }
+    const char *gha = getenv("GITHUB_ACTIONS");
+    int local = !gha || strcmp(gha, "true");
+    int batch = !tape && !audit && !nightly && !candidate_selftest && !check_union;
+    if (local && batch) {
+        char dir[96];
+        int n = snprintf(dir, sizeof dir, "/var/tmp/cx-prepush-slots-%u", (unsigned)geteuid());
+        if (n < 0 || n >= (int)sizeof dir) return 2;
+        /* The descriptor stays open until exit, but never leaks into gate executables. */
+        if (ps_host_acquire(dir, 1) < 0) {
+            fprintf(stderr, "REFUSE PREPUSH_HOST_SLOTS directory=%s\n", dir);
             return 2;
         }
     }
@@ -1467,19 +1743,25 @@ int main(int argc, char **argv) {
         return 2;
     }
     {
-        if (ci_mode && shards > 1 && !check_union && !audit && !nightly) {
+        int shard_scaled = scale_shard_gate(ci_mode, shards, check_union) && !audit && !nightly;
+        if (shard_scaled || (local && batch)) {
             const char *cal_env = getenv("CX_PREPUSH_CALIBRATION");
             int cal_milli = 1000;
             if (parse_calibration_milli(cal_env, &cal_milli) != 0) {
                 fprintf(stderr, "REFUSE prepush invalid CX_PREPUSH_CALIBRATION=%s\n", cal_env ? cal_env : "");
                 return 2;
             }
+            if (local && batch && (!cal_env || !*cal_env)) {
+                long long us = ps_calibrate_workload_us();
+                if (us < 0) { fprintf(stderr, "REFUSE prepush host calibration clock\n"); return 2; }
+                cal_milli = host_calibration_milli(us);
+            }
             if (cal_milli > 1000) {
                 int scaled_n = 0, base_sum = 0, eff_sum = 0;
                 for (int i = 0; i < EXPECTED_GATES; i++) {
                     if (!selected(i)) continue;
                     int base_s = rows[i].seconds;
-                    int eff_s = effective_gate_seconds(base_s, cal_milli, ci_mode, shards, check_union);
+                    int eff_s = prepush_gate_seconds(rows[i].id, base_s, cal_milli, local, shard_scaled);
                     base_sum += base_s;
                     eff_sum += eff_s;
                     if (eff_s != base_s) { rows[i].seconds = eff_s; scaled_n++; }
@@ -1515,8 +1797,10 @@ int main(int argc, char **argv) {
     if (ok) protect_candidates();
     if (!result(&rows[0],selflog,ok,-1)) fprintf(stderr,"PREPUSH result write failed %s\n",selflog);
     int self_trunc = !ok && was_budget_truncated(selflog);
-    printf("%s id=selfhost status=%s log=%s\n", shard ? "PREPUSH_PREREQUISITE" : "PREPUSH_GATE",
-           ok ? "PASS" : (self_trunc ? "TRUNCATED" : "FAIL"), selflog);
+    char shown[RECEIPT_SHOW + 1];
+    receipt_text(selflog, rows[0].receipt, shown);
+    printf("%s id=selfhost status=%s log=%s receipt=\"%s\"\n", shard ? "PREPUSH_PREREQUISITE" : "PREPUSH_GATE",
+           ok ? "PASS" : (self_trunc ? "TRUNCATED" : "FAIL"), selflog, shown);
     fflush(stdout);
     if (!ok) {
         if (self_trunc) report_budget_exhausted(1, 0);

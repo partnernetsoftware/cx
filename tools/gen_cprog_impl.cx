@@ -742,3 +742,392 @@ int gen_cprog_chmod_matrix(const char *out_path) {
     if (fclose(f) != 0) ok = 0;
     return ok ? 0 : -1;
 }
+
+/* ---- typed programs ----
+ * Every operand keeps its declared C type: narrow, 64-bit unsigned, _Bool and floating objects are read, assigned,
+ * stepped, passed (directly and through pointers) and returned as parameters, locals, statics, members and elements,
+ * and converted implicitly wherever C does it.  The generator tracks the type of every expression, so what C leaves
+ * undefined is avoided where it would arise: operands of signed arithmetic are masked, and a floating value passes
+ * cl_T before it becomes a T.  Side effects are statements of their own, but for the value of an assignment.  "Long"
+ * is long where that has 64 bits in the reference compiler too.  Each value is printed by name, as its bits; one in
+ * three goes through a file beside the program first, formatted with a width. */
+enum { GT_SC, GT_UC, GT_SS, GT_US, GT_INT, GT_UINT, GT_LONG, GT_ULONG, GT_LL, GT_ULL, GT_BOOL, GT_FLOAT, GT_DOUBLE, GT_TYPES };
+#define GT_LONGS "#ifdef _WIN32\ntypedef long long Long;\ntypedef unsigned long long ULong;\n" \
+                 "#else\ntypedef long Long;\ntypedef unsigned long ULong;\n#endif\n"
+static const char *const gt_name[GT_TYPES] = {"signed char", "unsigned char", "short", "unsigned short", "int", "unsigned",
+    "Long", "ULong", "long long", "unsigned long long", "_Bool", "float", "double"};
+enum { GT_ENV = 96, GT_FUNCS = 5, GT_PARAMS = 9, GT_STRUCTS = 2, GT_FIELDS = 5, GT_ARENA = 1 << 22 };
+typedef struct { const char *s; int t; } GtX;
+typedef struct { GtX v[GT_ENV]; int wr[GT_ENV]; int n; } GtEnv;
+typedef struct { int id, ret, n, p[GT_PARAMS]; } GtFunc; /* p: a type, or GT_TYPES + the number of a struct */
+typedef struct {
+    GcRng r;
+    FILE *f;
+    char *arena;
+    size_t used;
+    int bad, id, nfuncs;
+    GtFunc fn[GT_FUNCS];
+    int nfield[GT_STRUCTS], field[GT_STRUCTS][GT_FIELDS];
+} Gt;
+static const GtX gt_int[] = {{"0", GT_INT}, {"1", GT_INT}, {"-1", GT_INT}, {"2", GT_INT}, {"3", GT_INT}, {"7", GT_INT},
+    {"-8", GT_INT}, {"100", GT_INT}, {"127", GT_INT}, {"128", GT_INT}, {"255", GT_INT}, {"256", GT_INT}, {"-129", GT_INT},
+    {"32767", GT_INT}, {"32768", GT_INT}, {"65535", GT_INT}, {"65536", GT_INT}, {"2147483647", GT_INT},
+    {"(-2147483647-1)", GT_INT}, {"2147483648u", GT_UINT}, {"4294967295u", GT_UINT}, {"0x5555AAAAu", GT_UINT},
+    {"4294967296LL", GT_LL}, {"-4294967297LL", GT_LL}, {"9223372036854775807LL", GT_LL},
+    {"9223372036854775808ULL", GT_ULL}, {"18446744073709551615ULL", GT_ULL}};
+static const GtX gt_fp[] = {{"0.0", GT_DOUBLE}, {"-0.0", GT_DOUBLE}, {"0.5f", GT_FLOAT}, {"1.5", GT_DOUBLE}, {"-2.25f", GT_FLOAT},
+    {"3.75", GT_DOUBLE}, {"100.125", GT_DOUBLE}, {"-1e3f", GT_FLOAT}, {"65536.5", GT_DOUBLE}, {"2147483648.0", GT_DOUBLE},
+    {"4294967296.0f", GT_FLOAT}, {"1e15", GT_DOUBLE}, {"0.1f", GT_FLOAT}, {"0.1", GT_DOUBLE}};
+enum { GT_NINT = sizeof gt_int / sizeof gt_int[0], GT_NFP = sizeof gt_fp / sizeof gt_fp[0] };
+
+static int gt_u(Gt *g, int n) { return (int)gc_u32(&g->r, (uint32_t)n); }
+static int gt_type(Gt *g) { return gt_u(g, 4) ? gt_u(g, GT_FLOAT) : GT_FLOAT + gt_u(g, 2); }
+
+static const char *gt_text(Gt *g, const char *fmt, ...) {
+    char *at = g->arena + g->used;
+    size_t room = GT_ARENA - g->used;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(at, room, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= room) { g->bad = 1; return "0"; }
+    g->used += (size_t)n + 1;
+    return at;
+}
+
+static void gt_bind(Gt *g, GtEnv *e, const char *s, int t, int writable) {
+    if (e->n == GT_ENV) { g->bad = 1; return; }
+    e->v[e->n].s = s;
+    e->v[e->n].t = t;
+    e->wr[e->n++] = writable;
+}
+
+/* the type C computes A op B in (integer promotions and usual arithmetic conversions) */
+static int gt_common(int a, int b) {
+    if (a >= GT_FLOAT || b >= GT_FLOAT) return a == GT_DOUBLE || b == GT_DOUBLE ? GT_DOUBLE : GT_FLOAT;
+    if (a < GT_INT || a == GT_BOOL) a = GT_INT;
+    if (b < GT_INT || b == GT_BOOL) b = GT_INT;
+    int high = a > b ? a : b;
+    return high == GT_LL && (a == GT_ULONG || b == GT_ULONG) ? GT_ULL : high; /* long long does not hold every ULong */
+}
+static int gt_narrow(int t) { return t < GT_INT || t == GT_BOOL; }
+static int gt_signed(int t) { return t == GT_INT || t == GT_LONG || t == GT_LL; }
+
+/* X where C converts it to T by itself */
+static const char *gt_to(Gt *g, GtX x, int t) {
+    if (x.t < GT_FLOAT || t >= GT_BOOL) return x.s;
+    return gt_text(g, "cl%s%d(%s)", x.t == GT_FLOAT ? "f" : "", t, x.s);
+}
+
+/* X as an operand of + - (or of * when MUL) computed in T */
+static const char *gt_mask(Gt *g, GtX x, int t, int mul) {
+    static const char *const add[] = {"0xffff", "0x3fffffff", "0x7ffffff"}, *const times[] = {"0xff", "0x7fff", "1023"};
+    if (!gt_signed(t) || (gt_narrow(x.t) && (!mul || x.t != GT_US))) return x.s;
+    int k = gt_u(g, 3);
+    return gt_text(g, "(%s & %s)", x.s, mul ? times[k] : add[k]);
+}
+
+static GtX gt_atom(Gt *g, const GtEnv *e, int integer) {
+    if (e->n && gt_u(g, 4)) {
+        for (int tries = 0; tries < 8; tries++) {
+            GtX x = e->v[gt_u(g, e->n)];
+            if (!integer || x.t < GT_FLOAT) return x;
+        }
+    }
+    if (!integer && !gt_u(g, 4)) return gt_fp[gt_u(g, GT_NFP)];
+    return gt_int[gt_u(g, GT_NINT)];
+}
+
+static GtX gt_expr(Gt *g, const GtEnv *e, int depth, int integer) {
+    static const char *const arith[] = {"+", "-", "*"}, *const divs[] = {"/", "%"}, *const bits[] = {"&", "|", "^"},
+        *const cmp[] = {"<", "<=", ">", ">=", "==", "!="}, *const logic[] = {"&&", "||"};
+    static const int shift[] = {3, 7, 15};
+    if (depth <= 0 || !gt_u(g, 8)) return gt_atom(g, e, integer);
+    int k = gt_u(g, 100);
+    GtX r, a, b;
+    if (k < 28) {
+        a = gt_expr(g, e, depth - 1, integer);
+        b = gt_expr(g, e, depth - 1, integer);
+        int op = gt_u(g, 3);
+        r.t = gt_common(a.t, b.t);
+        const char *x = gt_mask(g, a, r.t, op == 2), *y = gt_mask(g, b, r.t, op == 2);
+        r.s = gt_text(g, "(%s %s %s)", x, arith[op], y);
+    } else if (k < 34) {
+        a = gt_expr(g, e, depth - 1, 1);
+        b = gt_expr(g, e, depth - 1, 1);
+        r.t = gt_common(a.t, b.t);
+        r.s = gt_text(g, "(%s %s ((%s & 15) + 1))", a.s, divs[gt_u(g, 2)], b.s);
+    } else if (k < 43) {
+        a = gt_expr(g, e, depth - 1, 1);
+        b = gt_expr(g, e, depth - 1, 1);
+        r.t = gt_common(a.t, b.t);
+        r.s = gt_text(g, "(%s %s %s)", a.s, bits[gt_u(g, 3)], b.s);
+    } else if (k < 50) {
+        a = gt_expr(g, e, depth - 1, 1);
+        b = gt_expr(g, e, depth - 1, 1);
+        r.t = gt_common(a.t, a.t);
+        int left = gt_u(g, 2), by = shift[gt_u(g, 3)];
+        const char *x = left && gt_signed(r.t) ? gt_text(g, "(%s & 0xff)", a.s) : a.s;
+        r.s = gt_text(g, "(%s %s (%s & %d))", x, left ? "<<" : ">>", b.s, by);
+    } else if (k < 64) {
+        a = gt_expr(g, e, depth - 1, 0);
+        b = gt_expr(g, e, depth - 1, 0);
+        r.t = GT_INT;
+        r.s = gt_text(g, "(%s %s %s)", a.s, k < 58 ? cmp[gt_u(g, 6)] : logic[gt_u(g, 2)], b.s);
+    } else if (k < 73) {
+        GtX c = gt_expr(g, e, depth - 1, 0);
+        a = gt_expr(g, e, depth - 1, integer);
+        b = gt_expr(g, e, depth - 1, integer);
+        r.t = gt_common(a.t, b.t);
+        r.s = gt_text(g, "(%s ? %s : %s)", c.s, a.s, b.s);
+    } else if (k < 82) {
+        r.t = integer ? gt_u(g, GT_FLOAT) : gt_type(g);
+        a = gt_expr(g, e, depth - 1, 0);
+        const char *x = gt_to(g, a, r.t);
+        r.s = gt_text(g, "((%s)%s)", gt_name[r.t], x);
+    } else if (k < 88) {
+        a = gt_expr(g, e, depth - 1, integer);
+        int op = gt_u(g, a.t < GT_FLOAT ? 3 : 2);
+        r.t = op == 1 ? GT_INT : gt_common(a.t, a.t);
+        const char *x = op ? a.s : gt_mask(g, a, r.t, 0);
+        r.s = gt_text(g, "(%s%s)", op == 0 ? "- " : op == 1 ? "!" : "~", x);
+    } else {
+        const GtFunc *fn = g->nfuncs ? &g->fn[gt_u(g, g->nfuncs)] : 0;
+        int plain = fn && (!integer || fn->ret < GT_FLOAT);
+        for (int i = 0; plain && i < fn->n; i++) plain = fn->p[i] < GT_TYPES;
+        if (!plain) return gt_expr(g, e, depth - 1, integer);
+        const char *args = "";
+        for (int i = 0; i < fn->n; i++) {
+            a = gt_expr(g, e, depth - 2, 0);
+            const char *x = gt_to(g, a, fn->p[i]);
+            args = gt_text(g, "%s%s%s", args, i ? ", " : "", x);
+        }
+        r.t = fn->ret;
+        r.s = gt_text(g, "f%d%s(%s)", fn->id, gt_u(g, 2) ? "p" : "", args);
+    }
+    return r;
+}
+
+static const char *gt_value(Gt *g, const GtEnv *e, int depth, int t) {
+    GtX x = gt_expr(g, e, depth, 0);
+    return gt_to(g, x, t);
+}
+
+/* the object S as the target of an assignment: one in four through its address */
+static const char *gt_target(Gt *g, const char *s) { return gt_u(g, 4) ? s : gt_text(g, "*(&%s)", s); }
+
+static void gt_statements(Gt *g, const GtEnv *outer, int count, int depth, int indent) {
+    static const char *const ops[] = {"+=", "-=", "*=", "&=", "|=", "^=", "<<=", ">>="};
+    GtEnv e = *outer;
+    FILE *f = g->f;
+    for (int i = 0; i < count && !g->bad; i++) {
+        int k = gt_u(g, 100), at = gt_u(g, e.n);
+        while (!e.wr[at]) at = (at + 1) % e.n;
+        GtX v;
+        v = e.v[at];
+        if (k < 28) {
+            int t = gt_type(g);
+            const char *x = gt_value(g, &e, 3, t), *name = gt_text(g, "v%d", ++g->id);
+            fprintf(f, "%*s%s %s = %s;\n", indent, "", gt_name[t], name, x);
+            gt_bind(g, &e, name, t, 1);
+        } else if (k < 52) {
+            const char *x = gt_value(g, &e, 3, v.t), *to = gt_target(g, v.s);
+            int from = gt_u(g, e.n);
+            if (e.wr[from] && from != at && !gt_u(g, 3)) { /* the value of an assignment to another object */
+                GtX inner;
+                inner = e.v[from];
+                x = gt_value(g, &e, 3, inner.t);
+                const char *target = gt_target(g, inner.s);
+                inner.s = gt_text(g, "(%s = %s)", target, x);
+                x = gt_to(g, inner, v.t);
+            }
+            fprintf(f, "%*s%s = %s;\n", indent, "", to, x);
+        } else if (k < 68) {
+            int op = gt_u(g, v.t < GT_FLOAT ? 8 : 3);
+            GtX x = gt_expr(g, &e, 2, v.t < GT_FLOAT);
+            int c = gt_common(v.t, x.t);
+            const char *to = op == 2 || op >= 6 ? v.s : gt_target(g, v.s); /* the default x86_64 backend refuses these */
+            if (op >= 6) {
+                if (op == 6 && gt_signed(gt_common(v.t, v.t)) && v.t != GT_UC && v.t != GT_US && v.t != GT_BOOL) op = 7;
+                fprintf(f, "%*s%s %s (%s & 7);\n", indent, "", to, ops[op], x.s);
+            } else if (op >= 3 || !gt_signed(c)) fprintf(f, "%*s%s %s %s;\n", indent, "", to, ops[op], x.s);
+            else if (gt_narrow(v.t)) fprintf(f, "%*s%s %s (%s & 0x7fff);\n", indent, "", to, ops[op], x.s);
+        } else if (k < 76) {
+            if (v.t != GT_INT && v.t != GT_LONG && v.t != GT_LL)
+                fprintf(f, "%*s%s%s;\n", indent, "", v.s, v.t == GT_BOOL || gt_u(g, 2) ? "++" : "--");
+        } else if (!depth) continue;
+        else if (k < 85) {
+            fprintf(f, "%*sif (%s) {\n", indent, "", gt_expr(g, &e, 2, 0).s);
+            gt_statements(g, &e, 2, depth - 1, indent + 4);
+            fprintf(f, "%*s} else {\n", indent, "");
+            gt_statements(g, &e, 1, depth - 1, indent + 4);
+            fprintf(f, "%*s}\n", indent, "");
+        } else if (k < 93) {
+            GtEnv in = e;
+            const char *name = gt_text(g, "i%d", ++g->id);
+            gt_bind(g, &in, name, GT_INT, 0);
+            fprintf(f, "%*sfor (int %s = 0; %s < %d; %s++) {\n", indent, "", name, name, 1 + gt_u(g, 5), name);
+            gt_statements(g, &in, 2, depth - 1, indent + 4);
+            fprintf(f, "%*s}\n", indent, "");
+        } else {
+            fprintf(f, "%*sswitch (%s & 3) {\n", indent, "", gt_expr(g, &e, 2, 1).s);
+            for (int c = 0; c < 4; c++) {
+                if (c < 3) fprintf(f, "%*scase %d: {\n", indent, "", c);
+                else fprintf(f, "%*sdefault: {\n", indent, "");
+                gt_statements(g, &e, 1, 0, indent + 4);
+                fprintf(f, "%*s}\n", indent, "");
+                if (gt_u(g, 10) < 7) fprintf(f, "%*sbreak;\n", indent + 4, "");
+            }
+            fprintf(f, "%*s}\n", indent, "");
+        }
+    }
+}
+
+static void gt_fields(Gt *g, GtEnv *e, const char *object, int s) {
+    for (int i = 0; i < g->nfield[s]; i++) gt_bind(g, e, gt_text(g, "%s.m%d", object, i), g->field[s][i], 1);
+}
+
+static void gt_show(Gt *g, GtX x) {
+    int file = !gt_u(g, 3), width = gt_u(g, 24);
+    const char *to = file ? "file" : "stdout";
+    if (x.t < GT_FLOAT) fprintf(g->f, "    pi(%s, \"%s\", %d, (unsigned long long)%s);\n", to, x.s, width, x.s);
+    else fprintf(g->f, "    pd(%s, \"%s\", %d, %s);\n", to, x.s, width, x.s);
+}
+
+static GtX gt_constant(Gt *g, int t) {
+    int k = gt_u(g, t < GT_FLOAT ? GT_NINT : GT_NINT + GT_NFP);
+    return k < GT_NINT ? gt_int[k] : gt_fp[k - GT_NINT];
+}
+
+static void gt_program(Gt *g) {
+    static const char *const lo[10] = {"-129", "-1", "-32769", "-1", "-2147483649.0", "-1", "-9223372036854775808.0", "-1",
+        "-9223372036854775808.0", "-1"}, *const hi[10] = {"127", "255", "32767", "65535", "2147483647.0", "4294967295.0",
+        "9223372036854774784.0", "18446744073709549568.0", "9223372036854774784.0", "18446744073709549568.0"};
+    static const int counts[] = {1, 2, 3, 4, 6, 9};
+    FILE *f = g->f;
+    GtEnv globals;
+    globals.n = 0;
+    fputs("#include <stdio.h>\n#include <string.h>\n" GT_LONGS
+          "static void pi(FILE *f, const char *n, int w, unsigned long long v) { fprintf(f, \"%-6s %*llx|%016llx\\n\", n, w, v, v); }\n"
+          "static void pd(FILE *f, const char *n, int w, double d) { unsigned long long b; memcpy(&b, &d, 8); if (d != d) b = 1; pi(f, n, w, b); }\n", f);
+    for (int t = 0; t < 10; t++) {
+        fprintf(f, "static double cl%d(double d) { return d > %s && d < %s ? d : 3.75; }\n", t, lo[t], hi[t]);
+        fprintf(f, "static float clf%d(float d) { return d > %s && d < %s ? d : 3.75f; }\n", t, lo[t], hi[t]);
+    }
+    for (int s = 0; s < GT_STRUCTS; s++) {
+        g->nfield[s] = 1 + gt_u(g, GT_FIELDS);
+        fprintf(f, "struct S%d {", s);
+        for (int i = 0; i < g->nfield[s]; i++) {
+            g->field[s][i] = gt_type(g);
+            fprintf(f, " %s m%d;", gt_name[g->field[s][i]], i);
+        }
+        fputs(" };\n", f);
+    }
+    for (int i = 0; i < 4; i++) {
+        int t = gt_type(g);
+        const char *name = gt_text(g, "g%d", i);
+        fprintf(f, "static %s %s = %s;\n", gt_name[t], name, gt_constant(g, t).s);
+        gt_bind(g, &globals, name, t, 0);
+    }
+    int et = gt_type(g);
+    fprintf(f, "static %s ga[8] = {", gt_name[et]);
+    for (int i = 0; i < 6; i++) fprintf(f, "%s%s", i ? ", " : "", gt_constant(g, et).s);
+    fputs("};\n", f);
+    int nf = 3 + gt_u(g, GT_FUNCS - 2);
+    for (int k = 0; k < nf && !g->bad; k++) {
+        GtFunc *fn = &g->fn[k];
+        GtEnv e = globals; /* read only: a call in an expression has no side effect */
+        fn->id = ++g->id;
+        fn->ret = gt_type(g);
+        fn->n = counts[gt_u(g, 6)];
+        const char *sig = "", *types = "";
+        for (int i = 0; i < fn->n; i++) {
+            fn->p[i] = gt_u(g, 5) ? gt_type(g) : GT_TYPES + gt_u(g, GT_STRUCTS);
+            const char *type = fn->p[i] < GT_TYPES ? gt_name[fn->p[i]] : gt_text(g, "struct S%d", fn->p[i] - GT_TYPES);
+            const char *name = gt_text(g, "p%d", ++g->id);
+            sig = gt_text(g, "%s%s%s %s", sig, i ? ", " : "", type, name);
+            types = gt_text(g, "%s%s%s", types, i ? ", " : "", type);
+            if (fn->p[i] < GT_TYPES) gt_bind(g, &e, name, fn->p[i], 1);
+            else gt_fields(g, &e, name, fn->p[i] - GT_TYPES);
+        }
+        gt_bind(g, &e, gt_text(g, "ga[%d]", gt_u(g, 8)), et, 0);
+        fprintf(f, "static %s f%d(%s) {\n", gt_name[fn->ret], fn->id, sig);
+        gt_statements(g, &e, 3 + gt_u(g, 5), 2, 4);
+        fprintf(f, "    return %s;\n}\n", gt_value(g, &e, 3, fn->ret));
+        fprintf(f, "static %s (*f%dp)(%s) = f%d;\n", gt_name[fn->ret], fn->id, types, fn->id);
+        g->nfuncs = k + 1;
+    }
+    GtEnv e = globals;
+    for (int i = 0; i < e.n; i++) e.wr[i] = 1;
+    fputs("int main(int argc, char **argv) {\n    char path[2048], line[128];\n    (void)argc;\n"
+          "    snprintf(path, sizeof path, \"%s.txt\", argv[0]);\n    FILE *file = fopen(path, \"wb\");\n    if (!file) return 3;\n", f);
+    for (int s = 0; s < GT_STRUCTS; s++) {
+        fprintf(f, "    struct S%d s%d = {", s, s);
+        for (int i = 0; i < g->nfield[s]; i++) {
+            GtX c = g->field[s][i] < GT_FLOAT ? gt_int[gt_u(g, GT_NINT)] : gt_fp[gt_u(g, GT_NFP)];
+            fprintf(f, "%s%s", i ? ", " : "", c.s);
+        }
+        fputs("};\n", f);
+        gt_fields(g, &e, gt_text(g, "s%d", s), s);
+    }
+    for (int k = 0; k < 2 * g->nfuncs && !g->bad; k++) {
+        const GtFunc *fn = &g->fn[k / 2];
+        const char *args = "";
+        for (int i = 0; i < fn->n; i++) {
+            const char *x = fn->p[i] < GT_TYPES ? gt_value(g, &e, 1, fn->p[i]) : gt_text(g, "s%d", fn->p[i] - GT_TYPES);
+            args = gt_text(g, "%s%s%s", args, i ? ", " : "", x);
+        }
+        GtX r = {gt_text(g, "r%d", k), fn->ret};
+        fprintf(f, "    %s %s = f%d%s(%s);\n", gt_name[fn->ret], r.s, fn->id, k & 1 ? "p" : "", args);
+        gt_show(g, r);
+        gt_bind(g, &e, r.s, r.t, 1);
+    }
+    gt_statements(g, &e, 6, 2, 4);
+    for (int i = 0; i < e.n; i++) gt_show(g, e.v[i]);
+    for (int i = 0; i < 8; i++) {
+        GtX x = {gt_text(g, "ga[%d]", i), et};
+        gt_show(g, x);
+    }
+    fputs("    if (fclose(file) || !(file = fopen(path, \"rb\"))) return 4;\n    while (fgets(line, sizeof line, file)) fputs(line, stdout);\n"
+          "    fclose(file);\n    return remove(path) ? 5 : 0;\n}\n", f);
+}
+
+/* a program that exits 0 when gt_common names the type of A + B for every pair, by its size, its sign and whether half
+ * of 1 is there; the pairs.  WRONG makes the table name another type: 1 int for float, 2 long long for the unsigned
+ * one of ULong + long long. */
+int gen_cprog_typed_table(const char *out_path, int wrong) {
+    FILE *f = fopen(out_path, "wb");
+    if (!f) return -1;
+    fputs("#include <stdio.h>\n" GT_LONGS "int main(void) {\n    int bad = 0;\n", f);
+    int pairs = 0;
+    for (int a = 0; a < GT_TYPES; a++)
+        for (int b = 0; b < GT_TYPES; b++) {
+            int t = gt_common(a, b);
+            if (wrong == 1 && t == GT_FLOAT) t = GT_INT;
+            if (wrong == 2 && t == GT_ULL && a != GT_ULL && b != GT_ULL) t = GT_LL;
+            fprintf(f, "    if (sizeof((%s)1 + (%s)1) != %d || ((%s)0 - (%s)1 < 0) != %d || ((((%s)1 + (%s)0) / 2) != 0) != %d) { bad++; puts(\"%s + %s\"); }\n",
+                    gt_name[a], gt_name[b], t == GT_INT || t == GT_UINT || t == GT_FLOAT ? 4 : 8, gt_name[a], gt_name[b],
+                    t >= GT_FLOAT || gt_signed(t), gt_name[a], gt_name[b], t >= GT_FLOAT, gt_name[a], gt_name[b]);
+            pairs++;
+        }
+    fprintf(f, "    printf(\"TYPE_TABLE bad=%%d pairs=%d\\n\", bad);\n    return bad != 0;\n}\n", pairs);
+    return fclose(f) ? -1 : pairs;
+}
+
+int gen_cprog_typed(uint64_t seed, const char *out_path) {
+    Gt *g = calloc(1, sizeof *g);
+    if (!g) return -1;
+    g->r.s = seed * 0x9e3779b97f4a7c15ULL + 1;
+    for (int i = 0; i < 4; i++) gc_next(&g->r); /* neighbouring seeds start alike */
+    g->arena = malloc(GT_ARENA);
+    g->f = out_path ? fopen(out_path, "wb") : stdout;
+    int bad = !g->arena || !g->f;
+    if (!bad) {
+        gt_program(g);
+        bad = g->bad || ferror(g->f);
+    }
+    if (g->f && out_path && fclose(g->f)) bad = 1;
+    free(g->arena);
+    free(g);
+    return bad ? -1 : 0;
+}

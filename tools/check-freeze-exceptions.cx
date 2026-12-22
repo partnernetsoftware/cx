@@ -1,14 +1,17 @@
 /* cx tools/check-freeze-exceptions.cx -- no freeze exception outlives its expiry.
  * Reads facts/freeze-exceptions.tsv (id, clause, scope, owner, approved_by, expires_version, reason) and
- * the build version from VERSION.  A row whose expires_version is older than the build version fails;
- * a row expiring at the build version is still valid.  Duplicate ids, a wrong header, a row without its
+ * the build version from VERSION.  A row fails once the build version reaches its expires_version:
+ * expires_version vX means the row must be gone before vX is built.  Duplicate ids, a wrong header, a row without its
  * seven fields and a version that is not vA.B.C refuse the table.  Every run first replays fixed
  * fixtures (positive and negative controls) so the comparison cannot drift silently.  Every other
  * facts/*.tsv with a column named "expires" or "expires_version" is checked the same way (vA.B.C on every
- * row, none older than the build), except the facts/legacy-exempt.tsv ledger.
+ * row, none at or below the build), except the facts/legacy-exempt.tsv ledger, which
+ * tools/check-legacy-freeze.cx checks at commit time.  A row of a ratchet table that carries
+ * "expires=vX" in a key=value note (kind=raise;...;expires=vX;...) is checked too, see check_raises.
  * Usage: check-freeze-exceptions
- * Prints "FREEZE_EXCEPTIONS PASS rows=<n> tables=<t> table_rows=<m> version=<v> selftest=<k>/<k>" or names
- * each expired row. */
+ * Prints "FREEZE_EXCEPTIONS PASS rows=<n> tables=<t> table_rows=<m> raises=<r> version=<v> selftest=<k>/<k>"
+ * or names each expired row. */
+#pragma cx use tape_raise
 
 #define FREEZE_HEADER "id\tclause\tscope\towner\tapproved_by\texpires_version\treason\n"
 enum { MAX_ROWS = 64, ID_LEN = 64, TABLE_MAX = 65536 };
@@ -63,7 +66,7 @@ static int check_table(const char *text, const char *version, int quiet, int *ro
         }
         memcpy(ids[n], f[0], len[0]);
         ids[n++][len[0]] = 0;
-        if (exp < build) {
+        if (exp <= build) {
             expired++;
             if (!quiet) printf("FREEZE_EXCEPTIONS FAIL id=%s expires=%.*s version=%s\n", ids[n - 1], (int)len[5], f[5],
                                version);
@@ -108,7 +111,7 @@ static int check_expiry(const char *text, const char *version, const char *name,
             return 2;
         }
         ++*rows;
-        if (exp < build) {
+        if (exp <= build) {
             expired++;
             if (!quiet) printf("FREEZE_EXCEPTIONS FAIL table=%s row=%.*s expires=%.*s version=%s\n", name,
                                (int)strcspn(p, "\t"), p, (int)(ve - v), v, version);
@@ -117,10 +120,131 @@ static int check_expiry(const char *text, const char *version, const char *name,
     return expired ? 1 : 0;
 }
 
+/* a ratchet table: every row is the header's numbers, then at most one key=value note.  A table with a note
+ * cell (one starting "kind=") is read, and each note is checked: no key twice, no empty value, an expires= value
+ * of the form vA.B.C.  A kind=raise note must pass tape_raise_parse (tools/tape_raise.cx).  An expired raise
+ * fails while it is still in force: for each column it raised above the row before it, the raise ends at the
+ * first later row back at or below that row's value, and a later raise of the same column is judged on its
+ * own.  Any other note with an expiry fails once expired.  0 every row valid, 1 an expired row in force,
+ * 2 malformed, 3 not a table with notes; *rows gets the rows with an expiry. */
+enum { RAISE_ROWS = 512, RAISE_COLS = 8, RAISE_NOTE = 512 };
+static int raise_refuse(int quiet, const char *name, int row, const char *why) {
+    if (!quiet) fprintf(stderr, "FREEZE_EXCEPTIONS REFUSE %s row %d: %s\n", name, row, why);
+    return 2;
+}
+
+/* the value of KEY in the note NOTE into OUT (CAP bytes): 1, 0 when the key is absent, -1 when its value is
+ * too long for OUT (an empty value is refused before) */
+static int note_field(const char *note, const char *key, char *out, size_t cap) {
+    size_t kl = strlen(key);
+    for (const char *c = note; *c;) {
+        const char *semi = strchr(c, ';');
+        size_t len = semi ? (size_t)(semi - c) : strlen(c);
+        if (len > kl + 1 && !strncmp(c, key, kl) && c[kl] == '=') {
+            if (len - kl - 1 >= cap) return -1;
+            memcpy(out, c + kl + 1, len - kl - 1);
+            out[len - kl - 1] = 0;
+            return 1;
+        }
+        c = semi ? semi + 1 : c + len;
+    }
+    return 0;
+}
+
+static int check_raises(const char *text, const char *version, const char *name, int quiet, int *rows) {
+    static long long num[RAISE_ROWS][RAISE_COLS];
+    static char note[RAISE_ROWS][RAISE_NOTE];
+    long long build;
+    char tag[40], why[256];
+    *rows = 0;
+    if (!parse_version(version, strlen(version), 0, &build) || snprintf(tag, sizeof tag, "v%s", version) >= (int)sizeof tag)
+        return 2;
+    const char *p = strchr(text, '\n');
+    if (!p || !strstr(text, "\tkind=")) return 3;
+    int ncol = 1;
+    for (const char *q = text; q < p; q++) ncol += *q == '\t';
+    if (ncol > RAISE_COLS) return raise_refuse(quiet, name, 1, "too many columns");
+    int n = 0;
+    for (p++; *p; n++) {
+        const char *end = strchr(p, '\n');
+        if (!end || n == RAISE_ROWS) return raise_refuse(quiet, name, n + 2, "unterminated or too many rows");
+        int k = 0;
+        note[n][0] = 0;
+        for (const char *c = p, *q = p;; q++) {
+            if (q != end && *q != '\t') continue;
+            size_t len = (size_t)(q - c);
+            if (k < ncol) {
+                long long v = 0;
+                if (!len || len > 12) return raise_refuse(quiet, name, n + 2, "a number column is empty or too long");
+                for (const char *d = c; d < q; d++) {
+                    if (*d < '0' || *d > '9') return raise_refuse(quiet, name, n + 2, "a number column is not a number");
+                    v = v * 10 + (*d - '0');
+                }
+                num[n][k] = v;
+            } else if (k == ncol && len && len < RAISE_NOTE) {
+                memcpy(note[n], c, len);
+                note[n][len] = 0;
+            } else {
+                return raise_refuse(quiet, name, n + 2, "more than one note, or an empty or overlong note");
+            }
+            k++;
+            if (q == end) break;
+            c = q + 1;
+        }
+        if (k < ncol) return raise_refuse(quiet, name, n + 2, "fewer columns than the header");
+        p = end + 1;
+    }
+    int expired = 0;
+    for (int i = 0; i < n; i++) {
+        if (!note[i][0]) continue;
+        /* every key once, every value present */
+        for (const char *c = note[i]; *c;) {
+            const char *semi = strchr(c, ';'), *eq = strchr(c, '=');
+            size_t len = semi ? (size_t)(semi - c) : strlen(c);
+            if (!eq || eq >= c + len || eq == c || eq + 1 == c + len)
+                return raise_refuse(quiet, name, i + 2, "a note field without key or value");
+            size_t kl = (size_t)(eq - c);
+            for (const char *d = note[i]; d < c;) {
+                const char *s2 = strchr(d, ';');
+                if (!strncmp(d, c, kl + 1)) return raise_refuse(quiet, name, i + 2, "a note key given twice");
+                d = s2 ? s2 + 1 : c;
+            }
+            c = semi ? semi + 1 : c + len;
+        }
+        struct TapeRaise r;
+        int raise = tape_raise_parse(note[i], tag, &r, why, sizeof why);
+        if (raise < 0) return raise_refuse(quiet, name, i + 2, why);
+        char exp_text[32];
+        int has = note_field(note[i], "expires", exp_text, sizeof exp_text);
+        if (has < 0) return raise_refuse(quiet, name, i + 2, "expires is too long");
+        if (!has) continue;
+        long long exp;
+        if (!parse_version(exp_text, strlen(exp_text), 1, &exp))
+            return raise_refuse(quiet, name, i + 2, "expires is not vA.B.C");
+        ++*rows;
+        if (exp > build) continue;
+        int held = !raise || i == 0, raised = 0;
+        for (int c = 0; !held && c < ncol; c++) {
+            if (num[i][c] <= num[i - 1][c]) continue;
+            raised = 1;
+            int closed = 0;
+            for (int j = i + 1; j < n && !closed; j++) closed = num[j][c] <= num[i - 1][c];
+            if (!closed) held = 1;
+        }
+        if (!held && !raised) held = 1;
+        if (held) {
+            expired++;
+            if (!quiet) printf("FREEZE_EXCEPTIONS FAIL table=%s row=%d %s expires=%s version=%s\n", name, i + 2,
+                               raise ? "raise_in_force" : "expired", exp_text, version);
+        }
+    }
+    return expired ? 1 : 0;
+}
+
 /* fixed fixtures: the expected result of each, positive and negative */
 static int self_test(int *cases) {
     static const struct { const char *text, *version; int want; } t[] = {
-        {FREEZE_HEADER "A\tF1\ts\to\tcc\tv0.5.142\tr\n", "0.5.142", 0},             /* expires at the build */
+        {FREEZE_HEADER "A\tF1\ts\to\tcc\tv0.5.142\tr\n", "0.5.142", 1},             /* expires at the build */
         {FREEZE_HEADER "A\tF1\ts\to\tcc\tv0.5.143\tr\n", "0.5.142", 0},             /* later */
         {FREEZE_HEADER "A\tF1\ts\to\tcc\tv0.5.141\tr\n", "0.5.142", 1},             /* one patch older */
         {FREEZE_HEADER "A\tF1\ts\to\tcc\tv0.5.99\tr\n", "0.5.142", 1},              /* numeric, not text */
@@ -141,20 +265,55 @@ static int self_test(int *cases) {
     /* any other table: the expiry column is found by name, wherever it sits */
     static const struct { const char *text; int want; } g[] = {
         {"target\tstatus\texpires\treason\nx\tO\tv0.5.141\tr\n", 1},      /* expired */
-        {"target\tstatus\texpires\treason\nx\tO\tv0.5.142\tr\n", 0},      /* at the build */
+        {"target\tstatus\texpires\treason\nx\tO\tv0.5.142\tr\n", 1},      /* at the build */
+        {"target\tstatus\texpires\treason\nx\tO\tv0.5.143\tr\n", 0},      /* after it */
         {"id\texpires_version\nA\tv0.5.150\nB\tv0.4.9\n", 1},                /* second row expired */
         {"a\tb\nx\ty\n", 3},                                                  /* no expiry column */
         {"id\texpires\nA\tv0.5.150\textra\n", 2},                           /* field count */
         {"id\texpires\nA\t0.5.150\n", 2},                                    /* no leading v */
     };
-    int n = (int)(sizeof t / sizeof t[0]), m = (int)(sizeof g / sizeof g[0]), ok = 0, rows;
-    for (int i = 0; i < n + m; i++) {
-        int want = i < n ? t[i].want : g[i - n].want;
-        int got = i < n ? check_table(t[i].text, t[i].version, 1, &rows) : check_expiry(g[i - n].text, "0.5.142", "fixture", 1, &rows);
+    /* ratchet tables: an expired raise fails while the newest row still holds a metric it raised */
+#define RH "compile\timage\n1535\t1323\n"
+#define RX(v, e) "\tkind=raise;version=" v ";commit=abcdef1;approver=cc;expires=" e ";reason=r\n"
+#define R142 RX("v0.5.141", "v0.5.142")
+    static const struct { const char *text; int want; } k[] = {
+        {RH "1620\t1323" R142, 1},                                      /* expires at the build, still raised */
+        {RH "1620\t1323" RX("v0.5.140", "v0.5.141"), 1},                /* older, still raised */
+        {RH "1620\t1323" RX("v0.5.142", "v0.5.143"), 0},                /* not yet expired */
+        {RH "1620\t1335" R142 "1535\t1323\n", 0},                       /* both columns back */
+        {RH "1620\t1335" R142 "1535\t1335\n", 1},                       /* image still raised */
+        {RH "1620\t1335" R142 "1620\t1323\n", 1},                       /* compile still raised */
+        {RH "1620\t1323" R142 "1500\t1323\n", 0},                       /* tightened past it */
+        {RH "1620\t1323" R142 "1620\t1335" R142 "1620\t1323\n1535\t1323\n", 0},
+        /* back once, then a new raise of the same column: the first raise ended, the new one stands alone */
+        {RH "1620\t1323" R142 "1535\t1323\n1590\t1323" RX("v0.5.142", "v0.5.143"), 0},
+        {RH "1620\t1323" R142 "1535\t1323\n1590\t1323" R142, 1},
+        {RH "1620\t1323\tkind=correction;expires=v0.5.142\n", 1},       /* any other note: by date */
+        {"compile\timage\n1620\t1323" R142, 1},                          /* a first row has no earlier bound */
+        /* malformed: refused */
+        {RH "1620\t1323" RX("v0.5.141", "v0.5"), 2},
+        {RH "1620\t1323\tkind=correction;expires=\n", 2},                /* empty expiry */
+        {RH "1620\t1323\tkind=correction;expires=;reason=r\n", 2},
+        {RH "1620\t1323\tkind=correction;expires=v0.5.1420000000000000000000000000\n", 2}, /* too long */
+        {RH "1620\t1323\tkind=raise;version=v0.5.141;commit=abcdef1;approver=cc;expires=v0.5.142;reason=r;"
+            "expires=v0.5.150\n", 2},                                    /* a key twice */
+        {RH "1620" R142, 2},                                             /* a number column missing */
+        {RH "16x0\t1323" R142, 2},                                       /* not a number */
+        {RH "1620\t1323\tkind=raise;version=v0.5.141;approver=cc;expires=v0.5.142;reason=r\n", 2}, /* no commit */
+        {RH "1620\t1323\tkind=raise;version=v0.5.141;commit=abcdef1;approver=cc;reason=r\n", 2}, /* no expiry */
+        {RH "1620\t1323\n", 3},                                          /* no notes */
+    };
+    int n = (int)(sizeof t / sizeof t[0]), m = (int)(sizeof g / sizeof g[0]), q = (int)(sizeof k / sizeof k[0]);
+    int ok = 0, rows;
+    for (int i = 0; i < n + m + q; i++) {
+        int want = i < n ? t[i].want : i < n + m ? g[i - n].want : k[i - n - m].want;
+        int got = i < n       ? check_table(t[i].text, t[i].version, 1, &rows)
+                  : i < n + m ? check_expiry(g[i - n].text, "0.5.142", "fixture", 1, &rows)
+                              : check_raises(k[i - n - m].text, "0.5.142", "fixture", 1, &rows);
         if (got == want) ok++;
         else fprintf(stderr, "FREEZE_EXCEPTIONS SELFTEST case=%d got=%d want=%d\n", i, got, want);
     }
-    *cases = n + m;
+    *cases = n + m + q;
     return ok;
 }
 
@@ -186,7 +345,7 @@ int main(int argc, char **argv) {
        commits resolve against (tools/check-legacy-freeze.cx enforces its expiry at commit time) */
     DIR *d = opendir("facts");
     if (!d) { fputs("FREEZE_EXCEPTIONS REFUSE cannot list facts\n", stderr); return 2; }
-    int tables = 0, other = 0;
+    int tables = 0, other = 0, raises = 0;
     struct dirent *de;
     while ((de = readdir(d)) != 0) {
         size_t n = strlen(de->d_name);
@@ -197,7 +356,12 @@ int main(int argc, char **argv) {
         static char text[1 << 20];
         snprintf(path, sizeof path, "facts/%s", de->d_name);
         if (!read_file(path, text, sizeof text)) { fprintf(stderr, "FREEZE_EXCEPTIONS REFUSE cannot read %s\n", path); rc = 2; continue; }
-        int r, k = check_expiry(text, version, path, 0, &r);
+        int r, k = check_raises(text, version, path, 0, &r);
+        if (k != 3) {
+            raises += r;
+            if (k > rc) rc = k;
+        }
+        k = check_expiry(text, version, path, 0, &r);
         if (k == 3) continue;
         tables++;
         other += r;
@@ -205,7 +369,7 @@ int main(int argc, char **argv) {
     }
     closedir(d);
     if (rc == 0)
-        printf("FREEZE_EXCEPTIONS PASS rows=%d tables=%d table_rows=%d version=%s selftest=%d/%d\n", rows, tables, other,
-               version, passed, cases);
+        printf("FREEZE_EXCEPTIONS PASS rows=%d tables=%d table_rows=%d raises=%d version=%s selftest=%d/%d\n", rows,
+               tables, other, raises, version, passed, cases);
     return rc;
 }

@@ -9,6 +9,7 @@
  */
 
 #pragma cx use gate_tmp
+#pragma cx use prepush_calibration
 
 static int start_direct(char **av) {
     int pid = fork();
@@ -883,6 +884,8 @@ static int run_unix_checks(const char *mname, const char *target) {
         maybe_codesign(darwin, p_gc);
         char *rgc[9]; rgc[0]=p_gc; rgc[1]=p_fresh; rgc[2]="--target"; rgc[3]=(char *)target; rgc[4]="--seed"; rgc[5]="1"; rgc[6]="--count"; rgc[7]="25"; rgc[8]=0;
         UNIX_STEP("gen-cprog", run_direct(rgc));
+        char *rgt[] = {p_gc, p_fresh, "--target", (char *)target, "--typed", "--seed", "1", "--count", "40", 0};
+        UNIX_STEP("gen-cprog-typed", run_direct(rgt));
     }
     return 0;
 }
@@ -928,6 +931,262 @@ static int kit_sources(char **av, int at, char store[][256]) {
     }
     fclose(f);
     return n ? at : -1;
+}
+
+static int r4_git_sha(char **av, char sha[41]) {
+    char *out = 0;
+    size_t n = 0;
+    int rc = cx_runv_timeout(av, 6, &out, &n);
+    int ok = !rc && n == 41 && out[40] == '\n' && strspn(out, "0123456789abcdef") == 40;
+    if (ok) { memcpy(sha, out, 40); sha[40] = 0; }
+    else fprintf(stderr, "TAPE_BUILD FAIL git %s rc=%d %s\n", av[1], rc, out ? out : "");
+    free(out);
+    return !ok;
+}
+
+static int r4_find_parent(const char *ref, const char *before) {
+    char head[41], base[41], archive[512], src[512], spec[160], version_ref[80];
+    char *head_cmd[] = {"git", "rev-parse", "HEAD", 0};
+    if (r4_git_sha(head_cmd, head)) return 1;
+    char *fetch[] = {"timeout", "70", "git", "fetch", "--deepen=64", "--no-tags", "origin", head, spec, 0};
+    if (!strncmp(ref, "refs/heads/lane/", 16) && strncmp(ref, "refs/heads/lane/freeze-", 23)) {
+        size_t len = 0;
+        char *ver = cx_read("VERSION", &len);
+        if (!ver) return 1;
+        ver[strcspn(ver, "\r\n")] = 0;
+        int dots = 0;
+        for (const char *p = ver; *p; p++) if (*p == '.') dots++;
+        int bad = dots != 2 || strspn(ver, "0123456789.") != strlen(ver) ||
+            cx_fmt(version_ref, sizeof version_ref, "refs/remotes/origin/v%s", ver) ||
+            cx_fmt(spec, sizeof spec, "refs/heads/v%s:%s", ver, version_ref);
+        free(ver);
+        if (bad || run_direct(fetch)) return 1;
+        char *merge[] = {"git", "merge-base", head, version_ref, 0};
+        if (r4_git_sha(merge, base)) return 1;
+    } else if (!strncmp(ref, "refs/heads/v", 12)) {
+        if (strlen(before) != 40 || strspn(before, "0123456789abcdef") != 40) return 2;
+        if (strspn(before, "0") == 40) {
+            printf("TAPE_BUILD_RELATIVE SKIP reason=version-branch-created\n");
+            return 0;
+        }
+        strcpy(base, before);
+        strcpy(spec, before);
+        if (run_direct(fetch)) return 1;
+    } else {
+        fprintf(stderr, "TAPE_BUILD FAIL unsupported parent ref=%s\n", ref);
+        return 2;
+    }
+    if (!strcmp(base, head)) {
+        printf("TAPE_BUILD_RELATIVE SKIP reason=identical-head\n");
+        return 0;
+    }
+    char *ancestor[] = {"timeout", "6", "git", "merge-base", "--is-ancestor", base, head, 0};
+    if (run_direct(ancestor) || wpath(archive, sizeof archive, "r4-parent.tar") ||
+        wpath(src, sizeof src, "r4-parent-src") || mkdir(src, 0700)) return 1;
+    char *pack[] = {"timeout", "20", "git", "archive", "-o", archive, base, 0};
+    char *unpack[] = {"timeout", "20", "tar", "-xf", archive, "-C", src, 0};
+    if (run_direct(pack) || run_direct(unpack) || unlink(archive)) return 1;
+    char lock[600];
+    if (cx_fmt(lock, sizeof lock, "%s/std.lock.tsv", src)) return 1;
+    size_t len = 0;
+    char *pin = cx_read(lock, &len);
+    if (!pin) return 1;
+    pin[strcspn(pin, "\r\n")] = 0;
+    const char *output = getenv("GITHUB_OUTPUT");
+    FILE *f = output && strlen(pin) == 40 && strspn(pin, "0123456789abcdef") == 40 ? fopen(output, "a") : 0;
+    int ok = f && fprintf(f, "parent=%s\npin=%s\n", base, pin) > 0;
+    if (f && fclose(f)) ok = 0;
+    free(pin);
+    return !ok;
+}
+
+static int r4_parent_cmp(char *g2, char *g3) {
+    char *av[] = {"cmp", "-s", g2, g3, 0};
+    return run_direct(av);
+}
+
+/* Run the production generation chain. The seed's output is G1, not G2. */
+static int r4_parent_generations(const char *boot, const char *target, char *g1, char *g2, char *g3) {
+    char sources[KIT_MAX_SOURCES][256];
+    char *av[KIT_MAX_SOURCES + 10] = {"timeout", "85", "sh", (char *)boot, "-O2", "-b",
+                                     (char *)target, "-o", g1};
+    int n = kit_sources(av, 9, sources);
+    if (n < 0) return 1;
+    av[n] = 0;
+    if (run_direct(av)) return 1;
+    for (int i = 4; i <= n; i++) av[i - 1] = av[i];
+    av[2] = g1; av[7] = g2;
+    if (run_direct(av)) return 1;
+    av[2] = g2; av[7] = g3;
+    return run_direct(av) || r4_parent_cmp(g2, g3);
+}
+
+/* Run against a pinned seed older than this source tree; a fixture where all
+ * three outputs happen to match cannot catch the off-by-one generation bug. */
+static int r4_parent_selftest(const char *boot) {
+    char dir[512], g1[560], g2[560], g3[560];
+    if (wpath(dir, sizeof dir, "r4-generations.XXXXXX") || !mkdtemp(dir) ||
+        cx_fmt(g1, sizeof g1, "%s/g1", dir) || cx_fmt(g2, sizeof g2, "%s/g2", dir) ||
+        cx_fmt(g3, sizeof g3, "%s/g3", dir)) return 1;
+    const char *target = "lnx/x86_64";
+#if defined(__aarch64__)
+    target = "lnx/arm64";
+#endif
+    int ok = !r4_parent_generations(boot, target, g1, g2, g3) &&
+             r4_parent_cmp(g1, g2) == 1 && r4_parent_cmp(g2, g3) == 0 && r4_parent_cmp(g2, g1) == 1;
+    unlink(g1); unlink(g2); unlink(g3); rmdir(dir);
+    if (!ok) {
+        fprintf(stderr, "TAPE_BUILD_GENERATIONS FAIL expected G1!=G2 and G2==G3\n");
+        return 1;
+    }
+    printf("TAPE_BUILD_GENERATIONS G1_G2=REFUSED G2_G3=PASS G2_WRONG_G3=REFUSED\n");
+    return 0;
+}
+
+/* A MIDR field as the kernel prints it: 0x and hexadecimal digits, nothing else. */
+static int r4_midr_hex(const char *v) {
+    if (v[0] != '0' || v[1] != 'x' || !v[2]) return 0;
+    for (v += 2; *v; v++)
+        if (!((*v >= '0' && *v <= '9') || (*v >= 'a' && *v <= 'f') || (*v >= 'A' && *v <= 'F'))) return 0;
+    return 1;
+}
+
+/* The runner CPU from the text of /proc/cpuinfo: the first "model name" or, where an ARM64 kernel gives
+ * no name, the first MIDR implementer and part when both are 0x and hexadecimal digits; "unknown" otherwise.  A quote or control byte in
+ * the name becomes '?', so the name stays one quoted field.  *CORES counts the "processor" entries. */
+static void r4_cpu_parse(const char *text, char model[256], int *cores) {
+    char implementer[16] = "", part[16] = "";
+    strcpy(model, "unknown");
+    *cores = 0;
+    int named = 0;
+    for (const char *line = text; line && *line; line = strchr(line, '\n') ? strchr(line, '\n') + 1 : 0) {
+        const char *end = strchr(line, '\n');
+        if (!end) end = line + strlen(line);
+        const char *colon = memchr(line, ':', (size_t)(end - line));
+        if (!colon) continue;
+        size_t klen = (size_t)(colon - line);
+        while (klen && (line[klen - 1] == ' ' || line[klen - 1] == '\t')) klen--;
+        const char *v = colon + 1, *vend = end;
+        while (v < vend && (*v == ' ' || *v == '\t')) v++;
+        while (vend > v && (vend[-1] == '\r' || vend[-1] == ' ' || vend[-1] == '\t')) vend--;
+        size_t vlen = (size_t)(vend - v);
+        if (klen == 9 && !memcmp(line, "processor", 9)) (*cores)++;
+        if (!vlen || named) continue;
+        if (klen == 10 && !memcmp(line, "model name", 10)) {
+            if (vlen > 255) vlen = 255;
+            for (size_t i = 0; i < vlen; i++) {
+                unsigned char ch = (unsigned char)v[i];
+                model[i] = ch == '"' || ch == '\\' || ch < 32 || ch == 127 ? '?' : (char)ch;
+            }
+            model[vlen] = 0;
+            named = 1;
+        } else if (klen == 15 && !memcmp(line, "CPU implementer", 15) && !*implementer && vlen < sizeof implementer) {
+            memcpy(implementer, v, vlen);
+            implementer[vlen] = 0;
+        } else if (klen == 8 && !memcmp(line, "CPU part", 8) && !*part && vlen < sizeof part) {
+            memcpy(part, v, vlen);
+            part[vlen] = 0;
+        }
+    }
+    if (!named && r4_midr_hex(implementer) && r4_midr_hex(part))
+        snprintf(model, 256, "ARM implementer=%s part=%s", implementer, part);
+}
+
+static void r4_cpu_model(char model[256], int *cores) {
+    size_t n = 0;
+    char *text = 0;
+    FILE *f = fopen("/proc/cpuinfo", "r");
+    if (f) {
+        size_t cap = 0;
+        for (;;) {
+            if (n + 4096 + 1 > cap) {
+                char *grown = realloc(text, cap = cap ? cap * 2 : 65536);
+                if (!grown) break;
+                text = grown;
+            }
+            size_t got = fread(text + n, 1, 4096, f);
+            n += got;
+            if (!got) break;
+        }
+        fclose(f);
+    }
+    if (text) text[n] = 0;
+    r4_cpu_parse(text ? text : "", model, cores);
+    free(text);
+}
+
+/* r4_cpu_parse on fixed cpuinfo texts: an x86 runner, an ARM64 runner without a name, a name holding a
+ * quote and a CR, a name with no value, an implementer without a part, nothing */
+static int r4_cpu_selftest(void) {
+    static const struct { const char *text; const char *model; int cores; } t[] = {
+        {"processor\t: 0\nvendor_id\t: AuthenticAMD\nmodel name\t: AMD EPYC 7763 64-Core Processor\n\n"
+         "processor\t: 1\nmodel name\t: AMD EPYC 7763 64-Core Processor\n", "AMD EPYC 7763 64-Core Processor", 2},
+        {"processor\t: 0\nBogoMIPS\t: 50.00\nCPU implementer\t: 0x41\nCPU part\t: 0xd0c\n\nprocessor\t: 1\n"
+         "CPU implementer\t: 0x41\nCPU part\t: 0xd0c\n\nprocessor\t: 2\n\nprocessor\t: 3\n",
+         "ARM implementer=0x41 part=0xd0c", 4},
+        {"processor\t: 0\nmodel name\t: Fake \"Q\" CPU\r\n", "Fake ?Q? CPU", 1},
+        {"processor\t: 0\nmodel name\t:\nCPU implementer\t: 0x41\nCPU part\t: 0xd40\n", "ARM implementer=0x41 part=0xd40", 1},
+        {"processor\t: 0\nCPU implementer\t: 0x41\n", "unknown", 1},
+        {"", "unknown", 0},
+        /* a MIDR value that is no hexadecimal number never reaches the quoted field */
+        {"processor\t: 0\nCPU implementer\t: 0x\"41\nCPU part\t: x\\y\n", "unknown", 1},
+        {"processor\t: 0\nCPU implementer\t: 0x41 x\nCPU part\t: 0xd0c\n", "unknown", 1},
+        {"processor\t: 0\nCPU implementer\t: 41\nCPU part\t: 0xd0c\n", "unknown", 1},
+    };
+    int n = (int)(sizeof t / sizeof t[0]), ok = 0;
+    for (int i = 0; i < n; i++) {
+        char model[256];
+        int cores = -1;
+        r4_cpu_parse(t[i].text, model, &cores);
+        if (!strcmp(model, t[i].model) && cores == t[i].cores) ok++;
+        else fprintf(stderr, "R4_CPU_SELFTEST case=%d model=\"%s\" cores=%d\n", i + 1, model, cores);
+    }
+    printf("R4_CPU_SELFTEST %s cases=%d/%d\n", ok == n ? "PASS" : "FAIL", ok, n);
+    return ok != n;
+}
+
+static int r4_selfhost(void) {
+    if (r4_cpu_selftest()) return 1;
+    char candidate[512], scratch[512], boot[512], src[512], g1[512], g2[512], g3[512], prior_pkgs[512];
+    if (wpath(candidate, sizeof candidate, "cx-g3.bin") || wpath(scratch, sizeof scratch, "g1c-selfhost") ||
+        mkdir(scratch, 0700)) return 1;
+    char *test[] = {"timeout", "90", candidate, "-run", "tools/check-tape-d6.cx", "--",
+                    "--selfhost", candidate, scratch, 0, 0, 0, 0};
+    const char *parent = getenv("R4_PARENT");
+    if (!parent || !*parent) return run_direct(test);
+    const char *parent_pin = getenv("R4_PARENT_PIN"), *current_pin = getenv("R4_CANDIDATE_PIN");
+    const char *pkgs = getenv("CX_PKGS"), *root = getenv("GITHUB_WORKSPACE");
+    if (!parent_pin || !current_pin || !pkgs || !root || *pkgs != '/' ||
+        wpath(boot, sizeof boot, "cx-boot.com") || wpath(src, sizeof src, "r4-parent-src") ||
+        wpath(g1, sizeof g1, "r4-parent-g1") || wpath(g2, sizeof g2, "r4-parent-g2") ||
+        wpath(g3, sizeof g3, "r4-parent-g3")) return 1;
+    int same_pin = !strcmp(parent_pin, current_pin);
+    if (cx_fmt(prior_pkgs, sizeof prior_pkgs, "%s%s", same_pin ? pkgs : root, same_pin ? "" : "/_cx_pkgs_r4_parent"))
+        return 1;
+    char actual_pin[41], head[41];
+    char *pin_cmd[] = {"git", "-C", prior_pkgs, "rev-parse", "HEAD", 0};
+    char *head_cmd[] = {"git", "rev-parse", "HEAD", 0};
+    if (r4_git_sha(pin_cmd, actual_pin) || strcmp(parent_pin, actual_pin) || r4_git_sha(head_cmd, head)) return 1;
+    char *saved = same_pin ? 0 : strdup(pkgs);
+    if ((!same_pin && !saved) || chdir(src)) { free(saved); return 1; }
+    int rc = (!same_pin && setenv("CX_PKGS", prior_pkgs, 1)) ||
+             r4_parent_generations(boot, "lnx/arm64", g1, g2, g3);
+    if (saved && setenv("CX_PKGS", saved, 1)) rc = 1;
+    free(saved);
+    if (chdir(root) || rc) {
+        fprintf(stderr, "TAPE_BUILD FAIL parent fixed point\n");
+        return 1;
+    }
+    char cpu[256];
+    int cores = 0;
+    r4_cpu_model(cpu, &cores);
+    printf("TAPE_BUILD_ID parent=%s candidate=%s parent_pkgs=%s candidate_pkgs=%s parent_G2_eq_G3=yes cpu=\"%s\" cores=%d\n",
+           parent, head, parent_pin, current_pin, cpu, cores);
+    fflush(stdout);
+    char *sum[] = {"sha256sum", g3, candidate, 0};
+    if (run_direct(sum)) return 1;
+    test[9] = g3; test[10] = src; test[11] = prior_pkgs;
+    return run_direct(test);
 }
 
 static int kit_step(const char *what, char **av) {
@@ -1157,29 +1416,7 @@ static int darwin_getaddrinfo(char *cx, const char *target) {
     return 0;
 }
 
-#define CALIBRATION_REF_US 15000LL
 #define CALIBRATION_MAX_MILLI 1250
-
-static long long calib_now_us(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return -1;
-    return (long long)ts.tv_sec * 1000000LL + (long long)(ts.tv_nsec / 1000L);
-}
-
-static long long calibrate_workload_us(void) {
-    long long t0 = calib_now_us();
-    if (t0 < 0) return -1;
-    unsigned long long x = 0x9e3779b97f4a7c15ULL;
-    for (int i = 0; i < 4000000; i++) {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-    }
-    volatile unsigned long long sink = x;
-    (void)sink;
-    long long t1 = calib_now_us();
-    return t1 > t0 ? (t1 - t0) : 1;
-}
 
 static int calibrate_scale_shards(int base_shards, long long ref_us, long long measured_us, int *out_ratio_milli) {
     int rm = 1000;
@@ -1230,11 +1467,12 @@ static int prepush_linux(const char *target, const char *boot, int shards) {
     const char *rt = work_dir();
     if (!rt || setenv("TMPDIR", rt, 1)) return 1;
     if (shards) {
-        long long meas = calibrate_workload_us();
+        long long meas = ps_calibrate_workload_us();
+        long long ref = ps_calibration_ref_us();
         int rm = 1000;
-        int scaled = calibrate_scale_shards(shards, CALIBRATION_REF_US, meas, &rm);
+        int scaled = calibrate_scale_shards(shards, ref, meas, &rm);
         printf("CALIBRATION ratio=%d.%03d measured_us=%lld ref_us=%lld base_shards=%d scaled_shards=%d\n",
-               rm / 1000, rm % 1000, meas, CALIBRATION_REF_US, shards, scaled);
+               rm / 1000, rm % 1000, meas, ref, shards, scaled);
         char cal_env[32];
         snprintf(cal_env, sizeof cal_env, "%d.%03d", rm / 1000, rm % 1000);
         if (setenv("CX_PREPUSH_CALIBRATION", cal_env, 1)) return 1;
@@ -1318,6 +1556,10 @@ int main(int argc, char **argv) {
         return 2;
     }
     const char *sub = argv[1];
+    if (!strcmp(sub, "r4-parent") && argc == 4) return r4_find_parent(argv[2], argv[3]);
+    if (!strcmp(sub, "r4-parent-selftest") && argc == 3) return r4_parent_selftest(argv[2]);
+    if (!strcmp(sub, "r4-selfhost") && argc == 2) return r4_selfhost();
+    if (!strcmp(sub, "r4-cpu-selftest") && argc == 2) return r4_cpu_selftest();
     if (!strcmp(sub, "darwin-getaddrinfo") && argc == 4) return darwin_getaddrinfo(argv[2], argv[3]);
     if (!strcmp(sub, "macos26-kit") && argc == 4) return macos26_kit(argv[2], argv[3]);
     if (!strcmp(sub, "macos26-run") && argc == 3) return macos26_run(argv[2]);

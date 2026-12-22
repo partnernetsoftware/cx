@@ -43,3 +43,18 @@ double c_f2(double (*cb)(struct F2)) { struct F2 s = {1.5f, 2.5f}; return cb(s);
 double c_mkf2(struct F2 (*cb)(float, float)) { struct F2 r = cb(1.5f, 2.5f); return r.a * 10 + r.b; }
 double c_fi(double (*cb)(struct FI)) { struct FI s = {1.5f, 7}; return cb(s); }
 double c_mkfi(struct FI (*cb)(float, int)) { struct FI r = cb(1.5f, 7); return r.a * 10 + r.b; }
+/* What a register holds above the type of the argument is not the callee's to use: the ABI leaves it open. C has no
+ * such call, so the machine makes it: CB(_Bool FLAG, unsigned char 7, short -2, int 5), garbage above each. */
+__attribute__((visibility("hidden"))) int dirty_call(int (*cb)(_Bool, unsigned char, short, int), long flag);
+#ifdef __x86_64__
+__asm__(".text\n.globl dirty_call\n.hidden dirty_call\n.type dirty_call, @function\ndirty_call:\n"
+        "    subq $8, %rsp\n    movq %rdi, %rax\n    movabsq $0x5a5a5a5aabcdef00, %rdi\n    orq %rsi, %rdi\n"
+        "    movabsq $0x5a5a5a5affffff07, %rsi\n    movabsq $0x5a5a5a5aabcdfffe, %rdx\n    movabsq $0x5a5a5a5a00000005, %rcx\n"
+        "    call *%rax\n    addq $8, %rsp\n    ret\n.size dirty_call, .-dirty_call\n");
+#else
+__asm__(".text\n.globl dirty_call\n.hidden dirty_call\n.type dirty_call, %function\ndirty_call:\n"
+        "    stp x29, x30, [sp, #-16]!\n    mov x29, sp\n    mov x9, x0\n    ldr x0, =0x5a5a5a5aabcdef00\n    orr x0, x0, x1\n"
+        "    ldr x1, =0x5a5a5a5affffff07\n    ldr x2, =0x5a5a5a5aabcdfffe\n    ldr x3, =0x5a5a5a5a00000005\n"
+        "    blr x9\n    ldp x29, x30, [sp], #16\n    ret\n    .ltorg\n.size dirty_call, .-dirty_call\n");
+#endif
+int c_dirty(int (*cb)(_Bool, unsigned char, short, int)) { return dirty_call(cb, 0) * 10000 + dirty_call(cb, 1); }

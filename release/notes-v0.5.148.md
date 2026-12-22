@@ -2,10 +2,10 @@
 
 - **Version**: `v0.5.148`
 - **Pinned `cx-pkgs` commit**: `f86a046daf709e593a909c25a2b82d21b364be9e`
-- Release tag: Pending
-- Release assets (six targets): Pending
-- Windows Authenticode signing: Pending
-- Final SHA-256 checksums: Pending
+- Release tag: `v0.5.148` -> `471d23d54bbdbd8b411af2ad2b7ec10daf1a936e`
+- Release assets (six targets): `cx.com` (5782288 bytes), `SHA256SUMS.txt`, `cx.com.prov.tsv`
+- Windows Authenticode signing: Valid, O=PARTNERNET SOFTWARE PTY LTD; Microsoft RFC3161 2026-12-21T22:17:19.5990000Z; run 50912289406, attempt 1
+- Final SHA-256 checksums: `cx.com` `1f842bb884fca1bd99158590bc6f80bc2bf1c93ddfd86e28dc27200a049e3d17`; `SHA256SUMS.txt` `0f1eccf5d7bcc54b05f1b5da2bbfa833480b455a64dfe0313e4380ecb9764138`; `cx.com.prov.tsv` `14306ddaa584d908a17a04c0e44778f1f2f73dc117060c1fa14cd5ed5f952bbc`
 
 Release files: `cx.com`, `SHA256SUMS.txt` and `cx.com.prov.tsv`.
 
@@ -30,6 +30,7 @@ Release files: `cx.com`, `SHA256SUMS.txt` and `cx.com.prov.tsv`.
 - The default backends implement type-generic overflow built-ins. Plain `char` conversions and single-byte character constants now follow the target's signedness.
 - On Linux and macOS, the default backend supports `signal` and `sigaction` with `<signal.h>`, including three-argument `SA_SIGINFO` handlers. Tape passes the signal number, signal information and context through a trampoline. On Windows, both backends reject native signal handlers with `CXM-signal-no-native`.
 - The run cache now bounds retained compiler images. On Windows, rebuilding a Tape executable at the same path uses native file replacement.
+- An installed cx can build with --via-tape without the original cx.com, and on Linux a program can be rebuilt while it is running.
 
 ## Known issues
 
@@ -59,6 +60,7 @@ The following full checks also failed on the pre-update revision `879ea073`. The
 
 - `check-workspace` reported 20 nonconforming registrations out of 36 in both runs on the same host. An earlier run reported 32 out of 48 before 12 temporary registrations disappeared.
 - `nn-lower-parity` could not find the expected Tape executable. `nn-behavior-0` through `nn-behavior-3` failed at the same four first cases on both revisions.
+- [Nightly 50910145656](https://github.com/partnernetsoftware/cx/actions/runs/50910145656) concluded with failure (28 of 34 jobs succeeded). The four `nn-behavior-0` through `nn-behavior-3` failures and `nn-lower-parity` matched the earlier [cx #4](https://github.com/partnernetsoftware/cx/issues/4) failures. `nn-behavior-union` could not select successful receipts from those four shards.
 - `real-corpus` and `real-corpus-compile` could not compile `moltbaby/bin/envelope.cx`. The compile-only check passed 27 of 28 cases. `moltbaby-compile` failed 16 of 56.
 - `verify-public-release` rejected the offline differential-oracle summary despite 290 matching results and eight recorded legacy refusals.
 

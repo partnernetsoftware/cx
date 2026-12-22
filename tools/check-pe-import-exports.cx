@@ -1,0 +1,259 @@
+/* tools/check-pe-import-exports.cx -- Static PE64 import-DLL-attribution gate.
+ * Compiles a Windows time+CRT probe across both Windows architectures
+ * (win/x86_64, win/arm64) and both backends (default, --via-tape), parses the
+ * PE64 import directory with bounds-checked NUL-terminated string reads, and
+ * verifies every (DLL, symbol) pair against the canonical UCRT API-set /
+ * KERNEL32 attribution table (plus positive checks for _time64 and _mktime64
+ * on Tape, _time64 on default, and a real PE-mutated negative control). */
+#pragma cx use gate_tmp
+
+static unsigned short rd16(const unsigned char *b, size_t o) {
+    return (unsigned short)((unsigned)b[o] | ((unsigned)b[o + 1] << 8));
+}
+static unsigned int rd32(const unsigned char *b, size_t o) {
+    return (unsigned int)b[o] | ((unsigned int)b[o + 1] << 8) |
+           ((unsigned int)b[o + 2] << 16) | ((unsigned int)b[o + 3] << 24);
+}
+static unsigned long long rd64(const unsigned char *b, size_t o) {
+    return (unsigned long long)rd32(b, o) | ((unsigned long long)rd32(b, o + 4) << 32);
+}
+
+/* Safely copy a NUL-terminated string from buf[off..len) into out[0..cap). */
+static int pe_cstr(const unsigned char *buf, size_t len, size_t off, char *out, size_t cap) {
+    if (off >= len || cap == 0) return -1;
+    size_t i = 0;
+    while (off + i < len && i + 1 < cap && buf[off + i] != 0) {
+        out[i] = (char)buf[off + i];
+        i++;
+    }
+    if (off + i >= len || buf[off + i] != 0 || i == 0) return -1;
+    out[i] = 0;
+    return 0;
+}
+
+static int ci_eq(const char *a, const char *b) {
+    for (; *a && *b; a++, b++) {
+        char ca = (*a >= 'A' && *a <= 'Z') ? (char)(*a + 32) : *a;
+        char cb = (*b >= 'A' && *b <= 'Z') ? (char)(*b + 32) : *b;
+        if (ca != cb) return 0;
+    }
+    return *a == 0 && *b == 0;
+}
+
+static int sym_in_list(const char *sym, const char *list) {
+    for (const char *p = list; *p; p += strlen(p) + 1) {
+        if (!strcmp(sym, p)) return 1;
+    }
+    return 0;
+}
+
+/* Canonical UCRT API-set / KERNEL32 attribution table. */
+static int dll_owns_sym(const char *dll, const char *sym) {
+    if (ci_eq(dll, "api-ms-win-crt-time-l1-1-0.dll"))
+        return sym_in_list(sym, "_time64\0_localtime64\0_gmtime64\0_mktime64\0clock\0strftime\0");
+    if (ci_eq(dll, "api-ms-win-crt-stdio-l1-1-0.dll"))
+        return sym_in_list(sym, "_open\0_close\0_read\0_write\0_setmode\0_set_fmode\0_lseeki64\0_commit\0_isatty\0_fileno\0_get_osfhandle\0_chsize_s\0_wopen\0fopen\0fclose\0fread\0fwrite\0fseek\0ftell\0fflush\0putchar\0puts\0printf\0fprintf\0snprintf\0vsnprintf\0__acrt_iob_func\0__stdio_common_vfprintf\0__stdio_common_vsprintf\0");
+    if (ci_eq(dll, "api-ms-win-crt-heap-l1-1-0.dll"))
+        return sym_in_list(sym, "malloc\0calloc\0realloc\0free\0");
+    if (ci_eq(dll, "api-ms-win-crt-runtime-l1-1-0.dll"))
+        return sym_in_list(sym, "exit\0_exit\0abort\0system\0_configure_narrow_argv\0_initialize_narrow_environment\0_set_app_type\0_set_invalid_parameter_handler\0_initterm\0__p___argc\0__p___argv\0_errno\0signal\0raise\0_register_onexit_function\0atexit\0");
+    if (ci_eq(dll, "api-ms-win-crt-string-l1-1-0.dll"))
+        return sym_in_list(sym, "strlen\0strcmp\0strncmp\0strcpy\0strncpy\0strcat\0strchr\0strrchr\0strstr\0memcpy\0memmove\0memset\0memcmp\0memchr\0_strdup\0");
+    if (ci_eq(dll, "api-ms-win-crt-environment-l1-1-0.dll"))
+        return sym_in_list(sym, "getenv\0_putenv_s\0_putenv\0_dupenv_s\0_environ\0__p__environ\0");
+    if (ci_eq(dll, "api-ms-win-crt-process-l1-1-0.dll"))
+        return sym_in_list(sym, "_spawnv\0_spawnvp\0_cwait\0_getpid\0");
+    if (ci_eq(dll, "api-ms-win-crt-filesystem-l1-1-0.dll"))
+        return sym_in_list(sym, "_stat64\0_fstat64\0_mkdir\0_rmdir\0_access\0_chmod\0_getcwd\0_chdir\0_fullpath\0_unlink\0unlink\0remove\0rename\0_findfirst64\0_findnext64\0_findclose\0_wopen\0_wstat64\0_wrmdir\0");
+    if (ci_eq(dll, "kernel32.dll"))
+        return sym_in_list(sym, "DeleteFileW\0MoveFileExW\0GetLastError\0LoadLibraryA\0GetProcAddress\0FreeLibrary\0GetCurrentProcessId\0Sleep\0GetTickCount64\0ExitProcess\0GetStdHandle\0WriteFile\0ReadFile\0CloseHandle\0CreateFileW\0GetCommandLineA\0GetCommandLineW\0GetEnvironmentVariableA\0GetEnvironmentVariableW\0SetThreadStackGuarantee\0VirtualAlloc\0VirtualFree\0VirtualProtect\0GetSystemTimeAsFileTime\0QueryPerformanceCounter\0QueryPerformanceFrequency\0GetProcessHeap\0HeapAlloc\0HeapFree\0HeapReAlloc\0");
+    return 0;
+}
+
+static size_t rva_to_off(const unsigned char *buf, size_t len, unsigned int rva,
+                         size_t sec_off, int nsec) {
+    for (int i = 0; i < nsec; i++) {
+        size_t s = sec_off + (size_t)i * 40u;
+        if (s + 40u > len) return (size_t)-1;
+        unsigned int vsize = rd32(buf, s + 8);
+        unsigned int vaddr = rd32(buf, s + 12);
+        unsigned int rsize = rd32(buf, s + 16);
+        unsigned int roff  = rd32(buf, s + 20);
+        unsigned int span  = vsize > rsize ? vsize : rsize;
+        if (rva >= vaddr && rva < vaddr + span) {
+            size_t off = (size_t)roff + (size_t)(rva - vaddr);
+            return off < len ? off : (size_t)-1;
+        }
+    }
+    return (size_t)-1;
+}
+
+static int validate_pe_buf(const unsigned char *buf, size_t len, int quiet,
+                           int *out_imports, int *out_bad, int *out_time_mask) {
+    if (len < 256 || buf[0] != 'M' || buf[1] != 'Z') return -1;
+    size_t pe = rd32(buf, 0x3c);
+    if (pe + 24 + 128 > len || memcmp(buf + pe, "PE\0\0", 4) != 0) return -1;
+    int nsec = rd16(buf, pe + 6);
+    int opt_sz = rd16(buf, pe + 20);
+    size_t opt = pe + 24;
+    size_t sec_off = opt + (size_t)opt_sz;
+    if (rd16(buf, opt) != 0x20bu) return -1; /* PE32+ */
+    unsigned int imp_rva = rd32(buf, opt + 112 + 8); /* DataDirectory[1] = Import */
+    size_t imp_off = rva_to_off(buf, len, imp_rva, sec_off, nsec);
+    if (imp_off == (size_t)-1) return -1;
+
+    int total = 0, bad = 0, tmask = 0;
+    for (size_t d = imp_off; d + 20 <= len; d += 20) {
+        unsigned int ilt_rva = rd32(buf, d);
+        unsigned int name_rva = rd32(buf, d + 12);
+        unsigned int iat_rva = rd32(buf, d + 16);
+        if (!ilt_rva && !name_rva && !iat_rva) break;
+        size_t noff = rva_to_off(buf, len, name_rva, sec_off, nsec);
+        size_t toff = rva_to_off(buf, len, ilt_rva ? ilt_rva : iat_rva, sec_off, nsec);
+        char dll[128];
+        if (noff == (size_t)-1 || toff == (size_t)-1 || pe_cstr(buf, len, noff, dll, sizeof dll) != 0) {
+            bad++; break;
+        }
+        for (size_t t = toff; t + 8 <= len; t += 8) {
+            unsigned long long ent = rd64(buf, t);
+            if (!ent) break;
+            if (ent >> 63) continue; /* ordinal */
+            size_t hoff = rva_to_off(buf, len, (unsigned int)(ent & 0xffffffffu), sec_off, nsec);
+            char sym[128];
+            if (hoff == (size_t)-1 || hoff + 2 >= len || pe_cstr(buf, len, hoff + 2, sym, sizeof sym) != 0) {
+                bad++; break;
+            }
+            total++;
+            if (!dll_owns_sym(dll, sym)) {
+                bad++;
+                if (!quiet) fprintf(stderr, "PE_IMPORT_EXPORTS BAD dll=%s sym=%s\n", dll, sym);
+            } else if (ci_eq(dll, "api-ms-win-crt-time-l1-1-0.dll")) {
+                if (!strcmp(sym, "_time64")) tmask |= 1;
+                else if (!strcmp(sym, "_mktime64")) tmask |= 2;
+            }
+        }
+    }
+    if (out_imports) *out_imports = total;
+    if (out_bad) *out_bad = bad;
+    if (out_time_mask) *out_time_mask = tmask;
+    return bad == 0 ? 0 : 1;
+}
+
+static unsigned char *slurp_bin(const char *path, size_t *out_len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    rewind(f);
+    if (sz < 256) { fclose(f); return 0; }
+    unsigned char *buf = malloc((size_t)sz);
+    if (!buf) { fclose(f); return 0; }
+    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) { free(buf); fclose(f); return 0; }
+    fclose(f);
+    *out_len = (size_t)sz;
+    return buf;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2 || !argv[1][0]) {
+        fprintf(stderr, "usage: check-pe-import-exports <cx_bin>\n");
+        return 2;
+    }
+    char dir[4000], src_def[4096], src_tape[4096], exe[4096];
+    if (gate_tmp(dir, sizeof dir, "cx-pe-imports")) return 2;
+    snprintf(src_def, sizeof src_def, "%s/probe_def.c", dir);
+    snprintf(src_tape, sizeof src_tape, "%s/probe_tape.c", dir);
+
+    const char *body_def =
+        "#include <stdio.h>\n#include <time.h>\n#include <string.h>\n"
+        "int main(void) {\n"
+        "  time_t now = time(0);\n"
+        "  struct tm t;\n"
+        "  memset(&t, 0, sizeof t);\n"
+        "  t.tm_year = 125; t.tm_mon = 0; t.tm_mday = 1;\n"
+        "  time_t mt = mktime(&t);\n"
+        "  double dt = difftime(mt, now);\n"
+        "  printf(\"%ld %ld %.0f %lu\\n\", (long)now, (long)mt, dt, (unsigned long)strlen(\"ok\"));\n"
+        "  return 0;\n"
+        "}\n";
+    const char *body_tape =
+        "#include <stdio.h>\n#include <string.h>\n"
+        "struct tm { int tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year, tm_wday, tm_yday, tm_isdst; long tm_gmtoff; const char *tm_zone; };\n"
+        "extern long time(long *);\n"
+        "extern long mktime(struct tm *);\n"
+        "int main(void) {\n"
+        "  long now = time(0);\n"
+        "  struct tm t;\n"
+        "  memset(&t, 0, sizeof t);\n"
+        "  t.tm_year = 125; t.tm_mon = 0; t.tm_mday = 1;\n"
+        "  long mt = mktime(&t);\n"
+        "  printf(\"%ld %ld %lu\\n\", now, mt, (unsigned long)strlen(\"ok\"));\n"
+        "  return 0;\n"
+        "}\n";
+    FILE *f = fopen(src_def, "wb");
+    if (!f) { rmdir(dir); return 2; }
+    fwrite(body_def, 1, strlen(body_def), f); fclose(f);
+    f = fopen(src_tape, "wb");
+    if (!f) { unlink(src_def); rmdir(dir); return 2; }
+    fwrite(body_tape, 1, strlen(body_tape), f); fclose(f);
+
+    const char *targets[2] = { "win/x86_64", "win/arm64" };
+    int cells_ok = 0, neg_pe_ok = 0;
+    for (int ti = 0; ti < 2; ti++) {
+        for (int tape = 0; tape < 2; tape++) {
+            snprintf(exe, sizeof exe, "%s/p_%d_%d.exe", dir, ti, tape);
+            char *out = 0; size_t olen = 0;
+            char *av[8]; int ai = 0;
+            av[ai++] = argv[1];
+            av[ai++] = "-b"; av[ai++] = (char *)targets[ti];
+            if (tape) av[ai++] = "--via-tape";
+            av[ai++] = "-o"; av[ai++] = exe;
+            av[ai++] = tape ? src_tape : src_def; av[ai] = 0;
+            int rc = cx_runv_timeout(av, 30, &out, &olen);
+            free(out);
+            if (rc != 0) {
+                fprintf(stderr, "PE_IMPORT_EXPORTS FAIL compile target=%s tape=%d rc=%d\n", targets[ti], tape, rc);
+                unlink(exe); continue;
+            }
+            size_t blen = 0;
+            unsigned char *buf = slurp_bin(exe, &blen);
+            unlink(exe);
+            if (!buf) continue;
+            int nimp = 0, nbad = 0, tmask = 0;
+            int v = validate_pe_buf(buf, blen, 0, &nimp, &nbad, &tmask);
+            /* Tape imports _time64 + _mktime64 (difftime is in-tree PP_TIME_DIFF);
+             * default imports _time64 (mktime/difftime are in-tree). */
+            int want_mask = tape ? 3 : 1;
+            if (v == 0 && (tmask & want_mask) == want_mask) cells_ok++;
+            else fprintf(stderr, "PE_IMPORT_EXPORTS FAIL target=%s tape=%d v=%d bad=%d tmask=%d want=%d\n",
+                         targets[ti], tape, v, nbad, tmask, want_mask);
+
+            /* Real PE-mutated negative control through validate_pe_buf:
+             * rewrite api-ms-win-crt-time-l1-1-0.dll -> kernel32.dll inside the PE bytes. */
+            if (ti == 0 && tape == 1 && v == 0) {
+                const char *from = "api-ms-win-crt-time-l1-1-0.dll";
+                const char *to   = "kernel32.dll";
+                size_t flen = strlen(from);
+                for (size_t k = 0; k + flen < blen; k++) {
+                    if (memcmp(buf + k, from, flen) == 0) {
+                        memcpy(buf + k, to, strlen(to) + 1);
+                        int mn = 0, mb = 0, mt = 0;
+                        if (validate_pe_buf(buf, blen, 1, &mn, &mb, &mt) == 1 && mb >= 1) neg_pe_ok = 1;
+                        break;
+                    }
+                }
+            }
+            free(buf);
+        }
+    }
+    unlink(src_def);
+    unlink(src_tape);
+    rmdir(dir);
+
+    if (cells_ok != 4 || !neg_pe_ok) {
+        fprintf(stderr, "PE_IMPORT_EXPORTS FAIL cells=%d/4 neg_pe=%d\n", cells_ok, neg_pe_ok);
+        return 1;
+    }
+    printf("PE_IMPORT_EXPORTS PASS cells=4/4 tape_time_mktime=ucrt def_time=ucrt neg_pe=PASS\n");
+    return 0;
+}
