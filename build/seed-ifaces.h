@@ -241,9 +241,9 @@ const char *tape_opset_rows(void);
     !defined(CX_SEED_SKIP_cx_cli_host) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_codec src-sha256 37b34aa1060b7a35 -- generated, do not edit */
-#ifndef CXIF_cx_tape_codec_37b34aa1060b7a35
-#define CXIF_cx_tape_codec_37b34aa1060b7a35
+/* CXIF v0 module cx_tape_codec src-sha256 0c28af7f4759aba1 -- generated, do not edit */
+#ifndef CXIF_cx_tape_codec_0c28af7f4759aba1
+#define CXIF_cx_tape_codec_0c28af7f4759aba1
 enum { TAPE_THREAD_START = 1, TAPE_THREAD_GET, TAPE_THREAD_SET };
 enum { TAPE_LEAF_RESERVE = 512 };
 enum { WIN_STACK_GUARANTEE_BYTES = 65536, WIN_STACK_ARG_X64_BYTES = 13, WIN_STACK_ARG_A64_WORDS = 3 };
@@ -270,7 +270,7 @@ struct CxtbHostOps { uint32_t (*uid_fn)(void); int64_t (*mmap_fn)(void *addr, si
 struct CxtbLoaded { unsigned char *base; size_t span; uint32_t entry_off; uint32_t export_count; int64_t load_ns; int64_t hash_ns; int used_direct_mmap; int was_hot_hit; const struct CxtbHostOps *ops; };
 enum { TAPE_STACK_DEPTH = 16 };
 struct TapeLowerInput { char scratch[1024]; int line_no, is_stdio, saw_entry; const char *item, *reason; int regs[4]; int64_t imm[2]; const char *sym; int stack_op, st_depth; int64_t st_slot[TAPE_STACK_DEPTH]; };
-struct TapeScanIn { char buf[65536]; size_t pos, end; int eof; };
+struct TapeScanIn { char buf[65536]; size_t pos, end; size_t last; int eof; };
 int tape_linux_thread_op(const char *name);
 int tape_opset_init(void);
 int tape_find_op(const char *name, const char **shape);
