@@ -1,3 +1,4 @@
+#include <stdlib.h>
 #include <stdio.h>
 #include <time.h>
 
@@ -29,6 +30,7 @@ static void show_loc(long sec, const char *fmt) {
 }
 
 int main(void) {
+    if (setenv("TZ", "UTC0", 1) != 0) return 1;
     show_gm(0, "%Y-%m-%d %H:%M:%S %j %w %u %%", 64);
     show_gm(1700000000L, "%Y-%m-%d %H:%M:%S", 64);
     show_gm(1700086400L, "%F %T", 64);
