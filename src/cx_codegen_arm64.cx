@@ -506,60 +506,6 @@ static int a64_arg_slot(int os, int variadic, int unnamed, int fp, int width,
     return -1 - off;
 }
 
-static int a64_call_args(A64 *g, int nargs, unsigned fp, unsigned singles,
-                         uint64_t widths, int fixed, int variadic) {
-    if (!fp && nargs <= A64_GPR_ARGS && (g->os_kind != 1 || !variadic || nargs <= fixed)) {
-        for (int i = nargs - 1; i >= 0; i--) a64_pop_x(g, i);
-        return 0;
-    }
-    int nx = 0, nf = 0, stack = 0, first_spill = nargs, loc[A64_MAX_ARGS];
-    for (int i = 0; i < nargs; i++) {
-        int width = 8 >> ((widths >> (2 * i)) & 3);
-        loc[i] = a64_arg_slot(g->os_kind, variadic, variadic && i >= fixed,
-                              (fp >> i) & 1u, width, &nx, &nf, &stack);
-        if (loc[i] < 0 && first_spill == nargs) first_spill = i;
-    }
-    if (!stack) {
-        for (int i = nargs - 1; i >= 0; i--) {
-            int reg = loc[i];
-            if (reg < 8) a64_pop_x(g, reg);
-            else {
-                a64_pop_x(g, 10);
-                ei(g, (((singles >> i) & 1u) ? 0x1e270140u : 0x9e670140u) |
-                    (uint32_t)(reg - 8)); /* fmov s/d, w10/x10 */
-            }
-        }
-        return 0;
-    }
-    /* Reuse staging only above the highest live spilled source. Register
-     * sources above that boundary are loaded before writing any stack slot. */
-    int bytes = (stack + 15) & ~15;
-    int skip = nargs * 16 - bytes;
-    int packed = skip > (nargs - 1 - first_spill) * 16;
-    int stage = packed ? 0 : bytes;
-    int out = packed ? skip : 0;
-    g->last_push_x0_end = 0;
-    if (stage) ei(g, 0xd10003ffu | ((uint32_t)stage << 10)); /* sub sp, sp, #stage */
-    for (int i = 0; i < nargs; i++) {
-        int reg = loc[i];
-        int src = stage + (nargs - 1 - i) * 16;
-        if (reg >= 0 && reg < 8) {
-            ei(g, 0xf94003e0u | ((uint32_t)(src / 8) << 10) | (uint32_t)reg);
-        } else if (reg >= 8) {
-            int single = (singles >> i) & 1u;
-            ei(g, (single ? 0xbd4003e0u : 0xfd4003e0u) |
-                ((uint32_t)(src / (single ? 4 : 8)) << 10) | (uint32_t)(reg - 8));
-        } else {
-            int shift = g->os_kind == 1 && i < fixed ? 3 - ((widths >> (2 * i)) & 3) : 3;
-            ei(g, 0xf94003eau | ((uint32_t)(src / 8) << 10)); /* ldr x10, [sp, #src] */
-            ei(g, 0x390003eau | ((uint32_t)shift << 30) |
-                ((uint32_t)((out - 1 - reg) >> shift) << 10)); /* str{b,h,w,x} at stack slot */
-        }
-    }
-    if (packed) ei(g, 0x910003ffu | ((uint32_t)skip << 10)); /* add sp, sp, #skip */
-    return packed ? bytes : bytes + nargs * 16;
-}
-
 static void a64_lea_fp(A64 *g, int off);
 static void a64_mov_imm(A64 *g, int reg, int64_t v) {
     uint32_t words[4];
@@ -1221,6 +1167,169 @@ static int a64_add_loc_type(A64 *g, const char *name, uint64_t type) {
     g->nlocals++;
     return off;
 }
+/* Windows records by value, as AAPCS64: up to four equal floating members (an HFA) go in v registers, any other
+ * record of at most 16 bytes in x registers, a larger one by address.  A variadic function has no HFA case.
+ * 0: by address (and on the other targets); else size | HFA members << 8 | member size << 12 | 16-aligned << 16. */
+static int a64_hfa(A64 *g, uint64_t t, uint64_t *base) {
+    t &= ~A64_LVALUE;
+    if (a64_is_array(t)) {
+        uint64_t e = a64_element(t);
+        int total = a64_type_size(g, t), size = a64_type_size(g, e), n = a64_hfa(g, e, base);
+        return total <= 0 || size <= 0 || n < 0 || total / size > 4 ? -1 : n * (total / size);
+    }
+    if (a64_aggregate(t)) {
+        A64Struct *st = &g->structs[a64_sid(t)];
+        int n = 0;
+        if (st->has_bits) return -1;
+        for (int i = 0; i < st->nfields; i++) {
+            int k = a64_hfa(g, st->ftype[i], base);
+            if (k < 0) return -1;
+            n = !st->is_union ? n + k : k > n ? k : n;
+        }
+        return n;
+    }
+    if (t == A64_WIDE_FLOAT) t = A64_F64;
+    if ((t != A64_F64 && t != A64_F32) || (*base && *base != t)) return -1;
+    *base = t;
+    return 1;
+}
+static unsigned a64_record_class(A64 *g, uint64_t t, int variadic) {
+    t &= ~A64_LVALUE;
+    if (g->os_kind != 2 || !a64_aggregate(t)) return 0;
+    uint64_t base = 0;
+    int size = a64_type_size(g, t), n = variadic ? 0 : a64_hfa(g, t, &base), width = base == A64_F64 ? 8 : 4;
+    if (size <= 0) return 0;
+    if (n >= 1 && n <= 4 && size == n * width) return (unsigned)(size | n << 8 | width << 12);
+    return size > 16 ? 0 : (unsigned)(size | (a64_type_align(g, t) >= 16) << 16);
+}
+/* The location of a record, as a64_arg_slot's.  Its 8-byte words from x8 on, which only a variadic call has,
+ * are at the start of the stack arguments. */
+static int a64_record_slot(unsigned c, int variadic, int *nx, int *nf, int *stack) {
+    int n = c >> 8 & 15, words = ((int)(c & 255) + 7) / 8, wide = c >> 16;
+    if (n) {
+        if (*nf + n <= 8) { *nf += n; return 8 + *nf - n; }
+        *nf = 8;
+    } else {
+        if (wide) *nx += *nx & 1;
+        int reg = *nx, left = reg + words - A64_GPR_ARGS;
+        *nx = left > 0 ? A64_GPR_ARGS : reg + words;
+        if (left <= 0) return reg;
+        if (variadic && reg < A64_GPR_ARGS) { *stack = left * 8; return reg; }
+    }
+    int off = wide ? (*stack + 15) & ~15 : *stack;
+    *stack = off + words * 8;
+    return -1 - off;
+}
+/* Move a record between the memory at x10 and its location; its stack words are at x<BASE> + AT. */
+static void a64_record_move(A64 *g, unsigned c, int loc, int to_memory, int base, int at) {
+    int n = c >> 8 & 15;
+    if (loc >= 8) {
+        uint32_t op = (c >> 12 & 15) == 8 ? 0xfd400140u : 0xbd400140u; /* ldr d/s, [x10, #k] */
+        for (int k = 0; k < n; k++) ei(g, (op ^ (to_memory ? 0x400000u : 0u)) | (uint32_t)k << 10 | (uint32_t)(loc - 8 + k));
+        return;
+    }
+    for (int k = 0; k < ((int)(c & 255) + 7) / 8; k++) {
+        int reg = loc < 0 ? 8 : loc + k, off = at + (loc < 0 ? -1 - loc + 8 * k : 8 * (reg - 8));
+        uint32_t stack = 0xf9000000u | (uint32_t)(off / 8) << 10 | (uint32_t)base << 5 | 11; /* str x11, [base, #off] */
+        if (reg >= 8 && to_memory) ei(g, stack | 0x400000u);
+        ei(g, (to_memory ? 0xf9000140u : 0xf9400140u) | (uint32_t)k << 10 | (uint32_t)(reg < 8 ? reg : 11));
+        if (reg >= 8 && !to_memory) ei(g, stack);
+    }
+}
+
+static int a64_call_args(A64 *g, int nargs, unsigned fp, unsigned singles,
+                         uint64_t widths, int fixed, int variadic, const unsigned *rec) {
+    int records = 0;
+    for (int i = 0; i < nargs; i++) records |= rec[i] != 0;
+    if (!fp && !records && nargs <= A64_GPR_ARGS && (g->os_kind != 1 || !variadic || nargs <= fixed)) {
+        for (int i = nargs - 1; i >= 0; i--) a64_pop_x(g, i);
+        return 0;
+    }
+    int nx = 0, nf = 0, stack = 0, first_spill = nargs, loc[A64_MAX_ARGS];
+    for (int i = 0; i < nargs; i++) {
+        int width = 8 >> ((widths >> (2 * i)) & 3);
+        loc[i] = rec[i] ? a64_record_slot(rec[i], variadic, &nx, &nf, &stack)
+                        : a64_arg_slot(g->os_kind, variadic, variadic && i >= fixed,
+                                       (fp >> i) & 1u, width, &nx, &nf, &stack);
+        if (loc[i] < 0 && first_spill == nargs) first_spill = i;
+    }
+    if (!stack) {
+        for (int i = nargs - 1; i >= 0; i--) {
+            int reg = loc[i];
+            if (rec[i]) {
+                a64_pop_x(g, 10);
+                a64_record_move(g, rec[i], reg, 0, 31, 0);
+            } else if (reg < 8) a64_pop_x(g, reg);
+            else {
+                a64_pop_x(g, 10);
+                ei(g, (((singles >> i) & 1u) ? 0x1e270140u : 0x9e670140u) |
+                    (uint32_t)(reg - 8)); /* fmov s/d, w10/x10 */
+            }
+        }
+        return 0;
+    }
+    /* Reuse staging only above the highest live spilled source. Register
+     * sources above that boundary are loaded before writing any stack slot. */
+    int bytes = (stack + 15) & ~15;
+    int skip = nargs * 16 - bytes;
+    int packed = !records && skip > (nargs - 1 - first_spill) * 16;
+    int stage = packed ? 0 : bytes;
+    int out = packed ? skip : 0;
+    g->last_push_x0_end = 0;
+    if (stage) ei(g, 0xd10003ffu | ((uint32_t)stage << 10)); /* sub sp, sp, #stage */
+    for (int i = 0; i < nargs; i++) {
+        int reg = loc[i];
+        int src = stage + (nargs - 1 - i) * 16;
+        if (rec[i]) {
+            ei(g, 0xf94003eau | ((uint32_t)(src / 8) << 10)); /* ldr x10, [sp, #src] */
+            a64_record_move(g, rec[i], reg, 0, 31, 0);
+        } else if (reg >= 0 && reg < 8) {
+            ei(g, 0xf94003e0u | ((uint32_t)(src / 8) << 10) | (uint32_t)reg);
+        } else if (reg >= 8) {
+            int single = (singles >> i) & 1u;
+            ei(g, (single ? 0xbd4003e0u : 0xfd4003e0u) |
+                ((uint32_t)(src / (single ? 4 : 8)) << 10) | (uint32_t)(reg - 8));
+        } else {
+            int shift = g->os_kind == 1 && i < fixed ? 3 - ((widths >> (2 * i)) & 3) : 3;
+            ei(g, 0xf94003eau | ((uint32_t)(src / 8) << 10)); /* ldr x10, [sp, #src] */
+            ei(g, 0x390003eau | ((uint32_t)shift << 30) |
+                ((uint32_t)((out - 1 - reg) >> shift) << 10)); /* str{b,h,w,x} at stack slot */
+        }
+    }
+    if (packed) ei(g, 0x910003ffu | ((uint32_t)skip << 10)); /* add sp, sp, #skip */
+    return packed ? bytes : bytes + nargs * 16;
+}
+
+/* A record argument whose address is in x0: its class.  The callee may change a record passed by address, and
+ * the last word of a small one is read whole, so those are copied (COPIED: the caller has done it). */
+static unsigned a64_record_arg(A64 *g, int variadic, int own, int copied) {
+    if (g->os_kind != 2 || !a64_aggregate(g->value)) return 0;
+    unsigned c = a64_record_class(g, g->value, variadic);
+    int size = a64_type_size(g, g->value);
+    if (size > 0 && !copied && (c ? (c & 7) != 0 : !own)) {
+        a64_param_addr(g, 1, a64_add_loc_type(g, "", g->value & ~A64_LVALUE));
+        a64_copy_object(g, size);
+    }
+    return c;
+}
+/* The slot for the result of a call; x8 = its address unless the result comes in registers. */
+static int a64_record_slot_for(A64 *g, uint64_t type) {
+    if (!a64_aggregate(type)) return 0;
+    int off = a64_add_loc_type(g, "", type);
+    if (!a64_record_class(g, type, 0)) a64_param_addr(g, 8, off);
+    return off;
+}
+/* After the call: x0 = the address of the result.  A Windows callee need not return it. */
+static void a64_record_result(A64 *g, uint64_t type, int off) {
+    if (g->os_kind != 2 || !a64_aggregate(type)) return;
+    unsigned c = a64_record_class(g, type, 0);
+    if (c) {
+        a64_param_addr(g, 10, off);
+        a64_record_move(g, c, c >> 8 & 15 ? 8 : 0, 1, 29, 0);
+    }
+    a64_param_addr(g, 0, off);
+}
+
 static int g_a64_no_bounds = 0;
 static int g_a64_in_addr_of = 0;
 void cx_set_no_bounds_a64(int v) { g_a64_no_bounds = v; }
@@ -2969,6 +3078,7 @@ static void a64_postfix(A64 *g) {
             unsigned uns = g->decl.expr_uns, bools = g->decl.expr_bools;
             int fixed = g->decl.expr_fixed, proto_arity = g->decl.expr_proto_arity;
             int variadic = fixed != 0;
+            unsigned rec[8] = {0};
             g->decl.expr_fp = 0; g->decl.expr_singles = 0; g->decl.expr_uns = 0; g->decl.expr_bools = 0; g->decl.expr_fixed = 0; g->decl.expr_proto_arity = 0;
             if (!a64_eat_ch(g, ')')) {
                 for (;;) {
@@ -2992,6 +3102,7 @@ static void a64_postfix(A64 *g) {
                             if ((g->value & ~A64_LVALUE) == A64_F32) singles |= 1u << nargs;
                         }
                     }
+                    rec[nargs] = a64_record_arg(g, variadic, 0, 0);
                     a64_push_x0(g);
                     nargs++;
                     if (a64_eat_ch(g, ',')) continue;
@@ -3000,14 +3111,15 @@ static void a64_postfix(A64 *g) {
                 }
             }
             if (ms && ((ms & 7) != nargs + 1 || (t & (15 * A64_LEAD)))) { a64_ms_error(g); return; }
-            int bytes = a64_call_args(g, nargs, fp, singles, 0, variadic ? fixed : nargs, variadic);
+            int bytes = a64_call_args(g, nargs, fp, singles, 0, variadic ? fixed : nargs, variadic, rec);
             if (bytes) ei(g, 0xf94003e9u | ((uint32_t)(bytes / 8) << 10)); /* ldr x9, [sp, #bytes] */
             else a64_pop_x(g, 9);
-            if (a64_aggregate(ret_t)) a64_param_addr(g, 8, a64_add_loc_type(g, "", ret_t));
+            int ret_off = a64_record_slot_for(g, ret_t);
             ei(g, 0xd63f0120u); /* blr x9 */
             if (bytes) ei(g, 0x910003ffu | ((uint32_t)(bytes + 16) << 10)); /* add sp, sp, #(bytes + 16) */
             if (a64_is_fp(ret_t)) a64_fp_out(g, ret_t);
             else a64_abi_return(g, ret_t);
+            a64_record_result(g, ret_t, ret_off);
             a64_root(g, ret_t, -1);
             continue;
         }
@@ -3204,9 +3316,18 @@ static void a64_va_arg(A64 *g, int idx, uint64_t type) {
         ei(g, 0xf9000002u); /* str x2, [x0] */
         a64_patch_b(g, done, g->len);
     } else {
+        unsigned c = a64_record_class(g, type, 1);
+        if (c >> 16) {
+            ei(g, 0x91003c00u); /* add x0, x0, #15 */
+            ei(g, 0x927cec00u); /* and x0, x0, #-16 */
+        }
         ei(g, 0xaa0003e1u); /* mov x1, x0 */
-        ei(g, 0x91002000u); /* add x0, x0, #8 */
+        ei(g, 0x91002000u + (c && (c & 255) > 8 ? 0x2000u : 0u)); /* add x0, x0, #8 or #16 */
         a64_mem_va_list(g, 0xf9000000u, idx);
+        if (c) { /* the record itself, not its address */
+            ei(g, 0xaa0103e0u); /* mov x0, x1 */
+            return;
+        }
     }
     if (a64_aggregate(type)) ei(g, 0xf9400020u); /* ldr x0, [x1]: snapshot address */
     else a64_load_at(g, type, 0, 1);
@@ -3693,6 +3814,7 @@ named_call:
             if (!indirect && fn < 0 && a64_eq(name, "sscanf")) { fixed = 2; variadic = 1; }
             uint64_t widths = indirect ? indirect->widths : direct ? direct->arg_widths : 0;
             int out_slots[A64_MAX_ARGS], nout = 0;
+            unsigned rec[A64_MAX_ARGS] = {0};
             if (!a64_eat_ch(g, ')')) {
                 for (;;) {
                     if (nargs == A64_MAX_ARGS) {
@@ -3712,6 +3834,7 @@ named_call:
                     a64_expr(g);
                     if (g->err) return;
                     if (fn < 0 && (g->value & ~A64_LVALUE) != 4) implicit_args = 0;
+                    int copied = 0;
                     if (fn >= 0) {
                         A64Fn *f = &g->funcs[fn].sig;
                         if (f->ms && nargs < 6) a64_ms_arg(g, f->ms, nargs);
@@ -3735,6 +3858,7 @@ named_call:
                             int off = a64_add_loc_type(g, "", g->value & ~A64_LVALUE);
                             a64_param_addr(g, 1, off);
                             a64_copy_object(g, sz);
+                            copied = 1;
                         }
                     } else if (a64_is_fp(g->value) && !(check_arity && nargs >= fixed)) {
                         if (direct && direct->has_prototype && nargs < direct->arity) {
@@ -3763,6 +3887,7 @@ named_call:
                         if (width < 4) a64_narrow_value(g, (u >> nargs) & 1u ? A64_U : 0, width);
                     }
                     if (nargs < 3) ov_ty[nargs] = g->value;
+                    rec[nargs] = a64_record_arg(g, variadic, !fn_loc && fn >= 0 && g->funcs[fn].insn_idx >= 0, copied);
                     a64_push_x0(g);
                     nargs++;
                     if (a64_eat_ch(g, ',')) continue;
@@ -4661,21 +4786,22 @@ named_call:
                 ei(g, 0xf9400000u); /* ldr x0, [x0] */
                 ei(g, 0xaa0003e9u); /* mov x9, x0 */
                 int bytes = a64_call_args(g, nargs, fp, singles,
-                                          indirect ? widths : 0, indirect ? fixed : nargs, variadic);
+                                          indirect ? widths : 0, indirect ? fixed : nargs, variadic, rec);
                 uint64_t lres = a64_element(type & ~A64_CODEPTR);
-                if (a64_aggregate(lres)) a64_param_addr(g, 8, a64_add_loc_type(g, "", lres));
+                int lres_off = a64_record_slot_for(g, lres);
                 ei(g, 0xd63f0120u); /* blr x9 */
                 if (bytes) ei(g, 0x910003ffu | ((uint32_t)bytes << 10)); /* add sp, sp, #bytes */
                 a64_root(g, a64_element(type & ~A64_CODEPTR), -1);
                 if (a64_is_fp(g->value)) a64_fp_out(g, g->value);
                 else a64_abi_return(g, g->value);
+                a64_record_result(g, lres, lres_off);
                 return;
             }
             if (fn_glob >= 0 && (g->globs[fn_glob].type & A64_CODEPTR)) {
                 int bytes = a64_call_args(g, nargs, fp, singles,
-                                          indirect ? widths : 0, indirect ? fixed : nargs, variadic);
+                                          indirect ? widths : 0, indirect ? fixed : nargs, variadic, rec);
                 uint64_t gres = a64_element(g->globs[fn_glob].type & ~A64_CODEPTR);
-                if (a64_aggregate(gres)) a64_param_addr(g, 8, a64_add_loc_type(g, "", gres));
+                int gres_off = a64_record_slot_for(g, gres);
                 a64_emit_addr(g, 9, 0, fn_glob);
                 ei(g, 0xf9400129u); /* ldr x9, [x9] */
                 ei(g, 0xd63f0120u); /* blr x9 */
@@ -4683,6 +4809,7 @@ named_call:
                 uint64_t result = a64_element(g->globs[fn_glob].type & ~A64_CODEPTR);
                 if (a64_is_fp(result)) a64_fp_out(g, result);
                 else a64_abi_return(g, result);
+                a64_record_result(g, result, gres_off);
                 a64_root(g, result, -1);
                 return;
             }
@@ -4693,8 +4820,8 @@ named_call:
                 int prev = g->funcs[slot].implicit_arity;
                 g->funcs[slot].implicit_arity = !prev || prev == arity ? arity : -1;
             }
-            int bytes = a64_call_args(g, nargs, fp, singles, widths, fixed, variadic);
-            if (a64_aggregate(g->value)) a64_param_addr(g, 8, a64_add_loc_type(g, "", g->value));
+            int bytes = a64_call_args(g, nargs, fp, singles, widths, fixed, variadic, rec);
+            int res_off = a64_record_slot_for(g, g->value);
             if (g->nfixups < A64_MAX_FIXUPS) {
                 g->fixups[g->nfixups].insn_idx = g->len;
                 if (g->os_kind == 1 && cx_macho_is_declared_in_unit(name, g->scope_floor.unit))
@@ -4712,6 +4839,7 @@ named_call:
             if (a64_is_fp(g->value)) a64_fp_out(g, g->value);
             else if (fn < 0 || g->funcs[fn].insn_idx < 0 ||
                      (g->os_kind == 1 && cx_macho_is_declared_in_unit(name, g->scope_floor.unit))) a64_abi_return(g, g->value);
+            a64_record_result(g, g->value, res_off);
             return;
         }
 object:
@@ -6901,6 +7029,15 @@ static void a64_stmt(A64 *g) {
                 int rsz = a64_type_size(g, g->return_type);
                 if (rsz == 1 || rsz == 2 || rsz == 4) a64_narrow_value(g, g->return_type, rsz);
             }
+            else if (a64_record_class(g, g->return_type, 0)) {
+                unsigned c = a64_record_class(g, g->return_type, 0);
+                if (c & 7) { /* the last word is read whole */
+                    a64_param_addr(g, 1, g->va.sret_ptr_off);
+                    a64_copy_object(g, (int)(c & 255));
+                }
+                ei(g, 0xaa0003eau); /* mov x10, x0 */
+                a64_record_move(g, c, c >> 8 & 15 ? 8 : 0, 0, 29, 0);
+            }
             else if (a64_aggregate(g->return_type) && g->va.sret_ptr_off) {
                 int bsz = a64_type_size(g, g->return_type);
                 ei(g, 0xaa0003e9u); /* mov x9, x0 (src ptr) */
@@ -7541,7 +7678,8 @@ static void a64_func(A64 *g) {
     ei(g, 0xd14003ffu); /* sub sp, sp, #hi12, lsl #12 (patched) */
     ei(g, 0xd10003ffu); /* sub sp, sp, #lo12 (patched) */
     g->va.sret_ptr_off = 0;
-    if (a64_aggregate(g->return_type)) {
+    if (a64_record_class(g, g->return_type, 0)) g->va.sret_ptr_off = a64_add_loc_type(g, "", g->return_type);
+    else if (a64_aggregate(g->return_type)) {
         g->va.sret_ptr_off = a64_add_loc_type(g, "", 8);
         a64_param_addr(g, 10, g->va.sret_ptr_off);
         ei(g, 0xf9000148u); /* str x8, [x10] */
@@ -7552,6 +7690,12 @@ static void a64_func(A64 *g) {
     for (int i = 0; i < nparams; i++) {
         int off = g->locals[i].fp_off;
         int shift = 3 - ((widths >> (2 * i)) & 3);
+        unsigned rec = a64_record_class(g, g->locals[i].type, is_variadic);
+        if (rec) {
+            a64_object_addr(g, 10, off, g->locals[i].align);
+            a64_record_move(g, rec, a64_record_slot(rec, is_variadic, &nx, &nf, &stack), 1, 29, in_stack);
+            continue;
+        }
         int reg = a64_arg_slot(g->os_kind, is_variadic, 0, (fp >> i) & 1u,
                                1 << shift, &nx, &nf, &stack);
         if (reg < 0) {
