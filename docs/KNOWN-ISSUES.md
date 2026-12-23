@@ -192,16 +192,12 @@ the range was run.
 
 ## 16. Structures passed by value through function pointers with `--via-tape` on Windows x86_64
 
-- **Affected:** `--via-tape -b win/x86_64`. The default back end has none of these limits.
-- **Fixed in:** not yet fixed.
-- **What happens:**
-  - one call through a pointer whose structure copies, together with the temporaries of the
-    expression, need more than 16 KiB of stack is refused (`CXM-win64-fnptr`). A structure of
-    more than about 16,300 bytes can be refused, depending on those temporaries;
-  - a structure passed by value through a pointer to a variadic function, `int (*)(int, ...)`,
-    is refused (`CXM-win64-fnptr`);
-  - a variadic function that a DLL calls back with a structure of 1, 2, 4 or 8 bytes among the
-    variable arguments crashes when it reads that structure with `va_arg`.
+- **Affected:** `--via-tape -b win/x86_64`. The default back end does not have this limit.
+- **Fixed in:** not yet fixed (documented limit).
+- **What happens:** one call through a pointer whose structure copies, together with the
+  temporaries of the expression, need more than 16 KiB of stack is refused
+  (`CXM-win64-fnptr`). A structure of more than about 16,300 bytes can be refused, depending
+  on those temporaries.
 - **Workaround:** pass a pointer to the structure, or build with the default back end.
 
 ## 17. A declaration that lists several functions is refused
@@ -220,3 +216,12 @@ the range was run.
   | `int v, f(int);`, a variable and a function | refused | refused | refused |
 
 - **Workaround:** declare each function on its own.
+
+## 18. `--via-tape` limits the structures in one variable argument list
+
+- **Affected:** `--via-tape` on every target. The default back end does not have this limit.
+- **Fixed in:** not yet fixed (documented limit).
+- **What happens:** a call that passes structures through `...` is refused
+  (`CXM-variadic-record`) when their copies, together with the temporaries of the expression,
+  need more than 4,088 bytes.
+- **Workaround:** pass a pointer to the structure, or use the default back end.
