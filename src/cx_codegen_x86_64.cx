@@ -211,6 +211,7 @@ typedef struct {
     int nparams;
     int cx_body, unit;
     uint32_t ret_ty;
+    uint32_t ms_records; /* win/x86_64: parameters that are records of 1, 2, 4 or 8 bytes */
     const char *params;
 } FnInfo;
 
@@ -5215,6 +5216,24 @@ static void x64_ms_float_arg(Cg *g) {
     x64_op(g, 0x01c05a0ff2ULL);   /* cvtsd2ss xmm0, xmm0 */
     x64_op(g, 0x01c07e0f66ULL);   /* movd eax, xmm0 */
 }
+/* a record argument of an MS call, its address in rax: 1, 2, 4 or 8 bytes become the slot's value (result 1);
+   any other size becomes the address of a 16-byte aligned copy the callee may write to (result 0) */
+static int x64_ms_slot_size(int size) { return size == 1 || size == 2 || size == 4 || size == 8; }
+static int x64_ms_record_arg(Cg *g, uint32_t ty) {
+    int size = x64_object_width(g, ty);
+    if (size <= 0) return 0;
+    if (x64_ms_slot_size(size)) {
+        if (size == 8) eb(g, 0x48);
+        if (size < 4) { eb(g, 0x0f); eb(g, size == 1 ? 0xb6 : 0xb7); } /* movzx eax, byte / word [rax] */
+        else eb(g, 0x8b);                                              /* mov eax / rax, [rax] */
+        eb(g, 0x00);
+        return 1;
+    }
+    int off = add_local_slots_aligned(g, "", (size + 7) / 8, cx_ty_sid(ty), 16);
+    x64_op32(g, 0x018d8d48u, (uint32_t)off); /* lea rcx, [rbp+off] */
+    x64_copy_object(g, size);
+    return 0;
+}
 
 /* lnx/x86_64 host libraries (plans/linux-strict-host-interop.md): in a program that loads host libraries
    (g->sysv_host), a function-pointer value is the SysV entry __cxsve.<name> of a CX function, and a pointer
@@ -5947,6 +5966,14 @@ static void x64_indirect_field_call(Cg *g) {
             if (param) {
                 x64_convert_float_store(g, param);
                 if (ms && x64_fp_kind(param) == 2) { x64_ms_float_arg(g); flt_args = 1; }
+                if (ms && x64_ms_record(g, param) && x64_ms_record_arg(g, param)) flt_args = 1; /* the body takes an address */
+            } else if (ms && x64_ms_record(g, g->last_ty)) {
+                /* va_arg of a CX function takes the record's address, host code its value */
+                if (sig && x64_sig_is_variadic(g, sig) && x64_ms_slot_size(x64_object_width(g, g->last_ty))) {
+                    cg_refuse(g, "win64-fnptr", "a record of 1, 2, 4 or 8 bytes through a variadic function pointer");
+                    return;
+                }
+                if (x64_ms_record_arg(g, g->last_ty)) flt_args = 1;
             }
             if (g->last_is_dbl && nargs < 24) fp_args |= 1u << nargs;
             x64_push_arg(g, start);
@@ -6069,7 +6096,20 @@ static int x64_skip_delimited(Cg *g, char open, char close) {
     return 1;
 }
 
-/* The existing indirect-call path supports fixed integer/pointer prototypes. */
+/* the record type a cast names (struct T, union U or a typedef), or 0 with the position unchanged */
+static uint32_t x64_cast_record(Cg *g) {
+    const char *save = g->p;
+    char tag[64];
+    int kind = x64_eat_aggregate(g), sid = -1;
+    if (read_ident(g, tag)) sid = kind ? x64_find_tag(g, tag) : find_local_idx(g, tag) < 0 ? find_struct(g, tag) : -1;
+    uint32_t ty = sid >= 0 ? cx_ty_make(6, 0, 0, 0, sid) : 0;
+    if (ty && g->structs[sid].byte_size > 0 && x64_ms_record(g, ty)) return ty;
+    g->p = save;
+    return 0;
+}
+
+/* A cast to a function pointer type.  On Windows the call checks each argument against the prototype;
+   elsewhere only fixed integer/pointer prototypes are supported. */
 static int x64_fnptr_cast(Cg *g, uint32_t *result) {
     if (*g->p != '(') return 0;
     g->p++;
@@ -6078,19 +6118,24 @@ static int x64_fnptr_cast(Cg *g, uint32_t *result) {
     g->p = type;
     int width = 0, uns = 0, flt = 0, ptr = 0;
     int bt = x64_eat_scalar_decl(g, &width, &uns, &flt, &ptr);
+    uint32_t record = !bt && g->os_kind == 2 ? x64_cast_record(g) : 0;
     while (eat_ch(g, '*')) ptr++;
-    if (!bt || !eat_ch(g, '(')) return 0;
+    if ((!bt && !record) || !eat_ch(g, '(')) return 0;
     int native = x64_ms_attr(g);
     x64_decl_attrs(g, 0);
     if (!eat_ch(g, '*')) return 0;
     x64_decl_attrs(g, 0);
     if (!eat_ch(g, ')') || !eat_ch(g, '(')) return 0;
-    if ((flt && !ptr) || ptr > 7)
+    if ((flt && !ptr && (native || g->os_kind != 2)) || ptr > 7)
         return cg_refuse(g, "fnptr-cast", "return-abi");
     const char *params = g->p;
-    if (native) {
-        if (!x64_skip_delimited(g, '(', ')') || !eat_ch(g, ')')) return cg_refuse(g, "ms_abi", "cast");
-        *result = x64_fn_type(g, params, x64_scalar_ty(bt == 3 ? 0 : width, uns, flt, ptr), 1);
+    uint32_t returns = record ? cx_ty_make(6, 0, ptr, 0, cx_ty_sid(record))
+        : bt == 3 && !ptr && !native ? cx_ty_make(7, 0, 0, 0, 0)
+        : x64_scalar_ty(bt == 3 && native ? 0 : width, uns, flt, ptr);
+    if (native || g->os_kind == 2) {
+        if (!x64_skip_delimited(g, '(', ')') || !eat_ch(g, ')'))
+            return cg_refuse(g, native ? "ms_abi" : "fnptr-cast", native ? "cast" : "parameter-list");
+        *result = x64_fn_type(g, params, returns, native);
         return 1;
     }
     if (!eat_ch(g, ')')) {
@@ -6100,13 +6145,13 @@ static int x64_fnptr_cast(Cg *g, uint32_t *result) {
             int w = 0, u = 0;
             int t = x64_eat_scalar_decl(g, &w, &u, &f, &p);
             while (eat_ch(g, '*')) p++;
-            if (!t || (f && !p) || ++n > (g->os_kind == 2 ? 4 : 6))
+            if (!t || (f && !p) || ++n > 6)
                 return cg_refuse(g, "fnptr-cast", "parameter-abi");
         } while (eat_ch(g, ','));
         if (!eat_ch(g, ')')) return cg_refuse(g, "fnptr-cast", "parameter-list");
     }
     if (!eat_ch(g, ')')) return cg_refuse(g, "fnptr-cast", "close");
-    *result = x64_fn_type(g, params, bt == 3 && !ptr ? cx_ty_make(7, 0, 0, 0, 0) : x64_scalar_ty(width, uns, flt, ptr), 0);
+    *result = x64_fn_type(g, params, returns, 0);
     return 1;
 }
 
@@ -17739,6 +17784,10 @@ static void x64_external_declaration(Cg *g) {
     g->funcs[g->nfuncs].offset = g->len;
     g->funcs[g->nfuncs].unit = decl_unit;
     g->funcs[g->nfuncs].nparams = nparams;
+    g->funcs[g->nfuncs].ms_records = 0;
+    for (int p = 0; g->os_kind == 2 && p < nparams; p++)
+        if (x64_ms_record(g, g->locals[p].access_ty) && x64_ms_slot_size(x64_object_width(g, g->locals[p].access_ty)))
+            g->funcs[g->nfuncs].ms_records |= 1u << p;
     g->funcs[g->nfuncs].ret_ty = fn_ret_ty;
     g->funcs[g->nfuncs].params = params;
     if (lifecycle[2]) {
@@ -18062,7 +18111,7 @@ static int x64_ms_entry_for(Cg *g, char *target) {
             dbl = g->f64_sigs[si].param_mask & ~flt;
         }
         int rsz = x64_ms_record(g, fn->ret_ty) ? x64_object_width(g, fn->ret_ty) : 0;
-        int len = cx_pe64_ms_entry(buf, (int)sizeof buf, n, dbl, flt, variadic, rsz, &disp);
+        int len = cx_pe64_ms_entry(buf, (int)sizeof buf, n, dbl | fn->ms_records, flt | fn->ms_records, variadic, rsz, &disp);
         if (len < 0 || !x64_func_room(g) || g->len + 8 + len > MAX_CODE) return cg_refuse(g, "ms_abi", "entry capacity");
         memcpy(g->code + g->len, "CXMS", 4); /* header: magic, then the body's offset from the entry */
         g->len += 8;
