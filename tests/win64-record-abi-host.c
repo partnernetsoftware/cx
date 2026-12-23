@@ -1,4 +1,5 @@
 /* Host half of win64rec.dll for tests/win64-record-abi.c, built only by a Windows reference compiler.
+ * It links the default CRT, whose DLL entry initialises the /GS cookie the record functions use.
  * REC(N) exports, for the N-byte record R##N:
  *   first##N   the record in slot 0            stack##N   the record in slot 4 (on the stack), a double before it
  *   make##N    a record result, then a record argument behind the hidden pointer
@@ -8,9 +9,6 @@
  *   cbva##N    passes three such pairs to a variadic CX callback */
 #include <stdarg.h>
 #include "win64-record-abi.h"
-
-int _fltused = 1;
-int __stdcall _DllMainCRTStartup(void *h, unsigned why, void *r) { (void)h; (void)why; (void)r; return 1; }
 
 #define X __declspec(dllexport)
 #define REC(N) \
