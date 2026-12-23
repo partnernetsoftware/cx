@@ -551,5 +551,5 @@ int main(void) {
     );
     int b = Q(, 21);
     printf("q=%d\n", a + b);
-    return 0;
+    return (a + b != 42);
 }
