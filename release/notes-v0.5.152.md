@@ -2,10 +2,10 @@
 
 - **Version**: `v0.5.152`
 - **Pinned `cx-pkgs` commit**: `b03ff8ee8830679db8a0e577d469fe4370a685d2`
-- Release tag: Pending
-- Release assets (six targets): Pending
-- Windows Authenticode signing: Pending
-- Final SHA-256 checksums: Pending
+- Release tag: `v0.5.152` -> `f4f406599259561c892203dbb64ae1e71274b04c`
+- Release assets (six targets): `cx.com` (5965120 bytes), `SHA256SUMS.txt`, `cx.com.prov.tsv`
+- Windows Authenticode signing: Valid, O=PARTNERNET SOFTWARE PTY LTD; Microsoft RFC3161 2026-12-23T09:11:36.2530000Z; run 51293806026, attempt 1
+- Final SHA-256 checksums: `cx.com` `175544aa9e00b0bf7b8dcac825604667c72553dc1bf6c6bcd842a58d241627e9`; `SHA256SUMS.txt` `6065bb1e1b5f9da30b10cf9f3dadc9d30c77beb4c4eab632a0a3c23b29942992`; `cx.com.prov.tsv` `b63d7071779856eb5a1480a2f7e5f64feb416f2f025935b24612114d11c50538`
 
 **Rebuild programs that use the affected code below.** Most of these errors gave wrong results without a diagnostic, and several could overwrite adjacent memory. Replacing the compiler does not repair existing binaries or data they have written.
 
@@ -72,12 +72,20 @@ No error is reported for these problems unless the text says so. All of them are
 - **Machine code called through a pointer.** On Linux, when a program calls machine code that it generated at run time or keeps in `section(".text")`, an integer argument that follows a `double` argument is lost. With `int (*f)(int, double, int)`, the third argument of `f(1, 20.5, 300)` does not arrive. Variadic and ordinary pointer types are both affected. The tested calls with only integers, only `double` values, or all integers first were correct. For code in `section(".text")`, use `--via-tape`. For code generated at run time, place the floating-point parameters last; `--via-tape` has a separate error there, described below. This also limits the advice in the v0.5.151 notes to use the default backend for such calls.
 - **Variadic functions through pointers with `dlopen`.** On Linux, in a program that uses `dlopen` or `dlsym`, `double (*p)(int, ...) = f; p(1, 2.5, 3);` passes a wrong `double` to a variadic function of the same program. Call `f` directly, or use `--via-tape`. Variadic functions found with `dlsym`, such as `sprintf`, were correct.
 - **Returned structures.** A structure-returning call made by another thread or from a signal handler can overwrite a structure that a call has just returned, before the caller copies it. Use output buffers owned by the caller.
+- **Address of `errno` in a static initializer.** On Windows and macOS, `static int *p = &errno;` is accepted, but `p` does not point to `errno`, so `*p` does not give the error code. Assign the address at run time, as in `p = &errno;` inside a function, or read `errno` directly. `--via-tape` rejects the initializer. Checked with emulators for Windows and macOS, not on native systems.
+- **`static` after the type in a function.** Inside a function, `static` written after a type or qualifier, as in `const static char s[] = "abc";` or `int static n = 0;`, gives an automatic variable instead of a static one, so its value is not kept between calls. `--via-tape` has the same error. Write `static` first: `static const char s[] = "abc";`, `static int n = 0;`.
+- **Designated indexes in local function pointer arrays.** Compiling a local array of function pointers with a designated index, as in `int (*v[1])(int) = {[0] = &f2};`, does not finish. List the elements in order without indexes, or use `--via-tape`.
+- **Members or elements initialized twice.** When a structure member is named twice in one initializer, a pointer member is first given an address and then 0, or an array element is partly overwritten by a later value, members or pointers that the last value does not write can keep the earlier value. Give each member and element only one value. On Linux x86_64, `--via-tape` gives the correct result.
+- **Anonymous union followed by another member.** When a structure has an anonymous union before another member, an initializer that lists the values in order gives wrong values, as in `struct { int k; union { int x; float f; }; int z; } v = {1, {2}, 3};`. Here `v.z` is 0 and `v.x` is not 2, with or without the inner braces, for automatic, static and file-scope objects. Name the members, as in `{.k = 1, .x = 2, .z = 3}`, or use `--via-tape`. Measured on Linux.
+- **Two members of a union.** When an initializer names two members of the same anonymous union, or, in a static or file-scope object, of a union that is a named structure member, parts of the second that are not given a value can keep bytes of the first instead of being 0, as in `static struct { int k; union { struct { int a, b; } p; int q; } u; } v = {.u = {.q = 7}, .u.p.b = 5};`, where `v.u.p.a` is 7. Initialize only one member of each union, or use `--via-tape`. Measured on Linux.
 
 ### Default ARM64 backend
 
 - **Variadic functions through pointers (VAPTR-01).** The named arguments are not converted to their parameter types. With `int (*p)(_Bool, int, ...)`, `p(200, 1, 7)` passes 200 instead of 1, and a floating-point argument for a named `int` parameter arrives as an unrelated number. Cast the argument, as in `(int)2.5`, call the function directly, or use `--via-tape`. For `_Bool`, write `x != 0`.
 - **`strtoul` used directly.** The result of `strtoul` is taken as signed. For values of 2^63 or more, division, remainder, right shift, comparison and conversion to `double` are wrong: `strtoul("18446744073709551615", 0, 10) / 3` is 0. Store the result in an `unsigned long` first, or use `--via-tape`.
 - **`float` arguments without a prototype.** With `int f(int cb())`, `cb(x)` passes a wrong value when `x` is a `float` and the function expects a `double`. Declare the parameter type, as in `int cb(double)`, or use `--via-tape`.
+- **Static arrays of structures initialized twice.** In a `static` array of structures, when a pointer member is first given an address and then 0, or an element is partly overwritten by a later value, the earlier value can remain. Give each member and element only one value, or use `--via-tape`. Measured on Linux ARM64 with an emulator.
+- **Two members of a union.** When an initializer names two members of a union that is an array element or a named structure member, parts of the second that are not given a value can keep bytes of the first instead of being 0, as in `union { struct { int a, b; } p; int q; } v[1] = {[0] = {.q = 7}, [0].p.b = 5};`, where `v[0].p.a` is 7. Initialize only one member of each union, or use `--via-tape`. Measured on Linux ARM64 with an emulator.
 
 ### Default x86_64 and ARM64 backends
 
@@ -88,6 +96,7 @@ No error is reported for these problems unless the text says so. All of them are
 
 ### `--via-tape`
 
+- **`extern` after the type in a block.** Inside a block, `int extern x;` is treated as a local variable instead of a reference to the external `x`. Write `extern int x;`.
 - **Code generated at run time.** On Linux x86_64 and ARM64, calls to machine code in memory from `mmap` get wrong arguments. Use the default backend, and on x86_64 also follow the entry about machine code above. Machine code in `section(".text")` is correct.
 - **Bit-fields on Windows x86_64.** Structures can be laid out with the Linux rules for bit-fields. Use the default backend for Windows library interfaces.
 - **`_Generic`.** A function that returns `const char *` selects `char *`. Copy the result into a `const char *` variable first. In an enum value, a `case` label or a file-scope array size, `_Generic` is rejected; write the intended integer constant instead.
@@ -103,8 +112,21 @@ Declarations and calls listed as rejected on the [v0.5.150 page](https://github.
 
 ## Release evidence
 
-Pending: final candidate, signing and verification runs.
+- Release candidate `f4f40659`: [CX APE Matrix & Release 51290272966](https://github.com/partnernetsoftware/cx/actions/runs/51290272966), [native tests 51290273004](https://github.com/partnernetsoftware/cx/actions/runs/51290273004), [instruction counts 51290272977](https://github.com/partnernetsoftware/cx/actions/runs/51290272977), [bootstrap 51290272890](https://github.com/partnernetsoftware/cx/actions/runs/51290272890) and [Old Windows 51290272913](https://github.com/partnernetsoftware/cx/actions/runs/51290272913).
+- [Dispatched CX APE Matrix & Release 51290277358](https://github.com/partnernetsoftware/cx/actions/runs/51290277358) included `tape-selfhost` and `tape-bench`. Both builds produced the same unsigned `cx.com` (SHA-256 `5471cb0fb1567228a43f230f02b666b37282c449182189fea82822771df42290`).
+- [Signing and verification 51293806026](https://github.com/partnernetsoftware/cx/actions/runs/51293806026).
 
-## Platform status
+## Platform status (auto-generated from run 51290273004)
 
-Pending: table generated from the release candidate's native jobs.
+| Job | Status | Conclusion | Failed Step / Note |
+|---|---|---|---|
+| macos-26-x86_64 kit | completed | PASS | - |
+| plan-matrix | completed | PASS | - |
+| mac-m4pro (darwin-arm64) | completed | SKIPPED | - |
+| macos-26-x86_64 | completed | PASS | - |
+| macos-x86_64 | completed | PASS | - |
+| linux-arm64 | completed | PASS | - |
+| windows-arm64 | completed | PASS | - |
+| linux-x86_64 | completed | PASS | - |
+| windows-x86_64 | completed | PASS | - |
+| macos-arm64 | completed | PASS | - |
