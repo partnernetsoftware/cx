@@ -72,7 +72,8 @@ A program starts threads when a function body or an initializer names `__builtin
 - A program that starts threads and calls the dynamic loader is refused: `CXM-thread-host-loader`, exit 2. The libc that the loader brings owns the thread pointer. The test is where the image is found to need the loader, so a loader behind a module or a second file counts, and the word in a string or comment does not.
 - A hosted image that starts threads is refused: `CXM-hosted-thread`, exit 2.
 - With `CX_TAPE_BLOCK_CACHE` such a program runs as a file, not inside `cx`. CXTB header word 12 has bit 8 for a threaded block; a loader that asks for the other kind gets `TAPE_CXTB_BAD_THREAD`.
-- Gate: `tools/check-linux-threads.cx`.
+- macOS: `.lea r __cx_errno` in a lowerer calls `__error` and keeps every other Tape register. x86_64 goes through one helper that saves rax, rcx, rdx, rsi, rdi, r8 and r9 and returns in r11; rbx is kept by the callee. ARM64 needs no saves: x19 to x28 are kept by the callee. No address is stored at program start.
+- Gates: `tools/check-linux-threads.cx`, and `errno-runtime` in `tools/check-tape-stdio-rbuf.cx`, which also runs on macOS. A second thread on macOS waits for its thread start.
 
 ## 5. Landing sequence and acceptance
 
