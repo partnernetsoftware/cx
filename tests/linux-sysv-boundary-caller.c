@@ -54,6 +54,15 @@ static double k_fi(struct FI s) { return s.a * 10 + s.b; }
 static struct FI k_mkfi(float a, int b) { struct FI r = {a * 2, b * 2}; return r; }
 static int k_dirty(_Bool b, unsigned char c, short s, int i) { return b * 1000 + (7 == c) * 100 + (s == -2) * 10 + (5 == i); }
 
+static double k_va(int n, ...) {
+    va_list ap;
+    double s = 0;
+    va_start(ap, n);
+    for (int i = 0; i < n; i++) s = s * 10 + (i & 1 ? va_arg(ap, double) : va_arg(ap, int));
+    va_end(ap);
+    return s;
+}
+
 static void *lib;
 static void *sym(const char *name) { return dlsym(lib, name); }
 
@@ -107,6 +116,8 @@ int main(int argc, char **argv) {
         INARROWS p = (INARROWS)sym("h_narrow_stack");
         ok = p(1, 2, 3, 4, 5, 6, wide, wide) == 9236 && p(1, 2, 3, 4, 5, 6, neg, neg) == -4032;
     }
+    if (is("cx-variadic-pointer")) { DVA va = k_va; ok = va(6, 1, 2.0, 3, 4.0, 5, 6.0) == 123456.0; }
+    if (is("to-host-shadowing-name")) { double k_va = 1.5; ok = ((DDD)sym("h_dd"))(k_va, 0.25) == 6.25; }
     if (ok < 0) return 4;
     printf("%s %d\n", want, ok);
     return 0;
