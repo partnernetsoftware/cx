@@ -659,7 +659,7 @@ typedef struct {
     const char *cur_fn_pos; /* the current function's name in the source, the location of its frame checks */
     int win_pe;
     int win_x64; /* win/x86_64: function-pointer values are MS x64 entries (__cxmse.*), pointer calls MS */
-    int sysv_host; /* Host pointer values and calls: SysV (1) or AAPCS64 (2, Linux and Windows) */
+    int sysv_host; /* Host pointer values and calls: SysV (1) or AAPCS64 (2; macOS has its own stack layout) */
     int sv_args;   /* > 0 while parsing the arguments of a SysV pointer call */
     int (*abi_const)(const char *, int, int64_t *);
     int hw_stack;
@@ -4148,7 +4148,8 @@ static int fe_builtin_address(Fe *f, const char *reg, const char *name, int n) {
     return 1;
 }
 
-static int fe_sv_shape(Fe *f, char *out, size_t cap, const FeCallback *sig, int nargs, uint32_t dbl, uint32_t flt);
+static int fe_sv_shape(Fe *f, char *out, size_t cap, const FeCallback *sig, int nargs, uint32_t dbl, uint32_t flt,
+                       uint32_t word);
 
 /* the value of function FI as a pointer: its MS entry on win/x86_64, its SysV entry on lnx/x86_64 with
  * host libraries, else its label */
@@ -4158,13 +4159,13 @@ static void fe_fn_address(Fe *f, const char *reg, int fi) {
     const struct FeFunction *fn = &f->symbols.functions[fi];
     const FeCallback *sig = &f->callbacks.cb[fn->cb];
     if (f->sysv_host && strcmp(fn->name, "__tape_linux_sigret")) {
-        if (fn->cb && sig->variadic && f->sv_args && !f->win_pe) {
+        if (fn->cb && sig->variadic && f->sv_args && !f->win_pe && !(f->darwin && f->sysv_host == 2)) {
             /* a host caller passes variadic arguments by class; CX reads them by slot */
             fprintf(stderr, "cx: CXM-sysv-variadic-callback: %s is variadic and cannot be called from host code\n", fn->name);
             f->err = 1;
             return;
         }
-        if (!fn->cb || sig->variadic || !fe_sv_shape(f, shape, sizeof shape, sig, sig->nargs, sig->pdbl, sig->pflt)) {
+        if (!fn->cb || sig->variadic || !fe_sv_shape(f, shape, sizeof shape, sig, sig->nargs, sig->pdbl, sig->pflt, 0)) {
             fprintf(f->out, ".lea %s %s\n", reg, target);
             return;
         }
@@ -4236,6 +4237,7 @@ static int fe_sv_mark(Fe *f, int sid, int base, int *eight, int depth) {
 static int fe_a64_hfa(Fe *f, int sid, int *fp, int *count, int depth) {
     if (sid < 0 || depth > 8) return 0;
     FeStruct *s = f->symbols.structs[sid];
+    int base = *count, most = base;
     for (int i = 0; i < s->nfields; i++) {
         FeField *fl = &s->fields[i];
         int type = fl->type, n = 1;
@@ -4259,7 +4261,10 @@ static int fe_a64_hfa(Fe *f, int sid, int *fp, int *count, int depth) {
             *fp = t;
             ++*count;
         }
+        if (*count > most) most = *count;
+        if (s->is_union) *count = base; /* its members overlap: the largest one counts */
     }
+    *count = most;
     return 1;
 }
 
@@ -4290,9 +4295,12 @@ static int fe_sv_record(Fe *f, int type, char *out) {
     return 1;
 }
 
-/* the shape of a call of NARGS arguments of SIG (DBL / FLT: the floating arguments as passed) into OUT;
- * 0 when it has no SysV shape (long double, or too long for a 63-byte symbol) */
-static int fe_sv_shape(Fe *f, char *out, size_t cap, const FeCallback *sig, int nargs, uint32_t dbl, uint32_t flt) {
+/* the shape of a call of NARGS arguments of SIG (DBL / FLT: the floating arguments as passed; WORD: the 4-byte
+ * integers among those without a prototype) into OUT; 0 when it has no SysV shape (long double, or too long for a
+ * 63-byte symbol).  osx/arm64 packs named stack arguments, so an INTEGER one there is w, h or b when it has 4, 2 or
+ * 1 bytes; '_' comes before the first unnamed argument. */
+static int fe_sv_shape(Fe *f, char *out, size_t cap, const FeCallback *sig, int nargs, uint32_t dbl, uint32_t flt,
+                       uint32_t word) {
     if (nargs >= FE_MAX_ARGS || sig->ret_dbl == FE_FWIDE || cap < 64) return 0;
     char *o = out, *end = out + 40;
     int rec = fe_sv_record(f, sig->ret_type, o);
@@ -4300,14 +4308,26 @@ static int fe_sv_shape(Fe *f, char *out, size_t cap, const FeCallback *sig, int 
     if (!rec) strcpy(o, sig->ret_dbl == FE_F64 ? "d" : sig->ret_dbl == FE_F32 ? "f" : "v");
     o += strlen(o);
     *o++ = '.';
+    int apple = f->darwin && f->sysv_host == 2, ngrn = 0;
     for (int i = 0; i < nargs; i++) {
         if (o >= end) return 0;
+        if (apple && sig->variadic && i == sig->nargs) *o++ = '_', apple = 0;
         int type = i < sig->nargs ? sig->params[2 * i] : 0;
         if (type && fe_type_fp(type) == FE_FWIDE) return 0;
         int arec = type ? fe_sv_record(f, type, o) : 0;
         if (arec < 0) return 0;
-        if (arec) { o += strlen(o); continue; }
-        *o++ = (dbl >> i & 1) ? 'd' : (flt >> i & 1) ? 'f' : 'i';
+        if (arec) {
+            int regs = *o == 'M' ? 1 : *o == 'S' ? (f->symbols.structs[fe_type_sid(f, type)]->size + 7) / 8 : 0;
+            ngrn = ngrn + regs <= 8 ? ngrn + regs : 8;
+            o += strlen(o);
+            continue;
+        }
+        *o = (dbl >> i & 1) ? 'd' : (flt >> i & 1) ? 'f' : 'i';
+        if (*o == 'i' && ngrn++ >= 8 && apple) {
+            int size = type ? fe_shape_size(type) : word >> i & 1 ? 4 : 8;
+            *o = size == 4 ? 'w' : size == 2 ? 'h' : size == 1 ? 'b' : 'i';
+        }
+        o++;
     }
     *o = 0;
     return 1;
@@ -4386,11 +4406,11 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
     int base = f->next_off, nargs = 0;
     int implicit_args = 1;
     /* floating arguments of this call as passed (after conversion and promotion), for __cxms */
-    uint32_t ms_dbl = 0, ms_flt = 0;
+    uint32_t ms_dbl = 0, ms_flt = 0, sv_word = 0;
     int ms_ok = !name && f->win_x64 && fe_ms_sig_ok(f, sig);
     int sv_ok = !name && f->sysv_host;
-    /* Clang code reads a char or short argument as an int: x86_64 SysV pointer calls and macOS imports */
-    int host_ext = name ? f->darwin && fe_dimp_find_unit(name, f->unit) : f->sysv_host == 1;
+    /* Clang code reads a char or short argument as an int: x86_64 SysV and macOS ARM64 pointer calls, macOS imports */
+    int host_ext = name ? f->darwin && fe_dimp_find_unit(name, f->unit) : f->sysv_host == 1 || (f->sysv_host == 2 && f->darwin);
     if (sv_ok) f->sv_args++;
     int type = sig->ret_type, ret = fe_type_sid(f, type);
     int result = base, arg_off[FE_MAX_ARGS];
@@ -4453,6 +4473,7 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
                     if (f->err) break;
                     if (ovf_op && nargs < 3) ovf_ty[nargs] = f->last_dbl ? 0 : f->last_type;
                     uint32_t bit = 1u << nargs;
+                    if (sv_ok && fe_int_type(f->last_type) && fe_shape_size(f->last_type) <= 4) sv_word |= bit;
                     int fp = (sig->pdbl & bit) ? FE_F64 : (sig->pflt & bit) ? FE_F32 : 0;
                     if (nargs < sig->nargs && sig->params[2 * nargs] == FT_BOOL)
                         fe_normalize(f, FT_BOOL);
@@ -4606,7 +4627,7 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
             char shape[96];
             fe_ms_shape(shape, sizeof shape, nargs, ms_dbl, ms_flt, fe_ms_ret(f, sig), sig->variadic || sig->nargs < 0);
             fprintf(f->out, "call __cxms.%s\n", shape);
-        } else if (sv_ok && !(f->win_pe && sig->variadic) && fe_sv_shape(f, sv_shape, sizeof sv_shape, sig, nargs, ms_dbl, ms_flt)) {
+        } else if (sv_ok && !(f->win_pe && sig->variadic) && fe_sv_shape(f, sv_shape, sizeof sv_shape, sig, nargs, ms_dbl, ms_flt, sv_word)) {
             if (member) fprintf(f->out, "load64 r5 r7 %d\n", live - stride);
             if (sig->variadic) {
                 /* Variadic CX functions are emitted as raw Tape labels (no SysV entry stub),
@@ -10310,8 +10331,11 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
     /* Darwin x86_64 always links libSystem.B.dylib: cross-boundary function pointers may arrive
        from struct fields, return values, or import tables without naming dlopen/dlsym. */
     if (runtime && runtime->darwin && !runtime->arm64) f.sysv_host = 1;
-    /* Linux naming the dynamic loader: SysV (x86_64) or AAPCS64 (arm64) pointer boundaries. */
-    for (const char *s = runtime && !is_win && !runtime->darwin ? c_src : 0;
+    /* Darwin arm64: a program gets host pointers from the dynamic loader or an import it declares.  Any other one
+       keeps Tape pointers, because an image with entries cannot run in the JIT arena (src/cx_main.cx darwin_lower). */
+    if (runtime && runtime->darwin && runtime->arm64 && strstr(c_src, "#pragma cx_darwin_import ")) f.sysv_host = 1;
+    /* Naming the dynamic loader: SysV (x86_64) or AAPCS64 (arm64) pointer boundaries. */
+    for (const char *s = runtime && !is_win ? c_src : 0;
          s && !f.sysv_host && (s = strstr(s, "dl")); s += 2) {
         int len = !strncmp(s, "dlopen", 6) ? 6 : !strncmp(s, "dlsym", 5) ? 5 : 0;
         f.sysv_host = len && (s == c_src || !(isalnum((unsigned char)s[-1]) || s[-1] == '_')) &&
