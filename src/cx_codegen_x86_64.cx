@@ -194,6 +194,7 @@ typedef struct {
 typedef struct {
     int patch_pos; /* rel32 in code, or -1 minus the VA64 slot in data */
     int ro_off;    /* data offset, encoded BSS offset or extern reference */
+    int object; /* data_off of the object that ro_off lies in or ends */
 } StrFixup;
 
 typedef struct {
@@ -692,6 +693,7 @@ static void emit_str_addr(Cg *g, int ro_off) {
     if (g->nstrfix < MAX_STRFIX) {
         g->strfix[g->nstrfix].patch_pos = g->len;
         g->strfix[g->nstrfix].ro_off = ro_off;
+        g->strfix[g->nstrfix].object = ro_off;
         g->nstrfix++;
     } else g->err = 1;
     e32(g, 0);
@@ -6669,14 +6671,14 @@ static int x64_read_string(Cg *g, char *bytes, int cap) {
 
 /* Parse a relocatable address, leaving non-address constants to the
  * caller. Delay the relocation until the selected arm is known. */
-static int x64_static_address(Cg *g, int *target) {
+static int x64_static_address(Cg *g, int *target, int *offset) {
     skip_ws(g);
     const char *start = g->p;
     if (*start == '(') {
         int saved_rolen = g->rolen;
         g->p++;
         int inner = 0;
-        if (x64_static_address(g, &inner) && eat_ch(g, ')')) {
+        if (x64_static_address(g, &inner, offset) && eat_ch(g, ')')) {
             *target = inner;
             return 1;
         }
@@ -6686,10 +6688,11 @@ static int x64_static_address(Cg *g, int *target) {
     if (*start != '"') {
         int64_t cond = 0;
         if (parse_const_expr(g, 1, &cond, 0, 0) && eat_ch(g, '?')) {
-            int yes, no;
-            if (!x64_static_address(g, &yes) || !eat_ch(g, ':') || !x64_static_address(g, &no))
+            int yes, no, yes_offset = 0, no_offset = 0;
+            if (!x64_static_address(g, &yes, &yes_offset) || !eat_ch(g, ':') || !x64_static_address(g, &no, &no_offset))
                 return cg_refuse(g, "static-address", "conditional");
             *target = cond ? yes : no;
+            *offset = cond ? yes_offset : no_offset;
             return 1;
         }
         g->p = start;
@@ -6726,7 +6729,8 @@ static int x64_static_address(Cg *g, int *target) {
         if (index < 0 || (index && (base < X64_EXTERN_BASE + MAX_GLOBALS ||
             index > (2147483647 - (base < 0 ? -1 - base : base)) / width)))
             return cg_refuse(g, "static-address", "offset");
-        *target = base + (int)index * (base < 0 ? -width : width);
+        *offset = (int)index * (base < 0 ? -width : width);
+        *target = base + *offset;
         return 1;
     }
     int str = g->rolen;
@@ -6742,20 +6746,27 @@ static int x64_static_address(Cg *g, int *target) {
     if (eat_ch(g, '+') && (!parse_const_int(g, &index) || index < 0 || index > n + 1))
         return cg_refuse(g, "static-address", "literal offset");
     *target = str + (int)index;
+    *offset = (int)index;
     return 1;
 }
 
-static int x64_relocate_address(Cg *g, int off, int target) {
+/* TARGET lies OFFSET past the start of its object; both use the encoding of data_off. */
+static int x64_relocate_offset(Cg *g, int off, int target, int offset) {
     if (g->nstrfix >= MAX_STRFIX) return cg_refuse(g, "static-address", "capacity");
     g->strfix[g->nstrfix].patch_pos = -1 - off;
     g->strfix[g->nstrfix].ro_off = target;
+    g->strfix[g->nstrfix].object = target - offset;
     g->nstrfix++;
     return 1;
 }
 
+static int x64_relocate_address(Cg *g, int off, int target) {
+    return x64_relocate_offset(g, off, target, 0);
+}
+
 static int x64_init_address(Cg *g, int off) {
-    int target;
-    return x64_static_address(g, &target) && x64_relocate_address(g, off, target);
+    int target, offset = 0;
+    return x64_static_address(g, &target, &offset) && x64_relocate_offset(g, off, target, offset);
 }
 
 static void x64_init_field_bits(Cg *g, StructInfo *s, int field) {
@@ -16049,7 +16060,45 @@ static int x64_init_global_array(Cg *g, uint32_t ty, int width, int rows, int d2
     return g->err ? 0 : count;
 }
 
+/* Point the addresses emitted for the object at FROM to the one at TO. */
+static void x64_move_object(Cg *g, int from, int to) {
+    for (int i = 0; i < g->nstrfix; i++) {
+        StrFixup *fix = &g->strfix[i];
+        if (fix->object != from) continue;
+        int offset = fix->ro_off - from; /* negative steps in zero-initialized storage */
+        if ((from < 0) != (to < 0)) offset = -offset;
+        fix->ro_off = to + offset;
+        fix->object = to;
+    }
+}
+
+/* C99 6.9.2: a declaration without an initializer is tentative. The object is the one that slot AT
+ * defines, so earlier slots of the name hand over their references and stop answering to it. */
+static void x64_bind_tentative(Cg *g, int at) {
+    GlobalInfo *def = &g->globals[at];
+    int symbolic = def->data_off == X64_EXTERN_BASE + at;
+    if (!def->name[0] || symbolic || def->extern_name[0]) return;
+    for (int i = 0; i < at; i++) {
+        GlobalInfo *old = &g->globals[i];
+        if (old->name[0] != def->name[0] || old->unit != def->unit || old->data_off >= 0 ||
+            old->extern_name[0] || strcmp(old->name, def->name)) continue;
+        /* Of two tentative ones the first stays, unless it had no extent yet. */
+        if (def->data_off < 0 && old->data_off != X64_EXTERN_BASE + i && old->byte_size >= def->byte_size) continue;
+        x64_move_object(g, old->data_off, def->data_off);
+        x64_move_object(g, X64_EXTERN_BASE + i, def->data_off); /* uses after an extern declaration */
+        old->name[0] = 0;
+    }
+}
+
+static void x64_external_declaration(Cg *g);
+
 static void parse_func(Cg *g) {
+    int first = g->nglobals;
+    x64_external_declaration(g);
+    for (int i = first; i < g->nglobals && !g->err; i++) x64_bind_tentative(g, i);
+}
+
+static void x64_external_declaration(Cg *g) {
     skip_ws(g);
     int current = cx_merged_unit_at(g->p);
     g->layout.unit = current;
@@ -17022,11 +17071,11 @@ static void parse_func(Cg *g) {
             if (asm_sym[0] && has_init) { cg_refuse(g, "file-extern", "asm-label"); return; }
             if (has_init) {
                 skip_ws(g);
-                int toff;
-                if (gptr && x64_static_address(g, &toff)) {
+                int toff, tstep = 0;
+                if (gptr && x64_static_address(g, &toff, &tstep)) {
                     is_str_init = 1;
                     int poff = x64_static_local_alloc(g, 8, object_align, 1);
-                    if (g->err || !x64_relocate_address(g, poff, toff)) return;
+                    if (g->err || !x64_relocate_offset(g, poff, toff, tstep)) return;
                     int gi = x64_global_slot(g, name, decl_unit, 0);
                     if (gi < 0 || g->globals[gi].data_off != X64_EXTERN_BASE + gi) gi = g->nglobals++;
                     if (gi >= MAX_GLOBALS) { cg_refuse(g, "E201", "capacity-limit-exceeded"); return; }
@@ -17068,8 +17117,10 @@ static void parse_func(Cg *g) {
                     }
                     if (has_init && old->data_off < 0) {
                         int align = old->object_align > object_align ? old->object_align : object_align;
+                        int tentative = old->data_off;
                         old->data_off = x64_static_alloc(g, 8, align, 1);
                         if (g->err) return;
+                        if (tentative != X64_EXTERN_BASE + gi) x64_move_object(g, tentative, old->data_off);
                     }
                     if (has_init) memcpy(g->rodata + old->data_off, &init, 8);
                 } else if (has_init) {
