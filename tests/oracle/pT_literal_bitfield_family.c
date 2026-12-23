@@ -2,7 +2,7 @@
 #include <stdio.h>
 
 struct B { unsigned a : 2; int b : 7; int c; };
-struct U { union { long m : 40; int k; }; };
+struct U { union { long long m : 40; int k; }; };
 struct D { unsigned a : 8, b : 8; int c; };
 struct W { unsigned a : 32; int b; };
 struct F { unsigned a : 3; };
