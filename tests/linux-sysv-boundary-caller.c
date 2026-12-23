@@ -40,6 +40,9 @@ typedef double (*CFI)(DFI);
 typedef double (*CMFI)(FIFI);
 typedef int (*IDIRTY)(_Bool, unsigned char, short, int);
 typedef int (*CDIRTY)(IDIRTY);
+typedef int (*INARROW)(signed char, unsigned char, short, unsigned short);
+typedef int (*INARROWS)(int, int, int, int, int, int, short, unsigned char);
+struct Ops { int id; INARROW narrow; };
 
 static double k_d(double a) { return a * 3; }
 static double k_f(float a) { return a * 3; }
@@ -85,6 +88,25 @@ int main(int argc, char **argv) {
     if (is("to-cx-struct-fi")) { CFI cfi = (CFI)sym("c_fi"); ok = cfi(k_fi) == 22.0; }
     if (is("to-cx-struct-fi-result")) { CMFI cmfi = (CMFI)sym("c_mkfi"); ok = cmfi(k_mkfi) == 44.0; }
     if (is("to-cx-dirty-registers")) { CDIRTY cdirty = (CDIRTY)sym("c_dirty"); ok = cdirty(k_dirty) == 1111111; }
+    /* 74565 is 0x12345: 69 as a char, 9029 as a short; -70000 is -112, 144, -4464 and 61072 */
+    volatile int wide = 74565, neg = -70000;
+    if (is("to-host-narrow")) {
+        INARROW p = (INARROW)sym("h_narrow");
+        ok = p(wide, wide, wide, wide) == 108624 && p(neg, neg, neg, neg) == 405504;
+    }
+    if (is("to-host-narrow-member")) {
+        struct Ops ops = {1, (INARROW)sym("h_narrow")}, *q = &ops;
+        INARROW table[2] = {ops.narrow, ops.narrow};
+        ok = ops.narrow(wide, neg, wide, neg) == 473150 && q->narrow(neg, wide, neg, wide) == 40978 &&
+             table[1](wide + 1, wide, wide, wide) == 108625;
+    }
+    if (is("to-host-narrow-cast")) {
+        ok = ((INARROW)sym("h_narrow"))(wide * 3, neg - 1, wide * 2.0, neg) == 518174;
+    }
+    if (is("to-host-narrow-stack")) {
+        INARROWS p = (INARROWS)sym("h_narrow_stack");
+        ok = p(1, 2, 3, 4, 5, 6, wide, wide) == 9236 && p(1, 2, 3, 4, 5, 6, neg, neg) == -4032;
+    }
     if (ok < 0) return 4;
     printf("%s %d\n", want, ok);
     return 0;
