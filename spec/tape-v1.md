@@ -109,10 +109,10 @@ complement modulo 2^64. Unless noted a register holds an untyped 64-bit value.
 | 0 | `imm rD I` | `rD = I` (64-bit constant). |
 | 1 | `mov rD rA` | `rD = rA`. |
 | 2-7 | `add64 sub64 mul64 xor64 and64 or64` | 64-bit ALU, wraps; `rD = rA op rB`. |
-| 8 | `shl64` | `rD = rA << (rB mod 64)`. |
+| 8 | `shl64` | `rD = rA << (rB mod 64)` (verified, section 3.4). |
 | 9 | `shr64` | arithmetic (sign-propagating) right shift by `rB mod 64`. |
 | 10 | `lshr64` | logical right shift by `rB mod 64`. |
-| 11-14 | `.div .mod .udiv .umod` | signed and unsigned quotient and remainder. Division by zero (and signed INT64_MIN / -1) has no Tape-defined result; x86_64 raises SIGFPE. See gap G4. |
+| 11-14 | `.div .mod .udiv .umod` | signed and unsigned quotient and remainder. A zero divisor, and for the signed forms `INT64_MIN / -1`, has no Tape-defined result: x86_64 raises SIGFPE, arm64 does not trap (`x/0 = 0`, `x%0 = x`, `INT64_MIN / -1 = INT64_MIN`, `INT64_MIN % -1 = 0`). Gap G4. |
 | 15-20 | `slt64 sle64 ult64 ule64 eq ne` | `rD = 1` if the relation holds between `rA` and `rB`, else `0`; `s` signed, `u` unsigned. |
 | 21 | `load64 rD rB off` | `rD` = 8 bytes at `rB + off`. |
 | 22 | `store64 rB off rS` | store 8 bytes of `rS` at `rB + off` (base first, value last). |
@@ -129,10 +129,10 @@ complement modulo 2^64. Unless noted a register holds an untyped 64-bit value.
 | 41 | `.write rBuf rLen` | write `rLen` bytes at `rBuf` to file descriptor 1. |
 | 47 | `nop` | no effect on values; the lowerers treat it as a barrier that ends their local caching of frame slots. |
 | 48-51, 55-58 | `fadd fsub fmul fdiv` (64 and 32) | IEEE arithmetic on the bit patterns in `rA`, `rB`; the 32-bit forms use the low 32 bits. |
-| 52-54, 59-61 | `flt fle feq` (64 and 32) | `rD = 1` or `0`; ordering for NaN operands is the target's compare and is not yet specified (gap G5). |
+| 52-54, 59-61 | `flt fle feq` (64 and 32) | `rD = 1` or `0`. With a NaN operand the result is `0` for all three on both targets (verified). |
 | 62, 63 | `cvtid cvtud` | signed or unsigned 64-bit integer to binary64. |
 | 64, 65 | `cvtis cvtus` | signed or unsigned 64-bit integer to binary32. |
-| 66, 67 | `cvtdi cvtdu` | binary64 to signed or unsigned 64-bit integer, truncating toward zero; out-of-range results are target-defined (gap G5). |
+| 66, 67 | `cvtdi cvtdu` | binary64 to signed or unsigned 64-bit integer, truncating toward zero. NaN and out-of-range inputs are target-defined (section 3.4, gap G5). |
 | 68 | `cvtsd` | binary32 to binary64. |
 | 69 | `cvtds` | binary64 to binary32. |
 | 70, 71 | `fsqrt64 fsqrt32` | square root, correctly rounded on the host instruction. |
@@ -147,7 +147,7 @@ through `call` to runtime helpers instead (section 6.4).
 ### 3.3 Text-only forms
 
 The lowerers' text reader accepts these in addition to the records of section 2. They have no
-opcode in `facts/tape-opset1.tsv`; whether a tapebin round trip keeps them is gap G6.
+opcode in `facts/tape-opset1.tsv`. The tapebin encoder refuses them (section 3.4, gap G6): a tape that uses them cannot be written as tapebin.
 
 - `.stdio`: directive; marks a tape that supplies its own exit and write helpers (no stub is added).
 - `.str name len:HEX text`: the same as `.str` but the bytes go to the code section
@@ -156,6 +156,31 @@ opcode in `facts/tape-opset1.tsv`; whether a tapebin round trip keeps them is ga
   (internal opcodes 250 and 251).
 - `.unit`, `.global`, `.extern`, `.gdef` are accepted and ignored by the lowerers; they carry
   source-file and visibility information for tools.
+
+### 3.4 Verification record (v0.5.150)
+
+Run on the public `cx.com` v0.5.150 (sha256 512a5fcd...68de). Raw tapes were lowered with
+`tape_lower_x64_elf` / `tape_lower_a64_elf` and run without `.stdio`, so the program prints `r0`. x86_64 ran
+natively; arm64 ran under `qemu-aarch64` (qemu-user 8.2.2), so arm64 results are emulation evidence only.
+
+| Case (`r1` op `r2`, result `r0`) | x86_64 | arm64 |
+|---|---|---|
+| `shl64` 1 by 64 / 65 / -1 | 1 / 2 / INT64_MIN | same |
+| `shr64` -8 by 64 | -8 | same |
+| `lshr64` INT64_MIN by 64 / 65 | INT64_MIN / 2^62 | same |
+| `.div .mod .udiv .umod` by zero | SIGFPE | `0, x, 0, x` |
+| `.div` / `.mod` INT64_MIN by -1 | SIGFPE | INT64_MIN / 0 |
+| `flt64 fle64 feq64 flt32 feq32` with NaN | 0 | 0 |
+| `cvtdi` NaN / 1e30 / -1e30 / -3.9 | INT64_MIN / INT64_MIN / INT64_MIN / -3 | 0 / INT64_MAX / INT64_MIN / -3 |
+| `cvtdu` NaN / 2^64 / 2^63 / -1.0 / 1e30 | INT64_MIN / INT64_MIN / 2^63 / -1 / INT64_MIN | 0 / UINT64_MAX / 2^63 / 0 / UINT64_MAX |
+
+Through the C front end the same constructs (shift by 64 and 65, NaN compares, `(long long)` of NaN and 1e30,
+division by zero) gave identical output with and without `--via-tape` on both targets.
+
+Tapebin round trip with `tape encode|decode` (`src/cx_tape_codec_main.cx`): `.unit`, `.global`, `.extern`,
+`.gdef` and plain `.str`/`.bss` encode and decode to identical text. `.stdio`, `.jtab`, `.jtab_entry` and the
+four-token `.str name len:HEX text` are rejected by the encoder (`unknown opcode`). Not verified: macOS and
+Windows lowerers, real arm64 hardware, `.zero` and `.ld`/`.st` edge widths, `cvtud`/`cvtid` rounding.
 
 ## 4. Canonical Text & Strict Rejection
 
@@ -250,10 +275,11 @@ Each gap names the evidence. Items marked (plan) are tracked in the Tape improve
 - G2. The `hw_stack` entry and exit sequence, the guard words and leaf reserve are only in `src/cx_tape_front.cx`.
 - G3. No structural verifier. Section 4 rejects malformed containers only; a tape with an undefined label, a
   jump into an expression stack, or a wrong call shape is found by a lowerer, if at all.
-- G4. Divide by zero, `INT64_MIN / -1` and shifts by 64 or more have no Tape-defined result.
-- G5. NaN ordering in `flt/fle/feq` and out-of-range float to integer conversion are target-defined.
+- G4. Divide by zero and `INT64_MIN / -1` differ by target (trap on x86_64, no trap on arm64). Tape should define one result or declare a trap. Shift counts are taken mod 64 on both targets; this is stable but not yet a normative rule.
+- G5. Float to integer conversion of NaN and out-of-range values differs by target (section 3.4). NaN compares are 0 on both.
 - G6. `.stdio`, `.jtab`, `.jtab_entry` and the `text` variant of `.str` are not in `facts/tape-opset1.tsv` or
-  `facts/tape-records.tsv`; their tapebin encoding and round trip are not documented.
+  `facts/tape-records.tsv`, and the tapebin encoder refuses them. Any program with a dense `switch` (`.jtab`) or a
+  `section(".text")` object therefore has no tapebin form.
 - G7. Eight registers and 64-bit only ALU: 8/16/32-bit arithmetic is built from `shl64`/`shr64` pairs and the
   lowerers re-fuse them. No unbounded registers (design plan T4).
 - G8. Missing operations that front ends currently model with runtime helpers or refuse: tail call, indirect
