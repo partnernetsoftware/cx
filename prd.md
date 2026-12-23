@@ -4,11 +4,11 @@
 
 | Field | Value |
 |---|---|
-| Active | `v0.5.150` |
-| Latest released | `v0.5.149` |
+| Active | `v0.5.151` |
+| Latest released | `v0.5.150` |
 | Logic arm (`cx.com`) | Active default (`~/.local/share/cx-lgc/<tag>/cx.com`) |
 | NN arm (`cx-nn.com`) | Paused (no active release target) |
-| Spec version | Current (`v0.5.150`; history lives in `release/` and `git log`) |
+| Spec version | Current (`v0.5.151`; history lives in `release/` and `git log`) |
 
 Single source for what cx is, where things are, what is done and what is next. Rules for agents
 are in `AGENTS.md`. Product vision and positioning: `docs/BLUEPRINT.md` (this file wins on
@@ -56,9 +56,9 @@ This index registers maintained design documents; the roadmap below tracks the r
 
 ## 3. Roadmap
 
-Historical releases through `v0.5.148` are archived in `release/notes-v*.md` and `git log`.
+Historical releases through `v0.5.149` are archived in `release/notes-v*.md` and `git log`.
 
 | Version | Scope | Exit gate |
 |---|---|---|
-| v0.5.149 | Released: Callback conversions and formatted file output | Signed public assets verified |
-| v0.5.150 | Active: Callback declarations and name resolution | Native regression tests and candidate performance gates |
+| v0.5.150 | Released: Callback declarations and name resolution | Signed public assets verified |
+| v0.5.151 | Active: Postfix increment and decrement on 32-bit integers | Native regression tests and candidate performance gates |
