@@ -7,7 +7,8 @@ static void show_logbf(const char *tag, float x) {
     if (isnan(lb)) {
         printf("logbf %s nan=1 ilogbf=%d\n", tag, ilb == FP_ILOGBNAN);
     } else if (isinf(lb)) {
-        printf("logbf %s inf=1,%d ilogbf=%d\n", tag, signbit(lb) != 0, ilb);
+        if (x == 0.0f) printf("logbf %s inf=1,%d ilogbf0=%d\n", tag, signbit(lb) != 0, ilb == FP_ILOGB0);
+        else printf("logbf %s inf=1,%d ilogbf=%d\n", tag, signbit(lb) != 0, ilb);
     } else {
         printf("logbf %s %.1f ilogbf=%d\n", tag, (double)lb, ilb);
     }

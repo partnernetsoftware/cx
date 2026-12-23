@@ -19,7 +19,8 @@ static void show_logb(const char *tag, double x) {
     if (isnan(lb)) {
         printf("logb %s nan=1 ilogb=%d\n", tag, ilb == FP_ILOGBNAN);
     } else if (isinf(lb)) {
-        printf("logb %s inf=1,%d ilogb=%d\n", tag, signbit(lb) != 0, ilb);
+        if (x == 0.0) printf("logb %s inf=1,%d ilogb0=%d\n", tag, signbit(lb) != 0, ilb == FP_ILOGB0);
+        else printf("logb %s inf=1,%d ilogb=%d\n", tag, signbit(lb) != 0, ilb);
     } else {
         printf("logb %s %.1f ilogb=%d\n", tag, lb, ilb);
     }
