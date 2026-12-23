@@ -4,6 +4,29 @@ Tape is the target-neutral linear IR contract between front ends and back ends i
 (see `plans/p5-tape-ir-design.md`). It has a deterministic canonical text form and a
 binary encapsulation (`tapebin` v1, minor 2) that round-trip byte for byte.
 
+Status: current for cx v0.5.150. This file describes what the code does today. Where the code
+and an older plan differ, the code wins and the difference is listed in section 8. Sections 1, 2, 4
+and the table-driven parts of section 3 are normative and checked against `facts/tape-opset1.tsv`
+and `facts/tape-records.tsv`. Sections 3.2, 3.3, 6 and 7 were written by reading the front end
+(`src/cx_tape_front.cx`), the codec (`src/cx_tape_codec.cx`, `src/cx_tape_wire.cx`) and the
+x86_64 and arm64 lowerers (`src/cx_lower_x64.cx`, `src/cx_lower_a64.cx`); they are descriptive until a
+check ties each clause to a test (section 8, gap G13).
+
+## 0. Provenance and scope
+
+- Tape began in the unisacc nn arm as a target-neutral linear IR; `plans/p5-tape-ir-design.md`
+  records the decision (12-11) to make it the contract between front ends and back ends for both
+  arms. The origin of the name is not documented in this repository.
+- Shape in one paragraph: a program is a flat sequence of records (labels, data, instructions) over
+  eight 64-bit virtual registers `r0..r7`, with no types, no basic-block structure and no SSA. All
+  values are 64-bit integers or the bit patterns of IEEE binary64/binary32 floats held in the same
+  registers. Control flow is labels plus `jump`/`jumpz`. Memory is reached through registers plus
+  a constant offset.
+- Producers: the C and `.cx` front end (`cx --via-tape`, `src/cx_tape_front.cx`) and the nn arm.
+  Consumers: the x86_64 and arm64 lowerers (ELF, Mach-O, PE64). A wasm32 lowerer exists only as an
+  M0 module emitter (`src/cx_lower_wasm32.cx`) and does not read Tape.
+- Out of scope here: the default (non-Tape) backend, which does not use Tape.
+
 ## 1. Binary Container (`tapebin` v1, minor 2)
 
 All fixed-width integer fields are little-endian. All offsets are measured from byte 0
@@ -75,6 +98,65 @@ slot's bytes are unspecified until the next store to them. The C front end pushe
 of a binary operator and pops it after the right operand, and falls back to `store64`/`load64` when
 the right operand's code contains a label, `jump`, `ret` or a non-trap `jumpz`.
 
+### 3.2 Opcode reference
+
+Source of truth for numbers and operand shapes is `facts/tape-opset1.tsv`. This table adds meaning.
+`rD` is the destination, `rA`/`rB`/`rS` sources; any register may repeat. "Wraps" means two's
+complement modulo 2^64. Unless noted a register holds an untyped 64-bit value.
+
+| Op | Name | Meaning |
+|---:|---|---|
+| 0 | `imm rD I` | `rD = I` (64-bit constant). |
+| 1 | `mov rD rA` | `rD = rA`. |
+| 2-7 | `add64 sub64 mul64 xor64 and64 or64` | 64-bit ALU, wraps; `rD = rA op rB`. |
+| 8 | `shl64` | `rD = rA << (rB mod 64)`. |
+| 9 | `shr64` | arithmetic (sign-propagating) right shift by `rB mod 64`. |
+| 10 | `lshr64` | logical right shift by `rB mod 64`. |
+| 11-14 | `.div .mod .udiv .umod` | signed and unsigned quotient and remainder. Division by zero (and signed INT64_MIN / -1) has no Tape-defined result; x86_64 raises SIGFPE. See gap G4. |
+| 15-20 | `slt64 sle64 ult64 ule64 eq ne` | `rD = 1` if the relation holds between `rA` and `rB`, else `0`; `s` signed, `u` unsigned. |
+| 21 | `load64 rD rB off` | `rD` = 8 bytes at `rB + off`. |
+| 22 | `store64 rB off rS` | store 8 bytes of `rS` at `rB + off` (base first, value last). |
+| 23 | `.ld rD rB off w` | load `w` in {1,2,4,8} bytes at `rB + off`, zero-extended. Signed narrow values are made by `shl64`/`shr64` pairs. |
+| 24 | `.st rB off rS w` | store the low `w` in {1,2,4,8} bytes of `rS`. |
+| 25 | `.lea rD sym` | `rD` = address of a label, `.str`, `.bss`, extern or runtime symbol. |
+| 26 | `.zero rB off n` | store `n` zero bytes at `rB + off`; the lowerers accept `0 <= n <= 512`. |
+| 27 | `jump L` | unconditional branch. |
+| 28 | `jumpz rS L` | branch when all 64 bits of `rS` are zero. |
+| 29 | `call L` | call a label; return address is not visible to Tape. Targets that start with `__tape_`, `__cx`, or `.d.` name runtime helpers or inlined builtins (section 6.4). |
+| 30 | `callr rS` | call the address in `rS`. |
+| 31 | `callm rB off` | call the address stored at `rB + off`. |
+| 37 | `ret` | return to the caller. The result is in `r0`. |
+| 41 | `.write rBuf rLen` | write `rLen` bytes at `rBuf` to file descriptor 1. |
+| 47 | `nop` | no effect on values; the lowerers treat it as a barrier that ends their local caching of frame slots. |
+| 48-51, 55-58 | `fadd fsub fmul fdiv` (64 and 32) | IEEE arithmetic on the bit patterns in `rA`, `rB`; the 32-bit forms use the low 32 bits. |
+| 52-54, 59-61 | `flt fle feq` (64 and 32) | `rD = 1` or `0`; ordering for NaN operands is the target's compare and is not yet specified (gap G5). |
+| 62, 63 | `cvtid cvtud` | signed or unsigned 64-bit integer to binary64. |
+| 64, 65 | `cvtis cvtus` | signed or unsigned 64-bit integer to binary32. |
+| 66, 67 | `cvtdi cvtdu` | binary64 to signed or unsigned 64-bit integer, truncating toward zero; out-of-range results are target-defined (gap G5). |
+| 68 | `cvtsd` | binary32 to binary64. |
+| 69 | `cvtds` | binary64 to binary32. |
+| 70, 71 | `fsqrt64 fsqrt32` | square root, correctly rounded on the host instruction. |
+| 72, 73 | `tpush tpop` | expression stack, section 3.1. |
+
+Opcodes 32-36, 38-40 and 42-46 (`.hostcall .librarycall .libraryaddr .libraryfn .hostaddr .frame .arg
+.print .exit .sys .sys6 .argc .argv`) are numbered and shaped in the table but are not produced by the
+C front end, and the x86_64 and arm64 lowerers reject them as `unimplemented opcode`. They are
+reserved; do not rely on any meaning. Linux system calls and host entry points are reached
+through `call` to runtime helpers instead (section 6.4).
+
+### 3.3 Text-only forms
+
+The lowerers' text reader accepts these in addition to the records of section 2. They have no
+opcode in `facts/tape-opset1.tsv`; whether a tapebin round trip keeps them is gap G6.
+
+- `.stdio`: directive; marks a tape that supplies its own exit and write helpers (no stub is added).
+- `.str name len:HEX text`: the same as `.str` but the bytes go to the code section
+  (`section(".text")` objects).
+- `.jtab n` followed by `n` lines `.jtab_entry L`: jump-table dispatch on `r2` used for `switch`
+  (internal opcodes 250 and 251).
+- `.unit`, `.global`, `.extern`, `.gdef` are accepted and ignored by the lowerers; they carry
+  source-file and visibility information for tools.
+
 ## 4. Canonical Text & Strict Rejection
 
 - Canonical text prints one record per line (`label:`, `.global name`, `.extern name`, `.gdef name`,
@@ -97,3 +179,98 @@ convention (SysV or AAPCS64), as host library code is.
 `tape_compile` and `tape_c_to_asm` are for prototype protocol tests only.
 They use 16 unguarded frames without the runtime. Without `.stdio`, native
 lowerers also write the eight-byte value of r0 to stdout on return.
+
+## 6. Calling convention and runtime contract (C front end, `--via-tape`)
+
+Tape itself only has `call`, `callr`, `callm` and `ret`. The convention below is what the C and `.cx`
+front end emits and the lowerers rely on today. It is the Tape-level C ABI; it is not yet a normative,
+tested document (gaps G1, G2).
+
+### 6.1 Registers
+
+`r0..r7` map to host registers per `facts/tape-lower-abi.tsv`: on x86_64 `rax rcx rdx rbx rsi rdi r8 r9`,
+on arm64 `x19..x26`. `r7` is the frame pointer. Every other register is clobbered by `call`; the
+front end keeps live values in frame slots across calls.
+
+### 6.2 Frames, arguments, results
+
+- A frame is a block of 8-byte slots addressed `r7 + off`. `r7` must be the same on return as at the call.
+- Argument 0 travels in `r0` and argument 1 in `r1`. Argument `k >= 2` is stored by the caller at
+  `r7 + stride + 8*k`; the caller then runs `add64 r7 r7 stride`, so the callee reads it as `load64 rN r7 8*k`.
+  After the call the caller subtracts `stride` again. `stride` is the caller's outgoing area, rounded to keep
+  its live slots below it.
+- The result is in `r0`. A function that returns an aggregate receives the address of the result slot in `r4`.
+- An indirect call through a function pointer puts the target in `r5` (`callr r5`) or reads it from a frame
+  slot (`callm r7 off`), and passes the argument count in `r2`.
+- Functions that run on the machine stack (`hw_stack` mode of the front end) begin with
+  `call __tape_get_sp`, keep the caller's `r7` in `r3` as the base of the incoming arguments, allocate their
+  own frame below the native stack pointer aligned to 16, and end with `call __tape_set_sp`. The exact
+  entry and exit sequence is generated by `fe_frame_finish` in `src/cx_tape_front.cx`.
+
+### 6.3 Foreign calls
+
+A call to a function outside the tape goes through a lowerer-generated stub chosen by a shape string:
+`call __cxms.<shape>` (Microsoft x64 convention), `call __cxsvs.<shape>` (System V), and for callbacks into
+Tape an entry thunk (`__cxe.<label>`). The shape encodes return and argument classes (integer, float, double,
+record). A call whose callee has no definition and no recognised shape is refused by name.
+
+### 6.4 Runtime labels
+
+The lowerers define these labels; a tape may `call` them. Names beginning `.d.` are inlined host
+builtins on the Darwin lowerer and have no stable meaning elsewhere.
+
+| Label | Contract |
+|---|---|
+| `__tape_exit` | exit the process with status `r0` |
+| `__tape_write_fd` | write `r1` bytes at `r0` to file descriptor `r2` |
+| `__tape_linux_call` | Linux system call: arguments `r0..r5`, low word of `r6` is the number, result `r0`; PE64 returns -38 |
+| `__tape_linux_envp` | `r0` = environment pointer |
+| `__tape_get_sp`, `__tape_set_sp` | read and set the native stack pointer, inlined (section 6.2) |
+| `__c_trap<n>` | noreturn trap block of the front end; stack-limit trap exits with status 125 |
+| `__entry`, `main` | image entry; `__entry` wins when present |
+
+## 7. Limits (as enforced today)
+
+| Limit | Value | Where |
+|---|---:|---|
+| virtual registers | 8 (`r0..r7`) | format |
+| expression stack depth | 16 | section 3.1 |
+| `.zero` size | 512 bytes | lowerers |
+| `.ld`/`.st` offset | signed 32-bit | lowerers |
+| `.ld`/`.st` width | 1, 2, 4, 8 | lowerers |
+| `.str` and `.unit` blob in text input | 256 bytes | `src/cx_tape_wire.cx` |
+| translation unit index (`.unit`) | 0..127 | section 2 |
+
+## 8. Known gaps
+
+Each gap names the evidence. Items marked (plan) are tracked in the Tape improvement plan.
+
+- G1. No written Tape-level C calling convention document (`spec/tape-cabi.md` is referenced as planned in
+  company-dev-hub `docs/products/cx-multi-language-front-ends.md` and does not exist). Section 6 is its seed.
+- G2. The `hw_stack` entry and exit sequence, the guard words and leaf reserve are only in `src/cx_tape_front.cx`.
+- G3. No structural verifier. Section 4 rejects malformed containers only; a tape with an undefined label, a
+  jump into an expression stack, or a wrong call shape is found by a lowerer, if at all.
+- G4. Divide by zero, `INT64_MIN / -1` and shifts by 64 or more have no Tape-defined result.
+- G5. NaN ordering in `flt/fle/feq` and out-of-range float to integer conversion are target-defined.
+- G6. `.stdio`, `.jtab`, `.jtab_entry` and the `text` variant of `.str` are not in `facts/tape-opset1.tsv` or
+  `facts/tape-records.tsv`; their tapebin encoding and round trip are not documented.
+- G7. Eight registers and 64-bit only ALU: 8/16/32-bit arithmetic is built from `shl64`/`shr64` pairs and the
+  lowerers re-fuse them. No unbounded registers (design plan T4).
+- G8. Missing operations that front ends currently model with runtime helpers or refuse: tail call, indirect
+  jump other than `.jtab`, bit counting and byte swap, atomics, 128-bit and vector operations.
+- G9. No data relocations: `.str` bytes cannot hold the address of a symbol, so tables of pointers are built by code.
+- G10. No per-instruction line records. Source file indexes exist (`.unit`); source lines reach a trap message
+  only as text the front end embeds.
+- G11. Opcodes 32-36, 38-40, 42-46 are numbered but unimplemented in both lowerers (section 3.2). Opcodes are
+  never renumbered, so each must be implemented or marked retired.
+- G12. Tape is untyped, so safety checks (bounds, lifetime) live in the front end and the runtime, not in the IR.
+- G13. Sections 3.2, 6 and 7 are descriptive. Each clause needs a test row that fails when it is violated.
+
+## 9. Change rules
+
+- Opcodes and record kinds are append-only. A new opset number is required for a new opcode; a writer records
+  the lowest opset that covers the tape, and a reader rejects any higher one.
+- A new opcode lands with: a row in `facts/tape-opset1.tsv`, regenerated `src/cx_tape_opset_gen.cx`
+  (`tools/gen-tape-opset.cx`), codec support, both lowerers or an explicit refusal row, a round-trip case, and a
+  line in this file.
+- A change to section 6 changes the front end and every lowerer together and needs a new version note.
