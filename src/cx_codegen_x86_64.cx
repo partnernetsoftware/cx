@@ -123,6 +123,13 @@ typedef struct {
     int is_union;
     int incomplete;
     int has_promoted_fields;
+    /* The members of an anonymous record stand in fields[] of its parent. Node n > 0 describes that record. */
+    int nanon;
+    int field_anon[MAX_FIELDS]; /* innermost node of a member, 0 for a direct one */
+    int anon_parent[MAX_FIELDS + 1];
+    int anon_off[MAX_FIELDS + 1];
+    int anon_sid[MAX_FIELDS + 1];
+    int anon_first[MAX_FIELDS + 1];
     int td_elem_sz;
     int td_is_uns;
     uint64_t td_qual;
@@ -6096,8 +6103,21 @@ static void x64_promote_fields(Cg *g, int sid, int child_id, int *size, int *ali
     st->bit_unit_bytes = 0;
     st->has_promoted_fields = 1;
     if (child_align > *align) *align = child_align;
+    if (!child->nfields) return;
+    if (child->nanon >= MAX_FIELDS - st->nanon) {
+        cg_refuse(g, "aggregate-layout", "field-capacity"); return;
+    }
+    int node = st->nanon + 1;
+    for (int i = 0; i <= child->nanon; i++) {
+        st->anon_parent[node + i] = i ? node + child->anon_parent[i] : 0;
+        st->anon_off[node + i] = off + child->anon_off[i];
+        st->anon_sid[node + i] = i ? child->anon_sid[i] : child_id;
+        st->anon_first[node + i] = st->nfields + child->anon_first[i];
+    }
+    st->nanon += child->nanon + 1;
     for (int i = 0; i < child->nfields; i++) {
         int j = st->nfields;
+        st->field_anon[j] = node + child->field_anon[i];
         if (find_field_idx(g, sid, child->fields[i]) >= 0) {
             cg_refuse(g, "aggregate-layout", "duplicate-promoted-field"); return;
         }
@@ -6913,22 +6933,6 @@ static void x64_init_local_field(Cg *g, int off, int sid, int field) {
     }
 }
 
-/* With an opening brace consumed, choose the first or designated member. */
-static int x64_union_init_field(Cg *g, int sid) {
-    if (!eat_ch(g, '.')) return 0;
-    char name[64];
-    if (!read_ident(g, name) || !eat_ch(g, '=')) {
-        cg_refuse(g, "union-init", "designator"); return -1;
-    }
-    int field = find_field_idx(g, sid, name);
-    if (field < 0) cg_refuse(g, "union-init", name);
-    return field;
-}
-
-static void x64_end_union_init(Cg *g) {
-    eat_ch(g, ',');
-    if (!eat_ch(g, '}')) cg_refuse(g, "union-init", "one-member-required");
-}
 static int x64_function_offset(Cg *g, const char *name);
 
 static int x64_skip_compound_lit_cast(Cg *g) {
@@ -6966,7 +6970,11 @@ typedef struct {
 } X64DataInit;
 
 static void x64_init_forget(X64InitUnion **list, int off, int bytes, int depth);
-static void x64_init_union(Cg *g, X64InitUnion **list, int off, int sid, int field, int depth, int data);
+static void x64_init_unions(Cg *g, X64InitUnion **list, int off, int sid, int field, int depth, int data);
+static int x64_anon_level(StructInfo *s, int field);
+static int x64_init_next_member(Cg *g, int sid, int field);
+static int x64_init_anon_list(Cg *g, StructInfo *s, int field);
+static X64InitUnion *g_x64_data_unions; /* the list of the object that has no X64DataInit */
 static void x64_init_data_record(Cg *g, int sid, int off, int max_end, int mode, int *extent,
                                  int file_scope, X64DataInit *path, int depth);
 
@@ -7116,7 +7124,7 @@ static void x64_init_data_record_array(Cg *g, int sid, int off, int max_end,
             int again = i < written, inner = x64_init_mode(g, chain, again);
             int at = off + i * stride;
             if (!measure && again && inner == 1) {
-                if (path) x64_init_forget(&path->unions, at, stride, depth + 1);
+                x64_init_forget(path ? &path->unions : &g_x64_data_unions, at, stride, depth + 1);
                 x64_clear_data_reloc(g, at, stride);
                 memset(g->rodata + at, 0, (size_t)stride);
             }
@@ -7154,12 +7162,13 @@ static void x64_init_data_record(Cg *g, int gsid, int off, int max_end, int mode
     int braced = mode == 1;
     StructInfo *s = &g->structs[gsid];
     int measure = path && path->measure;
-    int k = 0, last = -1, written = mode >= 2 ? s->nfields : 0; /* members below it may hold an earlier value */
+    X64InitUnion **unions = path ? &path->unions : &g_x64_data_unions;
+    int k = 0, written = mode >= 2 ? s->nfields : 0; /* members below it may hold an earlier value */
     while (*g->p) {
         skip_ws(g);
         if (braced && eat_ch(g, '}')) return;
         if (!braced && (*g->p == '}' || k >= s->nfields)) return;
-        int chain = 0;
+        int chain = 0, designated = 0;
         if ((braced || mode == 2) && g->p[0] == '.' && !isdigit((unsigned char)g->p[1])) {
             char dfn[64];
             g->p++;
@@ -7167,6 +7176,7 @@ static void x64_init_data_record(Cg *g, int gsid, int off, int max_end, int mode
             int dfi = find_field_idx(g, gsid, dfn);
             if (dfi < 0) { g->err = 1; return; }
             k = dfi;
+            designated = 1;
             chain = x64_data_designator_tail(g);
             if (g->err) return;
         }
@@ -7180,16 +7190,31 @@ static void x64_init_data_record(Cg *g, int gsid, int off, int max_end, int mode
             (chain == '.' && (s->field_sid[k] < 0 || s->field_is_arr[k]))) {
             cg_refuse(g, "desig-init", "member path"); return;
         }
-        if (path && !measure && s->is_union) {
-            x64_init_union(g, &path->unions, off, gsid, k, depth, 1);
+        if (!measure && (s->is_union || s->nanon)) {
+            x64_init_unions(g, unions, off, gsid, k, depth, 1);
             if (g->err) return;
         }
-        if (!path && !measure && s->is_union && !s->has_promoted_fields && last >= 0 && last != k) {
-            int size = cx_struct_byte_size(g, gsid);
-            x64_clear_data_reloc(g, off, size);
-            memset(g->rodata + off, 0, (size_t)size);
+        int node = designated ? 0 : x64_init_anon_list(g, s, k);
+        if (node) {
+            int asid = s->anon_sid[node], at = off + s->anon_off[node], size = cx_struct_byte_size(g, asid);
+            if (size > max_end - at) { cg_refuse(g, "aggregate-init", "member extent"); return; }
+            if (!measure && k < written) {
+                x64_init_forget(unions, at, size, depth + 1);
+                x64_clear_data_reloc(g, at, size);
+                memset(g->rodata + at, 0, (size_t)size);
+            }
+            int level = 1;
+            for (int n = s->anon_parent[node]; n; n = s->anon_parent[n]) level++;
+            eat_ch(g, '{');
+            x64_init_data_record(g, asid, at, at + size, 1, extent, file_scope, path, depth + level);
+            if (g->err) return;
+            k += g->structs[asid].nfields - 1;
+            if (k >= written) written = k + 1;
+            k = x64_init_next_member(g, gsid, k);
+            if (!x64_data_init_next(g, braced, k < s->nfields)) return;
+            continue;
         }
-        last = k;
+        int below = depth + x64_anon_level(s, k) + 1;
         int again = k < written, aggregate = s->field_is_arr[k] || s->field_sid[k] >= 0;
         if (k >= written) written = k + 1;
         skip_ws(g);
@@ -7198,7 +7223,7 @@ static void x64_init_data_record(Cg *g, int gsid, int off, int max_end, int mode
             int at = off + foff, size = s->field_size[k];
             if (size > max_end - at) { cg_refuse(g, "aggregate-init", "member extent"); return; }
             if (size) {
-                if (path) x64_init_forget(&path->unions, at, size, depth + 1);
+                x64_init_forget(unions, at, size, below);
                 x64_clear_data_reloc(g, at, size);
                 memset(g->rodata + at, 0, (size_t)size);
             }
@@ -7213,7 +7238,7 @@ static void x64_init_data_record(Cg *g, int gsid, int off, int max_end, int mode
                 }
             } else {
                 int fb = x64_init_mode(g, chain, again);
-                x64_init_data_record(g, fsid, off + foff, max_end, fb, extent, file_scope, path, depth + 1);
+                x64_init_data_record(g, fsid, off + foff, max_end, fb, extent, file_scope, path, below);
                 if (g->err) return;
             }
             while (ep-- > 0) { if (!eat_ch(g, ')')) { g->err = 1; return; } }
@@ -7223,7 +7248,7 @@ static void x64_init_data_record(Cg *g, int gsid, int off, int max_end, int mode
             if (end > max_end) { cg_refuse(g, "aggregate-init", "record array extent"); return; }
             x64_init_data_record_array(g, cx_ty_sid(ty), at, end,
                 s->field_count[k], s->field_dim2[k], s->field_dim3[k], x64_init_mode(g, chain, again),
-                extent, file_scope, path, depth + 1);
+                extent, file_scope, path, below);
             if (g->err) return;
         } else if (s->field_is_arr[k]) {
             int fcnt = s->field_count[k];
@@ -7238,8 +7263,8 @@ static void x64_init_data_record(Cg *g, int gsid, int off, int max_end, int mode
                 x64_init_data_scalar_array(g, ty, off + foff, fsz, fcnt, s->field_dim2[k], s->field_dim3[k],
                     inner, measure);
                 if (g->err) return;
-                k = path && s->is_union ? s->nfields : k + 1;
-                if (!x64_data_init_next(g, braced, !s->is_union && k < s->nfields)) return;
+                k = x64_init_next_member(g, gsid, k);
+                if (!x64_data_init_next(g, braced, k < s->nfields)) return;
                 continue;
             }
             int flex = s->field_size[k] == 0 && fcnt == 1;
@@ -7344,10 +7369,9 @@ static void x64_init_data_record(Cg *g, int gsid, int off, int max_end, int mode
                             g->nfixups++;
                         }
                         if (scalar_br && !eat_ch(g, '}')) { g->err = 1; return; }
-                        k = path && s->is_union ? s->nfields : k + 1;
-                        if (s->is_union && !braced) return;
+                        k = x64_init_next_member(g, gsid, k);
                         if (!braced && k >= s->nfields) return;
-                        if (!x64_data_init_next(g, braced, !s->is_union && k < s->nfields)) return;
+                        if (!x64_data_init_next(g, braced, k < s->nfields)) return;
                         continue;
                     }
                     g->p = fn_sv;
@@ -7360,49 +7384,28 @@ static void x64_init_data_record(Cg *g, int gsid, int off, int max_end, int mode
             }
             if (scalar_br) { eat_ch(g, ','); if (!eat_ch(g, '}')) { g->err = 1; return; } }
         }
-        k = path && s->is_union ? s->nfields : k + 1;
-        if (!x64_data_init_next(g, braced, !s->is_union && k < s->nfields)) return;
+        k = x64_init_next_member(g, gsid, k);
+        if (!x64_data_init_next(g, braced, k < s->nfields)) return;
     }
+}
+
+/* One static object: the record itself, not a member of another list. */
+static void x64_init_data_object(Cg *g, int sid, int off, int max_end, int *extent, int file_scope) {
+    X64InitUnion *outer = g_x64_data_unions;
+    g_x64_data_unions = 0;
+    x64_init_data_record(g, sid, off, max_end, 1, extent, file_scope, 0, 1);
+    x64_init_forget(&g_x64_data_unions, 0, 0, 0);
+    g_x64_data_unions = outer;
 }
 
 static void x64_init_global_record(Cg *g, int gsid, int off, int max_end, int braced) {
-    x64_init_data_record(g, gsid, off, max_end, braced, 0, 0, 0, 0);
+    if (braced) x64_init_data_object(g, gsid, off, max_end, 0, 0);
+    else x64_init_data_record(g, gsid, off, max_end, 0, 0, 0, 0, 1);
 }
 
-static void x64_init_global_union(Cg *g, int sid, int off) {
+static void x64_init_global_union(Cg *g, int sid, int off, int file_scope) {
     if (!eat_ch(g, '{')) { cg_refuse(g, "union-init", "expected-brace"); return; }
-    if (eat_ch(g, '}')) return;
-    if (g->structs[sid].has_promoted_fields) {
-        int inner = eat_ch(g, '{');
-        x64_init_global_record(g, sid, off, off + cx_struct_byte_size(g, sid), 1);
-        if (g->err) return;
-        if (inner) x64_end_union_init(g);
-        return;
-    }
-    int field = x64_union_init_field(g, sid);
-    if (field < 0) return;
-    uint32_t ty = g->structs[sid].field_ty[field];
-    int width = g->structs[sid].field_elem_size[field];
-    if (!g->structs[sid].field_count[field] && (x64_fp_kind(ty) || x64_bool_type(ty))) {
-        int braced = eat_ch(g, '{');
-        x64_init_static_element(g, ty, off, width);
-        if (g->err) return;
-        if (braced) x64_end_union_init(g);
-        if (!g->err) x64_end_union_init(g);
-        return;
-    }
-    if (!g->structs[sid].field_count[field] && x64_is_ld_ty(ty)) {
-        uint64_t words[2];
-        if (!parse_static_x87(g, words)) { cg_refuse(g, "union-init", "binary80 constant required"); return; }
-        memcpy(g->rodata + off, words, 16);
-        x64_end_union_init(g);
-        return;
-    }
-    int64_t val = 0;
-    if (g->structs[sid].field_count[field] || width < 1 || width > 8 ||
-        !x64_static_integer(g, &val, x64_bool_type(ty))) { cg_refuse(g, "union-init", "constant-scalar-required"); return; }
-    memcpy(g->rodata + off, &val, (size_t)width);
-    x64_end_union_init(g);
+    x64_init_data_object(g, sid, off, off + cx_struct_byte_size(g, sid), 0, file_scope);
 }
 
 
@@ -13313,12 +13316,13 @@ static void x64_init_union(Cg *g, X64InitUnion **list, int off, int sid, int fie
         if (u->off != off || u->sid != sid) continue;
         if (u->field == field) return;
         int bytes = cx_struct_byte_size(g, sid);
+        u->field = field;
+        x64_init_forget(list, off, bytes, depth + 1);
         if (data) {
-            x64_init_forget(list, off, bytes, depth);
             x64_clear_data_reloc(g, off, bytes);
             memset(g->rodata + off, 0, (size_t)bytes);
-        } else x64_init_reset(g, list, off, bytes, depth);
-        break;
+        } else x64_zero_local_bytes(g, off, bytes);
+        return;
     }
     X64InitUnion *u = (X64InitUnion *)malloc(sizeof *u);
     if (!u) { g->err = 1; return; }
@@ -13328,6 +13332,52 @@ static void x64_init_union(Cg *g, X64InitUnion **list, int off, int sid, int fie
     u->depth = depth;
     u->next = *list;
     *list = u;
+}
+
+/* How many anonymous records hold the member. */
+static int x64_anon_level(StructInfo *s, int field) {
+    int level = 0;
+    for (int n = s->field_anon[field]; n; n = s->anon_parent[n]) level++;
+    return level;
+}
+
+/* Note the member in every union that holds it, from the record itself inwards. */
+static void x64_init_unions(Cg *g, X64InitUnion **list, int off, int sid, int field, int depth, int data) {
+    StructInfo *s = &g->structs[sid];
+    int level = x64_anon_level(s, field);
+    for (int i = 0; i <= level && !g->err; i++) {
+        int node = s->field_anon[field], child = 0;
+        for (int up = level; up > i; up--) { child = node; node = s->anon_parent[node]; }
+        int at = node ? s->anon_sid[node] : sid;
+        if (!g->structs[at].is_union) continue;
+        int member = child ? MAX_FIELDS + child - node : field - (node ? s->anon_first[node] : 0);
+        x64_init_union(g, list, off + (node ? s->anon_off[node] : 0), at, member, depth + i, data);
+    }
+}
+
+/* The member after FIELD in an initializer list: one union takes one value. */
+static int x64_init_next_member(Cg *g, int sid, int field) {
+    StructInfo *s = &g->structs[sid];
+    int next = field + 1;
+    for (; next < s->nfields; next++) {
+        int a = s->field_anon[field], b = s->field_anon[next];
+        while (a != b) {
+            if (a > b) a = s->anon_parent[a];
+            else b = s->anon_parent[b];
+        }
+        if (!(a ? g->structs[s->anon_sid[a]].is_union : s->is_union)) break;
+    }
+    return next;
+}
+
+/* An opening brace at FIELD starts the list of this anonymous record, 0 for none. */
+static int x64_init_anon_list(Cg *g, StructInfo *s, int field) {
+    int node = 0;
+    skip_ws(g);
+    if (*g->p != '{') return 0;
+    for (int n = s->field_anon[field]; n; n = s->anon_parent[n])
+        if (s->anon_first[n] == field) node = n;
+    return node;
 }
 
 static void x64_init_local_record_path(Cg *g, int off, int sid, int braced, int nested, X64InitUnion **list, int depth);
@@ -13596,7 +13646,7 @@ static void x64_init_static_element(Cg *g, uint32_t ty, int off, int width) {
     if (cx_ty_ptr(ty) && x64_init_address(g, off)) return;
     if (!cx_ty_ptr(ty) && cx_ty_base(ty) == 6) {
         int sid = cx_ty_sid(ty);
-        if (g->structs[sid].is_union) x64_init_global_union(g, sid, off);
+        if (g->structs[sid].is_union) x64_init_global_union(g, sid, off, 0);
         else x64_init_global_record(g, sid, off, off + width, eat_ch(g, '{'));
         return;
     }
@@ -13664,7 +13714,7 @@ static void x64_init_static_rows(Cg *g, uint32_t ty, int off, int width, int cou
     }
     for (int i = 0; !g->err; i++) {
         if (braced && eat_ch(g, '}')) return;
-        int hi = -1, chained = 0;
+        int hi = -1, chained = 0, record = !d2 && !cx_ty_ptr(ty) && cx_ty_base(ty) == 6;
         if ((braced || nested) && eat_ch(g, '[')) {
             int64_t index = 0, end = 0;
             if (!parse_const_int(g, &index) || index < 0 || index >= count) {
@@ -13682,7 +13732,7 @@ static void x64_init_static_rows(Cg *g, uint32_t ty, int off, int width, int cou
             if (!eat_ch(g, ']')) { cg_refuse(g, "static-local", "array-designator"); return; }
             if (!eat_ch(g, '=')) {
                 skip_ws(g);
-                if (hi >= 0 || !d2 || *g->p != '[') { cg_refuse(g, "static-local", "array-designator"); return; }
+                if (hi >= 0 || (!d2 && !record) || *g->p != (d2 ? '[' : '.')) { cg_refuse(g, "static-local", "array-designator"); return; }
                 chained = 1;
             }
         }
@@ -13693,12 +13743,17 @@ static void x64_init_static_rows(Cg *g, uint32_t ty, int off, int width, int cou
             int at = off + i * stride, fresh = again || i < used;
             g->p = start;
             int inner = d2 && eat_ch(g, '{');
-            if (fresh && (inner || !d2)) {
+            if (fresh && !chained && (d2 ? inner : !record || x64_init_braced(g))) {
+                x64_init_forget(&g_x64_data_unions, at, stride, 1);
                 x64_clear_data_reloc(g, at, stride);
                 memset(g->rodata + at, 0, (size_t)stride);
             }
             if (d2) x64_init_static_rows(g, ty, at, width, d2, d3, 0, inner, chained, fresh);
-            else x64_init_static_element(g, ty, at, width);
+            else if (record) {
+                int wrappers = chained ? 0 : x64_skip_compound_lit_cast(g);
+                x64_init_data_record(g, cx_ty_sid(ty), at, at + width, x64_init_mode(g, chained, fresh), 0, 0, 0, 1);
+                while (!g->err && wrappers-- > 0) if (!eat_ch(g, ')')) g->err = 1;
+            } else x64_init_static_element(g, ty, at, width);
             if (i >= used) used = i + 1;
             if (g->err || i >= last) break;
         }
@@ -13707,7 +13762,11 @@ static void x64_init_static_rows(Cg *g, uint32_t ty, int off, int width, int cou
 }
 
 static void x64_init_static_array(Cg *g, uint32_t ty, int off, int width, int count, int d2, int d3) {
+    X64InitUnion *outer = g_x64_data_unions;
+    g_x64_data_unions = 0;
     x64_init_static_rows(g, ty, off, width, count / (d2 ? d2 : 1) / (d3 ? d3 : 1), d2, d3, 1, 0, 0);
+    x64_init_forget(&g_x64_data_unions, 0, 0, 0);
+    g_x64_data_unions = outer;
 }
 
 /* A file-scope compound literal is an unnamed writable data object. */
@@ -13757,7 +13816,7 @@ static int x64_file_literal_address(Cg *g, uint32_t pointer, int dst) {
     if (g->err) return 1;
     if (!x64_relocate_address(g, dst, off)) return 1;
     if (array) x64_init_static_array(g, ty, off, width, (int)count, 0, 0);
-    else if (cx_ty_base(ty) == 6) x64_init_data_record(g, sid, off, off + width, 1, 0, 1, 0, 0);
+    else if (cx_ty_base(ty) == 6) x64_init_data_object(g, sid, off, off + width, 0, 1);
     else {
         x64_init_static_element(g, ty, off, width);
         eat_ch(g, ',');
@@ -13789,7 +13848,7 @@ static void x64_static_local(Cg *g, int width, int count, int align) {
             if (g->err) return;
             int end = off + bytes;
             if (!eat_ch(g, '{')) { cg_refuse(g, "static-local", "record-initializer"); return; }
-            x64_init_data_record(g, sid, off, end, 1, &end, 0, 0, 0);
+            x64_init_data_object(g, sid, off, end, &end, 0);
             if (g->err) return;
             bytes = end - off;
             x64_truncate_rodata(g, base);
@@ -14066,10 +14125,11 @@ static void x64_init_local_record_path(Cg *g, int off, int sid, int braced, int 
     while (!g->err) {
         if (braced && eat_ch(g, '}')) return;
         skip_ws(g);
-        int chained = 0;
+        int chained = 0, designated = 0;
         if ((braced || nested == 1) && *g->p == '.' && !isdigit((unsigned char)g->p[1])) {
             char name[64];
             g->p++;
+            designated = 1;
             if (!read_ident(g, name) || (field = find_field_idx(g, sid, name)) < 0) {
                 cg_refuse(g, "desig-init", "member"); return;
             }
@@ -14083,7 +14143,7 @@ static void x64_init_local_record_path(Cg *g, int off, int sid, int braced, int 
             char name[64];
             if (read_ident(g, name) && eat_ch(g, ':')) {
                 int df = find_field_idx(g, sid, name);
-                if (df >= 0) field = df;
+                if (df >= 0) { field = df; designated = 1; }
                 else { cg_refuse(g, "desig-init", "member"); return; }
             } else {
                 g->p = dsv;
@@ -14099,26 +14159,39 @@ static void x64_init_local_record_path(Cg *g, int off, int sid, int braced, int 
             (*g->p == '.' && (count || cx_ty_ptr(ty) || cx_ty_base(ty) != 6)))) {
             cg_refuse(g, "desig-init", "member path"); return;
         }
-        if (s->is_union) {
-            x64_init_union(g, list, off, sid, field, depth, 0);
+        if (s->is_union || s->nanon) {
+            x64_init_unions(g, list, off, sid, field, depth, 0);
             if (g->err) return;
         }
+        int node = designated ? 0 : x64_init_anon_list(g, s, field);
+        if (node) {
+            int asid = s->anon_sid[node], at = off + s->anon_off[node], level = 1;
+            for (int n = s->anon_parent[node]; n; n = s->anon_parent[n]) level++;
+            if (again) x64_init_reset(g, list, at, cx_struct_byte_size(g, asid), depth + 1);
+            eat_ch(g, '{');
+            x64_init_local_record_path(g, at, asid, 1, 0, list, depth + level);
+            for (int n = g->structs[asid].nfields; n > 0; n--) assigned |= 1ULL << field++;
+            field = x64_init_next_member(g, sid, field - 1);
+            if (g->err || !x64_local_init_next(g, braced, field < s->nfields)) return;
+            continue;
+        }
+        int below = depth + x64_anon_level(s, field) + 1;
         if (count && !(cx_ty_base(ty) == 1 && !cx_ty_ptr(ty) && !s->field_dim2[field] &&
                        *g->p == '"')) {
             if (again && !chained && x64_init_braced(g))
-                x64_init_reset(g, list, pos, s->field_size[field], depth + 1);
+                x64_init_reset(g, list, pos, s->field_size[field], below);
             int inner = eat_ch(g, '{');
             x64_init_local_array_path(g, pos, ty, s->field_elem_size[field], count,
-                                      s->field_dim2[field], s->field_dim3[field], inner, chained ? 1 : again ? 2 : 0, list, depth + 1);
+                                      s->field_dim2[field], s->field_dim3[field], inner, chained ? 1 : again ? 2 : 0, list, below);
         } else if (!count && !cx_ty_ptr(ty) && cx_ty_base(ty) == 6) {
             if (again && !chained && x64_init_braced(g))
-                x64_init_reset(g, list, pos, s->field_size[field], depth + 1);
+                x64_init_reset(g, list, pos, s->field_size[field], below);
             int sub_sid = cx_ty_sid(ty);
             int cl_ep = chained ? 0 : x64_skip_compound_lit_cast(g);
             if (chained) {
-                x64_init_local_record_path(g, pos, sub_sid, 0, 1, list, depth + 1);
+                x64_init_local_record_path(g, pos, sub_sid, 0, 1, list, below);
             } else if (eat_ch(g, '{')) {
-                x64_init_local_record_path(g, pos, sub_sid, 1, 0, list, depth + 1);
+                x64_init_local_record_path(g, pos, sub_sid, 1, 0, list, below);
                 if (!g->err) while (cl_ep-- > 0) { if (!eat_ch(g, ')')) { g->err = 1; return; } }
             } else {
                 const char *sp = g->p;
@@ -14146,7 +14219,7 @@ static void x64_init_local_record_path(Cg *g, int off, int sid, int braced, int 
                     x64_op(g, 0x01a4f3u);              /* rep movsb */
                 } else {
                     g->err = 0; g->p = sp; g->len = slen; g->nfixups = snf; g->nstrfix = sns;
-                    x64_init_local_record_path(g, pos, sub_sid, 0, again ? 2 : 0, list, depth + 1);
+                    x64_init_local_record_path(g, pos, sub_sid, 0, again ? 2 : 0, list, below);
                 }
             }
         } else {
@@ -14155,8 +14228,8 @@ static void x64_init_local_record_path(Cg *g, int off, int sid, int braced, int 
             if (!g->err && sbr && !eat_ch(g, '}')) { cg_refuse(g, "aggregate-init", "scalar-brace"); return; }
         }
         assigned |= 1ULL << field;
-        field++;
-        if (g->err || !x64_local_init_next(g, braced, !s->is_union && field < s->nfields)) return;
+        field = x64_init_next_member(g, sid, field);
+        if (g->err || !x64_local_init_next(g, braced, field < s->nfields)) return;
     }
 }
 
@@ -15704,9 +15777,6 @@ static void parse_stmt(Cg *g) {
                             x64_op32(g, 0x018d8d48u, (uint32_t)off);
                             x64_copy_object(g, g->structs[sid].byte_size);
                         } else if (!is_ptr && eat_ch(g, '{')) {
-                            if (g->structs[sid].is_union && g->structs[sid].has_promoted_fields) {
-                                cg_refuse(g, "aggregate-layout", "braced-init"); return;
-                            }
                             if (is_tarr) {
                                 x64_zero_local_bytes(g, off, slots * 8);
                                 x64_init_local_array(g, off, cx_ty_make(4, 0, 0, 0, 0), 8, slots, 0, 0, 1);
@@ -16290,7 +16360,7 @@ static void x64_external_declaration(Cg *g) {
         int initialized = st->is_union && !is_garr && eat_ch(g, '=');
         int goff = x64_static_alloc(g, total_bytes, global_align, initialized);
         if (g->err) return;
-        if (initialized) x64_init_global_union(g, sid, goff);
+        if (initialized) x64_init_global_union(g, sid, goff, 0);
         if (g->err) return;
         if (!eat_ch(g, ';')) { cg_refuse(g, "aggregate-layout", "declarator"); return; }
         if (g->nglobals < MAX_GLOBALS) {
@@ -16543,7 +16613,7 @@ static void x64_external_declaration(Cg *g) {
                     uint32_t fn_ty = g->structs[gsid].td_fn_params ?
                         cx_ty_make(7, 0, gptr + !g->structs[gsid].td_function, 0, gsid + 1) : 0;
                     int nitems = decl_n;
-                    int record_array = !gptr && g->structs[gsid].nfields && !g->structs[gsid].has_promoted_fields;
+                    int record_array = !gptr && g->structs[gsid].nfields;
                     if (fn_ty && eat_ch(g, '=')) {
                         if (!eat_ch(g, '{')) { cg_refuse(g, "fnptr-decl", "array initializer"); return; }
                         if (!nitems) {
@@ -16576,9 +16646,6 @@ static void x64_external_declaration(Cg *g) {
                         x64_init_forget(&path.unions, 0, 0, 0);
                         if (g->err) return;
                     } else if (!fn_ty && eat_ch(g, '=')) {
-                        if (!gptr && g->structs[gsid].has_promoted_fields) {
-                            cg_refuse(g, "aggregate-layout", "array-init"); return;
-                        }
                         if (!eat_ch(g, '{')) { g->err = 1; return; }
                         const char *start = g->p;
                         int designated = 0;
@@ -16670,13 +16737,13 @@ static void x64_external_declaration(Cg *g) {
                     if (!x64_function_initializer(g, g->globals[g->nglobals].fn_init, vname)) return;
                     g->globals[g->nglobals].fn_unit = current;
                 } else if (!gptr && g->structs[gsid].is_union && eat_ch(g, '=')) {
-                    x64_init_global_union(g, gsid, off);
+                    x64_init_global_union(g, gsid, off, 1);
                     if (g->err) return;
                 } else if (eat_ch(g, '=')) {
                     if (!is_tarr && !gptr) {
                         int ep = x64_skip_compound_lit_cast(g);
                         if (!eat_ch(g, '{')) { g->err = 1; return; }
-                        x64_init_data_record(g, gsid, off, off + sz, 1, 0, 1, 0, 0);
+                        x64_init_data_object(g, gsid, off, off + sz, 0, 1);
                         if (g->err) return;
                         while (ep-- > 0) { if (!eat_ch(g, ')')) { g->err = 1; return; } }
                     } else if (gptr && x64_file_literal_address(g, cx_ty_make(6, 0, gptr, 0, gsid), off)) {
