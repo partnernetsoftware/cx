@@ -1170,9 +1170,11 @@ static int a64_add_loc_type(A64 *g, const char *name, uint64_t type) {
     g->nlocals++;
     return off;
 }
-/* Windows records by value, as AAPCS64: up to four equal floating members (an HFA) go in v registers, any other
- * record of at most 16 bytes in x registers, a larger one by address.  A variadic function has no HFA case.
- * 0: by address (and on the other targets); else size | HFA members << 8 | member size << 12 | 16-aligned << 16. */
+/* Windows and Darwin records by value, as AAPCS64: up to four equal floating members (an HFA) go in v registers,
+ * any other record of at most 16 bytes in x registers, a larger one by address.  A variadic function of Windows has
+ * no HFA case.  Darwin packs a named HFA on the stack, starts a 16-aligned record at any register, and has every
+ * unnamed argument on the stack.
+ * 0: by address (and on Linux); else size | HFA members << 8 | member size << 12 | 16-aligned << 16 | packed << 17. */
 static int a64_hfa(A64 *g, uint64_t t, uint64_t *base) {
     t &= ~A64_LVALUE;
     if (a64_is_array(t)) {
@@ -1198,29 +1200,31 @@ static int a64_hfa(A64 *g, uint64_t t, uint64_t *base) {
 }
 static unsigned a64_record_class(A64 *g, uint64_t t, int variadic) {
     t &= ~A64_LVALUE;
-    if (g->os_kind != 2 || !a64_aggregate(t)) return 0;
+    if (g->os_kind == 0 || !a64_aggregate(t)) return 0;
     uint64_t base = 0;
-    int size = a64_type_size(g, t), n = variadic ? 0 : a64_hfa(g, t, &base), width = base == A64_F64 ? 8 : 4;
+    int size = a64_type_size(g, t), n = variadic && g->os_kind == 2 ? 0 : a64_hfa(g, t, &base), width = base == A64_F64 ? 8 : 4;
     if (size <= 0) return 0;
-    if (n >= 1 && n <= 4 && size == n * width) return (unsigned)(size | n << 8 | width << 12);
-    return size > 16 ? 0 : (unsigned)(size | (a64_type_align(g, t) >= 16) << 16);
+    int wide = a64_type_align(g, t) >= 16, darwin = g->os_kind == 1;
+    if (n >= 1 && n <= 4 && size == n * width) return (unsigned)(size | n << 8 | width << 12 | (darwin && wide) << 16 | (darwin && width == 4) << 17);
+    return size > 16 ? 0 : (unsigned)(size | wide << 16);
 }
-/* The location of a record, as a64_arg_slot's.  Its 8-byte words from x8 on, which only a variadic call has,
- * are at the start of the stack arguments. */
-static int a64_record_slot(unsigned c, int variadic, int *nx, int *nf, int *stack) {
-    int n = c >> 8 & 15, words = ((int)(c & 255) + 7) / 8, wide = c >> 16;
-    if (n) {
+/* The location of a record, as a64_arg_slot's.  Its 8-byte words from x8 on, which only a variadic call of Windows
+ * has, are at the start of the stack arguments. */
+static int a64_record_slot(int os, unsigned c, int variadic, int unnamed, int *nx, int *nf, int *stack) {
+    int n = c >> 8 & 15, words = ((int)(c & 255) + 7) / 8, wide = (c >> 16 & 1) && (!n || unnamed), packed = c >> 17 && !unnamed;
+    if (os == 1 && unnamed) { /* all on the stack */
+    } else if (n) {
         if (*nf + n <= 8) { *nf += n; return 8 + *nf - n; }
         *nf = 8;
     } else {
-        if (wide) *nx += *nx & 1;
+        if (wide && os == 2) *nx += *nx & 1;
         int reg = *nx, left = reg + words - A64_GPR_ARGS;
         *nx = left > 0 ? A64_GPR_ARGS : reg + words;
         if (left <= 0) return reg;
-        if (variadic && reg < A64_GPR_ARGS) { *stack = left * 8; return reg; }
+        if (variadic && os == 2 && reg < A64_GPR_ARGS) { *stack = left * 8; return reg; }
     }
-    int off = wide ? (*stack + 15) & ~15 : *stack;
-    *stack = off + words * 8;
+    int align = wide ? 16 : packed ? 4 : 8, off = (*stack + align - 1) & -align;
+    *stack = off + (packed ? n * 4 : words * 8);
     return -1 - off;
 }
 /* Move a record between the memory at x10 and its location; its stack words are at x<BASE> + AT. */
@@ -1229,6 +1233,15 @@ static void a64_record_move(A64 *g, unsigned c, int loc, int to_memory, int base
     if (loc >= 8) {
         uint32_t op = (c >> 12 & 15) == 8 ? 0xfd400140u : 0xbd400140u; /* ldr d/s, [x10, #k] */
         for (int k = 0; k < n; k++) ei(g, (op ^ (to_memory ? 0x400000u : 0u)) | (uint32_t)k << 10 | (uint32_t)(loc - 8 + k));
+        return;
+    }
+    if (c >> 17 && loc < 0) {
+        uint32_t at_base = 0xb9000000u | (uint32_t)base << 5 | 11, at_x10 = 0xb900014bu; /* str w11, [base]; [x10] */
+        for (int k = 0; k < n; k++) {
+            uint32_t slot = at_base | (uint32_t)((at - 1 - loc) / 4 + k) << 10, field = at_x10 | (uint32_t)k << 10;
+            ei(g, (to_memory ? slot : field) | 0x400000u);
+            ei(g, to_memory ? field : slot);
+        }
         return;
     }
     for (int k = 0; k < ((int)(c & 255) + 7) / 8; k++) {
@@ -1251,7 +1264,7 @@ static int a64_call_args(A64 *g, int nargs, unsigned fp, unsigned singles,
     int nx = 0, nf = 0, stack = 0, first_spill = nargs, loc[A64_MAX_ARGS];
     for (int i = 0; i < nargs; i++) {
         int width = 8 >> ((widths >> (2 * i)) & 3);
-        loc[i] = rec[i] ? a64_record_slot(rec[i], variadic, &nx, &nf, &stack)
+        loc[i] = rec[i] ? a64_record_slot(g->os_kind, rec[i], variadic, variadic && i >= fixed, &nx, &nf, &stack)
                         : a64_arg_slot(g->os_kind, variadic, variadic && i >= fixed,
                                        (fp >> i) & 1u, width, &nx, &nf, &stack);
         if (loc[i] < 0 && first_spill == nargs) first_spill = i;
@@ -1306,7 +1319,7 @@ static int a64_call_args(A64 *g, int nargs, unsigned fp, unsigned singles,
 /* A record argument whose address is in x0: its class.  The callee may change a record passed by address, and
  * the last word of a small one is read whole, so those are copied (COPIED: the caller has done it). */
 static unsigned a64_record_arg(A64 *g, int variadic, int own, int copied) {
-    if (g->os_kind != 2 || !a64_aggregate(g->value)) return 0;
+    if (g->os_kind == 0 || !a64_aggregate(g->value)) return 0;
     unsigned c = a64_record_class(g, g->value, variadic);
     int size = a64_type_size(g, g->value);
     if (size > 0 && !copied && (c ? (c & 7) != 0 : !own)) {
@@ -1322,9 +1335,9 @@ static int a64_record_slot_for(A64 *g, uint64_t type) {
     if (!a64_record_class(g, type, 0)) a64_param_addr(g, 8, off);
     return off;
 }
-/* After the call: x0 = the address of the result.  A Windows callee need not return it. */
+/* After the call: x0 = the address of the result.  The callee need not return it. */
 static void a64_record_result(A64 *g, uint64_t type, int off) {
-    if (g->os_kind != 2 || !a64_aggregate(type)) return;
+    if (g->os_kind == 0 || !a64_aggregate(type)) return;
     unsigned c = a64_record_class(g, type, 0);
     if (c) {
         a64_param_addr(g, 10, off);
@@ -3333,12 +3346,12 @@ static void a64_va_arg(A64 *g, int idx, uint64_t type) {
         a64_patch_b(g, done, g->len);
     } else {
         unsigned c = a64_record_class(g, type, 1);
-        if (c >> 16) {
+        if (c >> 16 & 1) {
             ei(g, 0x91003c00u); /* add x0, x0, #15 */
             ei(g, 0x927cec00u); /* and x0, x0, #-16 */
         }
         ei(g, 0xaa0003e1u); /* mov x1, x0 */
-        ei(g, 0x91002000u + (c && (c & 255) > 8 ? 0x2000u : 0u)); /* add x0, x0, #8 or #16 */
+        ei(g, 0x91000000u | (c ? ((c & 255) + 7) & 0xf8u : 8u) << 10); /* add x0, x0, #size */
         a64_mem_va_list(g, 0xf9000000u, idx);
         if (c) { /* the record itself, not its address */
             ei(g, 0xaa0103e0u); /* mov x0, x1 */
@@ -7756,7 +7769,7 @@ static void a64_func(A64 *g) {
         unsigned rec = a64_record_class(g, g->locals[i].type, is_variadic);
         if (rec) {
             a64_object_addr(g, 10, off, g->locals[i].align);
-            a64_record_move(g, rec, a64_record_slot(rec, is_variadic, &nx, &nf, &stack), 1, 29, in_stack);
+            a64_record_move(g, rec, a64_record_slot(g->os_kind, rec, is_variadic, 0, &nx, &nf, &stack), 1, 29, in_stack);
             continue;
         }
         int reg = a64_arg_slot(g->os_kind, is_variadic, 0, (fp >> i) & 1u,
