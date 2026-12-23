@@ -255,29 +255,38 @@ Landed so far:
   sret-buffer-dropped; four more cover the legacy record result: legacy-win64-sret-no-shift,
   -no-spill, -copy-to-rax and -stale-rax.
 - `bench/win-fnptr.c` and `tools/check-win-fnptr-bench.cx` hold the indirect-call bound (v0.5.142, cc ruling
-  B', permanent). Windows Behavioural builds the bench with the candidate and the parent at eight layouts
-  (`-DPAD=0..7`), runs five same-layout pairs per layout in alternating order, keeps the minimum of each of
-  the four loop times over the rounds of a layout (a shared-VM neighbour only adds time), and bounds the
-  median over the layouts of the per-call increment ((cand pointer - cand direct) - (parent pointer -
-  parent direct)) / calls by `max_inc_ps` in `facts/win-fnptr-bench.tsv` (500 ps); `--replay LOG`
-  recomputes the timing verdict of the last logged sweep only (no binary comparison, no
-  receipt): red there exits 1. The gate logs the runner CPU identifier. A build or run
-  failure fails at once. A red sweep has two references: the eight parent executables, and
-  the rows of `facts/win-fnptr-bench-receipts.tsv`, each a `WIN_FNPTR_BENCH PASS` receipt
-  (head, run, parent revision, CPU, the receipt line) with its eight PE SHA-256s; a row
-  counts only against the parent revision it was measured with. If the candidate's eight
-  executables match neither, it fails without a retry; a malformed table fails too. If
-  they match either, byte for byte, the sweep is `ENVIRONMENT` and runs once more in the
-  same job; green then passes. Red again is `ENVIRONMENT`: it exits 0 only with a matching
-  receipt, printed as `WIN_FNPTR_BENCH_REFERENCE`; without one it exits 2. The table holds
-  the previous public release (v0.5.149): when the bench executables change, the
-  integrator adds a row from a passing lane log, checked by an independent reviewer
-  against that log. The gate is the last Windows measurement, a step of its own
-  (`win_fnptr_bench`), so a red timing hides no other result. Whenever the first sweep was `ENVIRONMENT`, a
-  `WIN_FNPTR_BENCH_ENVIRONMENT` line (CPU, both increments, both comparisons, reference,
-  final verdict, exit) goes to `win-fnptr-environment.txt`, which the Windows fail-late
-  step prints and adds to the job summary; the lane receipt quotes it. Three lanes in a
-  row reporting `ENVIRONMENT` on the same CPU model open a calibration item.
+  B'; verdict replaced in v0.5.151). Windows Behavioural builds the bench with the candidate and the parent at
+  eight layouts (`-DPAD=0..7`), runs five same-layout pairs per layout in alternating order and keeps the
+  minimum of each of the four loop times over the rounds of a layout (a shared-VM neighbour only adds time).
+  The direct and the pointer loop are judged separately, each by two numbers: the candidate's sum over the
+  layouts against the parent's, and the candidate's slowest layout against its fastest. The limits are rows
+  of `facts/win-fnptr-bench.tsv`, one per CPU family and model and tied to the parent revision: v0.5.150's
+  highest measured ratio times 1.05, and 1.10 for the spread. The runs they come from are in
+  `facts/win-fnptr-bench-runs.tsv`, and the self-test recomputes every limit from them. The limits stop
+  further slowdown only: on Intel Family 6 Models 173 and 207 the loops take about 1.8 and 1.9 times the
+  parent's time, which is still to be repaired.
+  The spread also turns red when a single layout becomes more than 10% faster than the others: look at the
+  layouts before calling it a slowdown. Half of the layouts 8% slower stay within the 5% margin of the sum.
+- Why the median increment ((cand pointer - cand direct) - (parent pointer - parent direct), limit 500 ps) was
+  replaced: on AMD Family 25 Model 17 it failed v0.5.150 (990.1 and 992.1 ps), whose loops are both faster than
+  v0.5.149's, because the direct loop had gained more; and it passed v0.5.149 at -739.9 ps with the direct loop
+  1.73 times the parent's. A direct loop that becomes faster alone now passes, on purpose. The increment is
+  still printed, marked `unjudged`. 500.5 ps more per pointer call is still red on every registered CPU.
+- A CPU without a row is `UNREGISTERED`: the numbers are printed and go to the job summary, nothing is judged
+  and the step exits 0. It does not block a merge; a release signoff records the timing as not tested. To
+  register a CPU, add its runs and the limits they give, checked by an independent reviewer against the logs.
+- `--replay LOG` recomputes the timing verdict of the last logged sweep only (no binary comparison, no
+  receipt). A build or run failure, a malformed table or a limit for another parent fails at once. A red sweep
+  has two references: the eight parent executables, and the rows of `facts/win-fnptr-bench-receipts.tsv`, each
+  a live `WIN_FNPTR_BENCH PASS` line (head, run, parent revision, CPU) with its eight PE SHA-256s; a row counts
+  only against the same parent revision and CPU model. If the candidate's eight executables match neither, it
+  fails without a retry. If they match either, byte for byte, the sweep is `ENVIRONMENT` and runs once more in
+  the same job; green then passes. Red again exits 0 only with a matching receipt, and 2 without one. The table
+  is empty: v0.5.149's receipt passed the old verdict only. The gate is the last Windows measurement, a step of
+  its own (`win_fnptr_bench`), so a red timing hides no other result. A `WIN_FNPTR_BENCH_ENVIRONMENT` line (CPU,
+  both sweeps, both comparisons, reference, final verdict, exit) goes to `win-fnptr-environment.txt`, which the
+  Windows fail-late step prints and adds to the job summary; the lane receipt quotes it. Three lanes in a row
+  reporting `ENVIRONMENT` on the same CPU model open a calibration item.
   The relative 1.05x ratchet is retired: on a
   3-4 cycle loop a single layout moves the ratio of one build from 945 to 1467 (3c56049d, AMD Family 23
   Model 1), while the paired increment of the 760fbcc2 fast path measured 249-266 ps. The
