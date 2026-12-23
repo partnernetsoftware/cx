@@ -1,11 +1,16 @@
 /* Data placed in the code section keeps its values, size and address identity.
  * check-wx-segments proves the placement itself. */
 #include <stdio.h>
-__attribute__((section(".text"))) static const unsigned int words[] = { 0x0b010000u, 0x0b020000u, 0xd65f03c0u };
-__attribute__((section(".text"))) static const unsigned char bytes[] = { 1, 2, 3, 4, 5, 6, 7 };
-static const unsigned int suffix[] __attribute__((section(".text"))) = { 7, 8 };
-__attribute__((section(".text"))) static const short halves[5] = { -1, 20, -300 };
-__attribute__((section(".text"))) static const unsigned char big[600] = { 11, 12 };
+#if defined(__APPLE__) && defined(__clang__)
+#define CODE_SECTION "__TEXT,__const"
+#else
+#define CODE_SECTION ".text"
+#endif
+__attribute__((section(CODE_SECTION))) static const unsigned int words[] = { 0x0b010000u, 0x0b020000u, 0xd65f03c0u };
+__attribute__((section(CODE_SECTION))) static const unsigned char bytes[] = { 1, 2, 3, 4, 5, 6, 7 };
+static const unsigned int suffix[] __attribute__((section(CODE_SECTION))) = { 7, 8 };
+__attribute__((section(CODE_SECTION))) static const short halves[5] = { -1, 20, -300 };
+__attribute__((section(CODE_SECTION))) static const unsigned char big[600] = { 11, 12 };
 static const unsigned int *alias = words;
 static int plain[3] = { 4, 5, 6 };
 static int zero[4];
