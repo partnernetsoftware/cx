@@ -241,6 +241,53 @@ static int run_selftest(void) {
 /* --first-parent alone controls traversal, not the -m diffs against each parent.
  * Use the same first-parent delta for path checks and cumulative line caps. */
 
+/* the first line COMMAND prints, without its newline; 0 when it fails or prints nothing */
+static int git_line(const char *cmd, char *out, size_t cap) {
+    FILE *f = popen(cmd, "r");
+    if (!f) return 0;
+    int ok = fgets(out, (int)cap, f) != 0;
+    char rest[256];
+    while (fgets(rest, sizeof rest, f)) {}
+    if (pclose(f) != 0 || !ok) return 0;
+    out[strcspn(out, "\r\n")] = 0;
+    return *out != 0;
+}
+
+/* The object at REV:PATH. */
+static int blob_at(const char *repo, const char *rev, const char *path, char out[64]) {
+    char cmd[700];
+    int n = snprintf(cmd, sizeof cmd, "git -C '%s' rev-parse --verify -q '%s:%s' 2>/dev/null", repo, rev, path);
+    return n > 0 && (size_t)n < sizeof cmd && git_line(cmd, out, 64);
+}
+
+/* 1 when merge SHA takes PATH over from another parent, as a clean merge does: the result is that parent's
+ * file, and the first parent had not changed it since the two histories parted.  The change is then judged at
+ * the commits of that parent, all of which are in the range too.  Taking one side after both had changed the
+ * file drops audited work, and a result that matches no parent is new: both stay with the merge. */
+static int taken_from_parent(const char *repo, const char *sha, const char *path) {
+    char cmd[700], first[64], other[64], merged[64], ours[64], theirs[64], fork[64], at_fork[64];
+    /* most commits have one parent: one question settles them */
+    snprintf(cmd, sizeof cmd, "git -C '%s' rev-parse --verify -q '%s^2' 2>/dev/null", repo, sha);
+    if (!git_line(cmd, other, sizeof other)) return 0;
+    snprintf(cmd, sizeof cmd, "git -C '%s' rev-parse --verify -q '%s^1' 2>/dev/null", repo, sha);
+    if (!git_line(cmd, first, sizeof first) || !blob_at(repo, sha, path, merged) || !blob_at(repo, first, path, ours)) return 0;
+    for (int k = 2; ; k++) {
+        snprintf(cmd, sizeof cmd, "git -C '%s' rev-parse --verify -q '%s^%d' 2>/dev/null", repo, sha, k);
+        if (!git_line(cmd, other, sizeof other)) return 0;
+        if (!blob_at(repo, other, path, theirs) || strcmp(merged, theirs)) continue;
+        snprintf(cmd, sizeof cmd, "git -C '%s' merge-base --all %s %s 2>/dev/null", repo, first, other);
+        FILE *f = popen(cmd, "r");
+        if (!f) return 0;
+        int forks = 0, clean = 1;
+        while (fgets(fork, sizeof fork, f)) {
+            fork[strcspn(fork, "\r\n")] = 0;
+            forks++;
+            if (!blob_at(repo, fork, path, at_fork) || strcmp(at_fork, ours)) clean = 0;
+        }
+        if (pclose(f) == 0 && forks && clean) return 1;
+    }
+}
+
 /* add SHA's numstat on frozen files allowed by row IDX to that row's totals; 0 or 1 (git failed) */
 static int add_numstat(const char *repo, const char *sha, int idx) {
     char cmd[512];
@@ -256,7 +303,7 @@ static int add_numstat(const char *repo, const char *sha, int idx) {
             if (sscanf(line, "-\t-\t%399[^\n]", path) == 1 && is_legacy_backend_path(path)) ok = 0;
             continue;
         }
-        if (!is_legacy_backend_path(path) || !path_in_csv(path, g_ex[idx].allowed)) continue;
+        if (!is_legacy_backend_path(path) || !path_in_csv(path, g_ex[idx].allowed) || taken_from_parent(repo, sha, path)) continue;
         g_changed[idx] += added + deleted;
         g_added[idx] += added;
     }
@@ -351,7 +398,7 @@ static int check_commit(const char *repo, const char *sha, const char *head_rev)
     while (fgets(line, sizeof line, df)) {
         size_t n = strlen(line);
         while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
-        if (is_legacy_backend_path(line) && nhits < 4) {
+        if (is_legacy_backend_path(line) && nhits < 4 && !taken_from_parent(repo, sha, line)) {
             snprintf(hits[nhits++], sizeof hits[0], "%s", line);
         }
     }
@@ -606,7 +653,11 @@ static int run_history_selftest(void) {
                failed ? "FAIL" : "PASS", at_cap, over, last);
     }
     /* Merge commit fixtures: (a) clean merge touching no frozen file -> PASS;
-       (b) evil merge touching src/cx_codegen_arm64.cx without trailer -> FAIL. */
+       (b) evil merge touching src/cx_codegen_arm64.cx without trailer -> FAIL;
+       (c) a release merge that takes the audited file of its second parent -> PASS;
+       (d) the same merge with one more line -> FAIL;
+       (e) a merge that takes the second parent's file after the first had changed it too -> FAIL;
+       (f) a range whose second parent holds an unmarked change -> FAIL, at that commit. */
     if (!failed) {
         char side1[384], main1[384], arm64[384];
         snprintf(side1, sizeof side1, "%s/plans/merge-side.md", repo);
@@ -638,9 +689,37 @@ static int run_history_selftest(void) {
              fixture_git(repo, "add", "-A", 0) &&
              fixture_git(repo, "commit", "-qm", "evil merge without trailer");
         int evil_m = ok ? check_commit(repo, "HEAD", "HEAD") : -1;
-        failed = !ok || clean_m != 0 || evil_m != 1;
-        printf("LEGACY_FREEZE MERGE %s clean_merge=%d evil_merge=%d\n",
-               failed ? "FAIL" : "PASS", clean_m, evil_m);
+        int taken = -1, amended = -1, dropped = -1, unmarked = -1, marked = -1, n = 0;
+        char *m3[] = {"git", "-C", repo, "-c", "user.name=freeze", "-c", "user.email=freeze@example.invalid",
+                      "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+                      "merge", "--no-ff", "-qm", "release merge", "lf-rel", 0};
+        char *m4[] = {"git", "-C", repo, "-c", "user.name=freeze", "-c", "user.email=freeze@example.invalid",
+                      "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+                      "merge", "--no-ff", "-X", "theirs", "-qm", "release merge", "lf-rel", 0};
+        ok = ok && fixture_git(repo, "tag", "lf-main", 0) && fixture_git(repo, "checkout", "-qb", "lf-rel") &&
+             fixture_lines(arm64, 0, 40) && fixture_git(repo, "add", "-A", 0) &&
+             fixture_git(repo, "commit", "-qm", "release fix\n\nLegacy-Bugfix: fixture") &&
+             fixture_git(repo, "checkout", "-q", "-") && fixture_write(main1, "main3\n") &&
+             fixture_git(repo, "add", "-A", 0) && fixture_git(repo, "commit", "-qm", "main3") &&
+             fixture_git(repo, "tag", "lf-main3", 0) && cx_runv_timeout(m3, 2, 0, 0) == 0;
+        if (ok) {
+            taken = check_commit(repo, "HEAD", "HEAD");
+            marked = check_range(repo, "lf-main", "HEAD", &n);
+        }
+        ok = ok && fixture_lines(arm64, 0, 41) && fixture_git(repo, "add", "-A", 0) &&
+             fixture_git(repo, "commit", "--amend", "--no-edit");
+        if (ok) amended = check_commit(repo, "HEAD", "HEAD");
+        ok = ok && fixture_git(repo, "reset", "-q", "--hard") && fixture_git(repo, "checkout", "-qB", "lf-both") &&
+             fixture_git(repo, "reset", "--hard", "lf-main3") && fixture_lines(arm64, 100, 40) && fixture_git(repo, "add", "-A", 0) &&
+             fixture_git(repo, "commit", "-qm", "main fix\n\nLegacy-Bugfix: fixture") && cx_runv_timeout(m4, 2, 0, 0) == 0;
+        if (ok) dropped = check_commit(repo, "HEAD", "HEAD");
+        ok = ok && fixture_git(repo, "checkout", "-q", "lf-rel") && fixture_lines(arm64, 0, 42) && fixture_git(repo, "add", "-A", 0) &&
+             fixture_git(repo, "commit", "-qm", "unmarked release change") && fixture_git(repo, "checkout", "-qB", "lf-late") &&
+             fixture_git(repo, "reset", "--hard", "lf-main3") && cx_runv_timeout(m3, 2, 0, 0) == 0;
+        if (ok) unmarked = check_commit(repo, "HEAD", "HEAD") == 0 ? check_range(repo, "lf-main", "HEAD", &n) : -2;
+        failed = !ok || clean_m != 0 || evil_m != 1 || taken != 0 || marked != 0 || amended != 1 || dropped != 1 || unmarked != 1;
+        printf("LEGACY_FREEZE MERGE %s clean_merge=%d evil_merge=%d taken=%d range=%d amended=%d dropped=%d unmarked=%d\n",
+               failed ? "FAIL" : "PASS", clean_m, evil_m, taken, marked, amended, dropped, unmarked);
     }
     /* Only commits carrying their own retired row qualify. Even an old-version
        commit without it must fail, and retirement must not reset the cap. */
@@ -759,7 +838,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--self-test") == 0) {
             if (run_history_selftest()) return 1;
-            printf("LEGACY_FREEZE PASS selftest=19/19 exempt_rows=%d\n", g_nex);
+            printf("LEGACY_FREEZE PASS selftest=24/24 exempt_rows=%d\n", g_nex);
             return 0;
         } else if (strcmp(argv[i], "--repo") == 0 && i + 1 < argc) {
             repo = argv[++i];

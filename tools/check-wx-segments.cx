@@ -9,6 +9,11 @@
  * The compiler binary itself is checked too. Synthetic rwx headers for each
  * format are negative controls and must be refused.
  *
+ * A section(".text") object must be used at an executable address. Its bytes
+ * alone do not show that on arm64 (a startup copy source is executable too), so
+ * the address loads in the written image are decoded: three functions return
+ * the object, and each needs an ADRP + ADD that ends in executable memory.
+ *
  * Known writable+executable cells live in facts/wx-segments-baseline.tsv. The
  * table only shrinks: a listed cell that is clean, or a row naming no cell,
  * fails the gate just like an unlisted writable+executable cell.
@@ -322,6 +327,96 @@ static int check_text_blobs(const char *cx, const char *dir) {
     return 0;
 }
 
+/* Maps file offset OFF to its load address; *EXEC tells whether it is executable. 0 = not mapped. */
+static uint64_t image_va(const unsigned char *b, size_t n, uint64_t off, int *exec) {
+    if (n >= 64 && memcmp(b, "\177ELF", 4) == 0) {
+        for (unsigned i = 0; i < rd16(b + 56); i++) {
+            const unsigned char *ph = b + rd64(b + 32) + (uint64_t)i * rd16(b + 54);
+            if (rd32(ph) != 1 || off < rd64(ph + 8) || off - rd64(ph + 8) >= rd64(ph + 32)) continue;
+            *exec = (rd32(ph + 4) & 1) != 0;
+            return rd64(ph + 16) + off - rd64(ph + 8);
+        }
+    } else if (n >= 32 && rd32(b) == 0xfeedfacfu) {
+        uint64_t at = 32;
+        for (unsigned i = 0; i < rd32(b + 16); at += rd32(b + at + 4), i++) {
+            if (rd32(b + at) != 0x19 || off < rd64(b + at + 40) || off - rd64(b + at + 40) >= rd64(b + at + 48)) continue;
+            *exec = (rd32(b + at + 60) & 4) != 0;
+            return rd64(b + at + 24) + off - rd64(b + at + 40);
+        }
+    } else {
+        uint32_t pe = rd32(b + 0x3c);
+        const unsigned char *s = b + pe + 24 + rd16(b + pe + 20);
+        for (unsigned i = 0; i < rd16(b + pe + 6); i++, s += 40) {
+            if (off < rd32(s + 20) || off - rd32(s + 20) >= rd32(s + 16)) continue;
+            *exec = (rd32(s + 36) & 0x20000000u) != 0;
+            return 0x100000000ull + rd32(s + 12) + off - rd32(s + 20);
+        }
+    }
+    return 0;
+}
+
+/* Counts ADRP + ADD pairs in executable memory that load the address of an executable copy of MARK. */
+static int a64_exec_loads(const unsigned char *b, size_t n, const unsigned char *mark, size_t len) {
+    int found = 0;
+    for (size_t m = 0; m + len <= n; m += 4) {
+        int exec = 0;
+        if (memcmp(b + m, mark, len) != 0) continue;
+        uint64_t want = image_va(b, n, m, &exec);
+        if (!want || !exec) continue;
+        for (size_t at = 0; at + 8 <= n; at += 4) {
+            uint32_t hi = rd32(b + at), lo = rd32(b + at + 4), rd = hi & 31;
+            if ((hi & 0x9f000000u) != 0x90000000u || (lo & 0xffc003ffu) != (0x91000000u | rd << 5 | rd)) continue;
+            uint64_t pc = image_va(b, n, at, &exec);
+            if (!pc || !exec) continue;
+            int64_t pages = (int64_t)(((hi >> 5 & 0x7ffffu) << 2) | (hi >> 29 & 3));
+            if (pages & 0x100000) pages -= 0x200000;
+            if ((pc & ~4095ull) + (uint64_t)(pages * 4096) + (lo >> 10 & 4095) == want) found++;
+        }
+    }
+    return found;
+}
+
+static int check_a64_text_objects(const char *cx, const char *dir) {
+    static const char *const targets[3] = { "lnx/arm64", "osx/arm64", "win/arm64" };
+    static const char *const decls[3] = {
+        "__attribute__((section(\".text\"))) static const unsigned int b[]",
+        "static const unsigned int b[] __attribute__((section(\".text\")))",
+        "static const unsigned int b[]" /* control: not in the code section */
+    };
+    static const unsigned char mark[12] = { 0x00, 0x00, 0x01, 0x0b, 0x00, 0x00, 0x02, 0x0b, 0xc0, 0x03, 0x5f, 0xd6 };
+    char src[512], out[512];
+    if (cx_fmt(src, sizeof src, "%s/ta.c", dir) || cx_fmt(out, sizeof out, "%s/ta.bin", dir)) return 1;
+    int bad = 0, cells = 0;
+    for (int d = 0; d < 3; d++) {
+        FILE *f = fopen(src, "wb");
+        if (!f) return 1;
+        int wrote = fprintf(f, "%s = { 0x0b010000u, 0x0b020000u, 0xd65f03c0u };\n"
+                "const void *r1(void) { return b; }\nconst void *r2(void) { return b; }\nconst void *r3(void) { return b; }\n"
+                "int main(void) { return r1() != r2() || r2() != r3(); }\n", decls[d]);
+        if (fclose(f) != 0 || wrote < 0) return 1;
+        for (int t = 0; t < 3; t++) {
+            char *av[8] = { (char *)cx, "-b", (char *)targets[t], src, "-o", out, 0, 0 };
+            char *log = 0; size_t loglen = 0;
+            int rc = cx_runv_timeout(av, 60, &log, &loglen);
+            if (rc != 0) fprintf(stderr, "WX_A64_TEXT FAIL %s form=%d compile rc=%d\n%s", targets[t], d, rc, log ? log : "");
+            free(log);
+            if (rc != 0) { bad = 1; continue; }
+            size_t n = 0;
+            unsigned char *b = read_all(out, &n);
+            int seen = b && wx_image(b, n, targets[t], 0) > 0 ? a64_exec_loads(b, n, mark, sizeof mark) : -1;
+            free(b);
+            unlink(out);
+            if (seen < 0 || (d < 2 ? seen < 3 : seen >= 3)) {
+                fprintf(stderr, "WX_A64_TEXT FAIL %s form=%d executable address loads=%d\n", targets[t], d, seen);
+                bad = 1;
+            } else cells++;
+        }
+    }
+    unlink(src);
+    if (!bad) printf("WX_A64_TEXT PASS cells=%d/9 (3 of them controls)\n", cells);
+    return bad;
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) {
         fprintf(stderr, "usage: check-wx-segments <cx> <scratch_dir>\n");
@@ -387,6 +482,7 @@ int main(int argc, char **argv) {
         }
     }
     if (check_text_blobs(cx, scratch) != 0) fail = 1;
+    if (check_a64_text_objects(cx, scratch) != 0) fail = 1;
     if (fail || cells != WX_CELLS) {
         fprintf(stderr, "WX_SEGMENTS FAIL cells=%d/%d\n", cells, WX_CELLS);
         return 1;
