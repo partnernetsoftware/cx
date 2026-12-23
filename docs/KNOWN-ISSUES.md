@@ -189,3 +189,34 @@ the range was run.
 - Symptom: An array length containing a cast (e.g., `(int)N`) is treated as a VLA instead of an integer constant expression, and negative array lengths can be accepted.
 - Workaround: Use plain integer constant expressions without casts for array lengths and ensure lengths are positive.
 - Status: tracked for `v0.5.137`.
+
+## 16. Structures passed by value through function pointers with `--via-tape` on Windows x86_64
+
+- **Affected:** `--via-tape -b win/x86_64`. The default back end has none of these limits.
+- **Fixed in:** not yet fixed.
+- **What happens:**
+  - one call through a pointer whose structure copies, together with the temporaries of the
+    expression, need more than 16 KiB of stack is refused (`CXM-win64-fnptr`). A structure of
+    more than about 16,300 bytes can be refused, depending on those temporaries;
+  - a structure passed by value through a pointer to a variadic function, `int (*)(int, ...)`,
+    is refused (`CXM-win64-fnptr`);
+  - a variadic function that a DLL calls back with a structure of 1, 2, 4 or 8 bytes among the
+    variable arguments crashes when it reads that structure with `va_arg`.
+- **Workaround:** pass a pointer to the structure, or build with the default back end.
+
+## 17. A declaration that lists several functions is refused
+
+- **Affected:** measured on v0.5.153: the default back ends for Linux x86_64, Windows x86_64 and
+  Linux arm64; `--via-tape` for the last form only.
+- **Fixed in:** not yet fixed.
+- **What happens:** one declaration that names several functions can be refused at compile time:
+
+  | Form | Default x86_64 | Default arm64 | `--via-tape` |
+  |---|---|---|---|
+  | `extern int f(int), g(int);` | compiles | refused | compiles |
+  | `int f(int), g(int);` at file scope | refused | refused | compiles |
+  | `static int f(int), g(int);` | refused | refused | compiles |
+  | `int f(int), g(int);` inside a function | refused | compiles | compiles |
+  | `int v, f(int);`, a variable and a function | refused | refused | refused |
+
+- **Workaround:** declare each function on its own.
