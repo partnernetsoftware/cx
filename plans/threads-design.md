@@ -56,6 +56,25 @@ Keep A3b/A3c as the source contract: GCC atomic families and C11 atomics, consum
 - Before landing, record red against the exact parent, then green on all six native targets with both backends (12 cells). Exercise early worker exit, self-join rejection and resource ownership on both successful and failed startup. Compare the plain hello image against the actual parent byte for byte on all 12 target/backend cells, including signatures. Check representative private-entry and plain builds for thread-only linked code and imports. No performance or native result is implied by a design change.
 - W2b owns the private TCB/errno expansion. W2c owns wait timeout tests: inject a monotonic clock for deadline logic, and check return values and predicates on native platforms instead of combining a fixed sleep with elapsed-time thresholds.
 
+## C1a: errno per thread
+
+A program starts threads when a function body or an initializer names `__builtin_cx_thread_start`. The driver decides this once, from the merged text (`pp_body_uses`, `tape_set_threaded`); both back ends, the cache keys and the block route read the answer. Every other program keeps the errno global and its exact bytes.
+
+| Target | errno of a program that starts threads |
+|---|---|
+| Linux | word 2 of the 32-byte control block that FS or TPIDR_EL0 names |
+| macOS | `__error()` |
+| Windows | not done: waits for a native proof that `_errno()` keeps `GetLastError` |
+
+- Control block on Linux: word 0 its own address, word 1 the Tape stack floor, word 2 errno, word 3 zero. The creator clears word 2 before `clone`. The main thread gets a static block before constructors and the stack guard; on x86_64 `arch_prctl(ARCH_SET_FS)` sets it, and a failure prints one line and exits 127.
+- Tape names the block `__tape_tcb`, first in the program. A lowerer that finds it gives `.lea r __cx_errno` the address of word 2 and changes no other register, so no use of errno in the front end or the runtime text knows about threads.
+- `static int *p = &errno;` is refused where errno is per thread: it has no address before the program runs.
+- A program that starts threads and calls the dynamic loader is refused: `CXM-thread-host-loader`, exit 2. The libc that the loader brings owns the thread pointer. The test is where the image is found to need the loader, so a loader behind a module or a second file counts, and the word in a string or comment does not.
+- A hosted image that starts threads is refused: `CXM-hosted-thread`, exit 2.
+- With `CX_TAPE_BLOCK_CACHE` such a program runs as a file, not inside `cx`. CXTB header word 12 has bit 8 for a threaded block; a loader that asks for the other kind gets `TAPE_CXTB_BAD_THREAD`.
+- macOS: `.lea r __cx_errno` in a lowerer calls `__error` and keeps every other Tape register. x86_64 goes through one helper that saves rax, rcx, rdx, rsi, rdi, r8 and r9 and returns in r11; rbx is kept by the callee. ARM64 needs no saves: x19 to x28 are kept by the callee. No address is stored at program start.
+- Gates: `tools/check-linux-threads.cx`, and `errno-runtime` in `tools/check-tape-stdio-rbuf.cx`, which also runs on macOS. A second thread on macOS waits for its thread start.
+
 ## 5. Landing sequence and acceptance
 
 1. On the frozen .130 base, inventory backend bindings, TLS spellings, existing stack guarantee, Mach-O fork, runtime-global accesses, and Windows run dispatch. Reserve diagnostic IDs and record red-first cases against the exact baseline compiler and std pin. For language TLS, test baseline silent lowering via address/storage evidence as needed: a missing spawn API alone does not prove the targeted regression. No behavior or feature-map upgrade on the basis of a design read.

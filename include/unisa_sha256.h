@@ -55,6 +55,12 @@ static void unisa_sha256_block(unsigned hv[8], const unsigned char b[UNISA_SHA25
     hv[0] += a; hv[1] += bb; hv[2] += c; hv[3] += d;
     hv[4] += e; hv[5] += f; hv[6] += g; hv[7] += hh;
 }
+static void unisa_sha256_blocks(unsigned hv[8], const unsigned char *b, size_t nb) {
+    for (; nb > 0; nb--) {
+        unisa_sha256_block(hv, b);
+        b += UNISA_SHA256_BLOCK;
+    }
+}
 
 /* Start a digest from the eight-word initial hash value IV.  SHA-224 (FIPS 180-4 sec.5.3.2) is this
    compression with its own IV and a truncated output, so crypto.sha224 calls this instead of copying it. */
@@ -87,12 +93,13 @@ static int unisa_sha256_update(unisa_sha256_t *s, const void *p, size_t n) {
         s->n += take;
         i = take;
         if (s->n < UNISA_SHA256_BLOCK) return 0;
-        unisa_sha256_block(s->h, s->buf);
+        unisa_sha256_blocks(s->h, s->buf, 1);
         s->n = 0;
     }
-    while (n - i >= UNISA_SHA256_BLOCK) {            /* whole blocks straight from the caller's buffer */
-        unisa_sha256_block(s->h, b + i);
-        i += UNISA_SHA256_BLOCK;
+    if (n - i >= UNISA_SHA256_BLOCK) {               /* whole blocks straight from the caller's buffer */
+        size_t nb = (n - i) / UNISA_SHA256_BLOCK;
+        unisa_sha256_blocks(s->h, b + i, nb);
+        i += nb * UNISA_SHA256_BLOCK;
     }
     for (; i < n; i++) s->buf[s->n++] = b[i];
     return 0;
@@ -105,14 +112,14 @@ static int unisa_sha256_final(unisa_sha256_t *s, unsigned char out[32]) {
     s->buf[s->n++] = 0x80;                 /* the mandatory 0x80, then zeros */
     if (s->n > UNISA_SHA256_BLOCK - 8) {
         while (s->n < UNISA_SHA256_BLOCK) s->buf[s->n++] = 0;
-        unisa_sha256_block(s->h, s->buf);
+        unisa_sha256_blocks(s->h, s->buf, 1);
         s->n = 0;
     }
     while (s->n < UNISA_SHA256_BLOCK - 8) s->buf[s->n++] = 0;
     for (i = 7; i >= 0; i--) {             /* 64-bit big-endian bit count */
         s->buf[UNISA_SHA256_BLOCK - 1 - i] = (unsigned char)(bits >> (8 * i));
     }
-    unisa_sha256_block(s->h, s->buf);
+    unisa_sha256_blocks(s->h, s->buf, 1);
     for (i = 0; i < 8; i++) {
         out[4 * i] = (unsigned char)(s->h[i] >> 24);
         out[4 * i + 1] = (unsigned char)(s->h[i] >> 16);
