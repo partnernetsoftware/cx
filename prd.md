@@ -4,11 +4,11 @@
 
 | Field | Value |
 |---|---|
-| Active | `v0.5.149` |
-| Latest released | `v0.5.148` |
+| Active | `v0.5.150` |
+| Latest released | `v0.5.149` |
 | Logic arm (`cx.com`) | Active default (`~/.local/share/cx-lgc/<tag>/cx.com`) |
 | NN arm (`cx-nn.com`) | Paused (no active release target) |
-| Spec version | Current (`v0.5.149`; history lives in `release/` and `git log`) |
+| Spec version | Current (`v0.5.150`; history lives in `release/` and `git log`) |
 
 Single source for what cx is, where things are, what is done and what is next. Rules for agents
 are in `AGENTS.md`. Product vision and positioning: `docs/BLUEPRINT.md` (this file wins on
@@ -56,9 +56,9 @@ This index registers maintained design documents; the roadmap below tracks the r
 
 ## 3. Roadmap
 
-Historical releases through `v0.5.147` are archived in `release/notes-v*.md` and `git log`.
+Historical releases through `v0.5.148` are archived in `release/notes-v*.md` and `git log`.
 
 | Version | Scope | Exit gate |
 |---|---|---|
-| v0.5.148 | Released: Tape expression lowering and host driver cache correctness | Signed public assets verified |
-| v0.5.149 | Active: Windows time handling and Tape performance checks | Native time regressions and candidate performance gates |
+| v0.5.149 | Released: Callback conversions and formatted file output | Signed public assets verified |
+| v0.5.150 | Active: Callback declarations and name resolution | Native regression tests and candidate performance gates |

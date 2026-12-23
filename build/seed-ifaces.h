@@ -183,9 +183,9 @@ const char *tape_alloc_arena_text(void);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_builtin_abi)
-/* CXIF v0 module cx_builtin_abi src-sha256 f8326d382ab39848 -- generated, do not edit */
-#ifndef CXIF_cx_builtin_abi_f8326d382ab39848
-#define CXIF_cx_builtin_abi_f8326d382ab39848
+/* CXIF v0 module cx_builtin_abi src-sha256 37e4d8024a2e59ec -- generated, do not edit */
+#ifndef CXIF_cx_builtin_abi_37e4d8024a2e59ec
+#define CXIF_cx_builtin_abi_37e4d8024a2e59ec
 int builtin_unsigned_char(int os_kind, int arm64);
 const char *builtin_abi_time_decls(void);
 const char *builtin_abi_header_decls(int header);
@@ -197,6 +197,10 @@ int builtin_abi_scalar(const char *name, int os_kind);
 const char *builtin_abi_records(int os_kind);
 int builtin_abi_reserved(const char *name, int len);
 int builtin_abi_result(const char *name);
+int builtin_abi_syscall_result(const char *name);
+const char *builtin_abi_slots(const char *name, int *fixed);
+const char *builtin_abi_slots_params(const char *name);
+const char *builtin_fmt_slots_source(void);
 const char *builtin_fmt_source(void);
 int builtin_abi_imported(const char *table, const char *name);
 int builtin_abi_implicit_decl(const char *name, int compatible);
@@ -336,9 +340,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 add67a81cbe2bd11 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_add67a81cbe2bd11
-#define CXIF_cx_tape_front_add67a81cbe2bd11
+/* CXIF v0 module cx_tape_front src-sha256 655ea2fb2077970d -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_655ea2fb2077970d
+#define CXIF_cx_tape_front_655ea2fb2077970d
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi, weak; int text; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
@@ -362,7 +366,7 @@ struct FeString { char *bytes; int len; };
 struct FeStore { int gid, off, type, field, string, reloc, unit; int64_t value; const char *src, *end; };
 struct FeBlockSymbol { char name[FE_NAME_CAP]; int used, unit; };
 struct FeTypedef { char name[FE_NAME_CAP]; int type, order, cb; };
-struct FeEnumerator { char name[FE_NAME_CAP]; int64_t val; int order, type; };
+struct FeEnumerator { char name[FE_NAME_CAP]; int64_t val; int order, type, unit; };
 struct FeEnumTag { char name[FE_NAME_CAP]; int type; };
 struct FeSymbols { struct FeLocal *locals; int nlocs, local_cap; struct FeGlobal *globals; int nglobs, global_cap; struct FeBlockSymbol *block_symbols; int nblock_symbols, block_symbol_cap; FeStruct **structs; int nstructs, struct_cap, struct_slots; struct FeEnumerator *enums; int nenums, enum_cap, enum_ht_n; int *enum_ht; unsigned enum_ht_cap; struct FeEnumTag *enum_tags; int nenum_tags, enum_tag_cap; struct FeTypedef *typedefs; int ntds, td_cap, binding_order, td_ht_n; int *td_ht; unsigned td_ht_cap; struct FeFunction *functions; int nfuncs, fn_cap, ndefinitions, fn_ht_n, fn_base, fn_limit, fn_user_n; int *fn_ht; unsigned fn_ht_cap; };
 struct TapeRuntime { const char *(*decimal)(void); const char *(*reduce)(void); const char *(*trig)(void); const char *(*math)(void); const char *(*perror_source)(void); const char *(*time_fmt)(void); const char *(*time_helpers)(void); const char *(*qsort_source)(void); int arm64; const char *(*wide_math)(void); const char *(*wide_format)(void); int (*abi_const)(const char *, int, int64_t *); const char *(*directory)(void); const char *(*hash_source)(void); const char *(*runv_source)(void); const char *(*string_extra)(void); const char *(*bit_overflow)(void); const char *(*linux_time)(void); const char *(*linux_clock)(void); const char *(*linux_system)(void); const char *(*net_str)(void); const char *(*net_ntop)(void); const char *(*net_parse6)(void); const char *(*net_res)(void); const char *(*net_gai)(void); const char *(*sleep_source)(const char *); const char *(*rmtree_source)(int); int darwin; int heap_check; int win; int (*static_cross_unit)(const char *, int, int); int (*location)(const char *, char *, size_t); int hosted; };
@@ -402,6 +406,7 @@ struct FeInit { int gid, start, high, stride, zero_extent, arena_pos, limit; str
 struct FeInitNode { int type, off, index, cb; };
 struct FeBitLayout { int end, pos, ms_unit, ms_end; };
 void fe_set_no_bounds(int v);
+void tape_set_unit_vis(int (*fn)(int, int));
 const char *tape_win_posix_unavailable(const char *name, size_t len);
 int tape_win_posix_maybe(const char *src);
 void tape_win_posix_refuse(const char *name);

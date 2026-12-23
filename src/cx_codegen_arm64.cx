@@ -13,6 +13,7 @@
 #pragma cx use cx_tape_codec
 #pragma cx use cx_embed
 int cx_merged_unit_at(const char *p);
+int cx_unit_can_see(int user_unit, int def_unit);
 int cx_static_cross_unit(const char *name, int caller, int owner);
 int builtin_abi_result(const char *name);
 int builtin_abi_runtime_decl(const char *name);
@@ -178,7 +179,7 @@ typedef struct {
     A64Variadic call;
 } A64Loc;
 typedef struct { int insn_idx; char target[64]; int is_adr, unit; } A64Fix;
-typedef struct { char name[64]; int64_t val; } A64Enum;
+typedef struct { char name[64]; int64_t val; int unit; int is_macro; } A64Enum;
 typedef struct {
     char name[64];
     char fname[A64_MAX_FIELDS * 32];
@@ -308,7 +309,9 @@ typedef struct {
     int tmeta;
     int vmeta;
     uint64_t vfnp0;
-    struct { uint64_t fnp0; const char *args; const char *fn_args; unsigned fn_fp, fn_singles, fn_uns, fn_bools, expr_fp, expr_singles, expr_uns, expr_bools; int fn_fixed, fn_proto_arity, expr_fixed, expr_proto_arity; int audit_calls; int builtin_funcs; int atomic_op, valign, c11; } decl;
+    struct { uint64_t fnp0; const char *args; const char *fn_args; unsigned fn_fp, fn_singles, fn_uns, fn_bools, expr_fp, expr_singles, expr_uns, expr_bools; int fn_fixed, fn_proto_arity, expr_fixed, expr_proto_arity; int audit_calls; int builtin_funcs; int atomic_op, valign, c11;
+        int init_off, init_align; /* the stack object an initializer is writing: its slot and alignment */
+    } decl;
     int vlocal;
     int decl_align;
     int max_bss_align;
@@ -440,6 +443,8 @@ static void a64_skip(A64 *g) {
                             strncpy(g->enums[g->nenums].name, mn, 63);
                             g->enums[g->nenums].name[63] = 0;
                             g->enums[g->nenums].val = v;
+                            g->enums[g->nenums].unit = cx_merged_unit_at(g->p);
+                            g->enums[g->nenums].is_macro = 1;
                             g->nenums++;
                         }
                     }
@@ -1129,16 +1134,20 @@ static void a64_emit_sfix_addr(A64 *g, int reg, int off) {
 }
 static void a64_load_fp(A64 *g, int off);
 static void a64_param_addr(A64 *g, int reg, int off);
+/* REG = the stack object in the slot at OFF.  x29 is a multiple of 16 only: past that the slot has room to round up. */
+static void a64_object_addr(A64 *g, int reg, int off, int align) {
+    a64_param_addr(g, reg, align > 16 ? off + align - 1 : off);
+    if (align <= 16) return;
+    int k = 5;
+    while (1 << k < align) k++;
+    ei(g, 0x92400000u | ((uint32_t)(64 - k) << 16) | ((uint32_t)(63 - k) << 10) | (uint32_t)reg * 33u); /* and reg, reg, #-align */
+}
 static void a64_emit_local_addr(A64 *g, int idx) {
     int off = g->locals[idx].static_off;
     if (g->locals[idx].link > 0) a64_emit_addr(g, 0, 0, g->locals[idx].link - 1);
     else if (off) a64_emit_sfix_addr(g, 0, off);
     else if (a64_runtime_array(g->locals[idx].type)) a64_load_fp(g, g->locals[idx].fp_off);
-    else if (g->locals[idx].align > 16) {
-        int a = g->locals[idx].align;
-        a64_lea_fp(g, g->locals[idx].fp_off + a - 1); a64_mov_imm(g, 1, -(int64_t)a); ei(g, 0x8a010000u);
-    }
-    else a64_lea_fp(g, g->locals[idx].fp_off);
+    else a64_object_addr(g, 0, g->locals[idx].fp_off, g->locals[idx].align);
 }
 static void a64_emit_errno_addr(A64 *g, int reg) {
     a64_emit_sfix_addr(g, reg, -1); /* bss[0..7] reserved for global errno */
@@ -1275,11 +1284,29 @@ static void a64_mem_fp(A64 *g, uint32_t op, int off) {
 }
 static void a64_load_fp(A64 *g, int off) { a64_mem_fp(g,0xf9400000u,off); }
 static void a64_store_fp(A64 *g, int off) { a64_mem_fp(g,0xf9000000u,off); }
+/* x0 from or to the va_list in the local IDX */
+static void a64_mem_va_list(A64 *g, uint32_t op, int idx) {
+    if (g->locals[idx].align <= 16) { a64_mem_fp(g, op, g->locals[idx].fp_off); return; }
+    a64_object_addr(g, 16, g->locals[idx].fp_off, g->locals[idx].align);
+    ei(g, a64_encode_mem_offset(op, 0, 16, 0));
+}
+
+static int g_a64_fn_enums_p1 = 0;
+
+static int a64_find_func(A64 *g, const char *name);
 
 static int a64_find_enum(A64 *g, const char *name, int64_t *out) {
-    int i;
-    for (i = g->nenums - 1; i >= 0; i--)
-        if (a64_eq(g->enums[i].name, name)) { *out = g->enums[i].val; return 1; }
+    int i, cur_u = -1, cross_hit = -1;
+    char c0 = name[0];
+    for (i = g->nenums - 1; i >= 0; i--) {
+        if (g->enums[i].name[0] != c0 || !a64_eq(g->enums[i].name, name)) continue;
+        int eu = g->enums[i].unit;
+        if (eu <= 0) { *out = g->enums[i].val; return 1; }
+        if (cur_u < 0) cur_u = cx_merged_unit_at(g->p);
+        if (cur_u <= 0 || eu == cur_u) { *out = g->enums[i].val; return 1; }
+        if (cross_hit < 0 && cx_unit_can_see(cur_u, eu)) cross_hit = i;
+    }
+    if (cross_hit >= 0) { *out = g->enums[cross_hit].val; return 1; }
     if (a64_eq(name, "SIG_DFL")) { *out = 0; return 1; }
     if (a64_eq(name, "SIG_IGN")) { *out = 1; return 1; }
     if (a64_eq(name, "SIG_ERR")) { *out = -1; return 1; }
@@ -1305,7 +1332,7 @@ static void a64_expr(A64 *g);
 static void a64_comma_expr(A64 *g);
 static void a64_unary(A64 *g);
 static void a64_assignment(A64 *g);
-static void a64_init_local(A64 *g, uint64_t t, int off, int *used);
+static void a64_init_stack_object(A64 *g, uint64_t t, int idx, int *used);
 static uint64_t a64_type_spec(A64 *g, int can_define);
 static uint64_t a64_unevaluated_type(A64 *g, int grouped);
 static uint64_t a64_initialized_array(A64 *g, uint64_t t, int automatic);
@@ -1673,6 +1700,15 @@ static uint64_t a64_declarator(A64 *g, uint64_t t, char name[64]) {
     g->decl.fn_args = 0;
     return a64_parse_declarator(g, t, name, 0, 0);
 }
+static int a64_is_c99_kw_id(const char *s, size_t n) {
+    static const char *const kws[] = {
+        "void","char","short","int","long","float","double","signed","unsigned","_Bool",
+        "const","volatile","restrict","struct","union","enum", 0
+    };
+    for (int i = 0; kws[i]; i++) if (strlen(kws[i]) == n && memcmp(s, kws[i], n) == 0) return 1;
+    return 0;
+}
+
 static int a64_is_type_kw_id(const char *s, size_t n) {
     static const char *const kws[] = {
         "void","char","short","int","long","float","double","signed","unsigned","_Bool",
@@ -1838,9 +1874,10 @@ static char *a64_norm_param(A64 *g, const char *pstart, char *sbuf, size_t scap,
                 }
                 if (ok) {
                     int is_ty = 0;
-                    if (np == 1 && il < 64) {
+                    if (il < 64) {
                         char tmp[64]; memcpy(tmp, id, il); tmp[il] = 0;
-                        is_ty = a64_is_type_kw_id(tmp, il) || a64_find_tdef(g, tmp) >= 0;
+                        int is_td = a64_find_tdef(g, tmp) >= 0 && !(np >= 2 && ((il == 4 && memcmp(tmp, "FILE", 4) == 0) || (il == 3 && memcmp(tmp, "DIR", 3) == 0)));
+                        is_ty = (np == 1 ? a64_is_type_kw_id(tmp, il) : a64_is_c99_kw_id(tmp, il)) || is_td;
                     }
                     if (!is_ty) {
                         buf = a64_norm_grow(buf, sbuf, n, &cap, il + 4);
@@ -2309,6 +2346,8 @@ static uint64_t a64_type_spec(A64 *g, int can_define) {
                     strncpy(g->enums[g->nenums].name, en, 63);
                     g->enums[g->nenums].name[63] = 0;
                     g->enums[g->nenums].val = next_v;
+                    g->enums[g->nenums].unit = cx_merged_unit_at(g->p);
+                    g->enums[g->nenums].is_macro = 0;
                     g->nenums++;
                 }
                 next_v++;
@@ -2532,7 +2571,7 @@ static int a64_function_room(A64 *g, const char *name) {
     return 1;
 }
 /* Pack the raw reversed variadic values in the existing staging area. */
-static void a64_format_call(A64 *g, int fixed, int nargs, int unbounded) {
+static void a64_format_call(A64 *g, const char *target, int fixed, int nargs, int unbounded) {
     if (nargs < fixed || g->nfixups == A64_MAX_FIXUPS) { g->err = 1; return; }
     int variadic = nargs - fixed;
     for (int i = 0; i < fixed; i++) {
@@ -2557,7 +2596,7 @@ static void a64_format_call(A64 *g, int fixed, int nargs, int unbounded) {
     a64_mov_imm(g, args_reg + 2, 0); /* no x87 values */
     int fix = g->nfixups++;
     g->fixups[fix].insn_idx = g->len;
-    a64_cpy(g->fixups[fix].target, args_reg == 3 ? "__cx_snprintf_slots" : "__cx_arm_fprintf_slots", 64);
+    a64_cpy(g->fixups[fix].target, target, 64);
     g->fixups[fix].is_adr = 0;
     ei(g, 0x94000000u);
     ei(g, 0x910003ffu | ((uint32_t)(nargs * 16) << 10));
@@ -3110,7 +3149,7 @@ static int a64_va_alloc(A64 *g, int cells) {
 /* Linux uses the AAPCS64 {stack, gr_top, vr_top, gr_offs, vr_offs}.
  * The compiler's va_list value is a pointer to independent cursor storage.
  * Darwin and Windows both use a simple pointer, into different save areas. */
-static void a64_va_start(A64 *g, int off) {
+static void a64_va_start(A64 *g, int idx) {
     if (g->os_kind != 0) {
         a64_param_addr(g, 0, g->va.stack);
     } else {
@@ -3128,11 +3167,11 @@ static void a64_va_start(A64 *g, int off) {
         ei(g, 0xb9001d20u); /* str w0, [x9, #28] */
         ei(g, 0xaa0903e0u); /* mov x0, x9 */
     }
-    a64_store_fp(g, off);
+    a64_mem_va_list(g, 0xf9000000u, idx);
 }
 
-static void a64_va_arg(A64 *g, int off, uint64_t type) {
-    a64_load_fp(g, off);
+static void a64_va_arg(A64 *g, int idx, uint64_t type) {
+    a64_mem_va_list(g, 0xf9400000u, idx);
     if (g->os_kind == 0) {
         int fp = a64_is_fp(type);
         int field = fp ? 7 : 6;
@@ -3153,7 +3192,7 @@ static void a64_va_arg(A64 *g, int off, uint64_t type) {
     } else {
         ei(g, 0xaa0003e1u); /* mov x1, x0 */
         ei(g, 0x91002000u); /* add x0, x0, #8 */
-        a64_store_fp(g, off);
+        a64_mem_va_list(g, 0xf9000000u, idx);
     }
     if (a64_aggregate(type)) ei(g, 0xf9400020u); /* ldr x0, [x1]: snapshot address */
     else a64_load_at(g, type, 0, 1);
@@ -3385,7 +3424,7 @@ static void a64_primary(A64 *g) {
         if (!a64_eat_ch(g, '(') || !a64_ident(g, apn) || !a64_eat_ch(g, ',') || !a64_ident(g, lastn) || !a64_eat_ch(g, ')')) { g->err = 1; return; }
         int li = a64_find_loc_idx(g, apn);
         if (li < 0 || !g->va.stack) { g->err = 1; return; }
-        a64_va_start(g, g->locals[li].fp_off);
+        a64_va_start(g, li);
         a64_root(g, 4, -1);
         return;
     }
@@ -3395,13 +3434,13 @@ static void a64_primary(A64 *g) {
             !a64_ident(g, src) || !a64_eat_ch(g, ')')) { g->err = 1; return; }
         int dl = a64_find_loc_idx(g, dst), sl = a64_find_loc_idx(g, src);
         if (dl < 0 || sl < 0) { g->err = 1; return; }
-        a64_load_fp(g, g->locals[sl].fp_off);
+        a64_mem_va_list(g, 0xf9400000u, sl);
         if (g->os_kind == 0) {
             int cursor = a64_va_alloc(g, 4);
             a64_param_addr(g, 1, cursor);
             a64_copy_object(g, 32);
         }
-        a64_store_fp(g, g->locals[dl].fp_off);
+        a64_mem_va_list(g, 0xf9000000u, dl);
         a64_root(g, 4, -1);
         return;
     }
@@ -3422,7 +3461,7 @@ static void a64_primary(A64 *g) {
         int li = a64_find_loc_idx(g, apn);
         if (li < 0 || vt == A64_F32 || vt == A64_WIDE_FLOAT || a64_is_array(vt) ||
             (a64_aggregate(vt) && !a64_type_size(g, vt))) { g->err = 1; return; }
-        a64_va_arg(g, g->locals[li].fp_off, vt);
+        a64_va_arg(g, li, vt);
         a64_root(g, vt, -1);
         return;
     }
@@ -3593,11 +3632,16 @@ named_call:
             A64Variadic *indirect = (fn_sig && fn_sig->fixed) ? fn_sig : 0;
             int fmt_fixed = 0;
             int fmt_unbounded = 0;
+            const char *fmt_target = "__cx_snprintf_slots";
             if (!fn_loc && (fn < 0 || g->funcs[fn].insn_idx < 0)) {
-                if (a64_eq(name, "printf")) fmt_fixed = 1;
-                else if (a64_eq(name, "fprintf")) fmt_fixed = 2;
+                if (a64_eq(name, "printf")) { fmt_fixed = 1; fmt_target = "__cx_arm_fprintf_slots"; }
+                else if (a64_eq(name, "fprintf")) { fmt_fixed = 2; fmt_target = "__cx_arm_fprintf_slots"; }
                 else if (a64_eq(name, "snprintf")) fmt_fixed = 3;
                 else if (a64_eq(name, "sprintf")) { fmt_fixed = 2; fmt_unbounded = 1; }
+                else if (fn < 0 && fn_glob < 0) { /* not a function or variable of the program */
+                    const char *entry = builtin_abi_slots(name, &fmt_fixed);
+                    if (entry) fmt_target = entry;
+                }
             }
             uint32_t math = fn_loc || (fn >= 0 && g->funcs[fn].insn_idx >= 0) ? 0 : a64_math_insn(name);
             const char *runtime = 0;
@@ -3692,7 +3736,7 @@ named_call:
                                 if ((g->value & ~A64_LVALUE) == A64_F32) a64_convert_fp(g, A64_F64, A64_F32);
                                 fp |= 1u << nargs;
                             }
-                        } else if (a64_eq(name, "snprintf") && nargs == 1) {
+                        } else if ((a64_eq(name, "snprintf") || fmt_fixed == 3) && nargs == 1) {
                             a64_convert_fp(g, 8 | A64_U, g->value);
                         } else if (!a64_eq(name, "printf") && !a64_eq(name, "fprintf") && !a64_eq(name, "snprintf")) {
                             fprintf(stderr, "cx: arm64 unproven floating parameter: %s\n", name);
@@ -3738,7 +3782,7 @@ named_call:
             /* An escaped slot may have been reassigned; wait until all arguments are checked. */
             for (int i = 0; i < nout; i++) g->locals[out_slots[i]].is_freed = 0;
             if (free_li >= 0 && !g->unevaluated) g->locals[free_li].is_freed = 1;
-            if (fmt_fixed) { a64_format_call(g, fmt_fixed, nargs, fmt_unbounded); return; }
+            if (fmt_fixed) { a64_format_call(g, fmt_target, fmt_fixed, nargs, fmt_unbounded); return; }
             a64_root(g, direct ? direct->type : a64_runtime_call_type(g, name), -1);
             if (math || runtime) {
                 if (nargs != math_arity) { g->err = 1; return; }
@@ -4298,8 +4342,22 @@ named_call:
                 }
                 if (a64_eq(name, "dup2") && nargs == 2) {
                     a64_pop_x(g, 1); a64_pop_x(g, 0);
+                    ei(g, 0x6b01001fu); /* cmp w0, w1 */
+                    int diff_br = g->len;
+                    ei(g, 0x54000001u); /* b.ne diff */
+                    /* oldfd == newfd: fcntl(oldfd, F_GETFD=1, 0); if >= 0 return oldfd, else -1/EBADF */
+                    ei(g, 0x2a0003e9u); /* mov w9, w0 */
+                    ei(g, 0xd2800021u); /* mov x1, #1 (F_GETFD) */
+                    ei(g, 0xd2800002u); /* mov x2, #0 */
+                    a64_linux_posix(g, 25); /* fcntl */
+                    ei(g, 0x37f80040u); /* tbnz w0, #31, +2 (keep -1 and EBADF) */
+                    ei(g, 0x93407d20u); /* sxtw x0, w9 (return oldfd) */
+                    int done_br = g->len;
+                    ei(g, 0x14000000u); /* b done */
+                    a64_patch_short(g, diff_br, 19);
                     ei(g, 0xd2800002u); /* mov x2, #0 */
                     a64_linux_posix(g, 24); /* dup3 */
+                    if (!g->err) a64_patch_b(g, done_br, g->len);
                     return;
                 }
                 if (a64_eq(name, "getdents64") && nargs == 3) {
@@ -4670,6 +4728,15 @@ object:
             }
             return;
         }
+        if (lidx < 0) {
+            int cur_u = cx_merged_unit_at(g->p);
+            for (int ei = g->nenums - 1; ei >= 0; ei--) {
+                int in_fn = (g_a64_fn_enums_p1 > 0 && ei >= g_a64_fn_enums_p1 - 1);
+                int same_u = (cur_u != 0 && g->enums[ei].unit == cur_u);
+                if (g->enums[ei].is_macro || (!in_fn && !same_u)) continue;
+                if (a64_eq(g->enums[ei].name, name)) { a64_mov_imm(g, 0, g->enums[ei].val); return; }
+            }
+        }
         int gi = lidx < 0 ? a64_find_glob(g, name) : -1;
         if (gi >= 0) {
             a64_emit_addr(g, 0, 0, gi);
@@ -4860,12 +4927,13 @@ static void a64_unary(A64 *g) {
                     int inferred = a64_incomplete_array(t);
                     if (inferred) t = a64_initialized_array(g, t, 1);
                     if (g->err || (g->tmeta & A64_MFUNC0)) { g->err = 1; return; }
-                    int off = a64_add_loc_type(g, "", t);
-                    int used = 0;
-                    if (!g->err) a64_init_local(g, t, off, inferred ? &used : 0);
+                    int off = a64_add_loc_type(g, "", t), idx = g->nlocals - 1, used = 0;
+                    if (g->err) return;
+                    int object_align = g->locals[idx].align;
+                    a64_init_stack_object(g, t, idx, inferred ? &used : 0);
                     if (used && !g->err && used < a64_dim(t))
                         t = a64_array_wrap(g, a64_element(t), used);
-                    a64_lea_fp(g, off);
+                    a64_object_addr(g, 0, off, object_align);
                     a64_root(g, t | A64_LVALUE, -1);
                     if (a64_track_address(g)) g->vmeta = meta;
                     a64_postfix(g);
@@ -5392,7 +5460,7 @@ static int a64_rot_atom(A64 *g, const char **pp) {
         int i = a64_find_loc_idx(g, name);
         if (i < 0) return 0;
         A64Loc *l = &g->locals[i];
-        if ((l->type & ~A64_U) != 4 || (l->gmeta & A64_MVOL) || l->static_off || l->link) return 0;
+        if ((l->type & ~A64_U) != 4 || (l->gmeta & A64_MVOL) || l->static_off || l->link || l->align > 16) return 0;
         n = 33 + i;
     }
     p = cx_fe_literal_gap(p);
@@ -5704,15 +5772,23 @@ static int a64_wide_array_string(uint64_t t, const char *p) {
 static int a64_array_string(uint64_t t, const char *p) {
     return (*p == '"' && a64_char_array(t)) || a64_wide_array_string(t, p);
 }
+/* x0 = the byte an initializer writes for slot offset OFF of its object */
+static void a64_init_addr(A64 *g, int off) {
+    if (g->decl.init_align <= 16) { a64_lea_fp(g, off); return; }
+    a64_object_addr(g, 0, g->decl.init_off, g->decl.init_align);
+    if (off == g->decl.init_off) return;
+    a64_mov_imm(g, 16, off - g->decl.init_off);
+    ei(g, 0x8b100000u); /* add x0, x0, x16 */
+}
 static void a64_fp_dst(A64 *g, int off) {
     ei(g, 0xaa0003eau); /* mov x10, x0 */
-    a64_lea_fp(g, off);
+    a64_init_addr(g, off);
     ei(g, 0xaa0003e1u); /* mov x1, x0 */
     ei(g, 0xaa0a03e0u); /* mov x0, x10 */
 }
 static void a64_zero_local(A64 *g, int off, int size) {
     if (!size) return;
-    a64_lea_fp(g, off);
+    a64_init_addr(g, off);
     a64_mov_imm(g, 1, size);
     int head = g->len;
     ei(g, 0x3800141fu); /* strb wzr, [x0], #1 */
@@ -5946,7 +6022,7 @@ static void a64_init_local_string(A64 *g, uint64_t t, int off) {
     }
     if (size > length) a64_zero_local(g, off + length, size - length);
     if (!length) return;
-    a64_lea_fp(g, off);
+    a64_init_addr(g, off);
     ei(g, 0xaa0003e1u);
     a64_emit_sfix_addr(g, 0, source);
     a64_copy_object(g, length);
@@ -5996,7 +6072,7 @@ static void a64_init_local(A64 *g, uint64_t t, int off, int *used) {
         int delta;
         while (!g->err && (delta = a64_init_repeat(range, nranges, path)) != 0) {
             if (used && path[0] >= *used) *used = path[0] + 1;
-            a64_lea_fp(g, at);
+            a64_init_addr(g, at);
             if (a64_is_bitfield(elem)) {
                 a64_root(g, elem | A64_LVALUE, -1);
                 a64_rvalue(g);
@@ -6012,6 +6088,15 @@ static void a64_init_local(A64 *g, uint64_t t, int off, int *used) {
             break;
         }
     }
+}
+/* Initialize the local IDX; an initializer inside the initializer has an object of its own. */
+static void a64_init_stack_object(A64 *g, uint64_t t, int idx, int *used) {
+    int off = g->decl.init_off, align = g->decl.init_align;
+    g->decl.init_off = g->locals[idx].fp_off;
+    g->decl.init_align = g->locals[idx].align;
+    a64_init_local(g, t, g->decl.init_off, used);
+    g->decl.init_off = off;
+    g->decl.init_align = align;
 }
 static int a64_alloc_object(A64 *g, uint64_t t);
 static void a64_init_object(A64 *g, uint64_t t, int dst, int file_scope);
@@ -6266,7 +6351,7 @@ static void a64_local_decls(A64 *g, uint64_t base, int storage) {
             }
             if (init) a64_init_object(g, t, dst, 0);
         } else {
-            int off = a64_add_loc_type(g, name, t);
+            a64_add_loc_type(g, name, t);
             if (!g->err && (t & A64_CODEPTR)) {
                 if (g->decl.args) a64_global_variadic(g, &g->locals[g->nlocals - 1].call, g->decl.args);
                 else if (g->decl.fn_args) a64_parse_fnptr_fp(g, g->decl.fn_args, &g->locals[g->nlocals - 1].call.fp, &g->locals[g->nlocals - 1].call.singles, &g->locals[g->nlocals - 1].call.fixed, &g->locals[g->nlocals - 1].call.proto_arity, &g->locals[g->nlocals - 1].call.unsigned_params, &g->locals[g->nlocals - 1].call.bool_params);
@@ -6274,7 +6359,7 @@ static void a64_local_decls(A64 *g, uint64_t base, int storage) {
             }
             if (init && !g->err) {
                 int index = g->nlocals - 1, used = 0;
-                a64_init_local(g, t, off, inferred_array ? &used : 0);
+                a64_init_stack_object(g, t, index, inferred_array ? &used : 0);
                 if (used && !g->err && used < a64_dim(t))
                     g->locals[index].type = a64_array_wrap(g, a64_element(t), used);
             }
@@ -7439,7 +7524,7 @@ static void a64_func(A64 *g) {
         if (a64_aggregate(g->locals[i].type)) {
             int sz = a64_type_size(g, g->locals[i].type);
             if (reg != 9) ei(g, 0xaa0003e9u | ((uint32_t)reg << 16)); /* mov x9, xArg */
-            a64_param_addr(g, 10, off);
+            a64_object_addr(g, 10, off, g->locals[i].align);
             a64_mov_imm(g, 11, sz);
             int head = g->len;
             ei(g, 0x3840152cu); /* ldrb w12, [x9], #1 */
@@ -7521,7 +7606,9 @@ static void a64_func(A64 *g) {
         }
     }
 
+    g_a64_fn_enums_p1 = g->nenums + 1;
     a64_stmt(g);
+    g_a64_fn_enums_p1 = 0;
 
     ei(g, 0xd2800000u); /* mov x0, #0 */
     ei(g, 0x910003bfu); /* mov sp, x29 */
@@ -7860,6 +7947,7 @@ static int a64_compile(const char *src, unsigned char *out_code, size_t cap,
             g->p = saved_source;
         } else if (os_kind == 2) {
             a64_parse_functions(g, "enum { INT_MAX=2147483647, INT32_MAX=2147483647,"
+                "X_OK=1, W_OK=2, R_OK=4, F_OK=0,"
                 "ETIME=137, ENODATA=120, ENOTSUP=129 };");
             g->p = saved_source;
         }
@@ -8132,7 +8220,7 @@ static int a64_compile(const char *src, unsigned char *out_code, size_t cap,
     {
         int need_sp = 0, need_scat = 0, need_fc = 0, need_sc = 0, need_sn = 0, need_st = 0, need_se = 0;
         int need_puts = 0, need_putchar = 0, need_perror = 0;
-        int need_fmt_helper = 0, need_read_helper = 0, need_strerror = 0, need_net_str = 0, need_darwin_cwd = 0, need_darwin_args = 0;
+        int need_fmt_helper = 0, need_fmt_slots = 0, need_read_helper = 0, need_strerror = 0, need_net_str = 0, need_darwin_cwd = 0, need_darwin_args = 0;
         int need_execvp = 0, need_rmtree = 0;
         int need_abort = 0, need_atol = 0;
         int need_fmt = 0, need_print = 0, need_decimal = 0, need_atof = 0;
@@ -8148,7 +8236,11 @@ static int a64_compile(const char *src, unsigned char *out_code, size_t cap,
             else if (a64_eq(t, "puts")) { need_puts = 1; need_fc = 1; }
             else if (a64_eq(t, "putchar")) { need_putchar = 1; need_fc = 1; }
             else if (g->os_kind != 2 && a64_eq(t, "perror")) need_perror = 1;
-            else if (a64_eq(t, "cx_fmt")) { need_fmt_helper = 1; need_fmt = 1; }
+            else if (a64_eq(t, "__cx_fmt_slots")) { need_fmt_slots = 1; need_fmt = 1; }
+            else if (a64_eq(t, "cx_fmt") && a64_find_func(g, t) < 0) {
+                need_fmt_helper = 1; need_fmt = 1;
+                if (a64_find_func(g, "vsnprintf") < 0) need_vsn = 1;
+            }
             else if (a64_eq(t, "cx_read")) { need_read_helper = 1; need_fc = 1; }
             else if (a64_eq(t, "cx_write")) { need_read_helper = 1; need_fc = 1; }
             else if (a64_eq(t, "cx_path_join")) need_se = 1;
@@ -8259,8 +8351,8 @@ static int a64_compile(const char *src, unsigned char *out_code, size_t cap,
                 : "static const char *__cx_default_path(void) { return \"/bin:/usr/bin\"; }\n");
             a64_parse_functions(g, cx_libc_src_x64_execvp_prelude());
         }
-        if (need_fmt_helper && a64_find_func(g, "cx_fmt") < 0)
-            a64_parse_functions(g, builtin_fmt_source());
+        if (need_fmt_slots) a64_parse_functions(g, builtin_fmt_slots_source());
+        if (need_fmt_helper) a64_parse_functions(g, builtin_fmt_source());
         if (need_read_helper && a64_find_func(g, "cx_read") < 0)
             a64_parse_functions(g, cx_libc_src_x64_cx_read_prelude());
         if (need_env_edit && !g->err && g->os_kind == 2) {
@@ -8891,7 +8983,7 @@ static int a64_compile(const char *src, unsigned char *out_code, size_t cap,
             }
         }
         cx_pe64_set_imports(nk32, used_k32, ncrt, used_crt);
-        if ((uint32_t)g->bss_len > 0x2000000u) { fputs("cx: arm64 reject: pe .bss > 32M\n", stderr); return -1; }
+        if ((uint32_t)g->bss_len > 0x4000000u) { fputs("cx: arm64 reject: pe .bss > 64M\n", stderr); return -1; }
         cx_pe64_set_bss((uint32_t)g->bss_len);
         uint32_t *pe_pp = (uint32_t *)malloc((size_t)(g->nfuncs + n_win_thunks + 2) * 12u);
         if (pe_pp && g->len > 0) {

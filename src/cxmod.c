@@ -2925,6 +2925,10 @@ int cxm_dependency_count(int u) {
     while (v < cxm_n) { if (cxm_reach[u][v]) n = n + 1; v = v + 1; }
     return n;
 }
+int cxm_reaches(int u, int v) {
+    if (u < 0 || u >= cxm_n || v < 0 || v >= cxm_n) return 0;
+    return cxm_reach[u][v] != 0;
+}
 /* -cx-plan: index, path, forced includes (cx.h for a .cx unit, the -include list, the interfaces), one unit a line */
 int cxm_planprint(char **opt, int nopt) {
     int u; int k;
