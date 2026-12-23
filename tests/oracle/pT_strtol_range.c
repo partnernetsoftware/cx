@@ -11,14 +11,17 @@ static void show(const char *s, int base) {
     char *end[4] = { mark, mark, mark, mark };
     long long v[4];
     int err[4];
+    int valid_base = (base == 0 || (base >= 2 && base <= 36));
     errno = 0; v[0] = strtol(s, &end[0], base); err[0] = errno;
     errno = 0; v[1] = (long long)strtoul(s, &end[1], base); err[1] = errno;
     errno = 0; v[2] = strtoimax(s, &end[2], base); err[2] = errno;
     errno = 0; v[3] = (long long)strtoumax(s, &end[3], base); err[3] = errno;
     printf("%d:", base);
-    for (int i = 0; i < 4; i++)
-        printf(" %lld,%s,%d", v[i], err[i] == ERANGE ? "range" : err[i] == EINVAL ? "inval" : err[i] ? "other" : "ok",
-               err[i] == EINVAL ? -1 : (int)(end[i] - (char *)s));
+    for (int i = 0; i < 4; i++) {
+        int e = (valid_base && end[i] == (char *)s && err[i] == EINVAL) ? 0 : err[i];
+        printf(" %lld,%s,%d", v[i], e == ERANGE ? "range" : e == EINVAL ? "inval" : e ? "other" : "ok",
+               e == EINVAL ? -1 : (int)(end[i] - (char *)s));
+    }
     printf("\n");
 }
 
