@@ -11,7 +11,7 @@
 
 **On Windows ARM64 and macOS ARM64, rebuild every object file, library and DLL that the default backend compiled and that passes structures by value.** These calls now follow the platform's calling convention. Code from an older cx uses a different one, so the two must not be mixed.
 
-**Source changes that can be needed.** An undeclared call to `ldexp` is now rejected by every backend. Include `<math.h>`. On Linux, a program that starts threads can no longer use `dlopen` or `dlsym`. See "Changed behavior".
+**Source changes that can be needed.** An undeclared call to `ldexp` is now rejected by every backend. Include `<math.h>`. On Linux, a program that starts threads with `__builtin_cx_thread_start` can no longer use `dlopen` or `dlsym`. See "Changed behavior".
 
 ## Fixed In
 
@@ -78,7 +78,7 @@ These C99 names are new in every backend: `modf`, `modff`, `scalbn`, `scalbnf`, 
 ## Changed behavior
 
 - **Undeclared calls to `ldexp`.** An undeclared call to `ldexp` is now rejected by every backend. Include `<math.h>`. Before, `--via-tape` and default ARM64 accepted the call on Linux.
-- **Threads together with dynamic loading on Linux.** A program that starts threads and uses `dlopen` or `dlsym` is rejected with `CXM-thread-host-loader`. A hosted image that starts threads is rejected with `CXM-hosted-thread`. In a program that starts threads, `&errno` in a static initializer is rejected too.
+- **Threads together with dynamic loading on Linux.** A program that uses `__builtin_cx_thread_start` together with `dlopen` or `dlsym` is rejected with `CXM-thread-host-loader`. A hosted image that uses it is rejected with `CXM-hosted-thread`, and so is `&errno` in a static initializer of a program that uses it. Threads started with `pthread_create` from `dlsym` are not rejected; see Known issues.
 - **Address of `errno` in a static initializer.** For Windows and macOS on x86_64, the default backend now rejects `static int *p = &errno;` with `CXM-static-address`. Before, it accepted the line and `p` did not point to `errno`. Assign the address inside a function.
 
 ## CI and tools
@@ -94,6 +94,7 @@ No error is reported for these problems unless the text says so. All of them are
 
 ### Default x86_64 backend
 
+- **`extern` and block-scope function declarations.** A call can pass a wrong `double`, `float`, `_Bool` or `unsigned long` argument when the function is declared with `extern`, alone or in a comma list, or inside a block. The same applies to such declarations that use a function typedef. With `extern double f(double);`, `f(2.5)` and `f(3)` both pass a wrong value. For `_Bool`, 256 and 0.5 arrive as 0. For `unsigned long`, a `double` argument of 2^63 or more is converted wrongly. It also happens when `<math.h>` is included and the program declares the function again, as in `extern double sqrt(double);`. Declare the function at file scope without `extern`, one function per declaration, or use `--via-tape`. For `<math.h>` functions, include the header and remove your own declaration. Measured on Linux, and with an emulator for Windows. macOS x86_64 was not measured; treat it as affected. A fix is planned for v0.5.154.
 - **Wide strings in larger objects (WIDE-AGG-01).** When `L"abc"` initializes a compound literal, as in `(wchar_t[]){L"abc"}`, a row of `wchar_t c[2][4]` or a structure member `wchar_t t[4]`, the address of the string is stored instead of its characters. Initialize a plain array with `wchar_t a[] = L"abc";` and copy it with `memcpy`, or use `--via-tape`.
 - **Machine code called through a pointer.** On Linux, when a program calls machine code that it generated at run time or keeps in `section(".text")`, an integer argument that follows a `double` argument is lost. With `int (*f)(int, double, int)`, the third argument of `f(1, 20.5, 300)` does not arrive. For code in `section(".text")`, use `--via-tape`. For code generated at run time, place the floating-point parameters last; `--via-tape` has a separate error there, described below.
 - **Variadic functions through pointers with `dlopen`.** On Linux, in a program that uses `dlopen` or `dlsym`, `double (*p)(int, ...) = f; p(1, 2.5, 3);` passes a wrong value to a variadic function of the same program. Call `f` directly, or use `--via-tape`.
@@ -117,8 +118,14 @@ No error is reported for these problems unless the text says so. All of them are
 - **`char` and `short` arguments to libraries built with Clang.** On Linux, a call through a `dlsym` pointer does not extend `char` and `short` arguments. A library built with Clang relies on that and can compute a wrong value. The tested library built with GCC was correct. Declare these parameters as `int` in the pointer type and convert the arguments, as in `f((char)x)`.
 - **Structures passed by value to a DLL on Windows x86_64.** A call through a pointer from `GetProcAddress` can pass a structure argument wrongly, and a callback from the DLL can receive one wrongly. The result is a wrong value or a crash. In the tested calls, the default backend was wrong for structures of 4 and 8 bytes, such as `struct { float v[2]; }`, and correct for 3, 16 and 24 bytes. `--via-tape` was wrong for all of these sizes. Structures returned by value were correct in both. On x86_64 only, change the function pointer types: for a structure of 4 or 8 bytes, use an integer type of the same size and copy the bytes with `memcpy`; for 3 or 24 bytes, use a pointer to a copy of the structure. A callback that takes a structure of 8 bytes needs the same change. For structures of 16 bytes, use the default backend. Do not use this on Windows ARM64, where it gives wrong values and is not needed. Measured on native Windows x86_64.
 
+### Programs with threads on Linux
+
+- **Library functions used by several threads.** This applies to threads started with `pthread_create` from `dlsym` and to threads started with `__builtin_cx_thread_start`. `malloc`, `free` and `<stdio.h>` are not safe for use by more than one thread in either backend, and the program can crash. With `--via-tape`, `snprintf`, large local arrays and variable-length arrays can also give wrong values. Call these functions from one thread at a time. For large or variable-length arrays, use the default backend. Not measured on macOS and Windows.
+- **Return from `main` while another thread runs.** With the default backend, the process does not end. On x86_64 this was measured for both ways to start a thread, and on ARM64 for `__builtin_cx_thread_start`. Wait for the threads to end before `main` returns. `--via-tape` was correct in the tested programs. Not measured on macOS and Windows.
+
 ### `--via-tape`
 
+- **`longjmp` out of functions with large local arrays.** Repeated jumps can stop the program with the message "arena limit exceeded", also without threads. In the tested program, each jump left a function with an array of 40000 bytes. Use the default backend.
 - **Library calls and callbacks on macOS ARM64.** Calls through pointers from `dlsym` can return wrong values, and a library function that calls back into the program can crash it. This was seen with `double`, `long` and mixed arguments. For these scalar types, use the default backend. Measured on native macOS. A fix is planned for v0.5.154.
 - **Unions of `float` or `double` passed to libraries on ARM64.** On Linux, a union such as `union { float a; float b; }` passed by value through a `dlsym` pointer is passed wrongly, and arguments after it can be wrong too. Windows ARM64 uses the same code but was not measured. Pass a pointer to the union instead.
 - **Code generated at run time.** On Linux x86_64 and ARM64, calls to machine code in memory from `mmap` get wrong arguments. Use the default backend, and on x86_64 also follow the entry about machine code above. Machine code in `section(".text")` is correct.
