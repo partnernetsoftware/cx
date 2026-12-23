@@ -170,8 +170,10 @@ arguments by position in `rdi..r9` and on the stack with the slot count in `r10d
   warning and the `x64_ms_check` FP restriction are unchanged.
 - Record arguments follow the same rules as on Tape. A call with a record in a slot always takes the bridge,
   because the legacy body expects the record's address; the entry (`cx_pe64_ms_entry`, the parameter's bit set in
-  both masks) gives it the address of the home or stack slot. A 1, 2, 4 or 8 byte record among the anonymous
-  arguments of a variadic pointer call is refused (`CXM-win64-fnptr`). A cast to a pointer type accepts any
+  both masks) gives it the address of the home or stack slot. A 1, 2, 4 or 8 byte record among variable
+  arguments is the slot's value in every call, direct or through a pointer, and `va_arg` yields the slot's address;
+  other sizes are passed as the address of a copy. `tests/win64-record-va.c` checks calls between CX functions, to
+  a DLL and back, on the default backend; Tape still refuses such a pointer call (`CXM-win64-fnptr`). A cast to a pointer type accepts any
   prototype and a floating or record result; the call checks each argument. `tests/win64-record-abi.c` runs both
   backends and the MSVC reference against `win64rec.dll` (`tests/win64-record-abi-host.c`) in Windows Behavioural:
   ten sizes from 1 to 24 bytes as first, stack and callback argument, result and callback result.

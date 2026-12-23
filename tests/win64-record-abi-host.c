@@ -3,7 +3,10 @@
  *   first##N   the record in slot 0            stack##N   the record in slot 4 (on the stack), a double before it
  *   make##N    a record result, then a record argument behind the hidden pointer
  *   cb##N      calls a CX callback with the record in slots 0 and 5; cbret##N takes a record from one
- *   dirty##N   overwrites its parameter, which the caller must not see */
+ *   dirty##N   overwrites its parameter, which the caller must not see
+ *   va##N      reads K pairs of a record and a double (K < 0: an int) from its variable arguments
+ *   cbva##N    passes three such pairs to a variadic CX callback */
+#include <stdarg.h>
 #include "win64-record-abi.h"
 
 int _fltused = 1;
@@ -17,7 +20,15 @@ int __stdcall _DllMainCRTStartup(void *h, unsigned why, void *r) { (void)h; (voi
     X int cb##N(int (*f)(R##N, int, double, float, int, R##N), int k) { \
         R##N p, q; fill(p.b, N, k); fill(q.b, N, k + 7); return f(p, 1, 2.0, 3.0f, 4, q) + 1; } \
     X int cbret##N(R##N (*f)(int, R##N), int k) { R##N p; fill(p.b, N, k); p = f(k, p); return sum(p.b, N); } \
-    X int dirty##N(R##N r) { int s = sum(r.b, N); volatile unsigned char *p = r.b; for (int i = 0; i < N; i++) p[i] = 0xee; return s; }
+    X int dirty##N(R##N r) { int s = sum(r.b, N); volatile unsigned char *p = r.b; for (int i = 0; i < N; i++) p[i] = 0xee; return s; } \
+    X int va##N(int k, ...) { \
+        va_list ap; int n = k < 0 ? -k : k, s = n; va_start(ap, k); \
+        while (n--) { \
+            R##N p = va_arg(ap, R##N); s = s * 3 + sum(p.b, N); \
+            if (k < 0) s += va_arg(ap, int); else s += (int)va_arg(ap, double); } \
+        va_end(ap); return s; } \
+    X int cbva##N(int (*f)(int, ...), int k) { \
+        R##N p, q; fill(p.b, N, k); fill(q.b, N, k + 7); return f(3, p, 1.0, q, 2.0, p, 3.0) + 1; }
 SIZES(REC)
 
 X double f8(F8 x, float k) { return x.v[0] + 10 * x.v[1] + 100 * k; }
