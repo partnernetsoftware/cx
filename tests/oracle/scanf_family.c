@@ -1,5 +1,7 @@
 #include <stdarg.h>
 #include <stdio.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -71,9 +73,10 @@ int main(void) {
     int ufr = my_vsscanf("1.5!", "%F%n", &uf, &ufn);
     size_t zv2 = 0; int zvn = 0;
     int zvr = my_vsscanf("42!", "%zu%n", &zv2, &zvn);
-    long jv = 0, tv2 = 0;
+    intmax_t jv = 0;
+    ptrdiff_t tv2 = 0;
     int jtr = my_vsscanf("-99 1234", "%jd %td", &jv, &tv2);
-    printf("c99m=%d:%.1f,%d %d:%zu,%d %d:%ld,%ld\n", ufr, (double)uf, ufn, zvr, zv2, zvn, jtr, jv, tv2);
+    printf("c99m=%d:%.1f,%d %d:%zu,%d %d:%jd,%td\n", ufr, (double)uf, ufn, zvr, zv2, zvn, jtr, jv, tv2);
     printf("hex=%d:%.1f,%d inf=%d:%d,%d z=%d:%.1f,%d br=%d,%d\n",
            hr, (double)hf, hn, ir, infv > 1e300, nanv != nanv, zr, zv, zn, mr, me);
 
