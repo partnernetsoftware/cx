@@ -8,6 +8,11 @@ int cx_emit_pe64_iat(const char *out_path, unsigned short machine,
 void cx_pe64_set_imports(int nk32, const char **k32, int ncrt, const char **crt);
 int cx_emit_pe64_x86_64_std(const char *path, const unsigned char *code, size_t n);
 int cx_emit_pe64_arm64_std(const char *path, const unsigned char *code, size_t n);
+int cx_pe64_crt_slot(int index);
+uint32_t cx_pe64_layout(size_t text, size_t rdata, size_t data);
+uint32_t cx_pe64_data_rva(void);
+uint32_t cx_pe64_bss_rva(void);
+void cx_pe64_set_pdata(uint32_t *pairs, int count);
 
 static uint16_t rd16(const unsigned char *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
 static uint32_t rd32(const unsigned char *p) {
@@ -120,12 +125,147 @@ static int check_capacity(const char *path, uint16_t mach) {
     k32[63] = res8[7];
     k32[64] = "CloseHandle";
     if (emit_expect_refuse(path, mach, 65, k32, crt)) return 27;
-    /* 4096B idata byte limit overflow refused */
+    /* import data past one page is accepted, past 8192 bytes refused */
     char longname[200];
     memset(longname, 'A', sizeof longname - 1);
     longname[sizeof longname - 1] = 0;
-    for (int i = 0; i < 24; i++) k32[i] = longname;
-    if (emit_expect_refuse(path, mach, 24, k32, crt)) return 28;
+    for (int i = 0; i < 40; i++) k32[i] = longname;
+    cx_pe64_set_imports(24, k32, 1, crt);
+    rc = mach == 0x8664 ? cx_emit_pe64_x86_64_std(path, code, sizeof code)
+                        : cx_emit_pe64_arm64_std(path, code, sizeof code);
+    if (rc || remove(path)) return 29;
+    if (emit_expect_refuse(path, mach, 40, k32, crt)) return 28;
+    cx_pe64_set_imports(0, 0, 0, 0);
+    return 0;
+}
+
+/* UCRT names with the API set that owns them, in the order the checks import them */
+enum { CRT_GENERAL = 93, CRT_TOTAL = 96, CRT_OLD = 36 };
+static const char *const crt_sets[] = {
+    "stdio", "_open\0_close\0_read\0_write\0_setmode\0_set_fmode\0_lseeki64\0_commit\0_isatty\0_fileno\0"
+             "_get_osfhandle\0_open_osfhandle\0fopen\0fclose\0fread\0fwrite\0fseek\0ftell\0fflush\0putchar\0puts\0",
+    "heap", "malloc\0calloc\0realloc\0free\0",
+    "filesystem", "_stat64\0_fstat64\0_mkdir\0_rmdir\0_access\0_chmod\0_getcwd\0_chdir\0_fullpath\0_unlink\0rename\0",
+    "runtime", "exit\0_exit\0abort\0_errno\0signal\0raise\0_initterm\0__p___argc\0__p___argv\0_set_app_type\0_configure_narrow_argv\0",
+    "string", "strlen\0strcmp\0strncmp\0strcpy\0strncpy\0strcat\0strchr\0strrchr\0strstr\0memcpy\0memmove\0memset\0"
+              "memcmp\0memchr\0_strdup\0",
+    "convert", "strtol\0strtoul\0strtoll\0strtoull\0strtod\0atoi\0atol\0atoll\0",
+    "utility", "qsort\0bsearch\0rand\0srand\0abs\0labs\0llabs\0div\0ldiv\0lldiv\0",
+    "math", "sin\0cos\0tan\0asin\0acos\0atan\0atan2\0exp\0log\0log10\0pow\0sqrt\0ceil\0floor\0fabs\0fmod\0ldexp\0frexp\0"
+};
+static const char *g_crt[128], *g_crt_set[128];
+static int g_ncrt_names;
+
+static void crt_names(void) {
+    g_ncrt_names = 0;
+    for (size_t i = 0; i < sizeof crt_sets / sizeof crt_sets[0]; i += 2)
+        for (const char *p = crt_sets[i + 1]; *p && g_ncrt_names < 128; p += strlen(p) + 1) {
+            g_crt[g_ncrt_names] = p;
+            g_crt_set[g_ncrt_names++] = crt_sets[i];
+        }
+}
+
+static unsigned char g_img[32768];
+
+static const unsigned char *at_rva(size_t n, uint32_t rva) {
+    uint32_t pe = rd32(g_img + 60), nsec = rd16(g_img + pe + 6);
+    for (uint32_t i = 0; i < nsec; i++) {
+        const unsigned char *s = g_img + pe + 24 + 240 + i * 40;
+        uint32_t va = rd32(s + 12), raw = rd32(s + 16);
+        if (rva >= va && rva < va + raw && rd32(s + 20) + (rva - va) < n) return g_img + rd32(s + 20) + (rva - va);
+    }
+    return 0;
+}
+
+/* 0 when slot SLOT of the import address table loads NAME from the UCRT API set SET */
+static int resolves(size_t n, int slot, const char *name, const char *set) {
+    uint32_t opt = rd32(g_img + 60) + 24, idt = rd32(g_img + opt + 120), iat = rd32(g_img + opt + 208);
+    uint32_t want = iat + (uint32_t)slot * 8;
+    char dll[64];
+    snprintf(dll, sizeof dll, "api-ms-win-crt-%s-l1-1-0.dll", set);
+    const unsigned char *cell = slot < 0 ? 0 : at_rva(n, want);
+    if (!cell || !rd32(cell)) return 1;
+    const unsigned char *hint = at_rva(n, rd32(cell));
+    if (!hint || strcmp((const char *)hint + 2, name)) return 2;
+    for (uint32_t d = idt; ; d += 20) {
+        const unsigned char *e = at_rva(n, d);
+        if (!e || !rd32(e + 16)) return 3;
+        uint32_t first = rd32(e + 16), k = 0;
+        for (const unsigned char *c; (c = at_rva(n, first + k * 8)) && rd32(c); k++)
+            if (first + k * 8 == want) {
+                const unsigned char *lookup = at_rva(n, rd32(e) + k * 8), *lib = at_rva(n, rd32(e + 12));
+                return lookup && rd32(lookup) == rd32(cell) && lib && !strcmp((const char *)lib, dll) ? 0 : 4;
+            }
+    }
+}
+
+/* Lay out and emit one program with .data: the section addresses must be the ones the back end was told. */
+static int emit_checked(const char *path, uint16_t mach, int nk, const char **k32, int nc, const char **crt) {
+    static unsigned char code[1024] = {0x55, 0x48, 0x89, 0xe5};
+    uint32_t *pairs = malloc(8);
+    if (!pairs) return 1;
+    pairs[0] = 0;
+    pairs[1] = 16;
+    cx_pe64_set_imports(nk, k32, nc, crt);
+    cx_pe64_set_pdata(pairs, 1);
+    cx_pe64_layout(16, 0, 16);
+    int rc = mach == 0x8664 ? cx_emit_pe64_x86_64_std(path, code, 512 + 16)
+                            : cx_emit_pe64_arm64_std(path, code, 512 + 16);
+    cx_pe64_set_pdata(0, 0);
+    FILE *f = fopen(path, "rb");
+    if (rc) {
+        if (f) { fclose(f); remove(path); return 2; }
+        return -1;
+    }
+    if (!f) return 3;
+    size_t n = fread(g_img, 1, sizeof g_img, f);
+    fclose(f);
+    if (remove(path) || n < 2048 || n == sizeof g_img) return 4;
+    uint32_t pe = rd32(g_img + 60), nsec = rd16(g_img + pe + 6), next = 4096, seen = 0;
+    for (uint32_t i = 0; i < nsec; i++) {
+        const unsigned char *s = g_img + pe + 24 + 240 + i * 40;
+        if (rd32(s + 12) != next) return 5; /* Windows refuses a gap or an overlap */
+        next += (rd32(s + 8) + 4095) & ~4095u;
+        if (!memcmp(s, ".data", 6)) seen += rd32(s + 12) == cx_pe64_data_rva();
+        if (!memcmp(s, ".bss", 5)) seen += rd32(s + 12) == cx_pe64_bss_rva();
+    }
+    if (seen != 2) return 6;
+    for (int i = 0; i < nc; i++) {
+        int k = 0;
+        while (k < g_ncrt_names && strcmp(g_crt[k], crt[i])) k++;
+        const char *set = k < g_ncrt_names ? g_crt_set[k] : !strcmp(crt[i], "system") ? "runtime" : "time";
+        if (resolves(n, cx_pe64_crt_slot(i), crt[i], set)) return 7;
+    }
+    return 0;
+}
+
+static int check_crt_capacity(const char *path, uint16_t mach) {
+    static const char *const reserved[3] = {"_time64", "clock", "system"};
+    const char *k32[64], *crt[CRT_TOTAL + 1];
+    if (g_ncrt_names < CRT_TOTAL + 1) return 40;
+    for (int i = 0; i < 64; i++) k32[i] = "GetFileInformationByHandle";
+    for (int i = 0; i < CRT_TOTAL + 1; i++) crt[i] = g_crt[i];
+    /* the old limit, one above it and the new limit: every name in its own slot */
+    if (emit_checked(path, mach, 1, k32, CRT_OLD, crt)) return 41;
+    if (emit_checked(path, mach, 1, k32, CRT_OLD + 1, crt)) return 42;
+    if (emit_checked(path, mach, 1, k32, CRT_GENERAL, crt)) return 43;
+    if (emit_checked(path, mach, 1, k32, CRT_GENERAL + 1, crt) != -1) return 44;
+    /* the reserved time names come on top, all together with a full kernel32 table */
+    for (int i = 0; i < 3; i++) crt[CRT_GENERAL + i] = reserved[i];
+    if (emit_checked(path, mach, 1, k32, CRT_TOTAL, crt)) return 45;
+    if (emit_checked(path, mach, 56, k32, CRT_TOTAL, crt)) return 46;
+    if (emit_checked(path, mach, 1, k32, CRT_TOTAL + 1, crt) != -1) return 47;
+    crt[CRT_TOTAL - 1] = g_crt[CRT_GENERAL];
+    if (emit_checked(path, mach, 1, k32, CRT_TOTAL, crt) != -1) return 48;
+    /* import data that ends anywhere around the page boundary, up to and past the unwind records */
+    char name[4096];
+    memset(name, 'A', sizeof name);
+    k32[0] = name;
+    for (int len = 3600; len < 4090; len += 2) {
+        name[len] = 0;
+        if (emit_checked(path, mach, 1, k32, 4, crt)) return 49;
+        name[len] = 'A';
+    }
     cx_pe64_set_imports(0, 0, 0, 0);
     return 0;
 }
@@ -139,12 +279,15 @@ int main(int argc, char **argv) {
     int r2 = check_arch(a64, 0xaa64);
     if (!r1) r1 = check_capacity(x64, 0x8664);
     if (!r2) r2 = check_capacity(a64, 0xaa64);
+    crt_names();
+    if (!r1) r1 = check_crt_capacity(x64, 0x8664);
+    if (!r2) r2 = check_crt_capacity(a64, 0xaa64);
     remove(x64);
     remove(a64);
     if (r1 != 0 || r2 != 0) {
         fprintf(stderr, "check-pe64-iat FAIL r1=%d r2=%d\n", r1, r2);
         return 1;
     }
-    printf("CHECK_PE64_IAT_OK (0x8664 + 0xAA64; 56 slots kept, 57 refused)\n");
+    printf("CHECK_PE64_IAT_OK (0x8664 + 0xAA64; 56 slots kept, 57 refused; 93 UCRT slots kept, 94 refused)\n");
     return 0;
 }
