@@ -146,9 +146,9 @@ int cli_test(int argc, char **argv);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_fp_literal)
-/* CXIF v0 module cx_fp_literal src-sha256 4c668d5f3020fe35 -- generated, do not edit */
-#ifndef CXIF_cx_fp_literal_4c668d5f3020fe35
-#define CXIF_cx_fp_literal_4c668d5f3020fe35
+/* CXIF v0 module cx_fp_literal src-sha256 c956faf188d0b14f -- generated, do not edit */
+#ifndef CXIF_cx_fp_literal_c956faf188d0b14f
+#define CXIF_cx_fp_literal_c956faf188d0b14f
 int64_t fp_dec_strto(const char *s, const char **end, int64_t *a, int64_t *b, int format, int after, int *range, uint64_t *mant);
 void fp_m2_set_dispatch(void *fn);
 int64_t fp_decimal_literal_bits(const char *s, const char **end);
@@ -174,18 +174,18 @@ int sl_read(const char **pp, unsigned char *out, int cap, int width);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_tape_stdio_gen)
-/* CXIF v0 module cx_tape_stdio_gen src-sha256 dea6f1da94b36ce5 -- generated, do not edit */
-#ifndef CXIF_cx_tape_stdio_gen_dea6f1da94b36ce5
-#define CXIF_cx_tape_stdio_gen_dea6f1da94b36ce5
+/* CXIF v0 module cx_tape_stdio_gen src-sha256 19005613b7c6a4a9 -- generated, do not edit */
+#ifndef CXIF_cx_tape_stdio_gen_19005613b7c6a4a9
+#define CXIF_cx_tape_stdio_gen_19005613b7c6a4a9
 const char *tape_stdio_text(int part);
 const char *tape_alloc_arena_text(void);
 #endif
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_builtin_abi)
-/* CXIF v0 module cx_builtin_abi src-sha256 37e4d8024a2e59ec -- generated, do not edit */
-#ifndef CXIF_cx_builtin_abi_37e4d8024a2e59ec
-#define CXIF_cx_builtin_abi_37e4d8024a2e59ec
+/* CXIF v0 module cx_builtin_abi src-sha256 ff8191954e9daf16 -- generated, do not edit */
+#ifndef CXIF_cx_builtin_abi_ff8191954e9daf16
+#define CXIF_cx_builtin_abi_ff8191954e9daf16
 int builtin_unsigned_char(int os_kind, int arm64);
 const char *builtin_abi_time_decls(void);
 const char *builtin_abi_header_decls(int header);
@@ -205,6 +205,8 @@ const char *builtin_fmt_source(void);
 int builtin_abi_imported(const char *table, const char *name);
 int builtin_abi_implicit_decl(const char *name, int compatible);
 int builtin_abi_undeclared(const char *name);
+int builtin_abi_need_ctype_extra(const char *src);
+const char *builtin_abi_ctype_extra_src(void);
 #endif
 #endif
 
@@ -346,9 +348,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 167f3fe8d230fcc2 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_167f3fe8d230fcc2
-#define CXIF_cx_tape_front_167f3fe8d230fcc2
+/* CXIF v0 module cx_tape_front src-sha256 eedfc805a024163c -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_eedfc805a024163c
+#define CXIF_cx_tape_front_eedfc805a024163c
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi, weak; int text; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
@@ -395,7 +397,7 @@ enum { FE_FMT_FP_PREC = 1074 };
 struct FeRuntimeSpan { const char *from, *to; };
 enum { FE_WIDE_FMT_CAP = 18000 };
 struct FePlace { int type, sid, field, cb; };
-enum { FE_NUM_DEC = 1, FE_NUM_TRIG = 2, FE_NUM_MATH = 4, FE_NUM_EXTRA = 8, FE_NUM_HYP = 16, FE_NUM_HYP_MATH = 20 };
+enum { FE_NUM_DEC = 1, FE_NUM_TRIG = 2, FE_NUM_MATH = 4, FE_NUM_EXTRA = 8, FE_NUM_HYP = 16, FE_NUM_HYP_MATH = 20, FE_NUM_LDEC = 128 };
 enum { FPX_ALLOC = 1, FPX_ENV = 2, FPX_FILE = 4, FPX_POLL = 8, FPX_CWD = 16, FPX_DUP2 = 32, FPX_TTY = 64, FPX_TEMP = 128, FPX_QSORT = 256, FPX_TIME = 512, FPX_TIME_HELPERS = 1024, FPX_TIME_FORMAT = 2048, FPX_STRCPY = 4096, FPX_FGETS = 8192, FPX_STRING = 16384, FPX_DIR = 32768, FPX_HASH = 65536, FPX_RUNV = 131072, FPX_REALPATH = 262144, FPX_ATEXIT = 524288, FPX_EXECVP = 1048576, FPX_REMOVE = 2097152, FPX_PATH_JOIN = 4194304, FPX_LINUX_TIME = 8388608, FPX_LINUX_CLOCK = 16777216, FPX_LINUX_SYSTEM = 33554432 };
 struct FeLinuxCall { const char *name; short x64, arm; char min, max, leading_dir, tail_kind, raw; int result; };
 struct FePosixCall { const char *name; uint64_t runtime; int other_result; const char *needs; };
