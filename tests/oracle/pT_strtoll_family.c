@@ -29,7 +29,7 @@ int main(void) {
     printf("%g %g %g\n", (double)strtoull("18446744073709551615", 0, 10), (double)strtoll("-3", 0, 10), (double)atoll("4294967296"));
     printf("%llu %d\n", twice(strtoull("4611686018427387904", 0, 10)), (int)atoll("4294967298"));
     double d = strtoul("18446744073709551615", 0, 10);
-    printf("%g %d %lu %lu %lu\n", d, strtoul("9223372036854775808", 0, 10) > 5, strtoul("18446744073709551615", 0, 10) / 3,
-           strtoul("18446744073709551615", 0, 10) % 10, strtoul("18446744073709551615", 0, 10) >> 60);
+    printf("%g %d %lu %lu %llu\n", d, strtoul("9223372036854775808", 0, 10) > 5, strtoul("18446744073709551615", 0, 10) / 3,
+           strtoul("18446744073709551615", 0, 10) % 10, (unsigned long long)strtoul("18446744073709551615", 0, 10) >> 60);
     return 0;
 }
