@@ -44,9 +44,17 @@ V2 g5[2] = { { 1, 2, 3, 4 }, { 5, 6, 7, 8 } };
 
 static int off(const volatile void *p, int n) { return (int)((unsigned long long)p % (unsigned)n); }
 
+/* gcc for aarch64 leaves a parameter at the 16 bytes of the stack, so its answer for 32 depends on where the stack
+   starts (the size of the environment is enough); clang and cx align the parameter.  cx is held to 32. */
+#if defined __aarch64__ && !defined __cx__
+#define PARAM32 16
+#else
+#define PARAM32 32
+#endif
+
 static int params(int n, I2 a, char c, D5 d, R2 r, const I3 e) {
     a += c;
-    return n + a + (int)d + r.a + e + off(&a, 16) + off(&d, 32) + off(&r, 16) + off(&e, 16) + (int)__alignof__(a);
+    return n + a + (int)d + r.a + e + off(&a, 16) + off(&d, PARAM32) + off(&r, 16) + off(&e, 16) + (int)__alignof__(a);
 }
 
 static int list(int n, ...) {
