@@ -1,4 +1,10 @@
 #include <stdio.h>
+#ifdef _WIN32
+int main(void) {
+    printf("win_skip_posix_execl\n");
+    return 0;
+}
+#else
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -29,3 +35,4 @@ int main(void) {
     printf("execl_varargs_ok\n");
     return 0;
 }
+#endif
