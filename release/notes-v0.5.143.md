@@ -32,6 +32,7 @@ The release uses the same filenames as v0.5.142: `cx.com`, `SHA256SUMS.txt` and 
 
 - Run host library code on the main thread. S3 does not cover musl or Linux arm64.
 - Track L M2 remains partial. It ships on `lnx/x86_64` and `osx/x86_64`. The remaining three slices (`win/x86_64`, `lnx/arm64` and `osx/arm64`) are scheduled for v0.5.144.
+- **`long double` constants are refused on ARM64.** With `--via-tape` for Linux and Windows ARM64, a constant such as `1.5L` stops the compiler with `CXM-m2-fp-uninitialized`; so does the comparison `1.5L < 2.5L` with the default backend for Linux ARM64. No program with a wrong value is made. Introduced in v0.5.142. See KI-154-LD1 in [known-issues-v0.5.154.md](known-issues-v0.5.154.md) for workarounds.
 
 ## Verification changes
 

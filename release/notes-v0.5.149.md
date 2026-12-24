@@ -51,6 +51,7 @@ Release files: `cx.com`, `SHA256SUMS.txt` and `cx.com.prov.tsv`.
   - Default ARM64 compile-time refusals: `double (N)[3]` (name >= 64 chars), `double ((int))` / `double ((void))` / `double ((T))` / `double (((T)))`, and `register` parameters before `...` in function-parameter callbacks (workaround: remove `register`, remove redundant parentheses, or shorten the name).
   - Default x86_64 compile-time refusals: `double ((v)[3])` (workaround: remove redundant parentheses) and `__signed__ char v` (workaround: use `signed`).
 - **Input read ahead is lost for the next program.** When a program has read part of a file from standard input and ends by `return` from `main` or by `exit`, the next program that reads the same input, as in `(./first_line; cat) < file`, misses up to 8192 bytes. No error is reported. Call `fclose(stdin)` before the program ends. Introduced in v0.5.148. See KI-154-ST1 in [known-issues-v0.5.154.md](known-issues-v0.5.154.md).
+- **`long double` constants are refused on ARM64.** With `--via-tape` for Linux and Windows ARM64, a constant such as `1.5L` stops the compiler with `CXM-m2-fp-uninitialized`; so does the comparison `1.5L < 2.5L` with the default backend for Linux ARM64. No program with a wrong value is made. Introduced in v0.5.142. See KI-154-LD1 in [known-issues-v0.5.154.md](known-issues-v0.5.154.md) for workarounds.
 
 ## Size report
 

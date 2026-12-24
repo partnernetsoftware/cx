@@ -250,6 +250,13 @@ macOS and Windows were not measured.
 - **What happens:** If no file defines `v`, the compiler can allocate storage for it instead of giving it a null address. The test `&v != 0` then takes the wrong branch for an absent object. When another file defined `v`, the tests read it correctly.
 - **Workaround:** Define the structure type separately before declaring the object, or move the array's `weak` attribute before `int`. These changes make the compiler reject the undefined object rather than silently take the wrong branch.
 
+### `long double` constants are refused on ARM64
+
+- **Affected:** `--via-tape` for Linux ARM64 and Windows ARM64, and the comparison of two such constants with the default backend for Linux ARM64, in v0.5.142-v0.5.154; see KI-154-LD1 in [known-issues-v0.5.154.md](known-issues-v0.5.154.md) for what was measured.
+- **Status:** Not fixed in v0.5.154.
+- **What happens:** A constant such as `1.5L` stops the compiler with `CXM-m2-fp-uninitialized` and exit status 2. No program with a wrong value is made.
+- **Workaround:** With `--via-tape`, leave the `L` out if `double` holds the value exactly, as in `long double v = 1.5;`. Otherwise divide whole numbers: `long double v = 1, t = 10; v = v / t;` is `0.1L`.
+
 ### Input that a program has read ahead is lost for the next program
 
 - **Affected:** Default backend and `--via-tape` in v0.5.148-v0.5.154 on Linux, macOS and Windows; see KI-154-ST1 in [known-issues-v0.5.154.md](known-issues-v0.5.154.md) for what was measured.

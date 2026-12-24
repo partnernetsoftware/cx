@@ -28,6 +28,8 @@ Release files: `cx.com`, `SHA256SUMS.txt` and `cx.com.prov.tsv`.
 
 Windows Tape `rmdir` still reports ENOSYS. The default x86_64 backend rejects stores such as `(&a[0])[2] = 7` with `CXM-group-subscript-store`; use `--via-tape`. The base library seal is deferred to v0.5.149.
 
+- **`long double` constants are refused on ARM64.** With `--via-tape` for Linux and Windows ARM64, a constant such as `1.5L` stops the compiler with `CXM-m2-fp-uninitialized`; so does the comparison `1.5L < 2.5L` with the default backend for Linux ARM64. No program with a wrong value is made. Introduced in v0.5.142. See KI-154-LD1 in [known-issues-v0.5.154.md](known-issues-v0.5.154.md) for workarounds.
+
 ## Size report
 
 On native Linux ARM64, sharing the alternate-stack check reduced the Tape-to-default compiler image ratio from 1.717 to 1.698 (5,738,672 / 3,379,680 bytes) in Batch 2. The final batch measured 1.69733 against a limit of 1.700.
