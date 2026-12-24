@@ -2,10 +2,10 @@
 
 - **Version**: `v0.5.154`
 - **Pinned `cx-pkgs` commit**: `c39daf6b8ff7298e0282e5e1d79303b39115146d`
-- Release tag: Pending
-- Release assets (six targets): Pending
-- Windows Authenticode signing: Pending
-- Final SHA-256 checksums: Pending
+- Release tag: `v0.5.154` -> `5d08b314d32f44e5bb0904904ddfc63907cd6695`
+- Release assets (six targets): `cx.com` (6155648 bytes), `SHA256SUMS.txt`, `cx.com.prov.tsv`
+- Windows Authenticode signing: Valid, O=PARTNERNET SOFTWARE PTY LTD; Microsoft RFC3161 2026-12-24T12:52:07.4950000Z; run 51588052372, attempt 1
+- Final SHA-256 checksums: `cx.com` `7cd9addd2c699d802a9e9ae3223ebeb5abb70fdf28d7b6ec61336f1a8226ccf5`; `SHA256SUMS.txt` `b189d15f3b44959681e7d15551a5079e5c30d125b4c8b084479e2e4bd5db3df4`; `cx.com.prov.tsv` `b4d78ae6b00b7ec6240fb67dfab010e57236e42febf5c59b923e09673d70adde`
 
 **Rebuild affected programs and libraries.** Some of these errors silently changed values. Replacing the compiler does not repair existing binaries or data they wrote. On Windows x86_64, rebuild both sides of a call that passes structures by value through a function pointer. Check the layout before reading saved records that contain bit-fields.
 
@@ -265,6 +265,8 @@ macOS and Windows were not measured.
 - **Workaround:** Rename the program's functions. C reserves these names at file scope.
 
 ## Release evidence
+
+On the freeze commit, 75 of 76 executed jobs passed on the first attempt. The Nightly job `mutation-3` failed because a control run was killed (exit status 137); it passed when re-run once on the same commit. A time limit is suspected but not confirmed.
 
 All six workflows passed on the first attempt on version branch commit `dbc100153e89112afdbf0d67d7fd4bc27cc3cc60`. Of 81 jobs, 76 ran and passed and five were skipped. These results precede the freeze commit and do not cover signing or verification of the published assets.
 
