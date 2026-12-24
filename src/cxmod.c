@@ -2421,6 +2421,39 @@ int cxm_put(char *path) {
     cxm_start(0 - 1, 0); cxm_m("cannot write the interface "); cxm_m(path);
     return cxm_fail();
 }
+/* atomically write cxm_out to path: skip if path already has the same bytes, else
+   exclusively create a per-process temp file (O_CREAT|O_EXCL) in the same directory
+   and rename into place without ever unlinking an existing path first */
+static int cxm_put_atomic(char *path) {
+    char tmp[CXM_PATHW]; int k; int fd = -1; int tries = 0; int off = 0;
+    if (cxm_memory_plan) return cxm_wr(path, cxm_out, cxm_nout) ? 1 : 0;
+    if (cxm_same(path)) return 0;
+    while (tries < 32) {
+        k = cxm_cpy(tmp, path, CXM_PATHW - 40);
+        tmp[k] = '.'; k = k + 1;
+        k = k + cxm_ud(tmp + k, (unsigned long)getpid());
+        tmp[k] = '.'; k = k + 1;
+        cxm_cache_seq = cxm_cache_seq + 1;
+        k = k + cxm_ud(tmp + k, (unsigned long)cxm_cache_seq);
+        k = k + cxm_cpy(tmp + k, ".tmp", 5);
+        tmp[k] = 0;
+        fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (fd >= 0) break;
+        if (errno != EEXIST) return 1;
+        tries = tries + 1;
+    }
+    if (fd < 0) return 1;
+    while (off < cxm_nout) {
+        long w = (long)write(fd, cxm_out + off, (size_t)(cxm_nout - off));
+        if (w <= 0) { close(fd); unlink(tmp); return 1; }
+        off = off + (int)w;
+    }
+    if (close(fd) != 0) { unlink(tmp); return 1; }
+    if (rename(tmp, path) == 0) return 0;
+    if (cxm_same(path)) { unlink(tmp); return 0; }
+    unlink(tmp);
+    return 1;
+}
 /* write a body-symbol-renamed copy of module v: "#define SYM ALIAS" then the original
    source, to a fresh temp file; returns the path in OUT (0 on failure).  The rename is a
    macro, so the function definition, its recursive calls and any static use of SYM all
@@ -2447,8 +2480,7 @@ int cxm_rewrite(int v, char *sym, char *alias, char *out) {
     }
     cxm_on2(cxm_cmp, n);
     cxm_bodyname(out, p);
-    if (cxm_wr(out, cxm_out, cxm_nout)) return 1;
-    return 0;
+    return cxm_put_atomic(out);
 }
 int cxm_rewrite_multi(int u, int v, char *out) {
     char *td; int n; int k; int p;
@@ -2481,8 +2513,7 @@ int cxm_rewrite_multi(int u, int v, char *out) {
     }
     cxm_on2(cxm_cmp, n);
     cxm_bodyname(out, p);
-    if (cxm_wr(out, cxm_out, cxm_nout)) return 1;
-    return 0;
+    return cxm_put_atomic(out);
 }
 int cxm_srcsha(int u) {
     char hex[65];
