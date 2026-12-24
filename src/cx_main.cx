@@ -704,8 +704,47 @@ static int find_active_macro(CxFnMacro *ms_stale, int nm, const char *name) {
     return -1;
 }
 
+/* A byte above 127 belongs to an identifier under Tape only: the default back ends read bytes. */
 static int pp_idch(char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$';
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' ||
+           ((c & 128) && g_via_tape_active);
+}
+
+static int pp_idstart(char c) { return pp_idch(c) && !(c >= '0' && c <= '9'); }
+
+/* C11 annex D: the characters above 127 that an identifier may contain, and those that may not begin one. */
+static int pp_ident_char(uint32_t c, int first) {
+    static const uint32_t allowed[] = {
+        0xa8, 0xa8, 0xaa, 0xaa, 0xad, 0xad, 0xaf, 0xaf, 0xb2, 0xb5, 0xb7, 0xba, 0xbc, 0xbe, 0xc0, 0xd6,
+        0xd8, 0xf6, 0xf8, 0x167f, 0x1681, 0x180d, 0x180f, 0x1fff, 0x200b, 0x200d, 0x202a, 0x202e,
+        0x203f, 0x2040, 0x2054, 0x2054, 0x2060, 0x218f, 0x2460, 0x24ff, 0x2776, 0x2793, 0x2c00, 0x2dff,
+        0x2e80, 0x2fff, 0x3004, 0x3007, 0x3021, 0x302f, 0x3031, 0xd7ff, 0xf900, 0xfd3d, 0xfd40, 0xfdcf,
+        0xfdf0, 0xfe44, 0xfe47, 0xfffd
+    };
+    if (first && ((c >= 0x300 && c <= 0x36f) || (c >= 0x1dc0 && c <= 0x1dff) || (c >= 0x20d0 && c <= 0x20ff) ||
+                  (c >= 0xfe20 && c <= 0xfe2f))) return 0;
+    if (c >= 0x10000) return c <= 0xefffd && (c & 0xffff) <= 0xfffd;
+    for (size_t i = 0; i < sizeof allowed / sizeof *allowed; i += 2)
+        if (c >= allowed[i] && c <= allowed[i + 1]) return 1;
+    return 0;
+}
+
+/* Every character above 127 of the identifier [S,END) is well-formed UTF-8 and allowed there. */
+static int pp_ident_valid(const char *s, const char *end) {
+    for (const char *p = s; p < end;) {
+        uint32_t c = (unsigned char)*p;
+        if (c < 128) { p++; continue; }
+        int more = c >= 0xc2 && c < 0xe0 ? 1 : c >= 0xe0 && c < 0xf0 ? 2 : c >= 0xf0 && c < 0xf5 ? 3 : 0;
+        if (!more || end - p <= more) return 0;
+        c &= 0x3f >> more;
+        for (int i = 1; i <= more; i++) {
+            if ((p[i] & 0xc0) != 0x80) return 0;
+            c = c << 6 | (uint32_t)(p[i] & 0x3f);
+        }
+        if (c < (more == 1 ? 0x80u : more == 2 ? 0x800u : 0x10000u) || !pp_ident_char(c, p == s)) return 0;
+        p += more + 1;
+    }
+    return 1;
 }
 
 static int pp_kw(const char *p, const char *kw) {
@@ -812,6 +851,161 @@ static void pp_emit_pack(char **out, size_t *len, size_t *cap, int value) {
     int n = snprintf(line, sizeof line, "#pragma cx_pack_state %d", value);
     sb_append(out, len, cap, line, (size_t)n);
 }
+
+static const char *pp_line_comment_end(const char *p);
+
+static const char *pp_unsplice(const char *p) {
+    for (const char *next; (next = pp_splice(p)) != p;) p = next;
+    return p;
+}
+
+/* HELD spliced line ends wait to be copied; the last TAIL of them stood behind the last character. */
+typedef struct { char *text; size_t len, cap; int held, tail; } PpPhase2;
+
+static const char *pp_take(PpPhase2 *o, const char *p) {
+    sb_append(&o->text, &o->len, &o->cap, p++, 1);
+    o->tail = 0;
+    for (const char *next; (next = pp_splice(p)) != p; p = next) { o->held++; o->tail++; }
+    return p;
+}
+
+/* The universal character name at P that names an identifier character, copied as UTF-8; else P. */
+static const char *pp_take_ucn(PpPhase2 *o, const char *p) {
+    if (*p != '\\') return p;
+    int held = 0, digits = 0;
+    uint32_t c = 0;
+    const char *q = p + 1;
+    for (int i = 0; i <= digits; i++) {
+        for (const char *next; (next = pp_splice(q)) != q; q = next) held++;
+        int d = *q++;
+        if (!i) {
+            digits = d == 'u' ? 4 : d == 'U' ? 8 : 0;
+            if (!digits) return p;
+        } else {
+            d = d >= '0' && d <= '9' ? d - '0' : (d | 32) >= 'a' && (d | 32) <= 'f' ? (d | 32) - 'a' + 10 : -1;
+            if (d < 0 || c >> 28) return p;
+            c = c << 4 | (uint32_t)d;
+        }
+    }
+    if (!pp_ident_char(c, 0)) return p;
+    char utf8[4];
+    int n = c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+    for (int i = n - 1; i; i--) { utf8[i] = (char)(0x80 | (c & 0x3f)); c >>= 6; }
+    utf8[0] = (char)((0xf00 >> n & 0xff) | c);
+    sb_append(&o->text, &o->len, &o->cap, utf8, (size_t)n);
+    o->held += held;
+    o->tail = 0;
+    for (const char *next; (next = pp_splice(q)) != q; q = next) o->held++;
+    return q;
+}
+
+static int pp_punct_prefix(const char *s, size_t n) {
+    static const char *const list[] = { "<<=", ">>=", "...", "->", "++", "--", "<=", ">=", "==", "!=", "&&", "||",
+                                        "*=", "/=", "%=", "+=", "-=", "&=", "^=", "|=", "##", "<:", ":>", "<%",
+                                        "%>", "%:%:" };
+    for (size_t i = 0; i < sizeof list / sizeof *list; i++) if (!strncmp(list[i], s, n)) return 1;
+    return 0;
+}
+
+/* C99 5.1.1.2 phase 2 and the universal character names of identifiers, for Tape: a backslash-newline
+ * inside a token moves behind the token, where every later step skips it and still counts its line;
+ * in a directive it moves to the end of the logical line, also from between the tokens before a macro body.
+ * Returns 0 when SRC needs no change. */
+static char *pp_phase2(const char *src) {
+    const char *p = src;
+    while ((p = strchr(p, '\\')) && pp_splice(p) == p && p[1] != 'u' && p[1] != 'U') p++;
+    if (!p) return 0;
+    PpPhase2 o = { 0, 0, 0, 0, 0 };
+    enum { LINE_START, AFTER_HASH, AFTER_INCLUDE, MID_LINE };
+    int where = LINE_START, directive = 0, params = 0; /* DIRECTIVE counts the tokens of the line from its # */
+    p = src;
+    for (;;) {
+        int stay = !directive || !*p || *p == '\n' ? 0 : directive < 4 || params ? o.held : o.held - o.tail;
+        o.tail = 0;
+        for (; o.held > stay; o.held--) sb_append(&o.text, &o.len, &o.cap, "\\\n", 2);
+        const char *next = pp_splice(p);
+        if (next != p) {
+            if (directive && (directive < 3 || params)) o.held++;
+            else sb_append(&o.text, &o.len, &o.cap, p, (size_t)(next - p));
+            p = next;
+            continue;
+        }
+        if (!*p) break;
+        const char *q = pp_unsplice(p + 1);
+        if (directive && !strchr(" \t\r\f\v", *p)) directive++;
+        if (*p == '\n' || *p == ' ' || *p == '\t' || *p == '\r' || *p == '\f' || *p == '\v') {
+            if (*p == '\n') where = LINE_START, directive = params = 0;
+            sb_append(&o.text, &o.len, &o.cap, p++, 1);
+            continue;
+        }
+        if (*p == '/' && *q == '/') {
+            const char *end = pp_line_comment_end(p);
+            for (q = p; q < end; q = next > q ? next : q + 1) {
+                next = pp_splice(q);
+                if (next > q) o.held++;
+            }
+            if (o.held) sb_append(&o.text, &o.len, &o.cap, " ", 1);
+            else sb_append(&o.text, &o.len, &o.cap, p, (size_t)(end - p));
+            p = end;
+            continue;
+        }
+        if (*p == '/' && *q == '*') {
+            sb_append(&o.text, &o.len, &o.cap, "/*", 2);
+            for (p++; (next = pp_splice(p)) != p; p = next) o.held++;
+            for (q = ++p; *q && !(*q == '*' && *pp_unsplice(q + 1) == '/'); q++) {}
+            sb_append(&o.text, &o.len, &o.cap, p, (size_t)(q - p));
+            p = q;
+            if (*p) { p = pp_take(&o, p); p = pp_take(&o, p); }
+            continue;
+        }
+        char open = *p, close = where == AFTER_INCLUDE && open == '<' ? '>' : open == '"' || open == '\'' ? open : 0;
+        if (close) {
+            for (q = pp_unsplice(p + 1); *q && *q != '\n' && *q != close; q = pp_unsplice(q + 1))
+                if (*q == '\\' && close != '>' && !*(q = pp_unsplice(q + 1))) break;
+            where = MID_LINE;
+            if (*q == close) {
+                const char *end = q;
+                p = pp_take(&o, p);
+                while (p < end) p = pp_take(&o, p);
+            }
+            p = pp_take(&o, p);
+            continue;
+        }
+        size_t begin = o.len;
+        const char *after = pp_take_ucn(&o, p);
+        if (after != p || pp_idch(*p) || (*p == '.' && isdigit((unsigned char)*q))) {
+            int number = after == p && !pp_idstart(*p);
+            for (; after != p || pp_idch(*p) || (number && (*p == '.' || ((*p == '+' || *p == '-') &&
+                       strchr("eEpP", o.text[o.len - 1])))); after = pp_take_ucn(&o, p))
+                p = after != p ? after : pp_take(&o, p);
+            where = where == AFTER_HASH && o.len - begin == 7 && !memcmp(o.text + begin, "include", 7)
+                        ? AFTER_INCLUDE : MID_LINE;
+            /* L and its literal are one token. */
+            if (o.len - begin == 1 && o.text[begin] == 'L' && (*p == '"' || *p == '\'')) {
+                const char quote = *p;
+                for (q = pp_unsplice(p + 1); *q && *q != '\n' && *q != quote; q = pp_unsplice(q + 1))
+                    if (*q == '\\' && !*(q = pp_unsplice(q + 1))) break;
+                if (*q == quote) while (p <= q) p = pp_take(&o, p);
+            }
+            continue;
+        }
+        if (where == LINE_START && *p == '#') { directive = 1; where = AFTER_HASH; }
+        else where = MID_LINE;
+        if (directive == 4 && *p == '(' && pp_idch(o.text[o.len - 1])) params = 1;
+        else if (*p == ')') params = 0;
+        p = pp_take(&o, p);
+        while (*p && o.len - begin < 4) {
+            char joined[4];
+            size_t n = o.len - begin;
+            memcpy(joined, o.text + begin, n);
+            joined[n] = *p;
+            if (!pp_punct_prefix(joined, n + 1)) break;
+            p = pp_take(&o, p);
+        }
+    }
+    return o.text;
+}
+
 static int pp_find_macro(CxFnMacro *ms_stale, int nm, const char *id, int n) {
     if (!pp_macro_known(id, n)) return -1;
     for (int i = nm - 1; i >= 0; i--) {
@@ -1734,8 +1928,9 @@ static void pp_stringify(CxPpArg *args, int first, int last, char **out, size_t 
         while (p < end) {
             if (*p == PP_GAP) { p++; continue; }
             const char *next = pp_skip_space(p);
+            if (g_via_tape_active) for (const char *q; (q = pp_splice(next)) != next;) next = pp_skip_space(q);
             if (next != p) {
-                if (next < end) sb_append(out, len, cap, " ", 1);
+                if (next < end && next != pp_unsplice(p)) sb_append(out, len, cap, " ", 1);
                 p = next;
                 continue;
             }
@@ -2729,7 +2924,10 @@ static char *pp_read_include(const char *path) {
         fprintf(stderr, "cx: CXM-pp-include cannot read %s\n", path);
         pp_error = 1;
     }
-    return header;
+    char *joined = header && g_via_tape_active ? pp_phase2(header) : 0;
+    if (!joined) return header;
+    free(header);
+    return joined;
 }
 
 static int pp_valid_import_sym(const char *s, size_t n) {
@@ -2943,6 +3141,9 @@ static void pp_include(const char *arg, const char *end, CxFnMacro *ms_stale, in
                     abuf[0] = 0;
                     expand_text_rec("#undef assert\n#ifdef NDEBUG\n#define assert(e) ((void)0)\n"
                                     "#else\n#define assert(e) ((void)((e) ? 0 : (abort(), 0)))\n#endif\n",
+                                    pp_macros, nm, 0, target_os, &abuf, &alen, &acap, 0, 1);
+                    if (g_via_tape_active)
+                        expand_text_rec("#ifndef static_assert\n#define static_assert _Static_assert\n#endif\n",
                                     pp_macros, nm, 0, target_os, &abuf, &alen, &acap, 0, 1);
                     free(abuf);
                 }
@@ -3379,12 +3580,18 @@ static void expand_text_rec(const char *src, CxFnMacro *ms_stale, int *nm, int d
             p = num_end;
             continue;
         }
-        if (isalpha((unsigned char)*p) || *p == '_' || *p == '$') {
+        if (pp_idstart(*p)) {
             const char *s = p;
             char id[64]; int ii = 0;
-            while ((isalnum((unsigned char)*p) || *p == '_' || *p == '$') && ii < 63) id[ii++] = *p++;
+            while (pp_idch(*p) && ii < 63) id[ii++] = *p++;
             id[ii] = 0;
             while (pp_idch(*p)) p++;
+            if (g_via_tape_active && !pp_ident_valid(s, p)) {
+                fprintf(stderr, "cx: CXM-identifier-character: %s:%d: a character of '%.*s' is not allowed in an identifier\n",
+                        pp_path, line, (int)(p - s), s);
+                pp_error = 1;
+                return;
+            }
             if (user && *s == '_' && pp_reserved(s, line, 0)) return;
             if (pf_own && active && p[-1] == 'f' && p - s >= 6) pf_call(pp_path, s, p, line);
             if (strcmp(id, "__cx__") == 0) {
@@ -3513,7 +3720,7 @@ static void expand_text_rec(const char *src, CxFnMacro *ms_stale, int *nm, int d
                             end = pp_quote_end(bp);
                         } else if ((end = pp_number_end(bp)) != bp) {
                             /* A parameter name cannot start inside a pp-number. */
-                        } else if (isalpha((unsigned char)*bp) || *bp == '_' || *bp == '$') {
+                        } else if (pp_idstart(*bp)) {
                             end = bp + 1;
                             while (pp_idch(*end)) end++;
                             int k = pp_param(&pp_macros[midx], bp, end);
@@ -5425,7 +5632,7 @@ static int s3_tokenize(S3 *s, const char *text, size_t begin) {
             s->t = more;
         }
         const char *start = p;
-        int id = isalpha((unsigned char)*p) || *p == '_' || *p == '$';
+        int id = pp_idstart(*p);
         if (id) { do { p++; } while (pp_idch(*p)); }
         else if (pp_is_quote(*p)) p = pp_quote_end(p);
         else {
@@ -5731,11 +5938,14 @@ static void pp_unit(const char *src, const char *path, char **out, size_t *len, 
             pp_tape_hdrs_live = 1;
         }
     }
+    char *joined = g_via_tape_active ? pp_phase2(src) : 0;
+    if (joined) src = joined;
     cx_seg_mark(begin, 0, 0);
     cx_seg_mark(*len, path, 1);
     pf_unit_src = src;
     expand_text_rec(src, pp_macros, &pp_nmacros, 0, pp_target_os, out, len, cap, 0, 1);
     pf_unit_src = 0;
+    free(joined);
     cx_seg_mark(*len, 0, 0);
     char *text = *out;
     for (size_t i = begin; i < *len; i++) if (text[i] == PP_GAP) text[i] = ' ';
