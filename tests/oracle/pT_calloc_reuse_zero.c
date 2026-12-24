@@ -53,9 +53,10 @@ int main(void) {
     free(z2);
     printf("zero:ok\n");
 
-    /* 4. Multiplication overflow must return NULL */
+    /* 4. Multiplication overflow must return NULL (including wrap to 0 and small non-zero low 64 bits) */
     void *ov1 = calloc((size_t)-1, 2);
     void *ov2 = calloc((size_t)1 << 33, (size_t)1 << 33);
-    printf("ovf:%d:%d\n", ov1 == 0, ov2 == 0);
+    void *ov3 = calloc(((size_t)1 << 62) + 1, 4);
+    printf("ovf:%d:%d:%d\n", ov1 == 0, ov2 == 0, ov3 == 0);
     return 0;
 }
