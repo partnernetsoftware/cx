@@ -1,6 +1,7 @@
 /* Run from a cx source root: cx tools/verify-public-release.cx --
  *   --bin PATH [--tag vX.Y.Z] [--sha256 HEX] [--bbt-cmd-dir DIR/cmd] [--notes-file FILE] [--body-file FILE]
  *   --download --tag vX.Y.Z [--sha256 HEX] [--bbt-cmd-dir DIR/cmd] [--notes-file FILE] [--body-file FILE]
+ *   --self-test
  * Offline mode uses the current tree and VERSION. Download mode uses the
  * public asset and tagged source archive, and verifies the GitHub Release body
  * byte-for-byte against release/notes-<tag>.md.
@@ -51,13 +52,41 @@ static int capture(char **argv, int seconds, char **out, size_t *n) {
     return rc;
 }
 
+static long long mono_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return -1;
+    return (long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000L);
+}
+
+static int rem_budget_sec(long long t0, long long now, long long budget_ms, int cap_s) {
+    if (t0 < 0 || now < t0) return -1;
+    long long rem = budget_ms - (now - t0);
+    if (rem < 1000) return 0;
+    long long s = rem / 1000;
+    return s < cap_s ? (int)s : cap_s;
+}
+
+static int is_timeout(int rc, long long elapsed_ms, int limit_s) {
+    return rc == 124 || (rc == 137 && elapsed_ms >= (long long)limit_s * 1000LL);
+}
+
+static int refuse_timeout(const char *stage, long long elapsed_ms, int limit_s, int rc) {
+    fprintf(stderr, "PUBLIC_RELEASE REFUSE stage=%s detail=timeout elapsed_ms=%lld limit_s=%d rc=%d\n",
+            stage, elapsed_ms, limit_s, rc);
+    return 2;
+}
+
 static int run(char **argv, int seconds, const char *stage) {
     char *out = 0;
     size_t n = 0;
+    long long t0 = mono_ms();
     int rc = capture(argv, seconds, &out, &n);
+    long long t1 = mono_ms();
+    long long elapsed_ms = (t0 >= 0 && t1 >= t0) ? (t1 - t0) : -1;
     if (n) fwrite(out, 1, n, rc ? stderr : stdout);
     free(out);
     if (!rc) return 0;
+    if (is_timeout(rc, elapsed_ms, seconds)) return refuse_timeout(stage, elapsed_ms, seconds, rc);
     fprintf(stderr, "PUBLIC_RELEASE REFUSE stage=%s rc=%d\n", stage, rc);
     return 2;
 }
@@ -69,54 +98,146 @@ static int field_zero(const char *line, const char *key) {
     return p[0] == '0' && (p[1] == ' ' || !p[1]);
 }
 
-static int gate(char **argv, int seconds, const char *name, const char *prefix) {
-    char *out = 0;
-    size_t n = 0;
-    int rc = capture(argv, seconds, &out, &n);
+#define LEGACY_REFUSE_MAX 128
+
+static int load_legacy_refuse(const char *tsv_path, const char *target,
+                              char cases[LEGACY_REFUSE_MAX][128], int *out_n) {
+    *out_n = 0;
+    FILE *f = fopen(tsv_path, "rb");
+    if (!f) return -1;
+    char line[512];
+    while (fgets(line, sizeof line, f)) {
+        if (line[0] == '#' || line[0] == '\n' || line[0] == '\r' || !line[0]) continue;
+        char *t1 = strchr(line, '\t');
+        if (!t1) continue;
+        *t1 = 0;
+        if (strcmp(line, target) != 0) continue;
+        char *cstart = t1 + 1;
+        char *t2 = strchr(cstart, '\t');
+        if (t2) *t2 = 0;
+        else cstart[strcspn(cstart, "\r\n")] = 0;
+        if (!cstart[0] || strlen(cstart) >= 128) { fclose(f); return -1; }
+        if (*out_n >= LEGACY_REFUSE_MAX) { fclose(f); return -2; }
+        strcpy(cases[*out_n], cstart);
+        (*out_n)++;
+    }
+    fclose(f);
+    return 0;
+}
+
+static int verify_gate_summary(const char *name, const char *prefix, const char *out,
+                               const char *legacy_tsv_path, int echo_lines) {
     int found = 0, clean = 0, parity = 0, accounted = 0, cases = 0;
-    const char *parity_prefix = !strcmp(name, "diff-oracle") ? "DIFF_ORACLE_PARITY accounted=" :
+    int lr_ratchet = 0, lr_rows = 0, lr_refused = 0, lr_stale = -1;
+    char lr_target[64];
+    lr_target[0] = 0;
+    int is_do = !strcmp(name, "diff-oracle");
+    const char *parity_prefix = is_do ? "DIFF_ORACLE_PARITY accounted=" :
                                !strcmp(name, "real-corpus") ? "REAL_CORPUS_PARITY accounted=" :
                                "UNISACC_B2_PARITY accounted=";
-    char *p = out;
     size_t len = strlen(prefix);
+    size_t parity_len = strlen(parity_prefix);
+    const char *p = out;
     while (p && *p) {
-        char *end = strchr(p, '\n');
-        size_t parity_len = strlen(parity_prefix);
-        if (end && !strncmp(p, parity_prefix, parity_len)) {
-            *end = 0;
-            const char *fields = p + parity_len;
+        const char *end = strchr(p, '\n');
+        size_t llen = end ? (size_t)(end - p) : strlen(p);
+        char lbuf[512];
+        size_t clen = llen < sizeof(lbuf) - 1 ? llen : sizeof(lbuf) - 1;
+        memcpy(lbuf, p, clen);
+        lbuf[clen] = 0;
+        if (end && llen >= parity_len && !strncmp(lbuf, parity_prefix, parity_len)) {
+            const char *fields = lbuf + parity_len;
             int a = 0, b = 0;
             const char *fmt = !strcmp(name, "real-corpus") ? "%d expected=%d" : "%d dir_files=%d";
             if (sscanf(fields, fmt, &a, &b) == 2 && a > 0 && a == b) {
                 accounted = a;
                 parity++;
-                puts(p);
+                if (echo_lines) puts(lbuf);
             }
-            *end = '\n';
         }
-        if (!strncmp(p, prefix, len) && end) {
-            *end = 0;
-            const char *line = p;
-            puts(line);
-            found++;
-            if (!strcmp(name, "diff-oracle")) {
-                sscanf(line, "DIFF_ORACLE same=%d", &cases);
-                clean = field_zero(line, " diff=") && field_zero(line, " refused=") &&
-                        field_zero(line, " xfail=") && field_zero(line, " skipped=") && field_zero(line, " ref_error=");
-            } else if (!strcmp(name, "real-corpus")) {
-                sscanf(line, "REAL_CORPUS pass=%d", &cases);
-                clean = field_zero(line, " fail=") && field_zero(line, " xfail=") &&
-                        field_zero(line, " xpass=") && field_zero(line, " missing=");
-            } else {
-                sscanf(line, "UNISACC_B2 total=%d", &cases);
-                /* The Batch 2 runner enforces its own exact skip/negative/referr ledger. */
-                clean = field_zero(line, " refuse=") && field_zero(line, " diff=") && field_zero(line, " crash=");
+        if (is_do && end && !strncmp(lbuf, "LEGACY_REFUSE_RATCHET target=", 29)) {
+            char tgt[64];
+            int r = -1, rf = -1, st = -1;
+            if (sscanf(lbuf, "LEGACY_REFUSE_RATCHET target=%63s rows=%d refused=%d stale=%d",
+                       tgt, &r, &rf, &st) == 4) {
+                strcpy(lr_target, tgt);
+                lr_rows = r;
+                lr_refused = rf;
+                lr_stale = st;
+                lr_ratchet++;
+                if (echo_lines) puts(lbuf);
             }
-            *end = '\n';
+        }
+        if (llen >= len && !strncmp(lbuf, prefix, len) && end) {
+            if (echo_lines) puts(lbuf);
+            found++;
+            if (is_do) {
+                sscanf(lbuf, "DIFF_ORACLE same=%d", &cases);
+                clean = field_zero(lbuf, " diff=") && field_zero(lbuf, " refused=") &&
+                        field_zero(lbuf, " xfail=") && field_zero(lbuf, " xpass=") &&
+                        field_zero(lbuf, " expired=") && field_zero(lbuf, " stale=") &&
+                        field_zero(lbuf, " skipped=") && field_zero(lbuf, " ref_error=");
+            } else if (!strcmp(name, "real-corpus")) {
+                sscanf(lbuf, "REAL_CORPUS pass=%d", &cases);
+                clean = field_zero(lbuf, " fail=") && field_zero(lbuf, " xfail=") &&
+                        field_zero(lbuf, " xpass=") && field_zero(lbuf, " missing=");
+            } else {
+                sscanf(lbuf, "UNISACC_B2 total=%d", &cases);
+                /* The Batch 2 runner enforces its own exact skip/negative/referr ledger. */
+                clean = field_zero(lbuf, " refuse=") && field_zero(lbuf, " diff=") && field_zero(lbuf, " crash=");
+            }
         }
         p = end ? end + 1 : 0;
     }
-    int good = !rc && found == 1 && clean && parity == 1 && cases == accounted;
+    if (found != 1 || !clean || parity != 1) return 0;
+    if (!is_do) return cases == accounted;
+    if (lr_ratchet != 1 || lr_stale != 0 || lr_refused != lr_rows || cases + lr_refused != accounted) return 0;
+    char expected_cases[LEGACY_REFUSE_MAX][128];
+    int expected_n = 0;
+    if (load_legacy_refuse(legacy_tsv_path, lr_target, expected_cases, &expected_n) != 0) return 0;
+    if (expected_n != lr_rows || expected_n != lr_refused) return 0;
+    int hit[LEGACY_REFUSE_MAX];
+    for (int i = 0; i < expected_n; i++) hit[i] = 0;
+    int seen_refused = 0;
+    p = out;
+    while (p && *p) {
+        const char *end = strchr(p, '\n');
+        size_t llen = end ? (size_t)(end - p) : strlen(p);
+        if (end && llen > 15 && !strncmp(p, "LEGACY-REFUSED ", 15)) {
+            char cname[128];
+            size_t clen = llen < 255 ? llen : 255;
+            char lbuf[256];
+            memcpy(lbuf, p, clen);
+            lbuf[clen] = 0;
+            if (sscanf(lbuf + 15, "%127s", cname) != 1) return 0;
+            int idx = -1;
+            for (int i = 0; i < expected_n; i++) {
+                if (!strcmp(expected_cases[i], cname)) { idx = i; break; }
+            }
+            if (idx < 0 || hit[idx] != 0) return 0;
+            hit[idx] = 1;
+            seen_refused++;
+        }
+        p = end ? end + 1 : 0;
+    }
+    if (seen_refused != expected_n) return 0;
+    for (int i = 0; i < expected_n; i++) if (hit[i] != 1) return 0;
+    return 1;
+}
+
+static int gate(char **argv, int seconds, const char *name, const char *prefix) {
+    char *out = 0;
+    size_t n = 0;
+    long long t0 = mono_ms();
+    int rc = capture(argv, seconds, &out, &n);
+    long long t1 = mono_ms();
+    long long elapsed_ms = (t0 >= 0 && t1 >= t0) ? (t1 - t0) : -1;
+    if (is_timeout(rc, elapsed_ms, seconds)) {
+        if (n) fwrite(out, 1, n, stderr);
+        free(out);
+        return refuse_timeout(name, elapsed_ms, seconds, rc);
+    }
+    int good = !rc && verify_gate_summary(name, prefix, out ? out : "", "facts/legacy-refuse.tsv", 1);
     if (!good && n) fwrite(out, 1, n, stderr);
     free(out);
     if (!good) return refuse(name, "failed command or inconsistent summary");
@@ -164,7 +285,242 @@ static char *slurp_file(const char *p, size_t *out_len) {
     return buf;
 }
 
-static int check_release_body(const char *notes_path, const char *body_path, const char *tag) {
+static char *replace_pending_line(const char *src, size_t slen, const char *prefix,
+                                  const char *val, size_t *out_len, int *replaced) {
+    char needle[128];
+    int nn = snprintf(needle, sizeof needle, "%sPending", prefix);
+    if (nn < 0 || (size_t)nn >= sizeof needle) return 0;
+    const char *hit = strstr(src, needle);
+    if (!hit) {
+        char *cp = malloc(slen + 1);
+        if (!cp) return 0;
+        memcpy(cp, src, slen);
+        cp[slen] = 0;
+        *out_len = slen;
+        return cp;
+    }
+    if (!val || !val[0]) return 0;
+    size_t pre_off = (size_t)(hit - src);
+    size_t pref_len = strlen(prefix);
+    size_t val_len = strlen(val);
+    size_t tail_off = pre_off + (size_t)nn;
+    size_t tail_len = slen - tail_off;
+    size_t nlen = pre_off + pref_len + val_len + tail_len;
+    char *dst = malloc(nlen + 1);
+    if (!dst) return 0;
+    memcpy(dst, src, pre_off);
+    memcpy(dst + pre_off, prefix, pref_len);
+    memcpy(dst + pre_off + pref_len, val, val_len);
+    memcpy(dst + pre_off + pref_len + val_len, src + tail_off, tail_len);
+    dst[nlen] = 0;
+    *out_len = nlen;
+    if (replaced) (*replaced)++;
+    return dst;
+}
+
+/* Fill the four frozen-notes Pending lines from independent sources (never from the public body). */
+static char *fill_pending_notes(const char *notes, size_t notes_len,
+                                const char *tag_val, const char *assets_val,
+                                const char *signing_val, const char *sha256_val,
+                                size_t *out_len, int *nfilled) {
+    const char *prefixes[4] = {
+        "- Release tag: ",
+        "- Release assets (six targets): ",
+        "- Windows Authenticode signing: ",
+        "- Final SHA-256 checksums: "
+    };
+    const char *vals[4] = { tag_val, assets_val, signing_val, sha256_val };
+    char *cur = malloc(notes_len + 1);
+    if (!cur) return 0;
+    memcpy(cur, notes, notes_len);
+    cur[notes_len] = 0;
+    size_t cur_len = notes_len;
+    int filled = 0;
+    for (int i = 0; i < 4; i++) {
+        size_t next_len = 0;
+        char *next = replace_pending_line(cur, cur_len, prefixes[i], vals[i], &next_len, &filled);
+        free(cur);
+        if (!next) return 0;
+        cur = next;
+        cur_len = next_len;
+    }
+    *out_len = cur_len;
+    if (nfilled) *nfilled = filled;
+    return cur;
+}
+
+static int compare_release_body_mem(const char *notes, size_t notes_len,
+                                    const char *body, size_t body_len,
+                                    const char *tag_val, const char *assets_val,
+                                    const char *signing_val, const char *sha256_val) {
+    size_t exp_len = 0;
+    int nfilled = 0;
+    char *exp = fill_pending_notes(notes, notes_len, tag_val, assets_val, signing_val, sha256_val,
+                                   &exp_len, &nfilled);
+    if (!exp) return refuse("release-body", "frozen notes contain Pending line without independent value");
+    int same = (exp_len == body_len) && (exp_len == 0 || !memcmp(exp, body, exp_len));
+    if (!same) {
+        size_t pos = 0;
+        while (pos < exp_len && pos < body_len && exp[pos] == body[pos]) pos++;
+        fprintf(stderr, "PUBLIC_RELEASE_BODY_DIFF notes_len=%zu body_len=%zu first_diff_offset=%zu filled=%d\n",
+                exp_len, body_len, pos, nfilled);
+        free(exp);
+        return refuse("release-body", "release body differs from release notes");
+    }
+    free(exp);
+    return 0;
+}
+
+static int verify_body_self_test(void) {
+    const char *frozen =
+        "# Release v0.5.154\n"
+        "- Release tag: Pending\n"
+        "- Release assets (six targets): Pending\n"
+        "- Windows Authenticode signing: Pending\n"
+        "- Final SHA-256 checksums: Pending\n"
+        "\nBody text.\n";
+    const char *good_body =
+        "# Release v0.5.154\n"
+        "- Release tag: v0.5.154\n"
+        "- Release assets (six targets): cx.com (6155648 B)\n"
+        "- Windows Authenticode signing: signed (verified)\n"
+        "- Final SHA-256 checksums: SHA256SUMS.txt (cx.com 7cd9addd)\n"
+        "\nBody text.\n";
+    const char *t_val = "v0.5.154";
+    const char *a_val = "cx.com (6155648 B)";
+    const char *s_val = "signed (verified)";
+    const char *h_val = "SHA256SUMS.txt (cx.com 7cd9addd)";
+    /* 1. Positive control: exact match after filling 4 Pending lines */
+    if (compare_release_body_mem(frozen, strlen(frozen), good_body, strlen(good_body),
+                                 t_val, a_val, s_val, h_val) != 0) return 1;
+    /* 2. Negative control: tampered body text outside the 4 lines */
+    const char *bad_text =
+        "# Release v0.5.154\n"
+        "- Release tag: v0.5.154\n"
+        "- Release assets (six targets): cx.com (6155648 B)\n"
+        "- Windows Authenticode signing: signed (verified)\n"
+        "- Final SHA-256 checksums: SHA256SUMS.txt (cx.com 7cd9addd)\n"
+        "\nBody TAMPERED.\n";
+    if (compare_release_body_mem(frozen, strlen(frozen), bad_text, strlen(bad_text),
+                                 t_val, a_val, s_val, h_val) == 0) return 1;
+    /* 3-6. Negative controls: each of the 4 filled lines tampered independently */
+    if (compare_release_body_mem(frozen, strlen(frozen), good_body, strlen(good_body),
+                                 "v0.5.153", a_val, s_val, h_val) == 0) return 1;
+    if (compare_release_body_mem(frozen, strlen(frozen), good_body, strlen(good_body),
+                                 t_val, "cx.com (999 B)", s_val, h_val) == 0) return 1;
+    if (compare_release_body_mem(frozen, strlen(frozen), good_body, strlen(good_body),
+                                 t_val, a_val, "unsigned", h_val) == 0) return 1;
+    if (compare_release_body_mem(frozen, strlen(frozen), good_body, strlen(good_body),
+                                 t_val, a_val, s_val, "00000000") == 0) return 1;
+    /* 7. Negative control: Pending line with missing independent value must refuse */
+    if (compare_release_body_mem(frozen, strlen(frozen), good_body, strlen(good_body),
+                                 t_val, a_val, 0, h_val) == 0) return 1;
+    puts("PUBLIC_RELEASE_PENDING_SELFTEST PASS controls=7/7");
+
+    /* 8. Timeout + budget boundary self-test: run()/gate() fields, early-137, floor budget, clock error */
+    if (!is_timeout(124, 1000, 1) || !is_timeout(137, 1500, 1) ||
+        is_timeout(137, 50, 10) || is_timeout(1, 5000, 1)) return 1;
+    if (rem_budget_sec(-1, 0, 45000, 20) != -1 ||
+        rem_budget_sec(100, 99, 45000, 20) != -1 ||
+        rem_budget_sec(1000, 45001, 45000, 20) != 0 ||
+        rem_budget_sec(1000, 46000, 45000, 20) != 0 ||
+        rem_budget_sec(1000, 45000, 45000, 20) != 1 ||
+        rem_budget_sec(1000, 44001, 45000, 20) != 1 ||
+        rem_budget_sec(1000, 1000, 45000, 20) != 20) return 1;
+    const char *td0 = getenv("TMPDIR");
+    if (!td0 || !*td0) td0 = ".";
+    char tdiag_dir[256];
+    snprintf(tdiag_dir, sizeof tdiag_dir, "%s/cx-vpr-tdiag.XXXXXX", td0);
+    if (!mkdtemp(tdiag_dir)) return 1;
+    char tdiag_log[300];
+    snprintf(tdiag_log, sizeof tdiag_log, "%s/stderr.log", tdiag_dir);
+    fflush(stderr);
+    int saved_err = dup(2);
+    int efd = open(tdiag_log, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (saved_err < 0 || efd < 0) { if (efd >= 0) close(efd); if (saved_err >= 0) close(saved_err); rmdir(tdiag_dir); return 1; }
+    dup2(efd, 2);
+    close(efd);
+    char *slp[] = {"sleep", "3", 0};
+    char *kill9[] = {"sh", "-c", "kill -9 $$", 0};
+    int r_to = run(slp, 1, "selftest-run-timeout");
+    int g_to = gate(slp, 1, "selftest-gate-timeout", "NONE ");
+    int r_k9 = run(kill9, 10, "selftest-early-sigkill");
+    fflush(stderr);
+    dup2(saved_err, 2);
+    close(saved_err);
+    size_t dlen = 0;
+    char *dtxt = slurp_file(tdiag_log, &dlen);
+    unlink(tdiag_log);
+    rmdir(tdiag_dir);
+    int to_ok = r_to == 2 && g_to == 2 && r_k9 == 2 && dtxt &&
+                strstr(dtxt, "stage=selftest-run-timeout detail=timeout elapsed_ms=") != 0 &&
+                strstr(dtxt, "stage=selftest-gate-timeout detail=timeout elapsed_ms=") != 0 &&
+                strstr(dtxt, "limit_s=1 rc=124") != 0 &&
+                strstr(dtxt, "stage=selftest-early-sigkill rc=137") != 0 &&
+                strstr(dtxt, "stage=selftest-early-sigkill detail=timeout") == 0;
+    free(dtxt);
+    if (!to_ok) return 1;
+    puts("PUBLIC_RELEASE_TIMEOUT_SELFTEST PASS");
+
+    /* 9-14. diff-oracle same + legacy-refuse == accounted & 1-to-1 legacy-refuse.tsv self-tests */
+    const char *td = getenv("TMPDIR");
+    if (!td || !*td) td = ".";
+    char tdir[256];
+    snprintf(tdir, sizeof tdir, "%s/cx-vpr-selftest.XXXXXX", td);
+    if (!mkdtemp(tdir)) return 1;
+    char tsv[256];
+    snprintf(tsv, sizeof tsv, "%s/legacy-refuse.tsv", tdir);
+    FILE *tf = fopen(tsv, "wb");
+    if (!tf) { rmdir(tdir); return 1; }
+    fputs("# comment\n"
+          "lnx/x86_64\tcase_a.c\tCXM-legacy-reject\treason a\n"
+          "lnx/x86_64\tcase_b.c\tCXM-legacy-reject\treason b\n"
+          "lnx/arm64\tcase_c.c\tCXM-legacy-reject\treason c\n", tf);
+    fclose(tf);
+
+    const char *ok_do =
+        "LEGACY-REFUSED case_a.c rc=1 CXM-legacy-reject\n"
+        "LEGACY-REFUSED case_b.c rc=1 CXM-legacy-reject\n"
+        "DIFF_ORACLE same=100 diff=0 refused=0 xfail=0 xpass=0 expired=0 stale=0 ref_error=0 skipped=0\n"
+        "DIFF_ORACLE_PARITY accounted=102 dir_files=102 skipped=0\n"
+        "LEGACY_REFUSE_RATCHET target=lnx/x86_64 rows=2 refused=2 stale=0\n";
+    const char *bad_unlisted =
+        "LEGACY-REFUSED case_a.c rc=1 CXM-legacy-reject\n"
+        "LEGACY-REFUSED case_extra.c rc=1 CXM-legacy-reject\n"
+        "DIFF_ORACLE same=100 diff=0 refused=0 xfail=0 xpass=0 expired=0 stale=0 ref_error=0 skipped=0\n"
+        "DIFF_ORACLE_PARITY accounted=102 dir_files=102 skipped=0\n"
+        "LEGACY_REFUSE_RATCHET target=lnx/x86_64 rows=2 refused=2 stale=0\n";
+    const char *bad_missing =
+        "LEGACY-REFUSED case_a.c rc=1 CXM-legacy-reject\n"
+        "DIFF_ORACLE same=101 diff=0 refused=0 xfail=0 xpass=0 expired=0 stale=0 ref_error=0 skipped=0\n"
+        "DIFF_ORACLE_PARITY accounted=102 dir_files=102 skipped=0\n"
+        "LEGACY_REFUSE_RATCHET target=lnx/x86_64 rows=2 refused=1 stale=1\n";
+    const char *bad_sum =
+        "LEGACY-REFUSED case_a.c rc=1 CXM-legacy-reject\n"
+        "LEGACY-REFUSED case_b.c rc=1 CXM-legacy-reject\n"
+        "DIFF_ORACLE same=99 diff=0 refused=0 xfail=0 xpass=0 expired=0 stale=0 ref_error=0 skipped=0\n"
+        "DIFF_ORACLE_PARITY accounted=102 dir_files=102 skipped=0\n"
+        "LEGACY_REFUSE_RATCHET target=lnx/x86_64 rows=2 refused=2 stale=0\n";
+    const char *bad_dup =
+        "LEGACY-REFUSED case_a.c rc=1 CXM-legacy-reject\n"
+        "LEGACY-REFUSED case_a.c rc=1 CXM-legacy-reject\n"
+        "DIFF_ORACLE same=100 diff=0 refused=0 xfail=0 xpass=0 expired=0 stale=0 ref_error=0 skipped=0\n"
+        "DIFF_ORACLE_PARITY accounted=102 dir_files=102 skipped=0\n"
+        "LEGACY_REFUSE_RATCHET target=lnx/x86_64 rows=2 refused=2 stale=0\n";
+    int g_ok = verify_gate_summary("diff-oracle", "DIFF_ORACLE ", ok_do, tsv, 0) == 1 &&
+               verify_gate_summary("diff-oracle", "DIFF_ORACLE ", bad_unlisted, tsv, 0) == 0 &&
+               verify_gate_summary("diff-oracle", "DIFF_ORACLE ", bad_missing, tsv, 0) == 0 &&
+               verify_gate_summary("diff-oracle", "DIFF_ORACLE ", bad_sum, tsv, 0) == 0 &&
+               verify_gate_summary("diff-oracle", "DIFF_ORACLE ", bad_dup, tsv, 0) == 0;
+    unlink(tsv);
+    rmdir(tdir);
+    if (!g_ok) return 1;
+    puts("PUBLIC_RELEASE_GATE_SELFTEST PASS controls=5/5");
+    return 0;
+}
+
+static int check_release_body(const char *notes_path, const char *body_path, const char *tag,
+                              const char *tag_val, const char *assets_val, const char *signing_val, const char *sha256_val) {
     size_t notes_len = 0, body_len = 0;
     char *notes = slurp_file(notes_path, &notes_len);
     if (!notes) return refuse("release-body", "cannot read notes file");
@@ -179,20 +535,221 @@ static int check_release_body(const char *notes_path, const char *body_path, con
         if (rc || !body) { free(notes); free(body); return refuse("release-body", "gh release view failed"); }
         if (body_len > 0 && body[body_len - 1] == 10) body_len--;
     }
-    int same = (notes_len == body_len) && (notes_len == 0 || !memcmp(notes, body, notes_len));
-    if (!same) {
-        size_t pos = 0;
-        while (pos < notes_len && pos < body_len && notes[pos] == body[pos]) pos++;
-        fprintf(stderr, "PUBLIC_RELEASE_BODY_DIFF notes_len=%zu body_len=%zu first_diff_offset=%zu\n",
-                notes_len, body_len, pos);
-        free(notes);
-        free(body);
-        return refuse("release-body", "release body differs from release notes");
-    }
+    int rc = compare_release_body_mem(notes, notes_len, body, body_len,
+                                      tag_val, assets_val, signing_val, sha256_val);
     free(notes);
     free(body);
+    if (rc) return rc;
     puts("PUBLIC_RELEASE_BODY PASS");
     return 0;
+}
+
+static int hex40(const char *s) {
+    if (!s || strlen(s) != 40) return 0;
+    for (; *s; s++) if (!((*s >= '0' && *s <= '9') || (*s >= 'a' && *s <= 'f'))) return 0;
+    return 1;
+}
+
+static int sha256_file(const char *fpath, char out_hex[65]) {
+    char *text = 0;
+    size_t n = 0;
+    char *av[] = {"sha256sum", (char *)fpath, 0};
+    int rc = capture(av, 8, &text, &n);
+    if (rc || n < 66 || text[64] != ' ') { free(text); return -1; }
+    memcpy(out_hex, text, 64);
+    out_hex[64] = 0;
+    free(text);
+    return digest(out_hex) ? 0 : -1;
+}
+
+static int js_str_copy(js_val *v, char *dst, size_t cap) {
+    if (js_kind(v) != JS_STR) return 0;
+    long n = js_str_len(v);
+    if (n < 0 || (size_t)n >= cap) return 0;
+    if (n > 0) memcpy(dst, js_str(v), (size_t)n);
+    dst[n] = 0;
+    return 1;
+}
+
+static int resolve_tag_commit(const char *tag, char out_sha[41]) {
+    char ep[256];
+    int n = snprintf(ep, sizeof ep, "repos/partnernetsoftware/cx/git/ref/tags/%s", tag);
+    if (n < 0 || (size_t)n >= sizeof ep) return -1;
+    char *json = 0;
+    size_t len = 0;
+    char *av[] = {"gh", "api", ep, 0};
+    if (capture(av, 20, &json, &len) || !json) { free(json); return -1; }
+    char jerr[128] = {0};
+    js_val *root = js_parse(json, (long)len, jerr, (long)sizeof jerr);
+    free(json);
+    js_val *obj = js_get(root, "object");
+    char otype[32], osha[64];
+    int ok = js_kind(obj) == JS_OBJ &&
+             js_str_copy(js_get(obj, "type"), otype, sizeof otype) &&
+             js_str_copy(js_get(obj, "sha"), osha, sizeof osha) && hex40(osha);
+    js_free(root);
+    if (!ok) return -1;
+    if (!strcmp(otype, "commit")) {
+        strcpy(out_sha, osha);
+        return 0;
+    }
+    if (strcmp(otype, "tag") != 0) return -1;
+    n = snprintf(ep, sizeof ep, "repos/partnernetsoftware/cx/git/tags/%s", osha);
+    if (n < 0 || (size_t)n >= sizeof ep) return -1;
+    json = 0; len = 0;
+    char *av2[] = {"gh", "api", ep, 0};
+    if (capture(av2, 20, &json, &len) || !json) { free(json); return -1; }
+    root = js_parse(json, (long)len, jerr, (long)sizeof jerr);
+    free(json);
+    obj = js_get(root, "object");
+    ok = js_kind(obj) == JS_OBJ &&
+         js_str_copy(js_get(obj, "sha"), osha, sizeof osha) && hex40(osha);
+    js_free(root);
+    if (!ok) return -1;
+    strcpy(out_sha, osha);
+    return 0;
+}
+
+static int parse_signing_receipt(const char *json, size_t len, const char *expect_commit,
+                                 const char *expect_sha, long long expect_bytes, char out_line[512]) {
+    char jerr[128] = {0};
+    js_val *root = js_parse(json, (long)len, jerr, (long)sizeof jerr);
+    if (js_kind(root) != JS_OBJ) { js_free(root); return -1; }
+    char src_sha[64], pub_org[128], a_sha[128], a_status[64], ts_time[64];
+    js_val *srun = js_get(root, "signing_run");
+    js_val *assets = js_get(root, "assets");
+    js_val *cx = js_kind(assets) == JS_OBJ ? js_get(assets, "cx.com") : 0;
+    js_val *v_id = js_kind(srun) == JS_OBJ ? js_get(srun, "id") : 0;
+    js_val *v_att = js_kind(srun) == JS_OBJ ? js_get(srun, "attempt") : 0;
+    js_val *v_bytes = js_kind(cx) == JS_OBJ ? js_get(cx, "after_bytes") : 0;
+    int ok = js_str_copy(js_get(root, "source_sha"), src_sha, sizeof src_sha) &&
+             js_str_copy(js_get(root, "publisher_organization"), pub_org, sizeof pub_org) &&
+             js_kind(cx) == JS_OBJ &&
+             js_str_copy(js_get(cx, "after_sha256"), a_sha, sizeof a_sha) &&
+             js_str_copy(js_get(cx, "authenticode_status"), a_status, sizeof a_status) &&
+             js_str_copy(js_get(cx, "timestamp_time"), ts_time, sizeof ts_time) &&
+             js_kind(v_id) == JS_NUM && js_kind(v_att) == JS_NUM && js_kind(v_bytes) == JS_NUM;
+    long long run_id = ok ? (long long)js_num(v_id) : 0;
+    long long attempt = ok ? (long long)js_num(v_att) : 0;
+    long long abytes = ok ? (long long)js_num(v_bytes) : -1;
+    js_free(root);
+    if (!ok || run_id <= 0 || attempt <= 0) return -1;
+    if (expect_commit && strcmp(src_sha, expect_commit) != 0) return -1;
+    if (expect_sha && strcmp(a_sha, expect_sha) != 0) return -1;
+    if (expect_bytes >= 0 && abytes != expect_bytes) return -1;
+    int n = snprintf(out_line, 512, "%s, O=%s; Microsoft RFC3161 %s; run %lld, attempt %lld",
+                     a_status, pub_org, ts_time, run_id, attempt);
+    return (n > 0 && n < 512) ? 0 : -1;
+}
+
+static int is_auth_err(const char *s) {
+    if (!s) return 0;
+    return strstr(s, "401") != 0 || strstr(s, "403") != 0 ||
+           strstr(s, "authentication") != 0 || strstr(s, "permission") != 0 ||
+           strstr(s, "not logged") != 0 || strstr(s, "Bad credentials") != 0;
+}
+
+static int fetch_signing_line(const char *work, const char *commit_sha, const char *cx_sha,
+                              long long cx_bytes, char out_line[512], const char **err_detail) {
+    const long long budget_ms = 45000;
+    *err_detail = "no-matching-receipt";
+    long long t0 = mono_ms();
+    if (t0 < 0) { *err_detail = "clock-error"; return -1; }
+    int total_seen = 0, expired_cnt = 0, checked = 0, dl_err_cnt = 0, hit_page_cap = 0;
+    for (int page = 1; page <= 5; page++) {
+        int api_sec = rem_budget_sec(t0, mono_ms(), budget_ms, 20);
+        if (api_sec < 0) { *err_detail = "clock-error"; return -1; }
+        if (api_sec == 0) { *err_detail = "budget-exhausted"; return -1; }
+        char ep[160];
+        snprintf(ep, sizeof ep,
+                 "repos/partnernetsoftware/cx/actions/artifacts?name=signing-receipt&per_page=100&page=%d", page);
+        char *out = 0;
+        size_t len = 0;
+        char *av[] = {"gh", "api", ep, "--jq", ".artifacts[] | \"\\(.workflow_run.id)\\t\\(.expired)\"", 0};
+        int rc = capture(av, api_sec, &out, &len);
+        long long now = mono_ms();
+        if (now < t0) { free(out); *err_detail = "clock-error"; return -1; }
+        if (now - t0 >= budget_ms) { free(out); *err_detail = "budget-exhausted"; return -1; }
+        if (rc) {
+            if (is_auth_err(out)) *err_detail = "auth-or-permission";
+            else *err_detail = "api-error";
+            free(out);
+            return -1;
+        }
+        int page_rows = 0;
+        char *p = out;
+        while (p && *p) {
+            char *end = strchr(p, '\n');
+            if (end) *end = 0;
+            if (*p) {
+                long long rid = 0;
+                char exp[16];
+                if (sscanf(p, "%lld\t%15s", &rid, exp) == 2 && rid > 0) {
+                    page_rows++;
+                    total_seen++;
+                    if (!strcmp(exp, "true")) {
+                        expired_cnt++;
+                    } else {
+                        int dl_sec = rem_budget_sec(t0, mono_ms(), budget_ms, 25);
+                        if (dl_sec < 0) { free(out); *err_detail = "clock-error"; return -1; }
+                        if (dl_sec == 0) { free(out); *err_detail = "budget-exhausted"; return -1; }
+                        char rdir[300], rid_s[32], rfile[340];
+                        snprintf(rid_s, sizeof rid_s, "%lld", rid);
+                        snprintf(rdir, sizeof rdir, "%s/rcpt-%lld", work, rid);
+                        if (mkdir(rdir, 0700) == 0) {
+                            char *dl[] = {"gh", "run", "download", rid_s, "-R", "partnernetsoftware/cx",
+                                          "-n", "signing-receipt", "-D", rdir, 0};
+                            char *dout = 0; size_t dn = 0;
+                            int drc = capture(dl, dl_sec, &dout, &dn);
+                            now = mono_ms();
+                            if (now < t0) { free(dout); free(out); *err_detail = "clock-error"; return -1; }
+                            if (now - t0 >= budget_ms) {
+                                free(dout); free(out);
+                                *err_detail = "budget-exhausted";
+                                return -1;
+                            }
+                            if (drc != 0) {
+                                int auth = is_auth_err(dout);
+                                int exp_err = dout && strstr(dout, "expired") != 0;
+                                free(dout);
+                                if (auth) { free(out); *err_detail = "auth-or-permission"; return -1; }
+                                if (exp_err) expired_cnt++;
+                                else dl_err_cnt++;
+                            } else {
+                                free(dout);
+                                checked++;
+                                snprintf(rfile, sizeof rfile, "%s/signing-receipt.json", rdir);
+                                size_t rlen = 0;
+                                char *rjson = slurp_file(rfile, &rlen);
+                                int matched = rjson && parse_signing_receipt(rjson, rlen, commit_sha, cx_sha, cx_bytes, out_line) == 0;
+                                free(rjson);
+                                if (matched) {
+                                    free(out);
+                                    now = mono_ms();
+                                    if (now < t0) { *err_detail = "clock-error"; return -1; }
+                                    if (now - t0 >= budget_ms) {
+                                        *err_detail = "budget-exhausted";
+                                        return -1;
+                                    }
+                                    return 0;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            p = end ? end + 1 : 0;
+        }
+        free(out);
+        if (page_rows < 100) break;
+        if (page == 5) hit_page_cap = 1;
+    }
+    if (hit_page_cap) *err_detail = "budget-exhausted";
+    else if (dl_err_cnt > 0) *err_detail = "download-error";
+    else if (total_seen == 0) *err_detail = "missing-artifact";
+    else if (checked == 0 && expired_cnt > 0) *err_detail = "expired";
+    else *err_detail = "no-matching-receipt";
+    return -1;
 }
 
 static int check_workflows(const char *workflows_file, const char *commit_sha) {
@@ -235,6 +792,7 @@ static int check_workflows(const char *workflows_file, const char *commit_sha) {
 
 static int verify(const char *asset, const char *tag, const char *expected, const char *cmd_dir,
                   const char *notes_file, const char *body_file,
+                  const char *assets_line, const char *signing_line, const char *sha256_line,
                   const char *workflows_file, const char *commit_sha,
                   const char *work, const char *root, const char *home) {
     char downloaded[256], bin[256], arch[256], src[256], b2[256], prev[4096], molt[4096], business[4096];
@@ -261,16 +819,16 @@ static int verify(const char *asset, const char *tag, const char *expected, cons
     int elf = magic[0] == 127 && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F';
     if (!path(bin, sizeof bin, work, elf ? "cx-native" : "cx.com") || rename(downloaded, bin)) return refuse("asset", bin);
     if (!asset && elf) return refuse("asset", "public cx.com must be APE");
+    char cx_sha[65];
+    if (sha256_file(bin, cx_sha) != 0) return refuse("sha256", "could not hash asset");
+    printf("PUBLIC_RELEASE_SHA256 %s\n", cx_sha);
+    if (expected && strcmp(cx_sha, expected) != 0) return refuse("sha256", "digest mismatch");
+    struct stat bin_st;
+    if (stat(bin, &bin_st) != 0) return refuse("asset", "stat");
+    long long cx_bytes = (long long)bin_st.st_size;
     char *text = 0;
     size_t n = 0;
-    char *sha[] = {"sha256sum", bin, 0};
-    int rc = capture(sha, 8, &text, &n);
-    if (rc || n < 66 || text[64] != ' ') { free(text); return refuse("sha256", "could not hash asset"); }
-    text[64] = 0;
-    printf("PUBLIC_RELEASE_SHA256 %s\n", text);
-    int match = digest(text) && (!expected || !strcmp(text, expected));
-    free(text);
-    if (!match) return refuse("sha256", "digest mismatch");
+    int rc = 0, match = 0;
 
     if (chmod(bin, 0700)) return refuse("asset", "chmod");
     if (!asset) {
@@ -307,7 +865,57 @@ static int verify(const char *asset, const char *tag, const char *expected, cons
             if (nn < 0 || (size_t)nn >= sizeof default_notes) return refuse("release-body", "notes path too long");
             np = default_notes;
         }
-        if (check_release_body(np, body_file, tag)) return 2;
+        char tag_commit[41];
+        tag_commit[0] = 0;
+        char tag_line[128], auto_assets[256], auto_signing[512], auto_sha256[512];
+        const char *use_tag = 0;
+        const char *use_assets = assets_line;
+        const char *use_signing = signing_line;
+        const char *use_sha256 = sha256_line;
+        if (tag) {
+            if (commit_sha && hex40(commit_sha)) strcpy(tag_commit, commit_sha);
+            else if (resolve_tag_commit(tag, tag_commit) != 0)
+                return refuse("release-body", "cannot resolve tag commit");
+            snprintf(tag_line, sizeof tag_line, "`%s` -> `%s`", tag, tag_commit);
+            use_tag = tag_line;
+        }
+        if (!asset && tag && (!use_assets || !use_sha256 || !use_signing)) {
+            char sums_path[256], prov_path[256], url[512];
+            if (!path(sums_path, sizeof sums_path, work, "SHA256SUMS.txt") ||
+                !path(prov_path, sizeof prov_path, work, "cx.com.prov.tsv"))
+                return refuse("path", "too long");
+            if (!path(url, sizeof url, "https://github.com/partnernetsoftware/cx/releases/download", tag) ||
+                strlen(url) + sizeof "/cx.com.prov.tsv" > sizeof url) return refuse("tag", tag);
+            size_t ulen = strlen(url);
+            memcpy(url + ulen, "/SHA256SUMS.txt", sizeof "/SHA256SUMS.txt");
+            if (fetch(url, sums_path)) return 2;
+            memcpy(url + ulen, "/cx.com.prov.tsv", sizeof "/cx.com.prov.tsv");
+            if (fetch(url, prov_path)) return 2;
+            char sums_sha[65], prov_sha[65];
+            if (sha256_file(sums_path, sums_sha) != 0 || sha256_file(prov_path, prov_sha) != 0)
+                return refuse("sha256", "could not hash release metadata files");
+            size_t slen = 0;
+            char *stext = slurp_file(sums_path, &slen);
+            int sums_ok = stext && slen >= 72 && !memcmp(stext, cx_sha, 64) && !memcmp(stext + 64, "  cx.com", 8);
+            free(stext);
+            if (!sums_ok) return refuse("sha256", "SHA256SUMS.txt does not match cx.com");
+            if (!use_assets) {
+                snprintf(auto_assets, sizeof auto_assets, "`cx.com` (%lld bytes), `SHA256SUMS.txt`, `cx.com.prov.tsv`", cx_bytes);
+                use_assets = auto_assets;
+            }
+            if (!use_sha256) {
+                snprintf(auto_sha256, sizeof auto_sha256, "`cx.com` `%s`; `SHA256SUMS.txt` `%s`; `cx.com.prov.tsv` `%s`",
+                         cx_sha, sums_sha, prov_sha);
+                use_sha256 = auto_sha256;
+            }
+            if (!use_signing) {
+                const char *sign_err = "no-matching-receipt";
+                if (fetch_signing_line(work, tag_commit, cx_sha, cx_bytes, auto_signing, &sign_err) != 0)
+                    return refuse("signing", sign_err);
+                use_signing = auto_signing;
+            }
+        }
+        if (check_release_body(np, body_file, tag, use_tag, use_assets, use_signing, use_sha256)) return 2;
     }
     if (workflows_file || commit_sha) {
         if (check_workflows(workflows_file, commit_sha)) return 2;
@@ -355,20 +963,26 @@ static int rmtree_bounded(const char *p, int *left) {
 
 int main(int argc, char **argv) {
     const char *asset = 0, *tag = 0, *sha = 0, *cmd = 0, *notes_file = 0, *body_file = 0;
+    const char *assets_line = 0, *signing_line = 0, *sha256_line = 0;
     const char *workflows_file = 0, *commit_sha = 0;
-    int download = 0;
+    int download = 0, self_test = 0;
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--download") && !download) download = 1;
+        if (!strcmp(argv[i], "--self-test") && !self_test) self_test = 1;
+        else if (!strcmp(argv[i], "--download") && !download) download = 1;
         else if (!strcmp(argv[i], "--bin") && !asset && i + 1 < argc) asset = argv[++i];
         else if (!strcmp(argv[i], "--tag") && !tag && i + 1 < argc) tag = argv[++i];
         else if (!strcmp(argv[i], "--sha256") && !sha && i + 1 < argc) sha = argv[++i];
         else if (!strcmp(argv[i], "--bbt-cmd-dir") && !cmd && i + 1 < argc) cmd = argv[++i];
         else if (!strcmp(argv[i], "--notes-file") && !notes_file && i + 1 < argc) notes_file = argv[++i];
         else if (!strcmp(argv[i], "--body-file") && !body_file && i + 1 < argc) body_file = argv[++i];
+        else if (!strcmp(argv[i], "--assets-line") && !assets_line && i + 1 < argc) assets_line = argv[++i];
+        else if (!strcmp(argv[i], "--signing-line") && !signing_line && i + 1 < argc) signing_line = argv[++i];
+        else if (!strcmp(argv[i], "--sha256-line") && !sha256_line && i + 1 < argc) sha256_line = argv[++i];
         else if (!strcmp(argv[i], "--workflows-file") && !workflows_file && i + 1 < argc) workflows_file = argv[++i];
         else if (!strcmp(argv[i], "--commit") && !commit_sha && i + 1 < argc) commit_sha = argv[++i];
         else return refuse("arguments", argv[i]);
     }
+    if (self_test) return verify_body_self_test();
     if (download == !!asset || (download && !tag) || (tag && (tag[0] != 'v' || !version_id(tag + 1))) ||
         (sha && !digest(sha)) || (body_file && !notes_file && !tag) ||
         (notes_file && !body_file && !tag))
@@ -391,6 +1005,7 @@ int main(int argc, char **argv) {
     if ((!tmp || original_tmp) && !setenv("TMPDIR", work, 1))
         rc = verify(asset, tag, sha, cmd ? cmd_abs : 0,
                     notes_file ? notes_abs : 0, body_file ? body_abs : 0,
+                    assets_line, signing_line, sha256_line,
                     workflows_file ? wf_abs : 0, commit_sha,
                     work, root, home);
     if (chdir(root) || (original_tmp ? setenv("TMPDIR", original_tmp, 1) : unsetenv("TMPDIR")))
