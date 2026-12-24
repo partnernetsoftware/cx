@@ -250,6 +250,13 @@ macOS and Windows were not measured.
 - **What happens:** If no file defines `v`, the compiler can allocate storage for it instead of giving it a null address. The test `&v != 0` then takes the wrong branch for an absent object. When another file defined `v`, the tests read it correctly.
 - **Workaround:** Define the structure type separately before declaring the object, or move the array's `weak` attribute before `int`. These changes make the compiler reject the undefined object rather than silently take the wrong branch.
 
+### Input that a program has read ahead is lost for the next program
+
+- **Affected:** Default backend and `--via-tape` in v0.5.148-v0.5.154 on Linux, macOS and Windows; see KI-154-ST1 in [known-issues-v0.5.154.md](known-issues-v0.5.154.md) for what was measured.
+- **Status:** Not fixed in v0.5.154.
+- **What happens:** When a program has read part of a file from standard input and ends by `return` from `main` or by `exit`, the next program that reads the same input misses up to 8192 bytes, as in `(./first_line; cat) < file`. The program itself reads the right values. No message is printed.
+- **Workaround:** Call `fclose(stdin)` before the program ends. `fflush(stdin)` helps only with `--via-tape`.
+
 ### A program that defines `_errno` with `--via-tape` on Windows
 
 - **Affected:** Windows x86_64 and ARM64 with `--via-tape`. In tests of 53 public releases under emulation, the problem appeared on failed `fopen` calls in v0.5.139-v0.5.153 and on failed `unlink` calls only in v0.5.153. These were not native Windows tests. The default backend did not show the problem.

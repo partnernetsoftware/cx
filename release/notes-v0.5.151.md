@@ -52,6 +52,7 @@ Other affected configurations:
 - On Linux ARM64 with the default backend, `section(".text")` data is placed in a non-executable segment and crashes natively; use `--via-tape`.
 - **Floating-point callbacks.** Default ARM64 can mishandle `float` arguments in unprototyped calls or calls through a returned function pointer. Both Linux ARM64 examples worked with `--via-tape` under QEMU.
 - **Parenthesized parameter names.** Names such as `double (intptr_t)` without a visible typedef can cause wrong arguments on default ARM64. Some two-`float` cases also fail on Windows x86_64. Remove the parentheses or rename the parameter.
+- **Input read ahead is lost for the next program.** When a program has read part of a file from standard input and ends by `return` from `main` or by `exit`, the next program that reads the same input, as in `(./first_line; cat) < file`, misses up to 8192 bytes. No error is reported. Call `fclose(stdin)` before the program ends. Introduced in v0.5.148. See KI-154-ST1 in [known-issues-v0.5.154.md](known-issues-v0.5.154.md).
 
 On Linux x86_64 and ARM64, `--via-tape` can reject programs using both `dlopen` and `signal`, and programs that combine an object in `section(".text")` with a signal handler. On Linux x86_64, use the default backend in either case. On Linux ARM64 there is no workaround: the default backend does not support `dlopen` and places `.text` data in a non-executable segment.
 
