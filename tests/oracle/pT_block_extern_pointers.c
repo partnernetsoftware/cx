@@ -1,0 +1,6 @@
+/* C99 6.2.2p4: pointers and arrays read, written and stepped through extern declarations in a block. */
+#include <stdio.h>
+unsigned char uc[4] = {200, 201, 202, 203}; unsigned char *up = uc; short sa[3] = {-1, -2, -3}; short *spp = sa; unsigned ua[2] = {4000000000u, 5}; unsigned *uq = ua; float fa[3] = {1.5f, 2.5f, 3.5f}; float *fp = fa; char *names[2] = {"ab", "cd"}; char **np = names; struct S { char c; int v; } ss[2] = {{1, 2}, {3, 4}}; struct S *sp; double dv[2] = {0.5, 1.5}; const double *dp = dv;
+int main(void) { extern struct S *sp; sp = ss; extern unsigned char *up; extern short *spp; extern unsigned *uq; extern float *fp; extern char **np; extern struct S ss[2]; extern const double *dp; extern char *names[2]; int i = 1;
+ printf("%d %d %d %d\n", up[1], *up, *(up + 2), up[i] + 1); printf("%d %d %d\n", spp[2], *spp, *(spp + i)); printf("%u %u\n", uq[0] / 2, *uq >> 1); printf("%g %g %g\n", fp[i], *fp * 2, *(fp + 2)); printf("%s %c %s\n", np[1], np[0][1], *np); printf("%d %d %d %d\n", sp->v, sp[1].v, ss[1].c, (sp + 1)->v); printf("%g %g %s\n", dp[1], *dp + dp[i], names[1]);
+ up++; spp++; uq++; fp++; dp++; printf("%d %d %u %g %g\n", *up, *spp, *uq, *fp, *dp); fp[0] += 1; up[0] = 255; spp[0]--; printf("%g %d %d\n", fa[1], uc[1], sa[1]); printf("%d\n", (int)(up - uc) + (int)(fp - fa)); return 0; }
