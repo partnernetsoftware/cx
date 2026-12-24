@@ -34,6 +34,10 @@ The unsigned six-target `cx.com` grew from 5,325,344 to 5,453,760 bytes across t
 
 The bootstrap compiler is temporarily pinned to v0.5.145 to avoid the v0.5.146 macOS directory-reading regression. The pin will move to v0.5.147 after publication.
 
+## Known issues
+
+- **`long double` constants are refused on ARM64.** With `--via-tape` for Linux and Windows ARM64, a constant such as `1.5L` stops the compiler with `CXM-m2-fp-uninitialized`; so does the comparison `1.5L < 2.5L` with the default backend for Linux ARM64. No program with a wrong value is made. Introduced in v0.5.142. See KI-154-LD1 in [known-issues-v0.5.154.md](known-issues-v0.5.154.md) for workarounds.
+
 ## Verification
 
 All 13 previously recorded pointer-width refusals were resolved without extending their deadlines. The Linux x86_64 width matrix matched all 400 cases. The backend comparison now checks the module inventory: 151 modules across six targets, with 897 dual successes, seven registered splits and two known dual failures. CI retired Namespace runner labels in favor of GitHub-hosted runners.

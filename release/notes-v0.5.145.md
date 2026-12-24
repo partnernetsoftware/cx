@@ -35,6 +35,10 @@ Both backends intentionally reject p05 (`CXM-thread-local-unsupported`) and q18 
 
 W2a now tests Linux join after the worker has already exited and cleared its thread ID, in addition to the blocking case. Windows stack work remains open under `C1-W2a-win-stack-145` for v0.5.146. The base library seal remains deferred to v0.5.147.
 
+## Known issues
+
+- **`long double` constants are refused on ARM64.** With `--via-tape` for Linux and Windows ARM64, a constant such as `1.5L` stops the compiler with `CXM-m2-fp-uninitialized`; so does the comparison `1.5L < 2.5L` with the default backend for Linux ARM64. No program with a wrong value is made. Introduced in v0.5.142. See KI-154-LD1 in [known-issues-v0.5.154.md](known-issues-v0.5.154.md) for workarounds.
+
 ## Size report
 
 Unsigned sizes in bytes. The Windows slice is uncompressed; Unix slices are compressed.

@@ -49,6 +49,7 @@ In the M3-1 prototype, gzip compressed the PE payload to 33,811 bytes versus 85,
 
 - The base library seal is deferred to v0.5.147.
 - Linux arm64 does not yet support `dlopen` host interoperation. A dedicated diagnostic is planned for v0.5.145 and the port for v0.5.146.
+- **`long double` constants are refused on ARM64.** With `--via-tape` for Linux and Windows ARM64, a constant such as `1.5L` stops the compiler with `CXM-m2-fp-uninitialized`; so does the comparison `1.5L < 2.5L` with the default backend for Linux ARM64. No program with a wrong value is made. Introduced in v0.5.142. See KI-154-LD1 in [known-issues-v0.5.154.md](known-issues-v0.5.154.md) for workarounds.
 
 ## Freeze evidence
 
