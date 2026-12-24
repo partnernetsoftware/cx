@@ -27,6 +27,16 @@ static int open_flags(int f) {
     return r;
 }
 
+static long file_control(int fd, int cmd, long arg) {
+    if (cmd != 50) return fcntl(fd, cmd, (int)arg);
+    char link[40]; /* F_GETPATH */
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    long n = readlink(link, (char *)arg, 1023);
+    if (n < 0) return -1;
+    ((char *)arg)[n] = 0;
+    return 0;
+}
+
 static void on_svc(int sig, siginfo_t *info, void *context) {
     char *uc = (char *)context;
     long *x = (long *)(uc + UC_REGS);
@@ -43,7 +53,7 @@ static void on_svc(int sig, siginfo_t *info, void *context) {
     case 59: r = execve((const char *)x[0], (char **)x[1], (char **)x[2]); break;
     case 73: r = munmap((void *)x[0], (size_t)x[1]); break;
     case 90: r = dup2((int)x[0], (int)x[1]); break;
-    case 92: r = fcntl((int)x[0], (int)x[1], (int)x[2]); break;
+    case 92: r = file_control((int)x[0], (int)x[1], x[2]); break;
     case 339: { /* only the mode, at its place in struct stat of macOS */
         struct stat st;
         r = fstat((int)x[0], &st);
@@ -62,7 +72,7 @@ static void on_svc(int sig, siginfo_t *info, void *context) {
     *(long *)(uc + UC_PC) += 4;
 }
 
-static long lib_fcntl(long fd, long cmd, long arg) { return fcntl((int)fd, (int)cmd, (int)arg); }
+static long lib_fcntl(long fd, long cmd, long arg) { return file_control((int)fd, (int)cmd, arg); }
 static long lib_openat(long dir, long path, long flags, long mode) {
     return openat((int)dir == -2 ? AT_FDCWD : (int)dir, (const char *)path, open_flags((int)flags), (int)mode);
 }
