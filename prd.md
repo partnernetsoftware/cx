@@ -4,11 +4,11 @@
 
 | Field | Value |
 |---|---|
-| Active | `v0.5.154` |
-| Latest released | `v0.5.153` |
+| Active | `v0.5.155` |
+| Latest released | `v0.5.154` |
 | Logic arm (`cx.com`) | Active default (`~/.local/share/cx-lgc/<tag>/cx.com`) |
 | NN arm (`cx-nn.com`) | Paused (no active release target) |
-| Spec version | Current (`v0.5.154`; history lives in `release/` and `git log`) |
+| Spec version | Current (`v0.5.155`; history lives in `release/` and `git log`) |
 
 Single source for what cx is, where things are, what is done and what is next. Rules for agents
 are in `AGENTS.md`. Product vision and positioning: `docs/BLUEPRINT.md` (this file wins on
@@ -56,9 +56,9 @@ This index registers maintained design documents; the roadmap below tracks the r
 
 ## 3. Roadmap
 
-Historical releases through `v0.5.152` are archived in `release/notes-v*.md` and `git log`.
+Historical releases through `v0.5.153` are archived in `release/notes-v*.md` and `git log`.
 
 | Version | Scope | Exit gate |
 |---|---|---|
-| v0.5.153 | Released: Tentative definitions and integer conversion | Signed public assets verified |
-| v0.5.154 | Active: Function table boundary regression coverage | Native regression tests and candidate performance gates |
+| v0.5.154 | Released: Function table boundary regression coverage | Signed public assets verified |
+| v0.5.155 | Active: Allocator safety, weak object linkage and Tape hot-path performance | Native regression tests and candidate performance gates |
