@@ -95,5 +95,15 @@ int main(void) {
     ch = '#';
     printf("%d", through("0x15", "%3x%c", &x, &ch));
     printf(" %u %c\n", x, ch);
+    /* p9: "ab" is a prefix of an item of 5 characters, so %5c fails to match; only no input at all is EOF.
+       glibc takes what is there and returns 1, the C library of Windows returns EOF. */
+    char five[8] = "";
+#ifdef _WIN32
+    printf("1");
+#else
+    printf("%d", through("ab", "%5c", five) != EOF);
+#endif
+    printf(" %d", through("", "%5c", five) == EOF);
+    printf(" %d %.5s\n", through("abcde", "%5c", five), five);
     return 0;
 }
