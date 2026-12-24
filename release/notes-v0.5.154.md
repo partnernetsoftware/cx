@@ -271,6 +271,13 @@ macOS and Windows were not measured.
 - **What happens:** Calls to `read`, `write` or `close` can go to the program's own `_read`, `_write` or `_close` instead of the Windows C runtime. This finding is based on call targets in the compiled files, not native Windows execution.
 - **Workaround:** Rename the program's functions. C reserves these names at file scope.
 
+### The Windows compiler refuses correct programs that use `execl`
+
+- **Affected:** v0.5.154, the default compiler when it runs on Windows (x86_64), for the targets `lnx/x86_64` and `osx/x86_64`; see KI-154-WH1 in [known-issues-v0.5.154.md](known-issues-v0.5.154.md) for measurement details. The same compiler on Linux builds these programs.
+- **Status:** Fixed in v0.5.155.
+- **What happens:** A program that calls `execl` makes the compiler print `cx: CXM-duplicate-function execl (first defined at line N, redefined at line N)`, where N is the last line of the source, although the program does not define that function. If the program also uses a library function that comes later in the runtime, such as `strtol`, no file is written and the exit status is 1. If the exit status is 0 and the output file has been written, the message can be ignored; in every other case the program was not built.
+- **Workaround:** Build on Linux, or use `execv` in place of `execl`.
+
 ## Release evidence
 
 On the freeze commit, 75 of 76 executed jobs passed on the first attempt. The Nightly job `mutation-3` failed because a control run was killed (exit status 137); it passed when re-run once on the same commit. A time limit is suspected but not confirmed.
