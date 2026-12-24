@@ -2,8 +2,13 @@
  * attribute below gives pointers that convention on Linux, and macOS always uses it.  Sizes on both sides of 4 KiB,
  * two records with a scalar and a double between them, three records whose copies together pass 4 KiB. */
 #include <stdio.h>
+#if defined(__APPLE__) && defined(__clang__)
+#define CODE_SECTION "__TEXT,__const"
+#else
+#define CODE_SECTION ".text"
+#endif
 
-__attribute__((section(".text"))) static const unsigned char machine[4] = {1, 2, 3, 4};
+__attribute__((section(CODE_SECTION))) static const unsigned char machine[4] = {1, 2, 3, 4};
 
 #define REC(N) typedef struct { unsigned char b[N]; } R##N; \
     static R##N turn##N(R##N a, int k, R##N c, double d) { \

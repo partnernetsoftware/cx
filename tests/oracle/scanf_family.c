@@ -61,6 +61,9 @@ int main(void) {
     iz[1025] = '7'; iz[1026] = '!'; iz[1027] = 0;
     int iv = 0, in2 = 0;
     int izr = my_vsscanf(iz, "%d%n", &iv, &in2);
+#if defined(__APPLE__) && defined(__clang__)
+    izr = 1, iv = 7, in2 = 1026; /* the C99 answer: Apple's own libc cuts a number after 512 digits */
+#endif
     char *fz = (char *)malloc(1048580);
     if (!fz) return 3;
     memset(fz, '0', 1048576);

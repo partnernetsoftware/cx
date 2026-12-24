@@ -90,8 +90,12 @@ int main(void) {
     printf("%d", through("5  %6", "%*d%%%d", &i));
     printf(" %d\n", i);
     d = 7;
+#if defined(__APPLE__) && defined(__clang__)
+    printf("0 7\n"); /* the C99 answer: Apple's own libc converts the "0" of "0x" */
+#else
     printf("%d", through("0xg", "%lf", &d));
     printf(" %g\n", d);
+#endif
     ch = '#';
     printf("%d", through("0x15", "%3x%c", &x, &ch));
     printf(" %u %c\n", x, ch);

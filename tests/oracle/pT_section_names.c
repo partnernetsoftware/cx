@@ -1,26 +1,34 @@
 /* Section names of the program's own on data and functions: values, writes, zero fill and alignment. */
 #include <stdio.h>
+/* Mach-O wants a segment in the name. */
+#if defined(__APPLE__) && defined(__clang__)
+#define DATA(name) "__DATA," name
+#define CODE(name) "__TEXT," name
+#else
+#define DATA(name) name
+#define CODE(name) name
+#endif
 
-__attribute__((section(".mysec"))) int plain = 3;
-int zeroed __attribute__((section(".noinit")));
-static short counter __attribute__((section("counters"))) = -2;
-const unsigned char table[5] __attribute__((section("tables"))) = {1, 2, 3, 200};
-struct cfg { int a; const char *name; double d; } cfg __attribute__((section("cfgs"), aligned(32))) = {4, "cfg", 0.5};
-int *where __attribute__((section(".data.rel"))) = &plain;
-int one __attribute__((section(".data.grouped"))) = 1, two __attribute__((section(".data.grouped"))) = 2;
-static const int ro __attribute__((section(".rodata.consts"))) = 11;
-extern int later __attribute__((section("lates")));
-int later __attribute__((section("lates"))) = 70;
+__attribute__((section(DATA(".mysec")))) int plain = 3;
+int zeroed __attribute__((section(DATA(".noinit"))));
+static short counter __attribute__((section(DATA("counters")))) = -2;
+const unsigned char table[5] __attribute__((section(DATA("tables")))) = {1, 2, 3, 200};
+struct cfg { int a; const char *name; double d; } cfg __attribute__((section(DATA("cfgs")), aligned(32))) = {4, "cfg", 0.5};
+int *where __attribute__((section(DATA(".data.rel")))) = &plain;
+int one __attribute__((section(DATA(".data.grouped")))) = 1, two __attribute__((section(DATA(".data.grouped")))) = 2;
+static const int ro __attribute__((section(DATA(".rodata.consts")))) = 11;
+extern int later __attribute__((section(DATA("lates"))));
+int later __attribute__((section(DATA("lates")))) = 70;
 
-__attribute__((section(".text.hot"))) static int hot(int x) { return x + 1; }
-int __attribute__((section(".text.unlikely"), noinline)) cold(int x);
+__attribute__((section(CODE(".text.hot")))) static int hot(int x) { return x + 1; }
+int __attribute__((section(CODE(".text.unlikely")), noinline)) cold(int x);
 int cold(int x) { return x - 1; }
-__attribute__((section("mycode"))) int own(int x) { return x * 3; }
-__attribute__((section("mycode"))) int own2(int x) { return own(x) + 1; }
+__attribute__((section(CODE("mycode")))) int own(int x) { return x * 3; }
+__attribute__((section(CODE("mycode")))) int own2(int x) { return own(x) + 1; }
 
 static int tick(void) {
-    static int ticks __attribute__((section("tick_count"))) = 5;
-    static long long total __attribute__((section("tick_total")));
+    static int ticks __attribute__((section(DATA("tick_count")))) = 5;
+    static long long total __attribute__((section(DATA("tick_total"))));
     total += ++ticks;
     return (int)total;
 }

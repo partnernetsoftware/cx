@@ -34,7 +34,7 @@ int main(void) {
     for (i = 0; i < 4; i++) printf("%u %x\n", hosts[i], hosts[i]);
 
     /* in_addr_t is unsigned */
-    printf("%d %d %d %d\n", (int)sizeof INADDR_ANY, INADDR_ANY - 1 > 0, INADDR_LOOPBACK > -1, INADDR_NONE == -1);
+    printf("%d %d %d %d\n", (int)sizeof(INADDR_ANY), INADDR_ANY - 1 > 0, INADDR_LOOPBACK > -1, INADDR_NONE == -1);
     printf("%lld %lld\n", (long long)INADDR_BROADCAST, (long long)-INADDR_LOOPBACK);
     printf("%llu %d\n", (unsigned long long)INADDR_NONE + 1, INADDR_BROADCAST / 2 == 0x7fffffff);
     printf("%d %d\n", _Generic(INADDR_LOOPBACK, unsigned int: 1, default: 0), _Generic(MAP_FIXED, int: 1, default: 0));
