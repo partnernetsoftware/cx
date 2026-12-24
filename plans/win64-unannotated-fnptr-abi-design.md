@@ -162,11 +162,10 @@ arguments by position in `rdi..r9` and on the stack with the slot count in `r10d
   result in `xmm0`; mutants: legacy-win64-fast-no-range-check, -float-param, -no-magic, -record-result.
 - Record results follow MS x64 on both sides (v0.5.142, `Legacy-Exempt: W64-fnptr-sret`). A record of
   1, 2, 4 or 8 bytes comes back in `rax`; any other size travels through the hidden pointer in `rcx`, with
-  position p in MS slot p + 1. The caller passes the bridge the CX result ring in `r11`
-  (`__cx_ms_bridge<N>r`; `<N>v` for a record in `rax`) or, past 1024 bytes, a per-call-site buffer
-  (`<N>b`), so the result has the lifetime of a CX record result. The entry of a record-returning
-  function copies the record its body returns to the hidden pointer and returns that pointer, or loads
-  the small record into `rax`. `tests/oracle/pC_fnptr_sret_host_cast.c` runs on both backends. The `FARPROC`
+  position p in MS slot p + 1. As for every CX call with a record result, the caller has the address of a
+  place in its frame in `rbx`; the bridge passes it as the hidden pointer (`__cx_ms_bridge<N>b`) or stores
+  `rax` there (`<N>v`). The entry of a record-returning function gives its body the hidden pointer in
+  `rbx`, or a buffer of its own and loads the small record into `rax`. `tests/oracle/pC_fnptr_sret_host_cast.c` runs on both backends. The `FARPROC`
   warning and the `x64_ms_check` FP restriction are unchanged.
 - Record arguments follow the same rules as on Tape. A call with a record in a slot always takes the bridge,
   because the legacy body expects the record's address; the entry (`cx_pe64_ms_entry`, the parameter's bit set in
