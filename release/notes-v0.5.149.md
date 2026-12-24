@@ -50,6 +50,7 @@ Release files: `cx.com`, `SHA256SUMS.txt` and `cx.com.prov.tsv`.
   - Default Windows x86_64 silent wrong value (emulated): calls through a function pointer with a parenthesized `float` parameter whose name matches a standard type name that is not declared in scope (observed for `intptr_t`, `size_t`, `uint8_t`, `ptrdiff_t`, `FILE`, `int32_t`, and `ssize_t`) followed by another `float` parameter passed the argument incorrectly (regardless of return type). Workaround: remove the parentheses or use a different parameter name.
   - Default ARM64 compile-time refusals: `double (N)[3]` (name >= 64 chars), `double ((int))` / `double ((void))` / `double ((T))` / `double (((T)))`, and `register` parameters before `...` in function-parameter callbacks (workaround: remove `register`, remove redundant parentheses, or shorten the name).
   - Default x86_64 compile-time refusals: `double ((v)[3])` (workaround: remove redundant parentheses) and `__signed__ char v` (workaround: use `signed`).
+- **Input read ahead is lost for the next program.** When a program has read part of a file from standard input and ends by `return` from `main` or by `exit`, the next program that reads the same input, as in `(./first_line; cat) < file`, misses up to 8192 bytes. No error is reported. Call `fclose(stdin)` before the program ends. Introduced in v0.5.148. See KI-154-ST1 in [known-issues-v0.5.154.md](known-issues-v0.5.154.md).
 
 ## Size report
 

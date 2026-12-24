@@ -41,6 +41,8 @@ Measured in earlier releases through v0.5.147. The relevant source files are unc
 
 On Windows, programs built with Tape that call `mktime` failed at startup in v0.5.147 (`0xC0000139`; the executable imported `mktime` from `kernel32.dll`). The relevant mapping and UCRT import list are unchanged in v0.5.148, which was not retested on native Windows. Workaround: use the default backend with an explicit `TZ`.
 
+- **Input read ahead is lost for the next program.** When a program has read part of a file from standard input and ends by `return` from `main` or by `exit`, the next program that reads the same input, as in `(./first_line; cat) < file`, misses up to 8192 bytes. No error is reported. Call `fclose(stdin)` before the program ends. Introduced in v0.5.148. See KI-154-ST1 in [known-issues-v0.5.154.md](known-issues-v0.5.154.md).
+
 ## Size report
 
 The unsigned six-target `cx.com` is 5,766,528 bytes, 71,488 bytes above the size baseline. It exceeded both the step and cumulative reporting limits. The mini bootstrap is 796,352 bytes, 11,968 bytes over its ratchet. These size limits are report-only.
