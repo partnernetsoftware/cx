@@ -125,8 +125,11 @@ Tape (`src/cx_lower_x64.cx`, `tape_lower_x64_pe64`) is the reference implementat
   per function: it saves `rbx, rsi, rdi, r12-r15, xmm6-xmm15`, builds the Tape argument block and
   returns floating results in `xmm0`; a variadic entry spills `rcx..r9` and copies 32 slots.
   Record results follow the MS rules: 1, 2, 4 or 8 bytes in `rax`, any other size through the hidden
-  pointer (`rcx` in, `rax` out); shape result codes 3-7. Functions with by-value record parameters or
-  `long double` keep the Tape convention on both sides and are not reachable from host code. Taking the address of a function without a
+  pointer (`rcx` in, `rax` out); shape result codes 3-7. A record argument of 1, 2, 4 or 8 bytes is loaded into
+  its slot at the call; the entry's shape sets its bit in both masks, and the entry stores the slot in its home
+  (or finds it on the caller's stack) and passes the body that address. Any other size is passed as the address
+  of a 16-byte aligned copy. A record among the anonymous arguments of a variadic pointer call is refused
+  (`CXM-win64-fnptr`). Functions with `long double` keep the Tape convention on both sides and are not reachable from host code. Taking the address of a function without a
   prototype, or an entry name over 63 bytes, is refused. Each stub and thunk has its own .pdata entry and UNWIND_INFO, emitted
   from the prologue it describes: a stub uses rbp as frame register (it realigns rsp); a thunk lists its
   pushes, both allocations and the xmm6-xmm15 saves.
@@ -163,8 +166,17 @@ arguments by position in `rdi..r9` and on the stack with the slot count in `r10d
   (`__cx_ms_bridge<N>r`; `<N>v` for a record in `rax`) or, past 1024 bytes, a per-call-site buffer
   (`<N>b`), so the result has the lifetime of a CX record result. The entry of a record-returning
   function copies the record its body returns to the hidden pointer and returns that pointer, or loads
-  the small record into `rax`. `tests/oracle/pC_fnptr_sret_host_cast.c` runs on both backends. Record
-  parameters, the `FARPROC` warning and the `x64_ms_check` FP restriction are unchanged.
+  the small record into `rax`. `tests/oracle/pC_fnptr_sret_host_cast.c` runs on both backends. The `FARPROC`
+  warning and the `x64_ms_check` FP restriction are unchanged.
+- Record arguments follow the same rules as on Tape. A call with a record in a slot always takes the bridge,
+  because the legacy body expects the record's address; the entry (`cx_pe64_ms_entry`, the parameter's bit set in
+  both masks) gives it the address of the home or stack slot. A 1, 2, 4 or 8 byte record among variable
+  arguments is the slot's value in every call, direct or through a pointer, and `va_arg` yields the slot's address;
+  other sizes are passed as the address of a copy. `tests/win64-record-va.c` checks calls between CX functions, to
+  a DLL and back, on the default backend; Tape still refuses such a pointer call (`CXM-win64-fnptr`). A cast to a pointer type accepts any
+  prototype and a floating or record result; the call checks each argument. `tests/win64-record-abi.c` runs both
+  backends and the MSVC reference against `win64rec.dll` (`tests/win64-record-abi-host.c`) in Windows Behavioural:
+  ten sizes from 1 to 24 bytes as first, stack and callback argument, result and callback result.
 
 Out of scope: direct-call convention, register allocation, other targets.
 

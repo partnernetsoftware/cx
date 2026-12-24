@@ -58,3 +58,16 @@ __asm__(".text\n.globl dirty_call\n.hidden dirty_call\n.type dirty_call, %functi
         "    blr x9\n    ldp x29, x30, [sp], #16\n    ret\n    .ltorg\n.size dirty_call, .-dirty_call\n");
 #endif
 int c_dirty(int (*cb)(_Bool, unsigned char, short, int)) { return dirty_call(cb, 0) * 10000 + dirty_call(cb, 1); }
+/* The other way round, x86_64 callers extend char and short to int and Clang code relies on it: H_NARROW reads each
+ * argument as an int, as Clang compiles a + b * 3 + c * 5 + d * 7.  GCC extends again, so the machine code is here.
+ * H_NARROW_STACK does the same with its seventh and eighth argument.  AAPCS64 leaves this to the callee. */
+#ifdef __x86_64__
+__asm__(".text\n.globl h_narrow\n.type h_narrow, @function\nh_narrow:\n"
+        "    leal (%rsi,%rsi,2), %eax\n    addl %edi, %eax\n    leal (%rdx,%rdx,4), %edx\n    addl %edx, %eax\n"
+        "    imull $7, %ecx, %ecx\n    addl %ecx, %eax\n    ret\n.size h_narrow, .-h_narrow\n"
+        ".globl h_narrow_stack\n.type h_narrow_stack, @function\nh_narrow_stack:\n"
+        "    imull $3, 16(%rsp), %eax\n    addl 8(%rsp), %eax\n    ret\n.size h_narrow_stack, .-h_narrow_stack\n");
+#else
+int h_narrow(signed char a, unsigned char b, short c, unsigned short d) { return a + b * 3 + c * 5 + d * 7; }
+int h_narrow_stack(int a, int b, int c, int d, int e, int f, short g, unsigned char h) { return g + h * 3; }
+#endif

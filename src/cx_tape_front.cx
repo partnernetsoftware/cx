@@ -458,6 +458,7 @@ struct FeFunction {
     int record[FE_MAX_ARGS]; /* sid + 1 for by-value parameters */
     int has_record, priority[2], definition, cb, unit;
     int strong, weak_bodies; /* a strong definition seen; weak definitions emitted (the first is the fallback) */
+    const char *def_pos;
     int prototype; /* Visible file-scope signature; old-style definitions have only an ABI cb. */
     int referenced, ref_unit, implicit_arity;
     /* a function value was taken (its address escapes to pointer calls or host code) */
@@ -607,6 +608,7 @@ struct FeSwitch {
     int *labels;
 };
 
+static const char *g_fe_src_start = 0;
 typedef struct {
     const char *p;
     const char *posix_limit;
@@ -659,7 +661,7 @@ typedef struct {
     const char *cur_fn_pos; /* the current function's name in the source, the location of its frame checks */
     int win_pe;
     int win_x64; /* win/x86_64: function-pointer values are MS x64 entries (__cxmse.*), pointer calls MS */
-    int sysv_host; /* Host pointer values and calls: SysV (1) or AAPCS64 (2, Linux and Windows) */
+    int sysv_host; /* Host pointer values and calls: SysV (1) or AAPCS64 (2; macOS has its own stack layout) */
     int sv_args;   /* > 0 while parsing the arguments of a SysV pointer call */
     int (*abi_const)(const char *, int, int64_t *);
     int hw_stack;
@@ -937,7 +939,11 @@ static int fe_global_slot(Fe *f, const char *name, int unit, int fallback) {
     return external;
 }
 
+/* A visible enumeration constant hides the object of the same name. */
 static int fe_find_glob(Fe *f, const char *name) {
+    int kind;
+    fe_binding(f, name, &kind);
+    if (kind == 2) return -1;
     return fe_global_slot(f, name, f->unit, 1);
 }
 
@@ -3822,19 +3828,21 @@ static void fe_stdio_sscanf(Fe *f) {
     f->last_dbl = f->last_uns = f->last_u32 = 0;
 }
 
-static void fe_stdio_strtol(Fe *f, int uns) {
+/* ARGC is 1 for atoll: no end pointer, base 10. */
+static void fe_stdio_strtol(Fe *f, int uns, int argc) {
     int sp = f->next_off, args[3];
-    for (int i = 0; i < 3 && !f->err; i++) {
+    for (int i = 0; i < argc && !f->err; i++) {
         fe_assign_value(f);
         if (f->last_dbl) {
             if (i < 2) { fprintf(stderr, "cx: CXM-fp-ptr-arg: strtol arg %d\n", i); f->err = 1; return; }
             fe_normalize(f, FT_INT);
         }
         args[i] = fe_spill_arg(f);
-        if (!fe_eat(f, i == 2 ? ")" : ",")) f->err = 1;
+        if (!fe_eat(f, i == argc - 1 ? ")" : ",")) f->err = 1;
     }
     if (f->err) return;
-    for (int i = 0; i < 3; i++) fprintf(f->out, "load64 r%d r7 %d\n", i, args[i]);
+    for (int i = 0; i < argc; i++) fprintf(f->out, "load64 r%d r7 %d\n", i, args[i]);
+    if (argc == 1) fputs("imm r1 0\nimm r2 10\n", f->out);
     fputs("imm r6 32\nshl64 r2 r2 r6\nshr64 r2 r2 r6\n", f->out);
     fprintf(f->out, "imm r3 %d\n", !uns);
     fe_stdio_call(f, "__tape_strtol");
@@ -3899,7 +3907,14 @@ static int fe_stdio_builtin(Fe *f, const char *name) {
     }
     if (!strcmp(name, "sscanf")) { fe_stdio_sscanf(f); return 1; }
     if (!strcmp(name, "strtol") || !strcmp(name, "strtoul")) {
-        fe_stdio_strtol(f, name[5] == 'u'); return 1;
+        fe_stdio_strtol(f, name[5] == 'u', 3); return 1;
+    }
+    int wide = builtin_strtoll_kind(name);
+    if (wide) {
+        int uns = wide == 3;
+        fe_stdio_strtol(f, uns, wide == 2 ? 1 : 3);
+        fe_tag(f, uns ? FT_LLONG | FT_UNSIGNED : FT_LLONG);
+        return 2;
     }
     int fmt = !strcmp(name, "printf") ? 0 : !strcmp(name, "snprintf") ? 1 :
               !strcmp(name, "sprintf") ? 2 : !strcmp(name, "fprintf") ? 3 : -1;
@@ -3985,6 +4000,7 @@ static int fe_stdio_builtin(Fe *f, const char *name) {
 
 /* Each variadic argument occupies one aligned Tape word. A va_list holds
  * its cursor; passing it to a helper passes the address of that cursor. */
+static int fe_ms_slot_record(Fe *f, int sid);
 static int fe_va_builtin(Fe *f, const char *name) {
     int op = !strcmp(name, "va_start") ? 1 : !strcmp(name, "va_arg") ? 2 :
              !strcmp(name, "va_copy") ? 3 : !strcmp(name, "va_end") ? 4 : 0;
@@ -4030,7 +4046,8 @@ static int fe_va_builtin(Fe *f, const char *name) {
         int record = fe_record_type(f);
         if (record >= 0) {
             if (f->symbols.structs[record]->incomplete || !fe_eat(f, ")")) { f->err = 1; return 1; }
-            fprintf(f->out, "load64 r1 r0 0\nimm r2 8\nadd64 r2 r1 r2\nstore64 r0 0 r2\nload64 r0 r1 0\n");
+            fprintf(f->out, "load64 r1 r0 0\nimm r2 8\nadd64 r2 r1 r2\nstore64 r0 0 r2\n%s\n",
+                    f->win_x64 && fe_ms_slot_record(f, record) ? "mov r0 r1" : "load64 r0 r1 0");
             fe_record_result(f, record);
             return 1;
         }
@@ -4078,14 +4095,53 @@ static int fe_win_import_shape(Fe *f, int fi, int proto) {
 /* win/x86_64 function pointers (plans/win64-unannotated-fnptr-abi-design.md T2/T3).  A pointer value is
  * the MS x64 entry thunk __cxmse.<shape>.<label> of the function, and a call through a pointer goes through
  * the MS x64 marshaling stub __cxms.<shape> with the target in r5.  The shape names the argument count,
- * the double and float argument masks, the floating result (0, 1 double, 2 float) and variadic.  Shapes
- * with by-value records or long double stay in the Tape convention on both sides: such functions are not
- * reachable from host code. */
+ * the double and float argument masks, the floating result (0, 1 double, 2 float) and variadic.  A record
+ * argument of 1, 2, 4 or 8 bytes travels by value in its slot (in an entry's shape its bit is set in both
+ * masks); any other record travels as the address of a caller-owned copy.  Shapes with long double stay in
+ * the Tape convention on both sides: such functions are not reachable from host code. */
 static int fe_ms_sig_ok(Fe *f, const FeCallback *sig) {
     if (sig->nargs >= FE_MAX_ARGS || sig->ret_dbl == FE_FWIDE) return 0;
     for (int i = 0; i < sig->nargs; i++)
-        if (fe_type_sid(f, sig->params[2 * i]) >= 0 || fe_type_fp(sig->params[2 * i]) == FE_FWIDE) return 0;
+        if (fe_type_fp(sig->params[2 * i]) == FE_FWIDE) return 0;
     return 1;
+}
+
+/* the size of record SID when the MS x64 convention passes it by value in a slot, else 0 */
+static int fe_ms_slot_record(Fe *f, int sid) {
+    int size = sid >= 0 ? f->symbols.structs[sid]->size : 0;
+    return size == 1 || size == 2 || size == 4 || size == 8 ? size : 0;
+}
+
+/* r0 = the address of a record argument of a pointer call: make it the slot's value if it has one.  Any
+ * other record keeps its address until fe_ms_record_copies. */
+static void fe_ms_record_arg(Fe *f, int sid) {
+    int size = fe_ms_slot_record(f, sid);
+    if (size) fe_load_width(f, size, "r0", "r0", 0);
+}
+
+/* Point the record arguments of a pointer call at copies the callee may write to.  This runs once every
+ * argument is evaluated, so the copies sit above the last spill at END, outside the FE_FRAME_SZ budget
+ * of the expression.  A sole argument is in r0, the others in their spill slots.  Returns the new end. */
+static int fe_ms_record_copies(Fe *f, const FeCallback *sig, const int *arg_off, int nargs, int end) {
+    for (int a = 0; a < nargs && a < sig->nargs; a++) {
+        int sid = fe_type_sid(f, sig->params[2 * a]);
+        if (sid < 0 || fe_ms_slot_record(f, sid)) continue;
+        FeStruct *s = f->symbols.structs[sid];
+        int dst = fe_aligned(end, s->align > 16 ? s->align : 16);
+        if (s->size > FE_HELPER_SPACE - dst) {
+            fprintf(stderr, "cx: CXM-win64-fnptr: more than %d bytes of records passed by value through a function pointer\n",
+                    FE_HELPER_SPACE);
+            f->err = 1;
+            return end;
+        }
+        end = dst + fe_aligned(s->size, 8);
+        if (nargs > 1) tf_ld64(f->out, arg_off[a]);
+        fe_copy_from_r0(f, "r7", dst, s->size);
+        fprintf(f->out, "imm r2 %d\nadd64 r0 r7 r2\n", dst);
+        if (nargs > 1) fprintf(f->out, "store64 r7 %d r0\n", arg_off[a]);
+    }
+    fe_need(f, end);
+    return end;
 }
 
 /* the result code of a shape: 0 integer or none, 1 double, 2 float, 3 a record returned through the
@@ -4111,6 +4167,16 @@ static int fe_builtin_address(Fe *f, const char *reg, const char *name, int n) {
     else if ((n == 4 && !strncmp(name, "getc", 4)) || (n == 5 && !strncmp(name, "fgetc", 5)))
         shape = "n1.d0.f0.r0.v0", sv_shape = "i.i";
     else if (n == 7 && !strncmp(name, "getchar", 7)) shape = "n0.d0.f0.r0.v0", sv_shape = "i.";
+    else if ((n == 6 && !strncmp(name, "strtol", 6)) || (n == 7 && !strncmp(name, "strtoll", 7)))
+        label = "__tape_strtol_fn", shape = "n3.d0.f0.r0.v0", sv_shape = "i.iii";
+    else if ((n == 7 && !strncmp(name, "strtoul", 7)) || (n == 8 && !strncmp(name, "strtoull", 8)))
+        label = "__tape_strtoul_fn", shape = "n3.d0.f0.r0.v0", sv_shape = "i.iii";
+    else if (n == 5 && !strncmp(name, "atoll", 5))
+        label = "__tape_atoll_fn", shape = "n1.d0.f0.r0.v0", sv_shape = "i.i";
+    else if (n == 6 && !strncmp(name, "strtod", 6))
+        label = "__tape_strtod_fn", shape = "n2.d0.f0.r1.v0", sv_shape = "d.ii";
+    else if (n == 6 && !strncmp(name, "strtof", 6))
+        label = "__tape_strtof_fn", shape = "n2.d0.f0.r2.v0", sv_shape = "f.ii";
     else if (n == 6 && !strncmp(name, "strlen", 6)) shape = "n1.d0.f0.r0.v0", sv_shape = "i.i";
     else return 0;
     char vlabel[32];
@@ -4128,7 +4194,8 @@ static int fe_builtin_address(Fe *f, const char *reg, const char *name, int n) {
     return 1;
 }
 
-static int fe_sv_shape(Fe *f, char *out, size_t cap, const FeCallback *sig, int nargs, uint32_t dbl, uint32_t flt);
+static int fe_sv_shape(Fe *f, char *out, size_t cap, const FeCallback *sig, int nargs, uint32_t dbl, uint32_t flt,
+                       uint32_t word);
 
 /* the value of function FI as a pointer: its MS entry on win/x86_64, its SysV entry on lnx/x86_64 with
  * host libraries, else its label */
@@ -4138,13 +4205,13 @@ static void fe_fn_address(Fe *f, const char *reg, int fi) {
     const struct FeFunction *fn = &f->symbols.functions[fi];
     const FeCallback *sig = &f->callbacks.cb[fn->cb];
     if (f->sysv_host && strcmp(fn->name, "__tape_linux_sigret")) {
-        if (fn->cb && sig->variadic && f->sv_args && !f->win_pe) {
+        if (fn->cb && sig->variadic && f->sv_args && !f->win_pe && !(f->darwin && f->sysv_host == 2)) {
             /* a host caller passes variadic arguments by class; CX reads them by slot */
             fprintf(stderr, "cx: CXM-sysv-variadic-callback: %s is variadic and cannot be called from host code\n", fn->name);
             f->err = 1;
             return;
         }
-        if (!fn->cb || sig->variadic || !fe_sv_shape(f, shape, sizeof shape, sig, sig->nargs, sig->pdbl, sig->pflt)) {
+        if (!fn->cb || sig->variadic || !fe_sv_shape(f, shape, sizeof shape, sig, sig->nargs, sig->pdbl, sig->pflt, 0)) {
             fprintf(f->out, ".lea %s %s\n", reg, target);
             return;
         }
@@ -4155,7 +4222,7 @@ static void fe_fn_address(Fe *f, const char *reg, int fi) {
         fprintf(f->out, ".lea %s __cxsve.%s.%s\n", reg, shape, target);
         return;
     }
-    if (!f->win_x64 || !fn->cb || fn->has_record || !fe_ms_sig_ok(f, sig)) {
+    if (!f->win_x64 || !fn->cb || !fe_ms_sig_ok(f, sig)) {
         if (f->win_x64 && !fn->cb) {
             fprintf(stderr, "cx: CXM-win64-fnptr: the address of %s needs a prototype on win/x86_64\n", fn->name);
             f->err = 1;
@@ -4163,7 +4230,10 @@ static void fe_fn_address(Fe *f, const char *reg, int fi) {
         fprintf(f->out, ".lea %s %s\n", reg, target);
         return;
     }
-    fe_ms_shape(shape, sizeof shape, sig->nargs, sig->pdbl, sig->pflt, fe_ms_ret(f, sig), sig->variadic);
+    uint32_t rec = 0;
+    for (int a = 0; a < sig->nargs; a++)
+        if (fe_ms_slot_record(f, fe_type_sid(f, sig->params[2 * a]))) rec |= 1u << a;
+    fe_ms_shape(shape, sizeof shape, sig->nargs, sig->pdbl | rec, sig->pflt | rec, fe_ms_ret(f, sig), sig->variadic);
     /* Tape symbols keep 63 bytes; a truncated entry name could bind the wrong body */
     if (8 + strlen(shape) + 1 + strlen(target) > 63) {
         fprintf(stderr, "cx: CXM-win64-fnptr: the MS x64 entry name of %s exceeds 63 bytes\n", fn->name);
@@ -4213,6 +4283,7 @@ static int fe_sv_mark(Fe *f, int sid, int base, int *eight, int depth) {
 static int fe_a64_hfa(Fe *f, int sid, int *fp, int *count, int depth) {
     if (sid < 0 || depth > 8) return 0;
     FeStruct *s = f->symbols.structs[sid];
+    int base = *count, most = base;
     for (int i = 0; i < s->nfields; i++) {
         FeField *fl = &s->fields[i];
         int type = fl->type, n = 1;
@@ -4236,7 +4307,10 @@ static int fe_a64_hfa(Fe *f, int sid, int *fp, int *count, int depth) {
             *fp = t;
             ++*count;
         }
+        if (*count > most) most = *count;
+        if (s->is_union) *count = base; /* its members overlap: the largest one counts */
     }
+    *count = most;
     return 1;
 }
 
@@ -4267,9 +4341,12 @@ static int fe_sv_record(Fe *f, int type, char *out) {
     return 1;
 }
 
-/* the shape of a call of NARGS arguments of SIG (DBL / FLT: the floating arguments as passed) into OUT;
- * 0 when it has no SysV shape (long double, or too long for a 63-byte symbol) */
-static int fe_sv_shape(Fe *f, char *out, size_t cap, const FeCallback *sig, int nargs, uint32_t dbl, uint32_t flt) {
+/* the shape of a call of NARGS arguments of SIG (DBL / FLT: the floating arguments as passed; WORD: the 4-byte
+ * integers among those without a prototype) into OUT; 0 when it has no SysV shape (long double, or too long for a
+ * 63-byte symbol).  osx/arm64 packs named stack arguments, so an INTEGER one there is w, h or b when it has 4, 2 or
+ * 1 bytes; '_' comes before the first unnamed argument. */
+static int fe_sv_shape(Fe *f, char *out, size_t cap, const FeCallback *sig, int nargs, uint32_t dbl, uint32_t flt,
+                       uint32_t word) {
     if (nargs >= FE_MAX_ARGS || sig->ret_dbl == FE_FWIDE || cap < 64) return 0;
     char *o = out, *end = out + 40;
     int rec = fe_sv_record(f, sig->ret_type, o);
@@ -4277,14 +4354,26 @@ static int fe_sv_shape(Fe *f, char *out, size_t cap, const FeCallback *sig, int 
     if (!rec) strcpy(o, sig->ret_dbl == FE_F64 ? "d" : sig->ret_dbl == FE_F32 ? "f" : "v");
     o += strlen(o);
     *o++ = '.';
+    int apple = f->darwin && f->sysv_host == 2, ngrn = 0;
     for (int i = 0; i < nargs; i++) {
         if (o >= end) return 0;
+        if (apple && sig->variadic && i == sig->nargs) *o++ = '_', apple = 0;
         int type = i < sig->nargs ? sig->params[2 * i] : 0;
         if (type && fe_type_fp(type) == FE_FWIDE) return 0;
         int arec = type ? fe_sv_record(f, type, o) : 0;
         if (arec < 0) return 0;
-        if (arec) { o += strlen(o); continue; }
-        *o++ = (dbl >> i & 1) ? 'd' : (flt >> i & 1) ? 'f' : 'i';
+        if (arec) {
+            int regs = *o == 'M' ? 1 : *o == 'S' ? (f->symbols.structs[fe_type_sid(f, type)]->size + 7) / 8 : 0;
+            ngrn = ngrn + regs <= 8 ? ngrn + regs : 8;
+            o += strlen(o);
+            continue;
+        }
+        *o = (dbl >> i & 1) ? 'd' : (flt >> i & 1) ? 'f' : 'i';
+        if (*o == 'i' && ngrn++ >= 8 && apple) {
+            int size = type ? fe_shape_size(type) : word >> i & 1 ? 4 : 8;
+            *o = size == 4 ? 'w' : size == 2 ? 'h' : size == 1 ? 'b' : 'i';
+        }
+        o++;
     }
     *o = 0;
     return 1;
@@ -4363,9 +4452,11 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
     int base = f->next_off, nargs = 0;
     int implicit_args = 1;
     /* floating arguments of this call as passed (after conversion and promotion), for __cxms */
-    uint32_t ms_dbl = 0, ms_flt = 0;
+    uint32_t ms_dbl = 0, ms_flt = 0, sv_word = 0;
     int ms_ok = !name && f->win_x64 && fe_ms_sig_ok(f, sig);
     int sv_ok = !name && f->sysv_host;
+    /* Clang code reads a char or short argument as an int: x86_64 SysV and macOS ARM64 pointer calls, macOS imports */
+    int host_ext = name ? f->darwin && fe_dimp_find_unit(name, f->unit) : f->sysv_host == 1 || (f->sysv_host == 2 && f->darwin);
     if (sv_ok) f->sv_args++;
     int type = sig->ret_type, ret = fe_type_sid(f, type);
     int result = base, arg_off[FE_MAX_ARGS];
@@ -4395,8 +4486,10 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
             if (sig_id) sig = &f->callbacks.cb[sig_id];
             if (fi < 0 && nargs < sig->nargs)
                 record = fe_type_sid(f, sig->params[2 * nargs]) + 1;
-            if (record) fe_record_value(f, record - 1);
-            else {
+            if (record) {
+                fe_record_value(f, record - 1);
+                if (ms_ok && !f->err) fe_ms_record_arg(f, record - 1);
+            } else {
                 int keep = f->next_off;
                 fe_assignment(f);
                 if (implicit_slot >= 0 && (f->last_type & ~FT_QUALS) != FT_INT)
@@ -4405,20 +4498,30 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
                 int sid = f->place ? fe_type_sid(f, f->last_type) : -1;
                 int variadic = sig->nargs < 0 || (sig->variadic && nargs >= sig->nargs);
                 if (sid >= 0 && variadic) {
-                    if (ms_ok || sv_ok) {
-                        fputs(ms_ok ? "cx: CXM-win64-fnptr: a record passed by value through a variadic function pointer\n"
-                                    : "cx: CXM-sysv-fnptr: a record passed by value through a variadic function pointer\n", stderr);
+                    if (sv_ok) {
+                        fputs("cx: CXM-sysv-fnptr: a record passed by value through a variadic function pointer\n", stderr);
                         f->err = 1;
                         break;
                     }
                     if (fe_flag_record(f, sid)) { fe_atomic_error(f, "atomic_flag argument"); break; }
-                    FeStruct *s = f->symbols.structs[sid];
-                    int dst = fe_aligned(f->next_off, s->align);
-                    int end = dst + fe_aligned(s->size, 8);
-                    if (end > FE_FRAME_SZ - 8) { f->err = 1; break; }
-                    fe_copy_from_r0(f, "r7", dst, s->size);
-                    fprintf(f->out, "imm r2 %d\nadd64 r0 r7 r2\n", dst);
-                    fe_slots(f, end);
+                    if (f->win_x64 && (ms_ok || sig->variadic) && fe_ms_slot_record(f, sid)) {
+                        /* a host caller or callee has this record itself in the slot, so va_arg reads it there */
+                        fe_ms_record_arg(f, sid);
+                    } else {
+                        FeStruct *s = f->symbols.structs[sid];
+                        /* MS x64: the copy behind a record argument is 16-aligned */
+                        int dst = fe_aligned(f->next_off, f->win_x64 && s->align < 16 ? 16 : s->align);
+                        int end = dst + fe_aligned(s->size, 8);
+                        if (end > FE_FRAME_SZ - 8) {
+                            fprintf(stderr, "cx: CXM-variadic-record: the variable arguments of one call need more than %d bytes of record copies\n",
+                                    FE_FRAME_SZ - 8);
+                            f->err = 1;
+                            break;
+                        }
+                        fe_copy_from_r0(f, "r7", dst, s->size);
+                        fprintf(f->out, "imm r2 %d\nadd64 r0 r7 r2\n", dst);
+                        fe_slots(f, end);
+                    }
                 } else {
                     fe_rvalue(f);
                     if (!fe_type_is_pointer(f->last_type)) f->next_off = keep;
@@ -4426,9 +4529,13 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
                     if (f->err) break;
                     if (ovf_op && nargs < 3) ovf_ty[nargs] = f->last_dbl ? 0 : f->last_type;
                     uint32_t bit = 1u << nargs;
+                    if (sv_ok && fe_int_type(f->last_type) && fe_shape_size(f->last_type) <= 4) sv_word |= bit;
                     int fp = (sig->pdbl & bit) ? FE_F64 : (sig->pflt & bit) ? FE_F32 : 0;
                     if (nargs < sig->nargs && sig->params[2 * nargs] == FT_BOOL)
                         fe_normalize(f, FT_BOOL);
+                    else if (host_ext && !f->last_dbl && nargs < sig->nargs &&
+                             fe_int_type(sig->params[2 * nargs]) && fe_shape_size(sig->params[2 * nargs]) < 4)
+                        fe_normalize(f, sig->params[2 * nargs] & ~FT_QUALS); /* the caller extends char and short */
                     else if (f->last_dbl == FE_FWIDE && !fp) { f->err = 1; break; }
                     else if (fp) fe_fp_convert(f, "r0", f->last_dbl, fp, f->last_uns);
                     else if (variadic && f->last_dbl == FE_F32)
@@ -4507,6 +4614,8 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
         return;
     }
     if (sig_id) sig = &f->callbacks.cb[sig_id];
+    if (ms_ok) outgoing = fe_ms_record_copies(f, sig, arg_off, nargs, outgoing);
+    if (f->err) return;
     if (nargs >= 2) {
         tf_ld64(f->out, arg_off[0]);
         fprintf(f->out, "load64 r1 r7 %d\n", arg_off[1]);
@@ -4523,8 +4632,8 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
     int stride = nargs > 2 ? outgoing : 0;
     if (!f->hw_stack || (!name && sig->variadic)) {
         /* Raw protocol and indirect fprintf use the helper workspace. */
-        stride = FE_FRAME_SZ;
-        fe_need(f, FE_HELPER_SPACE);
+        stride = outgoing > FE_FRAME_SZ ? outgoing : FE_FRAME_SZ;
+        fe_need(f, stride + FE_HELPER_SPACE - FE_FRAME_SZ);
     } else if (sig->variadic) {
         stride = outgoing;
         fe_need(f, stride + FE_MAX_ARGS * 8);
@@ -4557,7 +4666,8 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
                  tape_pe64_crt_iat_off(target) < 0) {
             const FeCallback *wsig = &f->callbacks.cb[proto];
             f->symbols.functions[fi].referenced = 1;
-            if (!wsig->variadic && wsig->nargs <= 20 && fe_ms_sig_ok(f, wsig) && fe_type_sid(f, wsig->ret_type) < 0) {
+            if (!wsig->variadic && wsig->nargs <= 20 && !f->symbols.functions[fi].has_record && fe_ms_sig_ok(f, wsig) &&
+                fe_type_sid(f, wsig->ret_type) < 0) {
                 char wshape[96];
                 fe_ms_shape(wshape, sizeof wshape, wsig->nargs, wsig->pdbl, wsig->pflt, fe_ms_ret(f, wsig), 0);
                 fprintf(f->out, "call __cxwi.%s.%s\n", wshape, target);
@@ -4575,7 +4685,7 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
             char shape[96];
             fe_ms_shape(shape, sizeof shape, nargs, ms_dbl, ms_flt, fe_ms_ret(f, sig), sig->variadic || sig->nargs < 0);
             fprintf(f->out, "call __cxms.%s\n", shape);
-        } else if (sv_ok && !(f->win_pe && sig->variadic) && fe_sv_shape(f, sv_shape, sizeof sv_shape, sig, nargs, ms_dbl, ms_flt)) {
+        } else if (sv_ok && !(f->win_pe && sig->variadic) && fe_sv_shape(f, sv_shape, sizeof sv_shape, sig, nargs, ms_dbl, ms_flt, sv_word)) {
             if (member) fprintf(f->out, "load64 r5 r7 %d\n", live - stride);
             if (sig->variadic) {
                 /* Variadic CX functions are emitted as raw Tape labels (no SysV entry stub),
@@ -5273,6 +5383,10 @@ static int fe_builtin_type(Fe *f, const char *name) {
     if (result == 'h') return FT_SHORT | FT_UNSIGNED;
     if (result == 'u') return FT_UINT;
     if (result == 'v') return FT_VOID;
+    if (!strcmp(name, "strtoll") || !strcmp(name, "atoll")) return FT_LLONG;
+    if (!strcmp(name, "strtoull")) return FT_LLONG | FT_UNSIGNED;
+    if (!strcmp(name, "strtof")) return FT_FLOAT;
+    if (!strcmp(name, "tmpfile")) return FT_FILE_PTR;
     if (f->darwin) {
         int type = fe_darwin_result(name);
         if (type) return type;
@@ -5379,7 +5493,7 @@ static int fe_memory_builtin(Fe *f, const char *name) {
     return 1;
 }
 
-enum { FE_NUM_DEC = 1, FE_NUM_TRIG = 2, FE_NUM_MATH = 4, FE_NUM_EXTRA = 8, FE_NUM_HYP = 16, FE_NUM_HYP_MATH = 20 };
+enum { FE_NUM_DEC = 1, FE_NUM_TRIG = 2, FE_NUM_MATH = 4, FE_NUM_EXTRA = 8, FE_NUM_HYP = 16, FE_NUM_HYP_MATH = 20, FE_NUM_LDEC = 128 };
 
 /* These are target runtime source, not host math calls. The same Tape parser
  * and lowerers translate the binary64 kernels for both supported targets. */
@@ -5389,6 +5503,8 @@ static const struct FeNumericCall {
     int need, argc, integer;
 } fe_numeric_calls[] = {
     {"strtod", "__tape_strtod", FE_NUM_DEC, 2, 3},
+    {"strtof", "__tape_strtof", FE_NUM_DEC, 2, 3},
+    {"strtold", "__tape_strtold", FE_NUM_LDEC, 2, 3},
     {"atof", "__tape_atof", FE_NUM_DEC, 1, 1},
     {"sin", "__tap_sin", FE_NUM_TRIG, 1, 0},
     {"cos", "__tap_cos", FE_NUM_TRIG, 1, 0},
@@ -5426,9 +5542,20 @@ static const struct FeNumericCall *fe_numeric_row(const char *name) {
     return 0;
 }
 
+enum {
+    FPX_ALLOC = 1, FPX_ENV = 2, FPX_FILE = 4, FPX_POLL = 8, FPX_CWD = 16,
+    FPX_DUP2 = 32, FPX_TTY = 64, FPX_TEMP = 128, FPX_QSORT = 256,
+    FPX_TIME = 512, FPX_TIME_HELPERS = 1024, FPX_TIME_FORMAT = 2048, FPX_STRCPY = 4096,
+    FPX_FGETS = 8192, FPX_STRING = 16384, FPX_DIR = 32768,
+    FPX_HASH = 65536, FPX_RUNV = 131072, FPX_REALPATH = 262144, FPX_ATEXIT = 524288,
+    FPX_EXECVP = 1048576, FPX_REMOVE = 2097152, FPX_PATH_JOIN = 4194304,
+    FPX_LINUX_TIME = 8388608, FPX_LINUX_CLOCK = 16777216, FPX_LINUX_SYSTEM = 33554432
+};
+
 static void fe_numeric_needs(Fe *f, const struct FeNumericCall *p) {
     f->numeric_need |= p->need;
     if (p->need & FE_NUM_EXTRA) f->numeric_need |= FE_NUM_MATH;
+    if (p->need & FE_NUM_LDEC) { f->numeric_need |= FE_NUM_DEC; if (!f->darwin) f->posix_pending |= FPX_ALLOC; }
 }
 
 static int fe_numeric_builtin(Fe *f, const char *name) {
@@ -5445,24 +5572,32 @@ static int fe_numeric_builtin(Fe *f, const char *name) {
     if (n == 2) fprintf(f->out, "mov r1 r0\nload64 r0 r7 %d\n", first);
     f->next_off = first;
     fe_numeric_needs(f, p);
-    if (p->entry) fe_stdio_call(f, p->entry);
+    if (p->entry) {
+        if (!strcmp(name, "strtold")) {
+            if (fe_long_double(f) == FT_DOUBLE) {
+                fe_stdio_call(f, "__tape_strtod");
+                fe_value_type(f, FE_F64, 0, 0);
+            } else {
+                fe_stdio_call(f, "__tape_strtold");
+                int off = fe_wide_slot(f);
+                fprintf(f->out, "store64 r7 %d r0\nstore64 r7 %d r1\n", off, off + 8);
+                fe_wide_addr(f, "r0", off);
+                fe_value_type(f, FE_FWIDE, 0, 0);
+            }
+            return 1;
+        }
+        fe_stdio_call(f, p->entry);
+    }
     else if (!strcmp(name, "fabs"))
         fputs("imm r1 9223372036854775807\nand64 r0 r0 r1\n", f->out);
     else
         fputs(".lea r1 __tape_invpi\nimm r2 2\nshl64 r0 r0 r2\nadd64 r1 r1 r0\n.ld r0 r1 0 4\n", f->out);
-    fe_value_type(f, !p->entry && p->need ? 0 : FE_F64, 0, 0);
+    int is_f32 = !strcmp(name, "strtof");
+    fe_value_type(f, !p->entry && p->need ? 0 : is_f32 ? FE_F32 : FE_F64, 0, 0);
+    if (is_f32) f->last_type = FT_FLOAT;
     return 1;
 }
 
-enum {
-    FPX_ALLOC = 1, FPX_ENV = 2, FPX_FILE = 4, FPX_POLL = 8, FPX_CWD = 16,
-    FPX_DUP2 = 32, FPX_TTY = 64, FPX_TEMP = 128, FPX_QSORT = 256,
-    FPX_TIME = 512, FPX_TIME_HELPERS = 1024, FPX_TIME_FORMAT = 2048, FPX_STRCPY = 4096,
-    FPX_FGETS = 8192, FPX_STRING = 16384, FPX_DIR = 32768,
-    FPX_HASH = 65536, FPX_RUNV = 131072, FPX_REALPATH = 262144, FPX_ATEXIT = 524288,
-    FPX_EXECVP = 1048576, FPX_REMOVE = 2097152, FPX_PATH_JOIN = 4194304,
-    FPX_LINUX_TIME = 8388608, FPX_LINUX_CLOCK = 16777216, FPX_LINUX_SYSTEM = 33554432
-};
 #define FPX_ABORT       (1ULL << 26)
 #define FPX_CFMAKERAW   (1ULL << 27)
 #define FPX_NET_ENDIAN  (1ULL << 28)
@@ -5483,6 +5618,7 @@ enum {
 #define FPX_WIN_STAT    (1ULL << 43)
 #define FPX_WIN_SPAWN   (1ULL << 44)
 #define FPX_WIN_UNDER   (1ULL << 45) /* no text: FPX_RMTREE includes cx_rmtree_under */
+#define FPX_TMPFILE     (1ULL << 46)
 #define FPX_WIN_ONLY    (FPX_WIN_SOCK | FPX_WIN_PATH | FPX_WIN_STAT | FPX_WIN_SPAWN)
 
 static void fe_sleep_needs_nanosleep(Fe *f, int n);
@@ -5637,7 +5773,7 @@ static const struct FePosixCall fe_posix_calls[] = {
     {"chmod", FPX_WIN_PATH, FT_INT}, {"chdir", FPX_WIN_PATH, FT_INT}, {"stat", FPX_WIN_STAT, FT_INT}, {"__cxrt_win_spawn_suspend", FPX_WIN_SPAWN, FT_INT},
     {"sleep", FPX_SLEEP, FT_UINT, "nanosleep"}, {"usleep", FPX_USLEEP, 0, "nanosleep"},
     {"fopen", FPX_FILE, FT_FILE_PTR}, {"fclose", FPX_FILE, 0},
-    {"fdopen", FPX_FILE, FT_FILE_PTR}, {"fflush", FPX_FILE, 0},
+    {"fdopen", FPX_FILE, FT_FILE_PTR}, {"tmpfile", FPX_TMPFILE | FPX_FILE | FPX_ENV, FT_FILE_PTR}, {"fflush", FPX_FILE, 0},
     {"getc", FPX_FILE, 0}, {"fgetc", FPX_FILE, 0}, {"getchar", FPX_FILE, 0}, {"ungetc", FPX_FILE, FT_INT},
     {"fgets", FPX_FGETS, 0},
     {"feof", FPX_FILE, 0}, {"ferror", FPX_FILE, 0}, {"clearerr", FPX_FILE, FT_VOID}, {"rewind", FPX_FILE, FT_VOID},
@@ -5658,7 +5794,7 @@ static const struct FePosixCall fe_posix_calls[] = {
     {"strncpy", FPX_STRING, 0}, {"memchr", FPX_STRING, 0},
     {"memmove", FPX_STRING, 0}, {"atoi", FPX_STRING, 0},
     {"atol", FPX_STRING, 0}, {"strtok", FPX_STRING, 0},
-    {"strspn", FPX_STRING, FT_ULONG}, {"strcspn", FPX_STRING, FT_ULONG}, {"strpbrk", FPX_STRING, FT_PTR}, {"strcat", FPX_STRING, FT_PTR},
+    {"strspn", FPX_STRING, FT_ULONG}, {"strcspn", FPX_STRING, FT_ULONG}, {"strpbrk", FPX_STRING, FT_PTR}, {"strcat", FPX_STRING, FT_PTR}, {"strncat", FPX_STRING, FT_PTR},
     {"isdigit", FPX_STRING, 0}, {"isalpha", FPX_STRING, 0},
     {"isalnum", FPX_STRING, 0}, {"isspace", FPX_STRING, 0},
     {"isxdigit", FPX_STRING, 0}, {"tolower", FPX_STRING, 0},
@@ -6148,28 +6284,38 @@ static void fe_linux_time_bind(Fe *f) {
 /* kernel32.dll functions the Windows runtime fragments call without a declaration. A declaration or
  * definition in the program is found first; otherwise the image imports the name. All arguments are
  * integers or pointers and travel as 64-bit words. */
-static const struct FeKernelCall { const char *name; int nargs, result; } fe_kernel_calls[] = {
-    {"CloseHandle", 1, FT_INT}, {"WaitForSingleObject", 2, FT_UINT}, {"TerminateProcess", 2, FT_INT},
-    {"GetExitCodeProcess", 2, FT_INT}, {"FindFirstFileA", 2, FT_LONG}, {"FindNextFileA", 2, FT_INT},
-    {"FindClose", 1, FT_INT}, {"GetCurrentDirectoryW", 2, FT_UINT}, {"GetFileAttributesA", 1, FT_UINT},
-    {"MultiByteToWideChar", 6, FT_INT}, {"WideCharToMultiByte", 8, FT_INT}, {"CreateFileW", 7, FT_LONG},
-    {"GetFinalPathNameByHandleW", 4, FT_UINT}, {"GetVolumeInformationByHandleW", 8, FT_INT},
-    {"GetFileInformationByHandle", 2, FT_INT}, {"GetFileInformationByHandleEx", 4, FT_INT},
-    {"SetFileInformationByHandle", 4, FT_INT}, {"OpenFileById", 6, FT_LONG}, {"CreateFileA", 7, FT_LONG}, {"CreateProcessA", 10, FT_INT}
+static const struct FeKernelCall { const char *name; int nargs, result; const char *imp; int kind; } fe_kernel_calls[] = {
+    {"CloseHandle", 1, FT_INT, 0, 0}, {"WaitForSingleObject", 2, FT_UINT, 0, 0}, {"TerminateProcess", 2, FT_INT, 0, 0},
+    {"GetExitCodeProcess", 2, FT_INT, 0, 0}, {"FindFirstFileA", 2, FT_LONG, 0, 0}, {"FindNextFileA", 2, FT_INT, 0, 0},
+    {"FindClose", 1, FT_INT, 0, 0}, {"GetCurrentDirectoryW", 2, FT_UINT, 0, 0}, {"GetFileAttributesA", 1, FT_UINT, 0, 0},
+    {"MultiByteToWideChar", 6, FT_INT, 0, 0}, {"WideCharToMultiByte", 8, FT_INT, 0, 0}, {"CreateFileW", 7, FT_LONG, 0, 0}, {"_open_osfhandle", 2, FT_INT, 0, 0},
+    {"GetFinalPathNameByHandleW", 4, FT_UINT, 0, 0}, {"GetVolumeInformationByHandleW", 8, FT_INT, 0, 0},
+    {"GetFileInformationByHandle", 2, FT_INT, 0, 0}, {"GetFileInformationByHandleEx", 4, FT_INT, 0, 0},
+    {"SetFileInformationByHandle", 4, FT_INT, 0, 0}, {"OpenFileById", 6, FT_LONG, 0, 0}, {"CreateFileA", 7, FT_LONG, 0, 0}, {"CreateProcessA", 10, FT_INT, 0, 0},
+    {"__cx_win_create_file_w", 7, FT_LONG, "CreateFileW", 1},
+    {"__cx_win_close_handle", 1, FT_INT, "CloseHandle", 1},
+    {"__cx_win_open_osfhandle", 2, FT_INT, "_open_osfhandle", 2},
+    {"__cx_win_get_last_error", 0, FT_UINT, "GetLastError", 2},
+    {"__cx_win_delete_file_w", 1, FT_INT, "DeleteFileW", 2},
+    {"__cx_win_move_file_ex_w", 3, FT_INT, "MoveFileExW", 2},
+    {"__cx_win_get_final_path_w", 4, FT_UINT, "GetFinalPathNameByHandleW", 1},
+    {"__cx_win_wc2mb", 8, FT_INT, "WideCharToMultiByte", 1}
 };
 
 static int fe_kernel_builtin(Fe *f, const char *name) {
     for (unsigned i = 0; i < sizeof fe_kernel_calls / sizeof fe_kernel_calls[0]; i++) {
         const struct FeKernelCall *k = &fe_kernel_calls[i];
         if (strcmp(k->name, name)) continue;
+        const char *sym = k->imp ? k->imp : name;
         int params[20];
         char shape[64], label[128];
         for (int a = 0; a < k->nargs; a++) { params[2 * a] = FT_LONG; params[2 * a + 1] = 0; }
         int cb = fe_callback_fp(f, k->nargs, 0, 0, 0, k->result, 0, params);
-        if (k->nargs <= 4) snprintf(label, sizeof label, "__cxw4.%s", name);
+        if (k->kind == 2) snprintf(label, sizeof label, "__cxu.%s", sym);
+        else if (k->nargs <= 4) snprintf(label, sizeof label, k->kind == 1 ? "__cxw4k.%s" : "__cxw4.%s", sym);
         else {
             fe_ms_shape(shape, sizeof shape, k->nargs, 0, 0, 0, 0);
-            snprintf(label, sizeof label, "__cxwi.%s.%s", shape, name);
+            snprintf(label, sizeof label, k->kind == 1 ? "__cxwik.%s.%s" : "__cxwi.%s.%s", shape, sym);
         }
         fe_call(f, label, -1, cb, 0, -1);
         return 1;
@@ -6314,8 +6460,6 @@ static int fe_posix_builtin(Fe *f, const char *name) {
 
 static char *fe_numeric_copy(char *dst, const char *p, const char *end) {
     static const char trig_lookup[] = "cx_trig_invpi[CX_TRIG_LIMBS - 1 - k]";
-    /* The embedded decimal source is minified (tools/gen-libc-embed.cx): no indentation. */
-    static const char wide_division[] = "if (i >= 64) hi |= 1UL << (i - 64);\nelse ";
     while (p < end) {
         const char *prefix = 0;
         int n = 0;
@@ -6327,13 +6471,6 @@ static char *fe_numeric_copy(char *dst, const char *p, const char *end) {
         } else if (!strncmp(p, "cx_trig_", 8)) { prefix = "__tt_"; n = 8; }
         else if (!strncmp(p, "CX_TRIG_LIMBS", 13)) { prefix = "48"; n = 13; }
         else if (!strncmp(p, "CX_TRIG_RADIX", 13)) { prefix = "16777216"; n = 13; }
-        else if (!strncmp(p, "\nif (quad) {\n", 13)) {
-            const char *tail = strstr(p, "\nif (midpoint < 0 || (midpoint == 0 && (sticky || (q & 1)))) q++;");
-            if (tail && tail < end) { p = tail; continue; }
-        } else if (!strncmp(p, ", hi = 0;", 9)) { p += 8; continue; }
-        else if (!strncmp(p, wide_division, sizeof wide_division - 1)) {
-            p += sizeof wide_division - 1; continue;
-        }
         if (prefix) {
             int len = (int)strlen(prefix);
             memcpy(dst, prefix, len);
@@ -6363,7 +6500,7 @@ static void fe_numeric_trig_table(Fe *f, const char *p) {
 
 static int fe_numeric_next(Fe *f, unsigned *done, char **owned) {
     f->p = "";
-    unsigned next = f->numeric_need & ~FE_NUM_HYP & ~*done;
+    unsigned next = f->numeric_need & ~(FE_NUM_HYP | FE_NUM_LDEC) & ~*done;
     if (!next) return 0;
     unsigned stage = next & (0u - next);
     *done |= stage;
@@ -6408,16 +6545,45 @@ static int fe_numeric_next(Fe *f, unsigned *done, char **owned) {
         /* Two 96-limb workspaces, the range flag and the unused significand word are
          * private to this call. The exact converter writes IEEE bits, which are also Tape's
          * FP values; ERANGE as glibc: tininess after rounding on x86_64, before on arm64. */
-        fprintf(f->out, "__tape_strtod:\nimm r2 768\nadd64 r3 r7 r2\nmov r2 r7\n"
+        const char *erange =
+            f->darwin ? ".lea r6 __cx_errno\nimm r4 34\n.st r6 0 r4 4\n"
+            : f->win_pe ? "mov r3 r0\nmov r4 r1\ncall _errno\nimm r2 34\n.st r0 0 r2 4\nmov r0 r3\nmov r1 r4\n"
+                      : ".lea r6 __cx_errno\nimm r4 34\nstore64 r6 0 r4\n";
+        fprintf(f->out, "__tape_strtod:\nimm r4 0\njump __tape_strto_go\n"
+                "__tape_strtof:\nimm r4 1\n__tape_strto_go:\nimm r2 768\nadd64 r3 r7 r2\nmov r2 r7\n"
                 "imm r6 1552\nadd64 r7 r7 r6\nstore64 r7 16 r2\nstore64 r7 24 r3\n"
-                "imm r4 0\nstore64 r7 32 r4\nimm r4 %d\nstore64 r7 40 r4\n"
+                "store64 r7 32 r4\nimm r4 %d\nstore64 r7 40 r4\n"
                 "imm r6 1536\nadd64 r4 r2 r6\nimm r6 0\nstore64 r4 0 r6\nstore64 r7 48 r4\n"
                 "imm r6 8\nadd64 r4 r4 r6\nstore64 r7 56 r4\ncall __td_strto\n"
                 "imm r6 1552\nsub64 r7 r7 r6\nload64 r1 r7 1536\njumpz r1 __tape_strtod_ok\n%s"
-                "__tape_strtod_ok:\nret\n__tape_atof:\nimm r1 0\njump __tape_strtod\n", !rt->arm64,
-                f->darwin ? ".lea r6 __cx_errno\nimm r4 34\n.st r6 0 r4 4\n"
-                : f->win_pe ? "mov r3 r0\nmov r4 r1\ncall _errno\nimm r2 34\n.st r0 0 r2 4\nmov r0 r3\nmov r1 r4\n"
-                          : ".lea r6 __cx_errno\nimm r4 34\nstore64 r6 0 r4\n");
+                "__tape_strtod_ok:\nret\n__tape_atof:\nimm r1 0\njump __tape_strtod\n", !rt->arm64, erange);
+        if (f->numeric_need & FE_NUM_LDEC) {
+            const char *m_fn = f->darwin ? ".d.malloc" : "malloc";
+            const char *f_fn = f->darwin ? ".d.free" : "free";
+            fprintf(f->out, "__tape_strtold:\nstore64 r7 0 r0\nstore64 r7 8 r1\n"
+                    "imm r6 48\nadd64 r7 r7 r6\nimm r0 21760\ncall %s\n"
+                    "imm r6 48\nsub64 r7 r7 r6\njumpz r0 __tape_strtold_oom\nstore64 r7 40 r0\nmov r2 r0\n"
+                    "imm r6 10880\nadd64 r3 r2 r6\nload64 r0 r7 0\nload64 r1 r7 8\n"
+                    "imm r6 0\nstore64 r7 16 r6\nstore64 r7 24 r6\nstore64 r7 32 r6\n"
+                    "imm r6 16\nadd64 r4 r7 r6\nimm r6 48\nadd64 r7 r7 r6\n"
+                    "store64 r7 16 r2\nstore64 r7 24 r3\n"
+                    "imm r5 %d\nstore64 r7 32 r5\nimm r5 %d\nstore64 r7 40 r5\n"
+                    "store64 r7 48 r4\nimm r6 8\nadd64 r4 r4 r6\nstore64 r7 56 r4\n"
+                    "call __td_strto\nimm r6 48\nsub64 r7 r7 r6\nstore64 r7 0 r0\n"
+                    "load64 r0 r7 40\nimm r6 48\nadd64 r7 r7 r6\ncall %s\n"
+                    "imm r6 48\nsub64 r7 r7 r6\nload64 r0 r7 0\nload64 r1 r7 16\n"
+                    "jumpz r1 __tape_strtold_ok\n%s__tape_strtold_ok:\n",
+                    m_fn, rt->arm64 ? 3 : 2, !rt->arm64, f_fn, erange);
+            if (!rt->arm64)
+                fputs("imm r2 65535\nand64 r1 r0 r2\nload64 r0 r7 24\nret\n", f->out);
+            else
+                fputs("imm r2 65535\nand64 r1 r0 r2\nimm r2 48\nshl64 r1 r1 r2\n"
+                      "load64 r2 r7 32\nimm r3 281474976710655\nand64 r2 r2 r3\n"
+                      "or64 r1 r1 r2\nload64 r0 r7 24\nret\n", f->out);
+            fputs("__tape_strtold_oom:\nload64 r1 r7 8\njumpz r1 __tape_strtold_oom_ret\n"
+                  "load64 r2 r7 0\nstore64 r1 0 r2\n__tape_strtold_oom_ret:\n"
+                  "imm r0 0\nimm r1 0\nret\n", f->out);
+        }
     }
     size_t n = strlen(b);
     *owned = malloc((size_t)(end - a) + n + 1);
@@ -6649,6 +6815,75 @@ static const char *fe_win_source(Fe *f, const char *prim, const char *text) {
     return s;
 }
 
+static const char cx_tmpfile_lnx_src[] =
+    "static unsigned long __cx_tf_seq;\n"
+    "FILE *tmpfile(void) {\n"
+    "    char path[64];\n"
+    "    int pid = getpid();\n"
+    "    for (int tries = 0; tries < 64; tries++) {\n"
+    "        unsigned long n = ++__cx_tf_seq;\n"
+    "        snprintf(path, sizeof path, \"/%s/cx_tf_%d_%lu\", \"tmp\", pid, n);\n"
+    "        int fd = open(path, 0x00c2, 0600);\n"
+    "        if (fd >= 0) {\n"
+    "            if (unlink(path) != 0) { close(fd); return 0; }\n"
+    "            FILE *fp = fdopen(fd, \"w+b\");\n"
+    "            if (fp) return fp;\n"
+    "            close(fd);\n"
+    "            return 0;\n"
+    "        }\n"
+    "    }\n"
+    "    return 0;\n"
+    "}\n";
+static const char cx_tmpfile_osx_src[] =
+    "static unsigned long __cx_tf_seq;\n"
+    "FILE *tmpfile(void) {\n"
+    "    char path[64];\n"
+    "    int pid = getpid();\n"
+    "    for (int tries = 0; tries < 64; tries++) {\n"
+    "        unsigned long n = ++__cx_tf_seq;\n"
+    "        snprintf(path, sizeof path, \"/%s/cx_tf_%d_%lu\", \"tmp\", pid, n);\n"
+    "        int fd = open(path, 0x0a02, 0600);\n"
+    "        if (fd >= 0) {\n"
+    "            if (unlink(path) != 0) { close(fd); return 0; }\n"
+    "            FILE *fp = fdopen(fd, \"w+b\");\n"
+    "            if (fp) return fp;\n"
+    "            close(fd);\n"
+    "            return 0;\n"
+    "        }\n"
+    "    }\n"
+    "    return 0;\n"
+    "}\n";
+static const char cx_tmpfile_win_src[] =
+    "static unsigned long __cx_tf_seq;\n"
+    "FILE *tmpfile(void) {\n"
+    "    const char *dir = getenv(\"TEMP\");\n"
+    "    if (!dir || !dir[0]) dir = getenv(\"TMP\");\n"
+    "    if (!dir || !dir[0]) dir = \".\";\n"
+    "    int pid = getpid();\n"
+    "    char path[260];\n"
+    "    unsigned short wb[260];\n"
+    "    for (int tries = 0; tries < 64; tries++) {\n"
+    "        unsigned long n = ++__cx_tf_seq;\n"
+    "        int plen = snprintf(path, sizeof path, \"%s\\\\cx_tf_%d_%lu.tmp\", dir, pid, n);\n"
+    "        if (plen < 0 || plen >= (int)sizeof path) { errno = 38; return 0; }\n"
+    "        if (__cx_u8_u16(path, wb, 260) < 0) { errno = 38; return 0; }\n"
+    "        int fd = _wopen(wb, 0x8542, 0x0180);\n"
+    "        if (fd >= 0) {\n"
+    "            __cx_file *s = malloc(sizeof(__cx_file));\n"
+    "            if (!s) { close(fd); errno = 12; return 0; }\n"
+    "            s->fd = fd; s->flags = 0; s->access = 2; s->rpos = 0; s->rlen = 0; s->unget = -1;\n"
+    "            return (FILE *)s;\n"
+    "        }\n"
+    "    }\n"
+    "    return 0;\n"
+    "}\n";
+static const char cx_strto_fn_src[] =
+    "long __tape_strtol_fn(const char *s, char **e, int b) { return strtol(s, e, b); }\n"
+    "unsigned long __tape_strtoul_fn(const char *s, char **e, int b) { return strtoul(s, e, b); }\n"
+    "long long __tape_atoll_fn(const char *s) { return atoll(s); }\n";
+static const char cx_strtof_fn_src[] =
+    "double __tape_strtod_fn(const char *s, char **e) { return strtod(s, e); }\n"
+    "float __tape_strtof_fn(const char *s, char **e) { return strtof(s, e); }\n";
 static int fe_emit_posix(Fe *f) {
     uint64_t pending = f->posix_pending & ~f->posix_emitted & ~FPX_WIN_UNDER;
     if (f->darwin) {
@@ -6671,6 +6906,9 @@ static int fe_emit_posix(Fe *f) {
         if (!f->symbols.fn_base && f->symbols.nfuncs) f->symbols.fn_user_n = f->symbols.nfuncs;
         f->symbols.fn_base = f->symbols.nfuncs;
     }
+    if (group == FPX_TMPFILE) { f->p = f->darwin ? cx_tmpfile_osx_src : f->win_pe ? cx_tmpfile_win_src : cx_tmpfile_lnx_src; return 1; }
+    if (group == (1ULL << 60)) { f->p = cx_strto_fn_src; return 1; }
+    if (group == (1ULL << 61)) { f->p = cx_strtof_fn_src; return 1; }
     if (group == FPX_ALLOC) {
         if (f->win_pe) {
             f->p = "char *strdup(const char *s) { unsigned long n = strlen(s) + 1; char *p = (char *)malloc(n); if (p) memcpy(p, s, n); return p; }\n";
@@ -6936,7 +7174,7 @@ static int fe_emit_posix(Fe *f) {
                 /* The two process primitives the shared fragment leaves to its backend. */
                 static const char prim[] =
                     "static long __cx_win_create_out(const char *path, void *sa) {\n"
-                    "  return (long)CreateFileA(path, 0x40000000, 3, sa, 2, 128, 0); }\n"
+                    "  return (long)CreateFileA(path, 0x40000000, 7, sa, 2, 128, 0); }\n"
                     "static int __cx_win_spawn(char *cmd, void *si, void *pi) {\n"
                     "  return CreateProcessA(0, cmd, 0, 0, 1, 0, 0, 0, si, pi); }\n";
                 f->p = fe_win_source(f, prim, f->p);
@@ -7430,7 +7668,7 @@ named_call: ;
         }
         if (fi >= 0 && !private_fn && !f->symbols.functions[fi].definition) {
             int imported = f->darwin && f->audit_calls;
-            if (fe_memory_builtin(f, name) || ((imported || !strcmp(name, "ldexp")) && fe_numeric_builtin(f, name))) {
+            if (fe_memory_builtin(f, name) || ((imported || !strcmp(name, "ldexp") || !strcmp(name, "strtold")) && fe_numeric_builtin(f, name))) {
                 if (prototype) fe_count_call(f, name, prototype, args);
                 fe_postfix_place(f);
                 return;
@@ -7488,6 +7726,31 @@ named_call: ;
         fe_tag(f, FT_VOID + FT_PTR);
         int params[] = {FT_PTR + FT_CHAR, 0};
         f->callbacks.last_cb = fe_callback_fp(f, 1, 0, 0, 0, FT_ULONG, 0, params);
+        return;
+    }
+    if (fi < 0 && (!strcmp(name, "strtol") || !strcmp(name, "strtoul") ||
+                   !strcmp(name, "strtoll") || !strcmp(name, "strtoull") ||
+                   !strcmp(name, "atoll"))) {
+        f->has_stdio = f->call.stdio_scan = 1;
+        f->posix_pending |= (1ULL << 60);
+        int is_atoll = name[0] == 'a';
+        int is_uns = !is_atoll && name[5] == 'u';
+        int is_ll = is_atoll || (is_uns ? name[7] == 'l' : name[6] == 'l');
+        fe_builtin_address(f, "r0", name, (int)strlen(name));
+        fe_tag(f, FT_VOID + FT_PTR);
+        int params[] = {FT_PTR + FT_CHAR, 0, FT_PTR + FT_PTR + FT_CHAR, 0, FT_INT, 0};
+        int ret = is_ll ? (is_uns ? (FT_LLONG | FT_UNSIGNED) : FT_LLONG) : (is_uns ? FT_ULONG : FT_LONG);
+        f->callbacks.last_cb = fe_callback_fp(f, is_atoll ? 1 : 3, 0, 0, 0, ret, 0, params);
+        return;
+    }
+    if (fi < 0 && (!strcmp(name, "strtod") || !strcmp(name, "strtof"))) {
+        f->has_stdio = 1;
+        f->numeric_need |= FE_NUM_DEC;
+        f->posix_pending |= (1ULL << 61);
+        fe_builtin_address(f, "r0", name, (int)strlen(name));
+        fe_tag(f, FT_VOID + FT_PTR);
+        int params[] = {FT_PTR + FT_CHAR, 0, FT_PTR + FT_PTR + FT_CHAR, 0};
+        f->callbacks.last_cb = fe_callback_fp(f, 2, 0, 0, 0, name[5] == 'f' ? FT_FLOAT : FT_DOUBLE, 0, params);
         return;
     }
     if (fi < 0 && (!strcmp(name, "getc") || !strcmp(name, "fgetc") || !strcmp(name, "getchar"))) {
@@ -7578,6 +7841,14 @@ named_call: ;
         int prototype = fe_visible_prototype(f, fi, id);
         f->callbacks.last_cb = prototype ? prototype : f->symbols.functions[fi].cb;
         return;
+    }
+    for (unsigned j = 0; j < sizeof fe_posix_calls / sizeof fe_posix_calls[0]; j++) {
+        if (fe_posix_calls[j].runtime == FPX_STRING && !strcmp(fe_posix_calls[j].name, name)) {
+            f->posix_pending |= FPX_STRING;
+            fprintf(f->out, ".lea r0 %s\n", name);
+            fe_tag(f, FT_PTR);
+            return;
+        }
     }
     if (f->static_cross_unit) f->static_cross_unit(name, f->unit, 0);
     fprintf(stderr, "cx: CXM-tape-unknown-symbol: %s\n", name);
@@ -9780,6 +10051,16 @@ static int fe_file_address(Fe *f, int i, int type, int cb) {
             f->has_stdio = 1;
             f->posix_pending |= FPX_FILE | FPX_ALLOC;
         }
+        if (!strcmp(name, "strtol") || !strcmp(name, "strtoul") ||
+            !strcmp(name, "strtoll") || !strcmp(name, "strtoull") || !strcmp(name, "atoll")) {
+            f->has_stdio = f->call.stdio_scan = 1;
+            f->posix_pending |= (1ULL << 60);
+        }
+        if (!strcmp(name, "strtod") || !strcmp(name, "strtof")) {
+            f->has_stdio = 1;
+            f->numeric_need |= FE_NUM_DEC;
+            f->posix_pending |= (1ULL << 61);
+        }
         return FT_VOID_PTR;
     }
     if (gid < 0) {
@@ -10066,11 +10347,12 @@ static int fe_bit_place(struct FeBitLayout *lay, int is_union, int ms, int pack,
  * Each anonymous child remains an actual subobject with its own alignment. */
 static int fe_record_attrs_body(Fe *f, int is_union, const char *tag, struct FeAttrs *attrs) {
     const struct TapeRuntime *rt = f->runtime ? f->runtime : f->win_rt;
-    int arm64 = rt && rt->arm64;
+    int win = rt && rt->win;
+    int aapcs = rt && rt->arm64 && !win && !f->darwin; /* zero-width and unnamed fields align the record */
     int record_pack = f->pack;
     fe_record_tail_attrs(f, attrs);
     if (f->err) return -1;
-    int ms = !arm64 && attrs->layout > 0;
+    int ms = win ? attrs->layout >= 0 : !aapcs && attrs->layout > 0;
     int sid = tag[0] ? fe_find_struct(f, tag, is_union) : -1;
     if (sid < 0 || !f->symbols.structs[sid]->incomplete) sid = fe_new_record(f, is_union, tag, 1);
     if (sid < 0) return -1;
@@ -10121,6 +10403,7 @@ static int fe_record_attrs_body(Fe *f, int is_union, const char *tag, struct FeA
                     f->err = 1; return -1;
                 }
                 if (field.packed) pack = 1;
+                if (record_pack && !ms) pack = record_pack; /* #pragma pack overrides the packed attribute */
                 int request = field.align;
                 if (record_pack && request > record_pack) request = record_pack;
                 if (pack && align > pack) align = pack;
@@ -10128,9 +10411,9 @@ static int fe_record_attrs_body(Fe *f, int is_union, const char *tag, struct FeA
                 bits = (int)n;
                 int prev_unit = lay.ms_unit;
                 int pos = fe_bit_place(&lay, is_union, ms, pack, fw, bits, align, request);
-                if ((name[0] || (ms && (bits || prev_unit)) || (arm64 && bits)) && align > s->align)
+                if ((name[0] || (ms && (bits || prev_unit)) || (aapcs && bits)) && align > s->align)
                     s->align = align;
-                if (arm64 && !bits && fw > s->align) s->align = fw;
+                if (aapcs && !bits && fw > s->align) s->align = fw;
                 if (!name[0]) continue;
                 shift = pos & 7;
                 at = pos / 8;
@@ -10278,8 +10561,11 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
     /* Darwin x86_64 always links libSystem.B.dylib: cross-boundary function pointers may arrive
        from struct fields, return values, or import tables without naming dlopen/dlsym. */
     if (runtime && runtime->darwin && !runtime->arm64) f.sysv_host = 1;
-    /* Linux naming the dynamic loader: SysV (x86_64) or AAPCS64 (arm64) pointer boundaries. */
-    for (const char *s = runtime && !is_win && !runtime->darwin ? c_src : 0;
+    /* Darwin arm64: a program gets host pointers from the dynamic loader or an import it declares.  Any other one
+       keeps Tape pointers, because an image with entries cannot run in the JIT arena (src/cx_main.cx darwin_lower). */
+    if (runtime && runtime->darwin && runtime->arm64 && strstr(c_src, "#pragma cx_darwin_import ")) f.sysv_host = 1;
+    /* Naming the dynamic loader: SysV (x86_64) or AAPCS64 (arm64) pointer boundaries. */
+    for (const char *s = runtime && !is_win ? c_src : 0;
          s && !f.sysv_host && (s = strstr(s, "dl")); s += 2) {
         int len = !strncmp(s, "dlopen", 6) ? 6 : !strncmp(s, "dlsym", 5) ? 5 : 0;
         f.sysv_host = len && (s == c_src || !(isalnum((unsigned char)s[-1]) || s[-1] == '_')) &&
@@ -10331,6 +10617,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
             if (!f.audit_calls && !user_done) {
                 f.time_decls = f.symbols.nfuncs;
                 f.p = c_src;
+                g_fe_src_start = c_src;
                 f.user_src = c_src;
                 f.audit_calls = 1;
                 continue;
@@ -10392,7 +10679,8 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
                         if (!wfn->referenced || wfn->definition || wfn->unit || !wfn->prototype) continue;
                         if (strncmp(wfn->name, "__", 2) == 0 || tape_pe64_crt_iat_off(wfn->name) >= 0) continue;
                         const FeCallback *wsig = &f.callbacks.cb[wfn->cb];
-                        if (wsig->variadic || wsig->nargs > 20 || !fe_ms_sig_ok(&f, wsig) || fe_type_sid(&f, wsig->ret_type) >= 0) {
+                        if (wsig->variadic || wsig->nargs > 20 || wfn->has_record || !fe_ms_sig_ok(&f, wsig) ||
+                            fe_type_sid(&f, wsig->ret_type) >= 0) {
                             fprintf(stderr, "cx: CXM-tape-win32-args unsupported Win32 import signature for '%s' (nargs=%d)\n", wfn->name, wsig->nargs);
                             f.err = 1;
                             break;
@@ -10570,9 +10858,27 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
             f.err = 1;
             break;
         }
-        if (attrs.weak ? def->unit || def->asm_name[0] : def->strong) { f.err = 1; break; }
+        if (!attrs.weak && def->strong) {
+            int l1 = 0, l2 = 0;
+            if (g_fe_src_start && def->def_pos && def->def_pos >= g_fe_src_start) {
+                l1 = 1;
+                for (const char *q = g_fe_src_start; q < def->def_pos && *q; q++) if (*q == '\n') l1++;
+            }
+            if (g_fe_src_start && fname_pos >= g_fe_src_start) {
+                l2 = 1;
+                for (const char *q = g_fe_src_start; q < fname_pos && *q; q++) if (*q == '\n') l2++;
+            }
+            fprintf(stderr, "cx: CXM-duplicate-function %s (first defined at line %d, redefined at line %d)\n",
+                    fname, l1, l2);
+            f.err = 1;
+            break;
+        }
+        if (attrs.weak && (def->unit || def->asm_name[0])) { f.err = 1; break; }
         if (attrs.weak) f.cur_weak = ++def->weak_bodies;
-        else def->strong = 1;
+        else {
+            def->strong = 1;
+            def->def_pos = (g_fe_src_start && fname_pos >= g_fe_src_start) ? fname_pos : 0;
+        }
         if (!def->definition) def->definition = ++f.symbols.ndefinitions;
         if (f.symbols.nlocs != nparams || (variadic && !nparams)) { f.err = 1; break; }
         f.call.va_first = variadic ? nparams : -1;
