@@ -4,8 +4,8 @@
 
 | Field | Value |
 |---|---|
-| Active | `v0.5.155` |
-| Latest released | `v0.5.154` |
+| Active | `v0.5.155` (in development) |
+| Latest released | `v0.5.154` ([release notes](release/notes-v0.5.154.md)) |
 | Logic arm (`cx.com`) | Active default (`~/.local/share/cx-lgc/<tag>/cx.com`) |
 | NN arm (`cx-nn.com`) | Paused (no active release target) |
 | Spec version | Current (`v0.5.155`; history lives in `release/` and `git log`) |
