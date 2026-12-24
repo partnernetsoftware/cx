@@ -352,6 +352,8 @@ enum { FE_MAX_ARGS = 32 };
 /* Object layout uses signed bit offsets; two maximal objects still fit. */
 #define FE_OBJECT_CAP (64 * 1024 * 1024)
 #define FE_ARENA_CAP (16 * 1024 * 1024)
+/* The bound of an array completed by an empty initializer (GNU, sizeof 0): 0 means no bound yet. */
+enum { FE_EXTENT_NONE = 0x7fffffff };
 enum { FE_INIT_EXTENT = -3, FE_INIT_UNEVALUATED = -2, FE_INIT_STRING = -1 };
 
 enum { FE_IN_FRAME, FE_IN_FIXED_ARENA, FE_IN_VLA_ARENA, FE_LINKED_OBJECT, FE_LINKED_FUNCTION, FE_IN_STATIC };
@@ -410,6 +412,8 @@ typedef struct {
     int *arrays;
     int narrays, array_cap;
     int late_storage; /* FE_SC_* bits of the declaration specifiers read so far */
+    int enum_param; /* a parameter type: an enumeration may still lack its definition */
+    const char *section; /* section literal of the current declaration, see fe_section_object */
 } FeTypes;
 
 /* A floating constant: 0, or (HI:LO / 2^127) * 2^EXP with the top bit of HI set, or an infinity or a NaN. */
@@ -481,6 +485,7 @@ struct FeFunction {
 };
 
 struct FeGlobal {
+    const char *section; /* its section literal, see fe_section_object */
     char name[FE_NAME_CAP];
     char asm_name[FE_NAME_CAP];
     int type, align, defined, initialized, cb, unit, ref_unit;
@@ -515,7 +520,8 @@ struct FeEnumerator {
     int order, type, unit; /* type: FT_INT, or as GCC for a value outside int: FT_UINT, FT_LONG, FT_ULONG */
 };
 
-struct FeEnumTag { char name[FE_NAME_CAP]; int type; }; /* type: the underlying integer type */
+/* type: the underlying integer type; forward: named before its definition (GNU), 2 once a type used it */
+struct FeEnumTag { char name[FE_NAME_CAP]; int type, forward, unit; };
 
 struct FeSymbols {
     int64_t static_bytes; /* storage of the block-scope static objects */
@@ -613,14 +619,17 @@ typedef struct {
     struct FeSwitch *active_switch;
     FeParamBound *param_bounds;
     int nparam_bounds;
+    int stmt_tail; /* 1: the next statement stands directly in a statement expression; 2: it was the value */
 } FeArena;
 
 /* Case values and labels grow by doubling: C99 5.2.4.1 asks for at least 1023 case labels and
    the default backends have no fixed limit, so neither has Tape. */
+struct FeCaseRange { int64_t lo, hi; int label; };
 struct FeSwitch {
-    int type, vm, ncases, cap, fallback;
+    int type, vm, ncases, cap, fallback, nranges, range_cap;
     int64_t *values;
     int *labels;
+    struct FeCaseRange *ranges; /* GNU "case LO ... HI", in the switch type */
 };
 
 static const char *g_fe_src_start = 0;
@@ -1359,6 +1368,7 @@ static int fe_type_align(Fe *f, int type) {
 static int fe_zero_sized(Fe *f, int type) {
     while (fe_type_is_array(type)) {
         if (!fe_type_extent(f, type)) return 0;
+        if (fe_type_extent(f, type) == FE_EXTENT_NONE) return 1;
         type = fe_type_element(f, type);
     }
     int sid = fe_type_sid(f, type);
@@ -2006,7 +2016,10 @@ static int fe_check_arity(Fe *f, const char *name, int cb, int got) {
 }
 
 static int fe_param_shape(Fe *f, char name[FE_NAME_CAP], int *cb) {
+    int in_param = f->call.types.enum_param;
+    f->call.types.enum_param = 1;
     int type = fe_simple_type(f, cb);
+    f->call.types.enum_param = in_param;
     if (!type) return 0;
     while (fe_eat(f, "const") || fe_eat(f, "volatile") || fe_eat(f, "restrict")) {}
     const char *start = f->p;
@@ -2644,30 +2657,67 @@ static int fe_enum_value_type(int64_t value, int unsigned64) {
     return value >= 0 && value <= 4294967295LL ? FT_UINT : FT_LONG;
 }
 
+/* Tags of another source file are not visible; unit 0 holds the built-in declarations. */
+static struct FeEnumTag *fe_enum_tag(Fe *f, const char *tag) {
+    for (int i = f->symbols.nenum_tags; i > 0; i--) {
+        struct FeEnumTag *t = &f->symbols.enum_tags[i - 1];
+        if ((!t->unit || t->unit == f->unit) && !strcmp(t->name, tag)) return t;
+    }
+    return 0;
+}
+
+static struct FeEnumTag *fe_new_enum_tag(Fe *f, const char *tag, int forward) {
+    int id = f->symbols.nenum_tags;
+    struct FeEnumTag *items = fe_reserve(f, f->symbols.enum_tags, &f->symbols.enum_tag_cap, id, sizeof(*items));
+    if (!items) return 0;
+    f->symbols.enum_tags = items;
+    strcpy(items[id].name, tag);
+    items[id].type = FT_INT;
+    items[id].forward = forward;
+    items[id].unit = f->unit;
+    f->symbols.nenum_tags++;
+    return f->symbols.enum_tags + id;
+}
+
+/* GNU: "enum E;" and, before the definition, pointers to enum E and function declarations that name it.
+ * Such a type is int here; a definition that needs another type is refused. An object is refused too. */
+static int fe_enum_forward(Fe *f, struct FeEnumTag *t) {
+    const char *start = f->p;
+    fe_ws(f);
+    if (*f->p == ';') return 1;
+    t->forward = 2;
+    while (fe_eat(f, "const") || fe_eat(f, "volatile")) {}
+    char name[FE_NAME_CAP];
+    fe_ws(f);
+    int ok = f->call.types.enum_param || *f->p == '*' || (fe_eat(f, "(") && fe_eat(f, "*")) ||
+             (fe_ident(f, name, sizeof name) && fe_eat(f, "("));
+    f->p = start;
+    if (!ok) {
+        fprintf(stderr, "cx: CXM-enum-incomplete: enum %s is used before its definition\n", t->name);
+        f->err = 1;
+    }
+    return ok;
+}
+
 static int fe_eat_enum_type(Fe *f, int *type) {
     if (!fe_eat(f, "enum")) return 0;
     char tag[FE_NAME_CAP];
     int named = fe_ident(f, tag, sizeof(tag));
     if (!fe_eat(f, "{")) {
-        if (named)
-            for (int i = f->symbols.nenum_tags; i > 0; i--)
-                if (!strcmp(f->symbols.enum_tags[i - 1].name, tag)) {
-                    *type = f->symbols.enum_tags[i - 1].type;
-                    return 1;
-                }
-        f->err = 1;
-        return 0;
+        if (!named) { f->err = 1; return 0; }
+        struct FeEnumTag *t = fe_enum_tag(f, tag);
+        if (!t) t = fe_new_enum_tag(f, tag, 1);
+        if (!t) return 0;
+        *type = t->type;
+        return !t->forward || fe_enum_forward(f, t);
     }
     int tag_id = -1;
+    int used = 0;
     if (named) {
-        int id = f->symbols.nenum_tags;
-        struct FeEnumTag *items = fe_reserve(f, f->symbols.enum_tags, &f->symbols.enum_tag_cap, id, sizeof(*items));
-        if (!items) return 0;
-        f->symbols.enum_tags = items;
-        strcpy(items[id].name, tag);
-        items[id].type = FT_INT;
-        tag_id = id;
-        f->symbols.nenum_tags++;
+        struct FeEnumTag *prior = fe_enum_tag(f, tag);
+        used = prior && prior->forward == 2;
+        tag_id = f->symbols.nenum_tags;
+        if (!fe_new_enum_tag(f, tag, 0)) return 0;
     }
     int64_t value = 0, lo = 0, hi = 0;
     int vtype = FT_INT, uns64 = 0, first = f->symbols.nenums;
@@ -2709,6 +2759,12 @@ static int fe_eat_enum_type(Fe *f, int *type) {
             for (int k = first; k < f->symbols.nenums; k++)
                 if (f->symbols.enums[k].type != FT_INT) f->symbols.enums[k].type = *type;
             if (tag_id >= 0) f->symbols.enum_tags[tag_id].type = *type;
+            if (used && *type != FT_INT) {
+                fprintf(stderr, "cx: CXM-enum-forward-type: enum %s was used before its definition as int, "
+                        "but its enumerators need another type\n", tag);
+                f->err = 1;
+                return 0;
+            }
             return 1;
         }
     }
@@ -2779,8 +2835,23 @@ static int fe_integer_suffix(const char *start, const char **rest, uint64_t valu
 
 static int fe_number_type(Fe *f, uint64_t *integer) {
     char *integer_end = 0;
-    uint64_t value = (uint64_t)strtoul(f->p, &integer_end, 0);
-    const char *end = integer_end;
+    uint64_t value = 0;
+    const char *end;
+    if (f->p[0] == '0' && (f->p[1] == 'b' || f->p[1] == 'B')) {
+        /* GNU 0b101: the digits are read here, not every C library knows them */
+        for (end = f->p + 2; *end == '0' || *end == '1'; end++) {
+            if (value >> 63) return 0;
+            value = value << 1 | (uint64_t)(*end - '0');
+        }
+        if (end == f->p + 2) return 0;
+        if (integer) *integer = value;
+        int type = fe_integer_suffix(f->p, &end, value);
+        if (!type || isalnum((unsigned char)*end) || *end == '_' || *end == '.') return 0;
+        f->p = end;
+        return type;
+    }
+    value = (uint64_t)strtoul(f->p, &integer_end, 0);
+    end = integer_end;
     int hex = f->p[0] == '0' && (f->p[1] == 'x' || f->p[1] == 'X');
     int exp = hex ? 'p' : 'e', type = FT_DOUBLE;
     if (integer) *integer = value;
@@ -2977,6 +3048,7 @@ static int fe_posix_proto(Fe *f, const char *name);
 static int fe_darwin_result(const char *name);
 static void fe_darwin_refuse(Fe *f, const char *name);
 static void fe_generic(Fe *f, int *result, int *bits, int *sig, struct FeAddress *addr);
+static int fe_stmt_expr_type(Fe *f, int *sig);
 static int fe_uneval_atom(Fe *f, int *align, int *bits, int *sig, struct FeAddress *addr) {
     int ty = 0, prototype = 0;
     char name[FE_NAME_CAP];
@@ -2987,7 +3059,11 @@ static int fe_uneval_atom(Fe *f, int *align, int *bits, int *sig, struct FeAddre
     }
     if (fe_eat(f, "(")) {
         if (fe_named_group(f, f->p - 1, name)) goto named_atom;
-        ty = fe_uneval_expr(f, align, bits, sig, 1, addr);
+        fe_ws(f);
+        if (*f->p == '{') {
+            ty = fe_stmt_expr_type(f, sig);
+            *align = fe_type_align(f, ty);
+        } else ty = fe_uneval_expr(f, align, bits, sig, 1, addr);
         if (!fe_eat(f, ")")) return 0;
     } else if (fe_is_literal(f->p, '"')) {
         int wide = sl_is_wide(f->p);
@@ -3328,6 +3404,57 @@ static int fe_align_valid(Fe *f, int64_t value) {
     return 0;
 }
 
+/* A section name only groups what the program puts there, so code and data stay in their usual place, when no
+ * tool gives the name a meaning: .text.*, .rodata.* and .data.* or a name of the program's own. Lists that
+ * the start-up code or the linker walks (.init_array, .ctors), thread-local, zero-only and metadata sections
+ * are not such names, and neither are names with assembler flags in them. */
+static int fe_section_ok(const char *name) {
+    static const char *const own[] = {"bss", "init", "fini", "init_array", "fini_array", "preinit_array", "ctors",
+        "dtors", "tdata", "tbss", "tls", "interp", "note", "dynamic", "dynsym", "dynstr", "got", "plt", "hash", "gnu",
+        "rel", "rela", "relr", "eh_frame", "eh_frame_hdr", "gcc_except_table", "comment", "symtab", "strtab",
+        "shstrtab", "jcr", "idata", "edata", "pdata", "xdata", "rsrc", "reloc", "drectve", "ARM", "text"};
+    size_t n = 0;
+    if (!*name) return 0;
+    for (const char *p = name; *p; p++) if (!isalnum((unsigned char)*p) && *p != '_' && *p != '.') return 0;
+    if (*name++ != '.') return 1;
+    while (name[n] && name[n] != '.') n++;
+    if (n == 4 && !memcmp(name, "text", 4)) return name[4] != 0;
+    if (!n || !strncmp(name, "debug", 5) || !strncmp(name, "stab", 4)) return 0;
+    for (size_t i = 0; i < sizeof own / sizeof own[0]; i++)
+        if (strlen(own[i]) == n && !memcmp(own[i], name, n)) return 0;
+    return 1;
+}
+
+/* An object whose declaration names the section at types.section. Several objects of one named section are laid out
+ * there one after the other, which programs walk from a first to a last marker: Tape does not keep that layout,
+ * so only one object may name it. Data in .text.* is machine code to run, which .text alone provides. */
+static void fe_section_object(Fe *f, int gid) {
+    if (!f->call.types.section) return;
+    char name[64], other[64];
+    const char *p = f->call.types.section;
+    int n = sl_read(&p, (unsigned char *)name, sizeof name - 1, 1);
+    if (n < 0) { f->err = 1; return; }
+    name[n] = 0;
+    int code = !strncmp(name, ".text.", 6);
+    if (!code && (!strncmp(name, ".data.", 6) || !strncmp(name, ".rodata.", 8))) return;
+    for (int i = 0; i < f->symbols.nglobs && !code; i++) {
+        p = f->symbols.globals[i].section;
+        if (i == gid || !p || (n = sl_read(&p, (unsigned char *)other, sizeof other - 1, 1)) < 0) continue;
+        other[n] = 0;
+        if (strcmp(name, other)) continue;
+        fprintf(stderr, "cx: CXM-tape-section-unsupported: section '%s' holds more than one object (Tape does not "
+                "keep their layout in the section)\n", name);
+        f->err = 1;
+        return;
+    }
+    if (code) {
+        fprintf(stderr, "cx: CXM-tape-section-unsupported: section '%s' for an object (Tape places data in "
+                "executable memory for .text only)\n", name);
+        f->err = 1;
+    }
+    f->symbols.globals[gid].section = f->call.types.section;
+}
+
 static int fe_attributes(Fe *f, struct FeAttrs *attrs, int context) {
     if (!fe_eat(f, "__attribute__") && !fe_eat(f, "__attribute")) return 0;
     if (!fe_eat(f, "(") || !fe_eat(f, "(")) { f->err = 1; return 1; }
@@ -3368,8 +3495,10 @@ static int fe_attributes(Fe *f, struct FeAttrs *attrs, int context) {
         } else if (!arg && context == FE_ATTR_FUNCTION && !strcmp(attr, "weak")) {
             attrs->weak = 1;
         } else if (arg && (context == FE_ATTR_FUNCTION || context == FE_ATTR_OBJECT) && !strcmp(attr, "section")) {
-            /* .text places a constant object with the code (read-only, executable); .rodata and .data
-               keep the usual placement; any other section is refused by name (2:cc). */
+            /* .text places a constant object with the code (read-only, executable); see fe_section_ok for
+               the others (2:cc). */
+            fe_ws(f);
+            const char *literal = f->p;
             char sect[64];
             int len = fe_parse_str_lit(f, sect, sizeof sect, 1);
             if (len < 0 || !fe_eat(f, ")")) { f->err = 1; break; }
@@ -3379,12 +3508,17 @@ static int fe_attributes(Fe *f, struct FeAttrs *attrs, int context) {
                     f->sysv_host = f->runtime->arm64 ? 2 : 1;
             }
             else if (strcmp(sect, ".rodata") && strcmp(sect, ".data")) {
-                fprintf(stderr, "cx: CXM-tape-section-unsupported: section '%s' (Tape places objects in .text, "
-                        ".rodata or .data only)\n", sect);
-                f->err = 1;
-                break;
+                if (!fe_section_ok(sect)) {
+                    fprintf(stderr, "cx: CXM-tape-section-unsupported: section '%s' (Tape writes no such section, "
+                            "and this name has a meaning of its own)\n", sect);
+                    f->err = 1;
+                    break;
+                }
+                f->call.types.section = literal;
             }
         } else if (arg || (strcmp(attr, "unused") && strcmp(attr, "noinline") && strcmp(attr, "always_inline") &&
+                           /* 32-bit x86 conventions: no effect on 64-bit targets, as in GCC */
+                           strcmp(attr, "stdcall") && strcmp(attr, "cdecl") && strcmp(attr, "fastcall") &&
                            (context != FE_ATTR_FUNCTION || strcmp(attr, "noreturn")))) f->err = 1; /* hints */
         if (!f->err && !fe_eat(f, ",") && *f->p != ')') f->err = 1;
     }
@@ -5846,8 +5980,9 @@ static void fe_postfix_place(Fe *f) {
             const char *idx_end = f->p;
             if (f->err || !fe_integer_rank(f->last_type) || !fe_eat(f, "]")) { f->err = 1; return; }
             if (alen > 0 && f->runtime && !g_fe_no_bounds && !f->in_const_init) {
-                int limit = fe_bounds_limit(alen, g_fe_in_addr_of, f->p);
-                if (!fe_ind_safe(idx_start, idx_end, limit)) {
+                int none = alen == FE_EXTENT_NONE;
+                int limit = none ? g_fe_in_addr_of : fe_bounds_limit(alen, g_fe_in_addr_of, f->p);
+                if (none || !fe_ind_safe(idx_start, idx_end, limit)) {
                     fprintf(f->out, "imm r2 %d\nult64 r2 r0 r2\njumpz r2 __c_trap%d\n", limit,
                             fe_trap(f, FE_TRAP_BOUNDS, idx_start));
                 }
@@ -8033,6 +8168,7 @@ failed:
     return 0;
 }
 
+static void fe_stmt_expr(Fe *f);
 static void fe_integer_token(Fe *f) {
     uint64_t value;
     int type = fe_number_type(f, &value);
@@ -8090,6 +8226,13 @@ static void fe_primary(Fe *f) {
         f->err = 1; return;
     }
     if (fe_eat(f, "(")) {
+        fe_ws(f);
+        if (*f->p == '{') {
+            fe_stmt_expr(f);
+            if (!fe_eat(f, ")")) f->err = 1;
+            fe_postfix_place(f);
+            return;
+        }
         const char *start = f->p;
         int a = 0, cast_type = 0, cb = 0;
         if (fe_type_name_ex(f, &cast_type, &a, 0, &cb)) {
@@ -8979,6 +9122,16 @@ static void fe_sw_emit(Fe *f, const int64_t *vals, const int *lbls, int lo, int 
 
 static void fe_emit_switch_dispatch(Fe *f, struct FeSwitch *sw, int sw_slot, int l_end) {
     int fb = sw->fallback >= 0 ? sw->fallback : l_end;
+    if (sw->nranges) {
+        /* x - lo <= hi - lo, unsigned: one test for a signed and an unsigned range */
+        fprintf(f->out, "load64 r2 r7 %d\n", sw_slot);
+        for (int i = 0; i < sw->nranges; i++) {
+            struct FeCaseRange *r = &sw->ranges[i];
+            int next = f->lbl_id++;
+            fprintf(f->out, "imm r1 %lld\nsub64 r0 r2 r1\nimm r1 %lld\nule64 r0 r0 r1\njumpz r0 L%d\njump L%d\nL%d:\n",
+                    (long long)r->lo, (long long)((uint64_t)r->hi - (uint64_t)r->lo), next, r->label, next);
+        }
+    }
     if (sw->ncases == 0) {
         tf_jmp_lbl(f->out, fb, l_end);
         return;
@@ -9034,7 +9187,12 @@ static void fe_goto_emit(Fe *f, int target, int from) {
     int to = f->arena.labels[target].vm;
     int parent = from;
     while (parent && parent != to) parent = f->arena.vms[parent].parent;
-    if (parent != to) { f->err = 1; return; }
+    if (parent != to) {
+        fprintf(stderr, "cx: CXM-goto-scope: goto %s enters a statement expression or the scope of a run-time bound\n",
+                f->arena.labels[target].name);
+        f->err = 1;
+        return;
+    }
     fe_arena_rewind(f, from, to);
     fprintf(f->out, "jump __cl_%d_%d\n", f->fn_scope, target);
 }
@@ -9680,7 +9838,7 @@ static int fe_init_child(Fe *f, struct FeInitNode *p, struct FeInitNode *n, int 
         int extent = fe_type_extent(f, p->type);
         n->type = fe_type_element(f, p->type);
         int stride = fe_type_size(f, n->type);
-        if (extent < 0 || (extent && i >= extent) ||
+        if (extent < 0 || extent == FE_EXTENT_NONE || (extent && i >= extent) ||
             (stride ? i > (FE_OBJECT_CAP - p->off) / stride : !fe_zero_sized(f, n->type))) return 0;
         n->off = p->off + i * stride;
         n->cb = p->cb;
@@ -9899,7 +10057,13 @@ static void fe_init_item(Fe *f, struct FeInit *in, struct FeInitNode *path, int 
             if (owner >= 0) field = n->index;
         }
         int array = fe_type_is_array(n->type), record = fe_init_is_record(f, n->type);
-        if (level && array && !fe_type_extent(f, n->type)) { f->err = 1; return; }
+        if (level && array && !fe_type_extent(f, n->type)) {
+            /* a flexible array member: GNU lets an empty initializer leave it out */
+            if (fe_eat_ch(f, '{') && fe_eat_ch(f, '}')) return;
+            fputs("cx: CXM-tape-flexible-init: elements for a flexible array member\n", stderr);
+            f->err = 1;
+            return;
+        }
         if (!nest && level == 1 && in->zero_extent >= 0 && n->index >= in->zero_extent)
             in->zero_extent = n->index + 1;
         FeField *member = field >= 0 ? &f->symbols.structs[owner]->fields[field] : 0;
@@ -10123,8 +10287,8 @@ static int fe_init_root(Fe *f, int type, int cb, int off, int gid, int arena_pos
     if (f->err) return 0;
     if (!infer) return type;
     int count = in.stride ? (in.high - off) / in.stride : in.zero_extent;
-    if (!count) { f->err = 1; return 0; }
-    return fe_type_array(f, fe_type_element(f, type), count);
+    /* GNU: "{}" completes the array with no elements */
+    return fe_type_array(f, fe_type_element(f, type), count ? count : FE_EXTENT_NONE);
 }
 
 /* TYPE is an array without a bound and its initializer comes next. When that may need more than ROOM bytes,
@@ -10218,6 +10382,7 @@ static void fe_block_static(Fe *f, const char *name, int type, int cb, int align
     g->cb = cb;
     loc->storage = FE_IN_STATIC;
     loc->off = gid;
+    fe_section_object(f, gid);
     if (init) type = fe_init_root(f, type, cb, 0, gid, -1);
     int bytes = fe_type_size(f, type);
     if (!bytes && !fe_zero_sized(f, type)) { f->err = 1; return; }
@@ -10227,7 +10392,44 @@ static void fe_block_static(Fe *f, const char *name, int type, int cb, int align
     fprintf(f->out, ".bss %s %d\n", f->symbols.globals[gid].name, bytes + (align > 8 ? align - 1 : 0));
 }
 
+/* An expression statement directly in a statement expression: the last one (empty statements may follow) leaves
+ * its value, a record as an address that stays valid until the enclosing expression ends. */
+static void fe_tail_expr(Fe *f) {
+    int keep = f->next_off;
+    fe_comma(f);
+    if (f->err || !fe_eat(f, ";")) { f->err = 1; return; }
+    while (fe_eat(f, ";")) {}
+    if (*f->p != '}') {
+        fe_discard_value(f);
+        f->next_off = keep;
+        return;
+    }
+    f->arena.stmt_tail = 2;
+    int sid = fe_type_sid(f, f->last_type);
+    if (sid < 0) {
+        fe_rvalue(f);
+        if (!f->err) f->last_type = fe_param_identity(f, f->last_type);
+        return;
+    }
+    if (fe_flag_record(f, sid)) { fe_atomic_error(f, "atomic_flag read"); return; }
+    int size = f->symbols.structs[sid]->size, align = f->symbols.structs[sid]->align;
+    int at = fe_aligned(f->next_off, align > 8 ? align : 8);
+    if (size > FE_FRAME_SZ - at - 1024) {
+        int pos = fe_arena_temp(f, size, fe_slot(f, 8));
+        if (f->err) return;
+        fe_arena_copy(f, pos, size);
+    } else {
+        fe_slots(f, at + fe_aligned(size, 8));
+        fe_copy_from_r0(f, "r7", at, size);
+        fprintf(f->out, "imm r1 %d\nadd64 r0 r7 r1\n", at);
+    }
+    fe_record_result(f, sid);
+}
+
 static void fe_assign_or_decl(Fe *f) {
+    int tail = f->arena.stmt_tail;
+    f->arena.stmt_tail = 0;
+    f->call.types.section = 0;
     if (fe_eat(f, ";")) return;
     if (fe_eat(f, "typedef")) {
         fe_typedef(f);
@@ -10259,7 +10461,9 @@ static void fe_assign_or_decl(Fe *f) {
         }
         local_static |= storage & FE_SC_STATIC;
         if (fe_eat(f, ";")) return;
+        const char *section = f->call.types.section;
         do {
+            f->call.types.section = section;
             char name[FE_NAME_CAP];
             int cb = type_cb;
             int type = fe_decl_shape(f, base, name, 0, -FE_OBJECT_CAP, &cb);
@@ -10292,6 +10496,11 @@ static void fe_assign_or_decl(Fe *f) {
                 (vla && init) || (!zero && !size && !vla && (!array || !init))) { f->err = 1; return; }
             int effective = align > natural ? align : natural;
             if (gnu_align > effective) effective = gnu_align;
+            if (f->call.types.section && !local_static) {
+                fputs("cx: CXM-tape-section-unsupported: a section for an automatic object\n", stderr);
+                f->err = 1;
+                return;
+            }
             if (local_static) {
                 fe_block_static(f, name, type, cb, effective, init);
                 continue;
@@ -10336,8 +10545,16 @@ static void fe_assign_or_decl(Fe *f) {
         return;
     }
     if (external || local_static) { f->err = 1; return; }
+    if (tail) { fe_tail_expr(f); return; }
     fe_discard_expr(f);
     if (!fe_eat(f, ";")) f->err = 1;
+}
+
+/* A case value converted to the promoted type of the switch. */
+static int64_t fe_case_value(Fe *f, struct FeSwitch *sw) {
+    int64_t value = fe_iconst(f);
+    if ((sw->type & FT_RANK) != FT_INT) return value;
+    return (sw->type & FT_UNSIGNED) ? (int64_t)(uint32_t)value : (int64_t)(int32_t)value;
 }
 
 static void fe_case(Fe *f, int is_case) {
@@ -10345,9 +10562,32 @@ static void fe_case(Fe *f, int is_case) {
     if (!sw || f->arena.vm != sw->vm) { f->err = 1; return; }
     int label = f->lbl_id++;
     if (is_case) {
-        int64_t value = fe_iconst(f);
-        if ((sw->type & FT_RANK) == FT_INT)
-            value = (sw->type & FT_UNSIGNED) ? (int64_t)(uint32_t)value : (int64_t)(int32_t)value;
+        int64_t value = fe_case_value(f, sw), hi = value;
+        int uns = (sw->type & FT_UNSIGNED) != 0, range = 0;
+        if (!f->err && fe_eat(f, "...")) {
+            hi = fe_case_value(f, sw);
+            range = hi != value;
+        }
+        if (f->err) return;
+        if (range && fe_sw_less(hi, value, uns)) goto labelled; /* GNU: an empty range selects nothing */
+        int clash = 0;
+        for (int i = 0; i < sw->ncases && !clash; i++)
+            clash = !fe_sw_less(sw->values[i], value, uns) && !fe_sw_less(hi, sw->values[i], uns);
+        for (int i = 0; i < sw->nranges && !clash; i++)
+            clash = !fe_sw_less(sw->ranges[i].hi, value, uns) && !fe_sw_less(hi, sw->ranges[i].lo, uns);
+        if (clash) {
+            fputs("cx: CXM-duplicate-case: duplicate or overlapping case value\n", stderr);
+            f->err = 1;
+            return;
+        }
+        if (range) {
+            struct FeCaseRange *r = fe_reserve(f, sw->ranges, &sw->range_cap, sw->nranges, sizeof *r);
+            if (!r) return;
+            sw->ranges = r;
+            r += sw->nranges++;
+            r->lo = value; r->hi = hi; r->label = label;
+            goto labelled;
+        }
         if (sw->ncases == sw->cap) {
             int next = sw->cap ? sw->cap * 2 : 64;
             int64_t *nv = realloc(sw->values, (size_t)next * sizeof *nv);
@@ -10357,20 +10597,21 @@ static void fe_case(Fe *f, int is_case) {
             sw->labels = nl;
             sw->cap = next;
         }
-        for (int i = 0; i < sw->ncases; i++)
-            if (sw->values[i] == value) { f->err = 1; return; }
         sw->values[sw->ncases] = value;
         sw->labels[sw->ncases++] = label;
     } else {
         if (sw->fallback >= 0) { f->err = 1; return; }
         sw->fallback = label;
     }
+labelled:
     if (f->err || !fe_eat(f, ":")) { f->err = 1; return; }
     tf_lbl(f->out, label);
     fe_stmt(f);
 }
 
 static void fe_stmt(Fe *f) {
+    int tail = f->arena.stmt_tail;
+    f->arena.stmt_tail = 0;
     fe_ws(f);
     if (*f->p == '{') { fe_block(f); return; }
     if (fe_static_assert(f)) return;
@@ -10415,6 +10656,7 @@ static void fe_stmt(Fe *f) {
         fprintf(f->out, "__cl_%d_%d:\n", f->fn_scope, a->nlabels - 1);
         struct FeAttrs attrs = {0};
         while (fe_attributes(f, &attrs, FE_ATTR_NEUTRAL) && !f->err) {}
+        f->arena.stmt_tail = tail;
         fe_stmt(f);
         return;
     }
@@ -10498,13 +10740,13 @@ static void fe_stmt(Fe *f) {
         f->nloops++;
         tf_lbl(f->out, l_top);
         fe_scoped_stmt(f);
+        f->nloops--;
         tf_lbl(f->out, l_cond);
         if (!fe_eat(f, "while") || !fe_eat(f, "(")) { f->err = 1; return; }
         fe_expr(f);
         if (!fe_eat(f, ")") || !fe_eat(f, ";")) { f->err = 1; return; }
         if (!fe_condition(f)) return;
         fprintf(f->out, "jumpz r0 L%d\njump L%d\nL%d:\n", l_end, l_top, l_end);
-        f->nloops--;
         fe_restore_scope(f, &s);
         return;
     }
@@ -10513,16 +10755,17 @@ static void fe_stmt(Fe *f) {
         fe_save_scope(f, &s);
         if (f->nloops == FE_MAX_LOOPS) { f->err = 1; return; }
         int l_top = f->lbl_id++, l_end = f->lbl_id++;
-        f->brk_lbl[f->nloops] = l_end;
-        f->cont_lbl[f->nloops] = l_top;
-        f->loop_vm[f->nloops] = s.vm;
-        f->nloops++;
         tf_lbl(f->out, l_top);
         if (!fe_eat(f, "(")) { f->err = 1; return; }
         fe_expr(f);
         if (!fe_eat(f, ")")) { f->err = 1; return; }
         if (!fe_condition(f)) return;
         fprintf(f->out, "jumpz r0 L%d\n", l_end);
+        /* a break in the condition (statement expression) leaves the enclosing loop, as in GCC */
+        f->brk_lbl[f->nloops] = l_end;
+        f->cont_lbl[f->nloops] = l_top;
+        f->loop_vm[f->nloops] = s.vm;
+        f->nloops++;
         fe_scoped_stmt(f);
         tf_jmp_lbl(f->out, l_top, l_end);
         f->nloops--;
@@ -10652,6 +10895,7 @@ static void fe_stmt(Fe *f) {
         struct FeSwitch sw;
         sw.type = type; sw.vm = s.vm; sw.ncases = 0; sw.cap = 0; sw.fallback = -1;
         sw.values = 0; sw.labels = 0;
+        sw.nranges = sw.range_cap = 0; sw.ranges = 0;
         struct FeSwitch *outer = f->arena.active_switch;
         f->arena.active_switch = &sw;
         fe_scoped_stmt(f);
@@ -10660,11 +10904,94 @@ static void fe_stmt(Fe *f) {
         fe_emit_switch_dispatch(f, &sw, sw_slot, l_end);
         free(sw.values);
         free(sw.labels);
+        free(sw.ranges);
         f->nloops--;
         fe_restore_scope(f, &s);
         return;
     }
+    f->arena.stmt_tail = tail;
     fe_assign_or_decl(f);
+}
+
+/* GNU ({ ... }), at its "{": a block whose last expression statement is the value, converted as an rvalue. The
+ * operands of the enclosing expression are in frame slots below the block's. The block is a jump scope that ends
+ * no arena object, so a goto into it and a case label of an outer switch in it are refused (fe_goto_emit,
+ * fe_case), as in GCC; jumps out of it are plain jumps. */
+static void fe_stmt_expr(Fe *f) {
+    if (!f->cur_name) fputs("cx: CXM-stmt-expr-scope: a statement expression outside a function body\n", stderr);
+    if (!f->cur_name || f->in_const_init) { f->err = 1; return; }
+    struct FeScope s;
+    int addr_of = g_fe_in_addr_of, value = 0;
+    fe_save_scope(f, &s);
+    fe_push_vm(f, -1);
+    g_fe_in_addr_of = 0;
+    f->p++;
+    while (!f->err && !fe_eat(f, "}")) {
+        f->arena.stmt_tail = 1;
+        fe_stmt(f);
+        value = f->arena.stmt_tail == 2;
+        f->arena.stmt_tail = 0;
+    }
+    g_fe_in_addr_of = addr_of;
+    if (f->err) return;
+    if (!value) {
+        fe_tag(f, FT_VOID);
+        f->place = 0;
+        f->callbacks.last_cb = 0;
+    }
+    /* A result in the block's own slots, or a type that reads its bound there, keeps them until the enclosing
+       expression ends. */
+    int records = f->symbols.nstructs, live = f->next_off;
+    fe_restore_scope(f, &s);
+    if (f->place || f->last_dbl == FE_FWIDE || fe_vm_type(f, f->last_type)) f->next_off = live;
+    /* the result may have a record type of the block: the type stays, its tag does not */
+    for (int i = s.structs; i < records; i++) f->symbols.structs[i]->name[0] = 0;
+    f->symbols.nstructs = records;
+}
+
+/* The type of an unevaluated ({ ... }), at its "{": the block is compiled and its code dropped. */
+static int fe_stmt_expr_type(Fe *f, int *sig) {
+    FeArena arena = f->arena;
+    struct FePlace place = fe_get_place(f);
+    int is_place = f->place, dbl = f->last_dbl, uns = f->last_uns, u32 = f->last_u32;
+    int next_off = f->next_off, peak = f->peak, globals = f->symbols.nglobs, stores = f->nginit;
+    int64_t static_bytes = f->symbols.static_bytes;
+    int blocks = f->symbols.nblock_symbols, traps = f->ntraps, loops = f->nloops, no_bounds = g_fe_no_bounds;
+    int type_align = f->call.types.align, storage = f->call.types.late_storage, type_cb = f->callbacks.type_cb;
+    const char *section = f->call.types.section;
+    size_t len = g_tf_len, line_n = g_tf_line_n;
+    unsigned events = g_tf_events;
+    char line[sizeof g_tf_line], last = g_tf_last;
+    memcpy(line, g_tf_line, sizeof line);
+    g_tf_hold++;
+    g_tf_line_n = 0;
+    g_fe_no_bounds = 1; /* no index of dropped code may count for a loop's hoisted check */
+    fe_stmt_expr(f);
+    int type = f->err ? 0 : f->last_type;
+    *sig = f->callbacks.last_cb;
+    g_fe_no_bounds = no_bounds;
+    g_tf_hold--;
+    g_tf_len = len;
+    g_tf_events = events;
+    g_tf_last = last;
+    g_tf_line_n = line_n;
+    memcpy(g_tf_line, line, sizeof line);
+    f->call.types.section = section;
+    f->call.types.align = type_align; f->call.types.late_storage = storage; f->callbacks.type_cb = type_cb;
+    f->symbols.static_bytes = static_bytes;
+    f->symbols.nblock_symbols = blocks; f->ntraps = traps; f->nloops = loops;
+    f->next_off = next_off; f->peak = peak; f->symbols.nglobs = globals; f->nginit = stores;
+    fe_place(f, place.type, place.sid, place.field, place.cb);
+    f->place = is_place; f->last_dbl = dbl; f->last_uns = uns; f->last_u32 = u32;
+    f->arena.fixed_bytes = arena.fixed_bytes; f->arena.used = arena.used; f->arena.needed = arena.needed;
+    f->arena.ntemps = arena.ntemps; f->arena.nvms = arena.nvms;
+    f->arena.ngotos = arena.ngotos; f->arena.nlabels = arena.nlabels;
+    if (type && fe_vm_type(f, type)) { /* its bound would be read from a slot never set */
+        fputs("cx: CXM-stmt-expr-vla-type: the type of a statement expression has a run-time bound\n", stderr);
+        f->err = 1;
+        return 0;
+    }
+    return type;
 }
 
 /* Construct one anonymous static object per file-scope literal occurrence. */
@@ -10954,6 +11281,7 @@ static int fe_file_decl(Fe *f) {
     int record = f->p != before_record;
     if (!record) f->p = save;
     int over = 0, type_cb = 0, ext = 0;
+    f->call.types.section = 0;
     struct FeAttrs prefix = {0};
     int base = fe_decl_base_attrs(f, &over, &type_cb, &ext, &prefix, FE_ATTR_FUNCTION);
     if (record && storage_extern) ext = 1;
@@ -10966,12 +11294,14 @@ static int fe_file_decl(Fe *f) {
         return 1;
     }
     storage_static |= storage & FE_SC_STATIC;
+    const char *section = f->call.types.section;
     if (fe_eat(f, ";")) {
         if (prefix.priority[0] || prefix.priority[1]) f->err = 1;
         return 1;
     }
     do {
         int cb = type_cb, align = over;
+        f->call.types.section = section;
         char name[FE_NAME_CAP];
         if (fe_fn_returning_fnptr(f)) { f->p = save; return 0; }
         int type = fe_decl_shape(f, base, name, 0, FE_OBJECT_CAP, &cb);
@@ -11010,6 +11340,8 @@ static int fe_file_decl(Fe *f) {
             if (!ext) { f->err = 1; return 1; }
             strcpy(g->asm_name, asm_lbl);
         }
+        fe_section_object(f, gid);
+        if (f->err) return 1;
         g->type = type;
         int effective = align > natural ? align : natural;
         if (attrs.align > effective) effective = attrs.align;
