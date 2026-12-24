@@ -14,7 +14,7 @@ static int f(unsigned char M) { return (int)sizeof(M) + (int)sizeof M * 10; }
 static int g(int x) { double S = 2; return (int)sizeof(S) + (int)(S) * x + (int)sizeof S; }
 static int h(int x) { M y = (M)70000; int M = x; return y * 0 + M + (M) - 1; }
 static int i(int x) { { int M = x; x = (M) - 1; } return (M)(x + 65536) + (int)sizeof(M); }
-static int j(int M) { return (int)sizeof(int[(M) + 1]) + M++; }
+static int j(int M) { int s = (int)sizeof(int[(M) + 1]); return s + M++; }
 static int k(int M) { M = M + 1; M += 2; M--; return ~(M) + (M); }
 static int l(int M, int x) { return x ? (M) + 1 : (M) - 1; }
 static int m(int (*M)(int, int), int x) { return (M)(x, 2) + M(x, 1); }

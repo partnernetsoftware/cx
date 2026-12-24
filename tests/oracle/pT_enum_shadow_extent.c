@@ -18,7 +18,7 @@ static int open_row(int N, int a[][N]) { return (int)sizeof a[0] * 100 + a[1][0]
 static int full_row(int M, int N, int a[M][N]) { return (int)sizeof *a * 100 + a[1][1] + a[M - 1][0]; }
 static int vector(int N, int a[N]) { return (int)sizeof a + a[N - 1]; }
 static int wide(long M, short a[][M]) { return (int)sizeof a[0] * 100 + (int)((char *)a[2] - (char *)a); }
-static int store(unsigned char N, int a[][N]) { a[1][0] = 77; return a[1][0]++ + a[1][0]; }
+static int store(unsigned char N, int a[][N]) { a[1][0] = 77; int old = a[1][0]++; return old + a[1][0]; }
 static int inner(int k) { int M = k, s = 0; { enum { M = 7 }; int a[M]; s = (int)sizeof a; } { int a[M]; s = s * 100 + (int)sizeof a; } return s; }
 static int outer(int a[][N]) { return (int)sizeof a[0] * 100 + a[1][0]; }
 static int plain(void) { int a[N][M]; return (int)sizeof a + (int)sizeof(int[M]); }
