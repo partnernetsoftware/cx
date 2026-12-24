@@ -42,10 +42,6 @@ two
 
 static const char file_text[] = "ab\
 cd";
-static const int file_wide[] = { (int)sizeof("x\
-y"), L\
-'\
-z' };
 static const char *const table[2] = { "one\
  two", "three\\\
 n" };
@@ -66,6 +62,10 @@ static int onetwo = 77;
 int main(void) {
     static char local_static[] = "s\
 t";
+    int wide[] = { (int)sizeof("x\
+y"), L\
+'\
+z' };
     char local[] = "l\
 \
 o";
@@ -80,7 +80,7 @@ o";
 = 4 && y =\
 = 8;
     pri\
-ntf("%s %d %s [%s] %d %d\n", file_text, (int)sizeof file_text, table[0], table[1], file_wide[0], file_wide[1]);
+ntf("%s %d %s [%s] %d %d\n", file_text, (int)sizeof file_text, table[0], table[1], wide[0], wide[1]);
     printf("%s %d %d\n", rec.c, rec.val\
 ue, after_comment);
     printf("%s %s %d %d %d %d\n", local_static, local, x, y, z, JOINED);
