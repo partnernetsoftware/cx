@@ -340,6 +340,7 @@ enum {
 };
 #define FE_FRAME_SZ 4096
 #define FE_HELPER_SPACE (4 * FE_FRAME_SZ)
+#define FE_FRAME_MAX (2 * FE_HELPER_SPACE)
 enum { FE_MAX_ARGS = 32 };
 #define FE_VA_LOCAL (-2)
 #define FE_VA_PARAM (-3)
@@ -351,7 +352,7 @@ enum { FE_MAX_ARGS = 32 };
 /* Object layout uses signed bit offsets; two maximal objects still fit. */
 #define FE_OBJECT_CAP (64 * 1024 * 1024)
 #define FE_ARENA_CAP (16 * 1024 * 1024)
-enum { FE_INIT_UNEVALUATED = -2, FE_INIT_STRING = -1 };
+enum { FE_INIT_EXTENT = -3, FE_INIT_UNEVALUATED = -2, FE_INIT_STRING = -1 };
 
 enum { FE_IN_FRAME, FE_IN_FIXED_ARENA, FE_IN_VLA_ARENA, FE_LINKED_OBJECT, FE_LINKED_FUNCTION, FE_IN_STATIC };
 
@@ -587,12 +588,15 @@ typedef struct {
     const char *expr;
     int locals;
 } FeParamBound;
+/* An arena object that lives as long as frame slot MARK: a later temporary reuses it once the slot is free. */
+typedef struct { int pos, size, mark; } FeTemp;
 typedef struct {
     int entry_off, start_off, fixed_bytes, used, needed;
     int vm, nvms, ngotos, nlabels;
     /* Grown on demand and kept across functions; a function has no fixed
        limit on variably modified scopes, gotos or labels. */
-    int vms_cap, gotos_cap, labels_cap;
+    int vms_cap, gotos_cap, labels_cap, temps_cap, ntemps;
+    FeTemp *temps;
     FeVariablyModified *vms;
     FeJump *gotos, *labels;
     struct FeSwitch *active_switch;
@@ -1016,6 +1020,20 @@ static void fe_slots(Fe *f, int end) {
     fe_need(f, end);
 }
 
+/* Reserve BYTES of the frame. What does not fit its first FE_FRAME_SZ bytes goes above the workspace of the
+ * runtime helpers, which start at r7 + FE_FRAME_SZ and stay below r7 + FE_HELPER_SPACE. So two slots
+ * reserved in a row need not be adjacent. The raw protocol has only its static stack and does not grow. */
+static int fe_slot(Fe *f, int bytes) {
+    int off = f->next_off, end = FE_FRAME_SZ;
+    if (bytes > end - off && f->hw_stack) {
+        if (off < FE_HELPER_SPACE) off = FE_HELPER_SPACE;
+        end = FE_FRAME_MAX;
+    }
+    if (bytes > end - off) { f->err = 1; return 0; }
+    fe_slots(f, off + bytes);
+    return off;
+}
+
 static int fe_find_field(Fe *f, int sid, const char *fname) {
     if (sid < 0 || sid >= f->symbols.nstructs) return -1;
     FeStruct *s = f->symbols.structs[sid];
@@ -1039,9 +1057,8 @@ static int fe_resolve_field(Fe *f, int *sid, const char *name, int *offset) {
 }
 
 static int fe_add_loc(Fe *f, const char *name, int words, int va, int type, int align, int cb) {
-    if (words < 0 || words > (FE_FRAME_SZ - f->next_off) / 8) {
-        f->err = 1; return -1;
-    }
+    int off = words ? fe_slot(f, words * 8) : f->next_off;
+    if (f->err) return -1;
     int id = f->symbols.nlocs;
     struct FeLocal *items = fe_reserve(f, f->symbols.locals, &f->symbols.local_cap, id, sizeof(*items));
     if (!items) return -1;
@@ -1052,11 +1069,10 @@ static int fe_add_loc(Fe *f, const char *name, int words, int va, int type, int 
     loc->cb = cb;
     loc->order = ++f->symbols.binding_order;
     strcpy(loc->name, name);
-    loc->off = f->next_off;
+    loc->off = off;
     loc->va = va;
     loc->storage = FE_IN_FRAME;
     f->symbols.nlocs++;
-    fe_slots(f, f->next_off + words * 8);
     return id;
 }
 
@@ -1175,7 +1191,8 @@ static int64_t fe_iconst(Fe *f);
 static int fe_type_name(Fe *f, int *type, int *align);
 static int fe_type_name_ex(Fe *f, int *type, int *align, int evaluate, int *sig);
 static int fe_uneval_type(Fe *f, int *align, int min_prec, int *sig);
-static int fe_literal_init(Fe *f, int type, int cb, int off, int gid);
+static int fe_literal_init(Fe *f, int type, int cb, int off, int gid, int arena_pos);
+static int fe_init_extent(Fe *f, int type, int cb, int room);
 static int fe_align_query(Fe *f, int *align);
 static int fe_alignment_specs(Fe *f, int *align, int *gnu_align);
 static int fe_attributes(Fe *f, struct FeAttrs *attrs, int context);
@@ -1464,7 +1481,7 @@ static int fe_prototype_bound(Fe *f, const char *expr) {
     int i = f->arena.nparam_bounds++;
     f->arena.param_bounds[i].expr = expr;
     f->arena.param_bounds[i].locals = f->symbols.nlocs;
-    return -FE_FRAME_SZ - 1 - i * 8;
+    return -FE_FRAME_MAX - 1 - i * 8;
 }
 
 /* Array suffixes bind inside-out. Only the outer dimension may be omitted. */
@@ -1501,9 +1518,8 @@ static int fe_array_suffix(Fe *f, int elem, int limit, int flags) {
                 }
                 extent = fe_prototype_bound(f, start);
             } else {
-                int off = f->next_off;
-                if (off > FE_FRAME_SZ - 8) { f->err = 1; return 0; }
-                fe_slots(f, off + 8);
+                int off = fe_slot(f, 8);
+                if (f->err) return 0;
                 fe_capture_bound(f, off);
                 extent = -off - 1;
             }
@@ -1524,8 +1540,8 @@ static int fe_bound_type(Fe *f, int type, int base) {
     if (!fe_type_is_array(type)) return type;
     int elem = fe_type_element(f, type), bound = fe_bound_type(f, elem, base);
     int extent = fe_type_extent(f, type);
-    if (extent >= -FE_FRAME_SZ && elem == bound) return type;
-    if (extent < -FE_FRAME_SZ) extent += FE_FRAME_SZ - base;
+    if (extent >= -FE_FRAME_MAX && elem == bound) return type;
+    if (extent < -FE_FRAME_MAX) extent += FE_FRAME_MAX - base;
     return fe_type_array(f, bound, extent);
 }
 
@@ -2706,7 +2722,7 @@ static int fe_uneval_unary(Fe *f, int *align, int *bits, int *sig, struct FeAddr
             if (!fe_eat(f, ")") || cb < 0) return 0;
             fe_ws(f);
             if (*f->p == '{') {
-                ty = fe_literal_init(f, ty, cb, 0, FE_INIT_UNEVALUATED);
+                ty = fe_literal_init(f, ty, cb, 0, FE_INIT_UNEVALUATED, -1);
                 *sig = cb;
                 if (addr) { addr->align = fe_type_align(f, ty); addr->place = 1; }
                 return fe_uneval_postfix(f, ty, align, bits, sig, 0, 0, addr);
@@ -3433,6 +3449,33 @@ static void fe_fixed_addr(Fe *f, const char *dst, const char *tmp, int off) {
     if (off) fprintf(f->out, "imm %s %d\nadd64 %s %s %s\n", tmp, off, dst, dst, tmp);
 }
 
+/* Room for SIZE bytes in the invocation's fixed arena while the frame slot at MARK is in use. A temporary
+ * whose slot was released is free, exactly as a frame slot is. */
+static int fe_arena_temp(Fe *f, int size, int mark) {
+    FeArena *a = &f->arena;
+    for (int i = 0; i < a->ntemps; i++) {
+        FeTemp *t = &a->temps[i];
+        if (t->mark < mark || t->size < size) continue;
+        t->mark = mark;
+        return t->pos;
+    }
+    int pos = fe_aligned(a->fixed_bytes, FE_MAX_ALIGN);
+    if (size > FE_ARENA_CAP - pos) f->err = 1;
+    if (f->err || !fe_table_reserve(f, (void **)&a->temps, &a->temps_cap, a->ntemps, sizeof *a->temps)) return 0;
+    FeTemp *t = &a->temps[a->ntemps++];
+    t->pos = pos; t->size = size; t->mark = mark;
+    a->fixed_bytes = pos + size;
+    a->used = a->needed = 1;
+    return pos;
+}
+
+/* Copy SIZE bytes from [r0] to the fixed arena at POS; r0 = the copy. */
+static void fe_arena_copy(Fe *f, int pos, int size) {
+    fputs("mov r5 r0\n", f->out);
+    fe_fixed_addr(f, "r4", "r1", pos);
+    fprintf(f->out, "imm r0 %d\ncall .memcpy\n", size);
+}
+
 static void fe_object_addr(Fe *f, int id, int gid) {
     if (id < 0) fe_global_addr(f, "r0", gid);
     else if (f->symbols.locals[id].storage == FE_IN_STATIC) fe_global_addr(f, "r0", f->symbols.locals[id].off);
@@ -3459,19 +3502,14 @@ static void fe_stdio_start(Fe *f, int fd) {
 }
 
 static int fe_spill_arg(Fe *f) {
-    int off = f->next_off;
-    if (off > FE_FRAME_SZ - 8) { f->err = 1; return off; }
+    int off = fe_slot(f, 8);
     tf_st64(f->out, off);
-    fe_slots(f, off + 8);
     return off;
 }
 
 /* Wide rvalues address an owned pair of words in the current frame. */
 static int fe_wide_slot(Fe *f) {
-    int off = f->next_off;
-    if (off > FE_FRAME_SZ - 16) { f->err = 1; return 0; }
-    fe_slots(f, off + 16);
-    return off;
+    return fe_slot(f, 16);
 }
 
 static void fe_wide_addr(Fe *f, const char *reg, int off) {
@@ -3625,6 +3663,19 @@ static void fe_format(Fe *f, int mode, int checked) {
         fprintf(f->out, "call __tape_fmt_start\n");
     }
     if (fmt_off >= 0) {
+        if (nargs) {
+            /* the formatter walks the arguments as one array */
+            int run = 1, last = arg_slots[nargs - 1];
+            sp0 = arg_slots[0];
+            while (run < nargs && arg_slots[run] == sp0 + run * 8) run++;
+            if (run < nargs) {
+                sp0 = fe_slot(f, nargs * 8);
+                last = sp0 + nargs * 8 - 8;
+                for (int i = 0; i < nargs; i++)
+                    fprintf(f->out, "load64 r0 r7 %d\nstore64 r7 %d r0\n", arg_slots[i], sp0 + i * 8);
+            }
+            f->next_off = last + 8;
+        }
         fprintf(f->out, "load64 r0 r7 %d\nimm r1 %d\nadd64 r1 r7 r1\nimm r2 %d\nadd64 r2 r7 r2\n",
                 fmt_off, sp0, f->next_off);
         fe_stdio_call(f, "__tape_dynformat");
@@ -4121,7 +4172,7 @@ static void fe_ms_record_arg(Fe *f, int sid) {
 
 /* Point the record arguments of a pointer call at copies the callee may write to.  This runs once every
  * argument is evaluated, so the copies sit above the last spill at END, outside the FE_FRAME_SZ budget
- * of the expression.  A sole argument is in r0, the others in their spill slots.  Returns the new end. */
+ * of the expression, or in the arena.  A sole argument is in r0, the others in their spill slots.  Returns the new end. */
 static int fe_ms_record_copies(Fe *f, const FeCallback *sig, const int *arg_off, int nargs, int end) {
     for (int a = 0; a < nargs && a < sig->nargs; a++) {
         int sid = fe_type_sid(f, sig->params[2 * a]);
@@ -4129,10 +4180,13 @@ static int fe_ms_record_copies(Fe *f, const FeCallback *sig, const int *arg_off,
         FeStruct *s = f->symbols.structs[sid];
         int dst = fe_aligned(end, s->align > 16 ? s->align : 16);
         if (s->size > FE_HELPER_SPACE - dst) {
-            fprintf(stderr, "cx: CXM-win64-fnptr: more than %d bytes of records passed by value through a function pointer\n",
-                    FE_HELPER_SPACE);
-            f->err = 1;
-            return end;
+            int pos = fe_arena_temp(f, s->size, end);
+            if (f->err) return end;
+            end += 8;
+            if (nargs > 1) tf_ld64(f->out, arg_off[a]);
+            fe_arena_copy(f, pos, s->size);
+            if (nargs > 1) fprintf(f->out, "store64 r7 %d r0\n", arg_off[a]);
+            continue;
         }
         end = dst + fe_aligned(s->size, 8);
         if (nargs > 1) tf_ld64(f->out, arg_off[a]);
@@ -4314,9 +4368,15 @@ static int fe_a64_hfa(Fe *f, int sid, int *fp, int *count, int depth) {
     return 1;
 }
 
-/* the shape letters of TYPE if a record (at most 8 bytes into OUT); 0 otherwise, -1 for a record with no
+/* the shape item of a record passed or returned in memory: M and three hex digits of the size, L and
+ * five, or X and seven (short, because the entry name of a function holds its shape) */
+static void fe_sv_memory(char *out, int size) {
+    snprintf(out, 12, size < 4096 ? "M%03x" : size < 1048576 ? "L%05x" : "X%07x", size);
+}
+
+/* the shape letters of TYPE if a record (at most 12 bytes into OUT); 0 otherwise, -1 for a record with no
  * host shape.  AAPCS64: H<count><f or d> a homogeneous floating aggregate of up to four members,
- * S<size, 2 hex> any other record of up to 16 bytes, M<size, 3 hex> a larger one (passed by reference) */
+ * S<size, 2 hex> any other record of up to 16 bytes, M, L or X<size, hex> a larger one (passed by reference) */
 static int fe_sv_record(Fe *f, int type, char *out) {
     int sid = fe_type_sid(f, type);
     if (sid < 0) return 0;
@@ -4332,11 +4392,11 @@ static int fe_sv_record(Fe *f, int type, char *out) {
         if (hfa && count >= 1 && count <= 4 && s->size == count * (fp == FE_F64 ? 8 : 4))
             snprintf(out, 8, "H%d%c", count, fp == FE_F64 ? 'd' : 'f');
         else if (s->size <= 16) snprintf(out, 8, "S%02x", s->size);
-        else snprintf(out, 8, "M%03x", s->size & 0xfff);
+        else fe_sv_memory(out, s->size);
         return 1;
     }
     int size = f->symbols.structs[sid]->size, eight[2] = {-1, -1};
-    if (size > 16 || size <= 0 || !fe_sv_mark(f, sid, 0, eight, 0)) snprintf(out, 8, "M%03x", size & 0xfff);
+    if (size > 16 || size <= 0 || !fe_sv_mark(f, sid, 0, eight, 0)) fe_sv_memory(out, size);
     else snprintf(out, 8, "S%02x%c%s", size, eight[0] == 1 ? 's' : 'i', size > 8 ? (eight[1] == 1 ? "s" : "i") : "");
     return 1;
 }
@@ -4363,7 +4423,7 @@ static int fe_sv_shape(Fe *f, char *out, size_t cap, const FeCallback *sig, int 
         int arec = type ? fe_sv_record(f, type, o) : 0;
         if (arec < 0) return 0;
         if (arec) {
-            int regs = *o == 'M' ? 1 : *o == 'S' ? (f->symbols.structs[fe_type_sid(f, type)]->size + 7) / 8 : 0;
+            int regs = *o == 'M' || *o == 'L' || *o == 'X' ? 1 : *o == 'S' ? (f->symbols.structs[fe_type_sid(f, type)]->size + 7) / 8 : 0;
             ngrn = ngrn + regs <= 8 ? ngrn + regs : 8;
             o += strlen(o);
             continue;
@@ -4459,7 +4519,7 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
     int host_ext = name ? f->darwin && fe_dimp_find_unit(name, f->unit) : f->sysv_host == 1 || (f->sysv_host == 2 && f->darwin);
     if (sv_ok) f->sv_args++;
     int type = sig->ret_type, ret = fe_type_sid(f, type);
-    int result = base, arg_off[FE_MAX_ARGS];
+    int result = base, big_result = -1, arg_off[FE_MAX_ARGS];
     int ovf_op = fi < 0 ? fe_overflow_generic(name) : 0, ovf_ty[3] = {0, 0, 0};
     /* The result outlives the saved callee and arguments above it. */
     if (ret >= 0) {
@@ -4467,19 +4527,21 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
         if (s->incomplete) { f->err = 1; return; }
         result = fe_aligned(base, s->align);
         int end = result + fe_aligned(s->size, 8);
-        if (end > FE_FRAME_SZ) { f->err = 1; return; }
-        fe_slots(f, end);
+        if (end > FE_FRAME_SZ) {
+            big_result = fe_arena_temp(f, s->size, fe_slot(f, 8));
+            if (f->err) return;
+        } else fe_slots(f, end);
     }
-    int live = f->next_off;
+    int live = f->next_off, callee = live;
     if (!name) {
         /* Indirection alone must not pull Unix I/O into freestanding PE. */
         if (f->runtime || f->win_rt) f->has_stdio = 1;
-        if (live > FE_FRAME_SZ - 8) { f->err = 1; return; }
-        fe_spill_arg(f);
+        callee = fe_spill_arg(f);
+        if (f->err) return;
     }
     if (!fe_eat(f, ")")) {
         do {
-            if (nargs == FE_MAX_ARGS || f->next_off > FE_FRAME_SZ - 8) { f->err = 1; break; }
+            if (nargs == FE_MAX_ARGS) { f->err = 1; break; }
             /* A nested argument may grow the callback table. Resolve its
              * signature again before looking up the next by-value record. */
             int record = fi >= 0 ? f->symbols.functions[fi].record[nargs] : 0;
@@ -4513,14 +4575,14 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
                         int dst = fe_aligned(f->next_off, f->win_x64 && s->align < 16 ? 16 : s->align);
                         int end = dst + fe_aligned(s->size, 8);
                         if (end > FE_FRAME_SZ - 8) {
-                            fprintf(stderr, "cx: CXM-variadic-record: the variable arguments of one call need more than %d bytes of record copies\n",
-                                    FE_FRAME_SZ - 8);
-                            f->err = 1;
-                            break;
+                            int pos = fe_arena_temp(f, s->size, fe_slot(f, 8));
+                            if (f->err) break;
+                            fe_arena_copy(f, pos, s->size);
+                        } else {
+                            fe_copy_from_r0(f, "r7", dst, s->size);
+                            fprintf(f->out, "imm r2 %d\nadd64 r0 r7 r2\n", dst);
+                            fe_slots(f, end);
                         }
-                        fe_copy_from_r0(f, "r7", dst, s->size);
-                        fprintf(f->out, "imm r2 %d\nadd64 r0 r7 r2\n", dst);
-                        fe_slots(f, end);
                     }
                 } else {
                     fe_rvalue(f);
@@ -4572,7 +4634,7 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
                     else if (passed == FE_F32) ms_flt |= bit;
                 }
             }
-            if (f->err || f->next_off > FE_FRAME_SZ - 8) { f->err = 1; break; }
+            if (f->err) break;
             /* A sole argument is already in r0; no later expression can
              * clobber it before the call. */
             fe_ws(f);
@@ -4644,7 +4706,8 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
         /* The optional open/openat/fcntl/ioctl argument may be absent. */
         fprintf(f->out, "imm r2 0\nstore64 r7 %d r2\n", stride + nargs * 8);
     }
-    if (ret >= 0) fprintf(f->out, "imm r6 %d\nadd64 r4 r7 r6\n", result);
+    if (big_result >= 0) fe_fixed_addr(f, "r4", "r6", big_result);
+    else if (ret >= 0) fprintf(f->out, "imm r6 %d\nadd64 r4 r7 r6\n", result);
     if (stride) fprintf(f->out, "imm r6 %d\nadd64 r7 r7 r6\n", stride);
     if (name) {
         if (fi >= 0 && f->unit && !f->symbols.functions[fi].definition)
@@ -4678,7 +4741,7 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
         }
         else fprintf(f->out, "call %s\n", target);
     } else {
-        if (!member || ms_ok) fprintf(f->out, "load64 r5 r7 %d\n", live - stride);
+        if (!member || ms_ok) fprintf(f->out, "load64 r5 r7 %d\n", callee - stride);
         fprintf(f->out, "imm r2 %d\n", nargs);
         char sv_shape[96];
         if (ms_ok) {
@@ -4686,7 +4749,7 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
             fe_ms_shape(shape, sizeof shape, nargs, ms_dbl, ms_flt, fe_ms_ret(f, sig), sig->variadic || sig->nargs < 0);
             fprintf(f->out, "call __cxms.%s\n", shape);
         } else if (sv_ok && !(f->win_pe && sig->variadic) && fe_sv_shape(f, sv_shape, sizeof sv_shape, sig, nargs, ms_dbl, ms_flt, sv_word)) {
-            if (member) fprintf(f->out, "load64 r5 r7 %d\n", live - stride);
+            if (member) fprintf(f->out, "load64 r5 r7 %d\n", callee - stride);
             if (sig->variadic) {
                 /* Variadic CX functions are emitted as raw Tape labels (no SysV entry stub),
                  * while dlsym/host variadic targets and section(".text") machine code live
@@ -4701,13 +4764,14 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
             } else {
                 fprintf(f->out, "call __cxsvs.%s\n", sv_shape);
             }
-        } else if (member) fprintf(f->out, "callm r7 %d\n", live - stride);
+        } else if (member) fprintf(f->out, "callm r7 %d\n", callee - stride);
         else if (sig->ms_abi && f->win_pe) fprintf(f->out, "call __tape_ms_abi_call\n");
         else fprintf(f->out, "callr r5\n");
     }
     if (stride) fprintf(f->out, "imm r6 %d\nsub64 r7 r7 r6\n", stride);
     if (ret >= 0) {
-        fprintf(f->out, "imm r1 %d\nadd64 r0 r7 r1\n", result);
+        if (big_result >= 0) fe_fixed_addr(f, "r0", "r1", big_result);
+        else fprintf(f->out, "imm r1 %d\nadd64 r0 r7 r1\n", result);
         fe_record_result(f, ret);
         return;
     }
@@ -4857,15 +4921,29 @@ static void fe_compound_literal(Fe *f, int type, int cb) {
     if (!align || f->in_const_init) { f->err = 1; return; }
     int keep = f->next_off;
     int off = fe_aligned(keep, align > 8 ? align : 8);
-    if (size > FE_FRAME_SZ - off) { f->err = 1; return; }
-    fe_slots(f, fe_aligned(off + size, 8));
-    type = fe_literal_init(f, type, cb, off, -1);
+    int room = FE_FRAME_SZ - off, temp = -1;
+    if (!size) {
+        type = fe_init_extent(f, type, cb, room);
+        size = fe_type_size(f, type);
+    }
+    if (size > room) {
+        temp = fe_arena_temp(f, size, fe_slot(f, 8));
+        if (f->err) return;
+    } else fe_slots(f, fe_aligned(off + size, 8));
+    type = fe_literal_init(f, type, cb, temp < 0 ? off : 0, -1, temp);
     if (f->err) return;
     size = fe_type_size(f, type);
     int pos = fe_aligned(f->arena.fixed_bytes, align);
     if (size > FE_ARENA_CAP - pos) { f->err = 1; return; }
     f->arena.fixed_bytes = pos + size;
     f->arena.used = f->arena.needed = 1;
+    if (temp >= 0) {
+        fe_fixed_addr(f, "r0", "r1", temp);
+        fe_arena_copy(f, pos, size);
+        f->next_off = keep;
+        fe_place(f, type, -1, -1, cb);
+        return;
+    }
     fe_arena_addr(f, "r4", "r1");
     fprintf(f->out, "load64 r1 r7 %d\nadd64 r4 r4 r1\n", f->arena.entry_off);
     fprintf(f->out, "imm r1 %d\nadd64 r0 r7 r1\n", off);
@@ -5073,11 +5151,10 @@ static int fe_binary_token(Fe *f, int *len, int *prec) {
 
 static void fe_wide_compute(Fe *f, int op, int left) {
     int right = f->last_type, rd = f->last_dbl, ld = fe_type_fp(left);
-    int lslot = f->next_off;
     int mode = fe_wide_mode(f);
     f->numeric_need |= FE_WIDE_MATH;
     fputs("mov r5 r0\nmov r0 r1\n", f->out);
-    fe_spill_arg(f);
+    int lslot = fe_spill_arg(f);
     fputs("mov r0 r5\n", f->out);
     fe_wide_convert(f, rd, FE_FWIDE, fe_type_unsigned(right));
     int rslot = fe_spill_arg(f);
@@ -5323,7 +5400,7 @@ static void fe_postfix_place(Fe *f) {
             int type = f->last_type, cb = f->callbacks.last_cb;
             if (!fe_type_is_pointer(type)) { f->err = 1; return; }
             int element = fe_type_element(f, type);
-            int slot = f->next_off;
+            int slot = f->next_off, base = slot;
             const char *idx_start = f->p;
             int saved_addr = g_fe_in_addr_of;
             g_fe_in_addr_of = 0;
@@ -5331,7 +5408,7 @@ static void fe_postfix_place(Fe *f) {
              * expressions still need their own spill across calls. */
             int direct = !f->in_const_init && fe_try_rhs_local(f, 0);
             if (!direct) {
-                fe_spill_arg(f);
+                base = fe_spill_arg(f);
                 fe_expr(f);
             }
             g_fe_in_addr_of = saved_addr;
@@ -5345,7 +5422,7 @@ static void fe_postfix_place(Fe *f) {
                 }
             }
             if (fe_pointer_stride(f, type, "r2")) fprintf(f->out, "mul64 r0 r0 r2\n");
-            if (!direct) fprintf(f->out, "load64 r1 r7 %d\n", slot);
+            if (!direct) fprintf(f->out, "load64 r1 r7 %d\n", base);
             fputs("add64 r0 r1 r0\n", f->out);
             f->next_off = slot;
             fe_place(f, element, -1, -1, cb);
@@ -5424,10 +5501,11 @@ static int fe_expect_call(Fe *f, int argc, int emit) {
 /* __builtin___clear_cache(begin, end): x86 fetch is coherent, so only the bounds are evaluated. */
 static void fe_clear_cache(Fe *f) {
     const struct TapeRuntime *rt = f->runtime ? f->runtime : f->win_rt;
-    int first = f->next_off, end = 0;
+    int first = f->next_off, begin = 0, end = 0;
     for (int i = 0; i < 2; i++) {
         fe_assign_value(f);
         if (f->err || !fe_type_is_pointer(f->last_type) || !fe_eat(f, i ? ")" : ",")) { f->err = 1; return; }
+        begin = end;
         end = fe_spill_arg(f);
     }
     f->next_off = first;
@@ -5438,9 +5516,9 @@ static void fe_clear_cache(Fe *f) {
         fe_need(f, stride + 32);
         fprintf(f->out, "call __cxw4.GetCurrentProcess\nload64 r1 r7 %d\nload64 r2 r7 %d\nsub64 r2 r2 r1\n"
                 "store64 r7 %d r2\nimm r6 %d\nadd64 r7 r7 r6\ncall __cxw4.FlushInstructionCache\n"
-                "imm r6 %d\nsub64 r7 r7 r6\n", first, end, stride + 16, stride, stride);
+                "imm r6 %d\nsub64 r7 r7 r6\n", begin, end, stride + 16, stride, stride);
     } else if (rt && rt->arm64)
-        fprintf(f->out, "load64 r0 r7 %d\nload64 r1 r7 %d\nsub64 r1 r1 r0\ncall %s\n", first, end,
+        fprintf(f->out, "load64 r0 r7 %d\nload64 r1 r7 %d\nsub64 r1 r1 r0\ncall %s\n", begin, end,
                 f->darwin ? ".d.sys_icache_invalidate" : "__cx_icache_sync");
     fe_tag(f, FT_VOID);
 }
@@ -5457,18 +5535,18 @@ static int fe_memory_builtin(Fe *f, const char *name) {
         int first = f->next_off;
         fe_assign_value(f);
         if (f->err || !fe_eat(f, ",")) { f->err = 1; return 1; }
-        fe_spill_arg(f);
+        int env = fe_spill_arg(f);
         fe_assign_value(f);
         if (f->err || !fe_eat(f, ")")) { f->err = 1; return 1; }
         f->next_off = first;
-        fprintf(f->out, "mov r1 r0\nload64 r0 r7 %d\ncall .longjmp\n", first);
+        fprintf(f->out, "mov r1 r0\nload64 r0 r7 %d\ncall .longjmp\n", env);
         fe_tag(f, FT_VOID);
         return 1;
     }
     int op = !strcmp(name, "memset") ? 1 : !strcmp(name, "memcpy") ? 2 : !strcmp(name, "memcmp") ? 3 :
              !strcmp(name, "__cx_sha256_block") ? 4 : 0;
     if (!op) return 0;
-    int first = f->next_off;
+    int first = f->next_off, slots[2];
     for (int i = 0; i < 3; i++) {
         fe_assign_value(f);
         if (op != 4 && f->last_dbl) {
@@ -5479,16 +5557,16 @@ static int fe_memory_builtin(Fe *f, const char *name) {
             fe_normalize(f, i == 1 ? FT_INT : (FT_LONG | FT_UNSIGNED));
         }
         if (f->err || !fe_eat(f, i == 2 ? ")" : ",")) { f->err = 1; return 1; }
-        if (i != 2) fe_spill_arg(f);
+        if (i != 2) slots[i] = fe_spill_arg(f);
     }
     f->next_off = first;
     if (op == 4) {
-        fprintf(f->out, "mov r2 r0\nload64 r0 r7 %d\nload64 r1 r7 %d\ncall .sha256_block\n", first, first + 8);
+        fprintf(f->out, "mov r2 r0\nload64 r0 r7 %d\nload64 r1 r7 %d\ncall .sha256_block\n", slots[0], slots[1]);
         fe_tag(f, FT_VOID);
         return 1;
     }
     /* Internal memory ABI: r0=count, r4=destination/left, r5=value/right. */
-    fprintf(f->out, "load64 r4 r7 %d\nload64 r5 r7 %d\ncall .%s\n", first, first + 8, name);
+    fprintf(f->out, "load64 r4 r7 %d\nload64 r5 r7 %d\ncall .%s\n", slots[0], slots[1], name);
     fe_tag(f, fe_builtin_type(f, name));
     return 1;
 }
@@ -5561,15 +5639,15 @@ static void fe_numeric_needs(Fe *f, const struct FeNumericCall *p) {
 static int fe_numeric_builtin(Fe *f, const char *name) {
     const struct FeNumericCall *p = fe_numeric_row(name);
     if (!p) return 0;
-    int n = p->argc, first = f->next_off;
+    int n = p->argc, first = f->next_off, left = first;
     for (int i = 0; i < n; i++) {
         fe_assign_value(f);
         if (f->err || !fe_eat(f, i + 1 == n ? ")" : ",")) { f->err = 1; return 1; }
         if (!(p->integer & (1 << i))) fe_fp_convert(f, "r0", f->last_dbl, FE_F64, f->last_uns);
         else if (!strcmp(name, "ldexp")) fe_normalize(f, FT_INT);
-        if (i + 1 < n) fe_spill_arg(f);
+        if (i + 1 < n) left = fe_spill_arg(f);
     }
-    if (n == 2) fprintf(f->out, "mov r1 r0\nload64 r0 r7 %d\n", first);
+    if (n == 2) fprintf(f->out, "mov r1 r0\nload64 r0 r7 %d\n", left);
     f->next_off = first;
     fe_numeric_needs(f, p);
     if (p->entry) {
@@ -8030,9 +8108,8 @@ static void fe_binary(Fe *f, int min_prec) {
             if (!fe_type_fp(lt) && !fe_type_is_pointer(lt) && fe_try_rhs_local(f, prec + 1)) {
                 fe_compute(f, op, lt);
             } else {
-                int slot = f->next_off;
-                if (slot > FE_FRAME_SZ - 8) { f->err = 1; return; }
-                fe_slots(f, slot + 8);
+                int slot = fe_slot(f, 8);
+                if (f->err) return;
                 struct TfPush push = tf_push(f->out, slot);
                 fe_binary(f, prec + 1);
                 fe_rvalue(f);
@@ -8383,9 +8460,8 @@ static void fe_goto_emit(Fe *f, int target, int from) {
 }
 
 static void fe_arena_alloc(Fe *f, int type, int addr_off) {
-    int off = f->next_off;
-    if (off > FE_FRAME_SZ - 8) { f->err = 1; return; }
-    fe_slots(f, off + 8);
+    int off = fe_slot(f, 8);
+    if (f->err) return;
     f->arena.used = f->arena.needed = 1;
     fe_emit_size(f, type, "r0", "r1", "r2");
     fprintf(f->out, "imm r1 %d\nadd64 r0 r0 r1\nimm r1 %d\nand64 r0 r0 r1\n"
@@ -9006,7 +9082,7 @@ static void fe_init_zero(Fe *f, struct FeInit *in, int off, int size, int depth)
 }
 
 static void fe_init_member(Fe *f, struct FeInit *in, int type, int off, int member, int depth) {
-    if (in->gid == FE_INIT_UNEVALUATED) return;
+    if (in->gid <= FE_INIT_UNEVALUATED) return;
     int sid = fe_type_sid(f, type);
     if (sid < 0 || !f->symbols.structs[sid]->is_union) return;
     for (int i = 0; i < in->nunions; i++) {
@@ -9164,7 +9240,7 @@ static int fe_init_string(Fe *f, struct FeInit *in, int type, int off, int depth
     if (wide == narrow || (extent && n > extent)) { f->err = 1; return 1; }
     int count = n + (!extent || n < extent);
     if (!fe_init_room(f, in, off + count * width)) return 1;
-    if (in->gid == FE_INIT_UNEVALUATED) return 1;
+    if (in->gid <= FE_INIT_UNEVALUATED) return 1;
     int size = (extent ? extent : count) * width, len = n * width;
     fe_init_forget_unions(in, off, size, depth);
     fe_init_zero_bytes(f, in, off + len, size - len);
@@ -9296,6 +9372,8 @@ static void fe_init_item(Fe *f, struct FeInit *in, struct FeInitNode *path, int 
                 int i = fe_init_slot(f, in->gid, n->off, n->type);
                 if (i >= 0) f->stores[i].field = bits;
             }
+        } else if (in->gid == FE_INIT_EXTENT) {
+            if (!empty) fe_skip_to(f, ",};", 0);
         } else if (in->gid == FE_INIT_UNEVALUATED) {
             if (!empty) {
                 int a = 0, cb = 0;
@@ -9476,14 +9554,33 @@ static int fe_init_root(Fe *f, int type, int cb, int off, int gid, int arena_pos
     return fe_type_array(f, fe_type_element(f, type), count);
 }
 
+/* TYPE is an array without a bound and its initializer comes next. When that may need more than ROOM bytes,
+ * the type with its bound if it does, so that the caller can choose the storage first; else TYPE. */
+static int fe_init_extent(Fe *f, int type, int cb, int room) {
+    int width = fe_type_is_array(type) && !fe_type_extent(f, type) ? fe_type_size(f, fe_type_element(f, type)) : 0;
+    if (!width || f->err) return type;
+    const char *start = f->p;
+    if (!fe_skip_to(f, ",;", 0) && !*f->p) return type;
+    /* without a designator, no more elements than characters */
+    int chars = (int)(f->p - start), far = memchr(start, '[', (size_t)chars) != 0;
+    f->err = 0;
+    f->p = start;
+    if (!far && chars <= room / width) return type;
+    int known = fe_init_root(f, type, cb, 0, FE_INIT_EXTENT, -1);
+    if (f->err) known = 0;
+    f->err = 0;
+    f->p = start;
+    return known && fe_type_size(f, known) > room ? known : type;
+}
+
 /* Compound literals share initialization and bound inference in every storage mode. */
-static int fe_literal_init(Fe *f, int type, int cb, int off, int gid) {
+static int fe_literal_init(Fe *f, int type, int cb, int off, int gid, int arena_pos) {
     int infer = fe_type_is_array(type) && !fe_type_extent(f, type);
     if (fe_dynamic_size(f, type) ||
         (!infer && !fe_type_size(f, type) && !fe_zero_sized(f, type))) {
         f->err = 1; return 0;
     }
-    return fe_init_root(f, type, cb, off, gid, -1);
+    return fe_init_root(f, type, cb, off, gid, arena_pos);
 }
 
 static void fe_block_extern_object(Fe *f, const char *name, int type, int cb, int align) {
@@ -9619,6 +9716,10 @@ static void fe_assign_or_decl(Fe *f) {
                 continue;
             }
             int at = fe_aligned(f->next_off, effective > 8 ? effective : 8);
+            if (init && !size) {
+                type = fe_init_extent(f, type, cb, FE_FRAME_SZ - at);
+                size = fe_type_size(f, type);
+            }
             /* The two arena cursors moved below the native frame pointer.
              * Keep their space out of the inline object budget: a page-sized
              * array must still spill to the arena, not consume every slot. */
@@ -9746,8 +9847,13 @@ static void fe_stmt(Fe *f) {
                 f->err = 1; return;
             }
             if (f->err || !fe_eat(f, ";")) { f->err = 1; return; }
-            fprintf(f->out, "load64 r1 r7 %d\n", f->cur_result_off);
-            fe_copy_from_r0(f, "r1", 0, f->symbols.structs[sid]->size);
+            int size = f->symbols.structs[sid]->size;
+            if (size > FE_FRAME_SZ)
+                fprintf(f->out, "mov r5 r0\nload64 r4 r7 %d\nimm r0 %d\ncall .memcpy\n", f->cur_result_off, size);
+            else {
+                fprintf(f->out, "load64 r1 r7 %d\n", f->cur_result_off);
+                fe_copy_from_r0(f, "r1", 0, size);
+            }
             f->next_off = keep;
             fprintf(f->out, "jump __cr_%d\n", f->fn_scope);
             return;
@@ -9990,7 +10096,7 @@ static int fe_file_literal(Fe *f, struct FeInitNode *z, int *address, int depth)
         if (cb < 0 || f->cur_name) { f->err = 1; return -1; }
         gid = fe_new_global(f);
         if (gid < 0) return -1;
-        type = fe_literal_init(f, type, cb, 0, gid);
+        type = fe_literal_init(f, type, cb, 0, gid, -1);
         if (!type) return -1;
         struct FeGlobal *g = &f->symbols.globals[gid];
         snprintf(g->name, sizeof g->name, "__c_lit_%d", gid);
@@ -10938,13 +11044,14 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
             FeStruct *s = f.symbols.structs[param_record[a] - 1];
             int dst = fe_aligned(f.next_off, s->align > 8 ? s->align : 8);
             int end = dst + fe_aligned(s->size, 8);
-            if (end > FE_FRAME_SZ) { f.err = 1; break; }
+            if (runtime) f.has_stdio = 1;
+            /* one that does not fit is copied to the arena once the arena is entered */
+            if (end > FE_FRAME_SZ - 16 - f.arena.nparam_bounds * 8) { f.symbols.locals[a].storage = FE_IN_FIXED_ARENA; continue; }
             fprintf(out, "load64 r0 r7 %d\n", f.symbols.locals[a].off);
             fe_copy_from_r0(&f, "r7", dst, s->size);
             f.symbols.locals[a].off = dst;
             f.symbols.locals[a].align = s->align;
             f.next_off = end;
-            if (runtime) f.has_stdio = 1;
         }
         if (is_main) f.call.main_seen = 1;
         int bounds_off = f.next_off;
@@ -10953,7 +11060,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
         /* win/x86_64: the arena cursors sit at r7-16 and r7-8, above the machine frame (fe_frame_finish) */
         f.arena.entry_off = f.hw_stack ? (f.win_x64 ? -16 : -32) : f.next_off;
         f.arena.start_off = f.arena.entry_off + 8;
-        f.arena.fixed_bytes = f.arena.used = 0;
+        f.arena.fixed_bytes = f.arena.used = f.arena.ntemps = 0;
         f.arena.vm = f.arena.ngotos = f.arena.nlabels = 0;
         f.arena.nvms = 1;
         /* Scope 0 is the function body: keep its entry zeroed as before. */
@@ -10962,6 +11069,19 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
         if (!f.hw_stack) f.next_off += 16;
         f.peak = f.next_off;
         if (!f.hw_stack) fprintf(out, "jump __ca_%d\n__cb_%d:\n", f.fn_scope, f.fn_scope);
+        for (int a = 0; a < nparams; a++) {
+            struct FeLocal *loc = &f.symbols.locals[a];
+            if (loc->storage != FE_IN_FIXED_ARENA) continue;
+            FeStruct *s = f.symbols.structs[param_record[a] - 1];
+            int pos = fe_aligned(f.arena.fixed_bytes, s->align);
+            if (s->size > FE_ARENA_CAP - pos) { f.err = 1; break; }
+            f.arena.fixed_bytes = pos + s->size;
+            f.arena.used = f.arena.needed = 1;
+            tf_ld64(out, loc->off);
+            fe_arena_copy(&f, pos, s->size);
+            loc->off = pos;
+            loc->align = s->align;
+        }
         if (f.arena.nparam_bounds) fe_param_enter(&f, bounds, bounds_off);
         fe_block(&f);
         if (is_main || f.cur_ret_type == FT_VOID) fprintf(out, "imm r0 0\n");
@@ -11197,6 +11317,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
     free(f.symbols.functions);
     free(f.symbols.fn_ht);
     free(f.callbacks.cb);
+    free(f.arena.temps);
     free(f.arena.vms);
     free(f.arena.gotos);
     free(f.arena.labels);
