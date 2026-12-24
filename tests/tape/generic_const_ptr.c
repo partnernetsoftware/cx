@@ -15,6 +15,9 @@ const struct Box *f_cbox(void) { return &g_box; }
 cip_t f_cip(void) { return &g_val; }
 const ip_t f_const_ip(void) { return &g_val; }
 const int f_cscalar(void) { return 9; }
+typedef double Real(double);
+static double twice(double x) { return x * 2; }
+static Real *f_real(void) { return twice; }
 volatile int *f_vint(void) { return &g_val; }
 const volatile char *f_cvchar(void) { return 0; }
 typedef struct Box Box_t;
@@ -91,7 +94,11 @@ int main(void) {
     if (b.v != 7) return 17;
     cases++;
 
-    /* 13. an object declared with the type of a result is not const */
+    /* 13. a pointer to a typedef'd function type */
+    if (_Generic(f_real(), Real *: 1, double *: 2, default: 3) != 1 || f_real()(2) != 4) return 18;
+    cases++;
+
+    /* 14. an object declared with the type of a result is not const */
     __typeof__(f_cscalar()) scalar = f_cscalar();
     __typeof__(f_vscalar()) other = f_vscalar();
     __typeof__(f_str()) word = f_str();
