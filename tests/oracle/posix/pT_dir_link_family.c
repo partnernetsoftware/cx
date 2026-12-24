@@ -102,7 +102,18 @@ int main(void) {
     CHECK(stat(path[5], &b) == 0 && S_ISDIR(b.st_mode) && a.st_dev == b.st_dev);
     CHECK(lstat(path[6], &a) == 0 && S_ISLNK(a.st_mode) && a.st_nlink == 1);
     CHECK(a.st_mtime > 1500000000 && a.st_mtime <= time(0) + 2 && a.st_mtime >= time(0) - 600);
-    CHECK(stat(path[6], &b) == 0 && S_ISREG(b.st_mode) && b.st_size == 7);
+    rc = stat(path[6], &b);
+    if (rc || !S_ISREG(b.st_mode) || b.st_size != 7)
+        printf("stat tofile rc=%d errno=%d mode=%o size=%lld\n", rc, errno,
+               rc ? 0u : (unsigned)b.st_mode, rc ? -1LL : (long long)b.st_size);
+    CHECK(rc == 0 && S_ISREG(b.st_mode) && b.st_size == 7);
+    CHECK(symlink("tofile", at(0, "chain")) == 0);
+    CHECK(lstat(path[0], &a) == 0 && S_ISLNK(a.st_mode));
+    CHECK(stat(path[0], &b) == 0 && S_ISREG(b.st_mode) && b.st_size == 7);
+    CHECK(put(path[4], "") == 0);
+    CHECK(stat(path[0], &b) == 0 && S_ISREG(b.st_mode) && b.st_size == 0);
+    CHECK(put(path[4], "1234567") == 7);
+    CHECK(unlink(path[0]) == 0);
     CHECK(lstat(path[7], &a) == 0 && S_ISLNK(a.st_mode));
     errno = 0;
     CHECK(stat(path[7], &a) == -1 && errno == ENOENT);
