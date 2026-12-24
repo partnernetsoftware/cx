@@ -10,7 +10,8 @@ static int fail(int code) {
     return code;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    int is_tape = argc >= 2 && strcmp(argv[1], "tape") == 0;
     const char *tmp = getenv("TEMP");
     if (!tmp || !tmp[0]) tmp = getenv("TMP");
     if (!tmp || !tmp[0]) tmp = ".";
@@ -71,6 +72,69 @@ int main(void) {
     if (nr != 6 || strcmp(buf, "xyz123") != 0) return fail(11);
     if (r4 != 0) { errno = e4; return fail(12); }
 
-    puts("WIN_SHARE_DELETE PASS");
+    /* Extended \\?\ path > 1023 chars:
+     * - default backend MUST create/write/read back (ENAMETOOLONG is rejected);
+     * - tape backend MUST return -1 with ENAMETOOLONG. */
+    int long_checked = 0;
+    if (tmp[0] && tmp[1] == ':') {
+        char base[1400];
+        snprintf(base, sizeof base, "\\\\?\\%s", tmp);
+        for (size_t i = 4; base[i]; i++) if (base[i] == '/') base[i] = '\\';
+        char seg[185];
+        memset(seg, 'd', 180);
+        seg[180] = 0;
+        char dirs[6][1400];
+        int ndirs = 0;
+        for (int i = 0; i < 6; i++) {
+            size_t bl = strlen(base);
+            if (bl + 182 >= sizeof base) break;
+            snprintf(base + bl, sizeof base - bl, "\\%s%d", seg, i);
+            strcpy(dirs[ndirs], base);
+            if (mkdir(dirs[ndirs], 0777) == 0) ndirs++;
+            else break;
+        }
+        if (ndirs == 6) {
+            char lpath[1500];
+            snprintf(lpath, sizeof lpath, "%s\\f.tmp", base);
+            if (strlen(lpath) > 1024) {
+                errno = 0;
+                int lfd = open(lpath, O_CREAT | O_TRUNC | O_RDWR, 0666);
+                if (is_tape) {
+                    if (lfd >= 0 || errno != ENAMETOOLONG) {
+                        int le = errno;
+                        if (lfd >= 0) { close(lfd); remove(lpath); }
+                        for (int i = ndirs - 1; i >= 0; i--) rmdir(dirs[i]);
+                        errno = le;
+                        return fail(15);
+                    }
+                    long_checked = 1;
+                } else {
+                    if (lfd < 0) {
+                        int le = errno;
+                        for (int i = ndirs - 1; i >= 0; i--) rmdir(dirs[i]);
+                        errno = le;
+                        return fail(14);
+                    }
+                    write(lfd, "longok", 6);
+                    close(lfd);
+                    int rfd = open(lpath, O_RDONLY, 0);
+                    char lbuf[16] = {0};
+                    if (rfd < 0 || read(rfd, lbuf, 6) != 6 || strcmp(lbuf, "longok") != 0) {
+                        if (rfd >= 0) close(rfd);
+                        remove(lpath);
+                        for (int i = ndirs - 1; i >= 0; i--) rmdir(dirs[i]);
+                        return fail(13);
+                    }
+                    close(rfd);
+                    remove(lpath);
+                    long_checked = 1;
+                }
+            }
+        }
+        for (int i = ndirs - 1; i >= 0; i--) rmdir(dirs[i]);
+    }
+    if (!long_checked) return fail(16);
+
+    printf("WIN_SHARE_DELETE PASS long_checked=%d mode=%s\n", long_checked, is_tape ? "tape" : "default");
     return 0;
 }
