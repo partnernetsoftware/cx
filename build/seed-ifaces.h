@@ -183,9 +183,9 @@ const char *tape_alloc_arena_text(void);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_builtin_abi)
-/* CXIF v0 module cx_builtin_abi src-sha256 35aca6e72d1cec2e -- generated, do not edit */
-#ifndef CXIF_cx_builtin_abi_35aca6e72d1cec2e
-#define CXIF_cx_builtin_abi_35aca6e72d1cec2e
+/* CXIF v0 module cx_builtin_abi src-sha256 b1268f2a7d6713a9 -- generated, do not edit */
+#ifndef CXIF_cx_builtin_abi_b1268f2a7d6713a9
+#define CXIF_cx_builtin_abi_b1268f2a7d6713a9
 int builtin_unsigned_char(int os_kind, int arm64);
 const char *builtin_abi_time_decls(void);
 const char *builtin_abi_header_decls(int header);
@@ -211,6 +211,8 @@ int builtin_abi_implicit_decl(const char *name, int compatible);
 int builtin_abi_undeclared(const char *name);
 int builtin_abi_need_ctype_extra(const char *src);
 const char *builtin_abi_ctype_extra_src(void);
+int builtin_abi_need_scanf_family(const char *src);
+const char *builtin_abi_scanf_src(void);
 #endif
 #endif
 
@@ -352,9 +354,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 0f256fbc885a158c -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_0f256fbc885a158c
-#define CXIF_cx_tape_front_0f256fbc885a158c
+/* CXIF v0 module cx_tape_front src-sha256 8f5a16c04dec772f -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_8f5a16c04dec772f
+#define CXIF_cx_tape_front_8f5a16c04dec772f
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi, weak; int text; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
