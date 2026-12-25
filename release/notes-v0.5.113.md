@@ -1,5 +1,7 @@
 # cx v0.5.113
 
+**Known issue: a callback may delete or modify your files.** The default Linux ARM64 backend can call a system or library function instead of a local function pointer or callback parameter with the same name and argument count. For example, `unlink(path)` can remove the file instead of calling your callback. File-scope `static` function pointers are also affected. Rename the pointer and its uses to a project-specific name and rebuild before running. Renaming `isdigit` to `my_callback` restored the expected result (42 instead of 0) under QEMU. Structure member calls do not use this dispatch path.
+
 Release date: 2026-12-11
 Commit: `c5b9df10782d57b82dc907a857129a6515ca5cb3` -> `<TBD_FINAL_MAIN_SHA>`
 Frozen `g3_sha256`: `40c349f1663ee17f2fd4ddd2f76862cbbf67195a8233ade0d8bf4d89a96236f8`

@@ -1,5 +1,7 @@
 # cx 0.5.101 Release Notes (Draft)
 
+**Known issue: a callback may delete or modify your files.** The default Linux ARM64 backend can call a system or library function instead of a local function pointer or callback parameter with the same name and argument count. For example, `unlink(path)` can remove the file instead of calling your callback. Rename the pointer and its uses to a project-specific name and rebuild before running. Renaming `isdigit` to `my_callback` restored the expected result (42 instead of 0) under QEMU. Structure member calls do not use this dispatch path.
+
 ## Summary
 
 `cx 0.5.101` fixes the P0 Linux x86_64 built-in syscall `errno` propagation bug (`read`/`write`/`open`/`close`/`fcntl`/`waitpid`), restores `linux-arm64` and `windows-arm64` to blocking status in `cx-ape-matrix.yml` (5/6 blocking targets), expands ARM64 binary64 `<math.h>` and calling-convention coverage, and enforces count-parity and strict missing-source checks across all verification harnesses.

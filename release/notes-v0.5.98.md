@@ -1,5 +1,7 @@
 # cx v0.5.98 Release Notes
 
+**Known issue: a callback may delete or modify your files.** The default Linux ARM64 backend can call a system or library function instead of a local function pointer or callback parameter with the same name and argument count. For example, `unlink(path)` can remove the file instead of calling your callback. Rename the pointer and its uses to a project-specific name and rebuild before running. Renaming `isdigit` to `my_callback` restored the expected result (42 instead of 0) under QEMU. Structure member calls do not use this dispatch path.
+
 > **ARM64 notice**: The v0.5.98 ARM64 slices (Apple Silicon macOS, Linux ARM64, Windows ARM64) are **not usable** in this release (all 3 x86_64 targets — Linux x86_64, Intel macOS, Windows x86_64 — are verified PASS):
 > - `linux-arm64`: smoke `gap11_width` fails with `rc=5` (expected `42`).
 > - `windows-arm64`: strict selfhost `gen2` crashes with `0xC0000005` (`-1073741819`).
