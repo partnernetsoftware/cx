@@ -50,6 +50,9 @@ file in English. No emoji, no circled numbers, arrows written as `->`.
   `tests/syntax-refuse-baseline.tsv`, `tests/oracle-refuse-baseline.tsv`,
   `tests/oracle-diff-baseline.tsv`). The actual set equals the table one-to-one; tables only
   shrink unless the commit message gives the reason.
+  `facts/tape-refuse-baseline.tsv` and `tests/oracle-refuse-baseline.tsv` take a row only for a test that the
+  previous release does not have, with one line for it in `facts/no-test-shrink-triage-v*.tsv`. Checked by:
+  `no-test-shrink` (columns: `takes_new_rows` in `tools/check-no-test-shrink.cx`).
 - Report counts with denominators. "All pass" requires ran == expected (parity line).
 - Undefined or unspecified C behaviour is not a target; do not imitate GCC on UB.
 - Untested is never PASS. arm64 and per-OS evidence comes from native CI only; QEMU is debugging
