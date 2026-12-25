@@ -63,6 +63,10 @@ static double k_va(int n, ...) {
     return s;
 }
 
+/* File-scope pointers with external linkage to functions without it. */
+DMIX g_mix = k_mix;
+double (*g_triple)(double) = k_d;
+
 static void *lib;
 static void *sym(const char *name) { return dlsym(lib, name); }
 
@@ -91,6 +95,12 @@ int main(int argc, char **argv) {
     if (is("hc3-callback-double")) { CDD cd = (CDD)sym("c_d"); ok = cd(k_d) == 4.5; }
     if (is("hc3-callback-float")) { CDF cf = (CDF)sym("c_f"); ok = cf(k_f) == 4.5; }
     if (is("to-cx-mixed")) { CMIX cmix = (CMIX)sym("c_mix"); ok = cmix(k_mix) == 139.0; }
+    if (is("to-cx-file-scope")) {
+        CMIX cmix = (CMIX)sym("c_mix");
+        CDD cd = (CDD)sym("c_d");
+        DMIX local = k_mix;
+        ok = cmix(g_mix) == 139.0 && cd(g_triple) == 4.5 && g_mix == local && g_mix(1, 2.5f, 3.25, 4, 5.5f) == 139.0;
+    }
     if (is("to-cx-float-result")) { CFF crf = (CFF)sym("c_rf"); ok = crf(k_rf) == 3.0f; }
     if (is("to-cx-struct-f2")) { CF2 cf2 = (CF2)sym("c_f2"); ok = cf2(k_f2) == 17.5; }
     if (is("to-cx-struct-f2-result")) { CMF2 cmf2 = (CMF2)sym("c_mkf2"); ok = cmf2(k_mkf2) == 35.0; }
