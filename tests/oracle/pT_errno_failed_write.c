@@ -6,13 +6,21 @@
 #include <stdlib.h>
 #include <unistd.h>
 
+/* glibc writes the 2147483647 blanks to nowhere one block at a time, 9 to 10 s next to the oracle's
+ * limit of 10 s.  A width above INT_MAX gives its program the same error at once; cx keeps the long one. */
+#if defined(__GLIBC__) && !defined(__UNISA__)
+#define TOO_LONG "%2147483648d%d"
+#else
+#define TOO_LONG "%2147483647d%d"
+#endif
+
 int main(void) {
     char *end;
     errno = 0;
     int r = (int)write(77, "x", 1);
     printf("write %d %d\n", r, errno == EBADF);
     errno = 0;
-    r = snprintf(0, 0, "%2147483647d%d", 1, 22);
+    r = snprintf(0, 0, TOO_LONG, 1, 22);
     printf("overflow %d %d\n", r, errno == EOVERFLOW);
     errno = 0;
     unsigned long v = strtoul("99999999999999999999999z", &end, 10);

@@ -13,10 +13,16 @@
  * unplanned skip; 2 on usage or invalid baseline/input.
  * Each step is limited to 10 s (four steps per case, 40 s worst case per case);
  * no new case starts after 40 s on native Linux or 180 s for static cross builds;
- * a case that cannot start is SKIPPED and fails the run. */
+ * a case that cannot start is SKIPPED and fails the run.
+ * A directory of LANE_MIN_CASES cases or more runs in LANES processes (not on Windows);
+ * --serial and --half run in this one. --lane K/N PARENT_PID is the worker form: it prints
+ * case lines without a verdict and stops when the process PARENT_PID is gone. */
 
 #pragma cx use target_ref
 #pragma cx use gate_tmp
+#pragma cx use sys.fs::sy_self_path
+#pragma cx use sys.proc
+#pragma cx use sys.time
 static long long clk_s(int id) {
     struct timespec t;
     if (clock_gettime(id, &t) != 0) return -1;
@@ -36,7 +42,7 @@ static int budget_status(long long start, long long now, int limit) {
 #else
 #define TOTAL_S 40
 #endif
-#define MAXC 1024
+#define MAXC 2048
 
 static int cmp_names(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 
@@ -50,8 +56,19 @@ static size_t norm_crlf(char *s, size_t n) {
     return w;
 }
 
+static int lane_parent; /* the pid that started this lane, 0 in every other run */
+
+static int lane_orphan(void) {
+#ifdef _WIN32
+    return 0;
+#else
+    return lane_parent && sy_ppid() != lane_parent;
+#endif
+}
+
 static int run(char **argv, char **out, size_t *n) {
     *out = 0; *n = 0;
+    if (lane_orphan()) return -1;
     int rc = cx_runv_timeout(argv, STEP_S, out, n);
     if (*out && *n > 0) *n = norm_crlf(*out, *n);
     return rc;
@@ -321,24 +338,275 @@ malformed:
 }
 /* CI starts both halves together. Key by filename, not directory position:
  * a missing baseline case still belongs to exactly one stale check. */
-static int oracle_half(const char *name) {
+static int oracle_part(const char *name, int parts) {
     unsigned sum = 0;
     while (*name) sum += (unsigned char)*name++;
-    return sum & 1;
+    return sum % parts;
 }
 
 static int half_ratchet(char cases[][96], int n, int half) {
     int kept = 0;
     for (int j = 0; j < n; j++) {
-        if (oracle_half(cases[j]) != half) continue;
+        if (oracle_part(cases[j], 2) != half) continue;
         if (kept != j) strcpy(cases[kept], cases[j]);
         kept++;
     }
     return kept;
 }
 
+/* Lanes. A run over a whole directory starts itself LANES times; each copy builds and
+ * compares the cases whose oracle_part is its own and writes their lines to a log. The
+ * parent accepts the logs only when every case of its own directory listing appears
+ * exactly once, prints the lines in directory order and fills the counters and the
+ * registered-row hits from them, so the report below is the one of a serial run. */
+enum { LANES = 4, LANE_MIN_CASES = 32, LANE_LIMIT_MS = 300000 };
+#define LANE_CASE "ORACLE_LANE_CASE "
+
+static int same, diff, refused, referr, skipped, xfailed, xpass, expired;
+static int legacy_refused, orf_unexpected, odf_unexpected;
+
+static int lane_bad(int quiet, int lane, const char *what, const char *name) {
+    if (!quiet) fprintf(stderr, "ORACLE_LANE_UNION FAIL lane=%d %s %s\n", lane, what, name);
+    return 1;
+}
+
+static int name_idx(char **names, int nc, const char *name) {
+    char **hit = bsearch(&name, names, nc, sizeof names[0], cmp_names);
+    return hit ? (int)(hit - names) : -1;
+}
+
+static int has_prefix(const char *s, const char *prefix) { return !strncmp(s, prefix, strlen(prefix)); }
+
+/* One log. Splits TEXT in place: SEG[i] becomes the lines of case i, SEEN[i] counts it. */
+static int lane_split(char *text, int rc, int lane, int lanes, char **names, int nc,
+                      char **seg, int *seen, int quiet) {
+    char end[64];
+    int cases = 0, done = 0, bad = 0;
+    if (rc || !text) {
+        char code[24];
+        snprintf(code, sizeof code, "rc=%d", rc);
+        return lane_bad(quiet, lane, "exit", code);
+    }
+    if (!has_prefix(text, LANE_CASE) && !has_prefix(text, "ORACLE_LANE_END ")) bad |= lane_bad(quiet, lane, "start", "");
+    for (char *p = text; *p; ) {
+        char *nl = strchr(p, '\n');
+        if (!nl) return lane_bad(quiet, lane, "cut-line", p);
+        if (has_prefix(p, LANE_CASE)) {
+            *p = *nl = 0; /* ends the lines of the case before */
+            char *name = p + strlen(LANE_CASE);
+            int i = name_idx(names, nc, name);
+            cases++;
+            if (i < 0) bad |= lane_bad(quiet, lane, "unknown", name);
+            else if (oracle_part(name, lanes) != lane) bad |= lane_bad(quiet, lane, "foreign", name);
+            else if (seen[i]++) bad |= lane_bad(quiet, lane, "duplicate", name);
+            else seg[i] = nl + 1;
+        } else if (has_prefix(p, "ORACLE_LANE_END ")) {
+            snprintf(end, sizeof end, "ORACLE_LANE_END lane=%d/%d cases=%d\n", lane, lanes, cases);
+            if (strcmp(p, end)) return lane_bad(quiet, lane, "end", p);
+            *p = 0;
+            done = 1;
+            break;
+        }
+        p = nl + 1;
+    }
+    if (!done) bad |= lane_bad(quiet, lane, "no-end", "");
+    return bad;
+}
+
+/* Counts the lines of one case. Lines that start with two spaces carry the detail of a DIFF. */
+static int lane_count(const char *text, const char *name) {
+    char word[32];
+    int verdicts = 0, was_same = 0;
+    size_t len = strlen(name);
+    for (const char *p = text; *p; p = strchr(p, '\n') + 1) {
+        if (!strchr(p, '\n')) return 1;
+        if (has_prefix(p, "  ")) {
+            if (!verdicts) return 1;
+            continue;
+        }
+        size_t w = strcspn(p, " \n");
+        if (w >= sizeof word || p[w] != ' ' || strncmp(p + w + 1, name, len) || p[w + 1 + len] != ' ') return 1;
+        memcpy(word, p, w);
+        word[w] = 0;
+        if (!strcmp(word, "XPASS")) {
+            if (verdicts != 1 || !was_same) return 1;
+            xpass++;
+            was_same = 0;
+            continue;
+        }
+        if (verdicts++) return 1;
+        int row = 0;
+        if (!strcmp(word, "SAME")) { same++; was_same = 1; }
+        else if (!strcmp(word, "DIFF")) { diff++; odf_unexpected++; }
+        else if (!strcmp(word, "REFUSED")) { refused++; orf_unexpected++; }
+        else if (!strcmp(word, "DIFF_EXPECTED")) {
+            row = find_oracle_ratchet(g_odf_case, g_odf_n, name);
+            if (row >= 0) { g_odf_hit[row]++; diff++; }
+        } else if (!strcmp(word, "REFUSED_EXPECTED")) {
+            row = find_oracle_ratchet(g_orf_case, g_orf_n, name);
+            if (row >= 0) { g_orf_hit[row]++; refused++; }
+        } else if (!strcmp(word, "LEGACY-REFUSED")) {
+            row = nlr - 1;
+            while (row >= 0 && strcmp(lr_case[row], name)) row--;
+            if (row >= 0) { lr_hit[row]++; legacy_refused++; }
+        } else if (!strcmp(word, "XFAIL-REFUSED")) {
+            row = xfail_idx(name);
+            if (row >= 0) { xf_hit[row] = 1; xfailed++; }
+        } else if (!strcmp(word, "REF-ERROR") || !strcmp(word, "CX-ERROR")) referr++;
+#ifdef __APPLE__
+        else if (!strcmp(word, "SKIP")) {
+            row = find_platform_skip(name);
+            if (row >= 0) { g_skip_hit[row]++; skipped++; }
+        }
+#endif
+        else return 1;
+        if (row < 0) return 1;
+    }
+    return verdicts != 1;
+}
+
+/* 0 when the logs are the exact union of NAMES. OUT is null for the self-test. */
+static int lane_merge(char **text, const int *rc, int lanes, char **names, int nc, FILE *out) {
+    char **seg = calloc(nc, sizeof seg[0]);
+    int *seen = calloc(nc, sizeof seen[0]);
+    if (!seg || !seen) { free(seg); free(seen); return 1; }
+    int bad = 0;
+    for (int k = 0; k < lanes; k++)
+        bad |= lane_split(text[k], rc[k], k, lanes, names, nc, seg, seen, !out);
+    for (int i = 0; i < nc; i++) {
+        if (seg[i]) {
+            if (out) fputs(seg[i], out);
+            if (lane_count(seg[i], names[i])) bad |= lane_bad(!out, oracle_part(names[i], lanes), "verdict", names[i]);
+        } else if (!seen[i]) bad |= lane_bad(!out, oracle_part(names[i], lanes), "missing", names[i]);
+    }
+    free(seg);
+    free(seen);
+    return bad;
+}
+
+/* The controls of the merge, run before every use of it: byte sums put a.c and c.c in
+ * lane 0 and b.c and d.c in lane 1. Leaves the counters and the row tables empty. */
+static int lane_self_test(void) {
+#define L0 LANE_CASE "a.c\nSAME a.c rc=0\n" LANE_CASE "c.c\nREFUSED_EXPECTED c.c rc=1 x\n"
+#define L1 LANE_CASE "b.c\nDIFF b.c cc_rc=0 cx_rc=0 line=1\n  cc: DIFF_ORACLE\n  cx: 2\n"
+#define D LANE_CASE "d.c\nSAME d.c rc=3\n"
+#define END0 "ORACLE_LANE_END lane=0/2 cases=2\n"
+#define END1 "ORACLE_LANE_END lane=1/2 cases=2\n"
+    static const struct { const char *id, *text[2]; int rc, bad; } probe[] = {
+        {"good", {L0 END0, L1 D END1}, 0, 0},
+        {"missing-case", {L0 END0, L1 "ORACLE_LANE_END lane=1/2 cases=1\n"}, 0, 1},
+        {"duplicate-case", {L0 END0, L1 D D "ORACLE_LANE_END lane=1/2 cases=3\n"}, 0, 1},
+        {"foreign-case", {L0 D "ORACLE_LANE_END lane=0/2 cases=3\n", L1 "ORACLE_LANE_END lane=1/2 cases=1\n"}, 0, 1},
+        {"unknown-case", {L0 END0, L1 D LANE_CASE "f.c\nSAME f.c rc=0\n" "ORACLE_LANE_END lane=1/2 cases=3\n"}, 0, 1},
+        {"lane-exit", {L0 END0, L1 D END1}, 1, 1},
+        {"lane-timeout", {L0 END0, L1 D END1}, 124, 1},
+        {"no-end", {L0 END0, L1 D}, 0, 1},
+        {"wrong-count", {L0 END0, L1 D "ORACLE_LANE_END lane=1/2 cases=3\n"}, 0, 1},
+        {"no-verdict", {L0 END0, L1 LANE_CASE "d.c\n" END1}, 0, 1},
+        {"two-verdicts", {L0 END0, L1 D "SAME d.c rc=3\n" END1}, 0, 1},
+        {"unregistered-row", {L0 END0, L1 LANE_CASE "d.c\nREFUSED_EXPECTED d.c rc=1 x\n" END1}, 0, 1},
+        {"empty-log", {L0 END0, ""}, 0, 1},
+    };
+    char *names[] = {"a.c", "b.c", "c.c", "d.c"};
+    int fails = 0;
+    for (int i = 0; i < (int)(sizeof probe / sizeof probe[0]); i++) {
+        /* e.c is registered and has no case: its row must stay without a hit */
+        strcpy(g_orf_case[0], "c.c");
+        strcpy(g_orf_case[1], "e.c");
+        g_orf_n = 2;
+        char *text[2] = {strdup(probe[i].text[0]), strdup(probe[i].text[1])};
+        int rc[2] = {0, probe[i].rc};
+        int bad = lane_merge(text, rc, 2, names, 4, 0);
+        int ok = bad == probe[i].bad;
+        if (!i) ok = ok && same == 2 && diff == 1 && odf_unexpected == 1 && refused == 1 && !orf_unexpected &&
+                     g_orf_hit[0] == 1 && g_orf_hit[1] == 0;
+        if (!ok) { fprintf(stderr, "ORACLE_LANE_SELF_TEST FAIL %s\n", probe[i].id); fails++; }
+        free(text[0]);
+        free(text[1]);
+        same = diff = refused = referr = xfailed = xpass = legacy_refused = orf_unexpected = odf_unexpected = 0;
+        g_orf_hit[0] = g_orf_hit[1] = g_orf_n = 0;
+    }
+    return fails;
+#undef L0
+#undef L1
+#undef D
+#undef END0
+#undef END1
+}
+
+#ifndef _WIN32
+/* Runs the lanes. 0: merged, 1: a lane failed, -1: nothing was started (use the serial loop). */
+static int run_lanes(int argc, char **argv, const char *tmp, char **names, int nc) {
+    char self[1024], log[LANES][1024], id[LANES][16], parent[24];
+    sy_child_t child[LANES];
+    int started = 0, rc[LANES];
+    if (sy_self_path(self, sizeof self) <= 0) return -1;
+    snprintf(parent, sizeof parent, "%d", sy_pid());
+    char **av = calloc(argc + 4, sizeof av[0]);
+    if (!av) return -1;
+    av[0] = self;
+    for (int i = 1; i < argc; i++) av[i] = argv[i];
+    av[argc] = "--lane";
+    av[argc + 2] = parent;
+    fflush(stdout);
+    for (; started < LANES; started++) {
+        snprintf(id[started], sizeof id[0], "%d/%d", started, LANES);
+        snprintf(log[started], sizeof log[0], "%s/lane%d.log", tmp, started);
+        int fd = open(log[started], O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd < 0) break;
+        av[argc + 1] = id[started];
+        /* the lanes stay in this process group: what stops the group stops them */
+        sy_spawn_t opts;
+        sy_spawn_init(&opts);
+        opts.argv = av;
+        opts.flags = SY_SPAWN_NO_PATH;
+        opts.in_fd = SY_STDIO_NULL;
+        opts.out_fd = fd;
+        int e = sy_proc_spawn(&opts, &child[started]);
+        close(fd);
+        if (e) { unlink(log[started]); break; }
+        rc[started] = -1;
+    }
+    free(av);
+    if (!started) return -1;
+    long t0 = sy_now_ms();
+    int cut = started < LANES;
+    if (cut) fprintf(stderr, "ORACLE_LANE FAIL started=%d/%d\n", started, LANES);
+    for (int left = started; left; ) {
+        if (sy_now_ms() - t0 > LANE_LIMIT_MS) cut = 1;
+        for (int k = 0; k < started; k++) {
+            if (!child[k].pid) continue;
+            sy_exit_t st;
+            if (cut) sy_proc_kill(&child[k], 9);
+            int r = cut ? (sy_proc_wait(&child[k], &st) ? -1 : 1) : sy_proc_try_wait(&child[k], &st);
+            if (!r) continue;
+            rc[k] = r < 0 ? 125 : cut ? 124 : sy_exit_code(&st);
+            sy_proc_close(&child[k]);
+            child[k].pid = 0;
+            left--;
+        }
+        if (left) sy_sleep_ms(10);
+    }
+    char *text[LANES] = {0};
+    for (int k = 0; k < started; k++) {
+        size_t n = 0;
+        text[k] = cx_read(log[k], &n);
+        if (text[k] && strlen(text[k]) != n) rc[k] = 125;
+        unlink(log[k]);
+    }
+    int bad = cut || lane_merge(text, rc, LANES, names, nc, stdout);
+    for (int k = 0; k < started; k++) free(text[k]);
+    return bad;
+}
+#endif
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--clock-self-test")) return clock_self_test();
+    if (argc == 2 && !strcmp(argv[1], "--lane-self-test")) {
+        if (lane_self_test()) return 1;
+        puts("ORACLE_LANE_SELF_TEST PASS");
+        return 0;
+    }
 #if defined(_WIN32) || defined(__APPLE__)
 #ifdef _WIN32
     const char *skip_path = "tests/win-skip-baseline.tsv", *skip_platform = "WIN";
@@ -351,7 +619,7 @@ int main(int argc, char **argv) {
     const char *dir = 0;
     const char *cc_bin = 0, *runner = 0;
     const char *cx_target = 0;
-    int half = -1;
+    int half = -1, lane = -1, lanes = 0, serial = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--cc") == 0 && i + 1 < argc) { cc_bin = argv[++i]; }
         else if (!strcmp(argv[i], "--qemu") && i + 1 < argc) runner = argv[++i];
@@ -361,11 +629,20 @@ int main(int argc, char **argv) {
             if (strcmp(part, "0") && strcmp(part, "1")) return 2;
             half = part[0] - '0';
         }
+        else if (!strcmp(argv[i], "--serial")) serial = 1;
+        else if (!strcmp(argv[i], "--lane") && lane < 0 && i + 2 < argc) {
+            if (sscanf(argv[i + 1], "%d/%d", &lane, &lanes) != 2 || lanes < 1 || lane < 0 || lane >= lanes) return 2;
+            lane_parent = atoi(argv[i + 2]);
+            if (lane_parent <= 0) return 2;
+            i += 2;
+        }
         else if (!cx && argv[i][0] != '-') { cx = argv[i]; }
         else if (!dir && argv[i][0] != '-') { dir = argv[i]; }
-        else { fputs("usage: check-diff-oracle CX_UNDER_TEST [CASE_DIR] [--target TGT] [--cc CC] [--qemu Q]\n", stderr); return 2; }
+        else { fputs("usage: check-diff-oracle CX_UNDER_TEST [CASE_DIR] [--target TGT] [--cc CC] [--qemu Q] [--half 0|1] [--serial]\n", stderr); return 2; }
     }
-    if (!cx) { fputs("usage: check-diff-oracle CX_UNDER_TEST [CASE_DIR] [--target TGT] [--cc CC] [--qemu Q]\n", stderr); return 2; }
+    if (!cx) { fputs("usage: check-diff-oracle CX_UNDER_TEST [CASE_DIR] [--target TGT] [--cc CC] [--qemu Q] [--half 0|1] [--serial]\n", stderr); return 2; }
+    if (half >= 0 && lane >= 0) return 2;
+    if (half < 0 && lane < 0 && !serial && lane_self_test()) return 2; /* before the row tables are read */
     if (!dir) dir = "tests/oracle";
     /* The refuse, diff and platform-skip ratchets belong to tests/oracle; any other case directory
      * is held to zero refusals, diffs and skips. */
@@ -402,6 +679,19 @@ int main(int argc, char **argv) {
         }
     }
     closedir(dp);
+#ifndef _WIN32
+    /* tests/oracle/posix: cases with Unix headers, which the host compiler of Windows does not have. They count as
+     * cases of tests/oracle here, with the same rows of facts/legacy-refuse.tsv. */
+    dp = main_dir ? opendir("tests/oracle/posix") : 0;
+    if (main_dir && !dp) { fprintf(stderr, "REFUSE tests/oracle/posix errno=%d\n", errno); return 2; }
+    while (dp && (de = readdir(dp)) != 0) {
+        size_t l = strlen(de->d_name);
+        if (l <= 2 || strcmp(de->d_name + l - 2, ".c")) continue;
+        if (nc == MAXC) { fprintf(stderr, "REFUSE tests/oracle/posix: more than %d cases\n", MAXC); closedir(dp); return 2; }
+        names[nc++] = strdup(de->d_name);
+    }
+    if (dp) closedir(dp);
+#endif
     if (nc == 0) { fprintf(stderr, "REFUSE %s: no *.c cases\n", dir); return 2; }
     qsort(names, nc, sizeof names[0], cmp_names);
     /* the cc self-check compares cc with itself: the xfail table does not apply. */
@@ -411,7 +701,7 @@ int main(int argc, char **argv) {
     if (half >= 0) {
         int kept = 0;
         for (int j = 0; j < nc; j++) {
-            if (oracle_half(names[j]) == half) names[kept++] = names[j];
+            if (oracle_part(names[j], 2) == half) names[kept++] = names[j];
             else free(names[j]);
         }
         printf("ORACLE_HALF index=%d cases=%d directory=%d\n", half, kept, nc);
@@ -421,7 +711,7 @@ int main(int argc, char **argv) {
 #if defined(_WIN32) || defined(__APPLE__)
         kept = 0;
         for (int j = 0; j < g_skip_n; j++) {
-            if (oracle_half(g_skip_case[j]) != half) continue;
+            if (oracle_part(g_skip_case[j], 2) != half) continue;
             if (kept != j) {
                 strcpy(g_skip_case[kept], g_skip_case[j]);
                 strcpy(g_skip_reason[kept], g_skip_reason[j]);
@@ -430,6 +720,15 @@ int main(int argc, char **argv) {
         }
         g_skip_n = kept;
 #endif
+    }
+    /* The parent holds the row tables to its whole listing: a lane only selects its cases. */
+    if (lane >= 0) {
+        int kept = 0;
+        for (int j = 0; j < nc; j++) {
+            if (oracle_part(names[j], lanes) == lane) names[kept++] = names[j];
+            else free(names[j]);
+        }
+        nc = kept;
     }
     char tmp[960];
     if (gate_tmp(tmp, sizeof tmp, "cx-diff-oracle")) return 2;
@@ -440,7 +739,7 @@ int main(int argc, char **argv) {
 #ifndef _WIN32
     /* Use the same UTC and ABI rules as the standalone drift gate, even for
      * a cc self-check. Build it with the host, not the compiler under test. */
-    if (cx_target && !strcmp(cx_target, "lnx/x86_64")) {
+    if (lane < 0 && cx_target && !strcmp(cx_target, "lnx/x86_64")) {
         char gate[1024];
         snprintf(gate, sizeof gate, "%s/win-expected", tmp);
         char *build[] = {"gcc", "-std=gnu99", "-include", "include/cx.h", "-x", "c",
@@ -467,7 +766,7 @@ int main(int argc, char **argv) {
         rmdir(tmp);
         return 2;
     }
-    {
+    if (lane < 0) {
         char w_src[1024], w_bin[1024];
         snprintf(w_src, sizeof w_src, "%s/_warmup.c", tmp);
         snprintf(w_bin, sizeof w_bin, "%s/_warmup%s", tmp, exe_ext);
@@ -485,10 +784,16 @@ int main(int argc, char **argv) {
     }
     long long t0 = clk_s(CLOCK_MONOTONIC);
     if (t0 < 0) { fprintf(stderr, "REFUSE CLOCK_MONOTONIC errno=%d\n", errno); rmdir(tmp); return 2; }
-    int same = 0, diff = 0, refused = 0, referr = 0, skipped = 0, xfailed = 0, xpass = 0, expired = 0;
-    int legacy_refused = 0;
-    int orf_unexpected = 0, odf_unexpected = 0;
-    for (int i = 0; i < nc; i++) {
+    int merged = 0;
+#ifndef _WIN32
+    if (!serial && half < 0 && lane < 0 && nc >= LANE_MIN_CASES) {
+        int rc = run_lanes(argc, argv, tmp, names, nc);
+        if (rc > 0) { rmdir(tmp); return 1; }
+        merged = !rc;
+    }
+#endif
+    for (int i = 0; !merged && !lane_orphan() && i < nc; i++) {
+        if (lane >= 0) printf(LANE_CASE "%s\n", names[i]);
         /* Per-case STEP_S timeout + outer 90s window bound execution; never skip cases on a
          * wall-clock total budget, so slow hosts cannot trigger speed-dependent SKIP_RATCHET failures. */
         if (clk_s(CLOCK_MONOTONIC) < t0) {
@@ -498,6 +803,7 @@ int main(int argc, char **argv) {
         }
         char src[1024], ref[1024], bin[1024], eh[256], a[256], b[256];
         snprintf(src, sizeof src, "%s/%s", dir, names[i]);
+        if (main_dir && access(src, F_OK)) snprintf(src, sizeof src, "tests/oracle/posix/%s", names[i]);
         snprintf(ref, sizeof ref, "%s/ref%d%s", tmp, i, exe_ext);
         snprintf(bin, sizeof bin, "%s/cx%d%s", tmp, i, exe_ext);
 #if defined(_WIN32) || defined(__APPLE__)
@@ -632,9 +938,14 @@ int main(int argc, char **argv) {
         snprintf(p, sizeof p, "%s/cx%d%s", tmp, i, exe_ext); unlink(p);
     }
     if (rmdir(tmp) != 0) { fprintf(stderr, "REFUSE rmdir %s errno=%d\n", tmp, errno); return 2; }
+    if (lane >= 0) {
+        if (lane_orphan()) return 3;
+        printf("ORACLE_LANE_END lane=%d/%d cases=%d\n", lane, lanes, nc);
+        return fflush(stdout) || ferror(stdout) ? 2 : 0;
+    }
     int stale = 0;
     for (int k = 0; k < nxf; k++) {
-        if (half >= 0 && oracle_half(xf_case[k]) != half) continue;
+        if (half >= 0 && oracle_part(xf_case[k], 2) != half) continue;
         if (past_expiry(xf_exp[k], now)) { printf("XFAIL-EXPIRED %s expires=%s today=%s\n", xf_case[k], xf_exp[k], now); expired++; }
         int known = 0;
         for (int i = 0; i < nc; i++) if (strcmp(names[i], xf_case[k]) == 0) known = 1;
@@ -669,7 +980,7 @@ int main(int argc, char **argv) {
            rf_target, g_odf_n, diff, odf_unexpected, odf_stale);
     int lr_stale = 0;
     for (int k = 0; k < nlr; k++) {
-        if (half >= 0 && oracle_half(lr_case[k]) != half) continue;
+        if (half >= 0 && oracle_part(lr_case[k], 2) != half) continue;
         if (lr_hit[k] != 1) { printf("LEGACY-REFUSE-STALE %s %s hits=%d (remove the row)\n", rf_target, lr_case[k], lr_hit[k]); lr_stale++; }
     }
     printf("LEGACY_REFUSE_RATCHET target=%s rows=%d refused=%d stale=%d\n", rf_target, nlr, legacy_refused, lr_stale);

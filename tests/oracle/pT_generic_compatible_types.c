@@ -1,3 +1,4 @@
+// covers: C11-6.5.1.1
 #include <stdio.h>
 
 typedef int (*IntCall)(int);

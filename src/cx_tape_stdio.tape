@@ -1529,6 +1529,8 @@ ret
 __tss_number:
 store64 r7 88 r3
 store64 r7 96 r4
+store64 r7 104 r0
+store64 r7 112 r1
 mov r2 r0
 load64 r0 r7 64
 .ld r3 r0 0 1
@@ -1536,6 +1538,46 @@ jumpz r3 __tss_eof
 mov r3 r5
 call __tss_num
 jumpz r2 __tss_finish
+load64 r3 r7 112
+jumpz r3 __tss_lone_zero
+imm r4 16
+ne r3 r3 r4
+jumpz r3 __tss_lone_zero
+jump __tss_number_done
+__tss_lone_zero:
+load64 r3 r7 32
+load64 r4 r7 64
+sub64 r4 r3 r4
+imm r5 2
+ult64 r4 r4 r5
+jumpz r4 __tss_number_done
+imm r5 1
+add64 r4 r3 r5
+ne r4 r4 r1
+jumpz r4 __tss_lone_digit
+jump __tss_number_done
+__tss_lone_digit:
+.ld r4 r3 0 1
+imm r5 48
+ne r4 r4 r5
+jumpz r4 __tss_lone_x
+jump __tss_number_done
+__tss_lone_x:
+.ld r4 r1 0 1
+imm r5 32
+or64 r4 r4 r5
+imm r5 120
+ne r4 r4 r5
+jumpz r4 __tss_lone_width
+jump __tss_number_done
+__tss_lone_width:
+load64 r4 r7 64
+sub64 r4 r1 r4
+load64 r5 r7 104
+ult64 r4 r4 r5
+jumpz r4 __tss_number_done
+jump __tss_finish
+__tss_number_done:
 store64 r7 64 r1
 call __tss_store
 jump __tss_assign
@@ -1579,6 +1621,20 @@ mov r5 r0
 load64 r4 r7 64
 .ld r0 r4 0 1
 jumpz r0 __tss_eof
+load64 r6 r7 96
+jumpz r6 __tss_char_item
+jump __tss_text_next
+__tss_char_item:
+mov r1 r4
+mov r2 r5
+imm r6 1
+__tss_char_count:
+.ld r0 r1 0 1
+jumpz r0 __tss_finish
+add64 r1 r1 r6
+sub64 r2 r2 r6
+jumpz r2 __tss_text_next
+jump __tss_char_count
 __tss_text_next:
 jumpz r5 __tss_text_end
 .ld r0 r4 0 1
