@@ -293,6 +293,54 @@ macOS and Windows were not measured.
 - **What happens:** A program that calls `execl` makes the compiler print `cx: CXM-duplicate-function execl (first defined at line N, redefined at line N)`, where N is the last line of the source, although the program does not define that function. If the program also uses a library function that comes later in the runtime, such as `strtol`, no file is written and the exit status is 1. If the exit status is 0 and the output file has been written, the message can be ignored; in every other case the program was not built.
 - **Workaround:** Build on Linux, or use `execv` in place of `execl`.
 
+### Windows x86_64: calling `write`, `read`, `lseek` or `open` through a function pointer can expose or overwrite memory
+
+**Security impact.** With the default back end on Windows x86_64, a program that takes the address of one of these functions and
+calls it through the pointer gets a wrong third argument. cx gives no message when it compiles the program.
+
+- `write` can write more bytes than asked. The extra bytes are memory of the process. They go to the file, pipe or other program
+  that the descriptor is connected to, and can contain passwords, keys or other private data.
+- `read` can store more bytes than asked and overwrite memory after the buffer.
+- `lseek` can move to a wrong position, so that later reads and writes use the wrong part of the file.
+- `open` with a mode can create a file with wrong permissions, for example read-only.
+
+**What to do.** Call the function by its name. When a pointer is needed, take the address of a function of your own that calls it by
+name:
+
+```c
+static long my_write(int fd, const void *p, size_t n) { return write(fd, p, n); }
+```
+
+Do the same for `read`, `lseek` and `open`. When the pointer is a variable outside a function, declare the pointer `static`: without
+`static`, v0.5.140 to v0.5.154 have another error for such pointers (KI-154-OP4). `--via-tape` is not a way around: it refuses the
+address of `write`.
+
+If a program built with an affected release already runs and uses such a pointer, rebuild it with this change. Find the files, pipes
+and logs that it wrote through the pointer, check who can read them, and replace passwords and keys that may have been written there.
+
+**Releases**
+
+| function, called through a pointer | affected | not affected |
+|---|---|---|
+| `write`, `read`, `lseek` | v0.5.140 to v0.5.154 | v0.5.100 to v0.5.116, v0.5.118 to v0.5.139 |
+| `open` with a mode | v0.5.154 | v0.5.100 to v0.5.116, v0.5.118 to v0.5.153 |
+
+Calls by name are not affected in any of these releases. Other functions of the system with three or more arguments may have the
+same error; not all of them were tried.
+
+The functions of your own were run as follows:
+
+| address of your own function in | `write`, `read`, `lseek` | `open` |
+|---|---|---|
+| a local variable | v0.5.100 to v0.5.116, v0.5.118 to v0.5.154 | v0.5.100 to v0.5.116, v0.5.118 to v0.5.154 |
+| an argument of a function | v0.5.100 to v0.5.116, v0.5.118 to v0.5.154 | not run |
+| a `static` pointer outside a function | v0.5.116, v0.5.118 to v0.5.154 (v0.5.100 to v0.5.115 refused the test) | v0.5.100 to v0.5.116, v0.5.118 to v0.5.154 |
+
+**How it was checked.** All programs were compiled with `-b win/x86_64` and run in a Windows program loader on Linux. Nothing was run on
+Windows itself. v0.5.117 was not available and was not tried. Windows arm64 was not run.
+
+**Status:** not fixed in a release. A fix is planned for v0.5.155.
+
 ## Release evidence
 
 On the freeze commit, 75 of 76 executed jobs passed on the first attempt. The Nightly job `mutation-3` failed because a control run was killed (exit status 137); it passed when re-run once on the same commit. A time limit is suspected but not confirmed.
