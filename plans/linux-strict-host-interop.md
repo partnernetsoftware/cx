@@ -132,3 +132,29 @@
   under qemu-aarch64 with `QEMU_LD_PREFIX` (Linux x86_64 prepush). It also requires the variadic callback
   refusal on Tape, the default backend refusal of both callers with no output, and the loader-mention
   control on both backends.
+
+## 7. Machine code that the program writes (Tape, both Linux targets)
+
+- **Trigger.** `fe_maps_code` in `src/cx_tape_front.cx`: a call of `mmap` or `mprotect` (also with `__`) whose
+  protection is not plainly a constant without `PROT_EXEC`. A variable, a parameter or an expression counts.
+  Comments, strings, members and declarations do not. A declaration has the
+  name after a type (`int mprotect(`, `void *mmap(`). What is unclear counts as a call. The image stays static;
+  every other program keeps its image byte for byte.
+  A program that also has code in `section(".text")` follows this section. One that names `dlopen` or `dlsym` does not.
+- **Boundary.** That of sections 3 and 6: pointer values are entries, pointer calls go through the bridge. A record
+  passed to a variadic function pointer goes through it as well.
+- **Functions that have no such convention.** Variadic functions, and those with a record without a shape or a shape
+  of more than 42 letters. Foreign code cannot call them, and no argument check can find them all: the value may pass
+  through a variable, a table, a record or an integer. So the value itself is a guard, `__cxsvr.<n>.<label>`.
+  - Foreign code that calls the guard stops the program with status 125 and `cx: machine code called a function that
+    has no C calling convention at function <name>`. To pass such a function on without a call is no error.
+  - Code of the program that calls it reads the word before the guard, the distance to the function. The guards are
+    the code between `__cx_sv_raw` and `__cx_sv_end`.
+  - A function has one guard, so its values compare equal.
+- **Calls that have no such convention.** Long double, a record without a shape, or a shape of more than 42 letters.
+  The target may be a function of the program, so they are not refused. A target that is no guard stops the program
+  with status 125 and `cx: machine code called without a C calling convention at <file>:<line>`.
+- **Long names.** A name too long for an entry gets the short label `__svf<n>`.
+- **Limits.** Memory made executable in another way, as with a raw `__syscall6`, and code that the program did not map,
+  such as a function of the vDSO, are not covered.
+- **Test.** `tools/check-mapped-code-calls.cx` (gate `mapped-code-calls`) with `tests/mapped-code-calls.c`.

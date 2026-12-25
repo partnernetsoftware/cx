@@ -138,7 +138,7 @@ typedef struct {
     int td_is_uns;
     uint64_t td_qual;
     int td_is_flt;
-    int td_fn_array;
+    int td_fn_array; /* a typedef of an array of pointers to function: their signature */
     int td_ptr_depth;
     int td_target_sid_p1;
     int td_array_rank;
@@ -336,6 +336,7 @@ typedef struct {
 
 static const char *g_x64_src_start = 0; /* set while the text of the program is parsed, not the runtime, which may lie above it */
 static uint32_t g_x64_cur_ret_ty = 0;
+static int g_x64_result_ptr; /* the slot with the address for the record result of this function */
 typedef struct { char name[64]; int decl_unit, def2_unit, active; const char *pos1, *pos2; } X64DupPend;
 static X64DupPend *g_x64_dup_pend;
 static int g_x64_ndup_pend = 0, g_x64_dup_pend_cap = 0;
@@ -378,7 +379,6 @@ typedef struct {
     unsigned char rodata[MAX_RODATA];
     int rolen;
     int bss_len;
-    int sret_ring_off;
     int cur_va_base;
     int cur_va_nfixed;
     StrFixup strfix[MAX_STRFIX];
@@ -5540,14 +5540,6 @@ static void x64_movq_xmm_arg(Cg *g, int xmm, int gpr_idx) {
    MS hidden pointer or rax (plans/win64-unannotated-fnptr-abi-design.md). */
 static int x64_ms_internal, x64_ms_fast;
 static uint32_t x64_ms_ret;
-static int x64_sret_ring(Cg *g) {
-    if (!g->sret_ring_off) {
-        g->bss_len = (g->bss_len + 7) & ~7;
-        g->sret_ring_off = -1 - g->bss_len;
-        g->bss_len += 8 + 8 * 1024;
-    }
-    return g->sret_ring_off;
-}
 static int x64_ms_record(Cg *g, uint32_t ty) {
     int sid = cx_ty_sid(ty);
     return !cx_ty_ptr(ty) && cx_ty_base(ty) == 6 && sid >= 0 && sid < g->nstructs &&
@@ -5696,14 +5688,8 @@ static void x64_call_indirect(Cg *g, int slots, int n_xmm) {
     if (g->os_kind == 2 && !x64_ms_internal) {
         char bridge[32];
         int bsz = x64_ms_record(g, x64_ms_ret) ? x64_object_width(g, x64_ms_ret) : 0, off = 0;
-        char kind = !bsz ? 0 : (bsz == 1 || bsz == 2 || bsz == 4 || bsz == 8) ? 'v' : bsz <= 1024 ? 'r' : 'b';
+        char kind = !bsz ? 0 : (bsz == 1 || bsz == 2 || bsz == 4 || bsz == 8) ? 'v' : 'b';
         x64_ms_ret = 0;
-        if (kind == 'b') { g->bss_len = (g->bss_len + 15) & ~15; off = -1 - g->bss_len; g->bss_len += bsz; }
-        if (kind) { /* r11: the result buffer (b) or the CX result ring (r, v) */
-            eb(g, 0x50);
-            emit_str_addr(g, kind == 'b' ? off : x64_sret_ring(g));
-            X64_BYTES(g, "\x49\x89\xc3\x58"); /* mov r11, rax; pop rax */
-        }
         snprintf(bridge, sizeof bridge, "__cx_ms_bridge%d%c", slots, kind ? kind : 'n');
         if (x64_ms_fast && !kind) { /* a target inside this image's thunk range with the CXMS header: call its body */
             X64_BYTES(g, "\x4c\x8d\x1d"); x64_add_fix(g, "__cxms.lo"); e32(g, 0); /* lea r11, [rip+lo] */
@@ -5752,7 +5738,9 @@ static uint32_t x64_callback_result(Cg *g, int li, int gi) {
 }
 
 static void x64_call_postfix(Cg *g, uint32_t ty);
-static void x64_keep_result(Cg *g, uint32_t ty);
+static int x64_result_begin(Cg *g, uint32_t ty);
+static int x64_result_unknown(Cg *g);
+static void x64_result_end(Cg *g, int begun);
 
 static uint32_t x64_function_type(Cg *g, const char *name) {
     if (g->os_kind == 2) {
@@ -6337,6 +6325,7 @@ static void x64_indirect_field_call(Cg *g) {
     if (g->sysv_host) x64_sv_set_shape(g, sig ? g->structs[sig - 1].td_fn_params : 0, nargs, fp_args, result);
     int native = sig && g->structs[sig - 1].ms_abi;
     if (nargs > (native ? 12 : 24) || (fixed && *params != ')')) { cg_refuse(g, "fnptr-call", "argument count"); return; }
+    int begun = sig ? x64_result_begin(g, result) : x64_result_unknown(g);
     if (native && nargs > 6) {
         int frame = ((nargs + 1) & ~1) * 8;
         X64_BYTES(g, "\x55\x48\x89\xe5\x48\x83\xe4\xf0\x48\x83\xec");
@@ -6412,12 +6401,12 @@ static void x64_indirect_field_call(Cg *g) {
             else if (pad) { X64_BYTES(g, "\x48\x83\xc4\x08"); }
         }
     }
+    x64_result_end(g, begun);
     x64_set_value(g, result);
     if (sig) {
         g->last_is_uns = cx_ty_uns(result);
         x64_read_xmm0_return(g, result);
         x64_abi_return(g, result);
-        x64_keep_result(g, result);
         x64_call_postfix(g, result);
     }
 }
@@ -6933,8 +6922,9 @@ static int x64_address_deref(Cg *g, X64Address *a, int from_value, int writing) 
     return 1;
 }
 
-/* A callee leaves a record result in static storage that other calls use again: the ring, or for more than 1024 bytes the
- * one buffer of its return statement.  The caller moves it into its frame, where it stays until the full expression ends.
+/* The caller of a function with a record result passes the address of a place in its frame in rbx, where the result stays
+ * until the full expression ends; the callee returns that address in rax.  rbx is set after the arguments are evaluated
+ * and gets its old value back after the call.
  * A frame slot is free (depth 0) or held by a statement; a statement expression holds slots one level deeper. */
 enum { X64_RESULT_SLOTS = 16 };
 static struct { int off, slots, depth; } x64_results[X64_RESULT_SLOTS];
@@ -6944,27 +6934,59 @@ static void x64_free_results(int depth) {
     for (int i = 0; i < X64_RESULT_SLOTS; i++)
         if (x64_results[i].depth > depth) x64_results[i].depth = 0;
 }
-static void x64_keep_result(Cg *g, uint32_t ty) {
-    if (g->err || g->in_unevaluated_expr || !x64_ms_record(g, ty)) return;
-    skip_ws(g);
-    /* Nothing else is called before the statement copies it, unless it is the value of a statement expression. */
-    if (*g->p == ';' && !x64_result_depth) return;
-    int width = x64_object_width(g, ty), slots = (width + 7) / 8, i = 0, off;
-    if (!slots) return;
+static int x64_rbx_save; /* the slot with the old rbx during a call, 0 before the first one of the function */
+static int x64_result_begin(Cg *g, uint32_t ty) {
+    if (g->err || g->in_unevaluated_expr || !x64_ms_record(g, ty)) return 0;
+    int slots = (x64_object_width(g, ty) + 7) / 8, i = 0, off;
+    if (!slots) return 0;
     while (i < X64_RESULT_SLOTS && (x64_results[i].depth || x64_results[i].slots < slots)) i++;
     if (i < X64_RESULT_SLOTS) off = x64_results[i].off;
     else {
         off = add_local_slots(g, "", slots);
-        if (g->err) return;
         for (i = 0; i < X64_RESULT_SLOTS && x64_results[i].depth;) i++;
     }
+    if (!x64_rbx_save) x64_rbx_save = add_local_slots(g, "", 1);
+    if (g->err) return 0;
     if (i < X64_RESULT_SLOTS) {
         x64_results[i].off = off;
         if (x64_results[i].slots < slots) x64_results[i].slots = slots;
         x64_results[i].depth = x64_result_depth + 1;
     }
-    x64_op32(g, 0x018d8d48u, (uint32_t)off); /* lea rcx, [rbp + off] */
-    x64_copy_object(g, width);
+    X64_BYTES(g, "\x48\x89\x9d"); e32(g, (uint32_t)x64_rbx_save); /* mov [rbp + save], rbx */
+    X64_BYTES(g, "\x48\x8d\x9d"); e32(g, (uint32_t)off);          /* lea rbx, [rbp + off] */
+    return 1;
+}
+/* A call through a pointer whose result type is not known: no known form of it returns a record. One that did would
+ * stop at address 0 and not write to a place that belongs to something else. */
+static int x64_result_unknown(Cg *g) {
+    if (g->err || g->in_unevaluated_expr) return 0;
+    if (!x64_rbx_save) x64_rbx_save = add_local_slots(g, "", 1);
+    X64_BYTES(g, "\x48\x89\x9d"); e32(g, (uint32_t)x64_rbx_save); /* mov [rbp + save], rbx */
+    X64_BYTES(g, "\x31\xdb");                                     /* xor ebx, ebx */
+    return 1;
+}
+static void x64_result_end(Cg *g, int begun) {
+    if (begun) { X64_BYTES(g, "\x48\x8b\x9d"); e32(g, (uint32_t)x64_rbx_save); } /* mov rbx, [rbp + save] */
+}
+
+/* The result type of a call by name; *EXTERNAL: no function of that name is defined so far. */
+static uint32_t x64_named_result(Cg *g, const char *name, int li, int gi, int proto_ty, int *external) {
+    uint32_t ty = proto_ty >= 0 ? (uint32_t)proto_ty : 0;
+    *external = 1;
+    if (li >= 0 || gi >= 0) {
+        return x64_callback_result(g, li, gi);
+    }
+    for (int i = 0; i < g->nfuncs; i++) {
+        if (strcmp(g->funcs[i].name, name) != 0) continue;
+        if (!ty) ty = g->funcs[i].ret_ty;
+        *external = 0;
+        break;
+    }
+    if (!ty) {
+        int i = x64_signature(g, name, 0);
+        if (i < g->nf64_sigs) ty = g->f64_sigs[i].ret_ty;
+    }
+    return ty;
 }
 
 /* Continue from a call result already in RAX (a record result is an address). */
@@ -9204,7 +9226,11 @@ named_call:
             int indirect = li >= 0 || gi >= 0;
             int builtin_result = li < 0 ? builtin_abi_result(name) : 0;
             uint32_t builtin_ty = cx_ty_builtin_result(builtin_result);
+            uint32_t ret_ty = 0;
+            int external = 1, begun = 0;
             if (indirect && g->os_kind == 1 && !g->sysv_host) {
+                ret_ty = x64_named_result(g, name, li, gi, proto_ty, &external);
+                begun = indirect && !ret_ty ? x64_result_unknown(g) : x64_result_begin(g, ret_ty);
                 x64_named_address(g, li, gi, 0);
                 if (g->err) return;
                 emit_load_rax(g, 0);
@@ -10037,6 +10063,8 @@ named_call:
                 snprintf(dname, sizeof dname, "__cx_dimp.%s", name);
                 strcpy(name, dname);
             }
+            ret_ty = x64_named_result(g, name, li, gi, proto_ty, &external);
+            begun = indirect && !ret_ty ? x64_result_unknown(g) : x64_result_begin(g, ret_ty);
             if (stack_args == 0 && (g->flags.stack_depth & 15)) {
                 call_pad = 8;
                 X64_BYTES(g, "\x48\x83\xec\x08"); /* sub rsp, 8 */
@@ -10093,19 +10121,7 @@ named_call:
                 X64_BYTES(g, "\x48\x83\xc4\x08"); /* add rsp, 8 */
             }
             after_named_call:;
-            uint32_t ret_ty = indirect ? x64_callback_result(g, li, gi) :
-                proto_ty >= 0 ? (uint32_t)proto_ty : 0;
-            int external = 1;
-            if (!indirect) for (int i = 0; i < g->nfuncs; i++) {
-                if (strcmp(g->funcs[i].name, name) != 0) continue;
-                if (!ret_ty) ret_ty = g->funcs[i].ret_ty;
-                external = 0;
-                break;
-            }
-            if (!indirect && !ret_ty) {
-                int i = x64_signature(g, name, 0);
-                if (i < g->nf64_sigs) ret_ty = g->f64_sigs[i].ret_ty;
-            }
+            x64_result_end(g, begun);
             if (!cx_ty_ptr(ret_ty) && cx_ty_base(ret_ty) == 8) {
                 /* SysV returns binary80 in ST(0); consume it at the expression boundary. */
                 x64_ld_spill(g);
@@ -10126,7 +10142,6 @@ named_call:
             g->last_is_dbl = indirect ? x64_fp_kind(ret_ty) : ret_f64;
             if (indirect) x64_read_xmm0_return(g, ret_ty);
             if (external) x64_abi_return(g, ret_ty);
-            x64_keep_result(g, ret_ty);
             if (!call_only) x64_call_postfix(g, ret_ty);
             return;
         syscall_int_done: {
@@ -11057,11 +11072,15 @@ static void parse_unary(Cg *g) {
         g->p = sv;
         if (eat_ch(g, '(')) {
             int csz = 0, cuns = 0, cflt = 0;
-            if (eat_base_type_info(g, &csz, &cuns, &cflt) && eat_ch(g, '(') && eat_ch(g, '*') && eat_ch(g, ')') && eat_ch(g, '(')) {
+            int bt = eat_base_type_info(g, &csz, &cuns, &cflt);
+            if (bt && eat_ch(g, '(') && eat_ch(g, '*') && eat_ch(g, ')') && eat_ch(g, '(')) {
+                const char *params = g->p;
                 int cpd = 1;
                 while (*g->p && cpd > 0) { if (*g->p == '(') cpd++; else if (*g->p == ')') cpd--; g->p++; }
                 if (eat_ch(g, ')')) {
+                    uint32_t result = bt == 3 ? cx_ty_make(7, 0, 0, 0, 0) : x64_scalar_ty(csz, cuns, cflt, 0);
                     parse_unary(g);
+                    if (!g->err) x64_set_value(g, x64_fn_type(g, params, result, 0));
                     return;
                 }
             }
@@ -15393,24 +15412,7 @@ static void parse_stmt(Cg *g) {
                 } else if (cx_ty_base(rty) == 6 && !cx_ty_ptr(rty)) {
                     int bsz = x64_object_width(g, rty);
                     if (bsz > 0) {
-                        eb(g, 0x50); /* push src ptr (rax) */
-                        if (bsz <= 1024) {
-                            emit_str_addr(g, x64_sret_ring(g)); /* rax = &ring_idx */
-                            x64_op(g, 0x01c28948u); /* mov rdx, rax */
-                            x64_op(g, 0x01028b44u); /* mov r8d, [rdx] */
-                            x64_op(g, 0x0101c08341ULL); /* add r8d, 1 */
-                            x64_op(g, 0x0107e08341ULL); /* and r8d, 7 */
-                            x64_op(g, 0x01028944u); /* mov [rdx], r8d */
-                            x64_op(g, 0x010ae0c149ULL); /* shl r8, 10 */
-                            x64_op(g, 0x0108024c8d4aULL); /* lea rcx, [rdx + r8 + 8] */
-                        } else {
-                            g->bss_len = (g->bss_len + 7) & ~7;
-                            int doff = -1 - g->bss_len;
-                            g->bss_len += bsz;
-                            emit_str_addr(g, doff);
-                            x64_op(g, 0x01c18948u); /* mov rcx, rax */
-                        }
-                        eb(g, 0x58); /* pop rax (src ptr) */
+                        X64_BYTES(g, "\x48\x8b\x8d"); e32(g, (uint32_t)g_x64_result_ptr); /* mov rcx, [rbp + slot] */
                         x64_copy_object(g, bsz);
                     }
                 }
@@ -16285,7 +16287,7 @@ static void parse_stmt(Cg *g) {
                         if (is_ptr && sarr_n > 0) g->locals[g->nlocals - 1].is_cptr_arr = 2;
                         if (g->structs[sid].td_fn_params || g->structs[sid].td_fn_array)
                             g->locals[g->nlocals - 1].access_ty =
-                                cx_ty_make(7, 0, is_ptr + !g->structs[sid].td_function, 0, 0);
+                                cx_ty_make(7, 0, is_ptr + !g->structs[sid].td_function, 0, g->structs[sid].td_fn_array);
                     }
                     /* Array elements lose the local's struct_id, so they carry the signature. */
                     if (g->structs[sid].td_fn_params && !g->structs[sid].td_function)
@@ -16298,7 +16300,7 @@ static void parse_stmt(Cg *g) {
                             LocalInfo *l = &g->locals[g->nlocals - 1];
                             l->struct_id = -1;
                             l->access_ty = cx_ty_make(7, 0, is_ptr + !g->structs[sid].td_function,
-                                                      0, g->structs[sid].td_fn_params ? sid + 1 : 0);
+                                                      0, g->structs[sid].td_fn_params ? sid + 1 : g->structs[sid].td_fn_array);
                             l->ptr_kind = count ? X64_ARR_QUAD : X64_PTR_NONE;
                             l->byte_size = 8 * (count ? count : 1);
                             x64_static_local(g, 8, count, align);
@@ -16716,12 +16718,14 @@ static void x64_typedef_fnptr(Cg *g, uint32_t result) {
     if (native && !x64_ms_check(g, params, result)) return;
     if (native && count) { cg_refuse(g, "ms_abi", "array typedef"); return; }
     if (find_struct(g, name) >= 0) return;
+    uint32_t element = count ? x64_fn_type(g, params, result, 0) : 0;
+    if (g->err) return;
     if (g->nstructs >= g->record_limit) { cg_refuse(g, "function-pointer", "typedef-capacity"); return; }
     StructInfo *sig = &g->structs[g->nstructs++];
     memset(sig, 0, sizeof *sig);
     strcpy(sig->name, name);
     sig->total_slots = count;
-    sig->td_fn_array = count != 0;
+    sig->td_fn_array = x64_fn_signature(element);
     sig->ms_abi = native;
     if (!count) {
         sig->td_fn_params = params;
@@ -18101,7 +18105,7 @@ static void x64_external_declaration(Cg *g) {
                     g->locals[g->nlocals - 1].struct_id = x64_fn_signature(fn_ty) - 1;
                 } else if (p_fnptr || fn_alias || fnptr_alias || (psid >= 0 && g->structs[psid].td_fn_array))
                     g->locals[g->nlocals - 1].access_ty = cx_ty_make(7, 0, p_fnptr ? 1 : p_ptr, 0,
-                        (fnptr_alias || fn_alias) ? psid + 1 : 0);
+                        (fnptr_alias || fn_alias) ? psid + 1 : psid >= 0 ? g->structs[psid].td_fn_array : 0);
                 else if (array_rank) {
                     uint32_t ty = x64_typedef_element(&g->structs[psid]);
                     for (int i = 0; i < p_ptr; i++) ty = cx_ty_addr(ty);
@@ -18436,7 +18440,7 @@ static void x64_external_declaration(Cg *g) {
         }
     }
     g->cur_va_base = 0; g->cur_va_nfixed = 0; g_x64_func_align = 8; g_x64_ret_head = g_x64_frame_head = -1;
-    memset(x64_results, 0, sizeof x64_results); x64_result_depth = 0;
+    memset(x64_results, 0, sizeof x64_results); x64_result_depth = x64_rbx_save = 0;
 
     /* Function prologue: push rbp; mov rbp, rsp; sub rsp, imm32 (patched after body) */
     x64_op(g, 0x01ec8148e5894855ULL);
@@ -18535,6 +18539,11 @@ static void x64_external_declaration(Cg *g) {
                 if (g->os_kind == 2) { x64_op(g, 0x015e5fu); }
             }
         }
+    }
+    g_x64_result_ptr = 0;
+    if (x64_ms_record(g, fn_ret_ty) && x64_object_width(g, fn_ret_ty) > 0) {
+        g_x64_result_ptr = add_local_slots(g, "", 1);
+        X64_BYTES(g, "\x48\x89\x9d"); e32(g, (uint32_t)g_x64_result_ptr); /* mov [rbp + slot], rbx */
     }
     int after_va_pos = g->len;
     {
@@ -18783,14 +18792,6 @@ static int x64_sv_parse(const char *s, X64SvItem *ret, X64SvItem *arg) {
     return n;
 }
 
-/* rax = the address of the CX record-result ring's next 1024-byte slot (r10, r11 clobbered) */
-static void x64_sv_ring_slot(Cg *g) {
-    emit_str_addr(g, x64_sret_ring(g));
-    X64_BYTES(g, "\x49\x89\xc3"                         /* mov r11, rax */
-                 "\x45\x8b\x13\x41\x83\xc2\x01\x41\x83\xe2\x07\x45\x89\x13" /* r10d = ++[r11] & 7 */
-                 "\x49\xc1\xe2\x0a\x4b\x8d\x44\x13\x08"); /* shl r10, 10; lea rax, [r11 + r10 + 8] */
-}
-
 /* load eightbyte E (of a SIZE-byte record at [BASE]) into register REG of class CLS */
 static void x64_sv_load8(Cg *g, int cls, int reg, int base, int e, int size) {
     int four = size - 8 * e == 4;
@@ -18809,8 +18810,8 @@ static void x64_sv_store8(Cg *g, int cls, int reg, int base, int e) {
    SysV classification: INTEGER values to rdi..r9 and SSE values to xmm0-xmm7 in order (a float narrowed to
    binary32), a record of up to 16 bytes by eightbyte when all of its eightbytes fit, the rest to the stack
    in argument order with rsp 16-byte aligned; al counts the vector registers.  A record result comes back
-   in the next slot of the CX result ring, whose address is returned in rax as a CX callee returns it (a
-   memory-class result is written there through the hidden pointer); other results come back as the
+   at the address in rbx, which is returned in rax as a CX callee returns it (a memory-class result is
+   written there through the hidden pointer); other results come back as the
    callee left them in rax / xmm0. */
 static int x64_sv_bridge(Cg *g, const char *name) {
     X64SvItem ret, arg[24];
@@ -18825,8 +18826,6 @@ static int x64_sv_bridge(Cg *g, const char *name) {
     X64_BYTES(g, "\x48\x83\xec\x40");                                       /* sub rsp, 64 */
     for (int i = 0; i < 6; i++) x64_sv_mem(g, 0, 1, 0x89, -1, x64_sv_gpr[i], 5, -48 + 8 * i);
     x64_sv_mem(g, 0, 1, 0x89, -1, 0, 5, -56);                               /* [rbp-56] = target */
-    int record = ret.kind == 'S' || ret.kind == 'M';
-    if (record) { x64_sv_ring_slot(g); x64_sv_mem(g, 0, 1, 0x89, -1, 0, 5, -64); } /* [rbp-64] = result slot */
     X64_BYTES(g, "\x48\x83\xe4\xf0");                                       /* and rsp, -16 */
     /* classify: where[p] >= 0 in registers, -1 on the stack; words on the stack */
     int ni = ret.kind == 'M', nf = 0, words = 0, onstack[24];
@@ -18860,7 +18859,7 @@ static int x64_sv_bridge(Cg *g, const char *name) {
         x64_sv_mem(g, 0, 1, 0x89, -1, 0, 4, 8 * k++);
     }
     ni = 0; nf = 0;
-    if (ret.kind == 'M') x64_sv_mem(g, 0, 1, 0x8b, -1, x64_sv_gpr[ni++], 5, -64); /* hidden pointer */
+    if (ret.kind == 'M') x64_sv_rr(g, 0, 1, 0x89, -1, 3, x64_sv_gpr[ni++]); /* mov rdi, rbx: hidden pointer */
     for (int p = 0; p < n; p++) {                                           /* registers */
         if (onstack[p]) continue;
         int disp = p < 6 ? -48 + 8 * p : 16 + 8 * (p - 6);
@@ -18879,15 +18878,15 @@ static int x64_sv_bridge(Cg *g, const char *name) {
     x64_sv_mem(g, 0, 1, 0x8b, -1, 11, 5, -56);                              /* mov r11, target */
     eb(g, 0xb8); e32(g, (uint32_t)nf);                                      /* mov eax, vector registers */
     X64_BYTES(g, "\x41\xff\xd3");                                           /* call r11 */
-    if (ret.kind == 'S') {                                                  /* registers into the ring slot */
-        x64_sv_mem(g, 0, 1, 0x8b, -1, 10, 5, -64);
+    if (ret.kind == 'S') {                                                  /* registers into the caller's place */
+        x64_sv_rr(g, 0, 1, 0x89, -1, 3, 10);                                /* mov r10, rbx */
         int ri = 0, rf = 0;
         static const int rets[2] = {0, 2};                                  /* rax, rdx */
         for (int e = 0; e < (ret.size + 7) / 8; e++)
             if (ret.cls[e] == 's') x64_sv_store8(g, 's', rf++, 10, e);
             else x64_sv_store8(g, 'i', rets[ri++], 10, e);
         x64_sv_rr(g, 0, 1, 0x89, -1, 10, 0);                                /* mov rax, r10 */
-    } else if (ret.kind == 'M') x64_sv_mem(g, 0, 1, 0x8b, -1, 0, 5, -64);
+    } else if (ret.kind == 'M') x64_sv_rr(g, 0, 1, 0x89, -1, 3, 0);          /* mov rax, rbx */
     X64_BYTES(g, "\xc9\xc3");                                               /* leave; ret */
     return 0;
 }
@@ -18898,7 +18897,7 @@ static int x64_sv_bridge(Cg *g, const char *name) {
    binary64) or the caller's stack; a record in registers is stored to this frame and passed by address,
    one in memory is passed at its address on the caller's stack.  Slots 6 up go on the stack, r10d is the
    slot count.  A record result (the body returns its address) is loaded into rax / rdx / xmm0 / xmm1 by
-   eightbyte, or copied through the hidden pointer, which comes back in rax; other results come back as
+   eightbyte, or the body writes it through the hidden pointer, which comes back in rax; other results come back as
    the body leaves them.  The entry of a variadic function only jumps to the body. */
 static int x64_sv_entry_for(Cg *g, char *target) {
     int fi = x64_function_slot(g, target);
@@ -18943,7 +18942,8 @@ static int x64_sv_entry_for(Cg *g, char *target) {
         e->unit = g->funcs[fi].unit;
         int copies = 0;
         for (int p = 0; p < n; p++) copies += arg[p].kind == 'S';
-        int32_t local = (int32_t)((120 + 16 * copies + 15) & ~15);            /* spills, hidden pointer, copies */
+        int record = ret.kind == 'S' || ret.kind == 'M', rbx = -(128 + 16 * copies); /* the old rbx, below it 16 bytes for the record */
+        int32_t local = (int32_t)((120 + 16 * copies + 24 * record + 15) & ~15); /* spills, hidden pointer, copies */
         eb(g, 0x55); x64_sv_rr(g, 0, 1, 0x89, -1, 4, 5);                   /* push rbp; mov rbp, rsp */
         X64_BYTES(g, "\x48\x81\xec"); e32(g, (uint32_t)local);
         for (int i = 0; i < 6; i++) x64_sv_mem(g, 0, 1, 0x89, -1, x64_sv_gpr[i], 5, -48 + 8 * i);
@@ -18952,6 +18952,11 @@ static int x64_sv_entry_for(Cg *g, char *target) {
         if (frame) { X64_BYTES(g, "\x48\x81\xec"); e32(g, (uint32_t)frame); }
         int ni = ret.kind == 'M', nf = 0, ov = 0, copy = 0;
         if (ret.kind == 'M') { x64_sv_mem(g, 0, 1, 0x8b, -1, 0, 5, -48); x64_sv_mem(g, 0, 1, 0x89, -1, 0, 5, -120); }
+        if (record) {
+            x64_sv_mem(g, 0, 1, 0x89, -1, 3, 5, rbx);
+            if (ret.kind == 'M') x64_sv_rr(g, 0, 1, 0x89, -1, 0, 3);         /* mov rbx, hidden pointer */
+            else x64_sv_mem(g, 0, 1, 0x8d, -1, 3, 5, rbx - 16);             /* lea rbx, buffer */
+        }
         for (int k = 0; k < n; k++) {
             X64SvItem *a = &arg[k];
             int w = (a->size + 7) / 8;
@@ -18995,13 +19000,8 @@ static int x64_sv_entry_for(Cg *g, char *target) {
             for (int e = 0; e < (ret.size + 7) / 8; e++)
                 if (ret.cls[e] == 's') x64_sv_load8(g, 's', rf++, 10, e, ret.size);
                 else x64_sv_load8(g, 'i', rets[ri++], 10, e, ret.size);
-        } else if (ret.kind == 'M') {
-            x64_sv_rr(g, 0, 1, 0x89, -1, 0, 6);                             /* mov rsi, rax */
-            x64_sv_mem(g, 0, 1, 0x8b, -1, 7, 5, -120);                      /* mov rdi, hidden pointer */
-            eb(g, 0xb9); e32(g, (uint32_t)ret.size);                        /* mov ecx, size */
-            X64_BYTES(g, "\xf3\xa4");                                       /* rep movsb */
-            x64_sv_mem(g, 0, 1, 0x8b, -1, 0, 5, -120);                      /* mov rax, hidden pointer */
         }
+        if (record) x64_sv_mem(g, 0, 1, 0x8b, -1, 3, 5, rbx);
         X64_BYTES(g, "\xc9\xc3");                                           /* leave; ret */
     }
     strcpy(target, name);
