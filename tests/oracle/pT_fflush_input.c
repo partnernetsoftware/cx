@@ -8,13 +8,13 @@
 int main(void) {
     static const char *name = "pT_fflush_input.tmp";
     char b[16];
-    FILE *f = fopen(name, "w");
+    FILE *f = fopen(name, "wb");
     if (!f) return 1;
     for (int i = 0; i < 3000; i++) fprintf(f, "%04d", i);
     fclose(f);
     int in = open(name, O_RDONLY);
     close(in);
-    f = fopen(name, "r");                               /* gets the same descriptor, the lowest free one */
+    f = fopen(name, "rb");                              /* gets the same descriptor, the lowest free one */
     if (in < 0 || !f) return 1;
     for (int i = 0; i < 10; i++) fgetc(f);
     printf("%d", fflush(f));
@@ -22,6 +22,7 @@ int main(void) {
     printf("%d", (int)read(in, b, 4));
     b[4] = 0;
     printf(" %s", b);
+    printf(" %d", fseek(f, (long)lseek(in, 0, SEEK_CUR), SEEK_SET)); /* POSIX: needed after the other reader */
     printf(" %ld", ftell(f));
     printf(" %c\n", fgetc(f));
     fclose(f);

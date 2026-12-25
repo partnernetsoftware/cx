@@ -7,11 +7,11 @@
 int main(void) {
     static const char *name = "pC_write_input_stream.tmp";
     char b[20];
-    FILE *f = fopen(name, "w");
+    FILE *f = fopen(name, "wb");
     if (!f) return 1;
     fputs("0123456789", f);
     fclose(f);
-    if (!(f = fopen(name, "r"))) return 1;
+    if (!(f = fopen(name, "rb"))) return 1;
     printf("%c", fgetc(f));
     errno = 0;
     printf(" %d", fputc('X', f));

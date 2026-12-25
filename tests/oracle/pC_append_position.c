@@ -6,13 +6,13 @@
 static const char *name = "pC_append_position.tmp";
 
 static void fill(void) {
-    FILE *f = fopen(name, "w");
+    FILE *f = fopen(name, "wb");
     if (f) { fputs("0123456789", f); fclose(f); }
 }
 
 static void show(void) {
     char b[80];
-    FILE *f = fopen(name, "r");
+    FILE *f = fopen(name, "rb");
     size_t n = f ? fread(b, 1, 79, f) : 0;
     b[n] = 0;
     printf("  file '%s'\n", b);
@@ -39,12 +39,13 @@ static void writes(const char *what, FILE *f) {
 int main(void) {
     FILE *f;
     fill();
-    if ((f = fopen(name, "a")) != 0) writes("a", f);
+    if ((f = fopen(name, "ab")) != 0) writes("a", f);
     fill();
-    if ((f = fopen(name, "a+")) != 0) {
+    if ((f = fopen(name, "a+b")) != 0) {
         printf("a+: %ld", ftell(f));
         printf(" %c", fgetc(f));
         printf(" %ld\n", ftell(f));
+        fseek(f, 0, SEEK_CUR);                    /* needed between reading and writing */
         writes("a+", f);
     }
     remove(name);
