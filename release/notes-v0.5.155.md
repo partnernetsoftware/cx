@@ -2,10 +2,10 @@
 
 - **Version**: `v0.5.155`
 - **Pinned `cx-pkgs` commit**: `5f416af65fbc4a46f52bfb28a38e95b428dbe9c3`
-- Release tag: Pending
-- Release assets (six targets): Pending
-- Windows Authenticode signing: Pending
-- Final SHA-256 checksums: Pending
+- Release tag: `v0.5.155` -> `b55a6098419ccbb67f8a50af1b36d102cd515775`
+- Release assets (six targets): `cx.com` (6388784 bytes), `SHA256SUMS.txt`, `cx.com.prov.tsv`
+- Windows Authenticode signing: Valid, O=PARTNERNET SOFTWARE PTY LTD; Microsoft RFC3161 2026-12-25T10:55:57.1850000Z; run 51773688557, attempt 1
+- Final SHA-256 checksums: `cx.com` `53b0c903386020d6e99b7b4cb8415cff6d5faf86dff05c5a3b585acad0fad222`; `SHA256SUMS.txt` `ea9d4396a9e2316c634c8b077a2ddacfb9398663a29161ca7ba0f9019a7a907d`; `cx.com.prov.tsv` `dd58ebba7a5384bab1131963d44e00d8bfda1d0858b8b14de7992e33989b0f69`
 
 ## Who needs to recompile
 
@@ -142,8 +142,7 @@ fall into any of the following groups:
   program's `close` pointer on `v0.5.154`; `unlink` affected macOS only).
   **Affected ARM64 programs must be recompiled after upgrading to v0.5.155.**
 - **Taking the address of a user function named `environ`:**
-  Fixes taking the address of a program-defined function named `environ`
-  (previously wrong in `v0.5.154`).
+  Fixes calling a program-defined function named `environ` through its address on default ARM64 (it crashed in v0.5.154). Not fixed on default x86_64, where any call to such a function crashes, or on `--via-tape`, where a direct call is refused by the Tape parser and a call through its address crashes. Workaround: rename the function.
 - **`--via-tape` `strtod`, `strtof`, and `atof` declared without a header:**
   Fixes `--via-tape` programs that declare `strtod`, `strtof`, or `atof`
   themselves without including a header: previously calling `strtod` or `atof`
@@ -188,7 +187,7 @@ fall into any of the following groups:
 
 ## Known issues
 
-See [known-issues-v0.5.155.md](known-issues-v0.5.155.md) for the complete
+See [known-issues-v0.5.155.md](https://github.com/partnernetsoftware/cx/blob/main/release/known-issues-v0.5.155.md) for the complete
 table carried over from v0.5.154 plus newly recorded items. The highest-impact
 open issues (not fixed in v0.5.155; fixes planned for v0.5.156) are summarized
 below:
@@ -245,7 +244,7 @@ below:
    Includes default ARM64 unnamed bit-field union layout, 2D `void *` / `void **`
    matrix layout (`KI-154-FP3`), 2D function-pointer `sizeof *tab` (`KI-154-FP2`),
    and related ARM64 default-backend issues documented in
-   [known-issues-v0.5.155.md](known-issues-v0.5.155.md).
+   [known-issues-v0.5.155.md](https://github.com/partnernetsoftware/cx/blob/main/release/known-issues-v0.5.155.md).
 9. **Deeply nested `_Generic` controlling expressions compile slowly (not fixed in v0.5.155; fix planned for v0.5.156):**
    Nesting `_Generic` inside the controlling expression of another `_Generic`
    compiles slower than in v0.5.154 (8 levels: ~0.2 s, 10 levels: ~1.1 s,
