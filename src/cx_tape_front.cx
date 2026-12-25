@@ -438,6 +438,7 @@ typedef struct {
     int stdio_scan, stdio_perror;
     int fprintf_addr;
     int environ_used;
+    int environ_ref; /* the program refers to an environ of its own declarations; fe_environ_end decides whose it is */
     int expr_off, expr_hold; /* the first frame slot after the locals of the current statement; in a statement expression */
     FeTypes types;
     struct FeConst constant;
@@ -496,6 +497,7 @@ struct FeGlobal {
     char name[FE_NAME_CAP];
     char asm_name[FE_NAME_CAP];
     int type, align, defined, initialized, cb, unit, ref_unit;
+    int hidden_unit; /* the last file with a static function of its name */
     int text; /* placed in the code segment with its initializer bytes, not in .bss */
 };
 
@@ -557,6 +559,9 @@ struct FeSymbols {
     int nfuncs, fn_cap, ndefinitions, fn_ht_n, fn_base, fn_limit, fn_user_n;
     int *fn_ht;
     unsigned fn_ht_cap;
+    /* While the runtime of cx is parsed, the ordinary names of the program are hidden: the entries FROM to END - 1. */
+    struct { int objects, types, constants; } from, end;
+    int in_runtime;
 };
 
 struct TapeRuntime {
@@ -837,6 +842,9 @@ static unsigned fe_str_hash(const char *s) {
     return h;
 }
 
+/* is entry I, one of the program if FROM <= I < END, hidden from the runtime? */
+static int fe_hidden(const Fe *f, int i, int from, int end) { return f->symbols.in_runtime && i >= from && i < end; }
+
 static int fe_binding(Fe *f, const char *name, int *found) {
     *found = -1;
     int best = 0, kind = -1, id = -1;
@@ -873,7 +881,8 @@ static int fe_binding(Fe *f, const char *name, int *found) {
         unsigned sl = h & (f->symbols.td_ht_cap - 1u);
         while (f->symbols.td_ht[sl]) {
             int i = f->symbols.td_ht[sl] - 1;
-            if (i < f->symbols.ntds && f->symbols.typedefs[i].order > best && strcmp(f->symbols.typedefs[i].name, name) == 0) {
+            if (i < f->symbols.ntds && f->symbols.typedefs[i].order > best &&
+                !fe_hidden(f, i, f->symbols.from.types, f->symbols.end.types) && strcmp(f->symbols.typedefs[i].name, name) == 0) {
                 best = f->symbols.typedefs[i].order; kind = 1; id = i;
             }
             sl = (sl + 1u) & (f->symbols.td_ht_cap - 1u);
@@ -905,6 +914,7 @@ static int fe_binding(Fe *f, const char *name, int *found) {
         while (f->symbols.enum_ht[sl]) {
             int i = f->symbols.enum_ht[sl] - 1;
             if (i < f->symbols.nenums && f->symbols.enums[i].order > best &&
+                !fe_hidden(f, i, f->symbols.from.constants, f->symbols.end.constants) &&
                 (f->symbols.enums[i].unit == 0 || f->unit == 0 || f->symbols.enums[i].unit == f->unit) &&
                 strcmp(f->symbols.enums[i].name, name) == 0) {
                 best = f->symbols.enums[i].order; kind = 2; id = i;
@@ -947,6 +957,7 @@ static int fe_find_enum_any(Fe *f, const char *name, int64_t *out, int *type) {
         while (f->symbols.enum_ht[sl]) {
             int i = f->symbols.enum_ht[sl] - 1;
             if (i < f->symbols.nenums && f->symbols.enums[i].order > best &&
+                !fe_hidden(f, i, f->symbols.from.constants, f->symbols.end.constants) &&
                 strcmp(f->symbols.enums[i].name, name) == 0 &&
                 (!g_fe_unit_can_see || g_fe_unit_can_see(f->unit, f->symbols.enums[i].unit))) {
                 best = f->symbols.enums[i].order; id = i;
@@ -973,6 +984,7 @@ static int fe_global_slot(Fe *f, const char *name, int unit, int fallback) {
         struct FeGlobal *g = &f->symbols.globals[i];
         if ((g->unit == unit || (fallback && !g->unit)) &&
             g->name[0] == name[0] && !strcmp(g->name, name)) {
+            if (fe_hidden(f, i, f->symbols.from.objects, f->symbols.end.objects)) continue;
             if (g->unit == unit) return i;
             external = i;
         }
@@ -980,12 +992,13 @@ static int fe_global_slot(Fe *f, const char *name, int unit, int fallback) {
     return external;
 }
 
-/* A visible enumeration constant hides the object of the same name. */
+/* A visible enumeration constant hides the object of the same name, and a static function one of another file. */
 static int fe_find_glob(Fe *f, const char *name) {
     int kind;
     fe_binding(f, name, &kind);
     if (kind == 2) return -1;
-    return fe_global_slot(f, name, f->unit, 1);
+    int gid = fe_global_slot(f, name, f->unit, 1);
+    return gid >= 0 && f->unit && f->symbols.globals[gid].hidden_unit == f->unit ? -1 : gid;
 }
 
 static int fe_find_struct(Fe *f, const char *name, int is_union) {
@@ -1938,14 +1951,52 @@ static int fe_declare_fn(Fe *f, const char *name, int scope) {
     strcpy(items[fi].name, name);
     items[fi].unit = unit;
     if (scope == FE_FN_CALL) items[fi].definition = -1;
+    else if (unit) {
+        int gid = fe_global_slot(f, name, 0, 0);
+        if (gid >= 0) f->symbols.globals[gid].hidden_unit = unit;
+    }
     f->symbols.nfuncs++;
     return fi;
+}
+
+/* An object environ of the program with external linkage and no label is the list of strings that the runtime calls environ
+ * if it is a char ** with any qualifiers, or a void * that no unit of the program defines. Every other environ of the
+ * program is an object or function of its own. The result is 1 for char **, 2 for void * and 0 for the others; for void *
+ * the definition can still come, so until the program ends its references have the label __cx_void_environ, which is then
+ * placed at the list or at the object of the program. */
+static int fe_environ_kind(Fe *f, const struct FeGlobal *g) {
+    if (g->unit || g->asm_name[0] || g->cb || strcmp(g->name, "environ") || !fe_type_is_pointer(g->type)) return 0;
+    int type = fe_param_identity(f, fe_type_element(f, g->type));
+    if (type == FT_VOID) return 2;
+    return fe_type_is_pointer(type) && fe_param_identity(f, fe_type_element(f, type)) == fe_plain_char(f);
+}
+
+static int fe_is_environ(Fe *f, const struct FeGlobal *g) {
+    int kind = fe_environ_kind(f, g);
+    return kind == 1 || (kind == 2 && !g->defined);
+}
+
+/* Once all declarations are read: does the program refer to the list of strings of the library? */
+static void fe_environ_end(Fe *f) {
+    int ref = f->call.environ_ref, gid = fe_global_slot(f, "environ", 0, 0);
+    for (int i = 0; i < f->symbols.nblock_symbols; i++) {
+        struct FeBlockSymbol *s = &f->symbols.block_symbols[i];
+        ref |= s->used && !s->unit && !strcmp(s->name, "environ");
+    }
+    if (ref && gid >= 0 && fe_is_environ(f, &f->symbols.globals[gid])) f->has_stdio = f->call.environ_used = 1;
+}
+
+static const char *fe_own_label(const char *name) { return strcmp(name, "environ") ? name : "__cx_own_environ"; }
+
+/* A function of the program comes before stdin, stdout, stderr, errno and environ of cx; cx uses only its own. */
+static int fe_program_fn(Fe *f, const char *name) {
+    return (name[0] == 's' || name[0] == 'e') && !f->symbols.in_runtime && fe_find_fn(f, name) >= 0;
 }
 
 static const char *fe_fn_label(Fe *f, int fi, char label[32]) {
     struct FeFunction *fn = &f->symbols.functions[fi];
     if (fn->asm_name[0]) return fn->asm_name;
-    if (!fn->unit) return fn->name;
+    if (!fn->unit) return fe_own_label(fn->name);
     snprintf(label, 32, "__cx_static_fn_%d", fi);
     return label;
 }
@@ -2192,8 +2243,8 @@ static int fe_skip_to(Fe *f, const char *stop, int depth);
 static int fe_decl_shape(Fe *f, int type, char *name, int flags, int limit, int *cb) {
     int base = type = fe_function_star(f, type, cb), nested = 0;
     type = fe_pointer_prefix(f, type);
-    /* A pointer to a typedef'd function pointer keeps the signature. */
-    if (*cb && type != base && (base != FT_VOID_PTR || type != base + FT_PTR)) { f->err = 1; return 0; }
+    /* Stars after a typedef'd function pointer keep the signature. */
+    if (*cb && type != base && (*cb < 0 || !fe_type_is_pointer(base))) { f->err = 1; return 0; }
     {
         /* `T (*(*name)(params))(ret_params)`: a pointer to a function that
            returns a function pointer. Its signature returns the inner one. */
@@ -3127,7 +3178,7 @@ static int fe_uneval_postfix(Fe *f, int ty, int *align, int *bits, int *sig,
             }
             if (!fe_eat(f, "]")) return 0;
             if (fe_int_type(idx)) ty = fe_type_element(f, ty);
-            else if (fe_int_type(ty)) ty = fe_type_element(f, idx);
+            else if (fe_int_type(ty)) { ty = fe_type_element(f, fe_type_decay(f, idx)); *sig = cb < 0 ? -cb : cb; }
             else return 0;
             f->call.types.indirect = 1;
             *bits = 0;
@@ -3242,6 +3293,7 @@ static int fe_uneval_atom(Fe *f, int *align, int *bits, int *sig, struct FeAddre
 named_atom: ;
         int id = fe_find_loc(f, name);
         int gid = id < 0 ? fe_find_glob(f, name) : -1;
+        int own_fn = id < 0 && gid < 0 && fe_program_fn(f, name);
         int64_t value = 0;
         if (id >= 0 && f->symbols.locals[id].storage == FE_LINKED_FUNCTION) {
             ty = FT_VOID_PTR;
@@ -3269,9 +3321,9 @@ named_atom: ;
             if (addr) { addr->align = 8; addr->place = 1; }
         } else if (f->cur_name && !strcmp(name, "__func__")) {
             ty = fe_type_array(f, fe_plain_char(f) | FT_CONST, (int)strlen(fe_func_name(f)) + 1);
-        } else if (!strcmp(name, "environ")) {
+        } else if (!own_fn && !strcmp(name, "environ")) {
             ty = fe_type_pointer(f, FT_PTR + fe_plain_char(f));
-        } else if (!strcmp(name, "errno")) {
+        } else if (!own_fn && !strcmp(name, "errno")) {
             ty = FT_INT;
             if (addr) { addr->align = 4; addr->place = 1; }
         } else if (fe_find_enum_any(f, name, &value, &ty)) {
@@ -3376,7 +3428,7 @@ static int fe_uneval_unary(Fe *f, int *align, int *bits, int *sig, struct FeAddr
         else { ty = b ? 0 : fe_type_pointer(f, ty); *sig = cb; }
     } else if (op == '*') {
         if (addr) { fe_address_value(addr, ty); addr->place = 1; }
-        if (cb && ty == FT_VOID_PTR) *sig = cb < 0 ? cb : -cb;
+        if (cb && fe_param_identity(f, ty) == FT_VOID_PTR) { ty = FT_VOID_PTR; *sig = cb < 0 ? cb : -cb; }
         else {
             ty = fe_type_decay(f, ty);
             ty = fe_type_is_pointer(ty) ? fe_type_element(f, ty) : 0;
@@ -3387,12 +3439,14 @@ static int fe_uneval_unary(Fe *f, int *align, int *bits, int *sig, struct FeAddr
         ty = fe_type_is_pointer(ty) || fe_uneval_common(ty, b, FT_INT, 0) ? FT_INT : 0;
     } else if (op == '~') ty = fe_int_type(ty) ? fe_uneval_promote(ty, b) : 0;
     else if (op != 1) ty = fe_uneval_common(ty, b, FT_INT, 0);
+    else if (cb < 0) ty = 0;
     else if (!fe_type_is_pointer(ty) && !fe_uneval_common(ty, b, FT_INT, 0)) ty = 0;
     else if (!fe_is_atomic(ty) && fe_const_refuse(f, ty)) return 0;
     else if (fe_is_atomic(ty)) {
         if (!fe_atomic_update_op(f, ty, FB_ADD)) return 0;
         ty = fe_param_identity(f, ty);
     } else if (b) ty = fe_uneval_promote(ty, b);
+    if (op == 1) *sig = cb;
     *align = fe_type_align(f, ty);
     return ty;
 }
@@ -3442,7 +3496,15 @@ static int fe_cond_type(Fe *f, int a, int b, int *acb, int bcb, const char *left
     }
     if (ap && (!bp || (b == FT_VOID_PTR && !bcb && (a != b || *acb))) &&
         fe_cond_null(f, b, right, f->p, 0)) return a;
-    if (!ap || !bp || !fe_callback_compatible(f, *acb, bcb)) return 0;
+    if (!ap || !bp) return 0;
+    if (!fe_callback_compatible(f, *acb, bcb)) {
+        /* void * and a pointer to an object that leads to a function pointer: void *.  For void * and a pointer to a
+           function, which is FT_VOID_PTR with a signature, that is GNU C: ISO C gives them no common type. */
+        int left_void = !*acb && (fe_type_element(f, a) & ~FT_QUALS) == FT_VOID;
+        int right_void = !bcb && (fe_type_element(f, b) & ~FT_QUALS) == FT_VOID;
+        if (!left_void && !right_void) return 0;
+        *acb = 0;
+    }
     if (!fe_pointer_twins(f, a, b)) return fe_pointer_composite(f, a, b);
     int quals = (fe_object_quals(fe_type_element(f, a)) | fe_object_quals(fe_type_element(f, b))) & ~FT_ATOMIC;
     return fe_type_pointer(f, fe_type_qualify(f, FT_VOID, quals)); /* as GCC, which warns */
@@ -3505,14 +3567,15 @@ static int fe_uneval_expr(Fe *f, int *align, int *bits, int *sig, int min_prec, 
                 a = fe_param_identity(f, a);
             } else if (*bits) a = fe_uneval_promote(a, *bits);
         } else {
+            int own = *sig;
             *sig = 0;
             a = fe_type_decay(f, a);
             b = fe_type_decay(f, b);
             int ap = fe_type_is_pointer(a), bp = fe_type_is_pointer(b);
             if (prec == 11) a = fe_int_type(a) && fe_int_type(b) ? fe_uneval_promote(a, *bits) : 0;
             else if (prec == 12 && (ap || bp)) {
-                if (ap && fe_int_type(b)) {}
-                else if (bp && fe_int_type(a) && op == '+') a = b;
+                if (ap && fe_int_type(b)) *sig = own < 0 ? -own : own;
+                else if (bp && fe_int_type(a) && op == '+') { a = b; *sig = bs < 0 ? -bs : bs; }
                 else if (ap && bp && op == '-' && a == b) a = FT_LONG;
                 else return 0;
             } else if (prec <= 5 || prec == 9 || prec == 10) {
@@ -4137,7 +4200,10 @@ static void fe_store_width(Fe *f, int width, const char *base, int off, const ch
 static const char *fe_global_label(Fe *f, int gid, char label[32]) {
     struct FeGlobal *g = &f->symbols.globals[gid];
     if (g->asm_name[0]) return g->asm_name;
-    if (!g->unit) return g->name;
+    if (!g->unit) {
+        int kind = fe_environ_kind(f, g);
+        return kind == 2 ? "__cx_void_environ" : kind ? g->name : fe_own_label(g->name);
+    }
     snprintf(label, 32, "__cx_static_obj_%d", gid);
     return label;
 }
@@ -4145,7 +4211,7 @@ static const char *fe_global_label(Fe *f, int gid, char label[32]) {
 static void fe_global_addr(Fe *f, const char *reg, int gid) {
     struct FeGlobal *g = &f->symbols.globals[gid];
     if (f->unit && !g->defined) g->ref_unit = f->unit;
-    if (!g->unit && !strcmp(g->name, "environ")) f->has_stdio = f->call.environ_used = 1;
+    if (fe_environ_kind(f, g)) f->call.environ_ref = 1;
     char label[32];
     fprintf(f->out, ".lea %s %s\n", reg, fe_global_label(f, gid, label));
     int a = g->align;
@@ -8767,20 +8833,21 @@ named_call: ;
         fe_tag(f, fe_expect_call(f, hint, 1));
         return;
     }
-    int stream = !strcmp(name, "stdout") ? 1 : !strcmp(name, "stderr") ? 2 : !strcmp(name, "stdin") ? 3 : 0;
+    int own_fn = linked_fn || fe_program_fn(f, name);
+    int stream = own_fn ? 0 : !strcmp(name, "stdout") ? 1 : !strcmp(name, "stderr") ? 2 : !strcmp(name, "stdin") ? 3 : 0;
     if (stream || !strcmp(name, "NULL")) {
         fprintf(f->out, "imm r0 %d\n", stream);
         if (stream) fe_tag(f, FT_FILE_PTR);
         return;
     }
-    if (!strcmp(name, "errno")) {
+    if (!own_fn && !strcmp(name, "errno")) {
         f->has_stdio = 1;
         fputs(f->darwin ? "call .d.__error\n" : f->win_pe ? "call _errno\n" : ".lea r0 __cx_errno\n", f->out);
         fe_place(f, FT_INT, -1, -1, 0);
         fe_postfix_place(f);
         return;
     }
-    if (!strcmp(name, "environ")) {
+    if (!own_fn && !strcmp(name, "environ")) {
         f->has_stdio = f->call.environ_used = 1;
         fputs(".lea r0 environ\n", f->out);
         fe_place(f, fe_type_pointer(f, FT_PTR + fe_plain_char(f)), -1, -1, 0);
@@ -10688,12 +10755,28 @@ static int fe_literal_init(Fe *f, int type, int cb, int off, int gid, int arena_
     return fe_init_root(f, type, cb, off, gid, arena_pos);
 }
 
+/* Another declaration of object GID with *TYPE and CB: 0 and an error if they do not agree with the earlier one. An array
+ * without a size takes the earlier type. */
+static int fe_redeclared(Fe *f, int gid, int *type, int cb) {
+    struct FeGlobal *g = &f->symbols.globals[gid];
+    int prior = g->type, agree = prior == *type && g->cb == cb;
+    if (fe_type_is_array(*type) && fe_type_is_array(prior) && fe_type_element(f, *type) == fe_type_element(f, prior)) {
+        agree = !fe_type_extent(f, *type) || !fe_type_extent(f, prior) || prior == *type;
+        if (!fe_type_extent(f, *type)) *type = prior;
+    }
+    if (agree) return 1;
+    if (!strcmp(g->name, "environ")) fputs("cx: CXM-tape-environ: environ is declared with two types\n", stderr);
+    f->err = 1;
+    return 0;
+}
+
 static void fe_block_extern_object(Fe *f, const char *name, int type, int natural, int cb, int align) {
     char link[FE_NAME_CAP];
     strcpy(link, name);
-    int unit = 0;
+    int unit = 0, named = 1;
     if (fe_eat(f, "asm") || fe_eat(f, "__asm") || fe_eat(f, "__asm__")) {
         int len = fe_eat(f, "(") ? fe_parse_str_lit(f, link, sizeof(link), 1) : -1;
+        named = 0;
         if (len < 1 || isdigit((unsigned char)link[0]) || !fe_eat(f, ")")) {
             f->err = 1; return;
         }
@@ -10702,6 +10785,16 @@ static void fe_block_extern_object(Fe *f, const char *name, int type, int natura
     } else if (fe_global_slot(f, name, f->unit, 0) >= 0) unit = f->unit;
     if (!natural || align || fe_dynamic_size(f, type) || fe_eat(f, "=")) {
         f->err = 1; return;
+    }
+    if (!strcmp(link, "environ")) {
+        int gid = fe_global_slot(f, link, unit, 0), again = type;
+        struct FeGlobal own = {.name = "environ", .type = type, .align = natural, .cb = cb};
+        if (gid >= 0) {
+            if (named && !fe_redeclared(f, gid, &again, cb)) return;
+        } else if (named || fe_is_environ(f, &own)) { /* the list needs no definition; a later declaration must agree */
+            if ((gid = fe_new_global(f)) < 0) return;
+            f->symbols.globals[gid] = own;
+        }
     }
     int symbol = 0;
     while (symbol < f->symbols.nblock_symbols &&
@@ -10728,7 +10821,7 @@ static void fe_emit_block_symbols(Fe *f) {
         struct FeBlockSymbol *s = &f->symbols.block_symbols[i];
         if (!s->used) continue;
         int gid = fe_global_slot(f, s->name, s->unit, 0);
-        if (gid < 0 || !f->symbols.globals[gid].defined) { f->err = 1; return; }
+        if (gid < 0 || (!f->symbols.globals[gid].defined && !fe_is_environ(f, &f->symbols.globals[gid]))) { f->err = 1; return; }
         fprintf(f->out, "__cbo_%d:\n", i);
         fe_global_addr(f, "r0", gid);
         fprintf(f->out, "ret\n");
@@ -11718,19 +11811,12 @@ static int fe_file_decl(Fe *f) {
         if (f->err || !natural || fe_under_aligned(f, type, align, natural)) { f->err = 1; return 1; }
         int unit = storage_static || (ext && fe_global_slot(f, name, f->unit, 0) >= 0) ? f->unit : 0;
         int gid = fe_global_slot(f, name, unit, 0);
-        int array = fe_type_is_array(type);
         if (gid < 0) {
             gid = fe_new_global(f);
             if (gid < 0) return 1;
             strcpy(f->symbols.globals[gid].name, name);
             f->symbols.globals[gid].unit = unit;
-        } else {
-            int prior = f->symbols.globals[gid].type;
-            if (array && fe_type_is_array(prior) && fe_type_element(f, type) == fe_type_element(f, prior)) {
-                if (!fe_type_extent(f, type)) type = prior;
-                else if (fe_type_extent(f, prior) && prior != type) { f->err = 1; return 1; }
-            } else if (prior != type || f->symbols.globals[gid].cb != cb) { f->err = 1; return 1; }
-        }
+        } else if (!fe_redeclared(f, gid, &type, cb)) return 1;
         struct FeGlobal *g = &f->symbols.globals[gid];
         char asm_lbl[FE_NAME_CAP]; asm_lbl[0] = 0;
         int has_asm = fe_parse_asm_label(f, asm_lbl);
@@ -12164,6 +12250,9 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
                 g_fe_src_start = c_src;
                 f.user_src = c_src;
                 f.audit_calls = 1;
+                f.symbols.from.objects = f.symbols.nglobs;
+                f.symbols.from.types = f.symbols.ntds;
+                f.symbols.from.constants = f.symbols.nenums;
                 continue;
             }
             if (!user_done) {
@@ -12244,6 +12333,10 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
                 dtors = fe_lifecycle(&f, 1);
                 f.unit = 0;
                 user_done = 1;
+                f.symbols.end.objects = f.symbols.nglobs;
+                f.symbols.end.types = f.symbols.ntds;
+                f.symbols.end.constants = f.symbols.nenums;
+                f.symbols.in_runtime = 1;
             }
             if (!fe_emit_posix(&f)) {
                 if (numeric_count == 7 || !fe_numeric_next(&f, &numeric_done, &numeric_source[numeric_count])) break;
@@ -12532,6 +12625,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
         fe_frame_finish(&f, fi);
         f.cur_weak = 0;
     }
+    f.symbols.in_runtime = 0; /* static initializers of the program are resolved by name below */
     if (!f.call.main_seen) f.err = 1;
     for (int i = 0; !f.err && i < f.symbols.nfuncs; i++) {
         struct FeFunction *fn = &f.symbols.functions[i];
@@ -12557,7 +12651,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
         }
         for (int i = 0; i < f.symbols.nglobs; i++) {
             struct FeGlobal *obj = &f.symbols.globals[i];
-            if (obj->defined || !obj->ref_unit || obj->asm_name[0]) continue;
+            if (obj->defined || !obj->ref_unit || obj->asm_name[0] || fe_is_environ(&f, obj)) continue;
             for (int j = 0; j < f.symbols.nglobs; j++) {
                 struct FeGlobal *other = &f.symbols.globals[j];
                 if (other->defined && other->unit && other->unit != obj->ref_unit &&
@@ -12567,6 +12661,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
         }
     }
     if (f.darwin && !f.err) fe_darwin_bind_imports(&f);
+    fe_environ_end(&f);
     f.symbols.nlocs = 0;
     f.next_off = 16;
     f.symbols.fn_base = 0;
@@ -12603,9 +12698,16 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
         if (tcb) fprintf(out, ".lea r3 __tape_tcb\nstore64 r3 %d r0\n", CX_TCB_FLOOR);
     }
     fe_emit_global_init(&f);
+    fe_environ_end(&f); /* an initializer can hold the address */
     if (f.call.environ_used) {
-        int gid = fe_find_glob(&f, "environ");
-        if (gid < 0 || !f.symbols.globals[gid].defined)
+        int defined = 0; /* the program gives the first list itself */
+        for (int gid = 0; gid < f.symbols.nglobs; gid++) {
+            struct FeGlobal *g = &f.symbols.globals[gid];
+            if (!fe_is_environ(&f, g)) continue;
+            defined |= g->defined;
+            if (fe_environ_kind(&f, g) == 2) fputs(".bss __cx_void_environ 0\n", out); /* the address of environ below */
+        }
+        if (!defined)
             fprintf(out, ".bss environ 8\ncall %s\n.lea r1 environ\nstore64 r1 0 r0\n",
                     f.darwin ? "__tape_darwin_envp" : "__tape_linux_envp");
     }
