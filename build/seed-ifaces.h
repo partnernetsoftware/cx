@@ -179,47 +179,14 @@ int sl_read(const char **pp, unsigned char *out, int cap, int width);
 #define CXIF_cx_tape_stdio_gen_a523e0fcee264892
 const char *tape_stdio_text(int part);
 const char *tape_alloc_arena_text(void);
+const char *tape_heap_shared_text(void);
 #endif
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_builtin_abi)
-/* CXIF v0 module cx_builtin_abi src-sha256 d3d1384f8f1302d4 -- generated, do not edit */
-#ifndef CXIF_cx_builtin_abi_d3d1384f8f1302d4
-#define CXIF_cx_builtin_abi_d3d1384f8f1302d4
-int builtin_unsigned_char(int os_kind, int arm64);
-const char *builtin_abi_time_decls(void);
-const char *builtin_abi_header_decls(int header);
-int builtin_abi_runtime_decl(const char *name);
-const char *builtin_abi_time_types(int os_kind);
-const char *builtin_abi_time_record(int os_kind);
-const char *builtin_abi_time_constants(int os_kind);
-int builtin_abi_scalar(const char *name, int os_kind);
-const char *builtin_abi_records(int os_kind);
-int builtin_abi_reserved(const char *name, int len);
-int builtin_abi_result(const char *name);
-int builtin_abi_syscall_result(const char *name);
-const char *builtin_abi_slots(const char *name, int *fixed);
-const char *builtin_abi_slots_params(const char *name);
-const char *builtin_fmt_slots_source(void);
-const char *builtin_fmt_source(void);
-int builtin_strtoll_kind(const char *name);
-int builtin_strto_unsigned(const char *name);
-int builtin_strtoll_used(const char *src);
-const char *builtin_strtoll_source(void);
-int builtin_abi_imported(const char *table, const char *name);
-int builtin_abi_implicit_decl(const char *name, int compatible);
-int builtin_abi_undeclared(const char *name);
-int builtin_abi_need_ctype_extra(const char *src);
-const char *builtin_abi_ctype_extra_src(void);
-int builtin_abi_need_scanf_family(const char *src);
-const char *builtin_abi_scanf_src(void);
-#endif
-#endif
-
-#if !defined(CX_SEED_SKIP_cx_builtin_abi)
-/* CXIF v0 module cx_builtin_abi src-sha256 b87fcd2e026d9dd0 -- generated, do not edit */
-#ifndef CXIF_cx_builtin_abi_b87fcd2e026d9dd0
-#define CXIF_cx_builtin_abi_b87fcd2e026d9dd0
+/* CXIF v0 module cx_builtin_abi src-sha256 c308f446807c6c48 -- generated, do not edit */
+#ifndef CXIF_cx_builtin_abi_c308f446807c6c48
+#define CXIF_cx_builtin_abi_c308f446807c6c48
 enum { WRAPPER = 1024 };
 void tape_set_heap_shared(int v);
 int tape_heap_shared(void);
