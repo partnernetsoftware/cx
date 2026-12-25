@@ -9,13 +9,13 @@
 static const char *name = "pC_fdopen_mode.tmp";
 
 static void fill(void) {
-    FILE *f = fopen(name, "w");
+    FILE *f = fopen(name, "wb");
     if (f) { fputs("0123456789", f); fclose(f); }
 }
 
 static void show(void) {
     char b[80];
-    FILE *f = fopen(name, "r");
+    FILE *f = fopen(name, "rb");
     size_t n = f ? fread(b, 1, 79, f) : 0;
     b[n] = 0;
     printf("  file '%s'\n", b);
@@ -45,11 +45,11 @@ int main(void) {
     FILE *f;
     fill();
     int fd = open(name, O_WRONLY);
-    if ((f = fdopen(fd, "a")) != 0) writes("fdopen", f);
+    if ((f = fdopen(fd, "ab")) != 0) writes("fdopen", f);
     fill();
     fd = open(name, O_RDWR);
     lseek(fd, 4, SEEK_SET);
-    if ((f = fdopen(fd, "w")) != 0) writes("fdopen w", f);
+    if ((f = fdopen(fd, "wb")) != 0) writes("fdopen w", f);
     for (int i = 0; i < 3; i++) for (int m = 0; m < 8; m++) {
         fill();
         fd = open(name, access[i]);

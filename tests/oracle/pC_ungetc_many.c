@@ -17,7 +17,7 @@ static void rest(const char *what, FILE *f) {
 int main(void) {
     char b[40];
     int n = 0;
-    FILE *f = fopen(name, "w+");
+    FILE *f = fopen(name, "w+b");
     if (!f) return 1;
     fputs("0123456789 77 abc\nsecond line\n", f);
 
@@ -52,7 +52,7 @@ int main(void) {
     rest("cur", f);
     fclose(f);
 
-    f = fopen(name, "w+");                        /* two characters, the first of them from the block before */
+    f = fopen(name, "w+b");                       /* two characters, the first of them from the block before */
     if (!f) return 1;
     for (int i = 0; i < 20000; i++) fputc('a' + i % 26, f);
     int bad = 0;

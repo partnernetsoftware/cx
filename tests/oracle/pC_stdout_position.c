@@ -5,6 +5,9 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <unistd.h>
+#ifndef O_BINARY
+#define O_BINARY 0      /* on Windows: fseek to 2 has no meaning in a text stream */
+#endif
 
 int main(void) {
     static const char *name = "pC_stdout_position.tmp";
@@ -12,7 +15,7 @@ int main(void) {
     int rc[3];
     fflush(stdout);
     close(1);
-    int fd = open(name, O_RDWR | O_CREAT | O_TRUNC, 0644);      /* the lowest free descriptor */
+    int fd = open(name, O_RDWR | O_CREAT | O_TRUNC | O_BINARY, 0644); /* the lowest free descriptor */
     if (fd != 1) return 1;
     at[0] = ftell(stdout);
     printf("12345");
