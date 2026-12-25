@@ -3,6 +3,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,7 +29,20 @@ static int large(int id) {
     free(q); free(p);
     return bad;
 }
-static int wait_ok(int pid) { int st = -1; while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {} return st; }
+/* A child that waits for a lock of its parent never ends. After 3 s the program ends with 124, as from timeout, and the
+ * check leaves out the cases after this one. */
+static int wait_ok(int pid) {
+    int st = -1, got = 0;
+    for (int i = 0; i < 3000 && (got = waitpid(pid, &st, WNOHANG)) != pid; i++) {
+        if (got < 0 && errno != EINTR) return -1;
+        usleep(1000);
+    }
+    if (got == pid) return st;
+    kill(pid, SIGKILL);
+    printf("a child of fork waits\n");
+    fflush(stdout);
+    _exit(124);
+}
 static void again(void) { calls++; wrong += large(3); }
 
 static void *order(void *arg) {
