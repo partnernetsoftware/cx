@@ -183,6 +183,52 @@ const char *tape_heap_shared_text(void);
 #endif
 #endif
 
+#if !defined(CX_SEED_SKIP_cx_builtin_abi)
+/* CXIF v0 module cx_builtin_abi src-sha256 b87fcd2e026d9dd0 -- generated, do not edit */
+#ifndef CXIF_cx_builtin_abi_b87fcd2e026d9dd0
+#define CXIF_cx_builtin_abi_b87fcd2e026d9dd0
+enum { WRAPPER = 1024 };
+void tape_set_heap_shared(int v);
+int tape_heap_shared(void);
+int builtin_unsigned_char(int os_kind, int arm64);
+const char *builtin_abi_time_decls(void);
+const char *builtin_abi_header_decls(int header);
+int builtin_abi_runtime_decl(const char *name);
+const char *builtin_abi_time_types(int os_kind);
+const char *builtin_abi_time_record(int os_kind);
+const char *builtin_abi_time_constants(int os_kind);
+int builtin_abi_scalar(const char *name, int os_kind);
+const char *builtin_abi_records(int os_kind);
+int builtin_abi_reserved(const char *name, int len);
+int builtin_abi_result(const char *name);
+int builtin_abi_syscall_result(const char *name);
+const char *builtin_abi_slots(const char *name, int *fixed);
+const char *builtin_abi_slots_params(const char *name);
+const char *builtin_fmt_slots_source(void);
+const char *builtin_fmt_source(void);
+int builtin_strtoll_kind(const char *name);
+int builtin_strto_unsigned(const char *name);
+int builtin_strtoll_used(const char *src);
+const char *builtin_strtoll_source(void);
+int builtin_abi_imported(const char *table, const char *name);
+int builtin_abi_implicit_decl(const char *name, int compatible);
+int builtin_abi_undeclared(const char *name);
+int builtin_abi_need_ctype_extra(const char *src);
+const char *builtin_abi_ctype_extra_src(void);
+int builtin_abi_need_scanf_family(const char *src);
+const char *builtin_abi_scanf_src(void);
+const char *builtin_abi_locked(const char *src, const char *end);
+const char *builtin_abi_host_heap(const char *heap);
+const char *builtin_abi_host_raw(const char *src);
+const char *builtin_abi_thread_me(int own_threads, int host_loader, int arm64);
+const char *builtin_abi_default_locks(void);
+const char *builtin_abi_default_use(void);
+const char *builtin_abi_fd_mode(int os_kind);
+const char *builtin_abi_arm64_write(void);
+const char *builtin_abi_locked_atexit(int tape);
+#endif
+#endif
+
 #if !defined(CX_SEED_SKIP_cx_abi_return)
 /* CXIF v0 module cx_abi_return src-sha256 dc06865d399881c5 -- generated, do not edit */
 #ifndef CXIF_cx_abi_return_dc06865d399881c5
@@ -223,9 +269,9 @@ const char *tape_opset_rows(void);
     !defined(CX_SEED_SKIP_cx_cli_host) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_codec src-sha256 93dea9e0da6dd8dd -- generated, do not edit */
-#ifndef CXIF_cx_tape_codec_93dea9e0da6dd8dd
-#define CXIF_cx_tape_codec_93dea9e0da6dd8dd
+/* CXIF v0 module cx_tape_codec src-sha256 429803abfd8b1f89 -- generated, do not edit */
+#ifndef CXIF_cx_tape_codec_429803abfd8b1f89
+#define CXIF_cx_tape_codec_429803abfd8b1f89
 enum { TAPE_THREAD_START = 1, TAPE_THREAD_GET, TAPE_THREAD_SET, TAPE_THREAD_TCB };
 enum { TAPE_LEAF_RESERVE = 512 };
 enum { CX_TCB_FLOOR = 8, CX_TCB_ERRNO = 16, CX_TCB_SIZE = 32 };
@@ -257,8 +303,6 @@ struct TapeScanIn { char buf[65536]; size_t pos, end; size_t last; int eof; };
 int tape_linux_thread_op(const char *name);
 void tape_set_threaded(int v);
 int tape_threaded(void);
-void tape_set_heap_shared(int v);
-int tape_heap_shared(void);
 int tape_thread_refused(void);
 int tape_refuse_thread_loader(const char *target, const char *symbol);
 int tape_opset_init(void);
@@ -316,54 +360,6 @@ int tape_lower_thread_pointer(const char *sym);
 int tape_lower_linux_refs(const struct TapeLowerFixes *f);
 int tape_lower_centry_target(const struct TapeLowerFixes *f, const struct TapeLowerLabels *l, int i, char out[64]);
 void tape_image_free(struct TapeImage *e);
-#endif
-#endif
-
-#if !defined(CX_SEED_SKIP_cx_embed) && \
-    !defined(CX_SEED_SKIP_cx_cli_host) && \
-    !defined(CX_SEED_SKIP_cx_builtin_abi) && \
-    !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
-    !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_builtin_abi src-sha256 e58483ee282e8097 -- generated, do not edit */
-#ifndef CXIF_cx_builtin_abi_e58483ee282e8097
-#define CXIF_cx_builtin_abi_e58483ee282e8097
-enum { WRAPPER = 1024 };
-int builtin_unsigned_char(int os_kind, int arm64);
-const char *builtin_abi_time_decls(void);
-const char *builtin_abi_header_decls(int header);
-int builtin_abi_runtime_decl(const char *name);
-const char *builtin_abi_time_types(int os_kind);
-const char *builtin_abi_time_record(int os_kind);
-const char *builtin_abi_time_constants(int os_kind);
-int builtin_abi_scalar(const char *name, int os_kind);
-const char *builtin_abi_records(int os_kind);
-int builtin_abi_reserved(const char *name, int len);
-int builtin_abi_result(const char *name);
-int builtin_abi_syscall_result(const char *name);
-const char *builtin_abi_slots(const char *name, int *fixed);
-const char *builtin_abi_slots_params(const char *name);
-const char *builtin_fmt_slots_source(void);
-const char *builtin_fmt_source(void);
-int builtin_strtoll_kind(const char *name);
-int builtin_strto_unsigned(const char *name);
-int builtin_strtoll_used(const char *src);
-const char *builtin_strtoll_source(void);
-int builtin_abi_imported(const char *table, const char *name);
-int builtin_abi_implicit_decl(const char *name, int compatible);
-int builtin_abi_undeclared(const char *name);
-int builtin_abi_need_ctype_extra(const char *src);
-const char *builtin_abi_ctype_extra_src(void);
-int builtin_abi_need_scanf_family(const char *src);
-const char *builtin_abi_scanf_src(void);
-const char *builtin_abi_locked(const char *src, const char *end);
-const char *builtin_abi_host_heap(const char *heap);
-const char *builtin_abi_host_raw(const char *src);
-const char *builtin_abi_thread_me(int own_threads, int host_loader, int arm64);
-const char *builtin_abi_default_locks(void);
-const char *builtin_abi_default_use(void);
-const char *builtin_abi_fd_mode(int os_kind);
-const char *builtin_abi_arm64_write(void);
-const char *builtin_abi_locked_atexit(int tape);
 #endif
 #endif
 
