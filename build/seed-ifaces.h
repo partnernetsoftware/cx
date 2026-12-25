@@ -184,9 +184,9 @@ const char *tape_heap_shared_text(void);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_builtin_abi)
-/* CXIF v0 module cx_builtin_abi src-sha256 c308f446807c6c48 -- generated, do not edit */
-#ifndef CXIF_cx_builtin_abi_c308f446807c6c48
-#define CXIF_cx_builtin_abi_c308f446807c6c48
+/* CXIF v0 module cx_builtin_abi src-sha256 369a54f9bb9762f1 -- generated, do not edit */
+#ifndef CXIF_cx_builtin_abi_369a54f9bb9762f1
+#define CXIF_cx_builtin_abi_369a54f9bb9762f1
 enum { WRAPPER = 1024 };
 void tape_set_heap_shared(int v);
 int tape_heap_shared(void);
