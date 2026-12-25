@@ -54,6 +54,7 @@ static void on_svc(int sig, siginfo_t *info, void *context) {
     case 73: r = munmap((void *)x[0], (size_t)x[1]); break;
     case 90: r = dup2((int)x[0], (int)x[1]); break;
     case 92: r = file_control((int)x[0], (int)x[1], x[2]); break;
+    case 128: r = rename((const char *)x[0], (const char *)x[1]); break;
     case 339: { /* only the mode, at its place in struct stat of macOS */
         struct stat st;
         r = fstat((int)x[0], &st);
