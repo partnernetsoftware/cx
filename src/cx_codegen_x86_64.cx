@@ -43,6 +43,7 @@ void tape_elf_dyn_write(unsigned char *code, size_t at, uint64_t area_va, int n,
                         uint64_t got_va);
 int cx_fe_try_skip_pp_branch(const char **pp, int is_arm64, int os_kind);
 int cx_fe_peek_kw_at(const char *p, const char *kw);
+int cx_fe_calls_setjmp(const char *p);
 int cx_fe_read_ident_at(const char **pp, char out[64]);
 const char *cx_source_name(const char *name);
 int cx_fe_group_has_selector(const char *p);
@@ -651,6 +652,10 @@ static void patch32(Cg *g, int pos, int32_t v) {
     g->code[pos + 2] = (unsigned char)((v >> 16) & 0xff);
     g->code[pos + 3] = (unsigned char)((v >> 24) & 0xff);
     g->last_push_rax_end = -1;
+}
+
+static int x64_code32(Cg *g, int pos) {
+    return (int)((uint32_t)g->code[pos] | ((uint32_t)g->code[pos + 1] << 8) | ((uint32_t)g->code[pos + 2] << 16) | ((uint32_t)g->code[pos + 3] << 24));
 }
 
 static void x64_push_rax(Cg *g) {
@@ -2063,14 +2068,26 @@ static void emit_local_rt_bounds(Cg *g, int lidx, int addr_of, const char *after
     x64_op(g, 0x010b0fu); /* ud2 (deterministic trap on OOB) */
 }
 static int g_x64_func_align = 8, g_x64_ret_head = -1;
+static int g_x64_stmt_code; /* where the code of the outermost statement starts */
+static const char *g_x64_body; /* the { of the function */
+static int g_x64_frame_head = -1; /* the 32-bit fields that take -(frame size), linked until it is known */
+/* Drop the code from LEN on, and its fields of that list. */
+static void x64_cut_code(Cg *g, int len) {
+    while (g_x64_frame_head >= len) g_x64_frame_head = x64_code32(g, g_x64_frame_head);
+    g->len = len;
+}
+/* The bytes below rbp that are taken: the objects, and what setjmp keeps, which is no object, for the code of a
+ * declaration looks at the last one. */
+static int g_x64_kept_end;
+static int x64_locals_end(Cg *g) {
+    int end = g_x64_kept_end;
+    for (int i = 0; i < g->nlocals; i++)
+        if (-g->locals[i].rbp_off > end) end = -g->locals[i].rbp_off;
+    return end;
+}
 static int add_local_slots_aligned(Cg *g, const char *name, int slots, int sid, int align) {
     if (g->nlocals >= MAX_LOCALS || slots < 1) { g->err = 1; return -8; }
-    int total_slots = 0, i;
-    for (i = 0; i < g->nlocals; i++) {
-        int end = -g->locals[i].rbp_off / 8;
-        if (end > total_slots) total_slots = end;
-    }
-    int off = -(total_slots + slots) * 8;
+    int off = -(x64_locals_end(g) / 8 + slots) * 8;
     if (align > 16 && ((align & (align - 1)) != 0 || align > 4096)) { cg_refuse(g, "alignas", "stack-alignment > 4096"); return -8; }
     if (align > g_x64_func_align) g_x64_func_align = align;
     if (align > 8) off &= ~(align - 1);
@@ -2117,12 +2134,7 @@ static int add_local(Cg *g, const char *name) {
     return add_local_slots(g, name, 1);
 }
 static int local_frame_bytes(Cg *g) {
-    int max_end = 0, i;
-    for (i = 0; i < g->nlocals; i++) {
-        int end = -g->locals[i].rbp_off;
-        if (end > max_end) max_end = end;
-    }
-    return ((max_end + 15) / 16) * 16;
+    return ((x64_locals_end(g) + 15) / 16) * 16;
 }
 
 /* Emit load/store [rbp + off] <-> rax */
@@ -2188,6 +2200,8 @@ static void x64_vla_alloc(Cg *g) {
 }
 
 
+static int x64_vla_sp[MAX_LOCALS + 1]; /* by VLA state: the slot with its stack pointer */
+
 static void x64_vla_checkpoint(Cg *g) {
     if (g->has_computed_goto) { cg_refuse(g, "vla-computed-goto", ""); return; }
     if (g->nvla == MAX_LOCALS) { cg_refuse(g, "vla", "scope capacity"); return; }
@@ -2197,6 +2211,7 @@ static void x64_vla_checkpoint(Cg *g) {
     g->vla_saved_rsp[g->nvla] = off;
     g->vla_parent[g->nvla] = g->vla_state;
     g->vla_state = ++g->nvla;
+    x64_vla_sp[g->vla_state] = off;
 }
 static void emit_store_rbp(Cg *g, int off) {
     if (off >= -128 && off <= 127) {
@@ -3253,7 +3268,8 @@ static int x64_ld_kind(Cg *g) {
 static int x64_ld_slot(Cg *g, const char *name) {
     int slots = 2;
     if (name[0]) return add_local_slots_aligned(g, name, slots, -1, 16); /* an object, not a temporary */
-    if (g->nlocals && (g->locals[g->nlocals - 1].rbp_off & 15)) slots++;
+    int end = g_x64_kept_end ? x64_locals_end(g) : g->nlocals ? -g->locals[g->nlocals - 1].rbp_off : 0;
+    if (end & 15) slots++;
     return add_local_slots(g, name, slots);
 }
 
@@ -3996,7 +4012,7 @@ static uint32_t x64_probe_type(Cg *g, const char *operand, int unary, X64Address
     g->sizeof_object = saved_object;
     g->sizeof_end = saved_end;
     for (int i = 0; i < g->nlocals; i++) g->locals[i].is_freed = freed[i];
-    g->len = len;
+    x64_cut_code(g, len);
     x64_truncate_rodata(g, rolen);
     g->bss_len = bss;
     g->nfixups = fixups; g->nstrfix = strfix; g->ngotos = gotos;
@@ -8192,7 +8208,75 @@ static void x64_require_value(Cg *g) {
     if (g->p == g->flags.atomic_void_end) cg_refuse(g, "atomic-type", "void result");
 }
 
+/* At least as many words as the statement has on the stack; 0: nothing waits. The code of an expression lowers rsp by
+ * push (50+r, 68, 6a, ff /6), sub rsp, imm8 or imm32 and and rsp, -16, all with their final numbers when they are
+ * emitted, and what a loop pushes it takes back. Every byte that may start one is counted, also in other instructions,
+ * so the sum is never too small. The one sub of a register is of a variable array, which is below the locals. */
+static int x64_waiting_words(Cg *g) {
+    int64_t n = 0;
+    for (int i = g_x64_stmt_code; i < g->len; i++) {
+        int c = g->code[i];
+        n += (c & 0xf8) == 0x50 || c == 0x68 || c == 0x6a || c == 0xff;
+        if (i + 3 > g->len) continue;
+        if (c == 0x83 && g->code[i + 1] == 0xe4) n++;                       /* and rsp, -16 */
+        if (c == 0x83 && g->code[i + 1] == 0xec) n += (g->code[i + 2] + 7) / 8;
+        if (c == 0x81 && g->code[i + 1] == 0xec && i + 6 <= g->len) n += ((int64_t)(uint32_t)x64_code32(g, i + 2) + 7) / 8;
+    }
+    if (n > 131070) return cg_refuse(g, "setjmp-operands", "the statement can have more than 1 MiB on the stack"), 1;
+    return (int)n;
+}
+
+/* The operands that wait on the stack while setjmp is called: the code between setjmp and a longjmp uses that memory
+ * again. They go to the WORDS frame slots at OFF, or come back (rax is kept). */
+static void x64_setjmp_operands(Cg *g, int off, int words, int restore) {
+    if (g->vla_state) { X64_BYTES(g, "\x4c\x8b\x9d"); e32(g, (uint32_t)x64_vla_sp[g->vla_state]); } /* mov r11, [rbp + slot] */
+    else {
+        X64_BYTES(g, "\x4c\x8d\x9d");                                    /* lea r11, [rbp - frame] */
+        e32(g, (uint32_t)g_x64_frame_head);
+        g_x64_frame_head = g->len - 4;
+    }
+    X64_BYTES(g, "\x31\xc9");                                           /* xor ecx, ecx */
+    if (restore) {
+        X64_BYTES(g, "\x4c\x8d\x14\xcc\x4d\x39\xda\x73\x15\x4c\x8b\x84\xcd"); /* next: lea r10, [rsp + rcx * 8]; cmp r10, r11; jae done; */
+        e32(g, (uint32_t)off);                                         /* mov r8, [rbp + rcx * 8 + off] */
+        X64_BYTES(g, "\x4d\x89\x02");                                    /* mov [r10], r8 */
+    } else {
+        X64_BYTES(g, "\x48\x8d\x04\xcc\x4c\x39\xd8\x73\x15\x48\x8b\x00\x48\x89\x84\xcd"); /* next: lea rax, [rsp + rcx * 8]; cmp rax, r11; */
+        e32(g, (uint32_t)off);                      /* jae done; mov rax, [rax]; mov [rbp + rcx * 8 + off], rax */
+    }
+    X64_BYTES(g, "\xff\xc1\x81\xf9"); e32(g, (uint32_t)words); X64_BYTES(g, "\x72\xe2"); /* inc ecx; cmp ecx, words; jb next; done: */
+    if (!restore) X64_BYTES(g, "\x48\x8d\x04\xcc\x4c\x39\xd8\x73\x02\x0f\x0b"); /* lea rax, [rsp + rcx * 8]; cmp rax, r11; jae +2; ud2 */
+}
+
+/* The primary expression is a call of the function of <setjmp.h>: no object, constant or type of the program hides the
+ * name, and a function that the program defines has another name here. */
+static int x64_calls_setjmp(Cg *g) {
+    int64_t value;
+    return (*g->p == 's' || *g->p == '(') && !g->in_unevaluated_expr && cx_fe_calls_setjmp(g->p) &&
+           find_local_idx(g, "setjmp") < 0 && find_global_idx(g, "setjmp") < 0 && !find_enum(g, "setjmp", &value) &&
+           !x64_is_typedef_id(g, "setjmp");
+}
+
 static void parse_primary(Cg *g, int call_only) {
+    static int kept; /* the operands of this call are kept */
+    skip_ws(g);
+    int words = 0;
+    if (!kept && x64_calls_setjmp(g)) {
+        const char *refusal = fe_setjmp_refusal(g_x64_body, g->p);
+        if (refusal) { cg_refuse(g, "setjmp-store", refusal); return; }
+        words = x64_waiting_words(g);
+    }
+    kept = 0;
+    if (words && !g->err) {
+        g_x64_kept_end = x64_locals_end(g) + words * 8;
+        int off = -g_x64_kept_end;
+        x64_setjmp_operands(g, off, words, 0);
+        kept = 1;
+        parse_primary(g, call_only);
+        x64_setjmp_operands(g, off, words, 1);
+        return;
+    }
+    if (g->err) return;
     g->last_ty = cx_ty_make(4, 0, 0, 0, 0); /* default i64 */
     g->flags.last_qual = 0;
     skip_ws(g);
@@ -12014,7 +12098,7 @@ static int x64_try_rotate(Cg *g, const char *end, int mark) {
     skip_ws(g);
     if (g->p != end) return 0;
     if (n > 32) { n = 32 - n; right = !right; }
-    g->len = mark;
+    x64_cut_code(g, mark);
     g->last_push_rax_end = -1;
     asm_x64_load_rbp_u32(g->code, &g->len, MAX_CODE, 0, x->rbp_off);
     if (n < 0) asm_x64_load_rbp_u32(g->code, &g->len, MAX_CODE, 1, n);
@@ -12492,7 +12576,7 @@ static void parse_expr_raw(Cg *g) {
             }
         }
         g->p = save;
-        g->len = save_len;
+        x64_cut_code(g, save_len);
         g->nfixups = save_nf;
         g->nstrfix = save_ns;
     }
@@ -12559,7 +12643,7 @@ static void parse_expr_raw(Cg *g) {
         }
         g->err = 0;
         g->p = save;
-        g->len = save_len;
+        x64_cut_code(g, save_len);
         g->nfixups = save_nf;
         g->nstrfix = save_ns;
     }
@@ -12608,7 +12692,7 @@ static void parse_expr_raw(Cg *g) {
                         }
                     }
                 }
-                g->err = 0; g->p = psv; g->len = plen; g->nfixups = pnf; g->nstrfix = pns;
+                g->err = 0; g->p = psv; x64_cut_code(g, plen); g->nfixups = pnf; g->nstrfix = pns;
             }
         }
     }
@@ -12668,7 +12752,7 @@ static void parse_expr_raw(Cg *g) {
             return;
         }
         g->p = save;
-        g->len = save_len;
+        x64_cut_code(g, save_len);
         g->nfixups = save_nf;
         g->nstrfix = save_ns;
     }
@@ -13205,7 +13289,7 @@ static void parse_expr_raw(Cg *g) {
                     return;
                 }
                 g->p = save;
-                g->len = save_len;
+                x64_cut_code(g, save_len);
                 g->nfixups = save_nf;
                 g->nstrfix = save_ns;
                 parse_ternary(g);
@@ -13393,7 +13477,7 @@ static void parse_expr_raw(Cg *g) {
                 return;
             }
             g->p = save;
-            g->len = save_len;
+            x64_cut_code(g, save_len);
             g->nfixups = save_nf;
             g->nstrfix = save_ns;
             parse_ternary(g);
@@ -13577,6 +13661,7 @@ static void x64_bind_vla(Cg *g, const char *name, uint32_t ty, uint32_t row_bits
     int li = g->nlocals, off = add_local_slots(g, name, 1);
     if (g->err) return;
     emit_store_rbp(g, off);
+    x64_vla_sp[g->vla_state] = off;
     LocalInfo *l = &g->locals[li];
     l->vla_size_off = size_off;
     l->vla_row_count = row_count;
@@ -13903,7 +13988,7 @@ static int x64_init_local_array_path(Cg *g, int off, uint32_t ty, int width, int
                     x64_op32(g, 0x01b9u, (uint32_t)csz); /* mov ecx, csz */
                     x64_op(g, 0x01a4f3u); /* rep movsb */
                 } else {
-                    g->err = 0; g->p = sp; g->len = slen; g->nfixups = snf; g->nstrfix = sns;
+                    g->err = 0; g->p = sp; x64_cut_code(g, slen); g->nfixups = snf; g->nstrfix = sns;
                     x64_init_local_record_path(g, pos, sub_sid, 0, again ? 2 : 0, list, depth + 1);
                 }
             } else {
@@ -14648,7 +14733,7 @@ static void x64_init_local_record_path(Cg *g, int off, int sid, int braced, int 
                     x64_op32(g, 0x01b9u, (uint32_t)csz);    /* mov ecx, csz */
                     x64_op(g, 0x01a4f3u);              /* rep movsb */
                 } else {
-                    g->err = 0; g->p = sp; g->len = slen; g->nfixups = snf; g->nstrfix = sns;
+                    g->err = 0; g->p = sp; x64_cut_code(g, slen); g->nfixups = snf; g->nstrfix = sns;
                     x64_init_local_record_path(g, pos, sub_sid, 0, again ? 2 : 0, list, below);
                 }
             }
@@ -15053,6 +15138,7 @@ static void x64_static_assert(Cg *g) {
 }
 
 static void parse_stmt(Cg *g) {
+    if (!x64_result_depth) g_x64_stmt_code = g->len;
     g->stmt_stops = 0;
     x64_free_results(x64_result_depth);
     {
@@ -17816,7 +17902,7 @@ static void x64_external_declaration(Cg *g) {
         return;
     }
 
-    g->nlocals = 0;
+    g->nlocals = g_x64_kept_end = 0;
     g->flags.stack_depth = 0;
     g->nlabels = 0;
     g->ngotos = 0;
@@ -18349,7 +18435,7 @@ static void x64_external_declaration(Cg *g) {
             return;
         }
     }
-    g->cur_va_base = 0; g->cur_va_nfixed = 0; g_x64_func_align = 8; g_x64_ret_head = -1;
+    g->cur_va_base = 0; g->cur_va_nfixed = 0; g_x64_func_align = 8; g_x64_ret_head = g_x64_frame_head = -1;
     memset(x64_results, 0, sizeof x64_results); x64_result_depth = 0;
 
     /* Function prologue: push rbp; mov rbp, rsp; sub rsp, imm32 (patched after body) */
@@ -18486,7 +18572,7 @@ static void x64_external_declaration(Cg *g) {
             }
         }
     }
-    g->p = body;
+    g->p = g_x64_body = body;
     parse_stmt(g);
     if (g->err) return;
     g->function_enums_p1 = 0;
@@ -18496,7 +18582,7 @@ static void x64_external_declaration(Cg *g) {
     int epilogue_off = g->len;
     while (g_x64_ret_head >= 0) {
         int pos = g_x64_ret_head;
-        g_x64_ret_head = (int)((uint32_t)g->code[pos] | ((uint32_t)g->code[pos + 1] << 8) | ((uint32_t)g->code[pos + 2] << 16) | ((uint32_t)g->code[pos + 3] << 24));
+        g_x64_ret_head = x64_code32(g, pos);
         patch32(g, pos, epilogue_off - (pos + 4));
     }
     if (g_x64_func_align <= 8) x64_op(g, 0x01c3c9u);
@@ -18526,6 +18612,11 @@ static void x64_external_declaration(Cg *g) {
 
 
     int frame = local_frame_bytes(g);
+    while (g_x64_frame_head >= 0 && !g->err) {
+        int pos = g_x64_frame_head;
+        g_x64_frame_head = x64_code32(g, pos);
+        patch32(g, pos, -frame);
+    }
     if (!g->err && g_x64_func_align > 8) { /* callers do not keep rsp 16-byte aligned */
         for (int k = sub_pos + 4; k + 3 < after_va_pos; k++) {
             if (g->code[k] == 0x48 && g->code[k + 1] == 0x8b && g->code[k + 2] == 0x45 && (signed char)g->code[k + 3] >= 16) { g->code[k] = 0x49; g->code[k + 2] = 0x43; }
@@ -20595,6 +20686,15 @@ static int x64_compile_inner(const char *src, unsigned char *out_code, size_t ca
             if (!strcmp(g->fixups[i].target, "setjmp") || !strcmp(g->fixups[i].target, "longjmp")) { want_sj = 1; break; }
         }
         if (want_sj && x64_entry_offset(g, "setjmp", 1) < 0) {
+            for (i = 0; i < g->nfixups; i++) { /* a call through a pointer keeps no operands: only call rel32 is right */
+                int at = g->fixups[i].patch_pos;
+                if (!strcmp(g->fixups[i].target, "setjmp") && (at < 1 || g->code[at - 1] != 0xe8)) break;
+            }
+            if (i < g->nfixups) {
+                fprintf(stderr, "cx: CXM-setjmp-value the address of setjmp is not supported; call it by its name\n");
+                free(g);
+                return -1;
+            }
             static const unsigned char sj[] = {
                 0x48,0x89,0x1f, 0x48,0x89,0x6f,0x08, 0x4c,0x89,0x67,0x10, 0x4c,0x89,0x6f,0x18,
                 0x4c,0x89,0x77,0x20, 0x4c,0x89,0x7f,0x28, 0x48,0x8d,0x44,0x24,0x08, 0x48,0x89,0x47,0x30,

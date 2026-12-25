@@ -38,6 +38,7 @@ int cx_fe_try_skip_pp_branch(const char **pp, int is_arm64, int os_kind);
 int cx_fe_read_ident_at(const char **pp, char out[64]);
 const char *cx_source_name(const char *name);
 int cx_fe_peek_kw_at(const char *p, const char *kw);
+int cx_fe_calls_setjmp(const char *p);
 int cx_fe_group_has_selector(const char *p);
 const char *cx_fe_skip_quoted(const char *p, int quote);
 int cx_fe_is_wide_init(const char *p);
@@ -309,7 +310,7 @@ typedef struct {
     } jumps;
     struct {
         A64Control *control;
-        struct { int parent; int checkpoint; } nodes[A64_MAX_LOCALS];
+        struct { int parent, checkpoint, sp; } nodes[A64_MAX_LOCALS]; /* sp: the slot with the stack pointer of this state */
         int count;
         int live;
         int checking_extent;
@@ -3487,6 +3488,13 @@ static void a64_grouped_expr(A64 *g) {
     }
 }
 
+static int g_a64_frame_head = -1; /* the instruction pairs that load the frame size, linked until it is known */
+/* Drop the instructions from LEN on, and their pairs of that list. */
+static void a64_cut_code(A64 *g, int len) {
+    while (g_a64_frame_head >= len) g_a64_frame_head = (int)g->insn[g_a64_frame_head];
+    g->len = len;
+}
+
 static uint64_t a64_unevaluated_type(A64 *g, int grouped) {
     /* Reuse expression typing. Roll back output and scratch frame slots. */
     int len = g->len, slen = g->slen, nsfix = g->nsfix, nfixups = g->nfixups;
@@ -3499,7 +3507,7 @@ static uint64_t a64_unevaluated_type(A64 *g, int grouped) {
     else a64_assignment(g);
     uint64_t type = g->value;
     g->unevaluated--;
-    g->len = len;
+    a64_cut_code(g, len);
     g->slen = slen;
     g->nsfix = nsfix;
     g->nfixups = nfixups;
@@ -3910,10 +3918,98 @@ static void a64_win_heap_result(A64 *g, int refused) {
     a64_patch_short(g, made, 19);
 }
 
+static int g_a64_stmt_code; /* where the code of the last statement starts */
+static const char *g_a64_body; /* the { of the function */
+
+/* At least as many words as the statement has on the stack, an even number; 0: nothing waits. It adds up every
+ * instruction since the start of the statement that lowers sp: a store or a pair with sp before the index, and sub
+ * sp, sp, #imm. The code of an expression has no others, all have their final numbers when they are emitted, and what
+ * a loop pushes it takes back. The one sub of a register is of a variable array, which is below the locals. */
+static int a64_waiting_words(A64 *g) {
+    int64_t n = 0;
+    for (int i = g_a64_stmt_code; i < g->len; i++) {
+        uint32_t w = g->insn[i];
+        if ((w & 0x3b200fe0u) == 0x38000fe0u) { if (w >> 20 & 1) n += (512 - (w >> 12 & 511) + 7) / 8; } /* str reg, [sp, #-n]! */
+        else if ((w & 0x3fc003e0u) == 0x298003e0u) n += 128;                       /* stp, 1024 bytes at most */
+        else if ((w & 0xff8003ffu) == 0xd10003ffu)                               /* sub sp, sp, #imm */
+            n += (int64_t)(w >> 10 & 4095) << (w >> 22 & 1 ? 9 : 0) >> (w >> 22 & 1 ? 0 : 3);
+    }
+    n = (n + 1) & ~1;
+    if (n > 131070) {
+        fprintf(stderr, "cx: CXM-setjmp-operands the statement can have more than 1 MiB on the stack\n");
+        g->err = 1;
+        return 2;
+    }
+    return (int)n;
+}
+
+/* The operands that wait on the stack while setjmp is called: the code between setjmp and a longjmp uses that memory
+ * again. They go to the WORDS words at frame slot OFF, or come back (x0 is kept). */
+static void a64_setjmp_operands(A64 *g, int off, int words, int restore) {
+    if (restore) ei(g, 0xaa0003efu);                     /* mov x15, x0 */
+    if (g->vlas.live) {
+        a64_load_fp(g, g->vlas.nodes[g->vlas.live - 1].sp);
+        ei(g, 0xaa0003ebu);                              /* mov x11, x0 */
+    } else {
+        int head = g->len;
+        ei(g, (uint32_t)g_a64_frame_head);               /* movz, movk x11, #frame */
+        ei(g, 0);
+        ei(g, 0xcb0b03abu);                              /* sub x11, x29, x11 */
+        g_a64_frame_head = head;
+    }
+    a64_lea_fp(g, off);
+    ei(g, 0xaa0003eau);                                  /* mov x10, x0 */
+    ei(g, 0x910003e9u);                                  /* mov x9, sp */
+    ei(g, 0xd280000cu | (uint32_t)(words / 2) << 5);     /* mov x12, #words / 2 */
+    ei(g, 0xeb0b013fu);                                  /* next: cmp x9, x11 */
+    ei(g, 0x540000a2u);                                  /* b.hs done */
+    ei(g, restore ? 0xa8c1394du : 0xa8c1392du);           /* ldp x13, x14, [x10 or x9], #16 */
+    ei(g, restore ? 0xa881392du : 0xa881394du);           /* stp x13, x14, [x9 or x10], #16 */
+    ei(g, 0xf100058cu);                                  /* subs x12, x12, #1 */
+    ei(g, 0x54ffff61u);                                  /* b.ne next; done: */
+    if (restore) ei(g, 0xaa0f03e0u);                     /* mov x0, x15 */
+    else {
+        ei(g, 0xeb0b013fu);                              /* cmp x9, x11 */
+        ei(g, 0x54000042u);                              /* b.hs +8 */
+        ei(g, 0xd4200020u);                              /* brk #1: some are left */
+    }
+}
+
+/* The primary expression is a call of the function of <setjmp.h>: no object, constant or type of the program hides the
+ * name, and a function that the program defines has another name here. */
+static int a64_calls_setjmp(A64 *g) {
+    int64_t value;
+    return (*g->p == 's' || *g->p == '(') && !g->unevaluated && cx_fe_calls_setjmp(g->p) &&
+           a64_find_loc_idx(g, "setjmp") < 0 && a64_find_glob(g, "setjmp") < 0 && !a64_find_enum(g, "setjmp", &value) &&
+           a64_find_tdef(g, "setjmp") < 0;
+}
+
 static void a64_primary(A64 *g) {
+    static int kept; /* the operands of this call are kept */
     a64_skip(g);
     const char *begin = g->p;
     a64_root(g, 0, -1);
+    int words = 0;
+    if (!kept && a64_calls_setjmp(g)) {
+        const char *refusal = fe_setjmp_refusal(g_a64_body, g->p);
+        if (refusal) {
+            fprintf(stderr, "cx: CXM-setjmp-store %s\n", refusal);
+            g->err = 1;
+            return;
+        }
+        words = a64_waiting_words(g);
+    }
+    kept = 0;
+    if (g->err) return;
+    if (words) {
+        int off = a64_add_loc_type(g, "", a64_array_wrap(g, 8, words));
+        if (g->err) return;
+        a64_setjmp_operands(g, off, words, 0);
+        kept = 1;
+        a64_primary(g);
+        a64_setjmp_operands(g, off, words, 1);
+        return;
+    }
     if (a64_eat_kw(g, "__builtin_offsetof")) {
         int64_t offset;
         if (!a64_offsetof(g, &offset)) return;
@@ -6014,7 +6110,7 @@ static int a64_rotate(A64 *g, const char *p, int begin) {
             dir = dir == '<' ? '>' : '<';
         }
     }
-    g->len = begin;
+    a64_cut_code(g, begin);
     g->last_push_x0_end = 0;
     int variable = count < 0 || count > 32;
     if (variable) {
@@ -6693,7 +6789,7 @@ static void a64_vla_checkpoint(A64 *g) {
     a64_store_fp(g, off);
     int node = g->vlas.count++;
     g->vlas.nodes[node].parent = g->vlas.live;
-    g->vlas.nodes[node].checkpoint = off;
+    g->vlas.nodes[node].checkpoint = g->vlas.nodes[node].sp = off;
     g->vlas.live = node + 1;
 }
 
@@ -6772,6 +6868,7 @@ static void a64_vla_decl(A64 *g, uint64_t t, const char *name, int storage_stati
     a64_vla_alloc(g);
     ei(g, 0x910003e0u); /* mov x0, sp */
     a64_store_fp(g, off);
+    g->vlas.nodes[g->vlas.live - 1].sp = off;
 }
 
 /* Zero means no adjustment; one means an edge entering a VLA lifetime. */
@@ -7354,6 +7451,7 @@ static void a64_apply_inits(A64 *g, int begin) {
 }
 
 static void a64_stmt(A64 *g) {
+    g_a64_stmt_code = g->len;
     g->scope_floor.stops = 0;
     a64_skip(g);
     if (a64_eat_kw(g, "__asm__") || a64_eat_kw(g, "__asm") || a64_eat_kw(g, "asm")) {
@@ -8191,6 +8289,7 @@ static void a64_func(A64 *g) {
     }
     ei(g, 0xa9bf7bfdu); /* stp x29, x30, [sp, #-16]! */
     ei(g, 0x910003fdu); /* mov x29, sp */
+    g_a64_frame_head = -1;
     int sub_idx = g->len;
     ei(g, 0xd14003ffu); /* sub sp, sp, #hi12, lsl #12 (patched) */
     ei(g, 0xd10003ffu); /* sub sp, sp, #lo12 (patched) */
@@ -8319,6 +8418,7 @@ static void a64_func(A64 *g) {
         }
     }
 
+    g_a64_body = g->p;
     a64_stmt(g);
     g_a64_fn_enums_p1 = 0;
 
@@ -8348,6 +8448,12 @@ static void a64_func(A64 *g) {
 
     int max_bytes = -g->frame_low;
     int frame = ((max_bytes + 15) / 16) * 16;
+    while (g_a64_frame_head >= 0 && !g->err) {
+        int at = g_a64_frame_head;
+        g_a64_frame_head = (int)g->insn[at];
+        g->insn[at] = 0xd280000bu | ((uint32_t)frame & 0xffffu) << 5;
+        g->insn[at + 1] = 0xf2a0000bu | ((uint32_t)frame >> 16) << 5;
+    }
     if (g->os_kind == 2 && frame >= 4096) {
         /* Keep the small-frame prologue unchanged. This out-of-line probe
            preserves x0-x8, x29 and x30 and touches each new stack page. */
@@ -9613,6 +9719,11 @@ static int a64_compile(const char *src, unsigned char *out_code, size_t cap,
         }
         int sj_fi = a64_find_func(g, "setjmp"), lj_fi = a64_find_func(g, "longjmp");
         if (want_sj && (sj_fi < 0 || g->funcs[sj_fi].insn_idx < 0)) {
+            for (i = 0; i < g->nfixups; i++) { /* a call through a pointer keeps no operands */
+                if (!g->fixups[i].is_adr || !a64_eq(g->fixups[i].target, "setjmp")) continue;
+                fprintf(stderr, "cx: CXM-setjmp-value the address of setjmp is not supported; call it by its name\n");
+                return -1;
+            }
             static const uint32_t sj_a64[] = {
                 0xa9005013u, 0xa9015815u, 0xa9026017u, 0xa9036819u,
                 0xa904701bu, 0xa905781du, 0x910003e1u, 0xf9003001u,
