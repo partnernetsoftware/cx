@@ -217,9 +217,11 @@ const char *builtin_abi_scanf_src(void);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_abi_return)
-/* CXIF v0 module cx_abi_return src-sha256 25e610b3036c3161 -- generated, do not edit */
-#ifndef CXIF_cx_abi_return_25e610b3036c3161
-#define CXIF_cx_abi_return_25e610b3036c3161
+/* CXIF v0 module cx_abi_return src-sha256 1e33377e63126b18 -- generated, do not edit */
+#ifndef CXIF_cx_abi_return_1e33377e63126b18
+#define CXIF_cx_abi_return_1e33377e63126b18
+typedef struct { char close; char head; char list; char outer; char store; char tokens; char decl; char label; char equals; char address; } FeStoreLevel;
+enum { FE_STORE_DEPTH = 255 };
 const char *fe_atexit_source(void);
 int fe_abi_return_extend(int width, int is_unsigned);
 int fe_abi_return_kind(int width, int is_unsigned, int is_fp, int is_aggregate);
@@ -238,6 +240,7 @@ int fe_atomic_order_index(int op);
 int fe_atomic_check(int op, int width, int argc, int order, int failure);
 const char *fe_grouped_call(const char *p, char *name, int cap);
 int fe_bounds_limit(int alen, int addr_of, const char *after_rbracket);
+const char *fe_setjmp_refusal(const char *body, const char *call);
 #endif
 #endif
 
@@ -354,9 +357,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 8741a88346880326 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_8741a88346880326
-#define CXIF_cx_tape_front_8741a88346880326
+/* CXIF v0 module cx_tape_front src-sha256 ac073fae35998188 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_ac073fae35998188
+#define CXIF_cx_tape_front_ac073fae35998188
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi, weak; int realigned; int text; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
@@ -371,7 +374,7 @@ typedef struct { int align; int *arrays; int narrays, array_cap; int param_word;
 enum { FE_NUM_ZERO, FE_NUM_FINITE, FE_NUM_INF, FE_NUM_NAN };
 struct FeNum { int cls, neg, exp; uint64_t hi, lo; };
 struct FeConst { struct FeNum num; const char *note; };
-typedef struct { int va_first; int main_seen; int has_exit; int vformat; int stdio_scan, stdio_perror; int fprintf_addr; int environ_used; FeTypes types; struct FeConst constant; } FeCall;
+typedef struct { int va_first; int main_seen; int has_exit; int vformat; int stdio_scan, stdio_perror; int fprintf_addr; int environ_used; int expr_off, expr_hold; FeTypes types; struct FeConst constant; } FeCall;
 typedef struct { char name[FE_NAME_CAP]; int off, fp, type, align, sid, ptr, cb, width, uns, bits, shift; } FeField;
 typedef struct { char name[FE_NAME_CAP]; FeField *fields; int field_cap; int align, atomic_align, is_union; int nfields; int size; int incomplete; } FeStruct;
 enum { FE_F64 = 1, FE_F32 = 2, FE_FWIDE = 3 };
