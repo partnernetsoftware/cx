@@ -1,5 +1,7 @@
 # cx 0.5.100 Release Notes
 
+**Known issue: a callback may delete or modify your files.** The default Linux ARM64 backend can call a system or library function instead of a local function pointer or callback parameter with the same name and argument count. For example, `unlink(path)` can remove the file instead of calling your callback. Rename the pointer and its uses to a project-specific name and rebuild before running. Renaming `isdigit` to `my_callback` restored the expected result (42 instead of 0) under QEMU. Structure member calls do not use this dispatch path.
+
 ## Summary
 
 `cx 0.5.100` expands C99/C11 language coverage, cross-target determinism verification, unified LP64 data-model consistency across all 6 targets, and CI release automation on top of `v0.5.99`.

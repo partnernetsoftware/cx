@@ -1,5 +1,13 @@
 # cx v0.5.154 Release Notes
 
+**Known issue: a callback may delete or modify your files.** The default Linux ARM64 backend can call a system or library function instead of a local function pointer or callback parameter with the same name and argument count. For example, `unlink(path)` can remove the file instead of calling your callback. File-scope `static` function pointers are also affected. Rename the pointer and its uses to a project-specific name and rebuild before running. Renaming `isdigit` to `my_callback` restored the expected result (42 instead of 0) under QEMU. Structure member calls do not use this dispatch path.
+
+**Measured scope:** The default Linux ARM64 backend emitted a real system call for `unlink` in local and parameter calls in v0.5.91, v0.5.97–v0.5.116 and v0.5.118–v0.5.154 (58/58). File-scope `static` pointers also failed from v0.5.102 in this set (52/52); earlier compilers rejected the renamed static control. v0.5.92–v0.5.96 and v0.5.117 were not tested: the cached v0.5.96 compiler identified itself as v0.5.91. Earlier releases were not tested. On v0.5.154, macOS and Windows ARM64 output also lost indirect calls, including `strcmp`. These checks inspected generated code without running file operations or other dangerous probes.
+
+**Unaffected in the checks performed:** The tested Linux x86_64 default-backend names showed no such misdispatch. Six library names with different machine code passed all 36 runtime checks. In a separate Linux development-build comparison, `--via-tape` on x86_64 and ARM64 matched the renamed control for all 203 accepted signatures in all three forms on each target; four reserved `__cx_` names were refused. Compiler-only operators are not ordinary library calls. These comparisons do not establish coverage for other versions or targets.
+
+On v0.5.154, `(*access)(path, mode)`, `(access)(path, mode)` and `ops.access(path, mode)` also reached the supplied callback in a harmless Linux ARM64 QEMU check.
+
 - **Version**: `v0.5.154`
 - **Pinned `cx-pkgs` commit**: `c39daf6b8ff7298e0282e5e1d79303b39115146d`
 - Release tag: `v0.5.154` -> `5d08b314d32f44e5bb0904904ddfc63907cd6695`
