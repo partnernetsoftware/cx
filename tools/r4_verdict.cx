@@ -1,0 +1,190 @@
+#pragma cx use workflow_job
+/* The verdict of the paired build comparison on native Linux ARM64 (TAPE_BUILD_RELATIVE), kept until the end
+ * of the job.  A slower ratio says nothing about the native checks after it, so the self-host step records
+ * the verdict in the file R4_VERDICT names and goes on; the last step of the job reads it and fails.  Every
+ * other failure of the self-host step still ends it at once.  Without R4_VERDICT a slower ratio does too. */
+
+enum { R4_WORKFLOW_CAP = 1 << 18 };
+
+/* 1 when the caller must fail now */
+int r4_verdict_record(int ok) {
+    const char *path = getenv("R4_VERDICT");
+    if (!path || !*path) return !ok;
+    FILE *f = fopen(path, "wb");
+    if (!f) return 1;
+    int bad = fputs(ok ? "PASS\n" : "FAIL\n", f) < 0;
+    return fclose(f) || bad;
+}
+
+enum { R4_ABSENT, R4_PASS, R4_FAIL, R4_BAD };
+
+/* The whole file is one of the two records; anything more, less or unreadable is R4_BAD. */
+static int r4_verdict_read(const char *path) {
+    char text[8];
+    FILE *f = fopen(path, "rb");
+    if (!f) return errno == ENOENT ? R4_ABSENT : R4_BAD;
+    size_t n = fread(text, 1, sizeof text, f);
+    int bad = ferror(f);
+    if (fclose(f) || bad || n != 5) return R4_BAD;
+    return !memcmp(text, "PASS\n", 5) ? R4_PASS : !memcmp(text, "FAIL\n", 5) ? R4_FAIL : R4_BAD;
+}
+
+/* The pushes whose build is compared with a parent; the step r4_base has the same condition. */
+static int r4_compared(const char *event, const char *ref) {
+    if (!event || !ref) return 1;
+    return !strcmp(event, "push") &&
+           (!strncmp(ref, "refs/heads/v", 12) ||
+            (!strncmp(ref, "refs/heads/lane/", 16) && strncmp(ref, "refs/heads/lane/freeze-", 23)));
+}
+
+/* SKIP when r4-parent can have written it for a push to REF: a version branch without a commit before the push,
+ * or a lane whose head is already on its version branch. */
+static const char *r4_skip(const char *ref, const char *skip) {
+    if (ref && skip && ((!strcmp(skip, "version-branch-created") && !strncmp(ref, "refs/heads/v", 12)) ||
+                        (!strcmp(skip, "identical-head") && !strncmp(ref, "refs/heads/lane/", 16)))) return skip;
+    return 0; /* no reason of r4-parent */
+}
+
+/* The end of the job.  A recorded FAIL always fails.  A build that is compared passes on a recorded PASS, or
+ * without a record when r4-parent said why there is no parent (SKIP); an empty PARENT alone says nothing. */
+int r4_verdict_judge(const char *event, const char *ref, const char *parent, const char *skip, const char *path) {
+    int got = r4_verdict_read(path), known = parent && *parent;
+    const char *why = !r4_compared(event, ref) ? "not-compared" : r4_skip(ref, skip);
+    if (got == R4_PASS && known) {
+        printf("TAPE_BUILD_RELATIVE_VERDICT PASS\n");
+        return 0;
+    }
+    if (got == R4_ABSENT && !known && why) {
+        printf("TAPE_BUILD_RELATIVE_VERDICT SKIP reason=%s\n", why);
+        return 0;
+    }
+    if (got != R4_FAIL) {
+        printf("TAPE_BUILD_RELATIVE_VERDICT FAIL reason=%s\n",
+               got == R4_BAD ? "bad-record" : got == R4_PASS ? "record-without-parent" :
+               known ? "not-measured" : "parent-unknown");
+        return 1;
+    }
+    printf("TAPE_BUILD_RELATIVE_VERDICT FAIL reason=slower-than-parent\n"
+           "TAPE_BUILD_RELATIVE_HINT for the absolute change of each back end see the rows target=lnx/arm64 of "
+           "COMPILE_IR_ABS_ROW in the compile-ir run of this commit; they count instructions of the compiler on "
+           "x86_64, not its time on arm64, and do not excuse this verdict\n");
+    return 1;
+}
+
+/* WORKFLOW runs the self-host step, then other native steps, then the verdict as the last step of the cell
+ * linux-arm64, whatever failed before it and without a way for it to be ignored. */
+static int r4_verdict_wired(const char *workflow) {
+    static char job[R4_WORKFLOW_CAP];
+    static const char *const run = "\n        run: sh \"$RUNNER_TEMP/cx-boot.com\" -run tools/ci-behav-gate.cx -- r4-selfhost\n";
+    static const char *const last =
+        "\n      - name: Judge the recorded Linux ARM64 build comparison (linux-arm64)\n"
+        "        if: ${{ !cancelled() && matrix.name == 'linux-arm64' }}\n"
+        "        shell: bash\n"
+        "        env:\n"
+        "          R4_PARENT: ${{ steps.r4_base.outputs.parent }}\n"
+        "          R4_SKIP: ${{ steps.r4_base.outputs.skip }}\n"
+        "        run: sh \"$RUNNER_TEMP/cx-boot.com\" -run tools/ci-behav-gate.cx -- r4-verdict\n";
+    if (!workflow_job(workflow, "behav-gate", job, sizeof job)) return 0;
+    if (strstr(job, "\n    if:") || strstr(job, "\n    continue-on-error:")) return 0;
+    const char *selfhost = strstr(job, run), *judge = selfhost ? strstr(selfhost, last) : 0;
+    const char *step = selfhost ? strstr(selfhost + strlen(run), "matrix.name == 'linux-arm64'") : 0;
+    if (!judge || !step || step > judge) return 0;
+    /* past empty lines, the next line starts another step or the job ends: no more keys of this one */
+    const char *next = judge + strlen(last);
+    while (next[strspn(next, " ")] == '\n') next += strspn(next, " ") + 1;
+    if (*next && strncmp(next, "      - ", 8)) return 0;
+    return !strstr(next, "linux-arm64");
+}
+
+int r4_verdict_selftest(const char *workflow, const char *scratch) {
+    static const char v[] = "refs/heads/v0.5.156", lane[] = "refs/heads/lane/a", freeze[] = "refs/heads/lane/freeze-a";
+    static const struct {
+        int record;
+        const char *text;
+        size_t len;
+        const char *event, *ref, *parent, *skip;
+        int end;
+    } cases[] = {
+        {1, 0, 0, "push", v, "p", "", 0},              /* faster or equal */
+        {0, 0, 0, "push", v, "p", "", 1},              /* slower: that step goes on, the job is red */
+        {-1, 0, 0, "push", v, "p", "", 1},             /* never measured */
+        {-1, "PASS", 4, "push", v, "p", "", 1},        /* a cut record */
+        {-1, "PASS\nFAIL\n", 10, "push", v, "p", "", 1},
+        {-1, "PASS\n\0x", 7, "push", v, "p", "", 1},   /* bytes after the record */
+        {-1, "PASS\n\0", 6, "push", v, "p", "", 1},
+        {-1, "", 0, "push", v, "p", "", 1},
+        {-1, 0, 0, "push", v, "", "version-branch-created", 0},
+        {-1, 0, 0, "push", lane, "", "identical-head", 0},
+        {-1, 0, 0, "push", v, "", "", 1},              /* no parent, and nobody said why */
+        {-1, 0, 0, "push", lane, 0, 0, 1},
+        {-1, 0, 0, "push", v, "", "garbage", 1},
+        {-1, 0, 0, "push", v, "", "version-branch-created ", 1},
+        {-1, 0, 0, "push", lane, "", "version-branch-created", 1},
+        {-1, 0, 0, "push", v, "", "identical-head", 1},
+        {-1, 0, 0, "push", freeze, "", "", 0},
+        {-1, 0, 0, "workflow_dispatch", v, "", "", 0},
+        {-1, 0, 0, 0, 0, "", "", 1},
+        {0, 0, 0, "push", v, "", "version-branch-created", 1}, /* a recorded FAIL is never skipped */
+        {0, 0, 0, "workflow_dispatch", v, "", "", 1},
+        {1, 0, 0, "push", v, "", "", 1}};
+    char path[600];
+    int n = 0;
+    if (cx_path_join(path, sizeof path, scratch, "r4-verdict")) return 1;
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++, n++) {
+        unlink(path);
+        if (cases[i].text) {
+            FILE *f = fopen(path, "wb");
+            if (!f || fwrite(cases[i].text, 1, cases[i].len, f) != cases[i].len || fclose(f)) return 1;
+        }
+        int now = 0;
+        if (cases[i].record >= 0) {
+            if (setenv("R4_VERDICT", path, 1)) return 1;
+            now = r4_verdict_record(cases[i].record);
+        }
+        if (now || r4_verdict_judge(cases[i].event, cases[i].ref, cases[i].parent, cases[i].skip, path) != cases[i].end) {
+            fprintf(stderr, "R4_VERDICT_SELFTEST FAIL case %d\n", (int)i);
+            return 1;
+        }
+    }
+    unlink(path);
+    /* no file to record in, or none asked for: a slower ratio fails at once */
+    int lost = setenv("R4_VERDICT", scratch, 1) || r4_verdict_record(0) != 1 || r4_verdict_record(1) != 1;
+    if (unsetenv("R4_VERDICT") || lost || r4_verdict_record(0) != 1 || r4_verdict_record(1) != 0) {
+        fprintf(stderr, "R4_VERDICT_SELFTEST FAIL no record\n");
+        return 1;
+    }
+    n += 2;
+    static char text[R4_WORKFLOW_CAP], edited[R4_WORKFLOW_CAP + 256];
+    FILE *f = fopen(workflow, "rb");
+    size_t len = f ? fread(text, 1, sizeof text, f) : 0;
+    if (f) fclose(f);
+    if (!len || len == sizeof text) return 1;
+    text[len] = 0;
+    if (!r4_verdict_wired(text)) {
+        fprintf(stderr, "R4_VERDICT_SELFTEST FAIL %s does not end the cell linux-arm64 with the recorded verdict\n",
+                workflow);
+        return 1;
+    }
+    static const struct { const char *from, *to; } edits[] = {
+        {"-- r4-verdict\n", "-- r4-verdict || true\n"},
+        {"-- r4-verdict\n", "-- r4-verdict\n        continue-on-error: true\n"},
+        {"-- r4-verdict\n", "-- r4-verdict\n\n        continue-on-error: true\n"},
+        {"-- r4-verdict\n", "-- r4-verdict\n  \n\n        # note\n        continue-on-error: true\n"},
+        {"-- r4-verdict\n", "-- r4-verdict\n  \n# note\n\n    continue-on-error: true\n"},
+        {"\n  behav-gate:\n", "\n  behav-gate:\n    continue-on-error: true\n"},
+        {"      - name: Judge the recorded Linux ARM64", "      - name: Judge no Linux ARM64"},
+        {"-- r4-verdict\n", "-- r4-verdict\n\n      - name: More\n        if: matrix.name == 'linux-arm64'\n        run: true\n"},
+        {"!cancelled() && matrix.name == 'linux-arm64' }}\n        shell: bash\n        env:\n          R4_PARENT:",
+         "success() && matrix.name == 'linux-arm64' }}\n        shell: bash\n        env:\n          R4_PARENT:"}};
+    for (size_t i = 0; i < sizeof edits / sizeof edits[0]; i++, n++) {
+        const char *at = strstr(text, edits[i].from);
+        if (!at) return 1;
+        snprintf(edited, sizeof edited, "%.*s%s%s", (int)(at - text), text, edits[i].to, at + strlen(edits[i].from));
+        if (r4_verdict_wired(edited)) {
+            fprintf(stderr, "R4_VERDICT_SELFTEST FAIL workflow edit %d was accepted\n", (int)i);
+            return 1;
+        }
+    }
+    printf("R4_VERDICT_SELFTEST PASS cases=%d\n", n);
+    return 0;
+}
