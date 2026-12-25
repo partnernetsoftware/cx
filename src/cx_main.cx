@@ -1871,52 +1871,189 @@ static const char *pp_skip_space(const char *p) {
 
 static int pp_is_quote(char c);
 
-/* The preprocessed token stream is shared by the compiler backends. */
-static int pp_refuse_language_tls(const char *p) {
-    while (*(p = pp_skip_space(p))) {
-        if (*p == '#') {
-            while (*p && *p != '\n') p++;
-        } else if (pp_is_quote(*p)) {
-            p = pp_quote_end(p);
-        } else {
-            if (*p == '_' && (pp_kw(p, "_Thread_local") || pp_kw(p, "__thread"))) {
-                fputs("cx: CXM-thread-local-unsupported: thread-local storage is not supported\n", stderr);
-                return 1;
-            }
-            const char *end = pp_number_end(p);
-            while (pp_idch(*end)) end++;
-            p = end + (end == p);
-        }
-    }
-    return 0;
-}
+/* Names that the driver looks for in the program. The mark in front keeps them from being whole strings here. */
+static const char *const pp_watched[] = {
+    "=_Thread_local", "=__thread", "=__builtin_cx_thread_start", "=dlopen", "=dlsym",
+    /* sys.foreignrun has this name as a string, so that the import is enough; sys.foreign imports it */
+    "=sy_foreign_enter",
+    /* functions of a host library that run a callback of the program on a thread it did not start */
+    "=pthread_create", "=thrd_create",
+    /* these take SIGEV_THREAD or a callback of their own */
+    "=timer_create", "=mq_notify", "=aio_read", "=aio_write", "=aio_fsync", "=lio_listio", "=getaddrinfo_a",
+    "=CreateThread", "=_beginthread", "=_beginthreadex", "=CreateThreadpoolWork",
+    "=QueueUserWorkItem", "=RegisterWaitForSingleObject", "=SetConsoleCtrlHandler", "=dispatch_async_f"
+};
+enum { PP_WATCHED = sizeof pp_watched / sizeof pp_watched[0], PP_W_TLS = 3, PP_W_START = 4, PP_W_DLOPEN = 8, PP_W_DLSYM = 16,
+       PP_W_CONTEXTS = 32, PP_W_THREADS = (1 << PP_WATCHED) - PP_W_CONTEXTS };
 
-/* NAME in a function body or an initializer; a file-scope prototype alone is no use of it. */
-static int pp_body_uses(const char *p, const char *name) {
+/* A bit for each name of pp_watched. SEEN: it is a word of the program. USED: so in a function body or an initializer,
+ * because a file-scope prototype alone is no use of it. STRING: it is a whole string, and may be looked up. */
+typedef struct { unsigned seen, used, string; } PpWatch;
+
+/* The one pass over the preprocessed tokens for all of them. It is on the way of every compile, so a token costs two
+ * table reads, and only one with the first two characters of a name is compared. */
+static PpWatch pp_watch(const char *p) {
+    PpWatch w = {0, 0, 0};
+    unsigned first[256], second[256];
     int depth = 0, initializer = 0;
-    if (!strstr(p, name)) return 0;
+    memset(first, 0, sizeof first);
+    memset(second, 0, sizeof second);
+    for (int i = 0; i < PP_WATCHED; i++) {
+        first[(unsigned char)pp_watched[i][1]] |= 1u << i;
+        second[(unsigned char)pp_watched[i][2]] |= 1u << i;
+    }
     while (*(p = pp_skip_space(p))) {
         if (*p == '#') {
             while (*p && *p != '\n') p++;
-        } else if (pp_is_quote(*p)) {
-            p = pp_quote_end(p);
-        } else {
-            if (*p == '{') depth++;
-            else if (*p == '}') depth--;
-            else if (!depth && *p == '=') initializer = 1;
-            else if (!depth && *p == ';') initializer = 0;
-            if ((depth || initializer) && *p == *name && pp_kw(p, name)) return 1;
-            const char *end = pp_number_end(p);
-            while (pp_idch(*end)) end++;
-            p = end + (end == p);
+            continue;
         }
+        int quote = pp_is_quote(*p);
+        const char *word = p + quote;
+        unsigned m = first[(unsigned char)*word];
+        if (m && (m &= second[(unsigned char)word[1]]) != 0)
+            for (int i = 0; m >> i; i++) {
+                if (!(m >> i & 1) || !pp_kw(word, pp_watched[i] + 1)) continue;
+                if (!quote) {
+                    w.seen |= 1u << i;
+                    if (depth || initializer) w.used |= 1u << i;
+                } else if (*p == '"' && word[strlen(pp_watched[i] + 1)] == '"') w.string |= 1u << i;
+            }
+        if (quote) { p = pp_quote_end(p); continue; }
+        if (*p == '{') depth++;
+        else if (*p == '}') depth--;
+        else if (!depth && *p == '=') initializer = 1;
+        else if (!depth && *p == ';') initializer = 0;
+        const char *end = pp_number_end(p);
+        while (pp_idch(*end)) end++;
+        p = end + (end == p);
     }
-    return 0;
+    return w;
 }
 
-/* Prefer the loader over symbol lookup. */
-static int pp_refuse_dynamic_elf(const char *p, const char *target) {
-    const char *symbol = pp_body_uses(p, "dlopen") ? "dlopen" : pp_body_uses(p, "dlsym") ? "dlsym" : 0;
+/* The end of the bracket that opens at P. */
+static const char *pp_group_end(const char *p) {
+    int n = 0;
+    while (*(p = pp_skip_space(p))) {
+        if (pp_is_quote(*p)) { p = pp_quote_end(p); continue; }
+        n += (*p == '(' || *p == '{' || *p == '[') - (*p == ')' || *p == '}' || *p == ']');
+        p++;
+        if (!n) break;
+    }
+    return p;
+}
+
+/* The end of the statement at P, which may have labels. */
+static const char *pp_statement_end(const char *p) {
+    for (;;) {
+        p = pp_skip_space(p);
+        if (!*p || *p == '{') return pp_group_end(p);
+        int branch = pp_kw(p, "if");
+        if (branch || pp_kw(p, "for") || pp_kw(p, "while") || pp_kw(p, "switch")) {
+            while (*p && *p != '(') p++;
+            p = pp_group_end(p);
+            if (!branch) continue;
+            p = pp_statement_end(p);
+            const char *other = pp_skip_space(p);
+            if (!pp_kw(other, "else")) return p;
+            p = other + 4;
+        } else if (pp_kw(p, "do")) p = pp_statement_end(p + 2); /* and its while (...) ; */
+        else {
+            int question = 0;
+            while (*p && *p != ';' && (*p != ':' || question)) {
+                question += (*p == '?') - (*p == ':');
+                if (pp_is_quote(*p)) p = pp_quote_end(p);
+                else p = *p == '(' || *p == '{' || *p == '[' ? pp_group_end(p) : pp_skip_space(p + 1);
+            }
+            if (*p != ':') return p + (*p == ';');
+            p++;
+        }
+    }
+}
+
+/* The program uses NAME, a function of the C library: not a member, tag or label, and no function, object or
+ * enumeration constant of its own has the name. A parameter, an object or a constant of a block has it up to the end
+ * of its block, and one from the head of a for up to the end of that statement. */
+static int pp_uses_library(const char *p, const char *name) {
+    /* PREV: the character before the word. WORD: the token before is a name or stars after one. OPEN: so was the last "(",
+     * as in the declaration `int (*dlsym)(...)`, not in the call `(*dlsym)(...)`. TAG: the token before is struct, union
+     * or goto (2) or enum (1), or it was the tag of an enum (4), or it is for (8). CONSTANTS: the depth inside the braces of an enum. START: nothing but
+     * names and stars since the statement began. LIST: the depth and parentheses of a declaration, whose commas come
+     * before more names. HEAD: the same of the head of a for, which ends at LOOP; the name is of the outermost
+     * such statement up to UNTIL. */
+    int depth = 0, parens = 0, hidden = 0, initializer = 0, used = 0, prev = 0, open = 0, word = 0;
+    int tag = 0, constants = 0, start = 1, list = -1, question = 0, head = -1;
+    const char *loop = p, *until = p;
+    while (*(p = pp_skip_space(p))) {
+        if (*p == '#') { while (*p && *p != '\n') p++; continue; }
+        if (pp_is_quote(*p)) { p = pp_quote_end(p); prev = '"'; start = word = tag = 0; continue; }
+        int here = depth * 256 + parens;
+        if (pp_idch(*p)) {
+            const char *after = p;
+            while (pp_idch(*after)) after++;
+            after = pp_skip_space(after);
+            if (start && (word || (prev == '}' && (*after == ',' || *after == '=' || *after == '[')))) list = here;
+        }
+        if (!(tag & 3) && *p == *name && pp_kw(p, name)) {
+            const char *q = p;
+            while (pp_idch(*q)) q++;
+            q = pp_skip_space(q);
+            if (constants && depth == constants && (prev == '{' || prev == ',')) {
+                if (depth == 1) return 0;
+                if (!hidden) hidden = depth - 1;
+            }
+            int label = *q == ':' && !question && !pp_idch(prev);
+            int pointer = *q == ')' && prev == '*' && open;
+            if (pointer) q = pp_skip_space(q + 1);
+            int call = *q == '(';
+            if (call)
+                for (int n = 0; *q; ) {
+                    if (pp_is_quote(*q)) { q = pp_quote_end(q); continue; }
+                    n += (*q == '(') - (*q == ')');
+                    q++;
+                    if (!n) break;
+                }
+            q = pp_skip_space(q);
+            if (pointer ? !depth || *q == '=' : !depth && !initializer && *q == '{') return 0;
+            /* `int dlsym = 1;`, `void *dlsym[2];`, `(void *dlsym)`, `int a, dlsym;`: a type before it and no call after it */
+            int more = prev == ',' && list == here;
+            int object = !pointer && !call && (more || (!initializer && (word ? pp_idch(prev) || prev == '*' : prev == '}'))) &&
+                         (*q == ';' || *q == ',' || *q == '=' || *q == '[' || *q == ')');
+            if (object && !depth && !parens) return 0;
+            int counter = object && head == here && p < loop;
+            int parameter = object && depth && parens && !counter; /* of a prototype in a block */
+            if (counter && p >= until) until = pp_statement_end(loop);
+            if (object && !hidden && !counter && !parameter) hidden = depth ? depth : 1;
+            if (!pointer && !hidden && !label && !parameter && p >= until && prev != '.' && prev != '>' && (depth || initializer)) used = 1;
+        }
+        parens += (*p == '(') - (*p == ')');
+        if (*p == '{') { depth++; if (tag & 5) constants = depth; }
+        else if (*p == '}') { if (depth == constants) constants = 0; if (--depth < hidden) hidden = 0; }
+        else if (!depth && *p == ';') initializer = hidden = 0;
+        else if (!depth && *p == '=') initializer = 1;
+        if (*p == '(') open = word;
+        if (*p == '(' && tag == 8) loop = pp_group_end(p), head = here + 1;
+        if (*p == ';' || *p == '{' || *p == '}') start = 1, question = 0;
+        else if (*p != '*' && !pp_idch(*p)) start = tag == 8 && *p == '(';
+        if (*p == ';' && list == here) list = -1;
+        if (*p == '?') question++;
+        else if (*p == ':' && question) question--;
+        tag = pp_kw(p, "enum") ? 1 : pp_kw(p, "struct") || pp_kw(p, "union") || pp_kw(p, "goto") ? 2 : pp_kw(p, "for") ? 8 : pp_idch(*p) && tag == 1 ? 4 : 0;
+        const char *end = pp_number_end(p);
+        while (pp_idch(*end)) end++;
+        word = *p == '*' ? word : pp_idch(*p) && !pp_kw(p, "return") && !pp_kw(p, "sizeof");
+        prev = *p;
+        p = end + (end == p);
+    }
+    return used;
+}
+
+/* dlopen or dlsym of the C library if the program uses it, so that its image is dynamic; the loader is preferred. */
+static const char *pp_loader_name(const char *p, const PpWatch *w) {
+    if (w->used & PP_W_DLOPEN && pp_uses_library(p, "dlopen")) return "dlopen";
+    return w->used & PP_W_DLSYM && pp_uses_library(p, "dlsym") ? "dlsym" : 0;
+}
+
+static int pp_refuse_dynamic_elf(const char *symbol, const char *target) {
     if (!symbol) return 0;
     if (tape_refuse_thread_loader(target, symbol)) return 1;
     fprintf(stderr, "cx: CXM-dynamic-elf-target: target=%s symbol=%s: dynamic loading needs a dynamic ELF, "
@@ -2547,6 +2684,7 @@ static const char *pp_signal_header(int target_os) {
     return body;
 }
 
+#define PP_RAISE_TEXT "static int raise(int __cxrt_sig) { return kill(getpid(), __cxrt_sig); }"
 static char pp_signal_text[8192];
 static const char *pp_signal_runtime(int target_os) {
     static const char linux_calls[] =
@@ -2566,7 +2704,7 @@ static const char *pp_signal_runtime(int target_os) {
         "static int sigismember(const sigset_t *s, int sig) { if (!__cxrt_sigbit(sig)) return -1; return (int)(*s >> (sig - 1) & 1); }\n";
     static const char own_sets[] =
         "static int sigemptyset(sigset_t *s) { *s = 0; return 0; }\n"
-        "static int raise(int sig) { return kill(getpid(), sig); }\n";
+        PP_RAISE_TEXT "\n";
     static const char linux_action[] =
         "#if defined(__x86_64__)\n"
         "void __cxrt_sigreturn(void);\n"
@@ -6851,6 +6989,31 @@ static int cx_guard_output(const char *out, char **srcs, int nsrc) {
     return 1;
 }
 
+/* raise() of <signal.h> sends the signal to the process; in a Linux program with threads it is for the calling thread. */
+static char *pp_thread_raise(char *src, int arm64) {
+    static const char old[] = PP_RAISE_TEXT;
+    if (!strstr(src, old)) return src;
+    char text[200];
+    size_t length = strlen(src);
+    int n = snprintf(text, sizeof text, "static int raise(int __cxrt_sig) { return __cxrt_sigret(__syscall6(%d, getpid(), "
+        "__syscall6(%d, 0, 0, 0, 0, 0, 0), __cxrt_sig, 0, 0, 0)); }", arm64 ? 131 : 234, arm64 ? 178 : 186);
+    size_t grow = (size_t)n - (sizeof old - 1);
+    CxOwnTok t = {src, 0, 0, 0, 1};
+    while (own_next(&t)) { /* by token: a string of the program may hold the same text */
+        size_t at = t.at;
+        if (t.kind != 1 || strncmp(src + at, old, sizeof old - 1)) continue;
+        char *out = (char *)realloc(src, length + grow + 1);
+        if (!out) { fprintf(stderr, "cx: out of memory\n"); pp_error = 1; return src; }
+        t.s = src = out;
+        memmove(src + at + (size_t)n, src + at + sizeof old - 1, length + 1 - at - (sizeof old - 1));
+        memcpy(src + at, text, (size_t)n);
+        length += grow;
+        for (int i = 0; i < cx_unit_count; i++) if (cx_unit_end[i] > at) cx_unit_end[i] += grow;
+        for (int i = 0; i < cx_nsegs; i++) if (cx_segs[i].off > at) cx_segs[i].off += grow;
+    }
+    return src;
+}
+
 static int cx_compile_growable(int is_arm64, const char *merged, int os_kind,
                                unsigned char **out_buf, size_t *out_len, const char *target_label) {
     if (g_via_tape_active) { fprintf(stderr, "cx: FATAL --via-tape entered legacy codegen\n"); exit(134); }
@@ -7684,7 +7847,7 @@ static void run_cache_key(char *path, size_t cap, const char *self, const char *
                      "%s%lld:%lld:%lld:%s:%s:%s:%d:%d:%d:%d:",
                      driver_version, (long long)st.st_ino, (long long)st.st_size,
                      (long long)st.st_mtime, target, engine,
-                     mode_tag, bounds, count, dynamic, tape_threaded());
+                     mode_tag, bounds, count, dynamic, tape_threaded() | tape_heap_shared() << 1);
     if (n < 0 || n + 65 >= (int)sizeof text) return;
     /* Domain-separate inline source from its digest. Avoid a second SHA
      * pass for short units without allocating a source-sized buffer. */
@@ -8913,6 +9076,9 @@ int main(int argc, char **argv) {
     cli_macro("__ATOMIC_RELAXED=0", 0);
     cli_macro("__ATOMIC_CONSUME=1", 0);
     cli_macro("__ATOMIC_ACQUIRE=2", 0);
+    cli_macro("__CX_NO_SPLIT_STACK__=1", 0); /* __attribute__((no_split_stack)) */
+    /* __builtin_cx_contexts takes the table of a program with threads that cx did not start (FE_CTX_TABLE) */
+    if (g_via_tape_active && !pp_target_os && !g_cx_hosted) cli_macro("__CX_CONTEXT_TABLE__=1", 0);
     cli_macro("__ATOMIC_RELEASE=3", 0);
     cli_macro("__ATOMIC_ACQ_REL=4", 0);
     cli_macro("__ATOMIC_SEQ_CST=5", 0);
@@ -8930,15 +9096,39 @@ int main(int argc, char **argv) {
     char *merged = merge_planned_units(g_planbuf, via_tape);
     if (merged && !pp_error && !preproc_mode) merged = own_reserved_functions(merged);
     if (merged && !pp_error && !preproc_mode && pp_long_names) pp_shorten_names(merged);
-    int tls_refused = merged && !pp_error && !preproc_mode && pp_refuse_language_tls(merged);
-    tape_set_threaded(merged && !pp_error && !preproc_mode && pp_body_uses(merged, "__builtin_cx_thread_start"));
+    PpWatch watch = {0, 0, 0};
+    if (merged && !pp_error && !preproc_mode) watch = pp_watch(merged);
+    int tls_refused = (watch.seen & PP_W_TLS) != 0;
+    if (tls_refused) fputs("cx: CXM-thread-local-unsupported: thread-local storage is not supported\n", stderr);
+    tape_set_threaded((watch.used & PP_W_START) != 0);
+    /* 1: threads of cx, or a program that names a function which starts some. 2: a dynamic image, where any library may.
+     * --check has one heap for one thread, which stops when a library brings another one, so there the loader alone changes
+     * nothing. */
+    int shared = 0;
+    if (tape_threaded()) shared = 1;
+    else if (merged && !pp_error && !preproc_mode && !pp_target_os) {
+        int foreign = ((watch.used | watch.string) & PP_W_THREADS) != 0;
+        if (foreign || !heap_check) shared = !g_cx_hosted && pp_loader_name(merged, &watch) ? 2 : foreign;
+    }
+    tape_set_heap_shared(shared);
+    if (!via_tape && tape_heap_shared()) merged = pp_thread_raise(merged, pp_arm64);
+    if (tape_threaded() && !pp_target_os && (watch.used | watch.string) & PP_W_CONTEXTS) {
+        fputs("cx: CXM-thread-foreign-context: a program that starts threads cannot use sys.foreign or sys.foreignrun\n", stderr);
+        cx_plan_clear(); free(g_planbuf); g_planbuf = 0; free(pp_macros); free(merged);
+        return 2;
+    }
+    if (heap_check && tape_heap_shared()) {
+        fputs("cx: CXM-check-thread: the checked heap of --check is for a program with one thread\n", stderr);
+        cx_plan_clear(); free(g_planbuf); g_planbuf = 0; free(pp_macros); free(merged);
+        return 2;
+    }
     if (g_cx_hosted && tape_threaded()) {
         fputs("cx: CXM-hosted-thread: a hosted image runs inside its host and cannot start threads\n", stderr);
         cx_plan_clear(); free(g_planbuf); g_planbuf = 0; free(pp_macros); free(merged);
         return 2;
     }
     int dyn_refused = merged && !pp_error && !preproc_mode && !tls_refused && pp_target_os == 0 && pp_arm64 &&
-                      !via_tape && pp_refuse_dynamic_elf(merged, target);
+                      !via_tape && pp_refuse_dynamic_elf(pp_loader_name(merged, &watch), target);
     int win_posix_refused = merged && !pp_error && !preproc_mode && !tls_refused &&
                             pp_target_os == 2 && pp_refuse_win_posix(merged);
     /* A successful POSIX exec replaces the whole address space. Defer
@@ -9036,14 +9226,14 @@ int main(int argc, char **argv) {
             free(merged);
             return 1;
         }
-        /* A block runs on the thread pointer of cx itself: a program that starts threads runs as a file. */
-        if (run_mode && !darwin && !win && is_x64 && !tape_threaded() && getenv("CX_TAPE_BLOCK_CACHE")) {
+        /* A block runs on the thread pointer of cx itself: a program that starts or meets threads runs as a file. */
+        if (run_mode && !darwin && !win && is_x64 && !tape_threaded() && tape_heap_shared() < 2 && getenv("CX_TAPE_BLOCK_CACHE")) {
             const struct CxtbHostOps *hops = cx_cxtb_host_ops();
             if (hops && hops->target == TAPE_CXTB_LNX_X64 && cache_exe[0]) {
                 /* Full cache key: version + lowerer/codec build_id + opset + target + flags + merged.
                  * CX_TAPE_CACHE_BUILD_ID is a test-only override hook for key-miss negative control. */
                 const char *bid = getenv("CX_TAPE_CACHE_BUILD_ID");
-                if (!bid || !bid[0]) bid = "cx_tape_codec:40a5f5d4e3e7b837+cx_lower_x64:6199b7fe400247f1";
+                if (!bid || !bid[0]) bid = "cx_tape_codec:f1f2a137af142507+cx_lower_x64:e4ff1958be247b3b";
                 size_t mlen_k = strlen(merged);
                 size_t khdr_cap = 256 + strlen(bid) + strlen(target);
                 char *kbuf = malloc(khdr_cap + mlen_k + 1);
@@ -9059,7 +9249,7 @@ int main(int argc, char **argv) {
                     } else {
                         kn = snprintf(kbuf, khdr_cap,
                                       "CXTB-KEY-v%d|%s|%s|opset=1|%s|via_tape=1|thread=%d|",
-                                      TAPE_CXTB_VERSION, driver_version, bid, target, tape_threaded());
+                                      TAPE_CXTB_VERSION, driver_version, bid, target, tape_threaded() | tape_heap_shared() << 1);
                     }
                     memcpy(kbuf + kn, merged, mlen_k);
                     char khex[65];

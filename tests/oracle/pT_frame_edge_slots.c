@@ -50,12 +50,15 @@ static int five(int a, int b, int c, int d, int e) { return a + b * 2 + c * 3 + 
 F(0) F(1, D8(x)) F(2, D8(x) D8(y)) F(3, D8(x) D8(y) D8(z)) F(4, D8(x) D8(y) D8(z) D8(w))
 F(5, D8(x) D8(y) D8(z) D8(w) D8(v)) F(6, D8(x) D8(y) D8(z) D8(w) D8(v) D8(u))
 
+/* its end is where the helpers of the formatter keep their state */
+F(7, D56(Q) D56(R) D56(S) D56(T))
+
 typedef long long (*Fn)(int, const char *, int *);
 
 int main(void) {
-    static const Fn all[] = {f0, f1, f2, f3, f4, f5, f6};
+    static const Fn all[] = {f0, f1, f2, f3, f4, f5, f6, f7};
     int q = 3;
-    for (int i = 0; i < 7; i++) {
+    for (int i = 0; i < 8; i++) {
         long long r = all[i](3 + i % 4, "%d %.2f %s %d\n", &q);
         printf("%lld %d\n", r, q);
     }
