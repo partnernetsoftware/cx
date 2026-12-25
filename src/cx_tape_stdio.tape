@@ -1,6 +1,4 @@
 %part 0
-.bss __tsf_fpdigits 768
-.bss __tsf_fpbody 1384
 .str __tsf_inf 3:696e66
 .str __tsf_INF 3:494e46
 .str __tsf_nan 3:6e616e
@@ -26,7 +24,8 @@ __tsff_prec_check:
 imm r6 1074
 ult64 r6 r6 r2
 jumpz r6 __tsff_prec
-.lea r6 __tape_sink
+imm r6 512
+add64 r6 r7 r6
 jump __tem_error
 __tsff_prec:
 imm r6 103
@@ -91,7 +90,8 @@ add64 r2 r2 r1
 jump __tsff_reduce
 __tsff_seed:
 store64 r7 312 r2
-.lea r2 __tsf_fpdigits
+imm r2 544
+add64 r2 r7 r2
 mov r5 r2
 imm r4 10
 __tsff_seed_loop:
@@ -121,7 +121,8 @@ imm r6 1
 sub64 r0 r0 r6
 store64 r7 312 r0
 load64 r1 r7 296
-.lea r2 __tsf_fpdigits
+imm r2 544
+add64 r2 r7 r2
 add64 r1 r2 r1
 imm r5 0
 __tsff_mul_digit:
@@ -176,7 +177,8 @@ __tsff_discard:
 slt64 r6 r2 r5
 jumpz r6 __tsff_render
 sub64 r5 r5 r2
-.lea r0 __tsf_fpdigits
+imm r0 544
+add64 r0 r7 r0
 add64 r5 r0 r5
 imm r6 1
 sub64 r5 r5 r6
@@ -218,7 +220,8 @@ __tsff_down:
 jumpz r2 __tsff_zero
 jump __tsff_render
 __tsff_carry:
-.lea r5 __tsf_fpdigits
+imm r5 544
+add64 r5 r7 r5
 load64 r6 r7 296
 add64 r5 r5 r6
 __tsff_carry_digit:
@@ -247,7 +250,8 @@ add64 r1 r1 r6
 store64 r7 304 r1
 jump __tsff_render
 __tsff_zero:
-.lea r0 __tsf_fpdigits
+imm r0 544
+add64 r0 r7 r0
 imm r1 0
 .st r0 0 r1 1
 imm r1 1
@@ -311,7 +315,8 @@ __tsff_trim_next:
 store64 r7 320 r3
 jump __tsff_trim
 __tsff_output:
-.lea r0 __tsf_fpbody
+imm r0 1312
+add64 r0 r7 r0
 store64 r7 336 r0
 imm r0 0
 load64 r1 r7 312
@@ -400,7 +405,8 @@ imm r2 10
 .umod r0 r1 r2
 call __tsff_ascii
 __tsff_finish:
-.lea r0 __tsf_fpbody
+imm r0 1312
+add64 r0 r7 r0
 load64 r1 r7 336
 sub64 r1 r1 r0
 load64 r3 r7 272
@@ -444,7 +450,8 @@ jumpz r6 __tsff_digit_zero
 imm r6 1
 sub64 r1 r1 r6
 sub64 r1 r1 r0
-.lea r0 __tsf_fpdigits
+imm r0 544
+add64 r0 r7 r0
 add64 r0 r0 r1
 .ld r0 r0 0 1
 ret
@@ -591,10 +598,10 @@ __tso_append_done:
 load64 r0 r7 16
 ret
 %part 3
-.bss __tape_sink 32
 .bss __cx_errno 8
 __tape_fmt_start:
-.lea r6 __tape_sink
+imm r6 512
+add64 r6 r7 r6
 store64 r6 0 r0
 imm r4 0
 store64 r6 24 r4
@@ -622,7 +629,8 @@ jumpz r3 __tem_bad_fd
 jumpz r3 __tem_bad_fd
 ret
 __tape_fmt_end:
-.lea r6 __tape_sink
+imm r6 512
+add64 r6 r7 r6
 load64 r1 r6 8
 jumpz r1 __tfe_done
 imm r2 0
@@ -632,7 +640,8 @@ load64 r0 r6 24
 ret
 __tape_emit:
 jumpz r1 __tem_done
-.lea r6 __tape_sink
+imm r6 512
+add64 r6 r7 r6
 load64 r3 r6 24
 imm r4 0
 slt64 r4 r3 r4
@@ -688,7 +697,8 @@ jumpz r3 __tem_retry
 imm r4 0
 sub64 r0 r4 r0
 .st r3 0 r0 4
-.lea r6 __tape_sink
+imm r6 512
+add64 r6 r7 r6
 load64 r0 r6 0
 call __tape_stream_flags
 .ld r1 r0 0 4
@@ -705,7 +715,8 @@ __tsf_overflow:
 imm r4 75
 store64 r3 0 r4
 __tem_error:
-.lea r6 __tape_sink
+imm r6 512
+add64 r6 r7 r6
 imm r3 -1
 store64 r6 24 r3
 ret
@@ -770,7 +781,8 @@ ret
 .str __tsf_nil 5:286e696c29
 __tsf_fill:
 jumpz r1 __tsf_fill_done
-.lea r6 __tape_sink
+imm r6 512
+add64 r6 r7 r6
 load64 r2 r6 24
 imm r3 0
 slt64 r4 r2 r3
@@ -1246,7 +1258,8 @@ __tv_overflow:
 call __tsf_overflow
 jump __tape_fmt_end
 __tv_error:
-.lea r6 __tape_sink
+imm r6 512
+add64 r6 r7 r6
 imm r0 -1
 store64 r6 24 r0
 jump __tape_fmt_end
