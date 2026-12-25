@@ -2,9 +2,24 @@
    no EOF; no input at all is EOF.  glibc stores the short item and counts it, so its line is the text C99 asks for. */
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32) && (defined(__MINGW32__) || defined(_MSC_VER))
+#include <direct.h>
+#include <process.h>
+#define MAKE_DIR(p) _mkdir(p)
+#define REMOVE_DIR(p) _rmdir(p)
+#define PROCESS_ID() _getpid()
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#define MAKE_DIR(p) mkdir((p), 0700)
+#define REMOVE_DIR(p) rmdir(p)
+#define PROCESS_ID() getpid()
+#endif
 
-static const char name[] = "cx_scanf_char_width.tmp";
+static char name[544];
+static int file_error;
 static char five[9];
 static char big[201], from[201];
 
@@ -18,15 +33,17 @@ static int text(const char *s, const char *fmt, ...) {
 
 static int file(const char *s, const char *fmt, ...) {
     FILE *f = fopen(name, "wb+");
-    if (!f) return -9;
-    fputs(s, f);
-    rewind(f);
-    va_list ap;
-    va_start(ap, fmt);
-    int r = vfscanf(f, fmt, ap);
-    va_end(ap);
-    fclose(f);
-    remove(name);
+    if (!f) { file_error = 1; return -9; }
+    int r = -9;
+    if (fputs(s, f) < 0 || fseek(f, 0, SEEK_SET)) file_error = 1;
+    else {
+        va_list ap;
+        va_start(ap, fmt);
+        r = vfscanf(f, fmt, ap);
+        va_end(ap);
+    }
+    if (fclose(f)) file_error = 1;
+    if (remove(name)) file_error = 1;
     return r;
 }
 
@@ -41,6 +58,17 @@ static void show(const char *want, int r) {
 }
 
 int main(void) {
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp) tmp = getenv("TEMP");
+    if (!tmp || !*tmp) tmp = getenv("TMP");
+    if (!tmp || !*tmp) tmp = "/tmp";
+    char dir[512];
+    int n = snprintf(dir, sizeof dir, "%s/cx-scanf-width-%d", tmp, (int)PROCESS_ID());
+    if (n < 0 || n >= (int)sizeof dir || MAKE_DIR(dir)) {
+        fputs("scanf width fixture: cannot create temporary directory\n", stderr);
+        return 125; /* oracle infrastructure failure, never matching output */
+    }
+    snprintf(name, sizeof name, "%s/input", dir);
     int i = 0;
     strcpy(five, "########");
     show("-1 ########", text("", "%5c", five));
@@ -64,5 +92,7 @@ int main(void) {
     memset(big, 0, sizeof big);
     i = file(from, "%200c", big);
     printf("%d %d\n", i, strcmp(big, from));
-    return 0;
+    if (REMOVE_DIR(dir)) file_error = 1;
+    if (file_error) fputs("scanf width fixture: temporary file operation failed\n", stderr);
+    return file_error ? 125 : 0;
 }

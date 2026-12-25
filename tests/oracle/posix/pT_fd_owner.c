@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -9,15 +10,22 @@
 static void show(const char *what, int rc) { printf("%s %d %d\n", what, rc, rc ? errno : 0); }
 
 int main(void) {
-    char path[64], link[64], b[8];
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp) tmp = "/tmp";
+    char dir[512], path[544], link[544], missing[544], b[8];
+    int len = snprintf(dir, sizeof dir, "%s/cx-fd-owner-%d", tmp, (int)getpid());
+    if (len < 0 || len >= (int)sizeof dir || mkdir(dir, 0700)) {
+        puts("OPEN_FAIL");
+        return 125; /* oracle infrastructure failure, never matching output */
+    }
+    snprintf(path, sizeof path, "%s/data", dir);
+    snprintf(link, sizeof link, "%s/link", dir);
+    snprintf(missing, sizeof missing, "%s/cx-no-such-file", dir);
     struct stat st;
     unsigned int uid = getuid(), gid = getgid();
     long long n;
-    int fd, i;
-    snprintf(path, sizeof path, "cx_oracle_fd_owner_%d.dat", (int)getpid());
-    snprintf(link, sizeof link, "%s.link", path);
-    fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0) { puts("OPEN_FAIL"); return 1; }
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600), i;
+    if (fd < 0) { rmdir(dir); puts("OPEN_FAIL"); return 125; }
 
     n = pwrite(fd, "0123456789", 10, 0);
     printf("pwrite %lld", n);
@@ -54,12 +62,13 @@ int main(void) {
     printf("chown follows %d %d\n", i, errno == ENOENT);
     i = fchown(-1, 0, 0);
     printf("fchown closed %d %d\n", i, errno == EBADF);
-    i = lchown("cx-no-such-file", uid, gid);
+    i = lchown(missing, uid, gid);
     printf("lchown missing %d %d\n", i, errno == ENOENT);
-    if (fstat(fd, &st)) return 2;
-    printf("owner %d %d\n", st.st_uid == uid, st.st_gid == gid);
-    close(fd);
-    unlink(link);
-    unlink(path);
-    return 0;
+    int failed = fstat(fd, &st);
+    if (!failed) printf("owner %d %d\n", st.st_uid == uid, st.st_gid == gid);
+    int cleanup = close(fd);
+    if (unlink(link)) cleanup = 1;
+    if (unlink(path)) cleanup = 1;
+    if (rmdir(dir)) cleanup = 1;
+    return cleanup ? 125 : failed ? 2 : 0;
 }
