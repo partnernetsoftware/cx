@@ -118,6 +118,7 @@ int main(void) {
                                        67767976233619199LL, 67768036191676799LL, -67768040609740800LL};
     static const long long out[] = {67768036191676800LL, 67768036191763200LL, -67768040609740801LL, -67768040609827201LL,
                                     9223372036854775807LL, -9223372036854775807LL - 1};
+    setenv("TZ", "UTC0", 1); /* the expected text is of this zone */
     for (int i = 0; i < (int)(sizeof inside / sizeof *inside); i++) utc(inside[i]);
     for (int i = 0; i < (int)(sizeof out / sizeof *out); i++) utc(out[i]);
     outside(67768036191676800LL + 172800);
