@@ -56,7 +56,7 @@ If a program built with an affected release already runs and uses such a pointer
 
 **How it was checked.** All programs were compiled with `-b win/x86_64` and run in a Windows program loader on Linux. Nothing was run on Windows itself. v0.5.117 was not available and was not tried. Windows arm64 was not run.
 
-**Status:** not fixed in a release. A fix is planned for v0.5.155.
+**Status:** Fixed in v0.5.155. Recompile affected programs with v0.5.155; upgrading the compiler alone does not fix existing binaries.
 
 ## Verification
 

@@ -261,7 +261,7 @@ macOS and Windows were not measured.
 ### `long double` constants are refused on ARM64
 
 - **Affected:** `--via-tape` for Linux ARM64 and Windows ARM64, and the comparison of two such constants with the default backend for Linux ARM64, in v0.5.142-v0.5.154; see KI-154-LD1 in [known-issues-v0.5.154.md](known-issues-v0.5.154.md) for what was measured.
-- **Status:** Fixed on the v0.5.155 branch (not released yet).
+- **Status:** Fixed in v0.5.155. Recompile affected programs with v0.5.155.
 - **What happens:** A constant such as `1.5L` stops the compiler with `CXM-m2-fp-uninitialized` and exit status 2. No program with a wrong value is made.
 - **Workaround:** With `--via-tape`, leave the `L` out if `double` holds the value exactly, as in `long double v = 1.5;`. Otherwise divide whole numbers: `long double v = 1, t = 10; v = v / t;` is `0.1L`.
 
@@ -289,7 +289,7 @@ macOS and Windows were not measured.
 ### The Windows compiler refuses correct programs that use `execl`
 
 - **Affected:** v0.5.154, the default compiler when it runs on Windows (x86_64), for the targets `lnx/x86_64` and `osx/x86_64`; see KI-154-WH1 in [known-issues-v0.5.154.md](known-issues-v0.5.154.md) for measurement details. The same compiler on Linux builds these programs.
-- **Status:** Fix planned for v0.5.155 (not released yet).
+- **Status:** Fixed in v0.5.155. Recompile affected programs with v0.5.155.
 - **What happens:** A program that calls `execl` makes the compiler print `cx: CXM-duplicate-function execl (first defined at line N, redefined at line N)`, where N is the last line of the source, although the program does not define that function. If the program also uses a library function that comes later in the runtime, such as `strtol`, no file is written and the exit status is 1. If the exit status is 0 and the output file has been written, the message can be ignored; in every other case the program was not built.
 - **Workaround:** Build on Linux, or use `execv` in place of `execl`.
 
@@ -339,7 +339,7 @@ The functions of your own were run as follows:
 **How it was checked.** All programs were compiled with `-b win/x86_64` and run in a Windows program loader on Linux. Nothing was run on
 Windows itself. v0.5.117 was not available and was not tried. Windows arm64 was not run.
 
-**Status:** not fixed in a release. A fix is planned for v0.5.155.
+**Status:** Fixed in v0.5.155. Recompile affected programs with v0.5.155; upgrading the compiler alone does not fix existing binaries.
 
 ## Release evidence
 
