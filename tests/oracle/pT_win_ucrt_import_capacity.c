@@ -71,6 +71,7 @@ static int files(void) {
 }
 
 static int times(void) {
+    if (setenv("TZ", "UTC0", 1) != 0 && !windows_enosys()) return 0;
     time_t t = 86400 * 200, r;
     struct tm g = *gmtime(&t);
     struct tm l = *localtime(&t);

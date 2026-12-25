@@ -19,6 +19,7 @@ static void show(const char *tz, long stamp, const char *want) {
 }
 
 int main(void) {
+    if (setenv("TZ", "UTC0", 1) != 0) return 1;
     show("UTC0", 1700000000L, "2023-11-14 22:13:20");
     show("XST-5", 1700000000L, "2023-11-15 03:13:20");
     show("EST5EDT,M3.2.0,M11.1.0", 1700000000L, "2023-11-14 17:13:20");
