@@ -183,9 +183,9 @@ const char *tape_alloc_arena_text(void);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_builtin_abi)
-/* CXIF v0 module cx_builtin_abi src-sha256 ac3bb51fa48af359 -- generated, do not edit */
-#ifndef CXIF_cx_builtin_abi_ac3bb51fa48af359
-#define CXIF_cx_builtin_abi_ac3bb51fa48af359
+/* CXIF v0 module cx_builtin_abi src-sha256 110a904cb818d9f9 -- generated, do not edit */
+#ifndef CXIF_cx_builtin_abi_110a904cb818d9f9
+#define CXIF_cx_builtin_abi_110a904cb818d9f9
 int builtin_unsigned_char(int os_kind, int arm64);
 const char *builtin_abi_time_decls(void);
 const char *builtin_abi_header_decls(int header);
