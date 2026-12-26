@@ -175,11 +175,13 @@ static void values(int c) {
 }
 
 static int twice(int x) { return 2 * x; }
+int later(int); /* never defined */
 #define CALL(e) _Generic((e), int (*)(int): 1, int *: 2, default: 0)
 
 /* a function decays too */
 static void functions(int c) {
     printf("%d %d %d %d\n", (int)sizeof(c ? twice : twice), (int)sizeof((void)0, twice), (int)sizeof(&twice), (int)sizeof &*twice);
+    printf("%d %d %d\n", CALL(later), CALL(*later), CALL(**later));
     printf("%d %d %d %d\n", CALL(twice), CALL(*twice), CALL(**twice), CALL(c ? c ? twice : *twice : twice));
     printf("%d %d %d\n", CALL(((void)0, twice)), CALL(c ? twice : 0), CALL(*&gi[1]));
     printf("%d %d %d\n", (c ? twice : twice)(4), ((void)0, twice)(5), (*(c ? twice : 0))(6));
