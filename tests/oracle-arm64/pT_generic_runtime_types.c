@@ -12,7 +12,9 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#ifndef _WIN32
 #include <sys/wait.h>
+#endif
 
 #define ROW(f, right, result, last) \
     printf("%s %d %d %d\n", #f, _Generic(f, right: 1, default: 0), _Generic(f, result: 1, default: 0), _Generic(f, last: 1, default: 0))
@@ -345,10 +347,12 @@ static void part9(void) { /* sys/stat.h */
     ROW(umask, mode_t (*)(mode_t), long (*)(mode_t), mode_t (*)(long));
 }
 
+#ifndef _WIN32
 static void part10(void) { /* sys/wait.h */
     ROW(wait, pid_t (*)(int *), unsigned int (*)(int *), pid_t (*)(unsigned int *));
     ROW(waitpid, pid_t (*)(pid_t, int *, int), unsigned int (*)(pid_t, int *, int), pid_t (*)(pid_t, int *, unsigned int));
 }
+#endif
 
 int main(void) {
     part0();
@@ -361,6 +365,8 @@ int main(void) {
     part7();
     part8();
     part9();
+#ifndef _WIN32
     part10();
+#endif
     return 0;
 }
