@@ -4,11 +4,11 @@
 
 | Field | Value |
 |---|---|
-| Active | `v0.5.156` (in development) |
-| Latest released | `v0.5.155` ([release notes](release/notes-v0.5.155.md)) |
+| Active | `v0.5.157` (in development) |
+| Latest released | `v0.5.156` ([release notes](release/notes-v0.5.156.md)) |
 | Logic arm (`cx.com`) | Active default (`~/.local/share/cx-lgc/<tag>/cx.com`) |
 | NN arm (`cx-nn.com`) | Paused (no active release target) |
-| Spec version | Current (`v0.5.156`; history lives in `release/` and `git log`) |
+| Spec version | Current (`v0.5.157`; history lives in `release/` and `git log`) |
 
 Single source for what cx is, where things are, what is done and what is next. Rules for agents
 are in `AGENTS.md`. Product vision and positioning: `docs/BLUEPRINT.md` (this file wins on
@@ -56,9 +56,10 @@ This index registers maintained design documents; the roadmap below tracks the r
 
 ## 3. Roadmap
 
-Historical releases through `v0.5.154` are archived in `release/notes-v*.md` and `git log`.
+Historical releases through `v0.5.155` are archived in `release/notes-v*.md` and `git log`.
 
 | Version | Scope | Exit gate |
 |---|---|---|
 | v0.5.155 | Released: Windows function pointers and ARM64 callback fixes | Signed public assets verified |
-| v0.5.156 | Active: Preprocessor and compiler hot-path performance | Native regression tests and candidate performance gates |
+| v0.5.156 | Released: Preprocessor and compiler hot-path performance | Signed public assets verified |
+| v0.5.157 | Active: Correct x86_64 environment indexing, constant expressions and conditional pointer types | Native regression tests and candidate performance gates |
