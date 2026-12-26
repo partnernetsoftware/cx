@@ -2,6 +2,9 @@
 /* The operators of a constant expression bind as those of any other: || && | ^ & == < in this order, in every place that
  * takes one. */
 #include <stdio.h>
+#if defined(__clang__)
+#pragma clang diagnostic ignored "-Wparentheses" /* 3 > 2 > 1 is an error by default in new versions, also with -w */
+#endif
 
 enum { ZERO, ONE };
 enum {
