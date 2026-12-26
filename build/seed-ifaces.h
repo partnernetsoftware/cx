@@ -501,9 +501,9 @@ int asm_x64_atomic(unsigned char *b, int *n, int cap, int op, int width);
     !defined(CX_SEED_SKIP_cx_tape_codec) && \
     !defined(CX_SEED_SKIP_cx_asm_x86_64) && \
     !defined(CX_SEED_SKIP_cx_lower_x64)
-/* CXIF v0 module cx_lower_x64 src-sha256 e4ff1958be247b3b -- generated, do not edit */
-#ifndef CXIF_cx_lower_x64_e4ff1958be247b3b
-#define CXIF_cx_lower_x64_e4ff1958be247b3b
+/* CXIF v0 module cx_lower_x64 src-sha256 f359e0508fed796d -- generated, do not edit */
+#ifndef CXIF_cx_lower_x64_f359e0508fed796d
+#define CXIF_cx_lower_x64_f359e0508fed796d
 struct X64FpSlot { int w, has_reg, reg, has_base, breg, has_zext32; int32_t off, bdisp; };
 enum { X64_IMAGE_ELF, X64_IMAGE_CXTB, X64_IMAGE_DARWIN, X64_IMAGE_HOSTED = 5 };
 struct X64LblKill { uint32_t off; uint32_t hash; uint8_t kill; };
