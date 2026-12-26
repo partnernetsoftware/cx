@@ -1,12 +1,19 @@
 # usage: install.ps1 [--repo OWNER/NAME] [--prefix DIR]
+# Puts the latest cx.com at DIR\bin\cx.exe. DIR is %USERPROFILE%\.local when not given. PATH is not changed.
 $ErrorActionPreference = 'Stop'
-$repo = 'partnernetsoftware/cx'
-$rest = @($args)
-if ($rest.Count -ge 1 -and $rest[0] -ceq '--repo') {
-    if ($rest.Count -lt 2) { throw 'install.ps1: --repo needs OWNER/NAME' }
-    $repo = $rest[1]
-    $rest = @($rest | Select-Object -Skip 2)
+$ProgressPreference = 'SilentlyContinue'
+$opt = @{ '--repo' = 'partnernetsoftware/cx'; '--prefix' = "$env:USERPROFILE\.local" }
+for ($i = 0; $i -lt $args.Count; $i += 2) {
+    $value = if ($i + 1 -lt $args.Count) { [string]$args[$i + 1] }
+    if (@('--repo', '--prefix') -cnotcontains $args[$i] -or -not $value -or $value.StartsWith('-')) {
+        throw 'usage: install.ps1 [--repo OWNER/NAME] [--prefix DIR]'
+    }
+    $opt[$args[$i]] = $value
 }
+$repo = $opt['--repo']
+if ($repo -cnotmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') { throw 'install.ps1: --repo needs OWNER/NAME' }
+$bin = Join-Path $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($opt['--prefix']) 'bin'
+$dst = Join-Path $bin 'cx.exe'
 $dir = Join-Path ([IO.Path]::GetTempPath()) ('cx-install.' + [guid]::NewGuid().ToString('N'))
 [void](New-Item -ItemType Directory -Path $dir)
 try {
@@ -29,8 +36,28 @@ try {
         ($sig.SignerCertificate.SubjectName.Decode('UseNewLines') -csplit '\r?\n') -cnotcontains 'O=PARTNERNET SOFTWARE PTY LTD') {
         throw "install.ps1: cx.com has no valid signature of its publisher: $($sig.Status)"
     }
-    & $exe --install @rest
-    if ($LASTEXITCODE -ne 0) { throw "install.ps1: cx.com --install failed: $LASTEXITCODE" }
+    # The whole file or the old one: a checked copy beside it takes its name.
+    $new = Join-Path $bin ('.cx.' + [guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        [void](New-Item -ItemType Directory -Path $bin -Force)
+        [IO.File]::Copy($exe, $new)
+        if ($want[0].Substring(0, 64) -ne (Get-FileHash -LiteralPath $new -Algorithm SHA256).Hash) { throw 'the copy differs' }
+        if (Test-Path -LiteralPath $dst) {
+            # Fails while the old one runs or is open.
+            [IO.File]::Open($dst, 'Open', 'ReadWrite', 'None').Dispose()
+            [IO.File]::Replace($new, $dst, [NullString]::Value)
+        } else {
+            [IO.File]::Move($new, $dst)
+        }
+    } catch {
+        throw "install.ps1: cannot write $dst (is it in use?): $($_.Exception.Message)"
+    } finally {
+        Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue
+    }
+    $version = & $dst --version
+    if ($LASTEXITCODE -ne 0) { throw "install.ps1: $dst --version failed: $LASTEXITCODE" }
+    "INSTALLED $dst ($version)"
+    if (($env:Path -split ';') -notcontains $bin) { "PATH is not changed. Add $bin to it to run cx by name." }
 } finally {
     Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
 }
