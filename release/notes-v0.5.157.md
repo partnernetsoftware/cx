@@ -2,10 +2,10 @@
 
 - **Version**: `v0.5.157`
 - **Pinned `cx-pkgs` commit**: `af455e8838e8da67d7f70b3d3fb77cfb982cee05`
-- Release tag: Pending
-- Release assets (six targets): Pending
-- Windows Authenticode signing: Pending
-- Final SHA-256 checksums: Pending
+- Release tag: `v0.5.157` -> `bab06388917d66c375a3c30977e78b35556c7739`
+- Release assets (six targets): `cx.com` (6639872 bytes), `SHA256SUMS.txt`, `cx.com.prov.tsv`
+- Windows Authenticode signing: Valid, O=PARTNERNET SOFTWARE PTY LTD; Microsoft RFC3161 2026-12-26T13:44:45.5790000Z; run 51955385231, attempt 1
+- Final SHA-256 checksums: `cx.com` `5e759ae1c6708f47a0a5d658a7e9147e81aff2fc9d54b8b4a3b4f3e3d4fce713`; `SHA256SUMS.txt` `81a50ffffe5520846f48c09ffce7799850e53bae02b5b3dd8f0dd92fe2d19b5b`; `cx.com.prov.tsv` `b4fbfbea644842a228f99b54459b0b148bd8eeef045de0a28b7ad8229c747345`
 
 ## Who needs to recompile
 
@@ -102,7 +102,14 @@ include:
    tag first (`struct Node { ... }; typedef struct Node Node;`) (each measured
    right in all 56 releases on `lnx/x86_64`), or build with `--via-tape`
    (measured right on `lnx/x86_64` in `v0.5.155-v0.5.156`).
-5. **Carried-over v0.5.156 known issues:**
+5. **Default x86_64 standalone `tmpfile()` call fails with unresolved `snprintf`/`fdopen` (`KI-157-T1`; measured refused in v0.5.155 and v0.5.156 on default x86_64 across Linux, macOS, and Windows; carried over to v0.5.157, unverified on v0.5.157; planned for v0.5.158):**
+   On the default x86_64 backend (Linux, macOS, and Windows targets), a
+   standalone `tmpfile()` call is refused at compile/link time with unresolved
+   `snprintf`/`fdopen` symbols. Suggested workaround: build with `--via-tape`
+   (measured on public v0.5.155, public v0.5.156, and a v0.5.157 source build:
+   compiled and ran with exit status 0 on Linux x86_64, compiled only on macOS
+   and Windows x86_64; released v0.5.157 binary not measured).
+6. **Carried-over v0.5.156 known issues:**
    Windows `stdio` remaining `cx` defects (`KI-155-WS3`, `KI-155-WS4`,
    `KI-155-WS5`), macOS `libSystem` `FILE *` with `fprintf`/`vfprintf`
    (`KI-155-N04`), `--via-tape` compile-time limitations (`KI-155-TL1`,
