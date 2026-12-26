@@ -60,6 +60,5 @@ Historical releases through `v0.5.155` are archived in `release/notes-v*.md` and
 
 | Version | Scope | Exit gate |
 |---|---|---|
-| v0.5.155 | Released: Windows function pointers and ARM64 callback fixes | Signed public assets verified |
 | v0.5.156 | Released: Preprocessor and compiler hot-path performance | Signed public assets verified |
 | v0.5.157 | Active: Correct x86_64 environment indexing, constant expressions and conditional pointer types | Native regression tests and candidate performance gates |
