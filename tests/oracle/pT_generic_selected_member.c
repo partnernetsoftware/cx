@@ -30,5 +30,12 @@ int main(void) {
     printf("%d %d %d\n", _Generic(1, int: at, default: 0)->cells[1], _Generic(1, int: at + 1, default: 0)[0].tag,
            _Generic(1, int: table, default: 0)[i]);
     printf("%d\n", _Generic(1, int: _Generic(1u, unsigned: rows[1], default: 0), default: 0).cells[2] + 1);
+    int grid[2][3] = {{1, 2, 3}, {4, 5, 6}};
+    printf("%d %d %d\n", (int)(&_Generic(1, int: table)[2] - table), (int)(&_Generic(1, int: grid)[1][2] - grid[1]),
+           (int)(&_Generic(1, int: rows)[1] - rows));
+    printf("%d %d\n", *&_Generic(1, int: at)->cells[1], *&_Generic(1, int: table)[i]);
+    ++_Generic(1, int: table)[1];
+    --_Generic(1, int: at)->cells[0];
+    printf("%d %d %d\n", ++_Generic(1, int: at)->cells[2], table[1], rows[0].cells[0]);
     return 0;
 }
