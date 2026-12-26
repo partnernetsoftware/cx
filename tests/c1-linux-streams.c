@@ -178,7 +178,9 @@ int main(int argc, char **argv) {
         fclose(file);
         check("write");
     }
-    for (kind = 0; kind < 3; kind++) {
+    /* one reader alone is done in less than a millisecond, so that a slow start of the others leaves no race: several times */
+    for (int i = 0; i < 24 && !failed; i++) {
+        kind = i % 3;
         lines = broken = 0;
         file = fopen(name, "r");
         begin(N, reader);
