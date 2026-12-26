@@ -161,6 +161,7 @@ static int g_tf_hold = 0, g_tf_oom = 0;
  * fe_frame_finish can rewrite its merges, tell a leaf and place the entry in front of it (no jump back). */
 static int g_fe_body_hold = 0;
 static size_t g_fe_body_pos = 0;
+static const char *g_fe_body; /* the text of the function body */
 static unsigned g_tf_events = 0;
 static char g_tf_line[24], g_tf_last;
 static size_t g_tf_line_n = 0;
@@ -317,7 +318,7 @@ static int tf_fputc(int c, FILE *fp) {
 #define fputc tf_fputc
 
 struct FeAttrs {
-    int align, packed, layout, priority[2], ms_abi, weak;
+    int align, packed, layout, priority[2], ms_abi, weak, no_stack_check;
     int realigned; /* aligned(...) was given more than once with different values */
     int text; /* section(".text"): a constant object placed in the read-only executable segment */
 };
@@ -340,8 +341,15 @@ enum {
     FE_MAX_LOOPS = 16
 };
 #define FE_FRAME_SZ 4096
+#define FPX_STREAMS     (1ULL << 53)
 #define FE_HELPER_SPACE (4 * FE_FRAME_SZ)
 #define FE_FRAME_MAX (2 * FE_HELPER_SPACE)
+/* A formatter keeps all of its state in the helper frame one FE_FRAME_SZ above its caller, so two threads,
+   or a signal handler and what it interrupts, never share it. Above the helpers' own slots (0..463):
+   the sink (32 bytes), the decimal digits (768) and the body of a floating-point field (1384).
+   src/cx_tape_stdio.tape has these offsets as numbers. The long double form also has its text, above
+   what a nested write uses of the next frame; only a function with that form has room for it. */
+#define FE_FMT_WIDE_OFF (2 * FE_FRAME_SZ + 1024)
 enum { FE_MAX_ARGS = 32 };
 #define FE_VA_LOCAL (-2)
 #define FE_VA_PARAM (-3)
@@ -435,8 +443,10 @@ typedef struct {
     int has_exit;
     int vformat;
     int stdio_scan, stdio_perror;
-    int fprintf_addr;
+    int fprintf_addr, alt_stack;
     int environ_used;
+    int environ_ref; /* the program refers to an environ of its own declarations; fe_environ_end decides whose it is */
+    int expr_off, expr_hold; /* the first frame slot after the locals of the current statement; in a statement expression */
     FeTypes types;
     struct FeConst constant;
 } FeCall;
@@ -472,6 +482,7 @@ typedef struct {
 } FeCallbacks;
 
 struct FeFunction {
+    int no_stack_check; /* __attribute__((no_split_stack)): the body runs before its stack has a limit */
     char name[FE_NAME_CAP];
     char asm_name[FE_NAME_CAP];
     int record[FE_MAX_ARGS]; /* sid + 1 for by-value parameters */
@@ -486,6 +497,7 @@ struct FeFunction {
        function value then names its checked entry __ck<scope>, emitted after the last unit */
     int leaf_entry;
     const char *leaf_pos;
+    int sv_alias; /* its SysV entry names it __svf<index>: the name itself is too long */
 };
 
 struct FeGlobal {
@@ -493,6 +505,7 @@ struct FeGlobal {
     char name[FE_NAME_CAP];
     char asm_name[FE_NAME_CAP];
     int type, align, defined, initialized, cb, unit, ref_unit;
+    int hidden_unit; /* the last file with a static function of its name */
     int text; /* placed in the code segment with its initializer bytes, not in .bss */
 };
 
@@ -554,6 +567,9 @@ struct FeSymbols {
     int nfuncs, fn_cap, ndefinitions, fn_ht_n, fn_base, fn_limit, fn_user_n;
     int *fn_ht;
     unsigned fn_ht_cap;
+    /* While the runtime of cx is parsed, the ordinary names of the program are hidden: the entries FROM to END - 1. */
+    struct { int objects, types, constants; } from, end;
+    int in_runtime;
 };
 
 struct TapeRuntime {
@@ -597,7 +613,7 @@ struct TapeRuntime {
 };
 
 /* A Tape-inserted runtime check (bounds, stack, arena): each failing check jumps to its own stub. */
-enum { FE_TRAP_BOUNDS, FE_TRAP_STACK, FE_TRAP_ARENA };
+enum { FE_TRAP_BOUNDS, FE_TRAP_STACK, FE_TRAP_ARENA, FE_TRAP_HOST, FE_TRAP_NO_ENTRY };
 struct FeTrap { int kind; char where[192]; };
 
 typedef struct {
@@ -615,8 +631,13 @@ typedef struct {
 } FeParamBound;
 /* An arena object that lives as long as frame slot MARK: a later temporary reuses it once the slot is free. */
 typedef struct { int pos, size, mark; } FeTemp;
+enum FeContexts { FE_CTX_ONE, FE_CTX_THREAD, FE_CTX_TABLE, FE_CTX_HOST };
 typedef struct {
     int entry_off, start_off, fixed_bytes, used, needed;
+    int ctx; /* FeContexts */
+    int unchecked; /* the current function has no_split_stack */
+    int regions; /* FE_CTX_HOST and setjmp: the regions of the arena are a list (__cx_ctx_jump) */
+    int cursor; /* a function saves __c_arena_cur, whether or not any uses the arena */
     int vm, nvms, ngotos, nlabels;
     /* Grown on demand and kept across functions; a function has no fixed
        limit on variably modified scopes, gotos or labels. */
@@ -694,7 +715,10 @@ typedef struct {
     int win_pe;
     int win_x64; /* win/x86_64: function-pointer values are MS x64 entries (__cxmse.*), pointer calls MS */
     int sysv_host; /* Host pointer values and calls: SysV (1) or AAPCS64 (2; macOS has its own stack layout) */
-    int sv_args;   /* > 0 while parsing the arguments of a SysV pointer call */
+    struct {
+        int args;      /* > 0 while parsing the arguments of a SysV pointer call */
+        int maps_code; /* the program may map executable memory, and loads no host library */
+    } sv;
     int (*abi_const)(const char *, int, int64_t *);
     int hw_stack;
 } Fe;
@@ -831,6 +855,9 @@ static unsigned fe_str_hash(const char *s) {
     return h;
 }
 
+/* is entry I, one of the program if FROM <= I < END, hidden from the runtime? */
+static int fe_hidden(const Fe *f, int i, int from, int end) { return f->symbols.in_runtime && i >= from && i < end; }
+
 static int fe_binding(Fe *f, const char *name, int *found) {
     *found = -1;
     int best = 0, kind = -1, id = -1;
@@ -867,7 +894,8 @@ static int fe_binding(Fe *f, const char *name, int *found) {
         unsigned sl = h & (f->symbols.td_ht_cap - 1u);
         while (f->symbols.td_ht[sl]) {
             int i = f->symbols.td_ht[sl] - 1;
-            if (i < f->symbols.ntds && f->symbols.typedefs[i].order > best && strcmp(f->symbols.typedefs[i].name, name) == 0) {
+            if (i < f->symbols.ntds && f->symbols.typedefs[i].order > best &&
+                !fe_hidden(f, i, f->symbols.from.types, f->symbols.end.types) && strcmp(f->symbols.typedefs[i].name, name) == 0) {
                 best = f->symbols.typedefs[i].order; kind = 1; id = i;
             }
             sl = (sl + 1u) & (f->symbols.td_ht_cap - 1u);
@@ -899,6 +927,7 @@ static int fe_binding(Fe *f, const char *name, int *found) {
         while (f->symbols.enum_ht[sl]) {
             int i = f->symbols.enum_ht[sl] - 1;
             if (i < f->symbols.nenums && f->symbols.enums[i].order > best &&
+                !fe_hidden(f, i, f->symbols.from.constants, f->symbols.end.constants) &&
                 (f->symbols.enums[i].unit == 0 || f->unit == 0 || f->symbols.enums[i].unit == f->unit) &&
                 strcmp(f->symbols.enums[i].name, name) == 0) {
                 best = f->symbols.enums[i].order; kind = 2; id = i;
@@ -941,6 +970,7 @@ static int fe_find_enum_any(Fe *f, const char *name, int64_t *out, int *type) {
         while (f->symbols.enum_ht[sl]) {
             int i = f->symbols.enum_ht[sl] - 1;
             if (i < f->symbols.nenums && f->symbols.enums[i].order > best &&
+                !fe_hidden(f, i, f->symbols.from.constants, f->symbols.end.constants) &&
                 strcmp(f->symbols.enums[i].name, name) == 0 &&
                 (!g_fe_unit_can_see || g_fe_unit_can_see(f->unit, f->symbols.enums[i].unit))) {
                 best = f->symbols.enums[i].order; id = i;
@@ -967,6 +997,7 @@ static int fe_global_slot(Fe *f, const char *name, int unit, int fallback) {
         struct FeGlobal *g = &f->symbols.globals[i];
         if ((g->unit == unit || (fallback && !g->unit)) &&
             g->name[0] == name[0] && !strcmp(g->name, name)) {
+            if (fe_hidden(f, i, f->symbols.from.objects, f->symbols.end.objects)) continue;
             if (g->unit == unit) return i;
             external = i;
         }
@@ -974,12 +1005,13 @@ static int fe_global_slot(Fe *f, const char *name, int unit, int fallback) {
     return external;
 }
 
-/* A visible enumeration constant hides the object of the same name. */
+/* A visible enumeration constant hides the object of the same name, and a static function one of another file. */
 static int fe_find_glob(Fe *f, const char *name) {
     int kind;
     fe_binding(f, name, &kind);
     if (kind == 2) return -1;
-    return fe_global_slot(f, name, f->unit, 1);
+    int gid = fe_global_slot(f, name, f->unit, 1);
+    return gid >= 0 && f->unit && f->symbols.globals[gid].hidden_unit == f->unit ? -1 : gid;
 }
 
 static int fe_find_struct(Fe *f, const char *name, int is_union) {
@@ -1932,14 +1964,52 @@ static int fe_declare_fn(Fe *f, const char *name, int scope) {
     strcpy(items[fi].name, name);
     items[fi].unit = unit;
     if (scope == FE_FN_CALL) items[fi].definition = -1;
+    else if (unit) {
+        int gid = fe_global_slot(f, name, 0, 0);
+        if (gid >= 0) f->symbols.globals[gid].hidden_unit = unit;
+    }
     f->symbols.nfuncs++;
     return fi;
+}
+
+/* An object environ of the program with external linkage and no label is the list of strings that the runtime calls environ
+ * if it is a char ** with any qualifiers, or a void * that no unit of the program defines. Every other environ of the
+ * program is an object or function of its own. The result is 1 for char **, 2 for void * and 0 for the others; for void *
+ * the definition can still come, so until the program ends its references have the label __cx_void_environ, which is then
+ * placed at the list or at the object of the program. */
+static int fe_environ_kind(Fe *f, const struct FeGlobal *g) {
+    if (g->unit || g->asm_name[0] || g->cb || strcmp(g->name, "environ") || !fe_type_is_pointer(g->type)) return 0;
+    int type = fe_param_identity(f, fe_type_element(f, g->type));
+    if (type == FT_VOID) return 2;
+    return fe_type_is_pointer(type) && fe_param_identity(f, fe_type_element(f, type)) == fe_plain_char(f);
+}
+
+static int fe_is_environ(Fe *f, const struct FeGlobal *g) {
+    int kind = fe_environ_kind(f, g);
+    return kind == 1 || (kind == 2 && !g->defined);
+}
+
+/* Once all declarations are read: does the program refer to the list of strings of the library? */
+static void fe_environ_end(Fe *f) {
+    int ref = f->call.environ_ref, gid = fe_global_slot(f, "environ", 0, 0);
+    for (int i = 0; i < f->symbols.nblock_symbols; i++) {
+        struct FeBlockSymbol *s = &f->symbols.block_symbols[i];
+        ref |= s->used && !s->unit && !strcmp(s->name, "environ");
+    }
+    if (ref && gid >= 0 && fe_is_environ(f, &f->symbols.globals[gid])) f->has_stdio = f->call.environ_used = 1;
+}
+
+static const char *fe_own_label(const char *name) { return strcmp(name, "environ") ? name : "__cx_own_environ"; }
+
+/* A function of the program comes before stdin, stdout, stderr, errno and environ of cx; cx uses only its own. */
+static int fe_program_fn(Fe *f, const char *name) {
+    return (name[0] == 's' || name[0] == 'e') && !f->symbols.in_runtime && fe_find_fn(f, name) >= 0;
 }
 
 static const char *fe_fn_label(Fe *f, int fi, char label[32]) {
     struct FeFunction *fn = &f->symbols.functions[fi];
     if (fn->asm_name[0]) return fn->asm_name;
-    if (!fn->unit) return fn->name;
+    if (!fn->unit) return fe_own_label(fn->name);
     snprintf(label, 32, "__cx_static_fn_%d", fi);
     return label;
 }
@@ -2068,6 +2138,9 @@ static int fe_callback_compatible(Fe *f, int a, int b) {
 
 static int fe_decl_shape(Fe *f, int type, char *name, int flags, int limit, int *cb);
 static int fe_callback_params(Fe *f, int ret_type, int ret_cb);
+static int fe_math_arity(const char *name);
+static int fe_numeric_declare(Fe *f, const char *name);
+static void fe_linux_extern_bind(Fe *f, struct FeFunction *fn);
 struct FeDarwinImport;
 static struct FeDarwinImport *fe_dimp_find(const char *name);
 static const struct FeDarwinImport *fe_dimp_find_unit(const char *name, int unit);
@@ -2183,8 +2256,8 @@ static int fe_skip_to(Fe *f, const char *stop, int depth);
 static int fe_decl_shape(Fe *f, int type, char *name, int flags, int limit, int *cb) {
     int base = type = fe_function_star(f, type, cb), nested = 0;
     type = fe_pointer_prefix(f, type);
-    /* A pointer to a typedef'd function pointer keeps the signature. */
-    if (*cb && type != base && (base != FT_VOID_PTR || type != base + FT_PTR)) { f->err = 1; return 0; }
+    /* Stars after a typedef'd function pointer keep the signature. */
+    if (*cb && type != base && (*cb < 0 || !fe_type_is_pointer(base))) { f->err = 1; return 0; }
     {
         /* `T (*(*name)(params))(ret_params)`: a pointer to a function that
            returns a function pointer. Its signature returns the inner one. */
@@ -3118,7 +3191,7 @@ static int fe_uneval_postfix(Fe *f, int ty, int *align, int *bits, int *sig,
             }
             if (!fe_eat(f, "]")) return 0;
             if (fe_int_type(idx)) ty = fe_type_element(f, ty);
-            else if (fe_int_type(ty)) ty = fe_type_element(f, idx);
+            else if (fe_int_type(ty)) { ty = fe_type_element(f, fe_type_decay(f, idx)); *sig = cb < 0 ? -cb : cb; }
             else return 0;
             f->call.types.indirect = 1;
             *bits = 0;
@@ -3233,6 +3306,7 @@ static int fe_uneval_atom(Fe *f, int *align, int *bits, int *sig, struct FeAddre
 named_atom: ;
         int id = fe_find_loc(f, name);
         int gid = id < 0 ? fe_find_glob(f, name) : -1;
+        int own_fn = id < 0 && gid < 0 && fe_program_fn(f, name);
         int64_t value = 0;
         if (id >= 0 && f->symbols.locals[id].storage == FE_LINKED_FUNCTION) {
             ty = FT_VOID_PTR;
@@ -3260,9 +3334,9 @@ named_atom: ;
             if (addr) { addr->align = 8; addr->place = 1; }
         } else if (f->cur_name && !strcmp(name, "__func__")) {
             ty = fe_type_array(f, fe_plain_char(f) | FT_CONST, (int)strlen(fe_func_name(f)) + 1);
-        } else if (!strcmp(name, "environ")) {
+        } else if (!own_fn && !strcmp(name, "environ")) {
             ty = fe_type_pointer(f, FT_PTR + fe_plain_char(f));
-        } else if (!strcmp(name, "errno")) {
+        } else if (!own_fn && !strcmp(name, "errno")) {
             ty = FT_INT;
             if (addr) { addr->align = 4; addr->place = 1; }
         } else if (fe_find_enum_any(f, name, &value, &ty)) {
@@ -3282,8 +3356,9 @@ named_atom: ;
                 return fe_uneval_postfix(f, ty, align, bits, sig, 0, 0, addr);
             }
             int fn = fe_find_fn(f, name);
+            fe_ws(f);
+            if (fn < 0 && *f->p != '(') fn = fe_numeric_declare(f, name);
             if (fn < 0) {
-                fe_ws(f);
                 int proto = fe_posix_proto(f, name);
                 if (!proto && (!f->audit_calls || *f->p != '(')) return 0;
                 int result = proto ? 0 : fe_builtin_type(f, name);
@@ -3366,7 +3441,7 @@ static int fe_uneval_unary(Fe *f, int *align, int *bits, int *sig, struct FeAddr
         else { ty = b ? 0 : fe_type_pointer(f, ty); *sig = cb; }
     } else if (op == '*') {
         if (addr) { fe_address_value(addr, ty); addr->place = 1; }
-        if (cb && ty == FT_VOID_PTR) *sig = cb < 0 ? cb : -cb;
+        if (cb && fe_param_identity(f, ty) == FT_VOID_PTR) { ty = FT_VOID_PTR; *sig = cb < 0 ? cb : -cb; }
         else {
             ty = fe_type_decay(f, ty);
             ty = fe_type_is_pointer(ty) ? fe_type_element(f, ty) : 0;
@@ -3377,12 +3452,14 @@ static int fe_uneval_unary(Fe *f, int *align, int *bits, int *sig, struct FeAddr
         ty = fe_type_is_pointer(ty) || fe_uneval_common(ty, b, FT_INT, 0) ? FT_INT : 0;
     } else if (op == '~') ty = fe_int_type(ty) ? fe_uneval_promote(ty, b) : 0;
     else if (op != 1) ty = fe_uneval_common(ty, b, FT_INT, 0);
+    else if (cb < 0) ty = 0;
     else if (!fe_type_is_pointer(ty) && !fe_uneval_common(ty, b, FT_INT, 0)) ty = 0;
     else if (!fe_is_atomic(ty) && fe_const_refuse(f, ty)) return 0;
     else if (fe_is_atomic(ty)) {
         if (!fe_atomic_update_op(f, ty, FB_ADD)) return 0;
         ty = fe_param_identity(f, ty);
     } else if (b) ty = fe_uneval_promote(ty, b);
+    if (op == 1) *sig = cb;
     *align = fe_type_align(f, ty);
     return ty;
 }
@@ -3432,7 +3509,15 @@ static int fe_cond_type(Fe *f, int a, int b, int *acb, int bcb, const char *left
     }
     if (ap && (!bp || (b == FT_VOID_PTR && !bcb && (a != b || *acb))) &&
         fe_cond_null(f, b, right, f->p, 0)) return a;
-    if (!ap || !bp || !fe_callback_compatible(f, *acb, bcb)) return 0;
+    if (!ap || !bp) return 0;
+    if (!fe_callback_compatible(f, *acb, bcb)) {
+        /* void * and a pointer to an object that leads to a function pointer: void *.  For void * and a pointer to a
+           function, which is FT_VOID_PTR with a signature, that is GNU C: ISO C gives them no common type. */
+        int left_void = !*acb && (fe_type_element(f, a) & ~FT_QUALS) == FT_VOID;
+        int right_void = !bcb && (fe_type_element(f, b) & ~FT_QUALS) == FT_VOID;
+        if (!left_void && !right_void) return 0;
+        *acb = 0;
+    }
     if (!fe_pointer_twins(f, a, b)) return fe_pointer_composite(f, a, b);
     int quals = (fe_object_quals(fe_type_element(f, a)) | fe_object_quals(fe_type_element(f, b))) & ~FT_ATOMIC;
     return fe_type_pointer(f, fe_type_qualify(f, FT_VOID, quals)); /* as GCC, which warns */
@@ -3495,14 +3580,15 @@ static int fe_uneval_expr(Fe *f, int *align, int *bits, int *sig, int min_prec, 
                 a = fe_param_identity(f, a);
             } else if (*bits) a = fe_uneval_promote(a, *bits);
         } else {
+            int own = *sig;
             *sig = 0;
             a = fe_type_decay(f, a);
             b = fe_type_decay(f, b);
             int ap = fe_type_is_pointer(a), bp = fe_type_is_pointer(b);
             if (prec == 11) a = fe_int_type(a) && fe_int_type(b) ? fe_uneval_promote(a, *bits) : 0;
             else if (prec == 12 && (ap || bp)) {
-                if (ap && fe_int_type(b)) {}
-                else if (bp && fe_int_type(a) && op == '+') a = b;
+                if (ap && fe_int_type(b)) *sig = own < 0 ? -own : own;
+                else if (bp && fe_int_type(a) && op == '+') { a = b; *sig = bs < 0 ? -bs : bs; }
                 else if (ap && bp && op == '-' && a == b) a = FT_LONG;
                 else return 0;
             } else if (prec <= 5 || prec == 9 || prec == 10) {
@@ -3668,6 +3754,8 @@ static int fe_attributes(Fe *f, struct FeAttrs *attrs, int context) {
             else attrs->priority[k] = (int)value + 1;
         } else if (!arg && !strcmp(attr, "ms_abi")) {
             attrs->ms_abi = 1;
+        } else if (!arg && context == FE_ATTR_FUNCTION && !strcmp(attr, "no_split_stack")) {
+            attrs->no_stack_check = 1;
         } else if (!arg && context == FE_ATTR_FUNCTION && !strcmp(attr, "weak")) {
             attrs->weak = 1;
         } else if (arg && (context == FE_ATTR_FUNCTION || context == FE_ATTR_OBJECT) && !strcmp(attr, "section")) {
@@ -3789,14 +3877,14 @@ static void fe_emit_stdio_float(FILE *out) {
  * Tape streams straight to the output; C needs a contiguous parser input. */
 struct FeRuntimeSpan { const char *from, *to; };
 
-static void fe_target_part(Fe *f, int part, const struct FeRuntimeSpan *spans, int n) {
-    const char *src = tape_stdio_text(part);
+static void fe_target_text(Fe *f, int part, const char *src, const struct FeRuntimeSpan *spans, int n) {
     char *dst = 0;
     if (part == 14) {
         size_t size = strlen(src) + 1;
         for (int i = 0; i < n; i++) size += strlen(spans[i].to);
         dst = malloc(size);
         if (!dst) { f->err = 1; return; }
+        free(f->file_runtime);
         f->file_runtime = dst;
     }
     for (int i = 0; i < n; i++) {
@@ -3825,8 +3913,13 @@ static void fe_target_part(Fe *f, int part, const struct FeRuntimeSpan *spans, i
     } else fputs(src, f->out);
 }
 
+static void fe_target_part(Fe *f, int part, const struct FeRuntimeSpan *spans, int n) {
+    fe_target_text(f, part, tape_stdio_text(part), spans, n);
+}
+
 /* Keep the Tape FILE layout and buffering. Darwin's errno is a four-byte
  * lvalue owned by libSystem, not the eight-byte Linux scratch cell.
+ * In a dynamic Linux image with threads (FE_CTX_HOST) it is the four bytes of the C library as well.
  * Windows' is the calling thread's int at the address _errno() returns; that call keeps r3-r5 and r7.
  * A failed _write (-1, so 1 here) has set it already. */
 static void fe_emit_stdout(Fe *f) {
@@ -3844,7 +3937,29 @@ static void fe_emit_stdout(Fe *f) {
     };
     if (f->win_pe) fe_target_part(f, 2, win, 1);
     else if (f->darwin) fe_target_part(f, 2, spans, sizeof spans / sizeof spans[0]);
+    else if (f->arena.ctx == FE_CTX_HOST) fe_target_part(f, 2, spans, 1);
     else fputs(tape_stdio_text(2), f->out);
+}
+
+/* The label of the runtime function NAME, or 0 and an error. */
+static const char *fe_runtime_label(Fe *f, const char *name, char label[32]) {
+    int limit = f->symbols.fn_limit;
+    f->symbols.fn_limit = 0;   /* a function of the runtime, not of the program */
+    int fi = fe_find_fn(f, name);
+    f->symbols.fn_limit = limit;
+    if (fi < 0) { f->err = 1; return 0; }
+    return fe_fn_label(f, fi, label);
+}
+
+/* From a helper of the formatter: calls NAME with the stream in r0. r0 to r2 and r7 are kept. */
+static int fe_stream_hook(Fe *f, char *out, size_t cap, const char *name) {
+    char label[32];
+    const char *target = fe_runtime_label(f, name, label);
+    if (!target) return -1;
+    return snprintf(out, cap, "imm r6 %d\nadd64 r7 r7 r6\nstore64 r7 0 r0\nstore64 r7 8 r1\nstore64 r7 16 r2\n"
+                    "imm r6 32\nadd64 r7 r7 r6\ncall %s\nimm r6 32\nsub64 r7 r7 r6\n"
+                    "load64 r0 r7 0\nload64 r1 r7 8\nload64 r2 r7 16\nimm r6 %d\nsub64 r7 r7 r6\n",
+                    FE_FRAME_SZ, target, FE_FRAME_SZ) < (int)cap ? 0 : -1;
 }
 
 static void fe_emit_stdio_helpers(Fe *f, int file) {
@@ -3854,16 +3969,41 @@ static void fe_emit_stdio_helpers(Fe *f, int file) {
        runtime of fopen and fdopen, and so may have such a stream. */
     char sync[512] = "", label[32];
     if (file) {
-        int limit = f->symbols.fn_limit;
-        f->symbols.fn_limit = 0;   /* a function of the runtime, not of the program */
-        int drop = fe_find_fn(f, "__cx_file_rdrop");
-        f->symbols.fn_limit = limit;
-        if (drop < 0) { f->err = 1; return; }
+        const char *drop = fe_runtime_label(f, "__cx_file_rdrop", label);
+        if (!drop) return;
         snprintf(sync, sizeof sync, "imm r6 %d\nadd64 r7 r7 r6\nstore64 r7 0 r0\nstore64 r7 8 r1\nstore64 r7 16 r2\n"
                  "mov r0 r2\nimm r1 1\nimm r6 32\nadd64 r7 r7 r6\ncall %s\nimm r6 32\nsub64 r7 r7 r6\n"
-                 "load64 r0 r7 0\nload64 r1 r7 8\nload64 r2 r7 16\nimm r6 %d\nsub64 r7 r7 r6\n.lea r6 __tape_sink\n.ld r2 r2 0 4\n",
-                 FE_FRAME_SZ, fe_fn_label(f, drop, label), FE_FRAME_SZ);
+                 "load64 r0 r7 0\nload64 r1 r7 8\nload64 r2 r7 16\nimm r6 %d\nsub64 r7 r7 r6\nimm r6 512\nadd64 r6 r7 r6\n.ld r2 r2 0 4\n",
+                 FE_FRAME_SZ, drop, FE_FRAME_SZ);
     }
+    if (f->posix_emitted & FPX_STREAMS) {
+        /* one formatted call is one unit of its stream */
+        char in[400], out_[400], start[480], end[600];
+        if (fe_stream_hook(f, in, sizeof in, "__cx_stream_in") || fe_stream_hook(f, out_, sizeof out_, "__cx_stream_out")) { f->err = 1; return; }
+        int host = f->arena.ctx == FE_CTX_HOST;
+        if (host) {
+            /* the lock may be left out: slot 504 of the helper frame keeps whether it was taken */
+            const char *use = fe_runtime_label(f, "__cx_stream_use", label);
+            if (!use) return;
+            snprintf(in, sizeof in, "imm r6 %d\nadd64 r7 r7 r6\nstore64 r7 0 r0\nstore64 r7 8 r1\nstore64 r7 16 r2\n"
+                     "imm r6 32\nadd64 r7 r7 r6\ncall %s\nimm r6 32\nsub64 r7 r7 r6\nstore64 r7 %d r0\n"
+                     "load64 r0 r7 0\nload64 r1 r7 8\nload64 r2 r7 16\nimm r6 %d\nsub64 r7 r7 r6\n",
+                     FE_FRAME_SZ, use, 504 - FE_FRAME_SZ, FE_FRAME_SZ);
+        }
+        snprintf(start, sizeof start, "__tape_fmt_start:\njumpz r0 __tfs_string\n%s__tfs_string:\n", in);
+        snprintf(end, sizeof end, "load64 r0 r6 24\nload64 r1 r6 0\njumpz r1 __tfe_string\n%sstore64 r6 8 r0\nmov r0 r1\n%s"
+                 "imm r6 512\nadd64 r6 r7 r6\nload64 r0 r6 8\n__tfe_string:\nret\n__tape_emit:\n",
+                 host ? "load64 r1 r7 504\njumpz r1 __tfe_string\nload64 r1 r6 0\n" : "", out_);
+        struct FeRuntimeSpan shared[4] = {
+            {"__tape_fmt_start:\n", start}, {"load64 r0 r6 24\nret\n__tape_emit:\n", end}, {".ld r2 r2 0 4\n", sync}
+        };
+        int n = 2 + !!file;
+        if (f->arena.ctx == FE_CTX_HOST) {
+            shared[n].from = ".lea r3 __cx_errno\nimm r4 75\nstore64 r3 0 r4\n";
+            shared[n++].to = ".lea r3 __cx_errno\nimm r4 75\n.st r3 0 r4 4\n";
+        }
+        fe_target_part(f, 3, shared, n);
+    } else {
     const struct FeRuntimeSpan spans[] = {
         {".ld r2 r2 0 4\n", sync},
         {".lea r3 __cx_errno\nimm r4 75\nstore64 r3 0 r4\n",
@@ -3877,9 +4017,10 @@ static void fe_emit_stdio_helpers(Fe *f, int file) {
     };
     /* Sink: stream handle (zero for a string), cursor, remaining data bytes, count or -1. */
     fe_target_part(f, 3, (f->win_pe ? win : spans) + !file, (f->win_pe ? 2 : f->darwin) + file);
+    }
     fprintf(out, "imm r6 %d\nadd64 r7 r7 r6\ncall __tape_stdout_append\n"
                  "imm r6 %d\nsub64 r7 r7 r6\nimm r3 -1\nne r3 r0 r3\n"
-                 "jumpz r3 __tem_error\n.lea r6 __tape_sink\nret\n", FE_FRAME_SZ, FE_FRAME_SZ);
+                 "jumpz r3 __tem_error\nimm r6 512\nadd64 r6 r7 r6\nret\n", FE_FRAME_SZ, FE_FRAME_SZ);
     fputs(tape_stdio_text(4), out);
     /* __tape_putchar(r0 = ch) */
     fputs(
@@ -3888,6 +4029,12 @@ static void fe_emit_stdio_helpers(Fe *f, int file) {
         "imm r1 240\nadd64 r0 r7 r1\nimm r1 1\ncall __tape_emit\nret\n"
         "__tape_print_cstr:\nmov r4 r0\ncall __tape_strnlen\nmov r1 r0\nmov r0 r4\n"
         "call __tape_emit\nret\n", out);
+    /* The same helpers for compiled code, which is one frame below them. */
+    static const char *const up[] = {"__tape_fmt_start", "__tape_file_fmt_start", "__tape_emit",
+                                     "__tape_print_cstr", "__tape_fmt_end", "__tsf_overflow"};
+    for (int i = 0; i < (int)(sizeof up / sizeof up[0]); i++)
+        fprintf(out, "%s_up:\nimm r6 %d\nadd64 r7 r7 r6\ncall %s\nimm r6 %d\nsub64 r7 r7 r6\nret\n",
+                up[i], FE_FRAME_SZ, up[i], FE_FRAME_SZ);
     fe_emit_stdio_float(out);
     /* The sized converters share a field writer: body, byte count, width,
      * flags, packed one/two-byte prefix, minimum body length in r0..r5. */
@@ -3898,7 +4045,7 @@ static void fe_emit_stdio_helpers(Fe *f, int file) {
 static void fe_emit_vformat(FILE *out, int fprintf_addr) {
     if (fprintf_addr) fprintf(out,
         "__tape_fprintf:\nstore64 r7 384 r1\nstore64 r7 392 r2\nimm r1 0\nimm r2 0\n"
-        "call __tape_file_fmt_start\nload64 r0 r7 384\nimm r1 16\nadd64 r1 r7 r1\n"
+        "call __tape_file_fmt_start_up\nload64 r0 r7 384\nimm r1 16\nadd64 r1 r7 r1\n"
         "load64 r2 r7 392\nimm r3 3\nshl64 r2 r2 r3\nadd64 r2 r7 r2\n"
         "imm r6 %d\nadd64 r7 r7 r6\ncall __tape_dynformat\nimm r6 %d\nsub64 r7 r7 r6\nret\n",
         FE_FRAME_SZ, FE_FRAME_SZ);
@@ -3934,7 +4081,7 @@ static void fe_emit_stdio_scan(Fe *f) {
          "mov r3 r0\nmov r4 r1\ncall _errno\nimm r2 34\n.st r0 0 r2 4\nmov r0 r3\nmov r1 r4\n"}
     };
     if (f->win_pe) fe_target_part(f, 9, win, 2);
-    else if (f->darwin) fe_target_part(f, 9, spans, sizeof spans / sizeof spans[0]);
+    else if (f->darwin || f->arena.ctx == FE_CTX_HOST) fe_target_part(f, 9, spans, sizeof spans / sizeof spans[0]);
     else fputs(tape_stdio_text(9), out);
     /* Current cursor, origin, assignment count, and field destination. */
     fputs(tape_stdio_text(10), out);
@@ -3942,7 +4089,7 @@ static void fe_emit_stdio_scan(Fe *f) {
 
 /* Reuse the native C-locale errno data and keep it out of other Tape
  * programs. A hole in the packed strings is an unknown errno. */
-static int fe_emit_stdio_perror(FILE *out, const char *libc, int win) {
+static int fe_emit_stdio_perror(FILE *out, const char *libc, int win, int shared) {
     const char *p = libc ? strstr(libc, "cx_perror_messages[] = {") : 0;
     if (!p) return -1;
     p = strchr(p, '{') + 1;
@@ -3981,16 +4128,18 @@ static int fe_emit_stdio_perror(FILE *out, const char *libc, int win) {
           "__tape_perror:\nstore64 r7 392 r0\n", out);
     fputs(win ? "call _errno\n.ld r0 r0 0 4\n" : ".lea r6 __cx_errno\n.ld r0 r6 0 4\n", out);
     fputs("imm r1 32\nshl64 r0 r0 r1\nshr64 r0 r0 r1\nstore64 r7 384 r0\n"
-          "call strerror\nstore64 r7 408 r0\n"
+          "imm r5 432\nadd64 r5 r7 r5\ncall __tse_text\nstore64 r7 408 r0\n"
           "imm r0 2\nimm r1 0\nimm r2 0\ncall __tape_fmt_start\n"
           "load64 r0 r7 392\njumpz r0 __tse_message\n.ld r1 r0 0 1\njumpz r1 __tse_message\n"
           "imm r1 -1\ncall __tape_print_cstr\n.lea r0 __tse_prefix\nimm r1 2\ncall __tape_emit\n"
           "__tse_message:\nload64 r0 r7 408\nimm r1 -1\ncall __tape_print_cstr\n"
           "imm r0 10\ncall __tape_putchar\n", out);
+    if (shared) fputs("call __tape_fmt_end\n", out);
     fputs(win ? "call _errno\nload64 r1 r7 384\n.st r0 0 r1 4\n"
                     : ".lea r6 __cx_errno\nload64 r0 r7 384\n.st r6 0 r0 4\n", out);
     fputs("imm r0 0\nret\n"
-          "strerror:\nstore64 r7 416 r0\nmov r3 r0\n", out);
+          /* r5: 32 bytes for the text of an unknown number; perror has its own */
+          "strerror:\n.lea r5 __tse_buf\n__tse_text:\nstore64 r7 424 r5\nstore64 r7 416 r0\nmov r3 r0\n", out);
     fprintf(out, "imm r2 %d\n", count);
     fputs("ult64 r2 r3 r2\njumpz r2 __tse_number\nimm r2 4\n"
           ".udiv r4 r3 r2\n.umod r3 r3 r2\n", out);
@@ -4005,10 +4154,10 @@ static int fe_emit_stdio_perror(FILE *out, const char *libc, int win) {
           "imm r3 1\nadd64 r0 r0 r3\nadd64 r0 r4 r0\n"
           "load64 r2 r7 400\nsub64 r3 r2 r3\njump __tse_lookup\n"
           "__tse_check:\n.ld r1 r0 0 1\njumpz r1 __tse_number\nret\n"
-          "__tse_number:\nimm r0 0\n.lea r1 __tse_buf\nimm r2 32\ncall __tape_fmt_start\n"
+          "__tse_number:\nimm r0 0\nload64 r1 r7 424\nimm r2 32\ncall __tape_fmt_start\n"
           ".lea r0 __tse_unknown\nimm r1 14\ncall __tape_emit\n"
           "load64 r0 r7 416\nimm r1 0\nimm r2 -1\nimm r3 0\nimm r4 100\ncall __tsf_field\n"
-          "call __tape_fmt_end\n.lea r0 __tse_buf\nret\n", out);
+          "call __tape_fmt_end\nload64 r0 r7 424\nret\n", out);
     return 0;
 }
 
@@ -4127,7 +4276,10 @@ static void fe_store_width(Fe *f, int width, const char *base, int off, const ch
 static const char *fe_global_label(Fe *f, int gid, char label[32]) {
     struct FeGlobal *g = &f->symbols.globals[gid];
     if (g->asm_name[0]) return g->asm_name;
-    if (!g->unit) return g->name;
+    if (!g->unit) {
+        int kind = fe_environ_kind(f, g);
+        return kind == 2 ? "__cx_void_environ" : kind ? g->name : fe_own_label(g->name);
+    }
     snprintf(label, 32, "__cx_static_obj_%d", gid);
     return label;
 }
@@ -4135,7 +4287,7 @@ static const char *fe_global_label(Fe *f, int gid, char label[32]) {
 static void fe_global_addr(Fe *f, const char *reg, int gid) {
     struct FeGlobal *g = &f->symbols.globals[gid];
     if (f->unit && !g->defined) g->ref_unit = f->unit;
-    if (!g->unit && !strcmp(g->name, "environ")) f->has_stdio = f->call.environ_used = 1;
+    if (fe_environ_kind(f, g)) f->call.environ_ref = 1;
     char label[32];
     fprintf(f->out, ".lea %s %s\n", reg, fe_global_label(f, gid, label));
     int a = g->align;
@@ -4143,9 +4295,46 @@ static void fe_global_addr(Fe *f, const char *reg, int gid) {
                       a - 1, reg, reg, -a, reg, reg);
 }
 
+/* Which execution context a function runs in. A context is a record of five words: the stack [lo, hi), then the
+ * address, the used bytes and the size of its arena.
+ *   FE_CTX_ONE    one context: the limit of the stack and the arena are globals.
+ *   FE_CTX_THREAD the program starts threads itself: __tape_exec_ctx_get gives the record, r12 or x28.
+ *   FE_CTX_TABLE  the host library may run its functions on threads that cx did not start: the record is found by
+ *                 the stack pointer, the main thread inline and any other stack in __cx_ctx_at.
+ *   FE_CTX_HOST   the same in a dynamic image: a thread without a record gets one at its first large local, and is
+ *                 known by its thread pointer. A coroutine or a signal stack borrows the record of its thread.
+ * Outside FE_CTX_ONE a function with an arena keeps the record in its frame. */
+enum { FE_CTX_SLOT = -48, FE_CTX_CURSOR = 24, FE_CTX_LIMIT = 32, FE_CTX_GUARD = 40, FE_CTX_NEWEST = 40, FE_CTX_NEXT = 48,
+       FE_CTX_SELF = 56, FE_REGION = 64 };
+/* Every second word of a jmp_buf from here on is free: beyond what .setjmp stores on arm64, and on x86_64 the upper half
+ * of an xmm register, which has no value of a Tape program. */
+#define FE_JUMP_WORDS (f->runtime->arm64 ? 160 : 104)
+
 static void fe_arena_addr(Fe *f, const char *dst, const char *tmp) {
+    if (f->arena.ctx) {
+        fprintf(f->out, "load64 %s r7 %d\nload64 %s %s 16\n", dst, FE_CTX_SLOT, dst, dst);
+        return;
+    }
     fprintf(f->out, ".lea %s __c_arena_mem\nimm %s %d\nadd64 %s %s %s\nimm %s %d\nand64 %s %s %s\n",
             dst, tmp, FE_MAX_ALIGN - 1, dst, dst, tmp, tmp, -FE_MAX_ALIGN, dst, dst, tmp);
+}
+
+/* The cursor of the arena goes back to the one in frame slot SLOT; r0 is kept. A record may be in use on several stacks
+ * (FE_CTX_HOST): the cursor must be where this function left it, in slot HAVE, and the thread the same. */
+static void fe_arena_reset(Fe *f, int slot, int have) {
+    if (f->arena.ctx == FE_CTX_HOST) {
+        int n = f->lbl_id++;
+        fprintf(f->out, "load64 r2 r7 %d\nload64 r3 r2 %d\nload64 r1 r7 %d\nsub64 r3 r3 r1\njumpz r3 __cu_%d\njump __c_ctx_mixed\n"
+                        "__cu_%d:\nload64 r1 r2 %d\njumpz r1 __cv_%d\n.lea r3 __cx_tp\nsub64 r3 r3 r1\njumpz r3 __cv_%d\n"
+                        "jump __c_ctx_mixed\n__cv_%d:\nload64 r1 r7 %d\n",
+                FE_CTX_SLOT, FE_CTX_CURSOR, have, n, n, FE_CTX_SELF, n, n, n, slot);
+        /* the oldest region that ends starts at the restored cursor */
+        if (f->arena.regions) fprintf(f->out, "load64 r3 r2 16\nadd64 r3 r3 r1\nload64 r3 r3 8\nstore64 r2 %d r3\n", FE_CTX_NEWEST);
+        fprintf(f->out, "store64 r2 %d r1\n", FE_CTX_CURSOR);
+        return;
+    }
+    if (f->arena.ctx) fprintf(f->out, "load64 r2 r7 %d\nload64 r1 r7 %d\nstore64 r2 %d r1\n", FE_CTX_SLOT, slot, FE_CTX_CURSOR);
+    else fprintf(f->out, ".lea r2 __c_arena_cur\nload64 r1 r7 %d\nstore64 r2 0 r1\n", slot);
 }
 
 static void fe_fixed_addr(Fe *f, const char *dst, const char *tmp, int off) {
@@ -4203,7 +4392,7 @@ static void fe_stdio_call(Fe *f, const char *name) {
 }
 
 static void fe_stdio_start(Fe *f, int fd) {
-    fprintf(f->out, "imm r0 %d\nimm r1 0\nimm r2 0\ncall __tape_fmt_start\n", fd);
+    fprintf(f->out, "imm r0 %d\nimm r1 0\nimm r2 0\ncall __tape_fmt_start_up\n", fd);
 }
 
 static int fe_spill_arg(Fe *f) {
@@ -4294,16 +4483,20 @@ enum { FE_WIDE_FMT_CAP = 18000 };
 
 static void fe_wide_format_call(Fe *f, int flags, char spec) {
     f->numeric_need |= FE_WIDE_FORMAT;
+    /* above every live slot, also those of a frame beyond the helper space */
+    int text = f->next_off > FE_FMT_WIDE_OFF ? (f->next_off + 15) & -16 : FE_FMT_WIDE_OFF;
+    fe_need(f, text + FE_WIDE_FMT_CAP);
     fprintf(f->out, "store64 r7 %d r0\nstore64 r7 %d r2\nimm r3 32\nshl64 r1 r1 r3\n"
-                    "imm r3 %d\nor64 r1 r1 r3\nstore64 r7 %d r1\n"
-                    ".lea r0 __tape_wide_buffer\nimm r1 %d\n",
-            FE_FRAME_SZ + 16, FE_FRAME_SZ + 32, flags * 256 + spec, FE_FRAME_SZ + 24, FE_WIDE_FMT_CAP);
+                    "imm r3 %d\nor64 r1 r1 r3\nstore64 r7 %d r1\n",
+            FE_FRAME_SZ + 16, FE_FRAME_SZ + 32, flags * 256 + spec, FE_FRAME_SZ + 24);
+    fe_wide_addr(f, "r0", text);
+    fprintf(f->out, "imm r1 %d\n", FE_WIDE_FMT_CAP);
     fe_wide_arg(f, 5, fe_wide_mode(f));
     fe_stdio_call(f, "__tape_wide_fmt");
     int fail = f->lbl_id++, end = f->lbl_id++;
     fprintf(f->out, "imm r2 %d\nult64 r2 r0 r2\njumpz r2 L%d\n"
-                    "mov r1 r0\n.lea r0 __tape_wide_buffer\ncall __tape_emit\njump L%d\n"
-                    "L%d:\ncall __tsf_overflow\nL%d:\n", FE_WIDE_FMT_CAP, fail, end, fail, end);
+                    "mov r1 r0\nimm r0 %d\nadd64 r0 r7 r0\ncall __tape_emit_up\njump L%d\n"
+                    "L%d:\ncall __tsf_overflow_up\nL%d:\n", FE_WIDE_FMT_CAP, fail, text, end, fail, end);
 }
 
 /* Validate literal directives before emitting their specialized calls. */
@@ -4359,13 +4552,13 @@ static void fe_format(Fe *f, int mode, int checked) {
     f->has_stdio = 1;
     if (!mode) fe_stdio_start(f, 1);
     else if (mode == 3) {
-        fprintf(f->out, "load64 r0 r7 %d\nimm r1 0\nimm r2 0\ncall __tape_file_fmt_start\n", dst);
+        fprintf(f->out, "load64 r0 r7 %d\nimm r1 0\nimm r2 0\ncall __tape_file_fmt_start_up\n", dst);
     }
     else {
         fprintf(f->out, "imm r0 0\nload64 r1 r7 %d\n", dst);
         if (mode == 1) fprintf(f->out, "load64 r2 r7 %d\n", cap);
         else fprintf(f->out, "imm r2 -1\n");
-        fprintf(f->out, "call __tape_fmt_start\n");
+        fprintf(f->out, "call __tape_fmt_start_up\n");
     }
     if (fmt_off >= 0) {
         if (nargs) {
@@ -4397,7 +4590,7 @@ static void fe_format(Fe *f, int mode, int checked) {
             while (i < flen && fmt[i] && fmt[i] != '%') i++;
             int sid = fe_add_str(f, fmt + begin, i - begin, 0);
             if (sid < 0) return;
-            fprintf(f->out, ".lea r0 __s%d\nimm r1 %d\ncall __tape_emit\n", sid, i - begin);
+            fprintf(f->out, ".lea r0 __s%d\nimm r1 %d\ncall __tape_emit_up\n", sid, i - begin);
             continue;
         }
         i++;
@@ -4464,7 +4657,7 @@ static void fe_format(Fe *f, int mode, int checked) {
             fe_stdio_call(f, strchr("fFeEgG", spec) ? "__tsf_float" : "__tsf_field");
         }
     }
-    fprintf(f->out, "call __tape_fmt_end\n");
+    fprintf(f->out, "call __tape_fmt_end_up\n");
     if (checked) fprintf(f->out, "load64 r1 r7 %d\nult64 r0 r0 r1\nimm r1 1\nxor64 r0 r0 r1\n", cap);
     f->next_off = sp;
     f->last_dbl = 0; f->last_uns = 0; f->last_u32 = 0;
@@ -4501,7 +4694,7 @@ static void fe_vformat(Fe *f, int mode) {
             if (mode == 1) fprintf(f->out, "load64 r2 r7 %d\n", cap);
             else fprintf(f->out, "imm r2 -1\n");
         }
-        fprintf(f->out, "call %s\n", mode == 3 ? "__tape_file_fmt_start" : "__tape_fmt_start");
+        fprintf(f->out, "call %s\n", mode == 3 ? "__tape_file_fmt_start_up" : "__tape_fmt_start_up");
     }
     fprintf(f->out, "load64 r0 r7 %d\nload64 r1 r7 %d\n", fmt, va);
     fe_stdio_call(f, "__tape_vformat");
@@ -4781,16 +4974,16 @@ static int fe_stdio_builtin(Fe *f, const char *name) {
             if (op == 3) {
                 if (!fe_eat(f, ",")) { f->err = 1; return 1; }
                 fe_assign_value(f);
-                fputs("imm r1 0\nimm r2 0\ncall __tape_fmt_start\n", f->out);
+                fputs("imm r1 0\nimm r2 0\ncall __tape_fmt_start_up\n", f->out);
             } else fe_stdio_start(f, 1);
             tf_ld64(f->out, off);
             if (op == 1) fe_stdio_call(f, "__tape_putchar");
-            else fprintf(f->out, "imm r1 -1\ncall __tape_print_cstr\n");
+            else fprintf(f->out, "imm r1 -1\ncall __tape_print_cstr_up\n");
             if (op == 2) {
                 fprintf(f->out, "imm r0 10\n");
                 fe_stdio_call(f, "__tape_putchar");
             }
-            fprintf(f->out, "call __tape_fmt_end\n");
+            fprintf(f->out, "call __tape_fmt_end_up\n");
             if (op == 1) {
                 int end = f->lbl_id++;
                 fprintf(f->out, "imm r1 0\nsle64 r1 r0 r1\njumpz r1 L%d\njump L%d\n"
@@ -4970,6 +5163,27 @@ static void fe_ms_shape(char *out, size_t cap, int nargs, uint32_t dbl, uint32_t
     snprintf(out, cap, "n%d.d%x.f%x.r%d.v%d", nargs, (unsigned)dbl, (unsigned)flt, ret, variadic ? 1 : 0);
 }
 
+/* The value of function NAME (index FI or -1) that no foreign code can call, in a program that maps code: its guard
+ * __cxsvr.<n>.<label>.  Foreign code that calls it, however it got it, runs __c_trap<n>; a pointer call of the
+ * program finds the function through the word before the guard.  One trap a function keeps one value a function. */
+static void fe_raw_address(Fe *f, const char *reg, const char *name, int n, const char *label, int fi) {
+    char where[sizeof f->traps->where], alias[32];
+    snprintf(where, sizeof where, "function %.*s", n, name);
+    int k = 0, len = label ? (int)strlen(label) : n;
+    while (k < f->ntraps && (f->traps[k].kind != FE_TRAP_NO_ENTRY || strcmp(f->traps[k].where, where))) k++;
+    if (k == f->ntraps) {
+        k = fe_trap(f, FE_TRAP_NO_ENTRY, 0);
+        if (k < 0) { f->err = 1; return; }
+        snprintf(f->traps[k].where, sizeof f->traps[k].where, "%s", where);
+    }
+    if (fi >= 0 && len > 40) {
+        f->symbols.functions[fi].sv_alias = 1;
+        len = snprintf(alias, sizeof alias, "__svf%d", fi);
+        label = alias;
+    }
+    fprintf(f->out, ".lea %s __cxsvr.%d.%.*s\n", reg, k, len, label ? label : name);
+}
+
 /* the address of a builtin usable as a value (fprintf, getc, popen, execl and the others below): its MS entry on
  * win/x86_64, its host entry with host pointer values, else its runtime label; 0 for any other name */
 static int fe_builtin_address(Fe *f, const char *reg, const char *name, int n) {
@@ -5003,12 +5217,17 @@ static int fe_builtin_address(Fe *f, const char *reg, const char *name, int n) {
     }
     if (f->win_x64) fprintf(f->out, ".lea %s __cxmse.%s.%.*s\n", reg, shape, label ? (int)strlen(label) : n, label ? label : name);
     else if (f->sysv_host && sv_shape) fprintf(f->out, ".lea %s __cxsve.%s.%.*s\n", reg, sv_shape, label ? (int)strlen(label) : n, label ? label : name);
+    else if (f->sysv_host && f->sv.maps_code) fe_raw_address(f, reg, name, n, label, -1);
     else fprintf(f->out, ".lea %s %.*s\n", reg, label ? (int)strlen(label) : n, label ? label : name);
     return 1;
 }
 
 static int fe_sv_shape(Fe *f, char *out, size_t cap, const FeCallback *sig, int nargs, uint32_t dbl, uint32_t flt,
-                       uint32_t word);
+                       uint32_t word, const int *records);
+
+/* A symbol has at most 63 bytes: "__cxsve." + shape + "." + "__svf<n>".  In a program that maps code a longer shape
+ * stays in the Tape convention, in the function's value and in the call alike; the call checks its target. */
+static int fe_code_shape(const char *shape) { return strlen(shape) <= 42; }
 
 /* the value of function FI as a pointer: its MS entry on win/x86_64, its SysV entry on lnx/x86_64 with
  * host libraries, else its label */
@@ -5018,15 +5237,22 @@ static void fe_fn_address(Fe *f, const char *reg, int fi) {
     const struct FeFunction *fn = &f->symbols.functions[fi];
     const FeCallback *sig = fe_signature(f, fn->cb);
     if (f->sysv_host && strcmp(fn->name, "__tape_linux_sigret")) {
-        if (fn->cb && sig->variadic && f->sv_args && !f->win_pe && !(f->darwin && f->sysv_host == 2)) {
+        if (fn->cb && sig->variadic && f->sv.args && !f->sv.maps_code && !f->win_pe && !(f->darwin && f->sysv_host == 2)) {
             /* a host caller passes variadic arguments by class; CX reads them by slot */
             fprintf(stderr, "cx: CXM-sysv-variadic-callback: %s is variadic and cannot be called from host code\n", fn->name);
             f->err = 1;
             return;
         }
-        if (!fn->cb || sig->variadic || !fe_sv_shape(f, shape, sizeof shape, sig, sig->nargs, sig->pdbl, sig->pflt, 0)) {
-            fprintf(f->out, ".lea %s %s\n", reg, target);
+        if (!fn->cb || sig->variadic || !fe_sv_shape(f, shape, sizeof shape, sig, sig->nargs, sig->pdbl, sig->pflt, 0, 0) ||
+            (f->sv.maps_code && !fe_code_shape(shape))) {
+            if (f->sv.maps_code) fe_raw_address(f, reg, fn->name, (int)strlen(fn->name), target, fi);
+            else fprintf(f->out, ".lea %s %s\n", reg, target);
             return;
+        }
+        if (f->sv.maps_code && 8 + strlen(shape) + 1 + strlen(target) > 63) {
+            f->symbols.functions[fi].sv_alias = 1;
+            snprintf(label, sizeof label, "__svf%d", fi);
+            target = label;
         }
         if (8 + strlen(shape) + 1 + strlen(target) > 63) {
             fprintf(stderr, "cx: CXM-sysv-fnptr: the SysV entry name of %s exceeds 63 bytes\n", fn->name);
@@ -5161,11 +5387,11 @@ static int fe_sv_record(Fe *f, int type, char *out) {
 }
 
 /* the shape of a call of NARGS arguments of SIG (DBL / FLT: the floating arguments as passed; WORD: the 4-byte
- * integers among those without a prototype) into OUT; 0 when it has no SysV shape (long double, or too long for a
+ * integers among those without a prototype; RECORDS: the types of the records among those) into OUT; 0 when it has no SysV shape (long double, or too long for a
  * 63-byte symbol).  osx/arm64 packs named stack arguments, so an INTEGER one there is w, h or b when it has 4, 2 or
  * 1 bytes; '_' comes before the first unnamed argument. */
 static int fe_sv_shape(Fe *f, char *out, size_t cap, const FeCallback *sig, int nargs, uint32_t dbl, uint32_t flt,
-                       uint32_t word) {
+                       uint32_t word, const int *records) {
     if (nargs >= FE_MAX_ARGS || sig->ret_dbl == FE_FWIDE || cap < 64) return 0;
     char *o = out, *end = out + 40;
     int rec = fe_sv_record(f, sig->ret_type, o);
@@ -5177,7 +5403,7 @@ static int fe_sv_shape(Fe *f, char *out, size_t cap, const FeCallback *sig, int 
     for (int i = 0; i < nargs; i++) {
         if (o >= end) return 0;
         if (apple && sig->variadic && i == sig->nargs) *o++ = '_', apple = 0;
-        int type = i < sig->nargs ? sig->params[2 * i] : 0;
+        int type = i < sig->nargs ? sig->params[2 * i] : records ? records[i] : 0;
         if (type && fe_type_fp(type) == FE_FWIDE) return 0;
         int arec = type ? fe_sv_record(f, type, o) : 0;
         if (arec < 0) return 0;
@@ -5255,6 +5481,7 @@ static int fe_posix_arg_type(const char *callee, int arg) {
     return 0;
 }
 
+static int fe_ctx_thread_start(Fe *f);
 static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int implicit_slot) {
     const char *args = f->p;
     int sig_id = !cb && fi >= 0 ? f->symbols.functions[fi].cb : cb;
@@ -5277,7 +5504,8 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
     int sv_ok = !name && f->sysv_host;
     /* Clang code reads a char or short argument as an int: x86_64 SysV and macOS ARM64 pointer calls, macOS imports */
     int host_ext = name ? f->darwin && fe_dimp_find_unit(name, f->unit) : f->sysv_host == 1 || (f->sysv_host == 2 && f->darwin);
-    if (sv_ok) f->sv_args++;
+    int records[FE_MAX_ARGS] = {0}; /* the types of the records passed without a parameter */
+    if (sv_ok) f->sv.args++;
     int type = sig->ret_type, ret = fe_type_sid(f, type);
     int result = base, big_result = -1, arg_off[FE_MAX_ARGS];
     int ovf_op = fi < 0 ? fe_overflow_generic(name) : 0, ovf_ty[3] = {0, 0, 0};
@@ -5320,12 +5548,13 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
                 int sid = f->place ? fe_type_sid(f, f->last_type) : -1;
                 int variadic = sig->nargs < 0 || (sig->variadic && nargs >= sig->nargs);
                 if (sid >= 0 && variadic) {
-                    if (sv_ok) {
+                    if (sv_ok && !f->sv.maps_code) {
                         fputs("cx: CXM-sysv-fnptr: a record passed by value through a variadic function pointer\n", stderr);
                         f->err = 1;
                         break;
                     }
                     if (fe_flag_record(f, sid)) { fe_atomic_error(f, "atomic_flag argument"); break; }
+                    records[nargs] = f->last_type;
                     if (f->win_x64 && (ms_ok || sig->variadic) && fe_ms_slot_record(f, sid)) {
                         /* a host caller or callee has this record itself in the slot, so va_arg reads it there */
                         fe_ms_record_arg(f, sid);
@@ -5403,7 +5632,7 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
         } while (fe_eat(f, ","));
         if (!fe_eat(f, ")")) f->err = 1;
     }
-    if (sv_ok) f->sv_args--;
+    if (sv_ok) f->sv.args--;
     if (ovf_op && !f->err && nargs == 3) {
         /* __builtin_*_overflow(a, b, r) -> __cx_overflow(a, b, r, desc). */
         int rt = fe_type_is_pointer(ovf_ty[2]) ? fe_type_element(f, ovf_ty[2]) & ~FT_QUALS : 0;
@@ -5442,12 +5671,14 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
         tf_ld64(f->out, arg_off[0]);
         fprintf(f->out, "load64 r1 r7 %d\n", arg_off[1]);
     }
+    int ctx_start = 0;
     if (name && tape_linux_thread_op(name) == TAPE_THREAD_START) {
         if (!f->runtime || f->darwin || nargs != 5 || !cb || sig->nargs != 5 || sig->variadic) {
             f->err = 1;
             return;
         }
         f->thread_referenced = 1;
+        ctx_start = fe_ctx_thread_start(f);
     }
     /* The first two arguments travel in registers. Place the rest above
      * the last spill, never over a live record or the indirect target. */
@@ -5499,7 +5730,7 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
                 fprintf(f->out, "call %s\n", target);
             }
         }
-        else fprintf(f->out, "call %s\n", target);
+        else fprintf(f->out, "call %s\n", ctx_start ? "__cx_ctx_thread_start" : target);
     } else {
         if (!member || ms_ok) fprintf(f->out, "load64 r5 r7 %d\n", callee - stride);
         fprintf(f->out, "imm r2 %d\n", nargs);
@@ -5508,19 +5739,26 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
             char shape[96];
             fe_ms_shape(shape, sizeof shape, nargs, ms_dbl, ms_flt, fe_ms_ret(f, sig), sig->variadic || sig->nargs < 0);
             fprintf(f->out, "call __cxms.%s\n", shape);
-        } else if (sv_ok && !(f->win_pe && sig->variadic) && fe_sv_shape(f, sv_shape, sizeof sv_shape, sig, nargs, ms_dbl, ms_flt, sv_word)) {
+        } else if (sv_ok && !(f->win_pe && sig->variadic) &&
+                   ((fe_sv_shape(f, sv_shape, sizeof sv_shape, sig, nargs, ms_dbl, ms_flt, sv_word, records) &&
+                     (!f->sv.maps_code || sig->variadic || fe_code_shape(sv_shape))) || (f->sv.maps_code && (*sv_shape = 0, 1)))) {
             if (member) fprintf(f->out, "load64 r5 r7 %d\n", callee - stride);
-            if (sig->variadic) {
-                /* Variadic CX functions are emitted as raw Tape labels (no SysV entry stub),
-                 * while dlsym/host variadic targets and section(".text") machine code live
-                 * outside [__entry, __cx_code_end). Dispatch by code range so both work. */
-                int lbl_sv = f->lbl_id++, lbl_cx = f->lbl_id++, lbl_done = f->lbl_id++;
+            if (sig->variadic || !*sv_shape) {
+                /* A variadic CX function, or one whose shape has no SysV entry, has the Tape convention; any other
+                 * target, as code of a host library or in mapped memory, has that of the platform.  A program that
+                 * maps code gives such a function out as a guard, between __cx_sv_raw and __cx_sv_end; the function
+                 * is at the guard + the (negative) word before it.  Else its value is its label, before
+                 * __cx_code_end.  A target of the platform that cannot get this call stops the program. */
+                int lbl_sv = f->lbl_id++, lbl_cx = f->lbl_id++, lbl_done = f->lbl_id++, maps = f->sv.maps_code;
                 fprintf(f->out,
-                        ".lea r6 __entry\nule64 r3 r6 r5\njumpz r3 L%d\n"
-                        ".lea r6 __cx_code_end\nule64 r3 r6 r5\njumpz r3 L%d\n"
-                        "L%d:\ncall __cxsvs.%s\njump L%d\n"
-                        "L%d:\ncallr r5\nL%d:\n",
-                        lbl_sv, lbl_cx, lbl_sv, sv_shape, lbl_done, lbl_cx, lbl_done);
+                        ".lea r6 %s\nule64 r3 r6 r5\njumpz r3 L%d\n"
+                        ".lea r6 %s\nule64 r3 r6 r5\njumpz r3 L%d\nL%d:\n",
+                        maps ? "__cx_sv_raw" : "__entry", lbl_sv, maps ? "__cx_sv_end" : "__cx_code_end", lbl_cx, lbl_sv);
+                if (*sv_shape) fprintf(f->out, "call __cxsvs.%s\njump L%d\n", sv_shape, lbl_done);
+                else fprintf(f->out, "jump __c_trap%d\n", fe_trap(f, FE_TRAP_HOST, f->p));
+                fprintf(f->out, "L%d:\n", lbl_cx);
+                if (maps) fprintf(f->out, "imm r3 4\nsub64 r6 r5 r3\n.ld r6 r6 0 4\nadd64 r5 r5 r6\nimm r3 4294967296\nsub64 r5 r5 r3\n");
+                fprintf(f->out, "callr r5\nL%d:\n", lbl_done);
             } else {
                 fprintf(f->out, "call __cxsvs.%s\n", sv_shape);
             }
@@ -6284,12 +6522,116 @@ static void fe_clear_cache(Fe *f) {
     fe_tag(f, FT_VOID);
 }
 
+/* void __builtin_cx_altstack(void *lo, void *hi) after its '(': [lo, hi) is the alternate signal stack of the
+ * calling thread, (0, 0) is none. A checked entry on it has lo as its limit (__c_altset, __c_sko). Windows has no
+ * check of its own, so the bounds are only evaluated. The range is a global while only one thread can have one. */
+static void fe_altstack(Fe *f) {
+    int off[2], first = f->next_off;
+    for (int i = 0; i < 2; i++) {
+        fe_assign_value(f);
+        if (f->err || f->last_dbl || !fe_eat(f, i ? ")" : ",")) { f->err = 1; return; }
+        off[i] = fe_spill_arg(f);
+    }
+    f->next_off = first;
+    fe_tag(f, FT_VOID);
+    if (!f->runtime || f->win_pe || !f->hw_stack) return;
+    if (f->arena.ctx >= FE_CTX_TABLE) {
+        fprintf(f->out, "load64 r0 r7 %d\nload64 r1 r7 %d\ncall __cx_ctx_altset\n", off[0], off[1]);
+        return;
+    }
+    if (f->thread_start) {
+        fputs("cx: CXM-tape-altstack-thread: __builtin_cx_altstack in a program that starts threads\n", stderr);
+        f->err = 1;
+        return;
+    }
+    f->call.alt_stack = 1;
+    fprintf(f->out, "load64 r0 r7 %d\nload64 r1 r7 %d\ncall __c_altset\n", off[0], off[1]);
+}
+
+/* void *__builtin_cx_contexts(void *table) after its '(', for sys.foreignrun: the entry of the main thread. TABLE,
+ * if not 0, is what finds all others (struct __cx_ctx_table of cx_tape_runtime.src). 0 without FE_CTX_TABLE. */
+static void fe_contexts(Fe *f) {
+    fe_assign_value(f);
+    if (f->err || f->last_dbl || !fe_eat(f, ")")) { f->err = 1; return; }
+    fputs(f->arena.ctx >= FE_CTX_TABLE ? "call __cx_ctx_register\n" : "imm r0 0\n", f->out);
+    fe_tag(f, FT_VOID_PTR);
+}
+
+/* The operands that wait while setjmp is called, in the frame slots from expr_off up (POS < 0: save, else the restore from
+ * there): the code between setjmp and a longjmp uses those slots again. */
+static int fe_setjmp_operands(Fe *f, int pos) {
+    int save = pos < 0, words = 0;
+    for (int pass = !save; pass < 2 && !f->err; pass++) {
+        if (pass && save) {
+            if (!words) return -1;
+            FeArena *a = &f->arena;
+            pos = fe_aligned(a->fixed_bytes, 8);
+            if (words > (FE_ARENA_CAP - pos) / 8) { f->err = 1; return -1; }
+            a->fixed_bytes = pos + words * 8;
+            a->used = a->needed = 1;
+            fprintf(f->out, "L%d:\n", f->lbl_id++); /* a pending tpush becomes a store */
+        }
+        if (pass) fe_fixed_addr(f, "r4", "r1", pos);
+        words = 0;
+        for (int at = f->call.expr_off; at < f->next_off; ) {
+            int next = f->next_off, end = 0;
+            for (int i = 0; i < f->symbols.nlocs; i++) { /* the objects of a statement expression keep their values */
+                struct FeLocal *v = &f->symbols.locals[i];
+                if (v->storage != FE_IN_FRAME) continue;
+                int stop = fe_aligned(v->off + fe_type_size(f, v->type), 8);
+                if (v->off <= at && at < stop) end = stop;
+                else if (v->off > at && v->off < next) next = v->off;
+            }
+            if (end) { at = end; continue; }
+            for (; at < next; at += 8, words++)
+                if (pass) fprintf(f->out, save ? "load64 r1 r7 %d\nstore64 r4 %d r1\n" : "load64 r1 r4 %d\nstore64 r7 %d r1\n",
+                                  save ? at : words * 8, save ? words * 8 : at);
+        }
+    }
+    return pos;
+}
+
+static int fe_vm_end(Fe *f, int vm);
 static int fe_memory_builtin(Fe *f, const char *name) {
     if (!strcmp(name, "setjmp")) {
+        const char *refusal = fe_setjmp_refusal(g_fe_body, f->p);
+        if (refusal) {
+            fprintf(stderr, "cx: CXM-setjmp-store %s\n", refusal);
+            f->err = 1;
+            return 1;
+        }
+        int operands = fe_setjmp_operands(f, -1);
         fe_assign_value(f);
         if (f->err || !fe_eat(f, ")")) { f->err = 1; return 1; }
+        int keep = f->next_off, env = f->arena.regions ? fe_spill_arg(f) : 0;
+        f->next_off = keep;
         fprintf(f->out, "call .setjmp\n");
+        if (f->arena.regions) {
+            /* what __cx_ctx_jump compares with, in the words from FE_JUMP_WORDS on; written after the first return only,
+               because .setjmp writes the whole buffer on x86_64 */
+            int n = f->lbl_id++;
+            fprintf(f->out, "jumpz r0 __csj_%d\njump __csk_%d\n__csj_%d:\nload64 r0 r7 %d\n", n, n, n, env);
+            if (f->arena.unchecked) fprintf(f->out, "imm r1 0\nstore64 r0 %d r1\n", FE_JUMP_WORDS);
+            else {
+                f->arena.used = f->arena.needed = 1;
+                fprintf(f->out, "load64 r2 r7 %d\nload64 r1 r2 %d\nstore64 r0 %d r1\nload64 r1 r2 %d\njumpz r1 __csh_%d\n"
+                                "load64 r1 r1 16\n__csh_%d:\nstore64 r0 %d r1\nload64 r1 r2 %d\nstore64 r0 %d r1\nstore64 r0 %d r7\n",
+                        FE_CTX_SLOT, FE_CTX_NEXT, FE_JUMP_WORDS, FE_CTX_NEWEST, n, n, FE_JUMP_WORDS + 16, FE_CTX_CURSOR,
+                        FE_JUMP_WORDS + 32, FE_JUMP_WORDS + 48);
+            }
+            fprintf(f->out, "imm r0 0\n__csk_%d:\n", n);
+        }
+        if (!f->arena.regions && f->hw_stack && f->runtime && !f->arena.unchecked) {
+            /* The functions that longjmp leaves do not give their arena back. */
+            int label = f->lbl_id++;
+            f->arena.used = f->arena.cursor = 1;
+            fprintf(f->out, "jumpz r0 __csj_%d\n", label);
+            fe_arena_reset(f, fe_vm_end(f, f->arena.vm), 0);
+            fprintf(f->out, "__csj_%d:\n", label);
+        }
+        if (operands >= 0) fe_setjmp_operands(f, operands);
         fe_tag(f, FT_INT);
+
         return 1;
     }
     if (!strcmp(name, "longjmp")) {
@@ -6299,6 +6641,10 @@ static int fe_memory_builtin(Fe *f, const char *name) {
         int env = fe_spill_arg(f);
         fe_assign_value(f);
         if (f->err || !fe_eat(f, ")")) { f->err = 1; return 1; }
+        if (f->arena.regions) {
+            int value = fe_spill_arg(f);
+            fprintf(f->out, "load64 r0 r7 %d\nimm r1 %d\nadd64 r0 r0 r1\ncall __cx_ctx_jump\nload64 r0 r7 %d\n", env, FE_JUMP_WORDS, value);
+        }
         f->next_off = first;
         fprintf(f->out, "mov r1 r0\nload64 r0 r7 %d\ncall .longjmp\n", env);
         fe_tag(f, FT_VOID);
@@ -6339,7 +6685,7 @@ enum { FE_NUM_DEC = 1, FE_NUM_TRIG = 2, FE_NUM_MATH = 4, FE_NUM_EXTRA = 8, FE_NU
 
 static const struct FeNumericCall {
     const char *name, *entry;
-    int need, argc, integer;
+    int need, argc, integer, single;
 } fe_numeric_calls[] = {
     {"strtod", "__tape_strtod", FE_NUM_DEC, 2, 3},
     {"strtof", "__tape_strtof", FE_NUM_DEC, 2, 3},
@@ -6373,6 +6719,23 @@ static const struct FeNumericCall {
     {"log10", "__tap_log10", FE_NUM_EXTRA, 1, 0},
     {"fabs", 0, 0, 1, 0},
     {"__tape_trig_limb", 0, FE_NUM_TRIG, 1, 1},
+    /* float functions: the binary64 function, its result rounded */
+    {"sinf", "__tap_sin", FE_NUM_TRIG, 1, 0, 1},
+    {"cosf", "__tap_cos", FE_NUM_TRIG, 1, 0, 1},
+    {"tanf", "__tap_tan", FE_NUM_TRIG, 1, 0, 1},
+    {"expf", "__tap_exp", FE_NUM_MATH, 1, 0, 1},
+    {"logf", "__tap_log", FE_NUM_MATH, 1, 0, 1},
+    {"floorf", "__tap_floor", FE_NUM_EXTRA, 1, 0, 1},
+    {"ceilf", "__tap_ceil", FE_NUM_EXTRA, 1, 0, 1},
+    {"fabsf", 0, 0, 1, 0, 1},
+    {"roundf", "__tap_round", FE_NUM_EXTRA, 1, 0, 1},
+    {"truncf", "__tap_trunc", FE_NUM_EXTRA, 1, 0, 1},
+    {"powf", "__tap_pow", FE_NUM_MATH, 2, 0, 1},
+    {"fmaxf", "__tap_fmax", FE_NUM_EXTRA, 2, 0, 1},
+    {"fminf", "__tap_fmin", FE_NUM_EXTRA, 2, 0, 1},
+    {"fmodf", "__tap_fmod", FE_NUM_MATH, 2, 0, 1},
+    {"hypotf", "__tap_hypot", FE_NUM_EXTRA, 2, 0, 1},
+    {"atan2f", "__tap_atan2", FE_NUM_MATH, 2, 0, 1},
 };
 
 static const struct FeNumericCall *fe_numeric_row(const char *name) {
@@ -6404,8 +6767,11 @@ static int fe_numeric_builtin(Fe *f, const char *name) {
     for (int i = 0; i < n; i++) {
         fe_assign_value(f);
         if (f->err || !fe_eat(f, i + 1 == n ? ")" : ",")) { f->err = 1; return 1; }
-        if (!(p->integer & (1 << i))) fe_fp_convert(f, "r0", f->last_dbl, FE_F64, f->last_uns);
-        else if (!strcmp(name, "ldexp")) fe_normalize(f, FT_INT);
+        if (!(p->integer & (1 << i))) {
+            int type = p->single ? FE_F32 : FE_F64; /* the parameter */
+            fe_fp_convert(f, "r0", f->last_dbl, type, f->last_uns);
+            fe_fp_convert(f, "r0", type, FE_F64, 0);
+        } else if (!strcmp(name, "ldexp")) fe_normalize(f, FT_INT);
         if (i + 1 < n) left = fe_spill_arg(f);
     }
     if (n == 2) fprintf(f->out, "mov r1 r0\nload64 r0 r7 %d\n", left);
@@ -6427,13 +6793,17 @@ static int fe_numeric_builtin(Fe *f, const char *name) {
         }
         fe_stdio_call(f, p->entry);
     }
-    else if (!strcmp(name, "fabs"))
+    else if (!p->need)
         fputs("imm r1 9223372036854775807\nand64 r0 r0 r1\n", f->out);
     else
         fputs(".lea r1 __tape_invpi\nimm r2 2\nshl64 r0 r0 r2\nadd64 r1 r1 r0\n.ld r0 r1 0 4\n", f->out);
     int is_f32 = !strcmp(name, "strtof");
     fe_value_type(f, !p->entry && p->need ? 0 : is_f32 ? FE_F32 : FE_F64, 0, 0);
     if (is_f32) f->last_type = FT_FLOAT;
+    if (p->single) {
+        fe_fp_convert(f, "r0", FE_F64, FE_F32, 0);
+        fe_value_type(f, FE_F32, 0, 0);
+    }
     return 1;
 }
 
@@ -6465,6 +6835,9 @@ static int fe_numeric_builtin(Fe *f, const char *name) {
 #define FPX_SSCANF      (1ULL << 62)
 #define FPX_SCANF       (1ULL << 63)
 #define FPX_WIN_ONLY    (FPX_WIN_SOCK | FPX_WIN_PATH | FPX_WIN_STAT | FPX_WIN_SPAWN | FPX_WIN_LINK)
+#define FPX_CTX_TABLE   (1ULL << 50)
+#define FPX_CTX_THREAD  (1ULL << 51)
+#define FPX_CTX_HOST    (1ULL << 54)
 
 static void fe_sleep_needs_nanosleep(Fe *f, int n);
 
@@ -6560,6 +6933,8 @@ static const struct FeLinuxCall fe_linux_calls[] = {
     {"getdents64", 217, 61, 3, 3, 0, 0, 0, FT_LONG},
     {"kill",      62,129, 2, 2, 0, 0, 0, FT_INT},
     {"getpid",    39,172, 0, 0, 0, 0, 0, FT_INT},
+    {"__cx_gettid",186,178, 0, 0, 0, 0, 0, FT_INT},
+    {"__cx_tgkill",234,131, 3, 3, 0, 0, 0, FT_INT},
     {"getuid",   102,174, 0, 0, 0, 0, 0, FT_UINT},
     {"geteuid",  107,175, 0, 0, 0, 0, 0, FT_UINT},
     {"getgid",   104,176, 0, 0, 0, 0, 0, FT_UINT},
@@ -6583,6 +6958,7 @@ static const struct FeLinuxCall fe_linux_calls[] = {
     {"__mprotect",10,226, 3, 3, 0, 0, 1, FT_LONG},
     {"__munmap",  11,215, 2, 2, 0, 0, 1, FT_LONG},
     {"__rt_sigaction",13,134, 4, 4, 0, 0, 1, FT_LONG},
+    {"__rt_sigprocmask",14,135, 4, 4, 0, 0, 1, FT_LONG},
     {"unlinkat", 263, 35, 3, 3, 0, 0, 0, FT_INT},
     {"__cx_system_sc", 0, 0, 6, 6, 0, 0, 3, FT_LONG},
     {"__syscall6", 0,  0, 6, 7, 0, 0, 2, FT_LONG},
@@ -6921,6 +7297,11 @@ static void fe_darwin_bind(Fe *f) {
             uint64_t group = 0;
             for (unsigned j = 0; j < sizeof fe_posix_calls / sizeof fe_posix_calls[0]; j++)
                 if (!strcmp(fn->name, fe_posix_calls[j].name)) group = fe_posix_calls[j].runtime;
+            if (!group && fe_math_arity(fn->name)) {
+                fe_linux_extern_bind(f, fn);
+                if (f->err) return;
+                continue;
+            }
             if (!group) {
                 if (f->static_cross_unit && f->static_cross_unit(fn->name, fn->ref_unit, 0)) f->err = 1;
                 else fe_darwin_refuse(f, fn->name);
@@ -6979,7 +7360,11 @@ static void fe_linux_tail(Fe *f, const struct FeLinuxCall *p, int a) {
     fe_linux_invoke(f, p, a);
 }
 
+/* fork as part of the allocator: the heap lock is held across it (tape_heap_shared). */
+static const struct FePosixCall fe_fork_shared = {"fork", FPX_ALLOC, 0};
+
 static const struct FeLinuxCall *fe_linux_row(const char *name) {
+    if (tape_heap_shared() && !strcmp(name, "fork")) return 0;
     for (unsigned j = 0; j < sizeof fe_linux_calls / sizeof fe_linux_calls[0]; j++)
         if (!strcmp(fe_linux_calls[j].name, name)) return &fe_linux_calls[j];
     return 0;
@@ -7015,6 +7400,7 @@ static void fe_win_need(Fe *f, const char *name) {
 }
 
 static const struct FePosixCall *fe_posix_row(const char *name) {
+    if (tape_heap_shared() && !strcmp(name, "fork")) return &fe_fork_shared;
     for (unsigned j = 0; j < sizeof fe_posix_calls / sizeof fe_posix_calls[0]; j++)
         if (!strcmp(fe_posix_calls[j].name, name)) return &fe_posix_calls[j];
     return 0;
@@ -7053,6 +7439,31 @@ static int fe_sqrt_width(const char *name) {
     return !strcmp(name, "sqrt") ? 64 : !strcmp(name, "sqrtf") ? 32 : 0;
 }
 
+/* The number of parameters of NAME when it is a function on floating-point values alone, else 0. */
+static int fe_math_arity(const char *name) {
+    const struct FeNumericCall *p = fe_numeric_row(name);
+    return p ? (p->integer ? 0 : p->argc) : fe_sqrt_width(name) != 0;
+}
+
+/* <math.h> of --via-tape declares no function that is called in place. A value of one needs the declaration:
+ * enter that of NAME, or return -1 for a name that is no such function. */
+static int fe_numeric_declare(Fe *f, const char *name) {
+    static const char params[4][16] = {"double)", "double,double)", "float)", "float,float)"};
+    int argc = fe_math_arity(name);
+    if (!argc) return -1;
+    const struct FeNumericCall *p = fe_numeric_row(name);
+    int single = p ? p->single : fe_sqrt_width(name) == 32;
+    const char *at = f->p;
+    f->p = params[2 * single + argc - 1];
+    int cb = fe_callback_params(f, single ? FT_FLOAT : FT_DOUBLE, 0);
+    f->p = at;
+    int fi = f->err ? -1 : fe_declare_fn(f, name, 0);
+    if (fi < 0) return -1;
+    f->symbols.functions[fi].cb = cb;
+    f->symbols.functions[fi].prototype = cb;
+    return fi;
+}
+
 /* The user source declared FN, uses it and never defined it. When the runtime has a function of that
  * name, give FN's label a body with the declared signature. Other names stay unresolved. */
 static void fe_linux_extern_bind(Fe *f, struct FeFunction *fn) {
@@ -7066,11 +7477,12 @@ static void fe_linux_extern_bind(Fe *f, struct FeFunction *fn) {
     int n = fn->prototype ? sig->nargs : -1, ret = sig->ret_type, bad = fn->has_record || fe_type_sid(f, ret) >= 0;
     if (num || width) {
         int argc = num ? num->argc : 1, ints = num ? num->integer : 0;
-        int result = width == 32 || !strcmp(fn->name, "strtof") ? FE_F32 : FE_F64;
+        int single = width == 32 || (num && num->single);
+        int result = single || !strcmp(fn->name, "strtof") ? FE_F32 : FE_F64;
         bad |= n != argc || sig->variadic || sig->ret_dbl != result;
         for (int k = 0; !bad && k < argc; k++)
             bad = (ints >> k & 1) ? fe_type_fp(sig->params[2 * k]) != 0
-                                  : fe_type_fp(sig->params[2 * k]) != (width == 32 ? FE_F32 : FE_F64);
+                                  : fe_type_fp(sig->params[2 * k]) != (single ? FE_F32 : FE_F64);
     } else {
         bad |= sig->pdbl || sig->pflt || sig->ret_dbl || sig->ret_cb;
         if (p) {
@@ -7095,6 +7507,12 @@ static void fe_linux_extern_bind(Fe *f, struct FeFunction *fn) {
              * function with a frame of its own makes the call. */
             f->posix_pending |= 1ULL << 61;
             fprintf(f->out, "jump __tape_%s_fn\n", num->name);
+        } else if (num->single) {
+            fputs("cvtsd r0 r0\n", f->out);
+            if (num->argc == 2) fputs("cvtsd r1 r1\n", f->out);
+            if (num->entry) fprintf(f->out, "call %s\n", num->entry);
+            else fputs("imm r1 9223372036854775807\nand64 r0 r0 r1\n", f->out);
+            fputs("cvtds r0 r0\nret\n", f->out);
         } else if (num->entry) fprintf(f->out, "jump %s\n", num->entry);
         else fputs("imm r1 9223372036854775807\nand64 r0 r0 r1\nret\n", f->out);
         return;
@@ -7212,6 +7630,13 @@ static int fe_posix_builtin(Fe *f, const char *name) {
     if (!f->darwin && !strcmp(name, "_UNISA_SC")) {
         fe_assign_value(f);
         if (!fe_eat(f, ")")) f->err = 1;
+        return 1;
+    }
+    if (tape_heap_shared() && !strcmp(name, "fork")) {
+        int fi = fe_find_fn(f, name), cb = fi >= 0 ? f->symbols.functions[fi].cb : 0;
+        fe_posix_need(f, &fe_fork_shared);
+        fe_call(f, name, -1, cb, 0, cb ? -1 : -2);
+        fe_tag(f, FT_INT);
         return 1;
     }
     for (unsigned i = 0; i < sizeof(fe_posix_calls) / sizeof(fe_posix_calls[0]); i++) {
@@ -7421,7 +7846,7 @@ static int fe_numeric_next(Fe *f, unsigned *done, char **owned) {
          * private to this call. The exact converter writes IEEE bits, which are also Tape's
          * FP values; ERANGE as glibc: tininess after rounding on x86_64, before on arm64. */
         const char *erange =
-            f->darwin ? ".lea r6 __cx_errno\nimm r4 34\n.st r6 0 r4 4\n"
+            f->darwin || f->arena.ctx == FE_CTX_HOST ? ".lea r6 __cx_errno\nimm r4 34\n.st r6 0 r4 4\n"
             : f->win_pe ? "mov r3 r0\nmov r4 r1\ncall _errno\nimm r2 34\n.st r0 0 r2 4\nmov r0 r3\nmov r1 r4\n"
                       : ".lea r6 __cx_errno\nimm r4 34\nstore64 r6 0 r4\n";
         fprintf(f->out, "__tape_strtod:\nimm r4 0\njump __tape_strto_go\n"
@@ -7540,7 +7965,9 @@ static const char cx_checked_alloc_src[] =
     " }\n"
     " __cxh_reraise(sig);\n"
     " _exit(128 + sig); }\n"
+    "static void __cxh_thread(void);\n"
     "static void __cxh_init(void) {\n"
+    " __cxh_thread();\n"
     " if (__cxh_sig_ok) return; __cxh_sig_ok = 1;\n"
     " __cxh_pg = 4096;\n"
     " long pr = __mmap(0, 131072, 3, MAP_PRIVATE | MAP_ANON, -1, 0);\n"
@@ -7644,6 +8071,17 @@ static const char *const cx_checked_prim_src[2] = {
     " sa[1] = (unsigned long)(SA_SIGINFO | SA_NODEFER) | 0x04000000UL;\n"
     " sa[2] = (unsigned long)__tape_linux_sigret; sa[3] = 0;\n"
     " __rt_sigaction(SIGSEGV, sa, 0, 8); __rt_sigaction(SIGBUS, sa, 0, 8); }\n"
+    /* the heap has no lock; a library that the program loads may start threads that call back */
+    "static void __cxh_thread(void) {\n"
+    " static long owner;\n"
+    " long pid = __cx_system_sc(39, 172, 0, 0, 0, 0), me = pid << 32 | __cx_system_sc(186, 178, 0, 0, 0, 0);\n"
+    " long now = __atomic_load_n(&owner, 0);\n"
+    " if (now >> 32 != pid) now = __sync_val_compare_and_swap(&owner, now, me) == now ? me : __atomic_load_n(&owner, 0);\n"
+    " if (now == me) return;\n"
+    " static long told;\n" /* the process that reports: one report for all its threads, it ends with that; the child of a fork has its own */
+    " if (__atomic_exchange_n(&told, pid, 4) == pid) for (;;) __cx_system_sc(24, 124, 0, 0, 0, 0);\n"
+    " static const char text[] = \"cx: CXM-check-thread: the checked heap of --check is for a program with one thread\\n\";\n"
+    " __cxh_wr(text, sizeof text - 1); _exit(125); }\n"
     "static void __cxh_reraise(int sig) {\n"
     " unsigned long dfl[4]; dfl[0] = 0; dfl[1] = 0; dfl[2] = 0; dfl[3] = 0;\n"
     " __rt_sigaction(sig, dfl, 0, 8); kill(getpid(), sig); }\n"
@@ -7655,6 +8093,7 @@ static const char *const cx_checked_prim_src[2] = {
     " unsigned long sa[2]; sa[0] = (unsigned long)__cx_centry(__cxh_sig);\n"
     " sa[1] = (unsigned long)(SA_SIGINFO | SA_NODEFER) << 32;\n"
     " __sigaction(SIGSEGV, sa, 0); __sigaction(SIGBUS, sa, 0); }\n"
+    "static void __cxh_thread(void) {}\n"
     "static void __cxh_reraise(int sig) {\n"
     " unsigned long dfl[2]; dfl[0] = 0; dfl[1] = 0;\n"
     " __sigaction(sig, dfl, 0); kill(getpid(), sig); }\n"
@@ -7852,8 +8291,17 @@ static const char tape_popen_win[] =
     " __cxk_CloseHandle(h);\n"
     " return st; }\n";
 #undef TAPE_POPEN_HEAD
+/* A call of __builtin_cx_thread_start goes to __cx_ctx_thread_start, which gives the thread its context. The text of
+ * that function has the only call that starts the thread. */
+static int fe_ctx_thread_start(Fe *f) {
+    if (f->arena.ctx != FE_CTX_THREAD || f->posix_emitted & FPX_CTX_THREAD) return 0;
+    f->posix_pending |= FPX_CTX_THREAD;
+    return 1;
+}
 
 static int fe_emit_posix(Fe *f) {
+    if (f->arena.ctx && f->has_stdio) f->posix_pending |= FPX_STREAMS;
+    if (f->arena.ctx && f->posix_pending & (FPX_STREAMS | FPX_ENV | FPX_POPEN | FPX_ATEXIT | FPX_TIME)) f->posix_pending |= FPX_ALLOC;
     uint64_t pending = f->posix_pending & ~f->posix_emitted & ~FPX_WIN_UNDER;
     if (f->darwin) {
         /* System-owned buffers from getcwd/realpath share the same heap as
@@ -7893,16 +8341,49 @@ static int fe_emit_posix(Fe *f) {
             f->p = cx_checked_alloc_text(f->darwin);
             if (!f->p) { f->err = 1; return 0; }
         } else {
-            static char alloc_buf[4096];
-            const char *l0 = tape_stdio_text(12);
+            static char alloc_buf[24576], host[1024];
+            const char *l0 = tape_stdio_text(12), *sc = "", *me = "";
             const char *arena = tape_alloc_arena_text();
-            size_t n0 = strlen(l0), n1 = strlen(arena);
-            if (n0 + n1 + 2 > sizeof(alloc_buf)) { f->err = 1; return 0; }
+            if (tape_heap_shared()) {
+                sc = "static int __cx_fork_shared(void);\nint fork(void) { return __cx_fork_shared(); }\n"
+                     "static long __cx_heap_sc(long x, long a, long p, long q, long r) { return __cx_system_sc(x, a, p, q, r, 0); }\n"
+                     "void __cx_stream_in(const void *);\nvoid __cx_stream_out(const void *);\nvoid __cx_stream_gone(const void *);\n";
+                me = builtin_abi_thread_me(f->arena.ctx == FE_CTX_THREAD, tape_heap_shared() > 1, f->runtime->arm64);
+                arena = tape_heap_shared_text();
+                if (f->arena.ctx == FE_CTX_HOST) {
+                    arena = builtin_abi_host_heap(arena);
+                    strcat(strcpy(host, sc), "int __cx_stream_use(const void *);\nstatic long __cx_host_sc(long x, long a, long p, long q, long r, long s) { return __cx_system_sc(x, a, p, q, r, s); }\n");
+                    sc = host;
+                }
+            }
+            size_t n0 = strlen(l0), n1 = strlen(arena), n2 = strlen(sc);
+            if (n0 + n1 + n2 + strlen(me) + 2 > sizeof(alloc_buf)) { f->err = 1; return 0; }
             memcpy(alloc_buf, l0, n0);
             alloc_buf[n0] = '\n';
-            memcpy(alloc_buf + n0 + 1, arena, n1 + 1);
+            memcpy(alloc_buf + n0 + 1, sc, n2);
+            memcpy(alloc_buf + n0 + 1 + n2, arena, n1 + 1);
+            strcat(alloc_buf, me);
             f->p = alloc_buf;
         }
+    }
+    else if (group == FPX_CTX_TABLE) f->p = tape_stdio_text(40);
+    else if (group == FPX_CTX_HOST) f->p = tape_stdio_text(42);
+    else if (group == FPX_STREAMS) {
+        static const char streams[] = "static struct __cx_lock __cx_std_lock[3];\n"
+               "static struct __cx_lock *__cx_stream_lock(const void *f) {\n"
+               " unsigned long h = (unsigned long)f; return h < 4 ? &__cx_std_lock[h ? h - 1 : 0] : (struct __cx_lock *)((char *)f + 24); }\n"
+               "void __cx_stream_in(const void *f) { __cx_lock_in(__cx_stream_lock(f)); }\n"
+               "void __cx_stream_out(const void *f) { __cx_lock_out(__cx_stream_lock(f)); }\n"
+               "void __cx_stream_gone(const void *f) { if ((unsigned long)f < 4) __cx_stream_out(f); }\n"
+               "int __cx_stream_use(const void *f) { return __cx_lock_use(__cx_stream_lock(f)); }\n";
+        static char text[sizeof streams];
+        strcpy(text, streams);
+        if (f->arena.ctx != FE_CTX_HOST) *strstr(text, "int __cx_stream_use") = 0;
+        f->p = text;
+    }
+    else if (group == FPX_CTX_THREAD) {
+        fputs("__cx_ctx_entry:\ncall __tape_exec_ctx_set\njump __cx_ctx_run\n", f->out);
+        f->p = tape_stdio_text(41);
     }
     else if (group == FPX_ENV && f->win_pe) f->p = tape_stdio_text(28);
     else if (group == FPX_ENV) f->p = tape_stdio_text(13);
@@ -7922,7 +8403,17 @@ static int fe_emit_posix(Fe *f) {
         static const struct FeRuntimeSpan flags[] = {{"errno=75;", "errno=EOVERFLOW;"}};
         fe_target_part(f, 14, flags, 1);
         if (f->err) return 0;
-    } else if (group == FPX_FILE) f->p = tape_stdio_text(14);
+    } else if (group == FPX_FILE) {
+        f->p = tape_stdio_text(14);
+        if (f->arena.ctx) {
+            /* the lock is in the record of the stream, before its buffer */
+            static const struct FeRuntimeSpan record[] = {
+                {"int rpos;int rlen;int unget;\n", "int rpos;int rlen;int unget;unsigned long lock;long depth;\n"},
+                {"s->flags=0;", "s->flags=0;s->lock=0;"}, {"s->flags=0;", "s->flags=0;s->lock=0;"}
+            };
+            fe_target_part(f, 14, record, 3);
+        }
+    }
     else if (group == FPX_POLL) f->p = tape_stdio_text(15);
     else if (group == FPX_CWD) f->p = tape_stdio_text(f->win_pe ? 32 : 16);
     else if (group == FPX_DUP2) f->p = tape_stdio_text(17);
@@ -7940,7 +8431,7 @@ static int fe_emit_posix(Fe *f) {
     else if (group == FPX_FGETS) f->p = tape_stdio_text(21);
     else if (group == FPX_STRING) f->p = tape_stdio_text(22);
     else if (group == FPX_REALPATH) f->p = tape_stdio_text(f->win_pe ? 33 : 23);
-    else if (group == FPX_ATEXIT) f->p = tape_stdio_text(24);
+    else if (group == FPX_ATEXIT) f->p = f->arena.ctx ? builtin_abi_locked_atexit(1) : tape_stdio_text(24);
     else if (group == FPX_EXECVP && f->win_pe) /* the UCRT knows the PATH syntax and the .exe suffix */
         f->p = "int *_errno(void);\n"
                "int execvp(const char *p, char **a) {\n"
@@ -7959,7 +8450,7 @@ static int fe_emit_posix(Fe *f) {
         f->p = group == FPX_EXECL ? TAPE_EXEC_LIST("execl", "execv") : TAPE_EXEC_LIST("execlp", "execvp");
 #undef TAPE_EXEC_LIST
     }
-    else if (group == FPX_POPEN) f->p = f->win_pe ? tape_popen_win : tape_popen_posix;
+    else if (group == FPX_POPEN) f->p = f->win_pe ? tape_popen_win : f->arena.ctx == FE_CTX_HOST ? builtin_abi_host_raw(tape_popen_posix) : tape_popen_posix;
     else if (group == FPX_REMOVE) f->p = f->win_pe ? "" : tape_stdio_text(26);
     else if (group & (FPX_SLEEP | FPX_USLEEP)) {
         const struct FePosixCall *row = 0;
@@ -7968,7 +8459,12 @@ static int fe_emit_posix(Fe *f) {
         f->p = f->sleep_source && row ? f->sleep_source(row->name) : 0;
         if (!f->p) { f->err = 1; return 0; }
     }
-    else if (group == FPX_ABORT) f->p = f->win_pe ? "void abort(void) { _exit(3); }\n" : "void abort(void) { kill(getpid(), 6); _exit(134); }\n";
+    else if (group == FPX_ABORT) f->p = f->win_pe ? "void abort(void) { _exit(3); }\n" :
+                                       tape_heap_shared() ? /* for the calling thread; again with the action of the system if a handler returns */
+        "void abort(void) { unsigned long set = 32, act[4]; act[0] = act[1] = act[2] = act[3] = 0;\n"
+        " __rt_sigprocmask(1, &set, 0, 8);\n"
+        " __cx_tgkill(getpid(), __cx_gettid(), 6); __rt_sigaction(6, act, 0, 8); __cx_tgkill(getpid(), __cx_gettid(), 6); _exit(134); }\n" :
+                                       "void abort(void) { kill(getpid(), 6); _exit(134); }\n";
     else if (group == FPX_CFMAKERAW) f->p = "void cfmakeraw(void *p) { unsigned int *t = (unsigned int *)p; unsigned char *c = (unsigned char *)p; if (!t) return; t[0] &= ~0x5ebu; t[1] &= ~1u; t[2] = (t[2] & ~0x130u) | 0x30u; t[3] &= ~0x804bu; c[22] = 0; c[23] = 1; }\n";
     else if (group == FPX_NET_ENDIAN) f->p = "unsigned short htons(unsigned short x){return (unsigned short)((x<<8)|(x>>8));} unsigned short ntohs(unsigned short x){return (unsigned short)((x<<8)|(x>>8));} unsigned int htonl(unsigned int x){return ((x&0xffu)<<24)|((x&0xff00u)<<8)|((x>>8)&0xff00u)|((x>>24)&0xffu);} unsigned int ntohl(unsigned int x){return ((x&0xffu)<<24)|((x&0xff00u)<<8)|((x>>8)&0xff00u)|((x>>24)&0xffu);}\n";
     else if (group == FPX_RMTREE) {
@@ -8092,26 +8588,31 @@ static int fe_emit_posix(Fe *f) {
         if (f->win_pe) { f->err = 1; return 0; }
         /* The kernel enters a C stub of the trampoline, which calls the Tape handler.  Both records start
            with the handler; w[1] is sa_flags on Linux, and sa_mask with sa_flags above it on macOS. */
-#define TAPE_SIG_COMMON(set, info) \
+#define TAPE_SIG_COMMON(send, set, info) \
             "static void (*__cx_sig_fn[64])(int);static int __cx_sig_info[64];\n" \
             "static void __cx_sig_tramp(int s,void *i,void *u){void(*h)(int)=(s>=0&&s<64)?__cx_sig_fn[s]:0;if(!h)return;" \
             "if(__cx_sig_info[s])((void(*)(int,void*,void*))h)(s,i,u);else h(s);}\n" \
             "static int sigemptyset(void *s){if(s)*(" set "*)s=0;return 0;}\n" \
-            "static int raise(int sig){return kill(getpid(),sig);}\n" \
+            "static int raise(int sig){return " send ";}\n" \
             "static int sigaction(int sig,const void *act,void *old){unsigned long k[4],o[4];const unsigned long *a=(const unsigned long*)act;" \
             "unsigned long tr=(unsigned long)__cx_centry(__cx_sig_tramp);int in=sig>=0&&sig<64;void(*prev)(int)=in?__cx_sig_fn[sig]:0;" \
             "if(a){k[0]=a[0]>1UL&&in?tr:a[0];k[1]=a[1];" info
 #define TAPE_SIG_END \
             "if(a&&in){__cx_sig_fn[sig]=a[0]>1UL?(void(*)(int))a[0]:0;__cx_sig_info[sig]=info;}" \
             "if(old){unsigned long *r=(unsigned long*)old;r[0]=o[0]==tr&&prev?(unsigned long)prev:o[0];"
+#define TAPE_SIG_LINUX(send) \
+            "void __tape_linux_sigret(void);\n" \
+            TAPE_SIG_COMMON(send, "unsigned long", "k[1]|=0x04000000UL;k[2]=(unsigned long)__tape_linux_sigret;k[3]=a[3];}int info=a&&(a[1]&4UL)!=0;") \
+            "long e=__rt_sigaction(sig,a?k:0,old?o:0,8);if(e<0&&e>-4096){errno=(int)(-e);return -1;}" \
+            TAPE_SIG_END "r[1]=o[1]&~0x04000000UL;r[2]=o[2];r[3]=o[3];}return 0;}\n"
         f->p = f->darwin
-            ? TAPE_SIG_COMMON("unsigned int", "}int info=a&&(a[1]>>32&64UL)!=0;")
+            ? TAPE_SIG_COMMON("kill(getpid(),sig)", "unsigned int", "}int info=a&&(a[1]>>32&64UL)!=0;")
               "int e=__sigaction(sig,a?k:0,old?o:0);if(e)return e;"
               TAPE_SIG_END "r[1]=o[1];}return 0;}\n"
-            : "void __tape_linux_sigret(void);\n"
-              TAPE_SIG_COMMON("unsigned long", "k[1]|=0x04000000UL;k[2]=(unsigned long)__tape_linux_sigret;k[3]=a[3];}int info=a&&(a[1]&4UL)!=0;")
-              "long e=__rt_sigaction(sig,a?k:0,old?o:0,8);if(e<0&&e>-4096){errno=(int)(-e);return -1;}"
-              TAPE_SIG_END "r[1]=o[1]&~0x04000000UL;r[2]=o[2];r[3]=o[3];}return 0;}\n";
+            : tape_heap_shared() ? /* threads: for the calling one */
+              TAPE_SIG_LINUX("__cx_tgkill(getpid(),__cx_gettid(),sig)")
+            : TAPE_SIG_LINUX("kill(getpid(),sig)");
+#undef TAPE_SIG_LINUX
 #undef TAPE_SIG_COMMON
 #undef TAPE_SIG_END
     }
@@ -8125,7 +8626,7 @@ static int fe_emit_posix(Fe *f) {
         if (group == FPX_TIME_HELPERS) f->p = rt->time_helpers();
         else if (group == FPX_LINUX_TIME) f->p = rt->linux_time();
         else if (group == FPX_LINUX_CLOCK) f->p = rt->linux_clock();
-        else if (group == FPX_LINUX_SYSTEM) f->p = rt->linux_system();
+        else if (group == FPX_LINUX_SYSTEM) f->p = f->arena.ctx == FE_CTX_HOST ? builtin_abi_host_raw(rt->linux_system()) : rt->linux_system();
         else if (group == FPX_NET_STR && rt->net_parse6) {
             f->posix_pending |= FPX_NET_PARSE6;
             f->p = "int __cx_parse6(const char *s, unsigned char *out);\n"
@@ -8204,6 +8705,12 @@ static int fe_emit_posix(Fe *f) {
             if (group == FPX_TIME) f->posix_limit = split;
             else f->p = split;
         }
+    }
+    if (f->arena.ctx && group & (FPX_FILE | FPX_FGETS | FPX_SCANF | FPX_POPEN | FPX_ENV | FPX_TIME)) {
+        const char *text = f->p;
+        f->p = builtin_abi_locked(text, f->posix_limit);
+        if (!f->p) { f->err = 1; return 0; }
+        if (f->p != text) f->posix_limit = 0;
     }
     return 1;
 }
@@ -8606,25 +9113,28 @@ named_call: ;
     }
     if (f->in_const_init) { f->err = 1; return; }
     if (!strcmp(name, "__builtin___clear_cache") && fe_eat_ch(f, '(')) { fe_clear_cache(f); return; }
+    if (!strcmp(name, "__builtin_cx_altstack") && fe_eat_ch(f, '(')) { fe_altstack(f); return; }
+    if (!strcmp(name, "__builtin_cx_contexts") && fe_eat_ch(f, '(')) { fe_contexts(f); return; }
     int hint = fe_expect_args(name);
     if (hint && fe_eat_ch(f, '(')) {
         fe_tag(f, fe_expect_call(f, hint, 1));
         return;
     }
-    int stream = !strcmp(name, "stdout") ? 1 : !strcmp(name, "stderr") ? 2 : !strcmp(name, "stdin") ? 3 : 0;
+    int own_fn = linked_fn || fe_program_fn(f, name);
+    int stream = own_fn ? 0 : !strcmp(name, "stdout") ? 1 : !strcmp(name, "stderr") ? 2 : !strcmp(name, "stdin") ? 3 : 0;
     if (stream || !strcmp(name, "NULL")) {
         fprintf(f->out, "imm r0 %d\n", stream);
         if (stream) fe_tag(f, FT_FILE_PTR);
         return;
     }
-    if (!strcmp(name, "errno")) {
+    if (!own_fn && !strcmp(name, "errno")) {
         f->has_stdio = 1;
         fputs(f->darwin ? "call .d.__error\n" : f->win_pe ? "call _errno\n" : ".lea r0 __cx_errno\n", f->out);
         fe_place(f, FT_INT, -1, -1, 0);
         fe_postfix_place(f);
         return;
     }
-    if (!strcmp(name, "environ")) {
+    if (!own_fn && !strcmp(name, "environ")) {
         f->has_stdio = f->call.environ_used = 1;
         fputs(".lea r0 environ\n", f->out);
         fe_place(f, fe_type_pointer(f, FT_PTR + fe_plain_char(f)), -1, -1, 0);
@@ -8851,8 +9361,10 @@ named_call: ;
             }
         }
     }
+    if (fi < 0) fi = fe_numeric_declare(f, name);
     if (fi >= 0) {
-        if (!f->win_pe && f->audit_calls && !private_fn && !calendar) f->symbols.functions[fi].referenced = 1;
+        if ((!f->win_pe || fe_math_arity(name)) && f->audit_calls && !private_fn && !calendar)
+            f->symbols.functions[fi].referenced = 1;
         if (f->unit && !f->symbols.functions[fi].definition) f->symbols.functions[fi].ref_unit = f->unit;
         fe_fn_address(f, "r0", fi);
         fe_tag(f, fe_type_pointer(f, FT_VOID));
@@ -9378,7 +9890,13 @@ static int fe_vm_end(Fe *f, int vm) {
 static void fe_arena_rewind(Fe *f, int from, int to) {
     int src = fe_vm_end(f, from), dst = fe_vm_end(f, to);
     if (src != dst)
-        fprintf(f->out, ".lea r2 __c_arena_cur\nload64 r1 r7 %d\nstore64 r2 0 r1\n", dst);
+        fe_arena_reset(f, dst, src);
+}
+
+/* The jump to the end of the function. Its check wants the cursor at the end of the fixed part. */
+static void fe_return_jump(Fe *f) {
+    if (f->arena.ctx == FE_CTX_HOST) fe_arena_rewind(f, f->arena.vm, 0);
+    fprintf(f->out, "jump __cr_%d\n", f->fn_scope);
 }
 
 static int fe_goto_target(Fe *f, const char *name) {
@@ -9401,18 +9919,41 @@ static void fe_goto_emit(Fe *f, int target, int from) {
     fprintf(f->out, "jump __cl_%d_%d\n", f->fn_scope, target);
 }
 
+/* The header of the region at AT, which ends at the cursor, for __cx_ctx_jump; the region becomes the newest one only
+ * when its header and the counter are written, so that a handler finds a whole list. A, B: free registers. */
+static void fe_region_begin(Fe *f, const char *at, const char *a, const char *b) {
+    fprintf(f->out, "load64 %s r7 %d\nstore64 %s 0 r7\nload64 %s %s %d\nstore64 %s 8 %s\nload64 %s %s %d\nstore64 %s 24 %s\n",
+            a, FE_CTX_SLOT, at, b, a, FE_CTX_NEWEST, at, b, b, a, FE_CTX_CURSOR, at, b);
+    fprintf(f->out, "load64 %s %s %d\nstore64 %s 16 %s\n", b, a, FE_CTX_NEXT, at, b);
+    fprintf(f->out, "imm %s 1\nload64 %s %s 16\nadd64 %s %s %s\nload64 %s r7 %d\nstore64 %s %d %s\nstore64 %s %d %s\n",
+            a, b, at, b, b, a, a, FE_CTX_SLOT, a, FE_CTX_NEXT, b, a, FE_CTX_NEWEST, at);
+}
+
 static void fe_arena_alloc(Fe *f, int type, int addr_off) {
     int off = fe_slot(f, 8);
     if (f->err) return;
     f->arena.used = f->arena.needed = 1;
     fe_emit_size(f, type, "r0", "r1", "r2");
-    fprintf(f->out, "imm r1 %d\nadd64 r0 r0 r1\nimm r1 %d\nand64 r0 r0 r1\n"
+    if (f->arena.regions) fprintf(f->out, "imm r1 %d\nadd64 r0 r0 r1\n", FE_REGION);
+    if (f->arena.ctx)
+        fprintf(f->out, "imm r1 %d\nadd64 r0 r0 r1\nimm r1 %d\nand64 r0 r0 r1\n"
+                        "load64 r2 r7 %d\nload64 r1 r2 %d\nload64 r3 r2 %d\nsub64 r3 r3 r1\n"
+                        "ule64 r3 r0 r3\njumpz r3 __c_trap%d\n"
+                        "add64 r0 r1 r0\nstore64 r2 %d r0\nstore64 r7 %d r0\n",
+                FE_MAX_ALIGN - 1, -FE_MAX_ALIGN, FE_CTX_SLOT, FE_CTX_CURSOR, FE_CTX_LIMIT,
+                fe_trap(f, FE_TRAP_ARENA, f->p), FE_CTX_CURSOR, off);
+    else fprintf(f->out, "imm r1 %d\nadd64 r0 r0 r1\nimm r1 %d\nand64 r0 r0 r1\n"
                     ".lea r2 __c_arena_cur\nload64 r1 r2 0\nadd64 r0 r1 r0\n"
                     "imm r3 %d\nule64 r3 r0 r3\njumpz r3 __c_trap%d\n"
                     "store64 r2 0 r0\nstore64 r7 %d r0\n",
             FE_MAX_ALIGN - 1, -FE_MAX_ALIGN, FE_ARENA_CAP, fe_trap(f, FE_TRAP_ARENA, f->p), off);
     fe_arena_addr(f, "r0", "r2");
-    fprintf(f->out, "add64 r0 r0 r1\nstore64 r7 %d r0\n", addr_off);
+    fputs("add64 r0 r0 r1\n", f->out);
+    if (f->arena.regions) {
+        fe_region_begin(f, "r0", "r3", "r1");
+        fprintf(f->out, "imm r1 %d\nadd64 r0 r0 r1\n", FE_REGION);
+    }
+    fprintf(f->out, "store64 r7 %d r0\n", addr_off);
     fe_push_vm(f, off);
 }
 
@@ -9422,7 +9963,7 @@ static void fe_arena_alloc(Fe *f, int type, int addr_off) {
    frame with alignment and the two link words fits FE_LEAF_RESERVE, which every check keeps below the
    frame it admits.  The held body text runs from g_fe_body_pos to END. */
 static int fe_leaf_body(Fe *f, int fi, size_t end) {
-    if (f->cur_weak || f->arena.used || f->symbols.functions[fi].addr_taken ||
+    if (f->cur_weak || f->symbols.functions[fi].no_stack_check || f->arena.used || f->symbols.functions[fi].addr_taken ||
         f->peak + 16 + FE_MAX_ALIGN - 1 > FE_LEAF_RESERVE || g_tf_oom)
         return 0;
     for (size_t i = g_fe_body_pos; i < end; ) {
@@ -9690,12 +10231,29 @@ static int fe_tf_rotate(size_t a, size_t b, size_t c) {
     return 1;
 }
 
+/* Goes to <SLOW><N> unless REG is above the limit of the stack that the program knows without a search. The slow
+ * path puts the context of a function with an arena in r5. r2 and r5 are free here. */
+static void fe_stack_check(Fe *f, const char *reg, const char *slow, int n) {
+    if (f->arena.ctx >= FE_CTX_TABLE)
+        /* one compare for both ends of the main stack: REG - guard < hi - guard */
+        fprintf(f->out, ".lea r2 __cx_ctx_root\nload64 r5 r2 72\nsub64 r5 %s r5\n.lea r2 __cx_ctx_span\nload64 r2 r2 0\n"
+                        "ult64 r2 r5 r2\n", reg);
+    else if (f->arena.ctx) fprintf(f->out, "call __tape_exec_ctx_get\nload64 r2 r2 %d\nult64 r2 r2 %s\n", FE_CTX_GUARD, reg);
+    else fprintf(f->out, ".lea r2 __stk_guard\nload64 r2 r2 0\nult64 r2 r2 %s\n", reg);
+    fprintf(f->out, "jumpz r2 %s%d\n", slow, n);
+}
+
 static void fe_frame_finish(Fe *f, int fi) {
     FeArena *a = &f->arena;
     FILE *out = f->out;
+    if (a->used && f->symbols.functions[fi].no_stack_check) {
+        fprintf(stderr, "cx: CXM-tape-no-split-stack: %s has a large or variable local, which needs an arena\n", f->cur_name);
+        f->err = 1;
+        return;
+    }
     fprintf(out, "__cr_%d:\n", f->fn_scope);
     if (a->used)
-        fprintf(out, ".lea r2 __c_arena_cur\nload64 r1 r7 %d\nstore64 r2 0 r1\n", a->entry_off);
+        fe_arena_reset(f, a->entry_off, a->start_off);
     /* win/x86_64 machine frame base: r7-48 with the arena cursors at r7-16 and r7-8 above it, else r7-32 */
     int mf = a->used ? 48 : 32;
     if (f->hw_stack && f->win_x64)
@@ -9720,19 +10278,20 @@ static void fe_frame_finish(Fe *f, int fi) {
             struct FeFunction *fn = &f->symbols.functions[fi];
             fn->leaf_entry = f->fn_scope + 1;
             fn->leaf_pos = f->cur_fn_pos;
-        } else if (f->runtime && !f->win_pe) {
+        } else if (f->runtime && !f->win_pe && !f->symbols.functions[fi].no_stack_check) {
             /* The limit applies to Tape's own stacks (the main thread and threads Tape starts): a frame
                below the guard traps unless the entry sp (r6) is more than 64 KiB below the guard, checked
                in __c_sk<n> off the hot path.  Such an entry sp is another stack (sigaltstack, a coroutine
                or raw clone stack), where no limit is known (2:cc).  The 64 KiB cover the few bytes between
                a caller's frame and its callee's entry sp on an own stack that is just overflowing. */
-            fputs(f->thread_start ? "call __tape_thread_guard_get\n" :
-                  ".lea r2 __stk_guard\nload64 r2 r2 0\n", out);
+            fe_stack_check(f, "r7", "__c_sk", f->fn_scope);
+            if (a->used && f->arena.ctx >= FE_CTX_TABLE) fputs(".lea r5 __cx_ctx_main\n", out);
+            if (a->used && f->arena.ctx == FE_CTX_THREAD) fputs("call __tape_exec_ctx_get\nmov r5 r2\n", out);
             /* "mov r2 r6" before the resume label: x86_64 then sees r2 dead on the fall-through and keeps
                the compare and branch fused */
-            fprintf(out, "ult64 r2 r2 r7\njumpz r2 __c_sk%d\nmov r2 r6\n__c_sr%d:\n", f->fn_scope, f->fn_scope);
+            fprintf(out, "mov r2 r6\n__c_sr%d:\n", f->fn_scope);
         }
-        const char *entry_sp = f->runtime && !f->win_pe ? "" : "mov r2 r6\n";
+        const char *entry_sp = f->runtime && !f->win_pe && !f->symbols.functions[fi].no_stack_check ? "" : "mov r2 r6\n";
         /* win/x86_64 puts the machine frame the shared UNWIND_INFO of Tape bodies reads at rsp, which stays
          * at r7-mf for the whole body: [rsp] the return address, [rsp+8] the caller's r7, [rsp+16] the entry
          * rsp, [rsp+24] the caller's rsp (entry rsp + 8).  The UNWIND_INFO is rsp-based and never reads r9:
@@ -9746,16 +10305,25 @@ static void fe_frame_finish(Fe *f, int fi) {
         else
             fprintf(out, "%simm r6 %d\nsub64 r6 r7 r6\ncall __tape_set_sp\n"
                          "store64 r7 -16 r2\nstore64 r7 -8 r3\n",
-                    (leaf ? "mov r2 r6\n" : entry_sp), a->used ? 32 : 16);
+                    (leaf ? "mov r2 r6\n" : entry_sp), a->used ? f->arena.ctx ? 48 : 32 : 16);
     } else fprintf(out, "__ca_%d:\n", f->fn_scope);
     if (a->used) {
-        fprintf(out, ".lea r2 __c_arena_cur\nload64 r5 r2 0\nstore64 r7 %d r5\n", a->entry_off);
-        if (a->fixed_bytes) {
+        if (f->arena.ctx) fprintf(out, "store64 r7 %d r5\nmov r2 r5\nload64 r5 r2 %d\nstore64 r7 %d r5\n", FE_CTX_SLOT, FE_CTX_CURSOR, a->entry_off);
+        else fprintf(out, ".lea r2 __c_arena_cur\nload64 r5 r2 0\nstore64 r7 %d r5\n", a->entry_off);
+        if (a->fixed_bytes && f->arena.ctx) {
+            fprintf(out, "imm r6 %d\nadd64 r5 r5 r6\nload64 r6 r2 %d\n"
+                         "ule64 r6 r5 r6\njumpz r6 __c_trap%d\nstore64 r2 %d r5\n",
+                    fe_aligned(a->fixed_bytes, FE_MAX_ALIGN), FE_CTX_LIMIT, fe_trap(f, FE_TRAP_ARENA, f->cur_fn_pos), FE_CTX_CURSOR);
+        } else if (a->fixed_bytes) {
             fprintf(out, "imm r6 %d\nadd64 r5 r5 r6\nimm r6 %d\n"
                          "ule64 r6 r5 r6\njumpz r6 __c_trap%d\nstore64 r2 0 r5\n",
                     fe_aligned(a->fixed_bytes, FE_MAX_ALIGN), FE_ARENA_CAP, fe_trap(f, FE_TRAP_ARENA, f->cur_fn_pos));
         }
         fprintf(out, "store64 r7 %d r5\n", a->start_off);
+        if (f->arena.regions) {
+            fprintf(out, "load64 r6 r7 %d\nload64 r5 r2 16\nadd64 r6 r6 r5\n", a->entry_off);
+            fe_region_begin(f, "r6", "r2", "r5");
+        }
     }
     if (g_fe_body_hold) {
         /* move the entry in front of the held body, which it falls through into */
@@ -9763,12 +10331,12 @@ static void fe_frame_finish(Fe *f, int fi) {
         if (!fe_tf_rotate(g_fe_body_pos, entry_pos, g_tf_len)) f->err = 1;
         g_tf_hold--;
     } else fprintf(out, "jump __cb_%d\n", f->fn_scope);
-    if (f->hw_stack && f->runtime && !f->win_pe && !leaf) {
+    if (f->hw_stack && f->runtime && !f->win_pe && !leaf && !f->symbols.functions[fi].no_stack_check) {
         /* r2 (the entry sp the resumed prologue expects) is written first, so the hot compare and branch
            stay fused on x86_64.  The test is the shared __c_sko: r5 = 0 on an own stack (trap), else 1.
            Four Tape instructions per function instead of ten (Linux arm64 image ratio, 2:cc). */
-        fprintf(out, "__c_sk%d:\nmov r2 r6\ncall __c_sko\njumpz r5 __c_trap%d\njump __c_sr%d\n", f->fn_scope,
-                fe_trap(f, FE_TRAP_STACK, f->cur_fn_pos), f->fn_scope);
+        fprintf(out, "__c_sk%d:\nmov r2 r6\ncall %s\njumpz r5 __c_trap%d\njump __c_sr%d\n", f->fn_scope,
+                f->arena.ctx == FE_CTX_HOST && !a->used ? "__c_skn" : "__c_sko", fe_trap(f, FE_TRAP_STACK, f->cur_fn_pos), f->fn_scope);
     }
     for (int i = 0; i < a->ngotos; i++) {
         FeJump *g = &a->gotos[i];
@@ -10530,12 +11098,28 @@ static int fe_literal_init(Fe *f, int type, int cb, int off, int gid, int arena_
     return fe_init_root(f, type, cb, off, gid, arena_pos);
 }
 
+/* Another declaration of object GID with *TYPE and CB: 0 and an error if they do not agree with the earlier one. An array
+ * without a size takes the earlier type. */
+static int fe_redeclared(Fe *f, int gid, int *type, int cb) {
+    struct FeGlobal *g = &f->symbols.globals[gid];
+    int prior = g->type, agree = prior == *type && g->cb == cb;
+    if (fe_type_is_array(*type) && fe_type_is_array(prior) && fe_type_element(f, *type) == fe_type_element(f, prior)) {
+        agree = !fe_type_extent(f, *type) || !fe_type_extent(f, prior) || prior == *type;
+        if (!fe_type_extent(f, *type)) *type = prior;
+    }
+    if (agree) return 1;
+    if (!strcmp(g->name, "environ")) fputs("cx: CXM-tape-environ: environ is declared with two types\n", stderr);
+    f->err = 1;
+    return 0;
+}
+
 static void fe_block_extern_object(Fe *f, const char *name, int type, int natural, int cb, int align) {
     char link[FE_NAME_CAP];
     strcpy(link, name);
-    int unit = 0;
+    int unit = 0, named = 1;
     if (fe_eat(f, "asm") || fe_eat(f, "__asm") || fe_eat(f, "__asm__")) {
         int len = fe_eat(f, "(") ? fe_parse_str_lit(f, link, sizeof(link), 1) : -1;
+        named = 0;
         if (len < 1 || isdigit((unsigned char)link[0]) || !fe_eat(f, ")")) {
             f->err = 1; return;
         }
@@ -10544,6 +11128,16 @@ static void fe_block_extern_object(Fe *f, const char *name, int type, int natura
     } else if (fe_global_slot(f, name, f->unit, 0) >= 0) unit = f->unit;
     if (!natural || align || fe_dynamic_size(f, type) || fe_eat(f, "=")) {
         f->err = 1; return;
+    }
+    if (!strcmp(link, "environ")) {
+        int gid = fe_global_slot(f, link, unit, 0), again = type;
+        struct FeGlobal own = {.name = "environ", .type = type, .align = natural, .cb = cb};
+        if (gid >= 0) {
+            if (named && !fe_redeclared(f, gid, &again, cb)) return;
+        } else if (named || fe_is_environ(f, &own)) { /* the list needs no definition; a later declaration must agree */
+            if ((gid = fe_new_global(f)) < 0) return;
+            f->symbols.globals[gid] = own;
+        }
     }
     int symbol = 0;
     while (symbol < f->symbols.nblock_symbols &&
@@ -10570,7 +11164,7 @@ static void fe_emit_block_symbols(Fe *f) {
         struct FeBlockSymbol *s = &f->symbols.block_symbols[i];
         if (!s->used) continue;
         int gid = fe_global_slot(f, s->name, s->unit, 0);
-        if (gid < 0 || !f->symbols.globals[gid].defined) { f->err = 1; return; }
+        if (gid < 0 || (!f->symbols.globals[gid].defined && !fe_is_environ(f, &f->symbols.globals[gid]))) { f->err = 1; return; }
         fprintf(f->out, "__cbo_%d:\n", i);
         fe_global_addr(f, "r0", gid);
         fprintf(f->out, "ret\n");
@@ -10825,7 +11419,7 @@ labelled:
     fe_stmt(f);
 }
 
-static void fe_stmt(Fe *f) {
+static void fe_stmt_body(Fe *f) {
     int tail = f->arena.stmt_tail;
     f->arena.stmt_tail = 0;
     fe_ws(f);
@@ -10895,11 +11489,12 @@ static void fe_stmt(Fe *f) {
                 fe_copy_from_r0(f, "r1", 0, size);
             }
             f->next_off = keep;
-            fprintf(f->out, "jump __cr_%d\n", f->fn_scope);
+            fe_return_jump(f);
             return;
         }
         if (fe_eat(f, ";")) {
-            fprintf(f->out, "imm r0 0\njump __cr_%d\n", f->fn_scope);
+            fputs("imm r0 0\n", f->out);
+            fe_return_jump(f);
             return;
         }
         fe_expr(f);
@@ -10908,7 +11503,7 @@ static void fe_stmt(Fe *f) {
         if (fe_param_identity(f, type) == FT_BOOL) fe_normalize(f, type);
         else fe_fp_convert(f, "r0", f->last_dbl, fe_type_fp(type), fe_type_fp(type) ? f->last_uns : fe_type_unsigned(type));
         if (!fe_eat(f, ";")) f->err = 1;
-        fprintf(f->out, "jump __cr_%d\n", f->fn_scope);
+        fe_return_jump(f);
         return;
     }
     if (fe_eat(f, "break")) {
@@ -11134,6 +11729,13 @@ static void fe_stmt(Fe *f) {
     fe_assign_or_decl(f);
 }
 
+static void fe_stmt(Fe *f) {
+    int off = f->call.expr_off;
+    if (!f->call.expr_hold) f->call.expr_off = f->next_off;
+    fe_stmt_body(f);
+    f->call.expr_off = off;
+}
+
 /* GNU ({ ... }), at its "{": a block whose last expression statement is the value, converted as an rvalue. The
  * operands of the enclosing expression are in frame slots below the block's. The block is a jump scope that ends
  * no arena object, so a goto into it and a case label of an outer switch in it are refused (fe_goto_emit,
@@ -11147,6 +11749,7 @@ static void fe_stmt_expr(Fe *f) {
     fe_push_vm(f, -1);
     g_fe_in_addr_of = 0;
     f->p++;
+    f->call.expr_hold++;
     while (!f->err && !fe_eat(f, "}")) {
         f->arena.stmt_tail = 1;
         fe_stmt(f);
@@ -11154,6 +11757,7 @@ static void fe_stmt_expr(Fe *f) {
         f->arena.stmt_tail = 0;
     }
     g_fe_in_addr_of = addr_of;
+    f->call.expr_hold--;
     if (f->err) return;
     if (!value) {
         fe_tag(f, FT_VOID);
@@ -11287,13 +11891,14 @@ static int fe_file_address(Fe *f, int i, int type, int cb) {
     }
     int void_ptr = (type & ~(FT_CONST | FT_VOLATILE)) == FT_VOID_PTR;
     int fi = gid < 0 ? fe_find_fn(f, name) : -1;
+    if (gid < 0 && fi < 0 && (cb || void_ptr)) fi = fe_numeric_declare(f, name);
     if (gid < 0 && (cb || (void_ptr && fi >= 0))) {
         struct FeStore *s = &f->stores[i];
         if (fi >= 0 && f->symbols.functions[fi].unit) {
             s->reloc = fi + 2;
             return FT_VOID_PTR;
         }
-        if (fi >= 0 && (fi < f->time_decls || (f->audit_calls && (!f->win_pe || fe_posix_row(name))))) {
+        if (fi >= 0 && (fi < f->time_decls || (f->audit_calls && (!f->win_pe || fe_posix_row(name) || fe_math_arity(name))))) {
             if (cb && !fe_callback_compatible(f, cb, f->symbols.functions[fi].cb)) f->err = 1;
             f->symbols.functions[fi].referenced = 1;
         }
@@ -11550,19 +12155,12 @@ static int fe_file_decl(Fe *f) {
         if (f->err || !natural || fe_under_aligned(f, type, align, natural)) { f->err = 1; return 1; }
         int unit = storage_static || (ext && fe_global_slot(f, name, f->unit, 0) >= 0) ? f->unit : 0;
         int gid = fe_global_slot(f, name, unit, 0);
-        int array = fe_type_is_array(type);
         if (gid < 0) {
             gid = fe_new_global(f);
             if (gid < 0) return 1;
             strcpy(f->symbols.globals[gid].name, name);
             f->symbols.globals[gid].unit = unit;
-        } else {
-            int prior = f->symbols.globals[gid].type;
-            if (array && fe_type_is_array(prior) && fe_type_element(f, type) == fe_type_element(f, prior)) {
-                if (!fe_type_extent(f, type)) type = prior;
-                else if (fe_type_extent(f, prior) && prior != type) { f->err = 1; return 1; }
-            } else if (prior != type || f->symbols.globals[gid].cb != cb) { f->err = 1; return 1; }
-        }
+        } else if (!fe_redeclared(f, gid, &type, cb)) return 1;
         struct FeGlobal *g = &f->symbols.globals[gid];
         char asm_lbl[FE_NAME_CAP]; asm_lbl[0] = 0;
         int has_asm = fe_parse_asm_label(f, asm_lbl);
@@ -11790,6 +12388,13 @@ static int fe_lifecycle(Fe *f, int kind) {
     return emitted != 0;
 }
 
+static int fe_names_word(const char *s, const char *word) {
+    size_t n = strlen(word);
+    for (const char *p = s; (p = strstr(p, word)) != 0; p += n)
+        if ((p == s || !(isalnum((unsigned char)p[-1]) || p[-1] == '_')) && !(isalnum((unsigned char)p[n]) || p[n] == '_')) return 1;
+    return 0;
+}
+
 static int fe_has_text_section_attr(const char *s) {
     if (!s) return 0;
     for (const char *p = s; *p; ) {
@@ -11839,6 +12444,78 @@ static int fe_has_text_section_attr(const char *s) {
     return 0;
 }
 
+/* The end of a comment, string or character constant at P; P itself for anything else. */
+static const char *fe_skip_opaque(const char *p) {
+    if (*p == '/' && p[1] == '/') { while (*p && *p != '\n') p++; return p; }
+    if (*p == '/' && p[1] == '*') { p += 2; while (*p && !(*p == '*' && p[1] == '/')) p++; return *p ? p + 2 : p; }
+    if (*p == '"' || *p == '\'') {
+        char q = *p++;
+        while (*p && *p != q) p += *p == '\\' && p[1] ? 2 : 1;
+        return *p ? p + 1 : p;
+    }
+    return p;
+}
+
+/* Whether the word at P (0 for none) is one of LIST, each followed by a space. */
+static int fe_word_in(const char *p, const char *list) {
+    size_t len = 0;
+    while (p && (isalnum((unsigned char)p[len]) || p[len] == '_')) len++;
+    for (; len && *list; list = strchr(list, ' ') + 1)
+        if (!strncmp(p, list, len) && list[len] == ' ') return 1;
+    return 0;
+}
+
+/* Whether the source may map memory for execution: a call of mmap or mprotect whose protection is not plainly a
+ * constant without PROT_EXEC (4).  Not calls: a member; a declaration, which has the name after a type, `int mprotect(`
+ * or `void *mmap(`.  Any other `*` before the name multiplies, and what is
+ * unclear counts as a call: that costs only the bridge at the pointer calls. */
+static int fe_maps_code(const char *s) {
+    const char *word = 0, *type = 0; /* the token before, if a word; the word before the stars before */
+    int member = 0;                  /* the token before is . or -> */
+    for (const char *p = s; p && *p; ) {
+        const char *q = *p == '#' ? strchr(p, '\n') : fe_skip_opaque(p);
+        if (!q) return 0;
+        if (q != p || isspace((unsigned char)*p)) {
+            if (*p == '"' || *p == '\'') word = type = 0, member = 0;
+            p = q != p ? q : p + 1;
+            continue;
+        }
+        if (!isalnum((unsigned char)*p) && *p != '_') {
+            type = *p == '*' ? word ? word : type : 0;
+            word = 0;
+            member = *p == '.' || (*p == '-' && p[1] == '>');
+            p += (*p == '-' || *p == '+') && (p[1] == *p || p[1] == '>') ? 2 : 1;
+            continue;
+        }
+        while (isalnum((unsigned char)*q) || *q == '_') q++;
+        int called = fe_word_in(p, "mmap mprotect __mmap __mprotect ") && !member &&
+                     (!word || fe_word_in(word, "return else do case __extension__ __real__ __imag__ ")) &&
+                     !fe_word_in(type, "void char ");
+        word = p; type = 0; member = 0; p = q;
+        if (!called) continue;
+        while (*q && (isspace((unsigned char)*q) || fe_skip_opaque(q) != q)) q = isspace((unsigned char)*q) ? q + 1 : fe_skip_opaque(q);
+        if (*q != '(') continue; /* its address is refused */
+        int inner = 0, arg = 0;
+        for (q++; *q && inner >= 0 && arg < 3; ) {
+            const char *skip = fe_skip_opaque(q);
+            if (skip != q) { if (arg == 2 && *q != '/') return 1; q = skip; continue; }
+            if (*q == ',' && !inner) { arg++; q++; continue; }
+            if (*q == '(' || *q == '[' || *q == '{') inner++;
+            else if (*q == ')' || *q == ']' || *q == '}') inner--;
+            else if (arg == 2 && isdigit((unsigned char)*q)) {
+                char *end;
+                if (strtoul(q, &end, 0) & 4) return 1;
+                while (*end == 'u' || *end == 'U' || *end == 'l' || *end == 'L') end++;
+                if (isalnum((unsigned char)*end) || *end == '_') return 1;
+                q = end;
+                continue;
+            } else if (arg == 2 && *q != '|' && !isspace((unsigned char)*q)) return 1;
+            q++;
+        }
+    }
+    return 0;
+}
+
 static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
                       const struct TapeRuntime *runtime, int thread_start) {
     /* The caller owns the source through emission. */
@@ -11864,16 +12541,16 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
        keeps Tape pointers, because an image with entries cannot run in the JIT arena (src/cx_main.cx darwin_lower). */
     if (runtime && runtime->darwin && runtime->arm64 && strstr(c_src, "#pragma cx_darwin_import ")) f.sysv_host = 1;
     /* Naming the dynamic loader: SysV (x86_64) or AAPCS64 (arm64) pointer boundaries. */
-    for (const char *s = runtime && !is_win ? c_src : 0;
-         s && !f.sysv_host && (s = strstr(s, "dl")); s += 2) {
-        int len = !strncmp(s, "dlopen", 6) ? 6 : !strncmp(s, "dlsym", 5) ? 5 : 0;
-        f.sysv_host = len && (s == c_src || !(isalnum((unsigned char)s[-1]) || s[-1] == '_')) &&
-                      !(isalnum((unsigned char)s[len]) || s[len] == '_');
-    }
+    if (runtime && !is_win && !f.sysv_host) f.sysv_host = fe_names_word(c_src, "dlopen") || fe_names_word(c_src, "dlsym");
+    int loads = f.sysv_host;
     /* Machine code placed with section(".text") / __section__(".text") follows the platform
        convention even when the object is defined after its caller. */
     if (runtime && !is_win && !runtime->darwin && !f.sysv_host && fe_has_text_section_attr(c_src))
         f.sysv_host = 1;
+    /* So does machine code that the program writes to memory it maps for execution, whether or not it also has code in
+       .text.  Only a program that loads a host library keeps the rules of that. */
+    if (runtime && !is_win && !runtime->darwin && !loads && fe_maps_code(c_src))
+        f.sysv_host = f.sv.maps_code = 1;
     /* Windows arm64: a DLL may call any function whose address it gets (CreateThread, qsort). */
     if (is_win && runtime->arm64) f.sysv_host = 1;
     if (runtime && runtime->hosted) f.sysv_host = 1;
@@ -11883,6 +12560,14 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
     f.darwin = runtime && runtime->darwin;
     f.thread_start = thread_start;
     int tcb = thread_start && runtime && !is_win && !f.darwin;
+    f.arena.ctx = tcb ? FE_CTX_THREAD : runtime && !is_win && !f.darwin && !runtime->hosted && !runtime->heap_check && tape_heap_shared() ?
+            (tape_heap_shared() > 1 ? FE_CTX_HOST : FE_CTX_TABLE) : FE_CTX_ONE;
+    if (f.arena.ctx >= FE_CTX_TABLE) f.posix_pending |= FPX_CTX_TABLE;
+    if (f.arena.ctx == FE_CTX_HOST) {
+        f.posix_pending |= FPX_CTX_HOST | FPX_ALLOC;
+        f.arena.regions = fe_names_word(c_src, "setjmp");
+        fputs(".bss __cx_errno_off 8\n", out);
+    }
     if (tcb) fprintf(out, ".bss __tape_tcb %d\n", CX_TCB_SIZE);
     f.p = builtin_abi_records(is_win ? 2 : f.darwin);
     while (!f.err && *f.p) if (!fe_struct_def(&f)) f.err = 1;
@@ -11919,6 +12604,9 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
                 g_fe_src_start = c_src;
                 f.user_src = c_src;
                 f.audit_calls = 1;
+                f.symbols.from.objects = f.symbols.nglobs;
+                f.symbols.from.types = f.symbols.ntds;
+                f.symbols.from.constants = f.symbols.nenums;
                 continue;
             }
             if (!user_done) {
@@ -11999,6 +12687,10 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
                 dtors = fe_lifecycle(&f, 1);
                 f.unit = 0;
                 user_done = 1;
+                f.symbols.end.objects = f.symbols.nglobs;
+                f.symbols.end.types = f.symbols.ntds;
+                f.symbols.end.constants = f.symbols.nenums;
+                f.symbols.in_runtime = 1;
             }
             if (!fe_emit_posix(&f)) {
                 if (numeric_count == 7 || !fe_numeric_next(&f, &numeric_done, &numeric_source[numeric_count])) break;
@@ -12122,6 +12814,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
             break;
         }
         struct FeFunction *fn = &f.symbols.functions[fi];
+        if (attrs.no_stack_check) fn->no_stack_check = 1; /* on a prototype too */
         if (f.darwin && fn->cb && fe_dimp_find(fn->name)) {
             const FeCallback *prev = fe_signature(&f, fn->cb);
             const FeCallback *cur = fe_signature(&f, sig);
@@ -12200,6 +12893,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
         f.cur_ret_record = ret_record;
         f.cur_name = fname;
         f.cur_fn_pos = fname_pos;
+        f.arena.unchecked = f.symbols.functions[fi].no_stack_check;
         f.fn_scope = f.lbl_id++;
         char label[32];
         if (f.runtime && !f.win_pe) {
@@ -12259,7 +12953,8 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
         /* win/x86_64: the arena cursors sit at r7-16 and r7-8, above the machine frame (fe_frame_finish) */
         f.arena.entry_off = f.hw_stack ? (f.win_x64 ? -16 : -32) : f.next_off;
         f.arena.start_off = f.arena.entry_off + 8;
-        f.arena.fixed_bytes = f.arena.used = f.arena.ntemps = 0;
+        f.arena.used = f.arena.ntemps = 0;
+        f.arena.fixed_bytes = f.arena.regions ? FE_REGION : 0;
         f.arena.vm = f.arena.ngotos = f.arena.nlabels = 0;
         f.arena.nvms = 1;
         /* Scope 0 is the function body: keep its entry zeroed as before. */
@@ -12281,17 +12976,24 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
             loc->off = pos;
         }
         if (f.arena.nparam_bounds) fe_param_enter(&f, bounds, bounds_off);
+        g_fe_body = f.p;
         fe_block(&f);
         if (is_main || f.cur_ret_type == FT_VOID) fprintf(out, "imm r0 0\n");
         fe_frame_finish(&f, fi);
         f.cur_weak = 0;
     }
+    f.symbols.in_runtime = 0; /* static initializers of the program are resolved by name below */
     if (!f.call.main_seen) f.err = 1;
     for (int i = 0; !f.err && i < f.symbols.nfuncs; i++) {
         struct FeFunction *fn = &f.symbols.functions[i];
         char label[32];
         if (fn->weak_bodies && !fn->strong)
             fprintf(out, "%s:\njump __cx_weak_fn_%d_1\n", fe_fn_label(&f, i, label), i);
+    }
+    for (int i = 0; !f.err && i < f.symbols.nfuncs; i++) {
+        char label[32];
+        if (f.symbols.functions[i].sv_alias)
+            fprintf(out, "__svf%d:\njump %s\n", i, fe_fn_value_label(&f, i, label));
     }
     if (!f.err && f.static_cross_unit) {
         for (int i = 0; i < f.symbols.nfuncs; i++) {
@@ -12306,7 +13008,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
         }
         for (int i = 0; i < f.symbols.nglobs; i++) {
             struct FeGlobal *obj = &f.symbols.globals[i];
-            if (obj->defined || !obj->ref_unit || obj->asm_name[0]) continue;
+            if (obj->defined || !obj->ref_unit || obj->asm_name[0] || fe_is_environ(&f, obj)) continue;
             for (int j = 0; j < f.symbols.nglobs; j++) {
                 struct FeGlobal *other = &f.symbols.globals[j];
                 if (other->defined && other->unit && other->unit != obj->ref_unit &&
@@ -12316,6 +13018,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
         }
     }
     if (f.darwin && !f.err) fe_darwin_bind_imports(&f);
+    fe_environ_end(&f);
     f.symbols.nlocs = 0;
     f.next_off = 16;
     f.symbols.fn_base = 0;
@@ -12344,17 +13047,35 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
                      "__c_env:\nload64 r1 r0 0\nadd64 r0 r0 r2\njumpz r1 __c_aux\njump __c_env\n"
                      "__c_aux:\nload64 r1 r0 0\njumpz r1 __c_stack_fail\nimm r3 31\n"
                      "sub64 r1 r1 r3\njumpz r1 __c_top\nimm r3 16\nadd64 r0 r0 r3\njump __c_aux\n"
-                     "__c_top:\nload64 r1 r0 8\n.lea r3 __stk_guard\nload64 r2 r3 0\n"
-                     "imm r0 16384\nadd64 r1 r1 r0\nult64 r0 r2 r1\njumpz r0 __c_unlimited\n"
+                     "__c_top:\nload64 r1 r0 8\n.lea r3 __stk_guard\nload64 r2 r3 0\n", (261LL << 32) | 302);
+        if (f.arena.ctx) fprintf(out, ".bss __cx_ctx_main %d\n", f.arena.ctx == FE_CTX_HOST ? 64 : 48);
+        if (f.arena.ctx >= FE_CTX_TABLE)
+            fputs(".bss __cx_ctx_root 80\n.bss __cx_ctx_span 16\n.bss __cx_ctx_hint 8\n.bss __cx_ctx_epoch 8\nmov r0 r1\nmov r1 r2\ncall __cx_ctx_start\n", out);
+        if (f.arena.ctx == FE_CTX_HOST) fputs("call __cx_ctx_host\n", out);
+        if (f.arena.ctx < FE_CTX_TABLE) {
+            if (f.arena.ctx) fputs(".lea r3 __cx_ctx_main\nstore64 r3 8 r1\nsub64 r0 r1 r2\nstore64 r3 0 r0\n.lea r3 __stk_guard\n", out);
+            fprintf(out, "imm r0 16384\nadd64 r1 r1 r0\nult64 r0 r2 r1\njumpz r0 __c_unlimited\n"
                      "sub64 r0 r1 r2\nimm r2 %d\nadd64 r0 r0 r2\njump __c_store_guard\n"
-                     "__c_unlimited:\nimm r0 0\n__c_store_guard:\nstore64 r3 0 r0\n", (261LL << 32) | 302, FE_LEAF_RESERVE);
-        if (f.thread_start) fputs("call __tape_thread_guard_set\n", out);
-        if (tcb) fprintf(out, ".lea r3 __tape_tcb\nstore64 r3 %d r0\n", CX_TCB_FLOOR);
+                     "__c_unlimited:\nimm r0 0\n__c_store_guard:\nstore64 r3 0 r0\n", FE_LEAF_RESERVE);
+        }
+        if (f.arena.ctx == FE_CTX_THREAD)
+            fprintf(out, ".lea r3 __tape_tcb\nstore64 r3 %d r0\n.lea r3 __cx_ctx_main\nstore64 r3 %d r0\n"
+                         "call __cx_ctx_arena_size\nstore64 r3 %d r0\ncall __cx_ctx_arena\nstore64 r3 16 r0\n"
+                         "mov r0 r3\ncall __tape_exec_ctx_set\n", CX_TCB_FLOOR, FE_CTX_GUARD, FE_CTX_LIMIT);
     }
+    /* read back: r0 and r1 no longer hold the guard after the calls above */
+    if (f.call.alt_stack) fputs(".lea r3 __stk_guard\nload64 r1 r3 0\n.lea r3 __stk_alt\nstore64 r3 24 r1\n", out);
     fe_emit_global_init(&f);
+    fe_environ_end(&f); /* an initializer can hold the address */
     if (f.call.environ_used) {
-        int gid = fe_find_glob(&f, "environ");
-        if (gid < 0 || !f.symbols.globals[gid].defined)
+        int defined = 0; /* the program gives the first list itself */
+        for (int gid = 0; gid < f.symbols.nglobs; gid++) {
+            struct FeGlobal *g = &f.symbols.globals[gid];
+            if (!fe_is_environ(&f, g)) continue;
+            defined |= g->defined;
+            if (fe_environ_kind(&f, g) == 2) fputs(".bss __cx_void_environ 0\n", out); /* the address of environ below */
+        }
+        if (!defined)
             fprintf(out, ".bss environ 8\ncall %s\n.lea r1 environ\nstore64 r1 0 r0\n",
                     f.darwin ? "__tape_darwin_envp" : "__tape_linux_envp");
     }
@@ -12372,6 +13093,13 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
                   "__c_fini_run:\nimm r2 1\nstore64 r1 0 r2\n", out);
             fputs("call __c_dtors\n__c_fini_done:\n", out);
         }
+        if (f.posix_emitted & FPX_STREAMS) {
+            /* a call that is under way ends first; the lock is not given back */
+            char label[32];
+            const char *in = fe_runtime_label(&f, "__cx_stream_in", label);
+            fputs("imm r0 1\n", out);
+            if (in) fe_stdio_call(&f, in);
+        }
         if (f.has_stdio) fputs("call __tape_stdout_flush\n", out);
         fputs("load64 r0 r7 0\nret\n", out);
     } else fputs("jump main\n", out);
@@ -12381,8 +13109,17 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
     if (tcb) fputs("__c_tcb_fail:\n.lea r0 __c_tcb_msg\nimm r1 34\nimm r2 2\ncall __tape_write_fd\nimm r0 127\n"
                    "call __tape_exit\n.str __c_tcb_msg 34:63783a2063616e6e6f7420736574207468652074687265616420706f"
                    "696e7465720a\n", out);
-    if (f.arena.needed)
-        fprintf(out, ".bss __c_arena_cur 8\n.bss __c_arena_mem %d\n", FE_ARENA_CAP + FE_MAX_ALIGN - 1);
+    if (f.arena.ctx) {
+        fprintf(out, "__cx_ctx_arena_size:\nimm r0 %d\nret\n__cx_ctx_arena:\n", f.arena.needed ? FE_ARENA_CAP : 0);
+        if (f.arena.needed)
+            fprintf(out, ".lea r0 __c_arena_mem\nimm r1 %d\nadd64 r0 r0 r1\nimm r1 %d\nand64 r0 r0 r1\n",
+                    FE_MAX_ALIGN - 1, -FE_MAX_ALIGN);
+        else fputs("imm r0 0\n", out);
+        fputs("ret\n", out);
+        if (f.arena.ctx == FE_CTX_HOST) fprintf(out, "__cx_ctx_self:\n.lea r0 __cx_tp\nret\n__cx_ctx_word:\n.lea r0 __cx_tp\nimm r1 %d\nadd64 r0 r0 r1\nret\n",
+                                             tape_elf_dyn_word(runtime->arm64));
+    } else if (f.arena.needed || f.arena.cursor) fputs(".bss __c_arena_cur 8\n", out);
+    if (f.arena.needed) fprintf(out, ".bss __c_arena_mem %d\n", FE_ARENA_CAP + FE_MAX_ALIGN - 1);
     /* The checked entry __ck<n> of a leaf whose function value was taken after its body, the one address
        every value of it names (static initializers included: they run above).  The entry sp (r6) must lie
        above the guard, which keeps FE_LEAF_RESERVE below it for the leaf's frame.  r2, r5 and r6 are free
@@ -12393,25 +13130,93 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
         char label[32];
         const char *target = fe_fn_label(&f, i, label);
         int n = fn->leaf_entry - 1;
-        fprintf(out, "__ck%d:\ncall __tape_get_sp\n%sult64 r2 r2 r6\njumpz r2 __cks%d\njump %s\n"
-                     "__cks%d:\nmov r2 r6\ncall __c_sko\njumpz r5 __c_trap%d\njump %s\n",
-                n, f.thread_start ? "call __tape_thread_guard_get\n" : ".lea r2 __stk_guard\nload64 r2 r2 0\n",
-                n, target, n, fe_trap(&f, FE_TRAP_STACK, fn->leaf_pos), target);
+        fprintf(out, "__ck%d:\ncall __tape_get_sp\n", n);
+        fe_stack_check(&f, "r6", "__cks", n);
+        fprintf(out, "jump %s\n__cks%d:\nmov r2 r6\ncall %s\njumpz r5 __c_trap%d\njump %s\n",
+                target, n, f.arena.ctx == FE_CTX_HOST ? "__c_skn" : "__c_sko", fe_trap(&f, FE_TRAP_STACK, fn->leaf_pos), target);
     }
     /* Tape-inserted checks: "cx: <reason> at <file>:<line>" on stderr, then exit status 125. */
-    static const char *const trap_reason[] = {"bounds check failed", "stack limit exceeded", "arena limit exceeded"};
+    static const char *const trap_reason[] = {"bounds check failed", "stack limit exceeded", "arena limit exceeded",
+                                              "machine code called without a C calling convention",
+                                              "machine code called a function that has no C calling convention"};
     /* Share the reason and path across adjacent sites of each kind. A failed
        stack probe cannot spill to its prospective frame. The write helpers
        preserve r3 (suffix group) and r4 (byte offset and length). */
-    int previous[3] = {-1, -1, -1};
+    int previous[5] = {-1, -1, -1, -1, -1};
     /* __c_sko: is the entry sp (r2) of a frame below the guard on another stack?  r5 = 1 when it is more
        than 64 KiB below the guard (run on), else 0 (trap).  r2 is kept; r6 is free (the resumed prologue
        sets it). */
-    if (runtime && !is_win && f.hw_stack)
-        fputs(f.thread_start ? "__c_sko:\nmov r6 r2\ncall __tape_thread_guard_get\nmov r5 r2\nmov r2 r6\n"
-                               "imm r6 65536\nsub64 r5 r5 r6\nult64 r5 r2 r5\nret\n"
-                             : "__c_sko:\n.lea r5 __stk_guard\nload64 r5 r5 0\n"
-                               "imm r6 65536\nsub64 r5 r5 r6\nult64 r5 r2 r5\nret\n", out);
+    if (f.arena.ctx == FE_CTX_HOST)
+        /* r5 as below, for the thread that runs. __c_skn is for a function without large locals: a thread without a
+           record goes on without a limit. The main thread, then the entry in the word of the thread; stacks
+           that sys.foreignrun names, a named signal stack and a first large local go to __cx_ctx_host_at. */
+        fprintf(out, "__c_skn:\ncall __tape_get_sp\nimm r5 64\nsub64 r6 r6 r5\ncall __tape_set_sp\nstore64 r6 0 r0\nimm r0 0\njump __c_skh\n"
+              "__c_sko:\ncall __tape_get_sp\nimm r5 64\nsub64 r6 r6 r5\ncall __tape_set_sp\nstore64 r6 0 r0\nimm r0 1\n__c_skh:\n"
+              "store64 r6 48 r0\nstore64 r6 8 r1\nstore64 r6 16 r2\nstore64 r6 24 r3\nstore64 r6 32 r4\nstore64 r6 40 r7\n"
+              ".lea r3 __cx_ctx_hint\nload64 r3 r3 0\njumpz r3 __c_skt\njump __c_skm\n__c_skt:\n"
+              ".lea r1 __cx_tp\n.lea r3 __cx_ctx_root\nload64 r0 r3 56\nsub64 r0 r0 r1\njumpz r0 __c_ske\n"
+              "load64 r3 r1 %d\njumpz r3 __c_ski\n"
+              "__c_ske:\nload64 r0 r3 40\njumpz r0 __c_skg\njump __c_skm\n"
+              /* its own stack has a limit, any other one of the thread has none that is known */
+              "__c_skg:\nload64 r5 r3 48\nload64 r0 r3 16\nule64 r0 r0 r2\njumpz r0 __c_skr\nload64 r0 r3 24\nult64 r0 r2 r0\n"
+              "jumpz r0 __c_skr\nload64 r0 r3 72\nult64 r0 r0 r7\njumpz r0 __c_skz\njump __c_skr\n__c_skz:\nimm r5 0\njump __c_skr\n"
+              "__c_ski:\nload64 r0 r6 48\nimm r5 1\njumpz r0 __c_skr\n"
+              "__c_skm:\nmov r0 r2\nmov r1 r6\ncall __cx_ctx_host_at\ncall __tape_get_sp\nmov r5 r0\n__c_skr:\n"
+              "load64 r0 r6 0\nload64 r1 r6 8\nload64 r2 r6 16\nload64 r3 r6 24\nload64 r7 r6 40\n"
+              "imm r4 64\nadd64 r6 r6 r4\nload64 r4 r6 -32\ncall __tape_set_sp\nret\n"
+              "__c_ctx_mixed:\n.lea r0 __c_ctx_mix\nimm r1 65\nimm r2 2\ncall __tape_write_fd\nimm r0 125\ncall __tape_exit\n"
+              ".str __c_ctx_mix 65:63783a206c61726765206c6f63616c73206f6620616e6f7468657220737461636b2061726520696e207573653b207365652073795f666f726569676e5f72756e0a\n", tape_elf_dyn_word(runtime->arm64));
+    else if (f.arena.ctx == FE_CTX_TABLE)
+        /* r5: the context, or 0 when the frame (r7) is below the limit of its stack. r0 to r4 and r7 are kept. No
+           context has the stack: the program stops, whichever thread it is. */
+        fputs("__c_sko:\ncall __tape_get_sp\nimm r5 64\nsub64 r6 r6 r5\ncall __tape_set_sp\n"
+              "store64 r6 0 r0\nstore64 r6 8 r1\nstore64 r6 16 r2\nstore64 r6 24 r3\nstore64 r6 32 r4\nstore64 r6 40 r7\n"
+              /* the entry that sys.foreignrun found last for this part of the address space */
+              "imm r0 14\nshr64 r0 r2 r0\nimm r1 22\nshr64 r1 r2 r1\nxor64 r0 r0 r1\nimm r1 30\nshr64 r1 r2 r1\nxor64 r0 r0 r1\n"
+              "imm r1 255\nand64 r0 r0 r1\nimm r1 3\nshl64 r0 r0 r1\n.lea r3 __cx_ctx_hint\nload64 r3 r3 0\njumpz r3 __c_skm\n"
+              "add64 r3 r3 r0\nload64 r3 r3 0\njumpz r3 __c_skm\nmov r0 r3\nimm r1 2\ncall .atom1u8\nmov r4 r0\n"
+              /* its first word: not in change, and of this process */
+              "imm r1 1\nand64 r0 r4 r1\njumpz r0 __c_ske\njump __c_skm\n__c_ske:\nimm r1 32\nshr64 r0 r4 r1\n"
+              ".lea r1 __cx_ctx_epoch\nload64 r1 r1 0\nload64 r1 r1 0\nsub64 r0 r0 r1\njumpz r0 __c_sks\njump __c_skm\n__c_sks:\n"
+              /* not on its signal stack, on its stack, the frame above its guard */
+              "load64 r0 r3 32\nult64 r0 r0 r2\njumpz r0 __c_ska\nload64 r0 r3 40\nult64 r0 r0 r2\njumpz r0 __c_skm\n__c_ska:\n"
+              "load64 r0 r3 16\nule64 r0 r0 r2\njumpz r0 __c_skm\nload64 r0 r3 24\nult64 r0 r2 r0\njumpz r0 __c_skm\n"
+              "load64 r0 r3 72\nult64 r0 r0 r7\njumpz r0 __c_skm\nload64 r5 r3 48\njumpz r5 __c_skm\n"
+              "mov r0 r3\nimm r1 2\ncall .atom1u8\nsub64 r0 r0 r4\njumpz r0 __c_skr\n"
+              "__c_skm:\nmov r0 r2\nmov r1 r7\ncall __cx_ctx_at\nimm r1 1\nsub64 r1 r0 r1\njumpz r1 __c_no_ctx\ncall __tape_get_sp\nmov r5 r0\n__c_skr:\n"
+              "load64 r0 r6 0\nload64 r1 r6 8\nload64 r2 r6 16\nload64 r3 r6 24\nload64 r7 r6 40\n"
+              "imm r4 64\nadd64 r6 r6 r4\nload64 r4 r6 -32\ncall __tape_set_sp\nret\n"
+              "__c_no_ctx:\n.lea r0 __c_ctx_msg\nimm r1 30\nimm r2 2\ncall __tape_write_fd\nimm r0 125\ncall __tape_exit\n"
+              ".str __c_ctx_msg 30:63783a206d697373696e6720657865637574696f6e20636f6e746578740a\n", out);
+    else if (runtime && !is_win && f.hw_stack) {
+        /* An entry sp on the alternate stack that __builtin_cx_altstack named, lo < r2 <= hi, is judged by that
+           range instead: the frame (r7) must keep the reserve above lo. A leaf has no frame yet, but r7 is then its
+           caller's frame or, from the kernel, the entry sp that the C entry stub put there.
+           __stk_alt: lo, hi, lo with the reserve, the guard of the main stack. The entry check only knows that guard,
+           which a range inside the main stack, or any range when that stack has no limit (guard 0), would pass.
+           So while a range is named, __c_altset(r0 = lo, r1 = hi) keeps the highest address in __stk_guard: every
+           entry comes here (2:cc, 2:ompcdx2), and the saved guard judges a frame outside the range. hi is zero
+           while lo changes: a handler that comes in between finds no range. */
+        if (f.call.alt_stack)
+            fprintf(out, "__c_altset:\n.lea r2 __stk_alt\n.lea r3 __stk_guard\nimm r4 0\nstore64 r2 8 r4\n"
+                  "imm r4 -1\nstore64 r3 0 r4\nstore64 r2 0 r0\nimm r4 %d\nadd64 r4 r0 r4\nstore64 r2 16 r4\n"
+                  "store64 r2 8 r1\nload64 r5 r2 24\njumpz r1 __c_altnone\nret\n"
+                  "__c_altnone:\nstore64 r3 0 r5\nret\n", FE_LEAF_RESERVE);
+        if (f.call.alt_stack)
+            fputs(".bss __stk_alt 32\n__c_sko:\n"
+                  ".lea r5 __stk_alt\nload64 r5 r5 8\nult64 r5 r5 r2\njumpz r5 __c_skb\njump __c_skc\n"
+                  "__c_skb:\n.lea r5 __stk_alt\nload64 r5 r5 0\nult64 r5 r5 r2\njumpz r5 __c_skc\n"
+                  ".lea r5 __stk_alt\nload64 r5 r5 16\nule64 r5 r5 r7\nret\n"
+                  "__c_skc:\n.lea r5 __stk_alt\nload64 r5 r5 24\nult64 r5 r5 r7\njumpz r5 __c_skd\nret\n"
+                  "__c_skd:\n", out);
+        else fputs("__c_sko:\n", out);
+        fputs(f.call.alt_stack ? ".lea r5 __stk_alt\nload64 r5 r5 24\n" :
+              f.arena.ctx ? "mov r6 r2\ncall __tape_exec_ctx_get\nload64 r5 r2 40\nmov r2 r6\n"
+                    : ".lea r5 __stk_guard\nload64 r5 r5 0\n", out);
+        fputs("imm r6 65536\nsub64 r5 r5 r6\nult64 r5 r2 r5\n", out);
+        if (f.arena.ctx) fputs("jumpz r5 __c_skf\nmov r6 r2\ncall __tape_exec_ctx_get\nmov r5 r2\nmov r2 r6\n__c_skf:\n", out);
+        fputs("ret\n", out);
+    }
     if (runtime && f.ntraps) {
         fputs("__c_trap_report:\ncall __tape_write_fd\n"
               "imm r2 8\nshr64 r2 r4 r2\nadd64 r0 r3 r2\n"
@@ -12497,10 +13302,9 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
         fe_emit_stdio_helpers(&f, (f.posix_emitted & FPX_FILE) != 0);
         fe_emit_stdout(&f);
         if (f.call.vformat || f.call.fprintf_addr) fe_emit_vformat(out, f.call.fprintf_addr);
-        if (f.numeric_need & FE_WIDE_FORMAT) fprintf(out, ".bss __tape_wide_buffer %d\n", FE_WIDE_FMT_CAP);
         if (f.call.stdio_scan) fe_emit_stdio_scan(&f);
         if (f.call.stdio_perror &&
-            fe_emit_stdio_perror(out, runtime ? runtime->perror_source() : 0, f.win_pe) < 0) f.err = 1;
+            fe_emit_stdio_perror(out, runtime ? runtime->perror_source() : 0, f.win_pe, (f.posix_emitted & FPX_STREAMS) != 0) < 0) f.err = 1;
     }
     for (int si = 0; si < f.nstrs; si++) free(f.strings[si].bytes);
     free(f.strings);
