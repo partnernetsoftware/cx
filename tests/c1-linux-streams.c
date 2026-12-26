@@ -69,7 +69,7 @@ static void reader(void *p) {
     int id, i, n = 0, bad = 0;
     (void)p;
     wait_go();
-    for (;;) {
+    while (n <= N * TIMES) {   /* fscanf stops for ever before a letter that does not fit, so that no end comes */
         if (kind == 0) { if (!fgets(b, sizeof b, file)) break; bad += !whole(b); }
         else if (kind == 1) { if (fread(b, 1, LINE, file) != LINE) break; b[LINE] = 0; bad += !whole(b); }
         else {
@@ -178,7 +178,9 @@ int main(int argc, char **argv) {
         fclose(file);
         check("write");
     }
-    for (kind = 0; kind < 3; kind++) {
+    /* one reader alone is done in less than a millisecond, so that a slow start of the others leaves no race: several times */
+    for (int i = 0; i < 24 && !failed; i++) {
+        kind = i % 3;
         lines = broken = 0;
         file = fopen(name, "r");
         begin(N, reader);
