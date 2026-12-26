@@ -1,0 +1,126 @@
+# cx v0.5.157 Release Notes
+
+- **Version**: `v0.5.157`
+- **Pinned `cx-pkgs` commit**: `af455e8838e8da67d7f70b3d3fb77cfb982cee05`
+- Release tag: Pending
+- Release assets (six targets): Pending
+- Windows Authenticode signing: Pending
+- Final SHA-256 checksums: Pending
+
+## Who needs to recompile
+
+Upgrading `cx` alone does not repair binaries already built by earlier
+releases. Recompile and redeploy default x86_64 programs built with v0.5.156 or
+earlier if they use any of the three patterns fixed below:
+
+- Direct dereference, subscript, or `sizeof *` of `c ? p : (void *)0`
+  (including a custom `NULL` macro expanding to `((void *)0)`).
+- Direct indexing or pointer stepping of `environ` (`environ[i]`,
+  `*(environ + i)`, `environ++`, `environ += i`, `p - environ`).
+- Integer constant expressions combining `&&`, `||`, `&`, `^`, or `|` with
+  comparisons (`==`, `!=`, `<`, `>`, `<=`, `>=`) in static initializers,
+  `enum` values, array bounds, bit-field widths, `case` labels, or
+  `_Static_assert`.
+
+## Fixed in v0.5.157
+
+| ID | Summary | Affected targets |
+| --- | --- | --- |
+| KI-155-04a | Direct dereference/subscript of `c ? p : (void *)0` reading/writing 1 byte and wrong `sizeof *` | Default x86_64 |
+| KI-156-E1 | Direct indexing/stepping of `environ` treating it as a pointer to bytes | Default Linux x86_64 |
+| KI-156-C1 | Integer constant-expression precedence for `&&`/`\|\|`/`&`/`^`/`\|` next to comparisons | Default x86_64 |
+
+### Compiler
+
+- **Default x86_64 direct dereference of `c ? p : (void *)0` (`KI-155-04a`):**
+  Fixes silent 1-byte loads/stores and wrong `sizeof *` (`1`) when `(void *)0`
+  (including a custom `NULL` macro expanding to `((void *)0)`) is the third
+  operand of a conditional expression used directly with `*`, `[]`, or
+  `sizeof *`.
+- **Default Linux x86_64 direct indexing or stepping of `environ` (`KI-156-E1`):**
+  Fixes `environ[i]`, `*(environ + i)`, `environ++`, `environ += i`,
+  `p - environ`, `sizeof **environ`, `_Generic(environ, char **: 1, default: 0)`,
+  and `environ[i][j]` so `environ` is treated as `char **` rather than a
+  pointer to bytes.
+- **Default x86_64 integer constant-expression precedence (`KI-156-C1`):**
+  Fixes operator precedence in integer constant expressions so `==`, `!=`, `<`,
+  `>`, `<=`, `>=` bind tighter than `&`, `^`, `|`, `&&`, and `||` in static
+  initializers, `enum` constants, array sizes, bit-field widths, `case` labels,
+  and `_Static_assert`.
+
+## Known issues
+
+See [known-issues-v0.5.157.md](known-issues-v0.5.157.md) for the complete
+table. High-impact items remaining open in v0.5.157 (planned for v0.5.158)
+include:
+
+1. **Default x86_64 `sizeof *w` of a pointer to a 2D array is too small (`KI-155-04d`, corrected; carried over to v0.5.157, unverified on v0.5.157; planned for v0.5.158):**
+   Measured in v0.5.156 for a local `int (*w)[3][4]` (refused `v0.5.100-v0.5.102`,
+   wrong `v0.5.103-v0.5.156`) and a struct member `int (*m)[3][4]` (wrong
+   `v0.5.100-v0.5.156`; `v0.5.117` not measured): `sizeof *w` gives `4` (should
+   be `48`), `w++`/`w += 1` moves `4` bytes (should be `48`), and `sizeof *q.m`
+   / `sizeof q.m[0]` gives `8` (should be `48`). **Allocating with
+   `malloc(n * sizeof *w)` allocates too little memory and can cause
+   out-of-bounds writes.** Workaround: use `sizeof(int[3][4])` (measured
+   `v0.5.108-v0.5.156` on `lnx/x86_64`), `sizeof w[0]` for a local variable
+   only (`v0.5.103-v0.5.156`), `w = w + 1` (`v0.5.104-v0.5.156`) or
+   `w = &w[1]` (`v0.5.103-v0.5.156`), or `--via-tape` (measured in v0.5.156).
+2. **Default Linux x86_64 `*(i + p)` on a file-scope pointer to `double`, `float`, or `_Bool` (`KI-157-P1`; measured `v0.5.118-v0.5.155`, `v0.5.117` not measured, and v0.5.156 frozen source; carried over to v0.5.157, unverified on v0.5.157; planned for v0.5.158):**
+   Reading or writing `*(i + p)` (and `*(0, p)`, `*(i ? p : 0)` for `double`
+   and `float`) on a file-scope pointer treats `p` as a pointer to an integer
+   (or fails to normalize `_Bool` to 0/1) without warning. Default Linux ARM64
+   (QEMU) gave right results for the three tested programs on the v0.5.156
+   frozen source; macOS/Windows x86_64 unverified. Workaround: copy `p` to a
+   local variable and subscript (`double *q = p; q[i]`, measured
+   `v0.5.118-v0.5.155`), or build with `--via-tape` (the three version-sweep
+   probes `gpa`, `gpb`, and `gpc` passed on `lnx/x86_64` across
+   `v0.5.116-v0.5.155`, `v0.5.117` not measured).
+3. **Default Linux x86_64 negative-constant `enum` becomes unsigned through a `typedef` or in a `typedef struct` (`KI-157-E1`; measured `v0.5.100-v0.5.156` / `v0.5.150-v0.5.156`, `v0.5.117` not measured; carried over to v0.5.157, unverified on v0.5.157; planned for v0.5.158):**
+   A file-scope `enum` with a negative enumerator accessed through a later
+   `typedef enum TAG NAME;` (`v0.5.150-v0.5.156`) or as a member of a
+   `typedef struct` (`v0.5.100-v0.5.156`) is treated as `unsigned int`, so
+   `s < 0` is always `0`. On default Linux ARM64 (QEMU), a separate form
+   following `int (*handler)(enum status);` is wrong in `v0.5.155-v0.5.156`.
+   macOS/Windows unverified. Workaround: define the enum in the `typedef`
+   itself (`typedef enum status { OK, FAIL = -1 } Status;`),
+   or build with `--via-tape` (the
+   three Linux x86_64 sweep probes -- later enum typedef, `typedef struct`, and
+   enum defined in the `typedef` -- passed across `v0.5.116-v0.5.156`,
+   `v0.5.117` not measured).
+4. **Default x86_64 anonymous `typedef struct` holding a struct with a separate `typedef` is too small (`KI-157-N1`; measured on `lnx/x86_64` `v0.5.100-v0.5.156`, `v0.5.117` not measured; carried over to v0.5.157, unverified on v0.5.157; planned for v0.5.158):**
+   With `struct Point { long long x, y; };` followed either by
+   `typedef struct Point Point;` with member `Point at;` or `struct Point at;`,
+   or by `typedef struct Point *PointRef;` with member `struct Point at;`, in
+   an anonymous `typedef struct { ...; int id; } Node;`, measured results show
+   `sizeof(Node)` is `16` instead of `24` without warning and members overlap
+   (clearing `n[0].at` zeroes `n[0].id`; `n[0].at.x` is refused). Inferred from
+   the 16-byte vs 24-byte size (not run): code expecting the 24-byte layout
+   (such as code from another compiler) can read/write past the 16-byte block
+   (`osx/x86_64` and `win/x86_64` not run; default `lnx/arm64` QEMU right in
+   `v0.5.155-v0.5.156`). Workaround: combine the inner struct and its `typedef`
+   (`typedef struct Point { ... } Point;`), or define the outer struct with a
+   tag first (`struct Node { ... }; typedef struct Node Node;`) (each measured
+   right in all 56 releases on `lnx/x86_64`), or build with `--via-tape`
+   (measured right on `lnx/x86_64` in `v0.5.155-v0.5.156`).
+5. **Carried-over v0.5.156 known issues:**
+   Windows `stdio` remaining `cx` defects (`KI-155-WS3`, `KI-155-WS4`,
+   `KI-155-WS5`), macOS `libSystem` `FILE *` with `fprintf`/`vfprintf`
+   (`KI-155-N04`), `--via-tape` compile-time limitations (`KI-155-TL1`,
+   `KI-155-TL2`), default ARM64 `(*f)(...)` returning a pointer (`KI-155-13`),
+   function-pointer `_Generic` selection (`KI-155-17`), and large disjoint
+   block-scoped local arrays (`KI-156-S1`).
+
+## Platform status (auto-generated from run 51928136493)
+
+| Job | Status | Conclusion | Failed Step / Note |
+|---|---|---|---|
+| plan-matrix | completed | PASS | - |
+| mac-m4pro (darwin-arm64) | completed | PASS | - |
+| macos-26-x86_64 kit | completed | PASS | - |
+| macos-x86_64 | completed | PASS | - |
+| linux-x86_64 | completed | PASS | - |
+| linux-arm64 | completed | PASS | - |
+| windows-arm64 | completed | PASS | - |
+| macos-arm64 | completed | PASS | - |
+| windows-x86_64 | completed | PASS | - |
+| macos-26-x86_64 | completed | PASS | - |
