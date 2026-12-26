@@ -54,7 +54,7 @@ See [known-issues-v0.5.157.md](known-issues-v0.5.157.md) for the complete
 table. High-impact items remaining open in v0.5.157 (planned for v0.5.158)
 include:
 
-1. **Default x86_64 `sizeof *w` of a pointer to a 2D array is too small (`KI-155-04d`, corrected; carried over to v0.5.157, unverified on v0.5.157; planned for v0.5.158):**
+1. **Default x86_64 `sizeof *w` of a pointer to a 2D array is too small (`KI-155-04d`, corrected; representative 5-output probe confirmed still wrong on public v0.5.157 `lnx/x86_64` default `4 4 4 8 12` vs `48 16 48 48 16`, `--via-tape` passed on `lnx/x86_64`; planned for v0.5.158):**
    Measured in v0.5.156 for a local `int (*w)[3][4]` (refused `v0.5.100-v0.5.102`,
    wrong `v0.5.103-v0.5.156`) and a struct member `int (*m)[3][4]` (wrong
    `v0.5.100-v0.5.156`; `v0.5.117` not measured): `sizeof *w` gives `4` (should
@@ -65,7 +65,7 @@ include:
    `v0.5.108-v0.5.156` on `lnx/x86_64`), `sizeof w[0]` for a local variable
    only (`v0.5.103-v0.5.156`), `w = w + 1` (`v0.5.104-v0.5.156`) or
    `w = &w[1]` (`v0.5.103-v0.5.156`), or `--via-tape` (measured in v0.5.156).
-2. **Default Linux x86_64 `*(i + p)` on a file-scope pointer to `double`, `float`, or `_Bool` (`KI-157-P1`; measured `v0.5.118-v0.5.155`, `v0.5.117` not measured, and v0.5.156 frozen source; carried over to v0.5.157, unverified on v0.5.157; planned for v0.5.158):**
+2. **Default Linux x86_64 `*(i + p)` on a file-scope pointer to `double`, `float`, or `_Bool` (`KI-157-P1`; measured `v0.5.118-v0.5.155`, `v0.5.117` not measured, and v0.5.156 frozen source; representative `lnx/x86_64` probe confirmed still wrong on public v0.5.157 default and passed with `--via-tape`; planned for v0.5.158):**
    Reading or writing `*(i + p)` (and `*(0, p)`, `*(i ? p : 0)` for `double`
    and `float`) on a file-scope pointer treats `p` as a pointer to an integer
    (or fails to normalize `_Bool` to 0/1) without warning. Default Linux ARM64
@@ -75,7 +75,7 @@ include:
    `v0.5.118-v0.5.155`), or build with `--via-tape` (the three version-sweep
    probes `gpa`, `gpb`, and `gpc` passed on `lnx/x86_64` across
    `v0.5.116-v0.5.155`, `v0.5.117` not measured).
-3. **Default Linux x86_64 negative-constant `enum` becomes unsigned through a `typedef` or in a `typedef struct` (`KI-157-E1`; measured `v0.5.100-v0.5.156` / `v0.5.150-v0.5.156`, `v0.5.117` not measured; carried over to v0.5.157, unverified on v0.5.157; planned for v0.5.158):**
+3. **Default Linux x86_64 negative-constant `enum` becomes unsigned through a `typedef` or in a `typedef struct` (`KI-157-E1`; measured `v0.5.100-v0.5.156` / `v0.5.150-v0.5.156`, `v0.5.117` not measured; representative `lnx/x86_64` probe confirmed still wrong on public v0.5.157 default and passed with `--via-tape`; planned for v0.5.158):**
    A file-scope `enum` with a negative enumerator accessed through a later
    `typedef enum TAG NAME;` (`v0.5.150-v0.5.156`) or as a member of a
    `typedef struct` (`v0.5.100-v0.5.156`) is treated as `unsigned int`, so
@@ -87,7 +87,7 @@ include:
    three Linux x86_64 sweep probes -- later enum typedef, `typedef struct`, and
    enum defined in the `typedef` -- passed across `v0.5.116-v0.5.156`,
    `v0.5.117` not measured).
-4. **Default x86_64 anonymous `typedef struct` holding a struct with a separate `typedef` is too small (`KI-157-N1`; measured on `lnx/x86_64` `v0.5.100-v0.5.156`, `v0.5.117` not measured; carried over to v0.5.157, unverified on v0.5.157; planned for v0.5.158):**
+4. **Default x86_64 anonymous `typedef struct` holding a struct with a separate `typedef` is too small (`KI-157-N1`; measured on `lnx/x86_64` `v0.5.100-v0.5.156`, `v0.5.117` not measured; `sizeof(Node)` probe confirmed `16` vs `24` on public v0.5.157 `lnx/x86_64` default and `24` with `--via-tape`, member overwrite/refusal not re-run on v0.5.157; planned for v0.5.158):**
    With `struct Point { long long x, y; };` followed either by
    `typedef struct Point Point;` with member `Point at;` or `struct Point at;`,
    or by `typedef struct Point *PointRef;` with member `struct Point at;`, in
@@ -102,13 +102,15 @@ include:
    tag first (`struct Node { ... }; typedef struct Node Node;`) (each measured
    right in all 56 releases on `lnx/x86_64`), or build with `--via-tape`
    (measured right on `lnx/x86_64` in `v0.5.155-v0.5.156`).
-5. **Default x86_64 standalone `tmpfile()` call fails with unresolved `snprintf`/`fdopen` (`KI-157-T1`; measured refused in v0.5.155 and v0.5.156 on default x86_64 across Linux, macOS, and Windows; carried over to v0.5.157, unverified on v0.5.157; planned for v0.5.158):**
+5. **Default x86_64 standalone `tmpfile()` call fails with unresolved symbols (`KI-157-T1`; measured refused on default x86_64 across Linux, macOS, and Windows in public v0.5.155, v0.5.156, and v0.5.157; planned for v0.5.158):**
    On the default x86_64 backend (Linux, macOS, and Windows targets), a
-   standalone `tmpfile()` call is refused at compile/link time with unresolved
-   `snprintf`/`fdopen` symbols. Suggested workaround: build with `--via-tape`
-   (measured on public v0.5.155, public v0.5.156, and a v0.5.157 source build:
+   standalone `tmpfile()` call is refused at compile/link time (`v0.5.155` and
+   `v0.5.156`: unresolved `snprintf`/`fdopen`; public `v0.5.157` receipt:
+   `compile_rc=1` with `unresolved symbol: snprintf`, without asserting whether
+   `fdopen` is still absent). Suggested workaround: build with `--via-tape`
+   (measured on public v0.5.155, public v0.5.156, and public v0.5.157:
    compiled and ran with exit status 0 on Linux x86_64, compiled only on macOS
-   and Windows x86_64; released v0.5.157 binary not measured).
+   and Windows x86_64).
 6. **Carried-over v0.5.156 known issues:**
    Windows `stdio` remaining `cx` defects (`KI-155-WS3`, `KI-155-WS4`,
    `KI-155-WS5`), macOS `libSystem` `FILE *` with `fprintf`/`vfprintf`
