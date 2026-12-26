@@ -12,11 +12,15 @@ for ($i = 0; $i -lt $args.Count; $i += 2) {
 }
 $repo = $opt['--repo']
 if ($repo -cnotmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') { throw 'install.ps1: --repo needs OWNER/NAME' }
-$bin = Join-Path $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($opt['--prefix']) 'bin'
-$dst = Join-Path $bin 'cx.exe'
-$dir = Join-Path ([IO.Path]::GetTempPath()) ('cx-install.' + [guid]::NewGuid().ToString('N'))
-[void](New-Item -ItemType Directory -Path $dir)
+$dir = [IO.Path]::Combine([IO.Path]::GetTempPath(), 'cx-install.' + [guid]::NewGuid().ToString('N'))
+# Only the modules of PowerShell itself, until the end: with every module of the machine to look through, the first
+# command of Windows PowerShell can take a minute.
+$modules = $env:PSModulePath
 try {
+    $env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')
+    $bin = Join-Path $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($opt['--prefix']) 'bin'
+    $dst = Join-Path $bin 'cx.exe'
+    [void](New-Item -ItemType Directory -Path $dir)
     # Only this user may write here.
     $acl = New-Object Security.AccessControl.DirectorySecurity
     $acl.SetAccessRuleProtection($true, $false)
@@ -60,4 +64,5 @@ try {
     if (($env:Path -split ';') -notcontains $bin) { "PATH is not changed. Add $bin to it to run cx by name." }
 } finally {
     Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+    $env:PSModulePath = $modules
 }
