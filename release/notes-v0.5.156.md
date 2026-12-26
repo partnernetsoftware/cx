@@ -2,10 +2,10 @@
 
 - **Version**: `v0.5.156`
 - **Pinned `cx-pkgs` commit**: `af455e8838e8da67d7f70b3d3fb77cfb982cee05`
-- Release tag: Pending
-- Release assets (six targets): Pending
-- Windows Authenticode signing: Pending
-- Final SHA-256 checksums: Pending
+- Release tag: `v0.5.156` -> `25a101549931dc3bedc19ebbaa80ba42b387b4fb`
+- Release assets (six targets): `cx.com` (6630416 bytes), `SHA256SUMS.txt`, `cx.com.prov.tsv`
+- Windows Authenticode signing: Valid, O=PARTNERNET SOFTWARE PTY LTD; Microsoft RFC3161 2026-12-26T06:44:39.2510000Z; run 51908545194, attempt 1
+- Final SHA-256 checksums: `cx.com` `ff8385341cb0205536c743e0a5ed88c4b8c9c9f977e229909f44180bdb589b48`; `SHA256SUMS.txt` `ca63c5fff35e73aa7a7367997c002d9dbd5301307a584547970b66bf8370ef69`; `cx.com.prov.tsv` `7698500b11b747e643e24072fdb80e5468d5e773230c3a548a775d00362f075c`
 
 ## Who needs to recompile
 
@@ -139,7 +139,36 @@ table. Open high-impact items remaining in v0.5.156 (planned for v0.5.157):
    store the conditional result into a pointer variable of the same type
    (`T *q = c ? p : (void *)0;`) before dereferencing (accessing only when
    non-null).
-2. **Windows `stdio` remaining `cx` defects (12 net new `oracle-diff-baseline.tsv` rows: 3 `cx` defects below + 9 system-library differences; `KI-155-WS2` is fixed in v0.5.156, and `KI-155-WS1` matches native Windows UCRT and has no baseline row):**
+2. **Default Linux x86_64 direct indexing or stepping of `environ` (`environ[i]`, `environ++`; measured `v0.3.0-v0.5.155` across 95 public releases and separately on v0.5.156 frozen source; planned for v0.5.157):**
+   On the default Linux x86_64 backend, indexing or advancing `environ` directly
+   (`environ[i]`, `*(environ + i)`, `environ++`, `environ += i`, `p - environ`)
+   treats `environ` as a pointer to bytes instead of `char **`, silently
+   producing wrong values or crashing (`sizeof **environ` gives `8` instead of
+   `1`, `_Generic(environ, char **: 1, default: 0)` gives `0`, and `environ[i][j]`
+   is refused; `getenv`/`setenv`/`unsetenv` are unaffected; not a regression in
+   v0.5.156). Separately, a compiler built from the frozen v0.5.156 source gave
+   the right result on Linux ARM64 in QEMU (not native hardware; earlier
+   releases were not run for ARM64) for the tested loop, `environ[0]`,
+   `environ + 1`, `sizeof`, and `_Generic` forms; macOS and Windows x86_64 are
+   unverified. Workaround: copy `char **e = environ;` first and use `e` in the
+   loop (measured `v0.5.99-v0.5.155`; re-copy after `setenv`/`unsetenv`/`putenv`),
+   or build with `--via-tape` (from `v0.5.116`).
+3. **Default x86_64 integer constant-expression precedence (`KI-156-C1`; measured on `lnx/x86_64` `v0.5.100-v0.5.155`, `v0.5.117` not measured, and a v0.5.156 source build; planned for v0.5.157):**
+   On the default x86_64 backend, integer constant expressions evaluate `==`,
+   `!=`, `<`, `>`, `<=`, `>=`, `&&`, and `||` left-to-right at a single
+   precedence (`&`, `^`, `|` next to comparisons are also affected), silently
+   producing wrong run-time values (`v0.5.103-v0.5.155`; `1 | 2 == 2`
+   `v0.5.131-v0.5.155`), undersized arrays (risking out-of-bounds writes), and
+   both false `_Static_assert` failures (`v0.5.100-v0.5.155`) and false
+   `_Static_assert` passes (`v0.5.103-v0.5.155` / `v0.5.118-v0.5.155`).
+   Run-time expressions and `#if` are unaffected; `mac/x86_64` and
+   `win/x86_64` were not run (same backend). Workaround: put every comparison
+   in parentheses (measured on `lnx/x86_64` `v0.5.118-v0.5.155` and the
+   v0.5.156 source build for `enum`, static initializers, and `_Static_assert`;
+   suggested, not measured, for array sizes, bit-field widths, and `case`
+   labels), or build with `--via-tape` (measured right on the v0.5.156 source
+   build only; older releases not measured).
+4. **Windows `stdio` remaining `cx` defects (12 net new `oracle-diff-baseline.tsv` rows: 3 `cx` defects below + 9 system-library differences; `KI-155-WS2` is fixed in v0.5.156, and `KI-155-WS1` matches native Windows UCRT and has no baseline row):**
    - `KI-155-WS3` (default Windows x86_64): `popen(cmd, mode)` fails to execute
      the requested command (no workaround verified on native Windows; avoid
      `popen` on default Windows x86_64).
@@ -150,7 +179,7 @@ table. Open high-impact items remaining in v0.5.156 (planned for v0.5.157):
    - `KI-155-WS5` (Windows ARM64): `fputc`/`fputs`/`fwrite` on a read-only
      stream (`"r"`) report success instead of an error (workaround: track stream
      mode in the caller, unverified on native Windows).
-3. **macOS `fprintf`/`vfprintf` with a libSystem `FILE *`, and macOS variadic calls / records with bit-fields (planned for v0.5.157):**
+5. **macOS `fprintf`/`vfprintf` with a libSystem `FILE *`, and macOS variadic calls / records with bit-fields (planned for v0.5.157):**
    - **Text may be written into another file that is open.** On macOS default
      backend (ARM64 and x86_64, measured `v0.5.144-v0.5.154`; carried over to
      v0.5.155 and v0.5.156, unverified), importing `fopen` from libSystem and
@@ -164,7 +193,7 @@ table. Open high-impact items remaining in v0.5.156 (planned for v0.5.157):
    - Separate macOS variadic-call and bit-field record layout issues remain
      open. All macOS measurements above were obtained under a Linux Mach-O
      loader / QEMU and were not verified on native macOS.
-4. **`--via-tape` compile-time limitations observed in v0.5.155 (`KI-155-TL1`, `KI-155-TL2`):**
+6. **`--via-tape` compile-time limitations observed in v0.5.155 (`KI-155-TL1`, `KI-155-TL2`):**
    - `KI-155-TL1`: K&R old-style function definitions (`static int f(a) int a; { return a; }`)
      are refused at compile time (measured on `lnx/x86_64`; suggested
      workaround: use ANSI/ISO C prototype definitions).
@@ -172,14 +201,14 @@ table. Open high-impact items remaining in v0.5.156 (planned for v0.5.157):
      is refused at compile time on targets with `dlsym` (measured on
      `lnx/x86_64`; suggested workaround: call `dlsym` directly or via a static
      wrapper function).
-5. **Default ARM64 indirect calls through `(*f)(...)` returning a pointer (`KI-155-13`, v0.5.102-v0.5.156, v0.5.117 not measured; planned for v0.5.157):**
+7. **Default ARM64 indirect calls through `(*f)(...)` returning a pointer (`KI-155-13`, v0.5.102-v0.5.156, v0.5.117 not measured; planned for v0.5.157):**
    On the default Linux ARM64 backend, calling a function pointer that returns
    a pointer via explicit dereference `(*f)(...)` causes a segmentation fault
    (for the tested default Linux ARM64 forms, calls returning `int` via
    `(*f)(...)`, `(**f)(...)`, and `(*tab[i])(...)` worked normally).
    Workaround (for the tested default Linux ARM64 forms): call directly without
    `*` (`f(...)`) or build with `--via-tape`.
-6. **Function-pointer `_Generic` selection on default x86_64 and default ARM64 (`KI-155-17`, extended to v0.5.155 and v0.5.156; planned for v0.5.157):**
+8. **Function-pointer `_Generic` selection on default x86_64 and default ARM64 (`KI-155-17`, extended to v0.5.155 and v0.5.156; planned for v0.5.157):**
    - On default x86_64 (`v0.5.100-v0.5.156`, `v0.5.117` not measured),
      `_Generic` picks the wrong association for pointers to functions (for
      example, `void (*o)(int) = 0; _Generic(o, void (*)(int): 1, default: 2)`
@@ -194,7 +223,7 @@ table. Open high-impact items remaining in v0.5.156 (planned for v0.5.157):
      from `v0.5.104`), or use `--via-tape` for tested plain forms (measured
      from `v0.5.116` for `FP` and `v0.5.137` for `FP*`; not verified for
      unrelated derived or step forms).
-7. **Large disjoint block-scoped local arrays on default backends (measured in v0.5.155 and v0.5.156; earlier releases unverified; planned for v0.5.157):**
+9. **Large disjoint block-scoped local arrays on default backends (measured in v0.5.155 and v0.5.156; earlier releases unverified; planned for v0.5.157):**
    On the default x86_64 and default ARM64 backends, non-overlapping block
    scopes are each assigned separate stack slots rather than sharing stack
    space (unlike GCC). When their combined size exceeds the tested 8 MiB Linux
@@ -207,7 +236,7 @@ table. Open high-impact items remaining in v0.5.156 (planned for v0.5.157):
    non-reentrant/non-thread-safe state is acceptable), use `malloc`, or split
    the blocks into separate functions so peak stack frames are not held
    simultaneously.
-8. **Other deferred items (planned for v0.5.157):**
+10. **Other deferred items (planned for v0.5.157):**
    Cross-file same-name `typedef` isolation and remaining carried-over items
    documented in [known-issues-v0.5.156.md](known-issues-v0.5.156.md).
 
@@ -225,8 +254,6 @@ table. Open high-impact items remaining in v0.5.156 (planned for v0.5.157):
   faster (native `--via-tape` median `-0.07%`); it was approved after review
   with the ceiling unchanged, and the freeze candidate will be judged by its
   own run results.
-- Final same-tree verification measurements (including `compile-ir` and
-  platform matrix results) will be filled on the freeze candidate.
 
 ## Platform status (auto-generated from run 51899731541)
 
