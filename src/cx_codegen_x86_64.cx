@@ -297,6 +297,7 @@ typedef struct {
 
 typedef struct {
     int enum_prescan;
+    int const_dead; /* an operand of a constant expression that is not evaluated: 1/0 is no error in it */
     int count;
     const char *end;
     const char *module_source;
@@ -1685,6 +1686,10 @@ static int parse_const_expr(Cg *g, int min_prec, int64_t *out, int *fp_kind, uin
         int right_kind = int_only ? -99 : 0;
         uint64_t rhs_wide[2];
         if (!parse_const_expr(g, prec + 1, &rhs, &right_kind, wide ? rhs_wide : 0)) return 0;
+        if (g->layout.const_dead && right_kind <= 0) {
+            if ((c == '/' || c == '%') && (!rhs || rhs == -1)) rhs = 1;
+            if ((c == '<' || c == '>') && (rhs < 0 || rhs >= 32)) rhs = 0;
+        }
         if (kind > 0 || right_kind > 0) {
             if (kind == -1 || kind == -3 || right_kind == -1 || right_kind == -3)
                 return cg_refuse(g, "static-float-unsigned-operand", "initializer");
@@ -1782,9 +1787,10 @@ static int64_t x64_const_compare(int64_t l, int lk, int64_t r, int rk, char op, 
     return eq ? !lt : gt;
 }
 
+/* An operand of the operators below: shifts and what binds tighter (4 in parse_const_expr). */
 static int x64_const_operand(Cg *g, int64_t *out, int *kind) {
     *kind = -99;
-    return parse_const_expr(g, 1, out, kind, 0);
+    return parse_const_expr(g, 4, out, kind, 0);
 }
 
 /* Shifting out the sign bit makes -0.0 false, too. */
@@ -1792,47 +1798,66 @@ static int x64_const_true(int64_t v, int kind) {
     return kind > 0 ? (uint64_t)v << 1 != 0 : v != 0;
 }
 
+/* The binary operators that bind looser than a shift, those of precedence MIN and above (C99 6.5.8 to 6.5.14):
+ * 1 ||, 2 &&, 3 |, 4 ^, 5 &, 6 == !=, 7 < > <= >=. */
+static int x64_const_binary(Cg *g, int min, int64_t *out, int *kind) {
+    if (!x64_const_operand(g, out, kind)) return 0;
+    for (;;) {
+        skip_ws(g);
+        const char *at = g->p;
+        char op = *at;
+        int twice = op && at[1] == op, eq = op && at[1] == '=', prec = 0;
+        if (op == '|') prec = twice ? 1 : 3;
+        else if (op == '&') prec = twice ? 2 : 5;
+        else if (op == '^') prec = 4;
+        else if ((op == '=' || op == '!') && eq) prec = 6;
+        else if (op == '<' || op == '>') prec = 7;
+        if (!prec || prec < min) return 1;
+        g->p += prec <= 2 || (prec >= 6 && eq) ? 2 : 1;
+        int64_t r = 0;
+        int rk = 0, dead = prec <= 2 && x64_const_true(*out, *kind) == (prec == 1);
+        g->layout.const_dead += dead;
+        int known = x64_const_binary(g, prec + 1, &r, &rk);
+        g->layout.const_dead -= dead;
+        if (!known) return 0;
+        if (prec >= 6) {
+            *out = x64_const_compare(*out, *kind, r, rk, op, eq);
+            *kind = 0;
+        } else if (prec <= 2) {
+            int left = x64_const_true(*out, *kind), right = x64_const_true(r, rk);
+            *out = prec == 1 ? left || right : left && right;
+            *kind = 0;
+        } else {
+            if (*kind > 0 || rk > 0) return 0; /* no operands of floating type */
+            *kind = x64_const_uac(*kind, rk);
+            *out = op == '&' ? *out & r : op == '^' ? *out ^ r : *out | r;
+            if (*kind == -1) *out = (int64_t)(uint32_t)*out;
+        }
+    }
+}
+
 /* A constant expression with relational, logical and conditional operators;
  * *okind is its type kind as in parse_const_expr, above 0 for a floating result. */
 static int x64_const_cond(Cg *g, int64_t *out, int *okind) {
-    int k = 0;
-    if (!x64_const_operand(g, out, &k)) return 0;
-    for (;;) {
-        char op = 0, eq = 0;
-        if (eat_2(g, '=', '=')) { op = '='; eq = 1; }
-        else if (eat_2(g, '!', '=')) op = '!';
-        else if (eat_2(g, '<', '=')) { op = '<'; eq = 1; }
-        else if (eat_2(g, '>', '=')) { op = '>'; eq = 1; }
-        else if (eat_ch(g, '<')) op = '<';
-        else if (eat_ch(g, '>')) op = '>';
-        if (op) {
-            int64_t r = 0; int rk = 0;
-            if (!x64_const_operand(g, &r, &rk)) return 0;
-            *out = x64_const_compare(*out, k, r, rk, op, eq);
-            k = 0;
-        } else if (eat_2(g, '&', '&')) {
-            int64_t r = 0; int rk = 0; if (!x64_const_operand(g, &r, &rk)) return 0;
-            *out = x64_const_true(*out, k) && x64_const_true(r, rk);
-            k = 0;
-        } else if (eat_2(g, '|', '|')) {
-            int64_t r = 0; int rk = 0; if (!x64_const_operand(g, &r, &rk)) return 0;
-            *out = x64_const_true(*out, k) || x64_const_true(r, rk);
-            k = 0;
-        } else if (eat_ch(g, '?')) {
-            /* The result has the converted type of both arms (6.5.15p5). */
-            int64_t t = 0, f = 0; int tk = 0, fk = 0;
-            if (!x64_const_cond(g, &t, &tk) || !eat_ch(g, ':') || !x64_const_cond(g, &f, &fk)) return 0;
-            int taken = x64_const_true(*out, k);
-            if (tk > 0 || fk > 0) {
-                k = tk > fk ? tk : fk;
-                *out = taken ? x64_const_f64(t, tk > 0 ? tk : tk == -1 || tk == -3 ? -1 : 0, k == 1 && tk <= 0)
-                             : x64_const_f64(f, fk > 0 ? fk : fk == -1 || fk == -3 ? -1 : 0, k == 1 && fk <= 0);
-                continue;
-            }
-            k = x64_const_uac(tk, fk);
-            *out = taken ? t : f;
-            if (k == -1) *out = (int64_t)(uint32_t)*out;
-        } else break;
+    if (!x64_const_binary(g, 1, out, okind)) return 0;
+    if (!eat_ch(g, '?')) return 1;
+    /* The result has the converted type of both arms (6.5.15p5). */
+    int64_t t = 0, f = 0;
+    int tk = 0, fk = 0, k, taken = x64_const_true(*out, *okind);
+    g->layout.const_dead += !taken;
+    int known = x64_const_cond(g, &t, &tk) && eat_ch(g, ':');
+    g->layout.const_dead += taken - !taken;
+    known = known && x64_const_cond(g, &f, &fk);
+    g->layout.const_dead -= taken;
+    if (!known) return 0;
+    if (tk > 0 || fk > 0) {
+        k = tk > fk ? tk : fk;
+        *out = taken ? x64_const_f64(t, tk > 0 ? tk : tk == -1 || tk == -3 ? -1 : 0, k == 1 && tk <= 0)
+                     : x64_const_f64(f, fk > 0 ? fk : fk == -1 || fk == -3 ? -1 : 0, k == 1 && fk <= 0);
+    } else {
+        k = x64_const_uac(tk, fk);
+        *out = taken ? t : f;
+        if (k == -1) *out = (int64_t)(uint32_t)*out;
     }
     *okind = k;
     return 1;
@@ -4225,7 +4250,7 @@ typedef struct {
     uint32_t result;
     int array_kind; /* 1 = array, 2 = pointer to array. */
     int extent;
-    int null_constant;
+    const char *null_at, *null_end; /* of a cast to void *: the operand, which makes it a null pointer constant if it is 0 */
 } X64GenericType;
 
 static int x64_generic_operand(Cg *g, const char *start, const char *end,
@@ -4507,6 +4532,35 @@ refuse:
     return 0;
 }
 
+/* Whether the text is an integer constant expression with the value 0 (C99 6.3.2.3p3), for PREC 11 one operand. */
+static int x64_zero_constant(Cg *g, const char *start, const char *end, int prec) {
+    const char *save = g->p;
+    int64_t value = 1;
+    int printed = g->refuse_printed;
+    if (g->err) return 0;
+    g->refuse_printed = 1; /* a text that is not constant is no error */
+    g->p = start;
+    int kind = -99;
+    int zero = prec ? parse_const_expr(g, prec, &value, &kind, 0) && kind <= 0 : parse_const_int(g, &value);
+    zero = zero && !g->err && !value;
+    if (zero) skip_ws(g);
+    zero = zero && g->p == end;
+    g->p = save;
+    g->err = 0;
+    g->refuse_printed = printed;
+    return zero;
+}
+
+static int x64_plain_void_pointer(uint32_t ty) { return cx_ty_base(ty) == 0 && cx_ty_ptr(ty) == 1; }
+static int x64_integer_type(uint32_t ty) { return !cx_ty_ptr(ty) && cx_ty_base(ty) >= 1 && cx_ty_base(ty) <= 4; }
+
+/* A null pointer constant. The value is looked at only here: at every operand it takes time that doubles with each
+ * _Generic around it. */
+static int x64_null_operand(Cg *g, X64GenericType *type, const char *start, const char *end) {
+    if (x64_integer_type(type->ty)) return x64_zero_constant(g, start, end, 0);
+    return type->null_at && x64_zero_constant(g, type->null_at, type->null_end, 11);
+}
+
 static int x64_generic_operand_type(Cg *g, const char *start, const char *end,
                                     X64GenericType *out, int depth) {
     if (depth >= 32) return 0;
@@ -4514,8 +4568,11 @@ static int x64_generic_operand_type(Cg *g, const char *start, const char *end,
     start = g->p;
     if (start >= end) return 0;
     const char *split = x64_skip_generic_item(start, ',', '?');
-    if (split < end && *split == ',')
-        return x64_generic_operand(g, split + 1, end, out, depth + 1);
+    if (split < end && *split == ',') {
+        int known = x64_generic_operand(g, split + 1, end, out, depth + 1);
+        out->null_at = 0;
+        return known;
+    }
     if (split < end && *split == '?') {
         const char *colon = x64_skip_generic_item(split + 1, ':', '?');
         X64GenericType rhs;
@@ -4523,23 +4580,33 @@ static int x64_generic_operand_type(Cg *g, const char *start, const char *end,
         if (colon >= end || *colon != ':' ||
             !x64_generic_operand(g, split + 1, colon, out, depth + 1) ||
             !x64_generic_operand(g, colon + 1, end, &rhs, depth + 1)) return 0;
-        if (out->null_constant && cx_ty_ptr(rhs.ty)) { *out = rhs; out->null_constant = 0; return 1; }
-        if (rhs.null_constant && cx_ty_ptr(out->ty)) { out->null_constant = 0; return 1; }
+        if (cx_ty_ptr(rhs.ty) && x64_null_operand(g, out, split + 1, colon)) { *out = rhs; out->null_at = 0; return 1; }
+        if (cx_ty_ptr(out->ty) && x64_null_operand(g, &rhs, colon + 1, end)) { out->null_at = 0; return 1; }
         if (out->params || rhs.params) {
             if (!out->params || !rhs.params || out->ty != rhs.ty ||
                 out->result != rhs.result || !x64_generic_signature(g, out->params, rhs.params)) return 0;
             out->qual |= rhs.qual;
             return 1;
         }
-        if (!cx_ty_ptr(out->ty) || cx_ty_ptr(out->ty) != cx_ty_ptr(rhs.ty)) {
+        if (!cx_ty_ptr(out->ty) || !cx_ty_ptr(rhs.ty)) {
             memset(out, 0, sizeof *out);
             goto ordinary;
         }
-        if (!x64_generic_same_ty(out->ty, rhs.ty)) {
-            if (cx_ty_ptr(out->ty) != 1 || out->array_kind || rhs.array_kind ||
-                (cx_ty_base(out->ty) != 0 && cx_ty_base(rhs.ty) != 0)) return 0;
+        if (x64_plain_void_pointer(out->ty) != x64_plain_void_pointer(rhs.ty)) {
+            /* A pointer to void with the qualifiers of both objects (C99 6.5.15p6). */
+            X64GenericType *object = x64_plain_void_pointer(out->ty) ? &rhs : out;
+            uint64_t qual = object->qual >> 3 * (cx_ty_ptr(object->ty) - 1) & 7;
+            qual |= (object == out ? rhs.qual : out->qual) & 7;
+            memset(out, 0, sizeof *out);
             out->ty = x64_scalar_ty(0, 0, 0, 1);
+            out->qual = qual;
+            return 1;
         }
+        if (cx_ty_ptr(out->ty) != cx_ty_ptr(rhs.ty)) {
+            memset(out, 0, sizeof *out);
+            goto ordinary;
+        }
+        if (!x64_generic_same_ty(out->ty, rhs.ty)) return 0;
         if (out->array_kind != rhs.array_kind) return 0;
         if (out->extent && rhs.extent && out->extent != rhs.extent) return 0;
         if (!out->extent) out->extent = rhs.extent;
@@ -4560,7 +4627,9 @@ static int x64_generic_operand_type(Cg *g, const char *start, const char *end,
                     if (!eat_ch(g, '}')) return 0;
                     skip_ws(g);
                     if (g->p != close) return 0;
-                    return x64_generic_operand(g, expr, semi, out, depth + 1);
+                    int known = x64_generic_operand(g, expr, semi, out, depth + 1);
+                    out->null_at = 0;
+                    return known;
                 }
                 return x64_generic_operand(g, start + 1, close, out, depth + 1);
             }
@@ -4587,6 +4656,7 @@ static int x64_generic_operand_type(Cg *g, const char *start, const char *end,
                                 memset(&value, 0, sizeof value);
                                 if (!x64_generic_operand(g, operand, end, &value, depth + 1)) return 0;
                                 cast.qual &= ~x64_level_qual(cx_ty_ptr(cast.ty));
+                                if (x64_plain_void_pointer(cast.ty) && !cast.qual) { cast.null_at = operand; cast.null_end = end; }
                                 *out = cast;
                                 return 1;
                             }
@@ -4598,10 +4668,7 @@ static int x64_generic_operand_type(Cg *g, const char *start, const char *end,
                     if (g->p != end) goto ordinary;
                     g->p = operand;
                     cast.qual &= ~x64_level_qual(cx_ty_ptr(cast.ty));
-                    if (cx_ty_base(cast.ty) == 0 && cx_ty_ptr(cast.ty) == 1 &&
-                        !cast.qual && *g->p == '0') {
-                        g->p++; skip_ws(g); cast.null_constant = g->p == end;
-                    }
+                    if (x64_plain_void_pointer(cast.ty) && !cast.qual) { cast.null_at = operand; cast.null_end = end; }
                 }
                 *out = cast;
                 return 1;
@@ -4654,10 +4721,6 @@ static int x64_generic_operand_type(Cg *g, const char *start, const char *end,
             out->ty = cx_ty_make(1, 0, 1, 0, 0);
             return 1;
         }
-    }
-    if (*start == '0') {
-        g->p = start + 1; skip_ws(g);
-        out->null_constant = g->p == end;
     }
 ordinary:
     out->ty = x64_unevaluated_type(g, start, 0);
@@ -12244,23 +12307,72 @@ static void parse_lor(Cg *g) {
     }
 }
 
+/* 1 for a void *, 2 for one that is a null pointer constant.  The value of a cast to void * has the type of a pointer
+ * to bytes, so the text tells.  A cast is read here: the general reader goes through the operand again. */
+static int x64_void_operand(Cg *g, uint32_t value, const char *start, const char *end) {
+    if (cx_ty_ptr(value) != 1 || cx_ty_base(value) > 1 || (cx_ty_base(value) && !cx_ty_uns(value))) return 0;
+    const char *save = g->p, *from = start, *to = end;
+    X64GenericType type;
+    memset(&type, 0, sizeof type);
+    int printed = g->refuse_printed, uns = g->last_is_uns, kind = !cx_ty_base(value);
+    uint32_t ty = g->last_ty;
+    uint64_t qual = g->flags.last_qual;
+    g->refuse_printed = 1;
+    const char *split = x64_skip_generic_item(from, ',', '?');
+    while (split >= to && *from == '(') {
+        const char *close = x64_skip_generic_item(from + 1, ')', ')');
+        g->p = close + 1; skip_ws(g);
+        if (g->p != to) break;
+        g->p = from + 1; skip_ws(g);
+        from = g->p; to = close;
+        split = x64_skip_generic_item(from, ',', '?');
+    }
+    g->p = from + 1;
+    int cast = split >= to && *from == '(' && x64_generic_type(g, x64_skip_generic_item(from + 1, ')', ')'), &type, 1);
+    if (cast && x64_plain_void_pointer(type.ty)) {
+        eat_ch(g, ')'); skip_ws(g);
+        kind = 1 + (!type.qual && x64_zero_constant(g, g->p, to, 11));
+    } else if (!kind) {
+        g->err = 0;
+        memset(&type, 0, sizeof type);
+        kind = x64_generic_operand(g, start, end, &type, 0) && !g->err && x64_plain_void_pointer(type.ty);
+    }
+    g->p = save;
+    g->err = 0;
+    g->refuse_printed = printed;
+    g->last_ty = ty; g->last_is_uns = uns; g->flags.last_qual = qual;
+    return kind;
+}
+
 static void parse_ternary(Cg *g) {
     parse_lor(g);
     if (eat_ch(g, '?')) {
         if (x64_ld_value(g)) { cg_refuse(g, "long-double-context", "conditional"); return; }
         int jz_pos = x64_emit_jz_rel32(g);
+        skip_ws(g);
+        const char *left = g->p;
         x64_comma_expr(g);
         if (g->err) return;
+        skip_ws(g);
+        const char *left_end = g->p;
         int true_kind = x64_ld_kind(g);
         uint32_t true_ty = g->last_ty;
         int true_is_dbl = g->last_is_dbl;
         if (!eat_ch(g, ':')) { g->err = 1; return; }
         eb(g, 0xe9); int jmp_end = g->len; e32(g, 0);
         patch32(g, jz_pos, g->len - (jz_pos + 4));
+        skip_ws(g);
+        const char *right = g->p;
         parse_ternary(g);
         if (g->err) return;
+        skip_ws(g);
         int false_kind = x64_ld_kind(g);
         uint32_t joined_int = 0;
+        int void_left = 0, void_right = 0;
+        if (cx_ty_ptr(true_ty) && cx_ty_ptr(g->last_ty) && true_ty != g->last_ty) {
+            void_left = x64_void_operand(g, true_ty, left, left_end);
+            void_right = x64_void_operand(g, g->last_ty, right, g->p);
+        }
         if (true_kind == 3 || false_kind == 3) {
             if (true_kind != 3) {
                 if (cx_ty_ptr(true_ty) || cx_ty_base(true_ty) >= 6) {
@@ -12311,6 +12423,9 @@ static void parse_ternary(Cg *g) {
             x64_set_value(g, cx_ty_make(CX_X64_UNEVALUATED_F32, 0, 0, 0, 0));
         } else if (x64_fn_signature(true_ty) && !x64_fn_signature(g->last_ty)) {
             x64_set_value(g, true_ty);
+        } else if (!void_left != !void_right) {
+            /* A null pointer constant takes the type of the other operand, any other void * gives void *. */
+            if (void_left ? void_left == 1 : void_right == 2) x64_set_value(g, true_ty);
         } else if (cx_ty_ptr(true_ty) && (!cx_ty_ptr(g->last_ty) || (cx_ty_base(true_ty) == 6 && cx_ty_base(g->last_ty) != 6))) {
             x64_set_value(g, true_ty);
         }
@@ -19867,6 +19982,8 @@ static int x64_compile_inner(const char *src, unsigned char *out_code, size_t ca
         v->byte_size = 4;
         if (!os_kind && tape_heap_shared() > 1) add_global(g, "__cx_errno_off", 0); /* builtin_abi_host_heap */
         add_global(g, "environ", 0);
+        g->globals[g->nglobals - 1].access_ty = x64_scalar_ty(1, 0, 0, 2); /* char **: a declaration of the program finds it here */
+        g->globals[g->nglobals - 1].byte_size = 8;
         if (os_kind == 1) {
             add_global(g, "__cx_argc", 0);
             add_global(g, "__cx_argv", 0);
