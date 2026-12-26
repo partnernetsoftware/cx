@@ -8,7 +8,7 @@ Subscribe to completion events where available. Any watchdog needs both an overa
 
 ## Patrol and pauses
 
-Run [`tools/check-workspace.cx`](../../tools/check-workspace.cx) during each orchestrator patrol. Look for unauthorized checkouts, duplicate jobs, active write conflicts, low disk space and abandoned locks. Clean only finished paths you own after checking open handles and retaining cited logs and seals. Do not claim someone else's change from the index or delete unfamiliar files. Keep one `.claude/worktrees/v{version}` per active version and no temporary repositories.
+Run [`tools/check-workspace.cx`](../../tools/check-workspace.cx) during each orchestrator patrol. Look for unauthorized checkouts, duplicate jobs, active write conflicts, low disk space and abandoned locks. Clean only finished paths you own after checking open handles and retaining cited logs and seals. Do not claim someone else's change from the index or delete unfamiliar files. Keep one `.worktrees/v{version}` per active version and no temporary repositories.
 
 Pause work with a named reason, scope, owner, effective time and resume event. For a quiet run, state which heavy commands are prohibited and whether current children must finish or stop. Record both target evidence and host load; classify a timeout from its actual return class and emitting code before deciding whether it was load. Once the pause clears, release the stated scope explicitly.
 

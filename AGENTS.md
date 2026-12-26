@@ -9,21 +9,26 @@ building it is part of the next version. A rule without a check is a defect in t
 Owner language: replies to the owner in Chinese; commit messages, release notes, README and this
 file in English. No emoji, no circled numbers, arrows written as `->`.
 
+No new commit (message, trailers, author, committer, added lines, names of new files) and no title or body of a pull
+request or issue carries the word that `tools/check-wording.cx` refuses, in any letter case. Nothing new is exempt; a
+tool that needs the word writes it in two parts. History, tags, `archive/` and published notes are not rewritten. Checked by: `wording`,
+`tools/prepush-guard.cx` and `.github/workflows/pr-wording.yml`.
+
 ## 1. Where you may work (hard rule)
 
 - Only two places: the shared checkout `~/repos/cx` (branch `main`) and the version worktree
-  `~/repos/cx/.claude/worktrees/vX.Y.Z` on branch `vX.Y.Z`.
+  `~/repos/cx/.worktrees/vX.Y.Z` on branch `vX.Y.Z`.
 - Never `git clone` or `git init` a cx copy anywhere else (`/tmp`, `~/.cache`, `~/work`, ...).
   Never create per-task branches or worktrees (`tmp-*`, `track-*`, `cx-v102-arm64-*`, ...).
   Several agents share one version worktree; split work by file paths; the integrator lands
   same-file changes one at a time. Read-only snapshots: `git archive REV | tar -x -C "$(mktemp -d)"`.
-- Do not start the next version early in a scratch copy. Open `.claude/worktrees/vX.Y.Z` when the
+- Do not start the next version early in a scratch copy. Open `.worktrees/vX.Y.Z` when the
   branch is created.
 - `main` receives only version merges at release and release-note fixes under `release/`.
 - On the shared checkout never use `git stash`, `git reset`, `git clean`, `git checkout -- PATH`
   on paths you did not change.
 - Patrol tool: `tools/check-workspace.cx` checks that version worktrees stay under
-  `.claude/worktrees/v*` and detects stray cx repositories under `/tmp` and `~/.cache`.
+  `.worktrees/v*` (the former place is valid until those worktrees have moved) and detects stray cx repositories under `/tmp` and `~/.cache`.
   Run it in every orchestrator patrol; registration in the prepush gate table is separate.
 
 ## 2. Libraries live in cx-pkgs, never in cx (hard rule)

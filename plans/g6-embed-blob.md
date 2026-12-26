@@ -5,7 +5,7 @@ Ruling basis (2:cc): the compiler no longer *generates*
 icons, version info or manifests; the linker places a program-supplied byte block as-is
 (PE .rsrc, ELF note, and any named section such as Mach-O __TEXT,__info_plist). The resource
 compiler is a cx-pkgs package
-(Claude line). The current default VERSIONINFO + UTF-8 manifest stays until that package
+(separate line). The current default VERSIONINFO + UTF-8 manifest stays until that package
 ships, and then becomes one of its default blocks.
 
 ## 1. What exists (origin/v0.5.136 a02c8705)
@@ -113,7 +113,7 @@ Sizes go through `cx_pe64`/`cx_macho`/`cx_elf64` layout code only; no new platfo
   bumped.
 - Red run: current compiler refuses `--embed` (unknown option) -> all cases red.
 
-## 6. cx-pkgs resource compiler (separate wave, Claude line)
+## 6. cx-pkgs resource compiler (separate wave)
 
 `pkgs/rescomp`: `.ico` -> RT_ICON + RT_GROUP_ICON; VERSIONINFO from a TSV; manifest with
 dpiAwareness PerMonitorV2, supportedOS GUIDs, activeCodePage UTF-8; writes `.res`. Also
