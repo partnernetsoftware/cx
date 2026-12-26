@@ -2,21 +2,71 @@
 #pragma cx module cx_pkg
 #pragma cx use cli.cx_commands
 #pragma cx use compiler.cx_module_io
+#pragma cx use compiler.cx_cli_host
+
+enum { PKG_MODULE_MAX = 1 << 21 };
+static char pkg_buf[PKG_MODULE_MAX + 2];
+static char pkg_old[PKG_MODULE_MAX + 2];
 
 static void pkg_put(int error, const char *s) { fputs(s, error ? stderr : stdout); }
 
-static void pkg_mkdirs(const char *path) {
-    char tmp[1024];
-    size_t n = strlen(path);
-    if (n >= sizeof tmp) return;
-    memcpy(tmp, path, n + 1);
-    for (size_t i = 1; i < n; i++) {
-        if (tmp[i] == '/') {
-            tmp[i] = 0;
-            mkdir(tmp, 0755);
-            tmp[i] = '/';
+static int pkg_fail(const char *what, const char *arg) {
+    pkg_put(1, "cx pkg "); pkg_put(1, what); pkg_put(1, arg); pkg_put(1, "\n");
+    return cli_exit_failure();
+}
+
+/* A module path of cx.lock, without its .cx: pkgs/ or std/, then names of letters, digits, '_', '-' and inner '.'.
+ * No name is empty, so the path is relative, is in its shortest form and stays below the package root. */
+static int pkg_path_ok(const char *s, size_t n) {
+    if (!(n > 5 && !memcmp(s, "pkgs/", 5)) && !(n > 4 && !memcmp(s, "std/", 4))) return 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        if (c == '/' || c == '.') {
+            if (!i || i + 1 == n || s[i - 1] == '/' || s[i + 1] == '/') return 0;
+        } else if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) {
+            return 0;
         }
     }
+    return 1;
+}
+
+/* ROOT/REL.cx in OUT. Every directory below ROOT is a real one and the file, if there, a regular one: no links.
+ * MAKE creates the directories. 0 when the file is there, 1 when it is not, -1 when the path is refused. */
+static int pkg_locate(const char *root, const char *rel, int make, char *out, size_t cap) {
+    int n = snprintf(out, cap, "%s/%s.cx", root, rel);
+    if (n < 0 || (size_t)n >= cap) return -1;
+    for (char *p = out + strlen(root) + 1; (p = strchr(p, '/')); p++) {
+        *p = 0;
+        int kind = cli_host_kind(out);
+        if (kind < 0 && make) {
+            mkdir(out, 0755);
+            kind = cli_host_kind(out);
+        }
+        *p = '/';
+        if (kind != 2) return kind < 0 && !make ? 1 : -1;
+    }
+    int kind = cli_host_kind(out);
+    return kind == 1 ? 0 : kind < 0 ? 1 : -1;
+}
+
+/* The length of a module, or -1. A module that does not fit is not read at all. */
+static int pkg_read(const char *path, char *buf) {
+    int n = module_read((char *)path, buf, PKG_MODULE_MAX + 2);
+    return n > PKG_MODULE_MAX ? -1 : n;
+}
+
+/* The whole file or the old one: a new file beside it takes its name. */
+static int pkg_write(const char *path, const char *buf, int n) {
+    char tmp[1100];
+    int len = snprintf(tmp, sizeof tmp, "%s.%d.tmp", path, (int)getpid());
+    if (len < 0 || len >= (int)sizeof tmp) return -1;
+    int fd = cli_host_create_new(tmp);
+    if (fd < 0) return -1;
+    int ok = write(fd, buf, (size_t)n) == n;
+    if (close(fd) != 0) ok = 0;
+    if (ok && cli_host_replace_output(tmp, path) == 0) return 0;
+    unlink(tmp);
+    return -1;
 }
 
 static int pkg_cache_root(char *out, size_t cap) {
@@ -85,89 +135,92 @@ static int pkg_read_toml_reg(const char *dir, char *repo, size_t rcap, char *com
     return 0;
 }
 
-static int pkg_check_or_fetch(const char *dir, int do_fetch) {
+/* One locked module: 0, or the exit status. */
+static int pkg_module(const char *cache, const char *src_root, const char *rel, const char *want, int replace) {
+    char src[1024], dst[1024], got[65];
+    int at = pkg_locate(cache, rel, src_root != 0, dst, sizeof dst);
+    if (at < 0) return pkg_fail("path refused (a link, not a file, or too long): ", dst);
+    if (!src_root) {
+        int len = at ? -1 : pkg_read(dst, pkg_buf);
+        if (len < 0) return pkg_fail("check: missing cached module ", dst);
+        cx_sha256_hex(pkg_buf, (size_t)len, got);
+        return memcmp(got, want, 64) ? pkg_fail("check: sha256 mismatch for ", rel) : 0;
+    }
+    int n = snprintf(src, sizeof src, "%s/%s.cx", src_root, rel);
+    int len = n < 0 || n >= (int)sizeof src ? -1 : pkg_read(src, pkg_buf);
+    if (len < 0) return pkg_fail("fetch: missing source ", src);
+    cx_sha256_hex(pkg_buf, (size_t)len, got);
+    if (memcmp(got, want, 64)) return pkg_fail("fetch: sha256 mismatch for ", rel);
+    if (!at) {
+        int old = pkg_read(dst, pkg_old);
+        if (old == len && !memcmp(pkg_old, pkg_buf, (size_t)len)) return 0;
+        if (!replace) return pkg_fail("fetch: another version is there, use --replace to replace it: ", dst);
+    }
+    return pkg_write(dst, pkg_buf, len) ? pkg_fail("fetch: cannot write ", dst) : 0;
+}
+
+static int pkg_check_or_fetch(const char *dir, int do_fetch, int replace) {
     char lockpath[1024], cache[1024], repo[512], commit[128], mods[32][128];
     int nmods = 0;
     static char lbuf[65536];
-    static char fbuf[262144];
     if (pkg_read_toml_reg(dir, repo, sizeof repo, commit, sizeof commit, mods, &nmods) != 0)
         return cli_exit_usage();
     if (pkg_cache_root(cache, sizeof cache) != 0) {
         pkg_put(1, "cx pkg: set CX_PKGS or HOME\n");
         return cli_exit_usage();
     }
+    const char *src_root = 0;
+    if (do_fetch) {
+        src_root = getenv("CX_REGISTRY");
+        if (!src_root || !*src_root) src_root = repo;
+    }
     snprintf(lockpath, sizeof lockpath, "%s/cx.lock", dir);
-    int llen = module_read(lockpath, lbuf, (int)sizeof(lbuf) - 1);
-    if (llen < 8 || strncmp(lbuf, "CXLOCK1\n", 8) != 0) {
+    int llen = module_read(lockpath, lbuf, (int)sizeof lbuf);
+    if (llen < 8 || llen == (int)sizeof lbuf - 1 || strncmp(lbuf, "CXLOCK1\n", 8) != 0 || memchr(lbuf, 0, (size_t)llen)) {
         pkg_put(1, "cx pkg: missing or invalid "); pkg_put(1, lockpath); pkg_put(1, "\n");
         return cli_exit_usage();
     }
-    lbuf[llen] = 0;
     int count = 0;
-    char *p = lbuf + 8;
-    while (*p) {
-        char *ls = p;
-        while (*p && *p != '\n') p++;
-        char *le = p;
-        if (*p == '\n') p++;
-        if (le == ls || *ls == '#') continue;
-        if (le - ls > 9 && strncmp(ls, "registry\t", 9) == 0) continue;
-        if (le - ls <= 7 || strncmp(ls, "module\t", 7) != 0) {
-            pkg_put(1, "cx pkg: malformed cx.lock row\n");
-            return cli_exit_usage();
-        }
-        char *mb = ls + 7, *me = mb;
-        while (me < le && *me != '\t') me++;
-        char *pb = me + 1, *pe = pb;
-        while (pe < le && *pe != '\t') pe++;
-        char *sb = pe + 1;
-        if (me >= le || pe >= le || (size_t)(le - sb) != 64) {
-            pkg_put(1, "cx pkg: malformed module row in cx.lock\n");
-            return cli_exit_usage();
-        }
-        char rel[512], want[65], dst[1024], got[65];
-        size_t rl = (size_t)(pe - pb);
-        if (rl >= sizeof rel) return cli_exit_usage();
-        memcpy(rel, pb, rl); rel[rl] = 0;
-        memcpy(want, sb, 64); want[64] = 0;
-        snprintf(dst, sizeof dst, "%s/%s.cx", cache, rel);
-        if (do_fetch) {
-            const char *src_root = getenv("CX_REGISTRY");
-            if (!src_root || !*src_root) src_root = repo;
-            if (!src_root || !*src_root) {
+    /* Every row is checked before the first module is touched. */
+    for (int act = 0; act < 2; act++) {
+        char *p = lbuf + 8;
+        count = 0;
+        while (*p) {
+            char *ls = p;
+            while (*p && *p != '\n') p++;
+            char *le = p;
+            if (*p == '\n') p++;
+            if (le == ls || *ls == '#') continue;
+            if (le - ls > 9 && strncmp(ls, "registry\t", 9) == 0) continue;
+            if (le - ls <= 7 || strncmp(ls, "module\t", 7) != 0) {
+                pkg_put(1, "cx pkg: malformed cx.lock row\n");
+                return cli_exit_usage();
+            }
+            char *me = ls + 7;
+            while (me < le && *me != '\t') me++;
+            char *pb = me + 1, *pe = pb;
+            while (pe < le && *pe != '\t') pe++;
+            char *sb = pe + 1;
+            if (me >= le || pe >= le || (size_t)(le - sb) != 64) {
+                pkg_put(1, "cx pkg: malformed module row in cx.lock\n");
+                return cli_exit_usage();
+            }
+            char rel[512];
+            size_t rl = (size_t)(pe - pb);
+            if (rl >= sizeof rel || !pkg_path_ok(pb, rl)) {
+                pkg_put(1, "cx pkg: module path is not below pkgs/ or std/ in cx.lock\n");
+                return cli_exit_usage();
+            }
+            count++;
+            if (!act) continue;
+            memcpy(rel, pb, rl); rel[rl] = 0;
+            if (src_root && !*src_root) {
                 pkg_put(1, "cx pkg fetch: missing [registry] repo or CX_REGISTRY\n");
                 return cli_exit_usage();
             }
-            char src[1024];
-            snprintf(src, sizeof src, "%s/%s.cx", src_root, rel);
-            int flen = module_read(src, fbuf, (int)sizeof(fbuf));
-            if (flen < 0) {
-                pkg_put(1, "cx pkg fetch: missing source "); pkg_put(1, src); pkg_put(1, "\n");
-                return cli_exit_failure();
-            }
-            cx_sha256_hex(fbuf, (size_t)flen, got);
-            if (strncmp(got, want, 64) != 0) {
-                pkg_put(1, "cx pkg fetch: sha256 mismatch for "); pkg_put(1, rel); pkg_put(1, "\n");
-                return cli_exit_failure();
-            }
-            pkg_mkdirs(dst);
-            if (module_write(dst, fbuf, flen) != 0) {
-                pkg_put(1, "cx pkg fetch: cannot write "); pkg_put(1, dst); pkg_put(1, "\n");
-                return cli_exit_failure();
-            }
-        } else {
-            int flen = module_read(dst, fbuf, (int)sizeof(fbuf));
-            if (flen < 0) {
-                pkg_put(1, "cx pkg check: missing cached module "); pkg_put(1, dst); pkg_put(1, "\n");
-                return cli_exit_failure();
-            }
-            cx_sha256_hex(fbuf, (size_t)flen, got);
-            if (strncmp(got, want, 64) != 0) {
-                pkg_put(1, "cx pkg check: sha256 mismatch for "); pkg_put(1, rel); pkg_put(1, "\n");
-                return cli_exit_failure();
-            }
+            int rc = pkg_module(cache, src_root, rel, sb, replace);
+            if (rc) return rc;
         }
-        count++;
     }
     char msg[128];
     snprintf(msg, sizeof msg, "cx pkg %s: OK (%d modules)\n", do_fetch ? "fetch" : "check", count);
@@ -178,7 +231,6 @@ static int pkg_check_or_fetch(const char *dir, int do_fetch) {
 static int pkg_update(const char *dir) {
     char repo[512], commit[128], mods[32][128], lockpath[1024];
     int nmods = 0;
-    static char fbuf[262144];
     static char out[65536];
     if (pkg_read_toml_reg(dir, repo, sizeof repo, commit, sizeof commit, mods, &nmods) != 0)
         return cli_exit_usage();
@@ -201,27 +253,31 @@ static int pkg_update(const char *dir) {
     int pos = snprintf(out, sizeof out, "CXLOCK1\nregistry\t%s\t%s\t0000000000000000000000000000000000000000000000000000000000000000\n",
                        src_root, commit[0] ? commit : "local");
     for (int i = 0; i < nmods; i++) {
-        char mpath[256], rel[512], src[1024], got[65];
+        char rel[512], src[1024], got[65];
         size_t ml = strlen(mods[i]);
-        for (size_t j = 0; j < ml; j++) mpath[j] = mods[i][j] == '.' ? '/' : mods[i][j];
-        mpath[ml] = 0;
-        snprintf(rel, sizeof rel, "pkgs/%s", mpath);
-        snprintf(src, sizeof src, "%s/%s.cx", src_root, rel);
-        int flen = module_read(src, fbuf, (int)sizeof(fbuf));
-        if (flen < 0) {
-            snprintf(rel, sizeof rel, "%s", mpath);
-            snprintf(src, sizeof src, "%s/%s.cx", src_root, rel);
-            flen = module_read(src, fbuf, (int)sizeof(fbuf));
+        memcpy(rel, "pkgs/", 5);
+        for (size_t j = 0; j < ml; j++) rel[5 + j] = mods[i][j] == '.' ? '/' : mods[i][j];
+        rel[5 + ml] = 0;
+        if (!pkg_path_ok(rel, 5 + ml)) {
+            pkg_put(1, "cx pkg update: not a module name: "); pkg_put(1, mods[i]); pkg_put(1, "\n");
+            return cli_exit_usage();
+        }
+        int n = snprintf(src, sizeof src, "%s/%s.cx", src_root, rel);
+        int flen = n < 0 || n >= (int)sizeof src ? -1 : pkg_read(src, pkg_buf);
+        if (flen < 0 && pkg_path_ok(rel + 5, ml)) {
+            memmove(rel, rel + 5, ml + 1);
+            n = snprintf(src, sizeof src, "%s/%s.cx", src_root, rel);
+            flen = n < 0 || n >= (int)sizeof src ? -1 : pkg_read(src, pkg_buf);
         }
         if (flen < 0) {
             pkg_put(1, "cx pkg update: cannot find module "); pkg_put(1, mods[i]); pkg_put(1, "\n");
             return cli_exit_failure();
         }
-        cx_sha256_hex(fbuf, (size_t)flen, got);
+        cx_sha256_hex(pkg_buf, (size_t)flen, got);
         pos += snprintf(out + pos, sizeof(out) - (size_t)pos, "module\t%s\t%s\t%s\n", mods[i], rel, got);
     }
     snprintf(lockpath, sizeof lockpath, "%s/cx.lock", dir);
-    if (module_write(lockpath, out, pos) != 0) {
+    if (pkg_write(lockpath, out, pos) != 0) {
         pkg_put(1, "cx pkg update: cannot write "); pkg_put(1, lockpath); pkg_put(1, "\n");
         return cli_exit_failure();
     }
@@ -232,14 +288,15 @@ static int pkg_update(const char *dir) {
 }
 
 int cli_pkg_main(int argc, char **argv) {
-    if (argc < 1) {
-        pkg_put(1, "usage: cx pkg fetch|check|update [DIR]\n");
+    const char *sub = argc > 0 ? argv[0] : "";
+    int replace = argc > 1 && strcmp(sub, "fetch") == 0 && strcmp(argv[1], "--replace") == 0;
+    if (argc < 1 || argc > 2 + replace) {
+        pkg_put(1, "usage: cx pkg fetch [--replace]|check|update [DIR]\n");
         return cli_exit_usage();
     }
-    const char *sub = argv[0];
-    const char *dir = (argc >= 2) ? argv[1] : ".";
-    if (strcmp(sub, "check") == 0) return pkg_check_or_fetch(dir, 0);
-    if (strcmp(sub, "fetch") == 0) return pkg_check_or_fetch(dir, 1);
+    const char *dir = argc == 2 + replace ? argv[1 + replace] : ".";
+    if (strcmp(sub, "check") == 0) return pkg_check_or_fetch(dir, 0, 0);
+    if (strcmp(sub, "fetch") == 0) return pkg_check_or_fetch(dir, 1, replace);
     if (strcmp(sub, "update") == 0) return pkg_update(dir);
     pkg_put(1, "cx pkg: unknown subcommand (expected fetch, check, or update)\n");
     return cli_exit_usage();
