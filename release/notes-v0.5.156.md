@@ -228,6 +228,17 @@ table. Open high-impact items remaining in v0.5.156 (planned for v0.5.157):
 - Final same-tree verification measurements (including `compile-ir` and
   platform matrix results) will be filled on the freeze candidate.
 
-## Platform verification
+## Platform status (auto-generated from run 51899731541)
 
-<!-- Generated platform verification section to be filled at freeze time. -->
+| Job | Status | Conclusion | Failed Step / Note |
+|---|---|---|---|
+| macos-26-x86_64 kit | completed | PASS | - |
+| plan-matrix | completed | PASS | - |
+| mac-m4pro (darwin-arm64) | completed | SKIPPED | - |
+| windows-x86_64 | completed | PASS | - |
+| linux-x86_64 | completed | PASS | - |
+| windows-arm64 | completed | PASS | - |
+| linux-arm64 | completed | PASS | - |
+| macos-x86_64 | completed | PASS | - |
+| macos-arm64 | completed | PASS | - |
+| macos-26-x86_64 | completed | PASS | - |
