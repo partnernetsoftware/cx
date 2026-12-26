@@ -49,9 +49,9 @@ int pe64_import_ret_gen(const char *dll_name, int *args);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_commands)
-/* CXIF v0 module cx_commands src-sha256 0d09950dbbb3f11c -- generated, do not edit */
-#ifndef CXIF_cx_commands_0d09950dbbb3f11c
-#define CXIF_cx_commands_0d09950dbbb3f11c
+/* CXIF v0 module cx_commands src-sha256 77dff53037ab23a8 -- generated, do not edit */
+#ifndef CXIF_cx_commands_77dff53037ab23a8
+#define CXIF_cx_commands_77dff53037ab23a8
 int cli_command_at(int i, const char **name, const char **usage, const char **refusal, int *action, int *min_args);
 const char *cli_exit_help(void);
 int cli_exit_ok(void);
@@ -76,27 +76,30 @@ const char *cli_options_help(void);
 #endif
 #endif
 
-#if !defined(CX_SEED_SKIP_cx_module_io) && \
-    !defined(CX_SEED_SKIP_cx_commands) && \
-    !defined(CX_SEED_SKIP_cx_pkg)
-/* CXIF v0 module cx_pkg src-sha256 21dcc0637fc25ec2 -- generated, do not edit */
-#ifndef CXIF_cx_pkg_21dcc0637fc25ec2
-#define CXIF_cx_pkg_21dcc0637fc25ec2
-int cli_pkg_main(int argc, char **argv);
-#endif
-#endif
-
 #if !defined(CX_SEED_SKIP_cx_cli_host)
-/* CXIF v0 module cx_cli_host src-sha256 9416d50a5b77a834 -- generated, do not edit */
-#ifndef CXIF_cx_cli_host_9416d50a5b77a834
-#define CXIF_cx_cli_host_9416d50a5b77a834
+/* CXIF v0 module cx_cli_host src-sha256 eebbb3965716b455 -- generated, do not edit */
+#ifndef CXIF_cx_cli_host_eebbb3965716b455
+#define CXIF_cx_cli_host_eebbb3965716b455
 const char *cli_host_path(const char *self, char *path, int cap);
 int cli_host_kind(const char *path);
 int cli_host_replace_output(const char *from, const char *to);
 int cli_host_readlink(const char *path, char *out, int cap);
+int cli_host_create_new(const char *path);
 long long cli_host_mono_us(void);
 int cli_host_exec_wait(const char *path, char **args);
 int cli_host_run(const char *exe, const char *file, int seconds, int timeout);
+#endif
+#endif
+
+#if !defined(CX_SEED_SKIP_cx_module_io) && \
+    !defined(CX_SEED_SKIP_cx_commands) && \
+    !defined(CX_SEED_SKIP_cx_pkg) && \
+    !defined(CX_SEED_SKIP_cx_cli_host)
+/* CXIF v0 module cx_pkg src-sha256 6bbd7688a07a8028 -- generated, do not edit */
+#ifndef CXIF_cx_pkg_6bbd7688a07a8028
+#define CXIF_cx_pkg_6bbd7688a07a8028
+enum { PKG_MODULE_MAX = 1 << 21 };
+int cli_pkg_main(int argc, char **argv, int (*path_rule)(const char *, int));
 #endif
 #endif
 
@@ -118,16 +121,17 @@ int run_cache_clean(const char *dir, int win, const char *version);
 #if !defined(CX_SEED_SKIP_cx_module_io) && \
     !defined(CX_SEED_SKIP_cx_commands) && \
     !defined(CX_SEED_SKIP_cx_pkg) && \
+    !defined(CX_SEED_SKIP_cx_cli_host) && \
     !defined(CX_SEED_SKIP_cx_cli)
-/* CXIF v0 module cx_cli src-sha256 456523c6187e748c -- generated, do not edit */
-#ifndef CXIF_cx_cli_456523c6187e748c
-#define CXIF_cx_cli_456523c6187e748c
+/* CXIF v0 module cx_cli src-sha256 feb71c028f9ab2d1 -- generated, do not edit */
+#ifndef CXIF_cx_cli_feb71c028f9ab2d1
+#define CXIF_cx_cli_feb71c028f9ab2d1
 struct CliCommand { const char *name, *usage, *refusal; int action, min_args; };
 void cli_put(int error, const char *s);
 int cli_exists(const char *path);
 void cli_usage_topic(int error, const char *name);
 void cli_help(void);
-int cli_dispatch(int argc, char **argv, int *action, const char *version);
+int cli_dispatch(int argc, char **argv, int *action, const char *version, int (*path_rule)(const char *, int));
 #endif
 #endif
 

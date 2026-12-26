@@ -618,6 +618,21 @@ int cxm_is_std_prefix(char *p, int n) {
     return (n == 3 && p[0] == 's' && p[1] == 't' && p[2] == 'd') ||
            (n > 4 && p[0] == 's' && p[1] == 't' && p[2] == 'd' && p[3] == '.');
 }
+/* A module path of cx.lock, without its .cx: pkgs/ or std/, then names of letters, digits, '_', '-' and inner '.'.
+   No name is empty, so the path is relative, is in its shortest form and stays below the package root. */
+int cxm_lock_path_ok(const char *s, int n) {
+    int i;
+    if (!(n > 5 && cxm_eqn((char *)s, 5, "pkgs/")) && !(n > 4 && cxm_eqn((char *)s, 4, "std/"))) return 0;
+    for (i = 0; i < n; i++) {
+        char c = s[i];
+        if (c == '/' || c == '.') {
+            if (!i || i + 1 == n || s[i - 1] == '/' || s[i + 1] == '/') return 0;
+        } else if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) {
+            return 0;
+        }
+    }
+    return 1;
+}
 int cxm_valid_reldir(char *s, int b, int e) {
     int k; int p;
     if (b >= e || s[b] == '/' || s[e - 1] == '/') return 0;
@@ -635,13 +650,7 @@ int cxm_valid_reldir(char *s, int b, int e) {
 }
 int cxm_is_symlink(char *path) {
 #if !defined(_WIN32)
-    int nofollow =
-#if defined(__APPLE__)
-        0x0100;
-#else
-        0x20000;
-#endif
-    int fd = open(path, nofollow, 0);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW, 0);
     cxm_dep('L', path, 0, 0);
     if (fd >= 0) { close(fd); return 0; }
     if (errno == 40 || errno == 62) return 1;
@@ -760,8 +769,10 @@ int cxm_toml_root(int u, int line, char *w, int n, char *dir, int dl, int len, c
                     int pb = me + 1; int pe = pb;
                     while (pe < le && s[pe] != '\t') pe = pe + 1;
                     int sb = pe + 1; int se = le;
-                    if (me >= le || pe >= le || pb >= pe || !cxm_goodname(s + mb, me - mb) || !cxm_valid_reldir(s, pb, pe))
+                    if (me >= le || pe >= le || pb >= pe || !cxm_goodname(s + mb, me - mb))
                         return cxm_rootbad_line(u, line, lockfile, fline, "malformed module row");
+                    if (!cxm_lock_path_ok(s + pb, pe - pb))
+                        return cxm_rootbad_line(u, line, lockfile, fline, "module path is not below pkgs/ or std/");
                     if (!cxm_is_hex64(s + sb, se - sb))
                         return cxm_rootbad_line(u, line, lockfile, fline, "bad sha256 in module row");
                     if (me - mb == n && pe - pb < CXM_PATHW) {
