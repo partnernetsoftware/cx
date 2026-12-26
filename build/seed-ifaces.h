@@ -95,9 +95,9 @@ int cli_host_run(const char *exe, const char *file, int seconds, int timeout);
     !defined(CX_SEED_SKIP_cx_commands) && \
     !defined(CX_SEED_SKIP_cx_pkg) && \
     !defined(CX_SEED_SKIP_cx_cli_host)
-/* CXIF v0 module cx_pkg src-sha256 e1055bdd1b5a6ca4 -- generated, do not edit */
-#ifndef CXIF_cx_pkg_e1055bdd1b5a6ca4
-#define CXIF_cx_pkg_e1055bdd1b5a6ca4
+/* CXIF v0 module cx_pkg src-sha256 96af8f0d3dc4a171 -- generated, do not edit */
+#ifndef CXIF_cx_pkg_96af8f0d3dc4a171
+#define CXIF_cx_pkg_96af8f0d3dc4a171
 enum { PKG_MODULE_MAX = 1 << 21 };
 int cli_pkg_main(int argc, char **argv);
 #endif
