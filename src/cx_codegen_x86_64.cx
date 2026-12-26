@@ -105,6 +105,7 @@ typedef struct {
     int is_macro;
     int local_mark;
     const char *at; /* in a block: where the text defines it; older than the block: 0 or a smaller address */
+    const char *body; /* the text after the opening brace of its definition, 0 at file scope outside a type */
 } EnumInfo;
 
 typedef struct {
@@ -326,6 +327,7 @@ typedef struct {
 
 typedef struct {
     int enum_prescan;
+    int param_enums_p1; /* the parameters of the declaration being read start here in the table of enumerators */
     int const_dead; /* an operand of a constant expression that is not evaluated: 1/0 is no error in it */
     int count;
     const char *end;
@@ -365,7 +367,11 @@ enum { X64_LITERAL_BOUNDS = -2 }; /* X64Address.local_bounds: a string literal *
 
 typedef struct {
     int has_qualified_alias;
-    const char *enum_tag; /* the tag of the last scalar type read, if it is an enumeration; the '{' of a typedef of one without a tag */
+    int enums_hidden;     /* the table of enumerators has more that the text being read does not see */
+    int enum_defined;     /* the last scalar type read defines an enumeration */
+    int for_clause;       /* reading a declaration that is the first clause of a for statement */
+    int sizeof_type;      /* reading the type operand of sizeof: an enumeration it defines holds values of int alone */
+    const char *enum_tag; /* the tag of the last scalar type read, if it is an enumeration; the '{' of one without a tag */
     int sha_runtime;
     const char *atomic_arg;
     const char *void_end; /* where the last operand without a value ended: an atomic store, a cast to __typeof__ of a void call */
@@ -2721,8 +2727,7 @@ static int x64_eat_ld_type(Cg *g) {
 /* An enumeration tag lives in the table of enumerators, so it has their scopes and files; the leading blank keeps it
  * apart from every identifier. Its value is 1 for int, 0 for unsigned int, and 2 where the scan before the first
  * declaration cannot evaluate a constant yet. */
-static void x64_note_enum_tag(Cg *g, const char *tag, int sign) {
-    if (!tag[0]) return;
+static void x64_note_enum(Cg *g, const char *tag, int sign, const char *body) {
     if (g->nenums >= MAX_ENUMS) { cg_refuse(g, "enum-constant", "capacity"); return; }
     EnumInfo *e = &g->enums[g->nenums++];
     e->name[0] = ' ';
@@ -2732,6 +2737,50 @@ static void x64_note_enum_tag(Cg *g, const char *tag, int sign) {
     e->is_macro = 0;
     e->local_mark = g->function_enums_p1 ? g->nlocals : 0;
     e->at = g->p;
+    e->body = body;
+}
+static void x64_note_enum_tag(Cg *g, const char *tag, int sign) {
+    if (tag[0]) x64_note_enum(g, tag, sign, 0);
+}
+/* Open a scope in the table of enumerators, which "g->nenums = " what this returns closes. */
+static int x64_enum_scope(Cg *g) {
+    int start = g->nenums;
+    x64_note_enum(g, "", 0, 0);
+    if (!g->err) g->enums[start].name[0] = '{';
+    return start;
+}
+/* The constants and the tag from FIRST on, of the definition at BODY, are new in their scope (C99 6.7p3). The scan
+ * before the first declaration has put those of the file in the table: they count where their definition is read. */
+static int x64_enum_is_new(Cg *g, int first, const char *body) {
+    int file = g->layout.enum_prescan ? g->nenums : g->layout.builtin_enums;
+    if (!cx_merged_unit_at(g->p)) return 1;
+    for (int i = first; i < g->nenums; i++) {
+        EnumInfo *e = &g->enums[i];
+        for (int k = e->name[0] == ' ' && !e->name[1] ? -1 : i - 1; k >= 0 && g->enums[k].name[0] != '{'; k--) {
+            EnumInfo *old = &g->enums[k];
+            if (strcmp(old->name, e->name) || old->is_macro || old->unit != e->unit) continue;
+            if (k >= first || (old->body ? old->body != body : k >= file)) {
+                g->enums[g->nenums - 1].body = 0; /* a typedef that the scan drops is refused at its own place */
+                return cg_refuse(g, "enum-redefinition", e->name);
+            }
+        }
+    }
+    return 1;
+}
+static int x64_parse_enum_members(Cg *g, const char *tag);
+static int x64_skip_delimited(Cg *g, char open, char close);
+/* "{ A, B = 3 }" of an enumeration TAG ("" for none) at any place that names a type: 1 when it is signed, 0 when it is
+ * not, -1 on refusal. A declaration may be read again to take its type from its text: the definition adds its
+ * constants once. */
+static int x64_enum_definition(Cg *g, const char *tag) {
+    const char *body = ++g->p;
+    for (int i = cx_merged_unit_at(body) ? g->nenums - 1 : -1; i >= 0; i--)
+        if (g->enums[i].name[0] == ' ' && g->enums[i].body == body) {
+            int sign = (int)g->enums[i].val;
+            return x64_skip_delimited(g, '{', '}') ? sign : -1;
+        }
+    if (g->flags.enums_hidden) return -1; /* no room: _Generic does not know the type */
+    return x64_parse_enum_members(g, tag) - 1;
 }
 /* The newest enumeration TAG of this file, else of a module that it uses; -1 when there is none. */
 static int x64_enum_tag_index(Cg *g, const char *tag) {
@@ -2767,6 +2816,7 @@ static void x64_pointer_qualifiers(Cg *g) {
 static int eat_base_type_info(Cg *g, int *elem_sz, int *is_uns, int *is_flt) {
     const char *sv = g->p;
     g->flags.enum_tag = 0;
+    g->flags.enum_defined = 0;
     if (x64_eat_ld_type(g)) return cg_refuse(g, "long-double-context", "type");
     int saw = 0, is_char = 0, is_void = 0, is_short = 0, is_long = 0, is_int = 0, uns = 0, sgn = 0, flt = 0, sz = 0;
     int atomic = 0;
@@ -2779,26 +2829,36 @@ static int eat_base_type_info(Cg *g, int *elem_sz, int *is_uns, int *is_flt) {
             continue;
         }
         if (x64_decl_attrs(g, 0)) continue;
-        if (eat_kw(g, "unsigned")) { saw = 1; uns = 1; continue; }
-        if (eat_kw(g, "signed")) { saw = 1; sgn = 1; continue; }
-        if (eat_kw(g, "char")) { saw = 1; is_char = 1; sz = 1; continue; }
-        if (eat_kw(g, "_Bool")) { saw = 1; is_char = 1; uns = X64_BOOL_UNSIGNED; sz = 1; continue; }
-        if (eat_kw(g, "short")) { saw = 1; is_short = 1; sz = 2; continue; }
-        if (eat_kw(g, "int")) { saw = 1; is_int = 1; continue; }
-        if (eat_kw(g, "long")) { saw = 1; is_long = 1; continue; }
-        if (eat_kw(g, "double")) { saw = 1; flt = 1; sz = 8; continue; }
-        if (eat_kw(g, "float")) { saw = 1; flt = 2; sz = 4; continue; }
-        if (eat_kw(g, "void")) { saw = 1; is_void = 1; sz = 1; continue; }
+        if (eat_kw(g, "unsigned")) { saw++; uns = 1; continue; }
+        if (eat_kw(g, "signed")) { saw++; sgn = 1; continue; }
+        if (eat_kw(g, "char")) { saw++; is_char = 1; sz = 1; continue; }
+        if (eat_kw(g, "_Bool")) { saw++; is_char = 1; uns = X64_BOOL_UNSIGNED; sz = 1; continue; }
+        if (eat_kw(g, "short")) { saw++; is_short = 1; sz = 2; continue; }
+        if (eat_kw(g, "int")) { saw++; is_int = 1; continue; }
+        if (eat_kw(g, "long")) { saw++; is_long = 1; continue; }
+        if (eat_kw(g, "double")) { saw++; flt = 1; sz = 8; continue; }
+        if (eat_kw(g, "float")) { saw++; flt = 2; sz = 4; continue; }
+        if (eat_kw(g, "void")) { saw++; is_void = 1; sz = 1; continue; }
         if (eat_kw(g, "enum")) {
             char et[64];
             skip_ws(g);
             const char *text = g->p;
-            if (read_ident(g, et)) {
-                skip_ws(g);
-                int sign = *g->p != '{' ? x64_enum_sign(g, et) : 2;
+            int named = read_ident(g, et);
+            skip_ws(g);
+            if (*g->p == '{') {
+                /* the first clause of a for statement declares objects alone (C99 6.8.5p3) */
+                if (g->flags.for_clause) return cg_refuse(g, "for", "enumeration definition");
+                int sign = x64_enum_definition(g, named ? et : "");
+                if (sign < 0) return 0;
+                g->flags.enum_defined = 1;
+                g->flags.enum_tag = text;
+                saw++; is_int = 1; uns = !sign; continue;
+            }
+            if (named) {
+                int sign = x64_enum_sign(g, et);
                 /* in the scan, a typedef of an enumeration not known yet waits for its own place in the program */
-                if (*g->p != '{' && (!g->layout.enum_prescan || sign == 0 || sign == 1)) {
-                    g->flags.enum_tag = text; saw = 1; is_int = 1; uns = sign != 1; continue;
+                if (!g->layout.enum_prescan || sign == 0 || sign == 1) {
+                    g->flags.enum_tag = text; saw++; is_int = 1; uns = sign != 1; continue;
                 }
             }
             g->p = sv;
@@ -2837,6 +2897,7 @@ static int eat_base_type_info(Cg *g, int *elem_sz, int *is_uns, int *is_flt) {
         break;
     }
     if (!saw) { g->p = sv; return 0; }
+    if (g->flags.enum_defined && saw != 1) return cg_refuse(g, "enum-constant", "type words beside the definition");
     if (atomic && (is_void || flt)) return cg_refuse(g, "atomic-type", "_Atomic");
     if (is_long && flt) return cg_refuse(g, "long-double-context", "type");
     if (is_char && sgn) flt = 1; /* signed char* refused until signed-char width model lands */
@@ -4618,7 +4679,9 @@ static uint32_t x64_generic_param(Cg *g, const char **pos, uint64_t *qual) {
     int width = 0, uns = 0, flt = 0, ptr = 0;
     int callback = 0;
     while (eat_kw(g, "register")) {}
+    int enums = x64_enum_scope(g); /* an enumeration defined in a parameter list ends with it */
     int bt = x64_eat_scalar_decl(g, &width, &uns, &flt, &ptr);
+    g->nenums = enums;
     if (!bt) {
         char alias[64];
         int sid = read_ident(g, alias) ? find_struct(g, alias) : -1;
@@ -4845,9 +4908,9 @@ static int x64_generic_same(Cg *g, X64GenericType *a, X64GenericType *b, int dep
 }
 /* C99 6.2.1p7: a name in the text at P means what was declared before P, not what the block around _Generic declares
  * later.  All the tables grow with the text, so the scope at P is a prefix of each. */
-typedef struct { int types, enums, locals; } X64Scope;
+typedef struct { int types, enums, locals, hidden; } X64Scope;
 static X64Scope x64_enter_scope(Cg *g, const char *p) {
-    X64Scope save = {g->nscoped_types, g->nenums, g->nlocals};
+    X64Scope save = {g->nscoped_types, g->nenums, g->nlocals, g->flags.enums_hidden};
     int types = 0, enums = g->function_enums_p1 ? g->function_enums_p1 - 1 : g->nenums, locals = 0;
     if (p >= g->layout.module_source && p < g->flags.generic_end) {
         while (types < save.types && g->scoped_types[types].at <= p) types++;
@@ -4857,12 +4920,14 @@ static X64Scope x64_enter_scope(Cg *g, const char *p) {
     g->nscoped_types = types;
     g->nenums = enums;
     g->nlocals = locals;
+    g->flags.enums_hidden |= enums < save.enums;
     return save;
 }
 static void x64_leave_scope(Cg *g, X64Scope save) {
     g->nscoped_types = save.types;
     g->nenums = save.enums;
     g->nlocals = save.locals;
+    g->flags.enums_hidden = save.hidden;
 }
 
 /* What tells the enumeration of the tag at TEXT, seen from there, from the others; 0 if it is not known. */
@@ -4891,6 +4956,7 @@ static int x64_generic_parameter(Cg *g, const char **pos, X64GenericType *out, i
     memset(out, 0, sizeof *out);
     out->parameter = 1;
     X64Scope scope = x64_enter_scope(g, *pos);
+    if (!g->flags.enums_hidden) x64_enum_scope(g);
     *pos = end;
     int known = *end && x64_generic_type(g, end, out, depth + 1) && !g->err;
     x64_leave_scope(g, scope);
@@ -6066,71 +6132,59 @@ static int x64_enum_in_range(Cg *g, int64_t value, int *seen) {
     return 0;
 }
 
+static int x64_keyword(const char *name) {
+    static const char *const words[] = {
+        "auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum", "extern",
+        "float", "for", "goto", "if", "inline", "int", "long", "register", "restrict", "return", "short", "signed",
+        "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void", "volatile", "while", "_Bool",
+        "_Complex", "_Imaginary"};
+    for (int i = 0; i < (int)(sizeof words / sizeof words[0]); i++)
+        if (!strcmp(words[i], name)) return 1;
+    return 0;
+}
+
 /* Opening brace consumed; enum constants are ordinary lexical names.
  * Returns 0 on refusal, 2 when a member is negative, otherwise 1. */
-static int x64_parse_enum_members(Cg *g, const char *tag, int int_width) {
-    int64_t value = 0;
+static int x64_parse_enum_members(Cg *g, const char *tag) {
+    const char *body = g->p;
+    int first = g->nenums;
+    int64_t value = -1;
     int seen = 0;
     do {
         char name[64];
-        if (!read_ident(g, name)) return cg_refuse(g, "enum-constant", "identifier");
-        if (eat_ch(g, '=') && !parse_const_int(g, &value)) return cg_refuse(g, "enum-constant", name);
+        if (!read_ident(g, name) || x64_keyword(name)) return cg_refuse(g, "enum-constant", "identifier");
+        if (eat_ch(g, '=')) {
+            if (!parse_const_int(g, &value)) return cg_refuse(g, "enum-constant", name);
+        } else if (value++ == 2147483647LL) return cg_refuse(g, "enum-constant", "overflow");
         if (!x64_enum_in_range(g, value, &seen)) return 0;
-        if (int_width && (value < -2147483648LL || value > 2147483647LL))
-            return cg_refuse(g, "enum-sizeof", "enumerator-outside-int");
+        if (g->flags.sizeof_type && value > 2147483647LL) return cg_refuse(g, "enum-sizeof", "enumerator-outside-int");
         if (g->nenums >= MAX_ENUMS) return cg_refuse(g, "enum-constant", "capacity");
         strcpy(g->enums[g->nenums].name, name);
         g->enums[g->nenums].unit = cx_merged_unit_at(g->p);
         g->enums[g->nenums].is_macro = 0;
-                g->enums[g->nenums].local_mark = g->function_enums_p1 ? g->nlocals : 0;
+        g->enums[g->nenums].local_mark = g->function_enums_p1 ? g->nlocals : 0;
+        g->enums[g->nenums].body = body;
         g->enums[g->nenums].at = g->p;
         g->enums[g->nenums++].val = value;
         if (!eat_ch(g, ',')) break;
         if (eat_ch(g, '}')) goto end;
-        if (value == 9223372036854775807LL) return cg_refuse(g, "enum-constant", "overflow");
-        value++;
     } while (1);
     if (!eat_ch(g, '}')) return cg_refuse(g, "enum-constant", "terminator");
 end:
-    x64_note_enum_tag(g, tag, seen & 1);
-    return 1 + (seen & 1);
-}
-
-/* `enum [tag] { ... }` as the base of a typedef is the scalar `enum tag` is. */
-static int x64_typedef_enum(Cg *g, int *width, int *uns) {
-    const char *start = g->p;
-    char tag[64];
-    tag[0] = 0;
-    int named = eat_kw(g, "enum");
-    skip_ws(g);
-    const char *text = g->p;
-    if (!named || (!eat_ch(g, '{') && (!read_ident(g, tag) || !eat_ch(g, '{')))) {
-        g->p = start;
-        return 0;
-    }
-    int members = x64_parse_enum_members(g, tag, 0);
-    g->flags.enum_tag = text;
-    *width = 4;
-    *uns = members == 1;
-    return members != 0;
-}
-
-static int x64_sizeof_enum_definition(Cg *g) {
-    const char *start = g->p;
-    while (eat_kw(g, "const") || eat_kw(g, "volatile")) {}
-    if (eat_kw(g, "enum") && eat_ch(g, '{')) {
-        if (!x64_parse_enum_members(g, "", 1) || !eat_ch(g, ')')) {
-            cg_refuse(g, "enum-sizeof", "declarator");
-            return 0;
-        }
-        return 4;
-    }
-    g->p = start;
-    return 0;
+    x64_note_enum(g, tag, seen & 1, body);
+    return g->err || !x64_enum_is_new(g, first, body) ? 0 : 1 + (seen & 1);
 }
 
 static int x64_array_compound(Cg *g, int size_only, int *size);
 static int x64_define_aggregate(Cg *g, int kind, const char *tag, int sid);
+
+static int x64_sizeof_scalar_decl(Cg *g, int *width, int *uns, int *flt, int *depth) {
+    int outer = g->flags.sizeof_type;
+    g->flags.sizeof_type = 1;
+    int bt = x64_eat_scalar_decl(g, width, uns, flt, depth);
+    g->flags.sizeof_type = outer;
+    return bt;
+}
 
 static int x64_sizeof_anonymous_aggregate(Cg *g) {
     const char *save = g->p;
@@ -6160,9 +6214,6 @@ static int parse_const_sizeof(Cg *g, int64_t *out) {
         return !g->err && (!paren || eat_ch(g, ')'));
     }
     if (paren) {
-        int enum_size = x64_sizeof_enum_definition(g);
-        if (g->err) return 0;
-        if (enum_size) { *out = enum_size; return 1; }
         int aggregate_size = x64_sizeof_anonymous_aggregate(g);
         if (g->err) return 0;
         if (aggregate_size) { *out = aggregate_size; return 1; }
@@ -6175,7 +6226,7 @@ static int parse_const_sizeof(Cg *g, int64_t *out) {
         const char *start = g->p;
         int size = 0;
         int uns = 0, flt = 0, depth = 0;
-        if (x64_eat_scalar_decl(g, &size, &uns, &flt, &depth)) {
+        if (x64_sizeof_scalar_decl(g, &size, &uns, &flt, &depth)) {
             if (depth) size = 8;
         } else {
             while (eat_kw(g, "const") || eat_kw(g, "volatile")) {}
@@ -9470,7 +9521,14 @@ static int x64_literal_path(Cg *g, X64Address *a, int mode, char *op) {
     char word[64];
     if (!wrappers || !read_ident(g, word)) { g->p = start; return 0; }
     /* Pure lookahead: a cast is not a compound literal until its brace. */
-    while (read_ident(g, word) || eat_ch(g, '*')) {}
+    int is_enum = !strcmp(word, "enum");
+    for (;;) {
+        if (read_ident(g, word)) is_enum |= !strcmp(word, "enum");
+        else if (is_enum && eat_ch(g, '{')) {
+            if (!x64_skip_delimited(g, '{', '}')) { g->p = start; return 0; }
+            is_enum = 0;
+        } else if (!eat_ch(g, '*')) break;
+    }
     while (eat_ch(g, '[')) {
         if (!x64_skip_delimited(g, '[', ']')) { g->p = start; return 0; }
     }
@@ -9925,8 +9983,9 @@ static void parse_primary(Cg *g, int call_only) {
             if (g->in_unevaluated_expr) { cg_refuse(g, "unevaluated", "statement-expression"); return; }
             int state = g->vla_state;
             int type_parent = x64_type_scope_enter(g);
-            int enum_mark = g->nenums;
-            int local_mark = g->nlocals;
+            int enum_mark = x64_enum_scope(g);
+            int local_mark = g->nlocals, clause = g->flags.for_clause;
+            g->flags.for_clause = 0;
             x64_result_depth++;
             while (!eat_ch(g, '}')) {
                 if (!*g->p || g->err) { cg_refuse(g, "stmt-expr", ""); return; }
@@ -9940,6 +9999,7 @@ static void parse_primary(Cg *g, int call_only) {
             x64_type_scope_leave(g, type_parent);
             for (int i = local_mark; i < g->nlocals; i++) g->locals[i].name[0] = 0;
             g->nenums = enum_mark;
+            g->flags.for_clause = clause;
             return;
         }
         const char *inner = g->p;
@@ -10198,11 +10258,10 @@ static void parse_primary(Cg *g, int call_only) {
                 x64_set_value(g, cx_ty_make(4, 1, 0, 0, 0));
                 return;
             }
-            int enum_size = x64_sizeof_enum_definition(g);
-            if (!enum_size && !g->err) enum_size = x64_sizeof_anonymous_aggregate(g);
+            int record_size = x64_sizeof_anonymous_aggregate(g);
             if (g->err) return;
-            if (enum_size) {
-                x64_op32(g, 0x01b8u, (uint32_t)enum_size);
+            if (record_size) {
+                x64_op32(g, 0x01b8u, (uint32_t)record_size);
                 x64_set_value(g, cx_ty_make(4, 1, 0, 0, 0));
                 g->last_is_uns = 1;
                 return;
@@ -10215,7 +10274,7 @@ static void parse_primary(Cg *g, int call_only) {
             }
             g->p = ssv;
             int su = 0, sf = 0, ptrs = 0;
-            if (x64_eat_scalar_decl(g, &tz, &su, &sf, &ptrs)) {
+            if (x64_sizeof_scalar_decl(g, &tz, &su, &sf, &ptrs)) {
                 while (eat_ch(g, '*')) { ptrs++; x64_pointer_qualifiers(g); }
                 skip_ws(g);
                 if (*g->p == ')') {
@@ -16593,9 +16652,7 @@ static void parse_expr(Cg *g) {
 static void x64_block_typedef(Cg *g) {
     const char *start = g->p;
     int width = 0, uns = 0, flt = 0, alias_ptr = 0;
-    int bt = x64_typedef_enum(g, &width, &uns);
-    if (g->err) return;
-    if (!bt) bt = x64_eat_scalar_decl(g, &width, &uns, &flt, &alias_ptr);
+    int bt = x64_eat_scalar_decl(g, &width, &uns, &flt, &alias_ptr);
     const char *base_end = g->p, *enum_tag = bt ? g->flags.enum_tag : 0;
     int inherited = -1;
     if (!bt) {
@@ -17355,20 +17412,19 @@ static void parse_stmt(Cg *g) {
         return;
     }
     {
-        const char *esv = g->p;
-        if (!eat_kw(g, "enum")) { g->p = esv; }
-        else {
-            char etag[64];
-            etag[0] = 0;
-            read_ident(g, etag);
-            if (!eat_ch(g, '{')) {
-                g->p = esv;
-            } else {
-            if (!x64_parse_enum_members(g, etag, 0)) return;
-            read_ident(g, etag);
-            eat_ch(g, ';');
-            return;
-        }
+        /* a definition alone; one that declares objects is the type of a declaration below */
+        const char *start = g->p;
+        if (eat_kw(g, "enum")) {
+            char tag[64];
+            if (!read_ident(g, tag)) tag[0] = 0;
+            const char *body = eat_ch(g, '{') ? g->p : 0;
+            if (body && x64_skip_delimited(g, '{', '}') && eat_ch(g, ';')) {
+                const char *end = g->p;
+                g->p = body;
+                if (x64_parse_enum_members(g, tag)) g->p = end;
+                return;
+            }
+            g->p = start;
         }
     }
     if (eat_kw(g, "RE_PUSH")) {
@@ -17464,7 +17520,7 @@ static void parse_stmt(Cg *g) {
         if (!eat_ch(g, '{')) { g->err = 1; return; }
         int state = g->vla_state;
         int type_parent = x64_type_scope_enter(g);
-        int enum_mark = g->nenums;
+        int enum_mark = x64_enum_scope(g);
         g->in_unsafe++;
         while (!eat_ch(g, '}')) {
             if (!*g->p || g->err) { g->err = 1; return; }
@@ -17480,7 +17536,7 @@ static void parse_stmt(Cg *g) {
     if (eat_ch(g, '{')) {
         int state = g->vla_state;
         int type_parent = x64_type_scope_enter(g);
-        int enum_mark = g->nenums;
+        int enum_mark = g->p - 1 == g_x64_body ? g->nenums : x64_enum_scope(g); /* the parameters are in the scope of the body */
         int local_mark = g->nlocals;
         int stops = 0;
         while (!eat_ch(g, '}')) {
@@ -17559,7 +17615,7 @@ static void parse_stmt(Cg *g) {
         return;
     }
     if (eat_kw(g, "switch")) {
-        int enum_mark = g->nenums;
+        int enum_mark = x64_enum_scope(g);
         if (!eat_ch(g, '(')) { g->err = 1; return; }
         x64_condition_expr(g);
         x64_check_integer(g);
@@ -17671,7 +17727,7 @@ static void parse_stmt(Cg *g) {
         return;
     }
     if (eat_kw(g, "if")) {
-        int enum_mark = g->nenums;
+        int enum_mark = x64_enum_scope(g);
         if (!eat_ch(g, '(')) { g->err = 1; return; }
         x64_condition_expr(g);
         if (!eat_ch(g, ')')) { g->err = 1; return; }
@@ -17741,15 +17797,17 @@ static void parse_stmt(Cg *g) {
         return;
     }
     if (eat_kw(g, "for")) {
-        int enum_mark = g->nenums;
+        int enum_mark = x64_enum_scope(g);
         int local_mark = g->nlocals;
         if (!eat_ch(g, '(')) { g->err = 1; return; }
         if (!eat_ch(g, ';')) {
             const char *fsave = g->p;
             int felem_sz = 8, fis_uns = 0, fis_flt = 0;
-            int alias_depth = 0;
+            int alias_depth = 0, clause = g->flags.for_clause;
+            g->flags.for_clause = 1;
             int fbt = x64_eat_scalar_decl(g, &felem_sz, &fis_uns, &fis_flt, &alias_depth);
             const char *base_end = g->p;
+            if (!fbt) g->flags.for_clause = clause; /* an expression, unless a record type begins it */
             if (fbt == 1 || fbt == 2 || fbt == 3) {
                 for (;;) {
                     int fptr = alias_depth;
@@ -17801,6 +17859,7 @@ static void parse_stmt(Cg *g) {
                 char fsn[64];
                 int fsid = (read_ident(g, fsn) && find_local_idx(g, fsn) < 0) ? find_struct(g, fsn) : -1;
                 g->p = fsave;
+                g->flags.for_clause |= fsid >= 0;
                 if (fsid >= 0) parse_stmt(g); /* an ordinary declaration, up to its semicolon */
                 else {
                     x64_comma_expr(g);
@@ -17808,6 +17867,7 @@ static void parse_stmt(Cg *g) {
                 }
                 if (g->err) return;
             }
+            g->flags.for_clause = clause;
         }
         int cond_pos = g->len;
         int jz_pos = -1;
@@ -17847,7 +17907,7 @@ static void parse_stmt(Cg *g) {
         return;
     }
     if (eat_kw(g, "do")) {
-        int enum_mark = g->nenums;
+        int enum_mark = x64_enum_scope(g);
         int body_pos = g->len;
         if (g->nloops >= MAX_LOOPS) { g->err = 1; return; }
         LoopCtx *lc = &g->loops[g->nloops++];
@@ -17871,7 +17931,7 @@ static void parse_stmt(Cg *g) {
         return;
     }
     if (eat_kw(g, "while")) {
-        int enum_mark = g->nenums;
+        int enum_mark = x64_enum_scope(g);
         int loop_start = g->len;
         if (!eat_ch(g, '(')) { g->err = 1; return; }
         x64_condition_expr(g);
@@ -19155,7 +19215,9 @@ static void parse_func(Cg *g) {
     skip_ws(g);
     int first = g->nglobals, types = g->nstructs, supplied = cx_merged_supplied(g->p);
     g->layout.type_first = types;
+    g->layout.param_enums_p1 = 0;
     x64_external_declaration(g);
+    if (g->layout.param_enums_p1) g->nenums = g->layout.param_enums_p1 - 1;
     for (int i = types, unit = g->layout.unit; unit && i < g->nstructs; i++) {
         g->structs[i].units[(unit - 1) >> 6] = 1ULL << ((unit - 1) & 63);
         g->structs[i].supplied = supplied;
@@ -19257,7 +19319,7 @@ static void x64_external_declaration(Cg *g) {
     if (enum_def < 0) return;
     if (enum_def) {
         int64_t next_v = 0;
-        int enum_seen = 0;
+        int enum_seen = 0, first = g->nenums;
         while (!eat_ch(g, '}')) {
             char cname[64];
             if (!read_ident(g, cname)) { g->err = 1; return; }
@@ -19273,6 +19335,7 @@ static void x64_external_declaration(Cg *g) {
                 g->enums[g->nenums].val = next_v;
                 g->enums[g->nenums].unit = cx_merged_unit_at(g->p);
                 g->enums[g->nenums].is_macro = 0;
+                g->enums[g->nenums].body = 0;
                 g->enums[g->nenums].local_mark = g->function_enums_p1 ? g->nlocals : 0;
                 g->nenums++;
             }
@@ -19280,7 +19343,7 @@ static void x64_external_declaration(Cg *g) {
             eat_ch(g, ',');
         }
         x64_note_enum_tag(g, enum_tag, enum_seen & 1);
-        if (g->err) return;
+        if (g->err || !x64_enum_is_new(g, first, 0)) return;
         if (!eat_ch(g, ';')) {
             enum_object = 1;
             goto parse_fn_or_glob;
@@ -19359,18 +19422,16 @@ static void x64_external_declaration(Cg *g) {
     /* Top-level typedef enum/struct/fnptr/scalar */
     if (eat_kw(g, "typedef")) {
         int td_sz = 0, td_uns = 0, td_flt = 0;
-        int enum_base = x64_typedef_enum(g, &td_sz, &td_uns);
-        if (g->err) return;
         /* Qualifiers may precede or follow the type name:
          * `typedef const node *X;`, `typedef struct node const *X;`. */
         const char *td_start = g->p;
         while (eat_kw(g, "const") || eat_kw(g, "volatile")) {}
-        int kind = enum_base ? 0 : x64_eat_aggregate(g);
+        int kind = x64_eat_aggregate(g);
         if (!kind) {
             g->p = td_start;
             int td_stars = 0;
             const char *tsav = g->p;
-            int tbt = enum_base ? 1 : x64_eat_scalar_decl(g, &td_sz, &td_uns, &td_flt, &td_stars);
+            int tbt = x64_eat_scalar_decl(g, &td_sz, &td_uns, &td_flt, &td_stars);
             if (!tbt) {
                 g->p = tsav;
                 while (eat_kw(g, "const") || eat_kw(g, "volatile")) {}
@@ -20378,6 +20439,7 @@ static void x64_external_declaration(Cg *g) {
     g->nvla = 0;
     g->vla_state = 0;
     g->has_computed_goto = 0;
+    g->layout.param_enums_p1 = x64_enum_scope(g) + 1;
     int nparams = 0;
     int param_f64 = 0;
     int callback_param = 0, u64_or_bool_param = 0;
@@ -21052,6 +21114,7 @@ static void x64_external_declaration(Cg *g) {
     }
 
     g->function_enums_p1 = g->nenums + 1;
+    skip_ws(g);
     const char *body = g->p;
     for (i = 0; i < nparams; i++) {
         for (int d = 0; d != 2; d++) {
@@ -22912,7 +22975,7 @@ static int x64_compile_inner(const char *src, unsigned char *out_code, size_t ca
     {
         g->layout.enum_prescan = 1;
         const char *sc = src;
-        int bd = 0;
+        int bd = 0, list = 0; /* depth of braces, and of parentheses: a constant of a parameter list is not one of the file */
         while (*sc) {
             if (*sc == '"') {
                 sc++;
@@ -22936,6 +22999,7 @@ static int x64_compile_inner(const char *src, unsigned char *out_code, size_t ca
             if (*sc == '#') { g->p = sc; skip_ws(g); sc = (g->p > sc) ? g->p : (sc + 1); continue; }
             if (*sc == '{') { bd++; sc++; continue; }
             if (*sc == '}') { if (bd > 0) bd--; sc++; continue; }
+            if (*sc == '(' || *sc == ')') { list += *sc == '(' ? 1 : -(list > 0); sc++; continue; }
             if (bd == 0 && strncmp(sc, "typedef", 7) == 0 &&
                 (sc == src || !x64_ident_char(sc[-1])) && !x64_ident_char(sc[7])) {
                 g->p = sc;
@@ -22944,7 +23008,7 @@ static int x64_compile_inner(const char *src, unsigned char *out_code, size_t ca
                 if (!g->err && g->p > sc) { sc = g->p; continue; }
                 g->err = 0;
             }
-            if (bd == 0 && strncmp(sc, "enum", 4) == 0 &&
+            if (bd == 0 && !list && strncmp(sc, "enum", 4) == 0 &&
                 (sc == src || !x64_ident_char(sc[-1])) && !x64_ident_char(sc[4])) {
                 g->p = sc + 4;
                 skip_ws(g);
@@ -22969,6 +23033,7 @@ static int x64_compile_inner(const char *src, unsigned char *out_code, size_t ca
                             g->enums[g->nenums].val = next_v;
                             g->enums[g->nenums].unit = cx_merged_unit_at(g->p);
                             g->enums[g->nenums].is_macro = 0;
+                g->enums[g->nenums].body = 0;
                 g->enums[g->nenums].local_mark = g->function_enums_p1 ? g->nlocals : 0;
                             g->nenums++;
                         }
