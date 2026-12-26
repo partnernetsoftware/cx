@@ -109,7 +109,14 @@ include:
    (measured on public v0.5.155, public v0.5.156, and a v0.5.157 source build:
    compiled and ran with exit status 0 on Linux x86_64, compiled only on macOS
    and Windows x86_64; released v0.5.157 binary not measured).
-6. **Carried-over v0.5.156 known issues:**
+6. **`install.ps1` cannot install on Windows (`KI-157-W1`; v0.5.115-v0.5.157; planned for v0.5.158):**
+   After its checks the script runs `cx.com --install`, an option that only the
+   Unix start script has, and stops with an error; no `cx.exe` is installed.
+   Workaround: download `cx.com` and `SHA256SUMS.txt` from the release, compare
+   the SHA-256 of `cx.com` with its row, rename the file to `cx.exe` and use it.
+   Found by reading the script and by running the option parser on Linux; not
+   run on Windows.
+7. **Carried-over v0.5.156 known issues:**
    Windows `stdio` remaining `cx` defects (`KI-155-WS3`, `KI-155-WS4`,
    `KI-155-WS5`), macOS `libSystem` `FILE *` with `fprintf`/`vfprintf`
    (`KI-155-N04`), `--via-tape` compile-time limitations (`KI-155-TL1`,
