@@ -185,6 +185,7 @@ typedef struct {
     int unit, fn_unit, extern_unit, extern_only;
     int hidden_unit; /* the last file with a function that hides it */
     int empty; /* an array completed by "= {}": sizeof is 0, though byte_size keeps one element of storage */
+    int open; /* an array declared without an extent: byte_size is one element until a later declaration */
 } GlobalInfo;
 
 typedef struct {
@@ -319,6 +320,8 @@ typedef struct X64Address {
     int dim4;
     int is_ptr_arr;
     int local_bounds;
+    int no_bounds;
+    int at_end; /* reached through a pointer, and nothing of the object behind it is known: p->v, not s.v or p->a[0].v */
     int byval_bytes;
     int denied_write;
     int bit_width;
@@ -2076,8 +2079,7 @@ static int local_bounds_count(Cg *g, int lidx) {
     return esz > 0 ? g->locals[lidx].byte_size / esz : 0;
 }
 
-static int check_local_const_bounds(Cg *g, int lidx) {
-    int alen = local_bounds_count(g, lidx);
+static int check_const_bounds_len(Cg *g, int alen, const char *name) {
     if (alen <= 0) return 0;
     const char *sv = g->p;
     int64_t cidx = 0;
@@ -2087,7 +2089,7 @@ static int check_local_const_bounds(Cg *g, int lidx) {
             int lim = fe_bounds_limit(alen, g_x64_in_addr_of, g->p + 1);
             if (cidx < 0 || cidx >= (int64_t)lim) {
                 fprintf(stderr, "cx: CXM-array-bounds safety error: array index %lld out of bounds for '%s' (len %d)\n",
-                        (long long)cidx, g->locals[lidx].name, alen);
+                        (long long)cidx, name ? name : "array", alen);
                 g->err = 1;
                 return 0;
             }
@@ -2098,9 +2100,13 @@ static int check_local_const_bounds(Cg *g, int lidx) {
     g->p = sv;
     return 0;
 }
-static void emit_local_rt_bounds(Cg *g, int lidx, int addr_of, const char *after_rbracket) {
-    if (g_x64_no_bounds || g->in_unsafe > 0) return;
-    int alen = fe_bounds_limit(local_bounds_count(g, lidx), addr_of, after_rbracket);
+static int check_local_const_bounds(Cg *g, int lidx) {
+    int alen = local_bounds_count(g, lidx);
+    return check_const_bounds_len(g, alen, lidx >= 0 ? g->locals[lidx].name : "array");
+}
+static void emit_rt_bounds_len(Cg *g, int raw_len, int addr_of, const char *after_rbracket) {
+    if (g_x64_no_bounds || g->in_unsafe > 0 || raw_len <= 0) return;
+    int alen = fe_bounds_limit(raw_len, addr_of, after_rbracket);
     if (alen <= 0) return;
     if (g_cnt_on) g_cnt_l4++;
     if (g_x64_l4_dyn) {
@@ -2119,6 +2125,9 @@ static void emit_local_rt_bounds(Cg *g, int lidx, int addr_of, const char *after
     }
     x64_op(g, 0x010272u); /* jb +2 (unsigned: rejects idx < 0 and idx >= alen) */
     x64_op(g, 0x010b0fu); /* ud2 (deterministic trap on OOB) */
+}
+static void emit_local_rt_bounds(Cg *g, int lidx, int addr_of, const char *after_rbracket) {
+    emit_rt_bounds_len(g, local_bounds_count(g, lidx), addr_of, after_rbracket);
 }
 static int g_x64_func_align = 8, g_x64_ret_head = -1;
 static int g_x64_stmt_code; /* where the code of the outermost statement starts */
@@ -3587,8 +3596,16 @@ static void x64_value_type(X64Address *a, uint32_t ty) {
     a->byval_bytes = -1;
 }
 
+/* The value in the parentheses from P to END.  A record in them is an object behind a pointer if the text has an
+ * operator that goes through one: (*p).v, (p->s).v, (p[0]).v; not (s).v or (f()).v. */
+static void x64_group_value(Cg *g, X64Address *a, const char *p, const char *end) {
+    x64_value_type(a, g->last_ty);
+    a->qual = g->flags.last_qual;
+    for (; p < end && !a->at_end; p++) a->at_end = *p == '*' || *p == '[' || (*p == '-' && p[1] == '>');
+}
+
 static int x64_named_type(Cg *g, int li, int gi, X64Address *a) {
-    a->count = 0; a->dim2 = 0; a->dim3 = 0; a->dim4 = 0; a->is_ptr_arr = 0; a->local_bounds = -1;
+    a->count = 0; a->dim2 = 0; a->dim3 = 0; a->dim4 = 0; a->is_ptr_arr = 0; a->local_bounds = -1; a->no_bounds = 0; a->at_end = 0;
     a->byval_bytes = -1; a->denied_write = 0;
     a->bit_width = 0; a->bit_shift = 0;
     a->qual = 0; a->member_align = 0;
@@ -3627,6 +3644,8 @@ static int x64_named_type(Cg *g, int li, int gi, X64Address *a) {
     if (v->elem_size > 0) {
         a->dim2 = v->dim2; a->dim3 = v->dim3;
         a->count = v->byte_size / v->elem_size / (a->dim2 ? a->dim2 : 1) / (a->dim3 ? a->dim3 : 1);
+        a->no_bounds = v->open;
+        if (v->open && !a->count) a->count = 1;
     } else if (!(a->qual >> 32) && (v->ptr_is_flt || (v->ptr_elem_size > 0 && v->ptr_elem_size < 8))) {
         /* ptr_is_flt on a one-byte pointee marks signed char: its access type carries the sign, so
          * it is a narrow pointer like the others; float and double pointees stay refused. */
@@ -3849,11 +3868,13 @@ static int x64_walk_address(Cg *g, X64Address *a, int from_value, int writing) {
                 if (a->count && !cx_ty_ptr(a->ty) && cx_ty_base(a->ty) == 6) {
                     a->count = 0; a->dim2 = 0; a->dim3 = 0;
                     a->byval_bytes = -1;
+                    a->at_end = 0;
                 } else {
                     if (a->count || cx_ty_ptr(a->ty) != 1) { cg_refuse(g, "addr-path", "arrow-nonptr"); return 0; }
                     if (!unevaluated && !from_value) x64_load_pointer(g, a);
                     a->ty = cx_ty_deref(a->ty);
                     a->byval_bytes = -1;
+                    a->at_end = 1;
                 }
             }
             if (a->count || cx_ty_ptr(a->ty) || cx_ty_base(a->ty) != 6) { cg_refuse(g, "addr-path", "member-nonstruct"); return 0; }
@@ -3881,6 +3902,10 @@ static int x64_walk_address(Cg *g, X64Address *a, int from_value, int writing) {
             if (!unevaluated) x64_add_rax(g, off);
             a->ty = (s->field_sid[fi] >= 0 && !cx_ty_ptr(s->field_ty[fi])) ? cx_ty_make(6, 0, 0, 0, s->field_sid[fi]) : (s->field_ty[fi] ? s->field_ty[fi] : x64_scalar_ty(s->field_elem_size[fi] ? s->field_elem_size[fi] : 8, 1, 0, 1));
             a->count = s->field_count[fi]; a->dim2 = s->field_dim2[fi]; a->dim3 = s->field_dim3[fi];
+            /* No extent: a flexible member, and, as an extension of CX, "T v[1];" at the end of a structure or in a
+             * union that a pointer reaches: programs older than C99 allocate more behind it. */
+            a->at_end &= s->is_union || fi == s->nfields - 1;
+            a->no_bounds = a->count == 1 && (!s->field_size[fi] || a->at_end);
             a->bit_width = s->field_bit_width[fi];
             a->bit_shift = s->field_bit_shift[fi];
         } else if (eat_ch(g, '[')) {
@@ -3897,7 +3922,8 @@ static int x64_walk_address(Cg *g, X64Address *a, int from_value, int writing) {
                 if (!unevaluated && !from_value) x64_load_pointer(g, a);
                 a->ty = cx_ty_deref(a->ty);
                 a->byval_bytes = -1;
-            }
+                a->at_end = 1;
+            } else a->at_end = 0;
             if (unevaluated) {
                 const char *index = g->p;
                 if (!x64_skip_delimited(g, '[', ']')) { cg_refuse(g, "addr-path", "subscript-skip"); return 0; }
@@ -3918,7 +3944,9 @@ static int x64_walk_address(Cg *g, X64Address *a, int from_value, int writing) {
                     if (a->dim4) stride *= a->dim4;
                 }
                 if (row_ptr && fixed_row) stride *= x64_fixed_elements(g, row_bits);
-                int bounded = check_local_const_bounds(g, a->local_bounds);
+                int raw_bound = local_bounds_count(g, a->local_bounds);
+                if (raw_bound <= 0 && a->count > 0 && !a->no_bounds) raw_bound = a->count;
+                int bounded = check_const_bounds_len(g, raw_bound, a->local_bounds >= 0 ? g->locals[a->local_bounds].name : "array");
                 if (g->err) return 0;
                 int ili = -1;
                 const char *idx_sv = g->p;
@@ -3934,7 +3962,7 @@ static int x64_walk_address(Cg *g, X64Address *a, int from_value, int writing) {
                     g_x64_in_addr_of = 0;
                     parse_expr(g);
                     if (g->err || !eat_ch(g, ']')) { g_x64_in_addr_of = sv_addr; cg_refuse(g, "addr-path", "subscript-close"); return 0; }
-                    if (!bounded) emit_local_rt_bounds(g, a->local_bounds, sv_addr, g->p);
+                    if (!bounded) emit_rt_bounds_len(g, raw_bound, sv_addr, g->p);
                     g_x64_in_addr_of = sv_addr;
                     if (row_count && !row_ptr && !g_x64_no_bounds && !g->in_unsafe) {
                         x64_op32(g, 0x01853b48u, (uint32_t)row_count);
@@ -3945,6 +3973,8 @@ static int x64_walk_address(Cg *g, X64Address *a, int from_value, int writing) {
                     x64_op(g, 0x01c80148u); /* rax = base + index * stride */
                 }
             }
+            a->local_bounds = -1;
+            a->no_bounds = 0;
             if (a->is_ptr_arr) {
                 a->count = 0;
                 a->is_ptr_arr = 0;
@@ -7016,8 +7046,10 @@ static void x64_store_address(Cg *g, X64Address *a, char op) {
 static int x64_address_deref(Cg *g, X64Address *a, int from_value, int writing) {
     if (a->count) {
         a->count = a->dim2; a->dim2 = a->dim3; a->dim3 = a->dim4; a->dim4 = 0;
+        a->at_end = 0;
     } else {
         if (!cx_ty_ptr(a->ty)) { cg_refuse(g, "addr-path", "deref-nonptr"); return 0; }
+        a->at_end = 1;
         if (writing >= 0 && (a->denied_write == 2 || (writing && a->denied_write))) {
             cg_refuse(g, "global-ptr-unproven", ""); return 0;
         }
@@ -8568,7 +8600,7 @@ static void parse_primary(Cg *g, int call_only) {
         if ((cx_ty_ptr(g->last_ty) || cx_ty_base(g->last_ty) == 6) && x64_postfix_start(g)) {
             X64Address a;
             if (g->sizeof_object && g->sizeof_end == g->p) a = *g->sizeof_object;
-            else { x64_value_type(&a, g->last_ty); a.qual = g->flags.last_qual; }
+            else x64_group_value(g, &a, inner, g->p);
             if (x64_walk_address(g, &a, 1, 0)) {
                 x64_address_value(g, &a);
                 if (!g->err && eat_ch(g, '(')) x64_indirect_field_call(g);
@@ -11428,8 +11460,7 @@ static void parse_unary(Cg *g) {
                 x64_comma_expr(g);
                 if (g->err || !eat_ch(g, ')')) { g->err = 1; return; }
                 X64Address path;
-                x64_value_type(&path, g->last_ty);
-                path.qual = g->flags.last_qual;
+                x64_group_value(g, &path, inner, g->p);
                 int sv_addr = g_x64_in_addr_of;
                 g_x64_in_addr_of = 1;
                 int wok = x64_walk_address(g, &path, 1, 0);
@@ -12617,8 +12648,7 @@ static void parse_expr_raw(Cg *g) {
             parse_expr(g);
             if (g->err || !eat_ch(g, ')')) { g->err = 1; return; }
             X64Address a;
-            x64_value_type(&a, g->last_ty);
-            a.qual = g->flags.last_qual;
+            x64_group_value(g, &a, inner_start, g->p);
             if (x64_walk_address(g, &a, 1, 1)) {
                 if (!x64_close_groups(g, outer_parens)) { g->err = 1; return; }
                 skip_ws(g);
@@ -16614,14 +16644,18 @@ static void x64_note_extern_decls(Cg *g, int weak_attr) {
             g->p = after;
         }
         int64_t count = 0;
-        int array = eat_ch(g, '['), multidim = 0;
+        int array = eat_ch(g, '['), ninner = 0;
+        int64_t row = 1, dims[2] = {0, 0};
         if (array) {
             if (!eat_ch(g, ']') &&
                 (!parse_const_int(g, &count) || !eat_ch(g, ']'))) return;
             while (eat_ch(g, '[')) {
                 int64_t inner;
-                multidim = 1;
                 if (!parse_const_int(g, &inner) || !eat_ch(g, ']')) return;
+                if (inner < 1 || inner > 2147483647 / row) { ninner = 3; continue; } /* not recorded */
+                if (ninner < 2) dims[ninner] = inner;
+                if (ninner < 3) ninner++;
+                row *= inner;
             }
         }
         skip_ws(g);
@@ -16679,10 +16713,18 @@ static void x64_note_extern_decls(Cg *g, int weak_attr) {
                 cg_refuse(g, "array-bound-conflict", name); return;
             }
         }
-        if (!function && !alias_function && ty && !multidim &&
-            x64_global_slot(g, name, g->layout.unit, 1) < 0) {
+        int slot = function || alias_function ? -1 : x64_global_slot(g, name, g->layout.unit, 1);
+        if (slot >= 0 && count && g->globals[slot].open && g->globals[slot].extern_only) { /* completes T name[]; */
+            GlobalInfo *obj = &g->globals[slot];
+            if (row > 2147483647 / obj->elem_size || count > 2147483647 / obj->elem_size / row) {
+                cg_refuse(g, "file-extern", name); return;
+            }
+            obj->byte_size = obj->elem_size * (int)(row * count);
+            obj->open = 0;
+        }
+        if (!function && !alias_function && ty && ninner <= 2 && slot < 0) {
             int bytes = x64_object_width(g, ty);
-            if (bytes <= 0 || count > 2147483647 / bytes || g->nglobals == MAX_GLOBALS) {
+            if (bytes <= 0 || row > 2147483647 / bytes || count > 2147483647 / bytes / row || g->nglobals == MAX_GLOBALS) {
                 cg_refuse(g, "file-extern", name); return;
             }
             int gi = g->nglobals++;
@@ -16694,9 +16736,11 @@ static void x64_note_extern_decls(Cg *g, int weak_attr) {
             obj->f32_decl = obj->value_is_f64 == 2;
             obj->generic_qual = qual;
             obj->elem_size = array ? bytes : 0;
-            obj->byte_size = array ? bytes * (int)count : bytes;
+            obj->byte_size = array ? bytes * (int)(row * count) : bytes;
+            obj->dim2 = (int)dims[0]; obj->dim3 = (int)dims[1];
             obj->extern_only = 1;
             obj->extern_unit = g->layout.unit;
+            obj->open = array && !count; /* byte_size stays 0: sizeof has no answer */
         }
     } while (eat_ch(g, ','));
 }
@@ -17401,7 +17445,7 @@ static void x64_external_declaration(Cg *g) {
                     if (elem_bytes <= 0) elem_bytes = nbytes;
                     uint32_t fn_ty = g->structs[gsid].td_fn_params ?
                         cx_ty_make(7, 0, gptr + !g->structs[gsid].td_function, 0, gsid + 1) : 0;
-                    int nitems = decl_n;
+                    int nitems = decl_n, open = !decl_n && *g->p != '=';
                     int record_array = !gptr && g->structs[gsid].nfields;
                     if (fn_ty && eat_ch(g, '=')) {
                         if (!eat_ch(g, '{')) { cg_refuse(g, "fnptr-decl", "array initializer"); return; }
@@ -17499,6 +17543,7 @@ static void x64_external_declaration(Cg *g) {
                     g->globals[gi].generic_qual = record_qual;
                     g->globals[gi].elem_size = elem_bytes;
                     g->globals[gi].byte_size = nitems * elem_bytes;
+                    g->globals[gi].open = open;
                     g->globals[gi].dim2 = 0;
                     g->globals[gi].struct_id_p1 = (gsid + 1);
                     if (fn_ty) g->globals[gi].access_ty = fn_ty;
@@ -17866,6 +17911,7 @@ static void x64_external_declaration(Cg *g) {
             g->rolen = arr_off;
             g->globals[gidx_new].data_off = X64_TEXT_BASE + toff;
         }
+        g->globals[gidx_new].open = !count && !decl_n && !initialized;
         if (!count && !decl_n) {
             g->globals[gidx_new].data_off = X64_EXTERN_BASE + gidx_new;
             g->globals[gidx_new].byte_size = esz * (dim2 ? dim2 : 1) * (dim3 ? dim3 : 1);
@@ -17965,6 +18011,7 @@ static void x64_external_declaration(Cg *g) {
                     g->globals[g->nglobals].data_off = X64_EXTERN_BASE + g->nglobals;
                     g->globals[g->nglobals].byte_size = (d2 ? d2 : 1) * esz;
                     g->globals[g->nglobals].empty = empty;
+                    g->globals[g->nglobals].open = !empty;
                 }
                 g->nglobals++;
                 if (eat_ch(g, ',')) {
