@@ -5,13 +5,13 @@
 #include <string.h>
 enum { N = 6000, AT = 2500 };
 static unsigned char buf[N], want[N], spare[N];
-static unsigned long sum;
-static unsigned long state = 88172645463325252UL;
+static unsigned long long sum;
+static unsigned long long state = 88172645463325252ULL;
 static int cases, failures;
 
 static void one(long from, long to, long n) {
     for (int i = 0; i < N; i++) {
-        state = state * 6364136223846793005UL + 1442695040888963407UL;
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
         want[i] = buf[i] = (unsigned char)(state >> 56);
     }
     for (long i = 0; i < n; i++) spare[i] = buf[from + i];
@@ -39,6 +39,6 @@ int main(void) {
                 one(AT, AT + distances[k], n);
                 one(AT, AT - distances[k], n);
             }
-    printf("cases %d wrong %d sum %lu\n", cases, failures, sum);
+    printf("cases %d wrong %d sum %llu\n", cases, failures, sum);
     return failures != 0;
 }
