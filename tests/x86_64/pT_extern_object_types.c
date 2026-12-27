@@ -19,12 +19,22 @@ extern __signed__ char small;
 extern int (*call)(int), (*calls[3])(int), ((deep)[2]);
 extern R (*make)(int), *(*find)(int);
 extern double (*scale)(double);
-extern long double *(far), (*farther)(int); /* pointers without a recorded type have a size */
+extern long double *(far), (*farther)(int), (*rows)[3], (((*deeper))), *const (fixed_far), *(*mixed)[2]; /* pointers without a recorded type have a size */
 static int next(int a) { return a + 1; }
 static R build(int a) { R r = {a, a + 1, a + 2}; return r; }
 static R *lookup(int a) { record.b = a; return &record; }
 static double twice(double a) { return a * 2; }
+struct own { int a; };
+typedef struct own own;
+typedef struct also { int a; } also;
+static int hides(void) { /* these two are typedefs again in main */
+    extern __typeof__(k) one;
+    extern __typeof__(many) (own), (also);
+    return one;
+}
 int main(void) {
+    own first = {1};
+    also second = {2};
     printf("%d %d %d\n", (int)sizeof(one), (int)sizeof(many), (int)sizeof(pointers) == 2 * (int)sizeof(void *));
     printf("%d %d %d\n", (int)sizeof named, (int)sizeof row, (int)sizeof(table));
     printf("%d %d %d %d\n", (int)sizeof(other), (int)sizeof(*pointer), (int)sizeof(whole), (int)sizeof(*part));
@@ -37,6 +47,8 @@ int main(void) {
     printf("%d %d %d\n", _Generic(call, int (*)(int): 1, default: 0), _Generic(find, R *(*)(int): 1, default: 0),
            _Generic(scale, double (*)(double): 1, default: 0));
     printf("%d %d\n", (int)sizeof(far) == (int)sizeof(void *), (int)sizeof(farther) == (int)sizeof(void *));
+    printf("%d %d\n", (int)(sizeof(rows) == sizeof(void *)) + (int)(sizeof(deeper) == sizeof(void *)),
+           (int)(sizeof(fixed_far) == sizeof(void *)) + (int)(sizeof(mixed) == sizeof(void *)));
     {
         extern int (one), (*call)(int);
         extern __typeof__(k) other, row[3];
@@ -51,6 +63,7 @@ int main(void) {
     }
     printf("%d %d %d %d\n", one, other, row[2], named);
     printf("%d %d %d %d\n", calls[2](3), make(4).c, (int)scale(2.5), small);
+    printf("%d %d %d\n", first.a + second.a, (int)sizeof(own) + (int)sizeof(also), hides());
     return 0;
 }
 typedef int (*Call)(int);
