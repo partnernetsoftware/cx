@@ -369,7 +369,7 @@ struct TapeLowerFixes {
     int count, capacity;
 };
 
-/* one x64 UNWIND_INFO for the .pdata entry that starts at code offset OFF */
+/* One x64 UNWIND_INFO or ARM64 .xdata record starting at byte offset OFF. */
 struct TapeUnwind { int off, len; unsigned char info[96]; };
 
 /* UNWIND_INFO shared by every win/x86_64 Tape body (and any producer using the same frame): the body
@@ -393,7 +393,7 @@ struct TapeImage {
     /* win/x86_64 PE: kernel32.dll imports named by the program (__cxw4.<name> calls), in IAT order */
     const char *const *win_imports;
     int win_import_n;
-    /* win/x86_64 PE: UNWIND_INFO of the MS x64 stubs and thunks, by code offset (owned) */
+    /* PE unwind records by code offset (owned); ARM64 emits them in address order. */
     struct TapeUnwind *unwinds;
     int unwind_n, unwind_cap;
     /* win/x86_64 PE: [start, end) code ranges of Tape bodies running on their own frame (r9 set,
@@ -868,18 +868,8 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
     uint32_t rdata_rva = text_rva + (uint32_t)text_vsz;
     size_t rdata_raw = 0xa00u, rdata_vsz = 0x1000u;
     /* Dynamic per-function .pdata intervals from 0 + entry jump target + sorted unique function/helper offsets + code_len. */
-    size_t n_str_lr = 0;
-    if (machine != 0x8664 && code_len >= 12u) {
-        for (size_t off = 0; off + 12u <= code_len; off += 4u) {
-            uint32_t wa = (uint32_t)e->code[off] | ((uint32_t)e->code[off + 1] << 8) |
-                          ((uint32_t)e->code[off + 2] << 16) | ((uint32_t)e->code[off + 3] << 24);
-            uint32_t wc = (uint32_t)e->code[off + 8] | ((uint32_t)e->code[off + 9] << 8) |
-                          ((uint32_t)e->code[off + 10] << 16) | ((uint32_t)e->code[off + 11] << 24);
-            if (wa == 0xf81f0ffeu && wc == 0xf84107feu) n_str_lr++;
-        }
-    }
-    uint32_t *pd_offs = (uint32_t *)malloc((size_t)(e->labels.count + 4u + n_str_lr * 2u + (unsigned)e->framed_n +
-                                                    (unsigned)e->unwind_n) * sizeof(uint32_t));
+    unsigned extra = machine == 0x8664 ? (unsigned)e->framed_n + (unsigned)e->unwind_n : 2u * (unsigned)e->unwind_n;
+    uint32_t *pd_offs = malloc((size_t)(e->labels.count + 4u + extra) * sizeof *pd_offs);
     if (!pd_offs) return -1;
     int pd_n = 0;
     pd_offs[pd_n++] = 0u;
@@ -913,22 +903,27 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
             pd_n = pe_pd_insert(pd_offs, pd_n, v);
         }
     }
-    /* Split ARM64 local STR LR,[SP,#-16]! / BL / LDR LR,[SP],#16 call sites into exact 3-word intervals. */
-    if (machine != 0x8664 && n_str_lr > 0) {
-        for (size_t off = 0; off + 12u <= code_len; off += 4u) {
-            uint32_t wa = (uint32_t)e->code[off] | ((uint32_t)e->code[off + 1] << 8) |
-                          ((uint32_t)e->code[off + 2] << 16) | ((uint32_t)e->code[off + 3] << 24);
-            uint32_t wc = (uint32_t)e->code[off + 8] | ((uint32_t)e->code[off + 9] << 8) |
-                          ((uint32_t)e->code[off + 10] << 16) | ((uint32_t)e->code[off + 11] << 24);
-            if (wa != 0xf81f0ffeu || wc != 0xf84107feu) continue;
-            uint32_t pts[2] = {(uint32_t)off, (uint32_t)(off + 12u)};
-            for (int p = 0; p < 2; p++) {
-                uint32_t v = pts[p];
-                if (v > 0u && (size_t)v < code_len) {
-                    pd_n = pe_pd_insert(pd_offs, pd_n, v);
-                }
-            }
+    /* Merge the two ordered lists in place. A branch target inside a recorded
+     * ARM64 frame is not a new function. Only the gaps are leaf intervals. */
+    size_t a64_bytes = 0;
+    if (machine != 0x8664 && e->unwind_n) {
+        uint32_t *labels = pd_offs + extra;
+        int n = pd_n, li = 0;
+        memmove(labels, pd_offs, (size_t)n * sizeof *labels);
+        pd_n = 0;
+        for (int i = 0; i < e->unwind_n; i++) {
+            const struct TapeUnwind *u = &e->unwinds[i];
+            uint32_t start = (uint32_t)u->off;
+            uint32_t words = u->info[0] | ((uint32_t)u->info[1] << 8) | ((u->info[2] & 3u) << 16);
+            uint32_t end = start + 4u * words;
+            if ((pd_n && start < pd_offs[pd_n - 1]) || end > code_len) { free(pd_offs); return -1; }
+            while (li < n && labels[li] < start) pd_offs[pd_n++] = labels[li++];
+            while (li < n && labels[li] <= end) li++;
+            if (!pd_n || pd_offs[pd_n - 1] != start) pd_offs[pd_n++] = start;
+            pd_offs[pd_n++] = end;
+            a64_bytes += (size_t)u->len;
         }
+        while (li < n) pd_offs[pd_n++] = labels[li++];
     }
     /* framed Tape body ranges end at their epilogue, and every thunk with UNWIND_INFO starts a range,
      * labelled or not: both need a .pdata boundary of their own */
@@ -942,19 +937,14 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
     if (machine != 0x8664) code_end = (code_end + 3u) & ~3u;
     if (pd_offs[pd_n - 1] < code_end) pd_offs[pd_n++] = code_end;
     int n_pd = pd_n > 1 ? pd_n - 1 : 1;
-    int n_a64_xd = 0;
     if (machine != 0x8664) {
-        for (int pi = 0; pi < n_pd; pi++) {
-            uint32_t b = pd_offs[pi], e_off = (pi + 1 < pd_n) ? pd_offs[pi + 1] : code_end;
-            int no_ret = 0;
-            if (b + 4u <= (uint32_t)code_len && e_off >= b + 4u && e_off <= (uint32_t)code_len) {
-                uint32_t w0 = (uint32_t)e->code[b] | ((uint32_t)e->code[b + 1] << 8) |
-                              ((uint32_t)e->code[b + 2] << 16) | ((uint32_t)e->code[b + 3] << 24);
-                uint32_t wl = (uint32_t)e->code[e_off - 4u] | ((uint32_t)e->code[e_off - 3u] << 8) |
-                              ((uint32_t)e->code[e_off - 2u] << 16) | ((uint32_t)e->code[e_off - 1u] << 24);
-                if (((w0 & 0xffc07fffu) == 0xa9807bfdu || w0 == 0xf81f0ffeu) && wl != 0xd65f03c0u) no_ret = 1;
+        for (int pi = 0, ui = 0; pi < n_pd; pi++) {
+            uint32_t words = (pd_offs[pi+1] - pd_offs[pi]) / 4u;
+            if (ui < e->unwind_n && (uint32_t)e->unwinds[ui].off == pd_offs[pi]) ui++;
+            else if (words > 2047u) {
+                if (words > 0x3ffffu) { free(pd_offs); return -1; }
+                a64_bytes += 8;
             }
-            if ((e_off - b) / 4u > 2047u || no_ret) n_a64_xd++;
         }
     }
     size_t ext_sz = 0;
@@ -965,14 +955,13 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
         rdata_vsz = pe_align(rdata_raw, 0x1000u);
     }
     uint32_t a64_xd_off = (uint32_t)(((size_t)PE64_EXT_BASE + ext_sz + 7u) & ~(size_t)7u);
-    if (n_a64_xd > 0) {
-        rdata_raw = pe_align((size_t)a64_xd_off + (size_t)n_a64_xd * 8u, 0x200u);
+    if (a64_bytes) {
+        rdata_raw = pe_align((size_t)a64_xd_off + a64_bytes, 0x200u);
         rdata_vsz = pe_align(rdata_raw, 0x1000u);
     }
     /* thunk UNWIND_INFO follows the import block (4-byte aligned) */
     size_t unw_base = ((size_t)PE64_EXT_BASE + ext_sz + 3u) & ~(size_t)3u, unw_sz = 0;
-    if (e->unwind_n > 0 || e->framed_n > 0) {
-        if (machine != 0x8664) { free(pd_offs); return -1; }
+    if (machine == 0x8664 && (e->unwind_n > 0 || e->framed_n > 0)) {
         for (int i = 0; i < e->unwind_n; i++) unw_sz += ((size_t)e->unwinds[i].len + 3u) & ~(size_t)3u;
         if (e->framed_n > 0) unw_sz += sizeof tape_win64_body_unwind;
         rdata_raw = pe_align(unw_base + unw_sz, 0x200u);
@@ -1263,52 +1252,24 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
         if (matched != e->unwind_n) { free(pe); free(sorted_rvas); return -1; }
     } else {
         uint32_t xd_cur = a64_xd_off;
+        int ui = 0;
         for (int pi = 0; pi < n_pd; pi++) {
-            uint32_t b = pd_offs[pi], e_off = (pi + 1 < pd_n) ? pd_offs[pi + 1] : code_end;
-            uint32_t words = (e_off - b) / 4u;
-            uint32_t cr = 0u, fs = 0u, nbytes = 0u;
-            if (b + 4u <= (uint32_t)code_len) {
-                uint32_t w0 = (uint32_t)e->code[b] | ((uint32_t)e->code[b + 1] << 8) |
-                              ((uint32_t)e->code[b + 2] << 16) | ((uint32_t)e->code[b + 3] << 24);
-                if ((w0 & 0xffc07fffu) == 0xa9807bfdu) {
-                    int32_t imm7 = (int32_t)((w0 >> 15) & 0x7fu);
-                    if (imm7 & 0x40) imm7 |= ~0x7f;
-                    if (imm7 < 0) {
-                        nbytes = (uint32_t)(-imm7) * 8u;
-                        if ((nbytes & 15u) == 0u && nbytes <= 512u) { cr = 3u; fs = nbytes / 16u; }
-                    }
-                } else if (w0 == 0xf81f0ffeu) {
-                    /* Exact 3-word str x30, [sp, #-16]!; bl; ldr x30, [sp], #16 interval (CR=1, FS=1). */
-                    cr = 1u; fs = 1u;
-                }
-            }
-            int no_ret = 0;
-            if ((cr == 3u || cr == 1u) && e_off >= b + 4u && e_off <= (uint32_t)code_len) {
-                uint32_t wl = (uint32_t)e->code[e_off - 4u] | ((uint32_t)e->code[e_off - 3u] << 8) |
-                              ((uint32_t)e->code[e_off - 2u] << 16) | ((uint32_t)e->code[e_off - 1u] << 24);
-                if (wl != 0xd65f03c0u) no_ret = 1;
-            }
-            tape_put_u32(pd + (size_t)pi * 8u + 0, text_rva + b);
-            if (words <= 2047u && !no_ret) {
-                tape_put_u32(pd + (size_t)pi * 8u + 4, 1u | (words << 2) | (cr << 21) | (fs << 23));
-            } else {
-                unsigned char *xd = rd + xd_cur;
-                uint32_t e_bit = no_ret ? 0u : (1u << 21); /* E=0, EpilogCount=0 for noreturn/fallthrough */
-                tape_put_u32(xd, (words & 0x3ffffu) | e_bit | (1u << 27));
-                if (cr == 3u && nbytes >= 8u && nbytes <= 512u) {
-                    xd[4] = 0xe1u;
-                    xd[5] = (unsigned char)(0x80u | ((nbytes / 8u) - 1u));
-                    xd[6] = 0xe4u; xd[7] = 0xe4u;
-                } else if (cr == 1u) {
-                    /* save_reg_x x30, [sp, #-16]!: 1101010x'xxxzzzzz (X=11, Z=1 -> 0xd5, 0x61), end, end */
-                    xd[4] = 0xd5u; xd[5] = 0x61u; xd[6] = 0xe4u; xd[7] = 0xe4u;
-                } else {
-                    xd[4] = 0xe4u; xd[5] = 0xe4u; xd[6] = 0xe4u; xd[7] = 0xe4u;
-                }
-                tape_put_u32(pd + (size_t)pi * 8u + 4, rdata_rva + xd_cur);
+            uint32_t b = pd_offs[pi], words = (pd_offs[pi + 1] - b) / 4u;
+            uint32_t info = rdata_rva + xd_cur;
+            if (ui < e->unwind_n && (uint32_t)e->unwinds[ui].off == b) {
+                const struct TapeUnwind *u = &e->unwinds[ui++];
+                memcpy(rd + xd_cur, u->info, (size_t)u->len);
+                xd_cur += (uint32_t)u->len;
+            } else if (words <= 2047u) info = 1u | (words << 2);
+            else {
+                tape_put_u32(rd + xd_cur, words | (1u << 27));
+                tape_put_u32(rd + xd_cur + 4, 0xe4e4e4e4u);
                 xd_cur += 8u;
             }
+            tape_put_u32(pd + (size_t)pi * 8u, text_rva + b);
+            tape_put_u32(pd + (size_t)pi * 8u + 4, info);
         }
+        if (ui != e->unwind_n || xd_cur - a64_xd_off != a64_bytes) { free(pe); free(pd_offs); return -1; }
     }
     free(pd_offs);
 

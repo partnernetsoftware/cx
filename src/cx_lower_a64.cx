@@ -485,6 +485,29 @@ static uint32_t a64_fold_imm(int op, const int *vr, uint32_t pend, const int64_t
     return 0;
 }
 
+/* Record the exact half-open word range while emitting it. Epilogues share a
+ * suffix of the reversed prologue; -1 denotes a fragment without an epilogue. */
+static int a64_pdata(struct TapeImage *e, int start, int epilog, const char *codes, int size) {
+    int words = e->len - start;
+    if (words <= 0 || words > 0x3ffff || e->overflow) return -1;
+    if (e->unwind_n == e->unwind_cap) {
+        int cap = e->unwind_cap ? e->unwind_cap * 2 : 64;
+        struct TapeUnwind *v = realloc(e->unwinds, (size_t)cap * sizeof *v);
+        if (!v) return -1;
+        e->unwinds = v;
+        e->unwind_cap = cap;
+    }
+    struct TapeUnwind *u = &e->unwinds[e->unwind_n++];
+    u->off = start * 4;
+    u->len = 4 + ((size + 3) & ~3);
+    uint32_t hdr = (uint32_t)words | ((uint32_t)((size + 3) / 4) << 27);
+    if (epilog >= 0) hdr |= (1u << 21) | ((uint32_t)epilog << 22);
+    tape_put_u32(u->info, hdr);
+    memcpy(u->info + 4, codes, (size_t)size);
+    memset(u->info + 4 + size, 0xe4, (size_t)(u->len - 4 - size));
+    return 0;
+}
+
 static int a64_sv_stubs(struct TapeImage *e, int darwin);
 static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwin, uint32_t cxtb) {
     int win_pe = (darwin == 2);
@@ -496,6 +519,7 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
 
     struct TapeLowerInput in = {0};
     int memory = 0;
+    int body = -1, prolog = -1;
     int read_rc, op;
     int count_imm = 0;
     /* "mov r1 r0" (x20 <- x19) right after a one-word load into x19: when the next operation only writes
@@ -528,6 +552,16 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
             if (pend) {
                 a64_mat_all(e, &pend, pval);
                 e->labels.slots[e->labels.last_slot].offset = e->len;
+            }
+            if (win_pe) {
+                const char *name = e->labels.slots[e->labels.last_slot].name;
+                if (!strncmp(name, "__cb_", 5)) body = e->len;
+                if (!strncmp(name, "__ca_", 5)) {
+                    /* Establish the chain before get_sp, realignment and the first page touch. */
+                    prolog = e->len;
+                    a64_w(e, 0xa9bf7bfdu); /* stp fp, lr, [sp, #-16]! */
+                    a64_w(e, 0x910003fdu); /* mov fp, sp */
+                }
             }
             last_ld = mv_pos = -1;
             shl_at = ldw_at = -1;
@@ -743,7 +777,13 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
                 a64_w(e, 0xaa0003e0u | (uint32_t)vr[0]); /* mov xN, x0 */
             } else a64_add_patch(e, darwin ? 6 : 3, sym, vr[0]);
             break;
-        case 27: a64_add_patch(e, 0, sym, 0); break;
+        case 27:
+            a64_add_patch(e, 0, sym, 0);
+            if (prolog >= 0 && !strncmp(sym, "__cb_", 5)) {
+                if (a64_pdata(e, prolog, -1, "\xe1\x81\xe4", 3)) goto invalid_tape;
+                prolog = -1;
+            }
+            break;
         case 28: a64_add_patch(e, 1, sym, vr[0]); break;
         case 250: { /* .jtab <n>: 16-byte PIC jump table dispatch on r2 (x21) */
             if (pend) a64_mat_all(e, &pend, pval);
@@ -899,18 +939,22 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
                     break;
                 }
             }
+            /* The setjmp helper also reads this temporary LR slot. Only unframed
+             * runtime helpers need a separate unwind interval for the call. */
+            if (win_pe && op == 31) a64_tape_mem(e, 0, 8, 9, vr[0], (int32_t)im[0]);
             a64_w(e, 0xf81f0ffeu); /* str x30, [sp, #-16]! */
             if (op == 29) a64_add_patch(e, 2, sym, 0);
             else {
                 int target = vr[0];
                 if (op == 31) {
                     target = 9;
-                    a64_tape_mem(e, 0, 8, target, vr[0], (int32_t)im[0]);
+                    if (!win_pe) a64_tape_mem(e, 0, 8, target, vr[0], (int32_t)im[0]);
                 }
                 if (win_pe && op == 30 && target == 24) a64_add_patch(e, 2, "__tape_win_a64_callr", 0);
                 else a64_w(e, 0xd63f0000u | ((uint32_t)target << 5)); /* blr Xn */
             }
             a64_w(e, 0xf84107feu); /* ldr x30, [sp], #16 */
+            if (win_pe && body < 0 && prolog < 0 && a64_pdata(e, e->len - 3, -1, "\xd5\x61\xe4", 3)) goto invalid_tape;
             /* A pointer may hold machine code of the platform convention (a section(".text") blob taking no
                arguments): take the result from x0, which every Tape return mirrors from x19. */
             if (op != 29 && !(win_pe && op == 30 && vr[0] == 24)) a64_w(e, 0xaa0003f3u); /* mov x19, x0 */
@@ -918,7 +962,17 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
         }
         case 37:
             a64_w(e, 0xaa1303e0u); /* mov x0, x19: the result where the platform convention reads it */
+            if (body >= 0) {
+                a64_w(e, 0x910003bfu); /* mov sp, fp */
+                a64_w(e, 0xa8c17bfdu); /* ldp fp, lr, [sp], #16 */
+            }
             a64_w(e, 0xd65f03c0u);
+            if (body >= 0) {
+                /* end_c: no local prologue. The single __cr_ return shares
+                 * set_fp/save_fplr_x/end with the chain built in __ca_. */
+                if (a64_pdata(e, body, 1, "\xe5\xe1\x81\xe4", 4)) goto invalid_tape;
+                body = -1;
+            }
             break;
         case 41:
             a64_w(e, 0xd2800020u); /* mov x0, #1 */
@@ -938,6 +992,7 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
                 a64_w(e, 0x94000000u); /* bl __tape_write_fd */
                 a64_w(e, 0xa9417bf5u); /* ldp x21, x30, [sp, #16] */
                 a64_w(e, 0xa8c253f3u); /* ldp x19, x20, [sp], #32 */
+                if (body < 0 && prolog < 0 && a64_pdata(e, e->len - 8, -1, "\xd6\x42\x24\xe4", 4)) goto invalid_tape;
                 break;
             }
             a64_w(e, 0xd2800808u); /* mov x8, #64 (SYS_write) */
@@ -996,7 +1051,7 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
         if (e->overflow) goto invalid_tape;
     }
     a64_mat_all(e, &pend, pval);
-    if (read_rc < 0) goto invalid_tape;
+    if (read_rc < 0 || body >= 0 || prolog >= 0) goto invalid_tape;
     if (memory && a64_memory_bodies(e, memory)) goto invalid_tape;
     /* section(".text") objects: their bytes go with the code, 16-aligned, bound as code labels (words) */
     for (int i = 0; i < e->text.count; i++) {
@@ -1410,6 +1465,8 @@ static int a64_sv_call_stub(struct TapeImage *e, const char *shape, int darwin) 
  * result buffer at +136 (32 bytes), and 32 bytes per record copied out of registers.  On macOS x28 holds the
  * import table, which the caller does not know. */
 static int a64_sv_entry_thunk(struct TapeImage *e, const char *shape, const char *body, int darwin) {
+    int win = darwin == 2;
+    if (win) darwin = 0;
     struct A64SvItem ret, arg[31];
     int n = a64_sv_parse(shape, &ret, arg, 0);
     if (n < 0) return -1;
@@ -1418,9 +1475,11 @@ static int a64_sv_entry_thunk(struct TapeImage *e, const char *shape, const char
     int local = (168 + 32 * copies + 15) & ~15, block = ((n > 2 ? n : 2) * 8 + 15) & ~15;
     const int SAVE = 160, BUF = 136;
     a64_w(e, a64_pair(0xa9800000u, 29, 30, -SAVE));                 /* stp x29, x30, [sp, #-160]! */
-    a64_w(e, 0x910003fdu);                                          /* mov x29, sp */
+    if (!win) a64_w(e, 0x910003fdu);
     for (int r = 19; r <= 27; r += 2) a64_w(e, a64_pair(0xa9000000u, r, r + 1, 16 + (r - 19) * 8));
     for (int r = 8; r <= 14; r += 2) a64_w(e, a64_pair(0x6d000000u, r, r + 1, 96 + (r - 8) * 8));
+    /* Windows reverses the prologue: restore SP before reading the nine pairs. */
+    if (win) a64_w(e, 0x910003fdu);
     a64_sv_add(e, 31, 31, -local);                                  /* sp = local base */
     for (int r = 0; r < 8; r += 2) a64_w(e, a64_pair(0xa9000000u, r, r + 1, 8 * r));
     for (int r = 0; r < 8; r += 2) a64_w(e, a64_pair(0x6d000000u, r, r + 1, 64 + 8 * r));
@@ -1513,9 +1572,17 @@ static int a64_sv_stubs(struct TapeImage *e, int darwin) {
         size_t len = (size_t)(end - (name + 8));
         memcpy(shape, name + 8, len);
         shape[len] = 0;
-        if (tape_lower_label_add(&e->labels, name, e->len) ||
-            (entry ? a64_sv_entry_thunk(e, shape, body, darwin) : a64_sv_call_stub(e, shape, darwin)))
+        int start = e->len;
+        if (tape_lower_label_add(&e->labels, name, start) ||
+            (entry ? a64_sv_entry_thunk(e, shape, body, darwin) : a64_sv_call_stub(e, shape, darwin == 1)))
             return -1;
+        if (darwin == 2) {
+            /* set_fp, d14..d8, x27..x19, fp/lr with 160-byte writeback, end */
+            if (entry) {
+                if (a64_pdata(e, start, 0, "\xe1\xd9\x92\xd9\x10\xd8\x8e\xd8\x0c"
+                              "\xca\x0a\xc9\x88\xc9\x06\xc8\x84\xc8\x02\x93\xe4", 21)) return -1;
+            } else if (a64_pdata(e, start, 0, "\xe1\x81\xe4", 3)) return -1;
+        }
     }
     /* __cxsvr.<n>.<label>, after the others: a function that only code of the program can call.  The word before
      * the guard is the distance to the function; the guard goes to __c_trap<n>. */
@@ -1673,6 +1740,7 @@ static int a64_write_pe64(struct TapeImage *e, const char *pe_path) {
         w2[win_wf_woff + 9]  = 0xa8c17bfdu; /* ldp x29, x30, [sp], #16 */
         w2[win_wf_woff + 10] = 0xd65f03c0u; /* ret */
         e->len += 11;
+        if (a64_pdata(e, win_wf_woff, 1, "\xe1\x81\xe4", 3)) return -1;
     }
     /* __cxw4.<name> and __cxwi.<shape>.<name>: a later definition wins; otherwise bind to kernel32.dll IAT. */
     enum { WIN_IMPORT_CAP = 64 };
@@ -1786,6 +1854,8 @@ static int a64_write_pe64(struct TapeImage *e, const char *pe_path) {
         w2[woff + n++] = 0xd65f03c0u; /* ret */
         e->len += n;
         if (tape_lower_label_add(&e->labels, fix->name, woff) != 0) return -1;
+        /* add_fp 112, save_fplr 112, alloc_s 128; epilogue starts at the load. */
+        if (a64_pdata(e, woff, 2, "\xe2\x0e\x4e\x08\xe4", 5)) return -1;
         win_woff[win_thunks] = iat_pos;
         win_import_of[win_thunks++] = k;
     }
@@ -1823,6 +1893,7 @@ static int a64_write_pe64(struct TapeImage *e, const char *pe_path) {
         w2[woff + 11] = 0xd65f03c0u; /* ret */
         e->len += 12;
         if (tape_lower_label_add(&e->labels, fix->name, woff) != 0) return -1;
+        if (a64_pdata(e, woff, 1, "\xe1\x81\xe4", 3)) return -1;
         if (crt_n >= WIN_CRT_CAP) {
             fprintf(stderr, "cx: CXM-tape-crt-import-capacity: %s (limit %d)\n", fix->name, WIN_CRT_CAP);
             return -1;
@@ -1833,7 +1904,7 @@ static int a64_write_pe64(struct TapeImage *e, const char *pe_path) {
      * platform convention.  a64_w counts the capacity in words, this function in bytes. */
     int win_host_woff = e->len;
     e->cap = e->len;
-    int sv_rc = a64_sv_stubs(e, 0);
+    int sv_rc = a64_sv_stubs(e, 2);
     e->cap *= 4;
     if (sv_rc || e->overflow) return -1;
     /* Emit __tape_win_a64_callr (9 words) + __tape_ms_abi_call (24 words) if referenced. */
@@ -1892,6 +1963,7 @@ static int a64_write_pe64(struct TapeImage *e, const char *pe_path) {
             w2[ms_woff + 22] = 0x9100c3ffu; /* add sp, sp, #48 */
             w2[ms_woff + 23] = 0xd65f03c0u; /* ret */
             e->len += 33;
+            if (a64_pdata(e, ms_woff, 2, "\xe2\x04\x44\x03\xe4", 5)) return -1;
             if (tape_lower_label_add(&e->labels, "__tape_win_a64_callr", base_woff) != 0) return -1;
             if (tape_lower_label_add(&e->labels, "__tape_ms_abi_call", ms_woff) != 0) return -1;
         }
@@ -1908,8 +1980,8 @@ static int a64_write_pe64(struct TapeImage *e, const char *pe_path) {
         e->code = nc; e->cap = ncap;
     }
     e->len = win_entry_woff + WIN_ENTRY_WORDS;
-    /* The PE unwind layout includes the entry branch target and scans
-       instruction triples. Give both passes the same entry boundary. */
+    if (a64_pdata(e, win_entry_woff, -1, "\xe1\x83\xe4", 3)) return -1;
+    /* Both layout passes use the same entry boundary. */
     uint32_t *words = (uint32_t *)e->code;
     memset(words + win_entry_woff, 0, WIN_ENTRY_WORDS * sizeof *words);
     words[win_entry_woff - 1] = 0xd65f03c0u; /* ret (invalid-parameter callback) */

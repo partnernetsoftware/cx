@@ -15,6 +15,47 @@ static const unsigned char realign_prolog[6] = {0x55, 0x41, 0x57, 0x49, 0x89, 0x
 static const unsigned char realign_info[10] = {0x01, 0x06, 0x03, 0x0f, 0x06, 0x03, 0x03, 0xf0, 0x01, 0x50};
 static const unsigned char realign_epilog[8] = {0x49, 0x8d, 0x67, 0x00, 0x41, 0x5f, 0x5d, 0xc3};
 static int g_realigned; /* functions of that shape in the last image verified */
+static int model_frames, model_probes, model_pcs, model_callbacks;
+static unsigned model_bytes;
+
+/* Simulate a stop before each instruction in a Tape fragment. The body starts
+ * with the chain already established (end_c). Neither the aligned local area
+ * nor a partially probed stack nor a call's transient LR slot is a frame. */
+static int model_chain(const unsigned char *code, uint32_t words, const unsigned char *u, uint32_t hdr) {
+    int entry = u[0] != 0xe5;
+    if (words < 3 || (hdr >> 27) != 1) return -30;
+    if (entry) {
+        if ((hdr & 0x07ffffffu) != words || u[0] != 0xe1 || u[1] != 0x81 || u[2] != 0xe4 ||
+            u32le(code) != 0xa9bf7bfdu || u32le(code + 4) != 0x910003fdu) return -31;
+        model_frames++;
+    } else {
+        if ((hdr & 0x07ffffffu) != (words | 0x600000u) || u[1] != 0xe1 || u[2] != 0x81 || u[3] != 0xe4 ||
+            u32le(code + 4 * (words - 3)) != 0x910003bfu || u32le(code + 4 * (words - 2)) != 0xa8c17bfdu ||
+            u32le(code + 4 * (words - 1)) != 0xd65f03c0u) return -32;
+        model_frames--;
+    }
+    for (uint32_t pc = 0; pc < words; pc++) {
+        /* Offsets from caller SP. A deliberately different page at each PC. */
+        int sp = -8192 - (int)(pc & 3) * 4096, fp = -16, lr = 0;
+        int k = entry ? 0 : 1;
+        if (entry && pc < 2) {
+            k = 2 - (int)pc;
+            sp = pc ? -16 : 0; fp = 64; lr = 1;
+        } else if (!entry && words - pc <= 3) {
+            k = (int)((hdr >> 22) & 31) + 3 - (int)(words - pc);
+            if (words - pc == 2) sp = -16;
+            if (words - pc == 1) { sp = 0; fp = 64; lr = 1; }
+        }
+        if (u[k] == 0xe1) { sp = fp; k++; }
+        if (u[k] == 0x81) {
+            if (sp != -16) return -33;
+            sp += 16; fp = 64; lr = 1; k++;
+        }
+        if (u[k] != 0xe4 || sp || fp != 64 || lr != 1) return -34;
+        model_pcs++;
+    }
+    return 0;
+}
 
 static int verify_pe_pdata(const unsigned char *b, size_t n, uint16_t want_mach,
                            int *out_count, uint32_t *out_max_span, int *out_nonleaf) {
@@ -58,6 +99,8 @@ static int verify_pe_pdata(const unsigned char *b, size_t n, uint16_t want_mach,
     uint32_t parent_stp = 0, parent_beg = 0;
     int nonleaf = 0, a64_tgt_seen = 0;
     g_realigned = 0;
+    model_frames = model_probes = model_pcs = model_callbacks = 0;
+    model_bytes = 0;
     if (mach == 0xaa64u && text_foff && text_rsz >= 4u) {
         uint32_t w0 = u32le(b + text_foff);
         if ((w0 & 0xfc000000u) == 0x94000000u) return -20; /* BL at 0x1000 clobbers caller LR */
@@ -98,6 +141,7 @@ static int verify_pe_pdata(const unsigned char *b, size_t n, uint16_t want_mach,
             }
         } else {
             uint32_t uw = u32le(pd + (size_t)i * ent_sz + 4);
+            int probe = 0, callback = 0;
             uint32_t flag = uw & 3u;
             if (flag == 2u) return -10;
             if (!a64_entry_tgt && beg != (i ? prev_end : text_rva)) return -31;
@@ -205,6 +249,61 @@ static int verify_pe_pdata(const unsigned char *b, size_t n, uint16_t want_mach,
                     if (seen != ep_cnt) return -25;
                     if (framed && uc[phantom] != 0xe1u) return -26;
                     if (!framed && uc[0] != 0xe4u) return -26;
+                } else {
+                    model_bytes += (hdr_words + ep_cnt + cw) * 4u;
+                    if (a64_entry_tgt && beg >= text_rva && end - text_rva <= text_rsz) {
+                        const unsigned char *ins = b + text_foff + beg - text_rva;
+                        if (uc[0] == 0xe5u || (words > 2 && u32le(ins + 8) == 0x910003f9u && u32le(ins) == 0xa9bf7bfdu)) {
+                            int rc = model_chain(ins, words, uc, w0);
+                            if (rc) return rc;
+                            probe = 1;
+                        }
+                        if (u32le(ins) == 0xa9b67bfdu) {
+                            /* save_fregp d14..d8, save_regp x27..x19, save_fplr_x */
+                            static const unsigned char saves[] = {
+                                0xe1,0xd9,0x92,0xd9,0x10,0xd8,0x8e,0xd8,0x0c,
+                                0xca,0x0a,0xc9,0x88,0xc9,0x06,0xc8,0x84,0xc8,0x02,0x93,0xe4};
+                            if (words < 23 || cw != 6 || !e_bit || ((w0 >> 22) & 31u) ||
+                                memcmp(uc,saves,sizeof saves) || u32le(ins+40) != 0x910003fdu ||
+                                u32le(ins+4*(words-12)) != 0x910003bfu || u32le(ins+4*(words-2)) != 0xa8ca7bfdu ||
+                                u32le(ins+4*(words-1)) != 0xd65f03c0u) return -36;
+                            for (int j = 0; j < 9; j++) {
+                                int r = j < 5 ? 19 + 2*j : 8 + 2*(j-5);
+                                uint32_t st = (j < 5 ? 0xa90003e0u : 0x6d0003e0u) | ((j+1)<<16) | ((r+1)<<10) | r;
+                                if (u32le(ins+4*(1+j)) != st || u32le(ins+4*(words-3-j)) != (st|0x400000u)) return -37;
+                            }
+                            callback = 1;
+                            model_callbacks++;
+                        }
+                        if (u32le(ins) == 0xd10203ffu || u32le(ins) == 0xd100c3ffu) {
+                            int big = u32le(ins) == 0xd10203ffu;
+                            if (cw != 2 || !e_bit || ((w0 >> 22) & 31u) != 2 || words < 6 ||
+                                uc[0] != 0xe2 || uc[1] != (big ? 14 : 4) || uc[2] != 0x40 + uc[1] ||
+                                uc[3] != (big ? 8 : 3) || uc[4] != 0xe4 ||
+                                u32le(ins+4) != (big ? 0xa9077bfdu : 0xa9027bfdu) ||
+                                u32le(ins+8) != (big ? 0x9101c3fdu : 0x910083fdu) ||
+                                u32le(ins+4*(words-3)) != (big ? 0xa9477bfdu : 0xa9427bfdu) ||
+                                u32le(ins+4*(words-2)) != (big ? 0x910203ffu : 0x9100c3ffu) ||
+                                u32le(ins+4*(words-1)) != 0xd65f03c0u) return -40;
+                        }
+                    }
+                    if (ep_cnt > 0u && text_foff && beg >= text_rva && (end - text_rva) <= text_rsz) {
+                        uint32_t seen = 0;
+                        for (uint32_t off = beg - text_rva; off + 4u <= end - text_rva; off += 4u) {
+                            if (u32le(b + text_foff + off) != 0xd65f03c0u) continue;
+                            if (seen >= ep_cnt) return -25;
+                            uint32_t exp_off = off, exp_idx = (uc[0] == 0xe1u) ? 2u : 0u;
+                            if (uc[0] == 0xe1u && off >= (beg - text_rva) + 4u &&
+                                (u32le(b + text_foff + off - 4u) & 0xffc07fffu) == 0xa8c07bfdu) {
+                                exp_off = off - 4u; exp_idx = 1u;
+                            }
+                            uint32_t es = u32le(xd + (hdr_words + seen) * 4u);
+                            if ((es & 0x3ffffu) != ((exp_off - (beg - text_rva)) / 4u) ||
+                                ((es >> 22) & 0x3ffu) != exp_idx) return -25;
+                            seen++;
+                        }
+                        if (seen != ep_cnt) return -25;
+                    }
                 }
                 if (uc[0] == 0xe1u) {
                     /* Verify full unwind code sequence against real stp x29,x30,[sp,#-N]! prolog (-26). */
@@ -216,6 +315,10 @@ static int verify_pe_pdata(const unsigned char *b, size_t n, uint16_t want_mach,
                         if (imm7 >= 0) return -26;
                         uint32_t nb = (uint32_t)(-imm7) * 8u;
                         unsigned char exp_uc1 = (unsigned char)(0x80u | ((nb / 8u) - 1u));
+                        /* The callback places its nine save pairs between set_fp and save_fplr_x. */
+                        if (callback) {
+                            if (uc[19] != exp_uc1 || uc[20] != 0xe4u) return -26;
+                        } else
                         if (uc[1] != exp_uc1 || uc[2] != 0xe4u || uc[3] != 0xe4u) return -26;
                     }
                     nonleaf++;
@@ -236,6 +339,15 @@ static int verify_pe_pdata(const unsigned char *b, size_t n, uint16_t want_mach,
             } else {
                 return -16;
             }
+            if (a64_entry_tgt && beg >= text_rva && end - text_rva <= text_rsz) {
+                for (uint32_t off = beg - text_rva; off < end - text_rva; off += 4) {
+                    uint32_t w = u32le(b + text_foff + off);
+                    if (w == 0x9100021fu || w == 0x9100033fu) {
+                        if (!probe) return -35;
+                        model_probes++;
+                    }
+                }
+            }
         }
         if (mach == 0xaa64u && text_foff && beg >= text_rva && end > beg && (end - text_rva) <= text_rsz) {
             /* A frame push stp x29, x30, [sp, #-N]! only starts a record: a function or import
@@ -250,6 +362,7 @@ static int verify_pe_pdata(const unsigned char *b, size_t n, uint16_t want_mach,
     }
     if (a64_entry_tgt && !a64_tgt_seen) return -19;
     if (mach == 0xaa64u && !a64_entry_tgt && prev_end != text_rva + text_vsz) return -31;
+    if (model_frames) return -38;
     if (out_count) *out_count = (int)count;
     if (out_max_span) *out_max_span = max_span;
     if (out_nonleaf) *out_nonleaf = nonleaf;
@@ -282,6 +395,17 @@ static int write_probe(const char *src, int default_arm) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--model")) {
+        size_t n = 0;
+        unsigned char *p = (unsigned char *)cx_read(argv[2], &n);
+        if (!p) return 2;
+        int count = 0;
+        int rc = verify_pe_pdata(p, n, 0xaa64, &count, 0, 0);
+        free(p);
+        printf("ARM64 simulation %s rc=%d probes=%d pcs=%d callbacks=%d pdata=%d xdata=%u\n",
+               argv[2], rc, model_probes, model_pcs, model_callbacks, 8*count, model_bytes);
+        return rc || !model_probes || !model_pcs;
+    }
     if (argc < 3) { fprintf(stderr, "usage: check-win-pe-unwind CX_BIN SCRATCH_DIR\n"); return 2; }
     const char *cx = argv[1], *scratch = argv[2];
     char src[256];
@@ -308,6 +432,7 @@ int main(int argc, char **argv) {
         unsigned char *buf = (unsigned char *)cx_read(outp, &sz);
         if (!buf) { fprintf(stderr, "FAIL read %s\n", outp); return 1; }
         int rc = verify_pe_pdata(buf, sz, machs[i], &counts[i], &max_spans[i], &nonleafs[i]);
+        if (!rc && i == 3 && (!model_probes || !model_pcs)) rc = -39;
         if (rc != 0) {
             fprintf(stderr, "FAIL verify path=%d (%s tape=%d) rc=%d\n", i, targets[i], via_tape[i], rc);
             free(buf); return 1;
@@ -553,6 +678,29 @@ int main(int argc, char **argv) {
                 buf[esz_off + 1] = (unsigned char)((exc_sz >> 8) & 0xffu);
                 buf[esz_off + 2] = (unsigned char)((exc_sz >> 16) & 0xffu);
                 buf[esz_off + 3] = (unsigned char)((exc_sz >> 24) & 0xffu);
+                /* Mutate a real separated body, not the process entry. A frame
+                 * that keeps the probed SP instead of restoring FP must fail. */
+                int killed = 0;
+                for (uint32_t si = 0; si < nsec && !killed; si++) {
+                    const unsigned char *s = secs + (size_t)si * 40u;
+                    if (!memcmp(s, ".rdata", 6)) {
+                        uint32_t rd = u32le(s+12), size = u32le(s+16), file = u32le(s+20);
+                        for (uint32_t pi = 0; pi < exc_sz / 8u && !killed; pi++) {
+                            uint32_t u = u32le(buf + pd_foff + pi * 8u + 4);
+                            if (!(u & 3) && u >= rd && u + 8 <= rd + size) {
+                                unsigned char *codes = buf + file + (u-rd) + 4;
+                                if (codes[0] == 0xe5 && codes[1] == 0xe1) {
+                                    codes[1] = 0xe3;
+                                    killed = verify_pe_pdata(buf, sz, machs[i], 0, 0, 0) == -32;
+                                    codes[1] = 0xe1;
+                                    if (!killed) break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!killed) { fprintf(stderr, "FAIL arm64 missing set_fp survived\n"); free(buf); return 1; }
+                printf("ARM64 simulation KILLED body-without-set-fp\n");
                 /* Neg 9: tamper Tape ARM64 entry .xdata save_fplr_x (0x81) -> nop (0xe3) -> rejected (-26). */
                 {
                     uint32_t rd_rva3 = 0, rd_foff3 = 0;
