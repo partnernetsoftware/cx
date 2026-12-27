@@ -188,9 +188,9 @@ const char *tape_heap_shared_text(void);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_builtin_abi)
-/* CXIF v0 module cx_builtin_abi src-sha256 500ab0decbc10822 -- generated, do not edit */
-#ifndef CXIF_cx_builtin_abi_500ab0decbc10822
-#define CXIF_cx_builtin_abi_500ab0decbc10822
+/* CXIF v0 module cx_builtin_abi src-sha256 47c2c13832527187 -- generated, do not edit */
+#ifndef CXIF_cx_builtin_abi_47c2c13832527187
+#define CXIF_cx_builtin_abi_47c2c13832527187
 enum { WRAPPER = 1024 };
 void tape_set_heap_shared(int v);
 int tape_heap_shared(void);
@@ -403,9 +403,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 72ff0842c23e2ba2 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_72ff0842c23e2ba2
-#define CXIF_cx_tape_front_72ff0842c23e2ba2
+/* CXIF v0 module cx_tape_front src-sha256 956f7c4bf22cbc84 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_956f7c4bf22cbc84
+#define CXIF_cx_tape_front_956f7c4bf22cbc84
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi, weak, no_stack_check; int realigned; int text; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
@@ -416,7 +416,8 @@ enum { FE_INIT_EXTENT = -3, FE_INIT_UNEVALUATED = -2, FE_INIT_STRING = -1 };
 enum { FE_IN_FRAME, FE_IN_FIXED_ARENA, FE_IN_VLA_ARENA, FE_LINKED_OBJECT, FE_LINKED_FUNCTION, FE_IN_STATIC };
 struct TfPush { size_t pos; unsigned events; int slot, stack; };
 enum { FT_CHAR = 1, FT_SCHAR, FT_SHORT, FT_INT, FT_LONG, FT_LLONG, FT_FLOAT, FT_DOUBLE, FT_LDOUBLE, FT_VOID, FT_FILE, FT_BOOL, FT_RANK = 15, FT_ATOMIC = 16, FT_UNSIGNED = 32, FT_CONST = 64, FT_VOLATILE = 128, FT_QUALS = FT_ATOMIC + FT_CONST + FT_VOLATILE, FT_STRUCT = 256, FT_PTR = 512, FT_ARRAY = 65536, FT_VOID_PTR = FT_PTR + FT_VOID, FT_FILE_PTR = FT_PTR + FT_FILE, FT_ULONG = FT_UNSIGNED + FT_LONG, FT_UINT = FT_UNSIGNED + FT_INT };
-typedef struct { int align; int *arrays; int narrays, array_cap; int evaluates; int param_word; int named_align; int indirect; int late_storage; int enum_param; const char *section; } FeTypes;
+struct FeEnumType { const char *pos; int unit; char tag[FE_NAME_CAP]; };
+typedef struct { int align; struct FeEnumType *enums; int nenums, enum_cap; int *arrays; int narrays, array_cap; int evaluates; int param_word; int named_align; int indirect; int late_storage; int enum_param; const char *section; } FeTypes;
 enum { FE_NUM_ZERO, FE_NUM_FINITE, FE_NUM_INF, FE_NUM_NAN };
 struct FeNum { int cls, neg, exp; uint64_t hi, lo; };
 struct FeConst { struct FeNum num; const char *note; };
@@ -476,7 +477,7 @@ struct FeJumpLine { size_t s, e; long t; int jz0; };
 struct FeScope { int locals, frame_off, typedefs, enums, tags, structs, scope_structs, scope_tags, for_clause, vm; };
 struct FeInitUnion { int off, type, member, depth; };
 struct FeInit { int gid, start, high, stride, zero_extent, arena_pos, limit; struct FeInitUnion unions[128]; int nunions; };
-struct FeInitNode { int type, off, index, cb; };
+struct FeInitNode { int type, off, index, cb, end; };
 struct FeBitLayout { int end, pos, ms_unit, ms_end; };
 void fe_set_no_bounds(int v);
 void tape_set_unit_vis(int (*see)(int, int), int (*supplied)(const char *), int (*header)(const char *), int (*includes)(int, int), int (*declares)(const char *, const char *));
