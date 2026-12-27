@@ -178,9 +178,9 @@ int sl_read(const char **pp, unsigned char *out, int cap, int width);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_tape_stdio_gen)
-/* CXIF v0 module cx_tape_stdio_gen src-sha256 33b0903e80a06d3c -- generated, do not edit */
-#ifndef CXIF_cx_tape_stdio_gen_33b0903e80a06d3c
-#define CXIF_cx_tape_stdio_gen_33b0903e80a06d3c
+/* CXIF v0 module cx_tape_stdio_gen src-sha256 7a07b301fc67f4dc -- generated, do not edit */
+#ifndef CXIF_cx_tape_stdio_gen_7a07b301fc67f4dc
+#define CXIF_cx_tape_stdio_gen_7a07b301fc67f4dc
 const char *tape_stdio_text(int part);
 const char *tape_alloc_arena_text(void);
 const char *tape_heap_shared_text(void);
