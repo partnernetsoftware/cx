@@ -1,4 +1,4 @@
-// covers: C99-6.7.5
+// covers: C99-6.7.5.3
 /* The type in an attribute of the first declarator does not become the type of the second one. */
 #include <stdio.h>
 static double half(double a, float b) { return a / 2 + b; }
