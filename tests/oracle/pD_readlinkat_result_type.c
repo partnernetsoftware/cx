@@ -3,7 +3,7 @@
 #include <stdio.h>
 #include <unistd.h>
 
-#if defined(__aarch64__) && defined(__linux__)
+#if defined(__aarch64__) && defined(__linux__) && !defined(__CX_LINUX_TAPE__)
 #define CALL readlinkat(AT_FDCWD, "no-such", b, 8)
 #else
 #define CALL ((ssize_t)-1)
