@@ -1,4 +1,4 @@
-// covers: C99-6.5.1.1
+// covers: C11-6.5.1.1
 /* The type of a library function that is not known here still does not match another type. */
 #include <stdio.h>
 #include <unistd.h>
