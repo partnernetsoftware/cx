@@ -188,9 +188,9 @@ const char *tape_heap_shared_text(void);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_builtin_abi)
-/* CXIF v0 module cx_builtin_abi src-sha256 47c2c13832527187 -- generated, do not edit */
-#ifndef CXIF_cx_builtin_abi_47c2c13832527187
-#define CXIF_cx_builtin_abi_47c2c13832527187
+/* CXIF v0 module cx_builtin_abi src-sha256 751f979c1b43104b -- generated, do not edit */
+#ifndef CXIF_cx_builtin_abi_751f979c1b43104b
+#define CXIF_cx_builtin_abi_751f979c1b43104b
 enum { WRAPPER = 1024 };
 void tape_set_heap_shared(int v);
 int tape_heap_shared(void);
@@ -208,6 +208,7 @@ int builtin_abi_reserved(const char *name, int len);
 int builtin_abi_result(const char *name);
 int builtin_abi_syscall_result(const char *name);
 int builtin_abi_type(const char *name);
+int builtin_abi_long_long(const char *name, int os_kind);
 const char *builtin_abi_slots(const char *name, int *fixed);
 const char *builtin_abi_slots_params(const char *name);
 const char *builtin_fmt_slots_source(void);
@@ -233,6 +234,7 @@ const char *builtin_abi_thread_me(int own_threads, int host_loader, int arm64);
 const char *builtin_abi_default_locks(void);
 const char *builtin_abi_default_use(void);
 const char *builtin_abi_fd_mode(int os_kind);
+const char *builtin_abi_win_fflush(int streams);
 const char *builtin_abi_arm64_write(void);
 const char *builtin_abi_locked_atexit(int tape);
 const char *builtin_abi_calendar_record(void);
@@ -403,9 +405,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 4acb6e0e3453c053 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_4acb6e0e3453c053
-#define CXIF_cx_tape_front_4acb6e0e3453c053
+/* CXIF v0 module cx_tape_front src-sha256 f736aec1bb841a8c -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_f736aec1bb841a8c
+#define CXIF_cx_tape_front_f736aec1bb841a8c
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi, weak, no_stack_check; int realigned; int text; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
