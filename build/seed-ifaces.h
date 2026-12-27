@@ -391,9 +391,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 e7f138bff6e1751b -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_e7f138bff6e1751b
-#define CXIF_cx_tape_front_e7f138bff6e1751b
+/* CXIF v0 module cx_tape_front src-sha256 e34c5295b5f43b83 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_e34c5295b5f43b83
+#define CXIF_cx_tape_front_e34c5295b5f43b83
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi, weak, no_stack_check; int realigned; int text; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
@@ -445,6 +445,8 @@ enum { FE_FN_CALL = 2 };
 struct FeDarwinImport { char cname[130]; char msym[130]; int inert; int unit; int bound; };
 struct FeAddress { int align, off, packed, place; };
 enum { FE_NKEEP = sizeof g_fe_keep_names / sizeof g_fe_keep_names[0] };
+enum { FE_MAX_FREED = 8, FE_MAX_SEEN = 16 };
+struct FeFreed { int n, id[FE_MAX_FREED], sure[FE_MAX_FREED]; };
 enum { FE_FMT_LEFT = 1, FE_FMT_ZERO = 2, FE_FMT_PLUS = 4, FE_FMT_SPACE = 8, FE_FMT_ALT = 16 };
 enum { FE_FMT_FP_PREC = 1074 };
 struct FeRuntimeSpan { const char *from, *to; };
