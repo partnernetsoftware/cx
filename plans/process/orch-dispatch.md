@@ -9,7 +9,7 @@ Send one brief with five fields. Decline a brief that lacks a field needed to id
 | Field | Required contents |
 |---|---|
 | Goal | User-visible contract; why it matters; input revision, pins and dependency handoffs. |
-| Write paths | Exact paths or table keys, intended base and `.claude/worktrees/v{version}`. Call out exclusive shared files and their integration order. |
+| Write paths | Exact paths or table keys, intended base and `.worktrees/v{version}`. Call out exclusive shared files and their integration order. |
 | Acceptance | Reproducer and expected red, exact gate command and expected counts, refusal and timeout outcomes, evidence destination. |
 | Deadline | Return-by time; stop with partial proof if blocked. Name any external job and its deadline separately. |
 | Forbidden actions | No writes outside the domain, no weakening tests/timeouts, no extra branches or git repos, no parallel writes to the same input. |

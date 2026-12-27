@@ -1,13 +1,13 @@
 /* A file-scope pointer with external linkage, initialized with a static function: it holds the address every other
    use of the function has, and a call through it passes every argument.  The exit status counts the wrong results
-   (tools/win-fnptr-plain-gate.cx runs this program on Windows).
-   Not here, because the default x86_64 back end refuses the declaration:
-   typedef int F(int, int, int, int); typedef F *P; P g = f; */
+   (tools/win-fnptr-plain-gate.cx runs this program on Windows). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 typedef int (*Four)(int, int, int, int);
+typedef int Function(int, int, int, int);
+typedef Function *Star;
 typedef double (*Mixed)(double, int, double, int, double);
 typedef float (*Single)(int, float, float, float, float);
 typedef struct { int a, b, c, d, e; } Big;
@@ -49,6 +49,7 @@ static int n8(int a, int b, int c, int d, int e, int g, int i, int j) { return n
 
 Four plain = f, second = h;
 Four address = &f;
+Star star = f, star_address = &h;
 int (*inlined)(int, int, int, int) = f;
 Four early = later;
 Four open_pointer = open_f;
@@ -91,6 +92,9 @@ int main(void) {
     expect("plain", plain(1, 2, 3, 4), 1234);
     expect("second", second(1, 2, 3, 4), 4321);
     expect("address", address(1, 2, 3, 4), 1234);
+    expect("star", star(1, 2, 3, 4), 1234);
+    expect("star-address", star_address(1, 2, 3, 4), 4321);
+    expect("equal-star", star == plain, 1);
     expect("inlined", inlined(1, 2, 3, 4), 1234);
     expect("early", early(1, 2, 3, 4), 23);
     expect("open", open_pointer(1, 2, 3, 4), 4322);

@@ -553,6 +553,7 @@ struct FeSymbols {
     int nblock_symbols, block_symbol_cap;
     FeStruct **structs;
     int nstructs, struct_cap, struct_slots;
+    int scope_structs; /* first record of the current scope; earlier ones belong to outer scopes */
     struct FeEnumerator *enums;
     int nenums, enum_cap, enum_ht_n;
     int *enum_ht;
@@ -1055,6 +1056,9 @@ static int fe_record_type(Fe *f) {
     if (fe_ident(f, name, sizeof(name))) {
         if (tagged) {
             sid = fe_find_struct(f, name, un);
+            fe_ws(f);
+            /* C99 6.7.2.3p7: `struct S;` declares a tag of its own scope, hiding an outer one. */
+            if (sid < f->symbols.scope_structs && *f->p == ';') sid = -1;
             if (sid < 0) sid = fe_new_record(f, un, name, 1);
         } else {
             int td = fe_ordinary(f, name, 1);
@@ -2191,6 +2195,20 @@ static int fe_check_arity(Fe *f, const char *name, int cb, int got) {
     return 0;
 }
 
+/* The enumerators and enumeration tags that a parameter list declares end with it (C99 6.2.1p4). A tag that the list
+   only used stays: its definition further down is checked against the type taken here. */
+static void fe_end_param_enums(Fe *f, int enums, int tags) {
+    if (f->symbols.nenums != enums) { f->symbols.nenums = enums; f->symbols.enum_ht_n = -1; }
+    struct FeEnumTag *list = f->symbols.enum_tags;
+    int kept = tags;
+    for (int i = tags; i < f->symbols.nenum_tags; i++)
+        if (list[i].forward) {
+            if (kept != i) list[kept] = list[i];
+            kept++;
+        }
+    f->symbols.nenum_tags = kept;
+}
+
 static int fe_param_shape(Fe *f, char name[FE_NAME_CAP], int *cb) {
     int in_param = f->call.types.enum_param;
     f->call.types.enum_param = 1;
@@ -2228,7 +2246,7 @@ static int fe_callback_params(Fe *f, int ret_type, int ret_cb) {
     const char *start = f->p;
     if (fe_eat(f, "void") && fe_eat(f, ")")) return fe_callback_fp(f, 0, 0, 0, 0, ret_type, ret_cb, 0);
     f->p = start;
-    int locals = f->symbols.nlocs;
+    int locals = f->symbols.nlocs, enums = f->symbols.nenums, tags = f->symbols.nenum_tags;
     FeParamBound *bounds = f->arena.param_bounds;
     f->arena.param_bounds = 0;
     do {
@@ -2245,6 +2263,7 @@ static int fe_callback_params(Fe *f, int ret_type, int ret_cb) {
         nargs++;
     } while (!f->err && fe_eat(f, ","));
     f->symbols.nlocs = locals;
+    fe_end_param_enums(f, enums, tags);
     f->arena.param_bounds = bounds;
     if (f->err || !fe_eat(f, ")")) { f->err = 1; return 0; }
     return fe_callback_fp(f, nargs, variadic, pdbl, pflt, ret_type, ret_cb, params);
@@ -2376,6 +2395,7 @@ static int fe_uneval_common(int a, int abits, int b, int bbits);
 static int fe_cond_type(Fe *f, int a, int b, int *acb, int bcb, const char *left, const char *right);
 static int fe_file_address(Fe *f, int i, int type, int cb);
 static int64_t fe_const_expr(Fe *f, int min_prec, int i, int cb, int *type);
+static const char *fe_generic_selected(Fe *f, const char **end_out, const char **next);
 static int fe_atomic_call(Fe *f, const char *name, int op, int emit, int *sig, int *fold);
 
 static int64_t fe_const_int(int type, uint64_t value) {
@@ -2604,6 +2624,16 @@ static int64_t fe_const_float_binary(Fe *f, int op, int *type, const struct FeNu
 /* A pointer initializer supplies a store for its one relocation. The folded
  * value is then a byte addend, scaled by the source type, not the destination. */
 static int64_t fe_const_unary(Fe *f, int i, int cb, int *result) {
+    if (fe_eat(f, "_Generic")) {
+        const char *end, *next, *selected = fe_generic_selected(f, &end, &next);
+        if (!selected) return 0;
+        f->p = selected;
+        int64_t v = fe_const_expr(f, 1, i, cb, result);
+        fe_ws(f);
+        if (f->p != end) f->err = 1;
+        f->p = next;
+        return v;
+    }
     *result = FT_ULONG;
     int offset = 0;
     if (fe_offsetof(f, &offset) || fe_align_query(f, &offset)) return offset;
@@ -3480,7 +3510,10 @@ static int fe_cond_null(Fe *f, int type, const char *start, const char *end, int
             wrapped++;
         }
     }
-    int zero = cast && !f->err && fe_iconst(f) == 0 && !f->err;
+    /* A cast reads one operand, which must be an integer: (void *)1 - 1 and (void *)(void *)0 are no constants. */
+    int kind = 0, whole = type != FT_VOID_PTR;
+    int zero = cast && !f->err && (whole ? fe_const_expr(f, 1, -1, 0, &kind) : fe_const_unary(f, -1, 0, &kind)) == 0 &&
+               !f->err && fe_int_type(kind);
     while (zero && wrapped--) zero = fe_eat(f, ")");
     if (colon) zero = zero && fe_eat(f, ":");
     else if (zero) fe_ws(f);
@@ -3610,13 +3643,16 @@ static int fe_uneval_type(Fe *f, int *align, int min_prec, int *sig) {
     return fe_uneval_expr(f, align, &bits, sig ? sig : &cb, min_prec + 1, 0);
 }
 
+/* GNU C: void has the size 1, as a char. */
+static int fe_size_of_void(int type) { return (type & ~FT_QUALS) == FT_VOID ? FT_CHAR : type; }
+
 static int fe_sizeof_operand(Fe *f, int evaluate) {
     const char *start = f->p;
     int type = 0, align = 0, bits = 0, sig = 0;
     if (fe_eat(f, "(") && fe_type_name_ex(f, &type, &align, evaluate, &sig)) {
         if (!fe_eat(f, ")") || sig < 0) return 0;
         fe_ws(f);
-        if (*f->p != '{') return type;
+        if (*f->p != '{') return fe_size_of_void(type);
     }
     if (f->err) return 0;
     f->p = start;
@@ -3627,7 +3663,7 @@ static int fe_sizeof_operand(Fe *f, int evaluate) {
         fe_primary(f);
         if (f->p != end) f->err = 1;
     }
-    return f->err || bits || sig < 0 ? 0 : type;
+    return f->err || bits || sig < 0 ? 0 : fe_size_of_void(type);
 }
 
 static int fe_sizeof_type(Fe *f, int *size) {
@@ -5797,10 +5833,12 @@ static void fe_copy_from_r0(Fe *f, const char *dst, int off, int bytes) {
     }
 }
 
-static void fe_generic(Fe *f, int *result, int *bits, int *result_sig, struct FeAddress *addr) {
-    if (!fe_eat(f, "(")) { f->err = 1; return; }
+/* The operand that a _Generic selects, after the keyword; END is where it must stop, NEXT is behind the selection. The
+ * caller reads the operand, so it is only skipped here: reading it twice doubles the time with every level. */
+static const char *fe_generic_selected(Fe *f, const char **end_out, const char **next) {
+    if (!fe_eat(f, "(")) { f->err = 1; return 0; }
     int align = 0, sig = 0, ty = fe_uneval_type(f, &align, 1, &sig);
-    if (!ty || !fe_eat(f, ",")) { f->err = 1; return; }
+    if (!ty || !fe_eat(f, ",")) { f->err = 1; return 0; }
     ty = fe_param_identity(f, fe_type_decay(f, ty));
     if (sig < 0) sig = -sig;
     const char *selected = 0, *end = 0, *fallback = 0, *fallback_end = 0;
@@ -5809,31 +5847,43 @@ static void fe_generic(Fe *f, int *result, int *bits, int *result_sig, struct Fe
         int assoc = 0, cb = 0;
         if (!fe_eat(f, "default") &&
             (!fe_type_name_ex(f, &assoc, &align, 0, &cb) || cb < 0 || !fe_type_size(f, assoc) ||
-             fe_type_is_array(assoc) || fe_vm_type(f, assoc))) { f->err = 1; return; }
-        if (count == 32 || !fe_eat(f, ":")) { f->err = 1; return; }
+             fe_type_is_array(assoc) || fe_vm_type(f, assoc))) { f->err = 1; return 0; }
+        if (count == 32 || !fe_eat(f, ":")) { f->err = 1; return 0; }
         for (int i = 0; i < count; i++)
             if ((!assoc && !seen[i]) || (fe_type_composite(f, seen[i], assoc) &&
-                fe_callback_compatible(f, seen_sig[i], cb))) { f->err = 1; return; }
+                fe_callback_compatible(f, seen_sig[i], cb))) { f->err = 1; return 0; }
         seen[count] = assoc;
         seen_sig[count++] = cb;
         const char *value = f->p;
-        if (f->audit_calls) {
+        int match = assoc && fe_type_composite(f, assoc, ty) && fe_callback_compatible(f, cb, sig);
+        if (f->audit_calls && assoc && !match) {
             int a = 0;
-            if (!fe_uneval_type(f, &a, 1, 0)) { f->err = 1; return; }
+            if (!fe_uneval_type(f, &a, 1, 0)) { f->err = 1; return 0; }
             fe_ws(f);
-        } else if (!fe_skip_to(f, ",)", 0) || f->p == value) { f->err = 1; return; }
+        } else if (!fe_skip_to(f, ",)", 0) || f->p == value) { f->err = 1; return 0; }
         if (!assoc) { fallback = value; fallback_end = f->p; }
-        else if (fe_type_composite(f, assoc, ty) && fe_callback_compatible(f, cb, sig)) {
-            selected = value; end = f->p;
-        }
+        else if (match) { selected = value; end = f->p; }
     } while (fe_eat(f, ","));
-    if (!fe_eat(f, ")")) { f->err = 1; return; }
-    const char *next = f->p;
+    if (!fe_eat(f, ")")) { f->err = 1; return 0; }
+    *next = f->p;
+    if (f->audit_calls && selected && fallback) {
+        f->p = fallback;
+        if (!fe_uneval_type(f, &align, 1, 0)) f->err = 1;
+        fe_ws(f);
+        if (f->p != fallback_end) f->err = 1;
+    }
     if (!selected) { selected = fallback; end = fallback_end; }
-    if (!selected) { f->err = 1; return; }
+    if (!selected) f->err = 1;
+    *end_out = end;
+    return f->err ? 0 : selected;
+}
+
+static void fe_generic(Fe *f, int *result, int *bits, int *result_sig, struct FeAddress *addr) {
+    const char *end, *next, *selected = fe_generic_selected(f, &end, &next);
+    if (!selected) return;
     f->p = selected;
     if (result) {
-        align = 0;
+        int align = 0;
         *result = fe_uneval_expr(f, &align, bits, result_sig, 2, addr);
     } else fe_assignment(f);
     fe_ws(f);
@@ -10348,13 +10398,15 @@ static void fe_frame_finish(Fe *f, int fi) {
 }
 
 struct FeScope {
-    int locals, frame_off, typedefs, enums, tags, structs, vm;
+    int locals, frame_off, typedefs, enums, tags, structs, scope_structs, vm;
 };
 
 static void fe_save_scope(Fe *f, struct FeScope *s) {
     s->locals = f->symbols.nlocs; s->frame_off = f->next_off;
     s->typedefs = f->symbols.ntds; s->enums = f->symbols.nenums;
     s->tags = f->symbols.nenum_tags; s->structs = f->symbols.nstructs;
+    s->scope_structs = f->symbols.scope_structs;
+    f->symbols.scope_structs = s->structs;
     s->vm = f->arena.vm;
 }
 
@@ -10365,6 +10417,7 @@ static void fe_restore_scope(Fe *f, const struct FeScope *s) {
     if (f->symbols.ntds != s->typedefs) { f->symbols.ntds = s->typedefs; f->symbols.td_ht_n = -1; }
     if (f->symbols.nenums != s->enums) { f->symbols.nenums = s->enums; f->symbols.enum_ht_n = -1; }
     f->symbols.nenum_tags = s->tags; f->symbols.nstructs = s->structs;
+    f->symbols.scope_structs = s->scope_structs;
 }
 
 static void fe_scoped_stmt(Fe *f) {
@@ -10374,13 +10427,17 @@ static void fe_scoped_stmt(Fe *f) {
     fe_restore_scope(f, &s);
 }
 
-static void fe_block(Fe *f) {
+/* FIRST_TAG is the first record of the block's scope. */
+static void fe_block_tags(Fe *f, int first_tag) {
     if (!fe_eat(f, "{")) { f->err = 1; return; }
     struct FeScope s;
     fe_save_scope(f, &s);
+    f->symbols.scope_structs = first_tag;
     while (!f->err && !fe_eat(f, "}")) fe_stmt(f);
     fe_restore_scope(f, &s);
 }
+
+static void fe_block(Fe *f) { fe_block_tags(f, f->symbols.nstructs); }
 
 static int fe_record_attrs_body(Fe *f, int is_union, const char *tag, struct FeAttrs *attrs);
 
@@ -11126,6 +11183,9 @@ static void fe_block_extern_object(Fe *f, const char *name, int type, int natura
         for (int i = 0; i < len; i++)
             if (!fe_ident_char(link[i])) { f->err = 1; return; }
     } else if (fe_global_slot(f, name, f->unit, 0) >= 0) unit = f->unit;
+    int known = fe_type_is_array(type) ? fe_global_slot(f, link, unit, 0) : -1;
+    int composite = known >= 0 ? fe_type_composite(f, type, f->symbols.globals[known].type) : 0;
+    if (composite) type = composite; /* [] takes the extent of an earlier declaration */
     if (!natural || align || fe_dynamic_size(f, type) || fe_eat(f, "=")) {
         f->err = 1; return;
     }
@@ -12241,7 +12301,8 @@ static int fe_record_attrs_body(Fe *f, int is_union, const char *tag, struct FeA
     if (f->err) return -1;
     int ms = win ? attrs->layout >= 0 : !aapcs && attrs->layout > 0;
     int sid = tag[0] ? fe_find_struct(f, tag, is_union) : -1;
-    if (sid < 0 || !f->symbols.structs[sid]->incomplete) sid = fe_new_record(f, is_union, tag, 1);
+    if (sid < f->symbols.scope_structs || !f->symbols.structs[sid]->incomplete)
+        sid = fe_new_record(f, is_union, tag, 1);
     if (sid < 0) return -1;
     FeStruct *s = f->symbols.structs[sid];
     int flexible = 0;
@@ -12582,10 +12643,12 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
     /* Only startup and the raw protocol need static scratch. */
     fprintf(out, ".bss __stk %d\n", (f.hw_stack ? FE_HELPER_SPACE : 16 * FE_FRAME_SZ) + FE_MAX_ALIGN - 1);
     g_fe_ndimp = 0;
+    int list_enums = -1, list_tags = 0; /* counts before the parameter list of the last declaration */
     fprintf(out, "__entry:\n"
                  ".lea r7 __stk\nimm r6 %d\nadd64 r7 r7 r6\nimm r6 %d\nand64 r7 r7 r6\n"
                  "jump __c_init\n", FE_MAX_ALIGN - 1, -FE_MAX_ALIGN);
     while (!f.err) {
+        if (list_enums >= 0) { fe_end_param_enums(&f, list_enums, list_tags); list_enums = -1; }
         fe_ws(&f);
         if (!strncmp(f.p, "#pragma cx_tape_unit\n", 21)) {
             f.p += 21;
@@ -12752,7 +12815,9 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
         f.arena.param_bounds = bounds;
         f.arena.nparam_bounds = 0;
         memset(param_record, 0, sizeof(param_record));
-        int has_record = 0;
+        int has_record = 0, param_tags = f.symbols.nstructs;
+        list_enums = f.symbols.nenums;
+        list_tags = f.symbols.nenum_tags;
         int old_style = fe_eat(&f, ")");
         if (!old_style) {
             const char *first = f.p;
@@ -12977,7 +13042,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
         }
         if (f.arena.nparam_bounds) fe_param_enter(&f, bounds, bounds_off);
         g_fe_body = f.p;
-        fe_block(&f);
+        fe_block_tags(&f, param_tags); /* the parameters share the scope of the body */
         if (is_main || f.cur_ret_type == FT_VOID) fprintf(out, "imm r0 0\n");
         fe_frame_finish(&f, fi);
         f.cur_weak = 0;

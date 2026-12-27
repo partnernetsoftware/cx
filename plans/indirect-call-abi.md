@@ -4,9 +4,9 @@
 |---|---|---|---|---|
 | Wave 1 | `src/cx_abi_call.cx`, `src/cx_abi_return.cx` FP extension, `facts/abi-call-limits.tsv` -> `src/cx_limits.cx` | v0.5.136 | in-progress | team |
 | Wave 2 | SysV x86_64 default + Tape x86_64 indirect calls & `va_list` | v0.5.137 | planned | team |
-| Wave 3 | `win/x86_64` default backend indirect calls & `va_list` | v0.5.137 | planned | claude-win |
+| Wave 3 | `win/x86_64` default backend indirect calls & `va_list` | v0.5.137 | planned | win |
 | Wave 3b | ARM64 three OSes (`lnx/arm64`, `osx/arm64`, `win/arm64`) default + Tape arm64 | v0.5.138 | planned | team |
-| Wave 4 | By-value aggregate (struct/union) platform ABI across foreign & CX fnptrs | v0.5.138-v0.5.139 | planned | team + claude-win |
+| Wave 4 | By-value aggregate (struct/union) platform ABI across foreign & CX fnptrs | v0.5.138-v0.5.139 | planned | team + win |
 
 ## 1. Problem Statement
 
@@ -55,9 +55,9 @@ Retires the CX unified variadic slot in favor of native platform `va_list`:
 
 1. **Wave 1 (v0.5.136, team)**: Land `src/cx_abi_call.cx`, extend `src/cx_abi_return.cx` for FP returns, and generate `src/cx_limits.cx` from `facts/abi-call-limits.tsv` (`>= 127` args). No behaviour change yet; existing gates stay green.
 2. **Wave 2 (v0.5.137, team)**: Migrate SysV x86_64 default backend + Tape x86_64 indirect calls and `va_list` (`__va_list_tag[1]`) onto `cx_abi_call.cx` / `cx_abi_va.cx`.
-3. **Wave 3 (v0.5.137, `claude-win`)**: Migrate `win/x86_64` default backend onto the exact same `cx_abi_call.cx` / `cx_abi_va.cx` tables (FP-in-GPR mirroring, 32B caller home space, `char *va_list`).
+3. **Wave 3 (v0.5.137, `win`)**: Migrate `win/x86_64` default backend onto the exact same `cx_abi_call.cx` / `cx_abi_va.cx` tables (FP-in-GPR mirroring, 32B caller home space, `char *va_list`).
 4. **Wave 3b (v0.5.138, team)**: Migrate ARM64 three OSes (`lnx/arm64`, `osx/arm64`, `win/arm64`) default backend + Tape arm64 onto `cx_abi_call.cx` / `cx_abi_va.cx` (retiring ad-hoc `A64Variadic` / `ffp` packing; `win/arm64` variadic uses integer convention + callee save area).
-5. **Wave 4 (v0.5.138-v0.5.139, team + `claude-win`)**: Migrate by-value struct/union parameters and returns to platform ABI:
+5. **Wave 4 (v0.5.138-v0.5.139, team + `win`)**: Migrate by-value struct/union parameters and returns to platform ABI:
    - SysV x86_64: per-eightbyte classification for `<= 16B` aggregates (unaligned fields -> `MEMORY`; if remaining GPR/XMM registers are insufficient, the entire aggregate falls back to the stack).
    - Win64 x86_64: `1`/`2`/`4`/`8B` aggregates scalarized in GPR; other sizes passed by hidden pointer.
    - AAPCS64 (`lnx/arm64`, `osx/arm64`, `win/arm64`): HFA in `s0..s3` / `d0..d3` (except `win/arm64` variadic functions per §2.2) and `<= 16B` non-HFA in `x` registers.
