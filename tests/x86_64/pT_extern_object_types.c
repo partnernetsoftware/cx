@@ -13,6 +13,7 @@ extern __typeof__(k) other, *pointer;
 extern __typeof__(record) whole, *part;
 extern __typeof__(text) line;
 extern __typeof__(letter) *constant;
+extern const __typeof__(record) *watched; /* the qualifier stands before typeof */
 extern __attribute__((aligned(16))) int wide, wider[3];
 extern _Alignas(16) int apart, (*(nested[2]));
 extern __signed__ char small;
@@ -58,6 +59,8 @@ int main(void) {
         extern __typeof__(int) named;
         extern R *(*find)(int);
         extern const __typeof__(k) *(fixed);
+        extern const __typeof__(record) *seen;
+        printf("%d %d\n", _Generic(watched, const R *: 1, default: 0), _Generic(seen, const R *: 1, default: 0));
         printf("%d %d %d %d\n", (int)sizeof(one), (int)sizeof(other), (int)sizeof(row), (int)sizeof(named));
         one = 5; other = 6; row[2] = 7; named = 8;
         printf("%d %d %d\n", _Generic(call, int (*)(int): 1, default: 0), _Generic(find, R *(*)(int): 1, default: 0),
@@ -88,6 +91,7 @@ _Alignas(16) int *nested[2];
 R whole, *part;
 char *line;
 const char *constant;
+const R *watched, *seen;
 signed char small = -3;
 Call call = next, calls[3] = {next, next, next};
 Make make = build;
