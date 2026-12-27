@@ -390,9 +390,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 d35d2ecafd81cc21 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_d35d2ecafd81cc21
-#define CXIF_cx_tape_front_d35d2ecafd81cc21
+/* CXIF v0 module cx_tape_front src-sha256 609d1630cfce327f -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_609d1630cfce327f
+#define CXIF_cx_tape_front_609d1630cfce327f
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi, weak, no_stack_check; int realigned; int text; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
@@ -463,7 +463,7 @@ struct FeScope { int locals, frame_off, typedefs, enums, tags, structs, scope_st
 struct FeInitUnion { int off, type, member, depth; };
 struct FeInit { int gid, start, high, stride, zero_extent, arena_pos, limit; struct FeInitUnion unions[128]; int nunions; };
 struct FeInitNode { int type, off, index, cb; };
-struct FeBitLayout { int64_t end, pos, ms_end; int ms_unit; };
+struct FeBitLayout { int64_t end; int64_t pos; int run, run_bits, run_type, run_left; };
 void fe_set_no_bounds(int v);
 void tape_set_unit_vis(int (*fn)(int, int));
 const char *tape_win_posix_unavailable(const char *name, size_t len);

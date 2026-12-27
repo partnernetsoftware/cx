@@ -12465,23 +12465,75 @@ static void fe_record_tail_attrs(Fe *f, struct FeAttrs *attrs) {
 }
 
 struct FeBitLayout {
-    int64_t end, pos, ms_end;
-    int ms_unit;
+    int64_t end; /* bits in use */
+    int64_t pos; /* Microsoft layout: where the next member goes */
+    int run, run_bits, run_type, run_left; /* the open run of bit-fields: its first field and the unit's free bits */
 };
 
-static int64_t fe_bit_place(struct FeBitLayout *lay, int is_union, int ms, int pack,
-                            int width, int bits, int align, int requested) {
+/* Microsoft layout as GCC gives it (-mms-bitfields).  Bit-fields of one type size share a unit of that size; the
+ * unit is used up when the run ends.  A written alignment (REQUESTED, in bytes) moves a bit-field only where a new
+ * unit starts; PRAGMA bounds it and the alignment a type gives.  A zero-width field behaves as a new unit of its own
+ * type when another type size was open. */
+static int64_t fe_ms_bit_place(struct FeBitLayout *lay, int width, int bits, int align, int requested, int packed,
+                               int pragma) {
+    int type = width * 8, desired = requested ? requested * 8 : 1;
+    int step = packed ? 8 : align * 8;
+    if (pragma && desired > pragma * 8) desired = pragma * 8;
+    if (pragma && step > pragma * 8) step = pragma * 8;
+    int64_t pos = lay->pos;
+    int short_of = pos % desired != 0;
+    int before = lay->run, before_type = lay->run_type;
+    if (!before && short_of) pos = fe_aligned(pos, desired);
+    if (before) {
+        if (bits && lay->run_bits && type == lay->run_type) {
+            if (lay->run_left < bits) {
+                pos += lay->run_left;
+                lay->run_bits = bits;
+                lay->run_left = type - bits;
+            } else {
+                lay->run_left -= bits;
+                short_of = 0;
+            }
+        } else {
+            if (lay->run_bits) pos += lay->run_left;
+            else before = 0;
+            if (!bits) lay->run = 0;
+        }
+        if (short_of) pos = fe_aligned(pos, desired);
+    }
+    if (before ? type != before_type : bits != 0) {
+        lay->run_left = type - bits;
+        pos = fe_aligned(pos, step);
+        lay->run = 0;
+    }
+    if (!lay->run) {
+        lay->run = 1;
+        lay->run_bits = bits;
+        lay->run_type = type;
+    }
+    lay->pos = pos + bits;
+    if (lay->pos > lay->end) lay->end = lay->pos;
+    return pos;
+}
+
+/* Where a member that is no bit-field goes in Microsoft layout, in bytes; it ends an open run. */
+static int64_t fe_ms_member_place(struct FeBitLayout *lay, int align, int bytes) {
+    if (lay->run && lay->run_bits) lay->pos += lay->run_left;
+    lay->run = 0;
+    int64_t at = fe_aligned((lay->pos + 7) / 8, align);
+    lay->pos = (at + bytes) * 8LL;
+    if (lay->pos > lay->end) lay->end = lay->pos;
+    return at;
+}
+
+/* The record's last member was a bit-field: its unit belongs to the record. */
+static void fe_ms_close(struct FeBitLayout *lay) {
+    if (lay->run && lay->run_bits && lay->pos + lay->run_left > lay->end) lay->end = lay->pos + lay->run_left;
+}
+
+static int64_t fe_bit_place(struct FeBitLayout *lay, int is_union, int pack, int width, int bits, int requested) {
     int64_t pos = is_union ? 0 : lay->end;
-    if (ms) {
-        if (!bits && !lay->ms_unit) return pos;
-        if (is_union || !bits || requested || width != lay->ms_unit || lay->pos + bits > lay->ms_end) {
-            pos = fe_aligned((pos + 7) / 8, align) * 8LL;
-            lay->ms_end = pos + (bits ? width * 8 : 0);
-            if (lay->ms_end > lay->end) lay->end = lay->ms_end;
-        } else pos = lay->pos;
-        lay->ms_unit = bits ? width : 0;
-        lay->pos = pos + bits;
-    } else if (!is_union) {
+    if (!is_union) {
         int unit = width * 8;
         if (requested && bits) pos = fe_aligned(pos, requested * 8);
         if (!bits || (!pack && (pos & (unit - 1)) + bits > unit)) pos = fe_aligned(pos, unit);
@@ -12542,7 +12594,7 @@ static int fe_record_attrs_body(Fe *f, int is_union, const char *tag, struct FeA
             struct FeAttrs field = member;
             while (!f->err && (fe_attributes(f, &field, FE_ATTR_FIELD) || fe_alignment_specs(f, &over, &over))) {}
             int pack = attrs->packed || field.packed ? 1 : record_pack;
-            int bits = 0, shift = 0, at = 0;
+            int bits = 0, shift = 0, at = 0, raises = 1;
             if (fe_eat(f, ":")) {
                 if (fe_is_atomic(type)) { fe_atomic_error(f, "bit-field"); return -1; }
                 uint64_t n = (uint64_t)fe_iconst(f);
@@ -12564,11 +12616,26 @@ static int fe_record_attrs_body(Fe *f, int is_union, const char *tag, struct FeA
                 if (pack && align > pack) align = pack;
                 if (request > align) align = request;
                 bits = (int)n;
-                int prev_unit = lay.ms_unit;
-                int64_t pos = fe_bit_place(&lay, is_union, ms, pack, fw, bits, align, request);
-                if ((name[0] || (ms && (bits || prev_unit)) || (aapcs && bits)) && align > s->align)
-                    s->align = align;
-                if (aapcs && !bits && fw > s->align) s->align = fw;
+                int64_t pos;
+                if (ms) {
+                    /* What the record takes from the field: its type's alignment, or more where written; nothing from
+                     * a field under the packed attribute, and a zero-width field only behind one that has bits. */
+                    int packed = attrs->packed || field.packed;
+                    int gives = bits ? !packed : !is_union && lay.run && lay.run_bits;
+                    int want = field.align > natural ? field.align : natural;
+                    if (record_pack && want > record_pack) want = record_pack;
+                    raises = 0;
+                    if (gives && want > s->align) s->align = want;
+                    align = gives ? want : 1;
+                    if (is_union) {
+                        pos = 0;
+                        if (bits && fw * 8 > lay.end) lay.end = fw * 8;
+                    } else pos = fe_ms_bit_place(&lay, fw, bits, natural, field.align, packed, record_pack);
+                } else {
+                    pos = fe_bit_place(&lay, is_union, pack, fw, bits, request);
+                    if ((name[0] || (aapcs && bits)) && align > s->align) s->align = align;
+                    if (aapcs && !bits && fw > s->align) s->align = fw;
+                }
                 shift = pos & 7;
                 at = pos / 8;
             } else {
@@ -12584,10 +12651,12 @@ static int fe_record_attrs_body(Fe *f, int is_union, const char *tag, struct FeA
                     f->err = 1; return -1;
                 }
                 if (required > s->atomic_align) s->atomic_align = required;
-                at = is_union ? 0 : fe_aligned((lay.end + 7) / 8, align);
-                int64_t next = (at + bytes) * 8LL;
-                if (next > lay.end) lay.end = next;
-                lay.ms_unit = 0;
+                if (ms && !is_union) at = fe_ms_member_place(&lay, align, bytes);
+                else {
+                    at = is_union ? 0 : fe_aligned((lay.end + 7) / 8, align);
+                    int64_t next = (at + bytes) * 8LL;
+                    if (next > lay.end) lay.end = next;
+                }
             }
             if (lay.end > FE_OBJECT_CAP * 8LL) {
                 fe_object_limit("record", (lay.end + 7) / 8, "bytes");
@@ -12613,13 +12682,15 @@ static int fe_record_attrs_body(Fe *f, int is_union, const char *tag, struct FeA
             entry->bits = bits;
             entry->shift = shift;
             s->nfields++;
-            if (align > s->align) s->align = align;
+            if (raises && align > s->align) s->align = align;
         } while (fe_eat(f, ","));
         if (!fe_eat(f, ";")) { f->err = 1; return -1; }
     }
     fe_record_specs(f, attrs, FE_ATTR_RECORD);
     if (f->err) return -1;
     if (attrs->align > s->align) s->align = attrs->align;
+    if (ms) fe_ms_close(&lay);
+    if (!s->align) s->align = 1;
     s->size = fe_aligned((lay.end + 7) / 8, s->align);
     s->incomplete = 0;
     return sid;
