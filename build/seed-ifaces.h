@@ -377,9 +377,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 455e35bfdb8b5261 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_455e35bfdb8b5261
-#define CXIF_cx_tape_front_455e35bfdb8b5261
+/* CXIF v0 module cx_tape_front src-sha256 d022ea93b606f7ed -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_d022ea93b606f7ed
+#define CXIF_cx_tape_front_d022ea93b606f7ed
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi, weak, no_stack_check; int realigned; int text; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
@@ -501,9 +501,9 @@ int asm_x64_atomic(unsigned char *b, int *n, int cap, int op, int width);
     !defined(CX_SEED_SKIP_cx_tape_codec) && \
     !defined(CX_SEED_SKIP_cx_asm_x86_64) && \
     !defined(CX_SEED_SKIP_cx_lower_x64)
-/* CXIF v0 module cx_lower_x64 src-sha256 5b062b64f8582f08 -- generated, do not edit */
-#ifndef CXIF_cx_lower_x64_5b062b64f8582f08
-#define CXIF_cx_lower_x64_5b062b64f8582f08
+/* CXIF v0 module cx_lower_x64 src-sha256 286e5a4eaa259620 -- generated, do not edit */
+#ifndef CXIF_cx_lower_x64_286e5a4eaa259620
+#define CXIF_cx_lower_x64_286e5a4eaa259620
 struct X64FpSlot { int w, has_reg, reg, has_base, breg, has_zext32; int32_t off, bdisp; };
 enum { X64_IMAGE_ELF, X64_IMAGE_CXTB, X64_IMAGE_DARWIN, X64_IMAGE_HOSTED = 5 };
 struct X64LblKill { uint32_t off; uint32_t hash; uint8_t kill; };
@@ -511,7 +511,7 @@ struct X64JzLive { struct X64LblKill *lbls; size_t lbl_cap, lbl_len; char *pool;
 struct X64MsShape { int n, ret, var; uint32_t dbl, flt; };
 enum { X64_RELAX_ROUNDS = 64 };
 struct X64RelaxCur { int i, last; };
-struct X64SvItem { char kind, cls[2]; int size; };
+struct X64SvItem { char kind, cls[2], aligned; int size; };
 struct CxtbHotRec { uint32_t magic, ver; uint64_t dev, ino, size; int64_t mtime_sec, mtime_nsec; unsigned char key_digest[32]; };
 int tape_darwin_x64(struct TapeImage *e, const char *tape_path);
 int tape_lower_x64_elf(const char *tape_path, const char *elf_path);

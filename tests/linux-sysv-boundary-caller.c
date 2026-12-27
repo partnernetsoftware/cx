@@ -19,6 +19,42 @@ enum { RTLD_NOW = 2 };
 
 struct F2 { float a, b; };
 struct FI { float a; int b; };
+struct BitF { int a : 5; unsigned b : 9; int c; };
+struct BitD { int a : 5; double d; };
+struct IB { int a : 3; int b : 20; };
+struct BD { double d; int x : 5; };
+struct WideBits { unsigned a : 7; long long b : 40; int c : 9; };
+struct FloatBits { float f; int x : 9; int y; };
+struct __attribute__((packed)) PackedBits { char c; int x : 30; long long y : 33; };
+typedef double (*DIBBD)(struct IB, struct BD);
+typedef struct BD (*BDIB)(struct IB);
+typedef long long (*LWIDE)(int, struct WideBits, int);
+typedef double (*DFLOATB)(struct FloatBits);
+typedef long long (*LPACKED)(struct PackedBits);
+typedef double (*CIBBD)(DIBBD);
+typedef long long (*CPACKED)(LPACKED);
+struct Flex { int n; int f[]; };
+struct Page { char c[1500]; int z; };
+typedef int (*IBITS)(int, struct BitF, struct BitD);
+typedef struct BitF (*BITFI)(int);
+typedef struct BitD (*BITDI)(int);
+typedef int (*IFLEX)(int, struct Flex);
+typedef struct Flex (*FLEXI)(int);
+typedef int (*IPAGE)(int, struct Page);
+typedef struct Page (*PAGEI)(int);
+typedef int (*CBITS)(IBITS);
+typedef int (*CMKBITS)(BITFI, BITDI);
+typedef int (*CFLEX)(IFLEX, FLEXI);
+typedef int (*CPAGE)(IPAGE, PAGEI);
+#ifdef __x86_64__ /* a 16-byte aligned record has no arm64 host shape */
+struct Pad16 { __attribute__((aligned(16))) int a; };
+struct Mem16 { __attribute__((aligned(16))) int a; int b[5]; };
+typedef int (*IPAD16)(int, struct Pad16, int, int, int, int, int, struct Mem16);
+typedef int (*CPAD16)(IPAD16);
+static int k_pad16(int a, struct Pad16 x, int b, int c, int d, int e, int f, struct Mem16 m) {
+    return a + x.a * 2 + b * 3 + c * 4 + d * 5 + e * 6 + f * 7 + m.a * 100 + m.b[4] * 1000;
+}
+#endif
 
 typedef double (*DF)(float);
 typedef double (*DDD)(double, double);
@@ -53,6 +89,16 @@ static struct F2 k_mkf2(float a, float b) { struct F2 r = {a * 2, b * 2}; return
 static double k_fi(struct FI s) { return s.a * 10 + s.b; }
 static struct FI k_mkfi(float a, int b) { struct FI r = {a * 2, b * 2}; return r; }
 static int k_dirty(_Bool b, unsigned char c, short s, int i) { return b * 1000 + (7 == c) * 100 + (s == -2) * 10 + (5 == i); }
+
+static int k_bits(int k, struct BitF f, struct BitD d) { return k + f.a * 1000 + f.b + f.c * 10 + d.a * 100 + (int)(d.d * 4); }
+static struct BitF k_mkbitf(int k) { struct BitF r = {-k, k * 100, k * 7}; return r; }
+static struct BitD k_mkbitd(int k) { struct BitD r = {-k, k + 0.5}; return r; }
+static double k_ibbd(struct IB i, struct BD d) { return i.a * 1000 + i.b + d.d * 2 + d.x * 100; }
+static long long k_packedbits(struct PackedBits p) { return p.c + p.x + p.y; }
+static int k_flex(int k, struct Flex x) { return k * 10 + x.n; }
+static struct Flex k_mkflex(int k) { struct Flex r = {k * 3}; return r; }
+static int k_page(int k, struct Page p) { return k + p.c[0] * 10 + p.c[1499] * 100 + p.z * 1000; }
+static struct Page k_mkpage(int k) { struct Page r = {{0}, k * 2}; r.c[0] = k; r.c[1499] = k + 1; return r; }
 
 static double k_va(int n, ...) {
     va_list ap;
@@ -126,6 +172,42 @@ int main(int argc, char **argv) {
         INARROWS p = (INARROWS)sym("h_narrow_stack");
         ok = p(1, 2, 3, 4, 5, 6, wide, wide) == 9236 && p(1, 2, 3, 4, 5, 6, neg, neg) == -4032;
     }
+    if (is("to-host-bit-fields")) {
+        struct BitF bf = ((BITFI)sym("h_mkbitf"))(3);
+        struct BitD bd = ((BITDI)sym("h_mkbitd"))(2);
+        ok = bf.a == -3 && bf.b == 300 && bf.c == 21 && bd.a == -2 && bd.d == 2.5 &&
+             ((IBITS)sym("h_bits"))(5, bf, bd) == -2675;
+    }
+    if (is("to-cx-bit-fields")) {
+        ok = ((CBITS)sym("c_bits"))(k_bits) == -2675 && ((CMKBITS)sym("c_mkbits"))(k_mkbitf, k_mkbitd) == -2675;
+    }
+    struct IB ib = {-3, 77};
+    struct BD bd = {1.5, 9}, mbd;
+    if (is("to-host-struct-bits")) { ok = ((DIBBD)sym("h_ibbd"))(ib, bd) == -2020.0; }
+    if (is("to-host-struct-bits-result")) { mbd = ((BDIB)sym("h_mkibbd"))(ib); ok = mbd.d == 38.5 && mbd.x == -3; }
+    if (is("to-cx-struct-bits")) { ok = ((CIBBD)sym("c_ibbd"))(k_ibbd) == -2020.0; }
+    if (is("to-host-mixed-bits")) {
+        struct WideBits wb = {99, -123456789012LL, -200};
+        struct FloatBits fb = {1.5f, -200, 7};
+        ok = ((LWIDE)sym("h_widebits"))(1, wb, 2) == -123456789110LL && ((DFLOATB)sym("h_floatbits"))(fb) == -191.5;
+    }
+    if (is("to-host-packed-bits")) {
+        struct PackedBits pb = {3, -400000000, 3000000000LL};
+        ok = ((LPACKED)sym("h_packedbits"))(pb) == 2600000003LL;
+    }
+    if (is("to-cx-packed-bits")) { ok = ((CPACKED)sym("c_packedbits"))(k_packedbits) == 2600000003LL; }
+    if (is("to-host-flexible-array")) { ok = ((IFLEX)sym("h_flex"))(4, ((FLEXI)sym("h_mkflex"))(2)) == 46; }
+    if (is("to-cx-flexible-array")) { ok = ((CFLEX)sym("c_flex"))(k_flex, k_mkflex) == 4615; }
+    if (is("to-host-over-1024-bytes")) { ok = ((IPAGE)sym("h_page"))(7, ((PAGEI)sym("h_mkpage"))(3)) == 6437; }
+    if (is("to-cx-over-1024-bytes")) { ok = ((CPAGE)sym("c_page"))(k_page, k_mkpage) == 23519; }
+#ifdef __x86_64__
+    struct Pad16 pad = {2};
+    struct Mem16 mem = {8, {0, 0, 0, 0, 9}};
+    if (is("to-host-aligned-16")) { ok = ((IPAD16)sym("h_pad16"))(1, pad, 3, 4, 5, 6, 7, mem) == 9940; }
+    if (is("to-cx-aligned-16")) { ok = ((CPAD16)sym("c_pad16"))(k_pad16) == 9940; }
+#else
+    if (is("to-host-aligned-16") || is("to-cx-aligned-16")) ok = 1;
+#endif
     if (is("cx-variadic-pointer")) { DVA va = k_va; ok = va(6, 1, 2.0, 3, 4.0, 5, 6.0) == 123456.0; }
     if (is("to-host-shadowing-name")) { double k_va = 1.5; ok = ((DDD)sym("h_dd"))(k_va, 0.25) == 6.25; }
     if (ok < 0) return 4;
