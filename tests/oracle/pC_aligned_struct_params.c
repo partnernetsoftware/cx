@@ -7,6 +7,11 @@ typedef struct { int k; _Alignas(16) double d; } inner;
 typedef struct { char a; inner r; short s; } outer;
 typedef struct { _Alignas(64) int v; } line;
 
+#if defined __aarch64__ && defined __GNUC__ && !defined __clang__ && !defined __cx__
+#define KEPT 16 /* gcc 11 for arm64 gives the copy of a parameter no more; the parameter has the alignment of its type */
+#else
+#define KEPT 64
+#endif
 static int low(const void *p, int n) { return (int)((unsigned long long)p & (unsigned long long)(n - 1)); }
 
 static int one(wide q) { return low(&q, 16) + q.t + q.c[19]; }
@@ -19,7 +24,7 @@ static int mixed(int a, inner r, char b, outer t, double d, wide q) {
            t.r.k + (int)t.r.d + t.s + (int)d + q.t;
 }
 static int stack(int a, int b, int c, int d, int e, int f, wide q, int g, inner r, line l) {
-    return low(&q, 16) + low(&r, 16) + low(&l, 64) + a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + q.t + g * 7 + r.k + l.v;
+    return low(&q, 16) + low(&r, 16) + low(&l, KEPT) + a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + q.t + g * 7 + r.k + l.v;
 }
 static int rest(wide q, int n, ...) {
     va_list ap;
@@ -35,7 +40,7 @@ static wide make(int k) {
     q.t = k * 100;
     return q;
 }
-static int again(line l, int k) { return low(&l, 64) + l.v + (k ? again(l, k - 1) : 0); }
+static int again(line l, int k) { return low(&l, KEPT) + l.v + (k ? again(l, k - 1) : 0); }
 
 int main(void) {
     wide q = make(3);
