@@ -6,6 +6,7 @@
  * hc3-* are the three regressions found while bringing up S3 (a float argument to the host; a host
  * calling a CX double callback; a host calling a CX float callback).  A variadic CX callback is refused at
  * compile time (tests/linux-sysv-boundary-variadic.c). */
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -146,6 +147,13 @@ int main(int argc, char **argv) {
         CDD cd = (CDD)sym("c_d");
         DMIX local = k_mix;
         ok = cmix(g_mix) == 139.0 && cd(g_triple) == 4.5 && g_mix == local && g_mix(1, 2.5f, 3.25, 4, 5.5f) == 139.0;
+    }
+    if (is("to-cx-library-math")) { /* the names have different lengths, and sqrt is an instruction */
+        CDD cd = (CDD)sym("c_d");
+        double (*cdd)(double (*)(double, double)) = (double (*)(double (*)(double, double)))sym("c_dd");
+        volatile double x = 1.5, y = 2.0;
+        ok = cd(sin) == sin(x) && cd(exp) == exp(x) && cd(log10) == log10(x) && cd(floor) == 1.0 && cd(round) == 2.0 &&
+             cdd(pow) == pow(x, y) && cd(sqrt) == sqrt(x);
     }
     if (is("to-cx-float-result")) { CFF crf = (CFF)sym("c_rf"); ok = crf(k_rf) == 3.0f; }
     if (is("to-cx-struct-f2")) { CF2 cf2 = (CF2)sym("c_f2"); ok = cf2(k_f2) == 17.5; }

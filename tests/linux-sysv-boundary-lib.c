@@ -69,6 +69,7 @@ struct Vast h_mkvast(int k) { struct Vast r = {{0}, k * 2}; r.c[0] = k; r.c[1099
 
 /* host to CX */
 double c_d(double (*cb)(double)) { return cb(1.5); }
+double c_dd(double (*cb)(double, double)) { return cb(1.5, 2.0); }
 double c_f(double (*cb)(float)) { return cb(1.5f); }
 double c_mix(double (*cb)(int, float, double, int, float)) { return cb(1, 2.5f, 3.25, 4, 5.5f); }
 float c_rf(float (*cb)(float)) { return cb(2.5f); }
