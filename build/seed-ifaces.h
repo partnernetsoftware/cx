@@ -377,9 +377,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 e56d4b0d499a6237 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_e56d4b0d499a6237
-#define CXIF_cx_tape_front_e56d4b0d499a6237
+/* CXIF v0 module cx_tape_front src-sha256 455e35bfdb8b5261 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_455e35bfdb8b5261
+#define CXIF_cx_tape_front_455e35bfdb8b5261
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi, weak, no_stack_check; int realigned; int text; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
@@ -501,9 +501,9 @@ int asm_x64_atomic(unsigned char *b, int *n, int cap, int op, int width);
     !defined(CX_SEED_SKIP_cx_tape_codec) && \
     !defined(CX_SEED_SKIP_cx_asm_x86_64) && \
     !defined(CX_SEED_SKIP_cx_lower_x64)
-/* CXIF v0 module cx_lower_x64 src-sha256 f359e0508fed796d -- generated, do not edit */
-#ifndef CXIF_cx_lower_x64_f359e0508fed796d
-#define CXIF_cx_lower_x64_f359e0508fed796d
+/* CXIF v0 module cx_lower_x64 src-sha256 5b062b64f8582f08 -- generated, do not edit */
+#ifndef CXIF_cx_lower_x64_5b062b64f8582f08
+#define CXIF_cx_lower_x64_5b062b64f8582f08
 struct X64FpSlot { int w, has_reg, reg, has_base, breg, has_zext32; int32_t off, bdisp; };
 enum { X64_IMAGE_ELF, X64_IMAGE_CXTB, X64_IMAGE_DARWIN, X64_IMAGE_HOSTED = 5 };
 struct X64LblKill { uint32_t off; uint32_t hash; uint8_t kill; };
@@ -530,9 +530,9 @@ int tape_cxtb_load(const char *path, const unsigned char *expect_key, int force_
     !defined(CX_SEED_SKIP_cx_tape_codec) && \
     !defined(CX_SEED_SKIP_cx_asm_arm64) && \
     !defined(CX_SEED_SKIP_cx_lower_a64)
-/* CXIF v0 module cx_lower_a64 src-sha256 e91249658e0b2101 -- generated, do not edit */
-#ifndef CXIF_cx_lower_a64_e91249658e0b2101
-#define CXIF_cx_lower_a64_e91249658e0b2101
+/* CXIF v0 module cx_lower_a64 src-sha256 d5ab97f049557f8a -- generated, do not edit */
+#ifndef CXIF_cx_lower_a64_d5ab97f049557f8a
+#define CXIF_cx_lower_a64_d5ab97f049557f8a
 enum { A64_MAX_WORDS = 1 << 22 };
 struct A64SvItem { char kind; char fp; char unnamed; int n, size; };
 enum { A64_LDX = 0xf9400000, A64_LDW = 0xb9400000, A64_LDH = 0x79400000, A64_LDB = 0x39400000, A64_LDD = 0xfd400000, A64_LDS = 0xbd400000, A64_ST = 0x00400000 };
