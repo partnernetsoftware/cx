@@ -1,5 +1,5 @@
 // covers: C99-6.2.1
-// covers: C99-6.7.7
+// covers: C99-6.2.1
 /* No headers: these names belong to the program. */
 int printf(const char *, ...);
 

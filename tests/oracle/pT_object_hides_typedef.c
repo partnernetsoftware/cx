@@ -1,5 +1,5 @@
 // covers: C99-6.2.1
-// covers: C99-6.7.7
+// covers: C99-6.2.1
 /* An object or parameter in an inner scope hides a typedef name: `(T) + y` is then an addition and
    sizeof(T) is the size of the object. An inner typedef hides the object again. */
 #include <stdio.h>

@@ -1,5 +1,5 @@
 /* Without <stdbool.h>, bool is an ordinary name that the program may define.
-   covers: C99-6.7.7 */
+   covers: C99-6.7.1 */
 #include <stdio.h>
 
 typedef int bool;

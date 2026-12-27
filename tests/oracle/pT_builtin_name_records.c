@@ -1,4 +1,4 @@
-// covers: C99-6.7.7
+// covers: C99-6.2.1
 // covers: C99-6.2.3
 int printf(const char *, ...);
 struct tm { char x; double d; };
