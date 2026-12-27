@@ -82,14 +82,47 @@ static int fe_ind_body_clean(const char *p, const char *name) {
     }
     return 0;
 }
+/* Whether the function BODY takes the address of a NAME: a store through a pointer or a call may change it then. */
+static int fe_ind_address_taken(const char *body, const char *name) {
+    size_t n = strlen(name);
+    int depth = 0;
+    for (const char *p = body; *p; p++) {
+        if (*p == '"' || *p == '\'') {
+            char q = *p++;
+            while (*p && *p != q) p += *p == '\\' && p[1] ? 2 : 1;
+            if (!*p) break;
+        } else if (*p == '{') depth++;
+        else if (*p == '}') { if (--depth <= 0) return 0; }
+        else if (*p == '&' && p[1] == '&') p++;
+        else if (*p == '&') {
+            const char *q = fe_ind_ws(p + 1);
+            while (*q == '(') q = fe_ind_ws(q + 1);
+            if (!strncmp(q, name, n) && !isalnum((unsigned char)q[n]) && q[n] != '_') return 1;
+        }
+    }
+    return 1;
+}
+/* P is behind a name, a ')' or a ']' that ends at END: does a call start here? OPEN is the last '(' in front of END. */
+static int fe_ind_call(const char *p, const char *start, const char *end, const char *open) {
+    static const char *const types[] = {"int", "unsigned", "signed", "char", "short", "long", "float", "double",
+                                        "const", "volatile", "struct", "union", "enum", "_Bool"};
+    if (*fe_ind_ws(p) != '(') return 0;
+    if (start) return end - start != 6 || memcmp(start, "sizeof", 6);
+    char word[64];
+    if (end[-1] != ')' || !open || memchr(open + 1, ')', (size_t)(end - open - 2)) || (open++, !fe_ind_ident(&open, word, sizeof word))) return 1;
+    for (size_t w = 0; w < sizeof types / sizeof *types; w++)
+        if (!strcmp(word, types[w])) return 0;
+    return 1;
+}
 /* A bounds check hoisted to the loop bound holds only when every access in the body runs on every
-   iteration up to that bound: no branch (if, switch, ?:, &&, ||) and no early exit (break, return,
-   goto, exit, abort, longjmp).  sqlite's balance_nonroot indexes apDiv[i] only when i < nOld-1, with
+   iteration up to that bound: no branch (if, switch, ?:, &&, ||), no early exit (break, return,
+   goto) and no call, which need not return (exit, longjmp).  sqlite's balance_nonroot indexes apDiv[i] only when i < nOld-1, with
    apDiv two long and nOld three. A nested loop may also guard an access: only skip a canonical
    zero-based loop with the same strict upper bound, which runs whenever the outer loop runs. */
 static int fe_ind_body_straight(const char *p, const char *bound, int inclusive) {
     static const char *const words[] = {"if", "else", "switch", "case", "default", "while", "do", "break",
-                                        "return", "goto", "exit", "_exit", "abort", "longjmp", "siglongjmp"};
+                                        "return", "goto"};
+    const char *open = 0;
     p = fe_ind_ws(p);
     int depth = 0, single = (*p != '{');
     if (!single) { depth = 1; p++; }
@@ -126,8 +159,11 @@ static int fe_ind_body_straight(const char *p, const char *bound, int inclusive)
             }
             for (size_t w = 0; w < sizeof words / sizeof words[0]; w++)
                 if ((size_t)(p - s) == strlen(words[w]) && !memcmp(s, words[w], (size_t)(p - s))) return 0;
+            if (fe_ind_call(p, s, p, open)) return 0;
             continue;
         }
+        if (*p == '(') open = p;
+        if ((*p == ')' || *p == ']') && fe_ind_call(p + 1, 0, p + 1, open)) return 0;
         p++;
     }
     return 0;
@@ -363,8 +399,6 @@ enum { FE_MAX_ARGS = CX_LIMIT_TAPE_CALL_ARGS, FE_HOST_ARGS = 31 };
 static uint32_t fe_host_arg_bit(int index) {
     return index < FE_HOST_ARGS ? 1u << index : 0;
 }
-#define FE_VA_LOCAL (-2)
-#define FE_VA_PARAM (-3)
 #define FE_MAX_ALIGN 64
 /* Every stack check keeps this much below the frame it admits (the guard words hold it), so a leaf -- a
    body that calls nothing, has no arena and needs at most this many bytes of machine stack -- runs
@@ -447,6 +481,8 @@ struct FeNum { int cls, neg, exp; uint64_t hi, lo; };
 struct FeConst {
     struct FeNum num;  /* the value of the last constant subexpression of floating type */
     const char *note;  /* why a constant expression has no value, reported if the input is refused */
+    struct FeNum *nums; /* those of static objects of a block */
+    int nnums, num_cap;
 };
 
 /* The body being compiled: the alignment its frame needs, whether helper calls put their workspace below the frame,
@@ -527,12 +563,12 @@ struct FeGlobal {
 
 struct FeLocal {
     char name[FE_NAME_CAP];
-    int type, align, order, cb, off, va, storage;
+    int type, align, order, cb, off, storage;
 };
 
 struct FeString { char *bytes; int len; };
 struct FeStore {
-    int gid, off, type, field, string, reloc, unit;
+    int gid, off, type, field, string, reloc, unit; /* a floating store with a nonzero RELOC has the constant of that number */
     int64_t value;
     const char *src, *end;
 };
@@ -578,6 +614,7 @@ struct FeSymbols {
     int nenum_tags, enum_tag_cap;
     struct FeTypedef *typedefs;
     int ntds, td_cap, binding_order, td_ht_n;
+    int file_order; /* the binding order in front of the current external declaration */
     int *td_ht;
     unsigned td_ht_cap;
     struct FeFunction *functions;
@@ -962,7 +999,11 @@ static int fe_ordinary(Fe *f, const char *name, int wanted) {
 }
 
 static int (*g_fe_unit_can_see)(int, int) = 0;
-void tape_set_unit_vis(int (*fn)(int, int)) { g_fe_unit_can_see = fn; }
+static int (*g_fe_named_type)(const char *, int);
+void tape_set_unit_vis(int (*fn)(int, int), int (*named_type)(const char *, int)) {
+    g_fe_unit_can_see = fn;
+    g_fe_named_type = named_type;
+}
 static int fe_find_fn(Fe *f, const char *name);
 
 static int fe_find_enum_typed(Fe *f, const char *name, int64_t *out, int *type) {
@@ -1176,7 +1217,7 @@ static int fe_resolve_field(Fe *f, int *sid, const char *name, int *offset) {
     return -1;
 }
 
-static int fe_add_loc(Fe *f, const char *name, int words, int va, int type, int align, int cb) {
+static int fe_add_loc(Fe *f, const char *name, int words, int type, int align, int cb) {
     int off = words ? fe_slot(f, words * 8) : f->next_off;
     if (f->err) return -1;
     int id = f->symbols.nlocs;
@@ -1190,7 +1231,6 @@ static int fe_add_loc(Fe *f, const char *name, int words, int va, int type, int 
     loc->order = ++f->symbols.binding_order;
     strcpy(loc->name, name);
     loc->off = off;
-    loc->va = va;
     loc->storage = FE_IN_FRAME;
     f->symbols.nlocs++;
     return id;
@@ -1757,10 +1797,13 @@ static int fe_nested_pointer(Fe *f, int type, int nested) {
     return fe_type_qualify(f, fe_type_pointer(f, base), fe_object_quals(nested));
 }
 
+static int fe_va_list_word(const char *word) { return !strcmp(word, "va_list"); }
+
 static int fe_named_integer(Fe *f, const char *name) {
     int scalar = builtin_abi_scalar(name, f->darwin);
     if (!scalar) return 0;
     if (!strcmp(name, "FILE")) return FT_FILE;
+    if (fe_va_list_word(name)) return fe_type_array(f, FT_LONG, 1);
     int width = scalar & 15;
     int rank = width == 1 ? FT_SCHAR : width == 2 ? FT_SHORT : width == 4 ? FT_INT : FT_LONG;
     return rank | (scalar & 16 ? FT_UNSIGNED : 0);
@@ -2269,6 +2312,33 @@ static void fe_end_param_enums(Fe *f, int enums, int tags) {
     f->symbols.nenum_tags = kept;
 }
 
+static int fe_tag_word(const char *word) {
+    return !strcmp(word, "struct") || !strcmp(word, "union") || !strcmp(word, "enum");
+}
+
+/* C99 6.7.5.3p11: a type name in the parentheses of a parameter begins the parameters of a function; any other name is
+ * that of the parameter. Reads such a name and the '(' in front of it; the result is their number. */
+static int fe_param_paren_name(Fe *f, char name[FE_NAME_CAP]) {
+    const char *start = f->p;
+    int depth = 0, kind, type = 0, align = 0;
+    struct FeAttrs attrs = {0};
+    while (fe_eat(f, "(")) {
+        depth++;
+        while (!f->err && fe_attributes(f, &attrs, FE_ATTR_NEUTRAL)) {}
+    }
+    const char *at = f->p;
+    if (depth && !f->err && fe_ident(f, name, FE_NAME_CAP) && !fe_tag_word(name)) {
+        const char *end = f->p;
+        fe_binding(f, name, &kind);
+        if (kind != 1 && g_fe_named_type && fe_named_integer(f, name) && !g_fe_named_type(name, f->unit)) return depth;
+        f->p = at;
+        if (!fe_type_name(f, &type, &align) && !f->err) { f->p = end; return depth; }
+    }
+    f->p = start;
+    name[0] = 0;
+    return 0;
+}
+
 static int fe_param_shape(Fe *f, char name[FE_NAME_CAP], int *cb) {
     int in_param = f->call.types.enum_param;
     f->call.types.enum_param = 1;
@@ -2277,6 +2347,20 @@ static int fe_param_shape(Fe *f, char name[FE_NAME_CAP], int *cb) {
     if (!type) return 0;
     while (fe_eat(f, "const") || fe_eat(f, "volatile") || fe_eat(f, "restrict")) {}
     const char *start = f->p;
+    int parens = fe_param_paren_name(f, name), flags = FE_DECL_OPTIONAL | FE_DECL_PARAM | FE_DECL_PROTO;
+    if (parens) {
+        int inside = *f->p == '[';
+        if (inside) type = fe_array_suffix(f, type, -FE_OBJECT_CAP, flags);
+        while (parens-- && !f->err) if (!fe_eat(f, ")")) f->err = 1;
+        fe_ws(f);
+        if (f->err || (*f->p == '[' && inside) || (*f->p == '(' && (inside || *cb))) { f->err = 1; return 0; }
+        if (*f->p == '[') type = fe_array_suffix(f, type, -FE_OBJECT_CAP, flags);
+        else if (fe_eat(f, "(")) {
+            *cb = fe_callback_params(f, type, 0);
+            return FT_VOID + FT_PTR;
+        }
+        return fe_type_decay(f, type);
+    }
     if (!*cb && fe_eat(f, "(")) {
         struct FeAttrs attrs = {0};
         while (!f->err && fe_attributes(f, &attrs, FE_ATTR_NEUTRAL)) {}
@@ -2289,7 +2373,7 @@ static int fe_param_shape(Fe *f, char name[FE_NAME_CAP], int *cb) {
     f->p = start;
     int base = type, named = f->call.types.named_align;
     f->call.types.named_align = 0;
-    type = fe_decl_shape(f, type, name, FE_DECL_OPTIONAL | FE_DECL_PARAM | FE_DECL_PROTO, -FE_OBJECT_CAP, cb);
+    type = fe_decl_shape(f, type, name, flags, -FE_OBJECT_CAP, cb);
     if (*cb < 0) { *cb = -*cb; return FT_VOID + FT_PTR; }
     if (!*cb && fe_eat(f, "(")) {
         *cb = fe_callback_params(f, type, 0);
@@ -2314,7 +2398,7 @@ static int fe_callback_params(Fe *f, int ret_type, int ret_cb) {
         char name[FE_NAME_CAP];
         int cb = 0, type = fe_param_shape(f, name, &cb);
         if (!type || nargs == FE_MAX_ARGS) { f->err = 1; break; }
-        if (name[0] && fe_add_loc(f, name, 0, 0, type, fe_type_align(f, type), cb) < 0) break;
+        if (name[0] && fe_add_loc(f, name, 0, type, fe_type_align(f, type), cb) < 0) break;
         params[2 * nargs] = fe_param_identity(f, type);
         params[2 * nargs + 1] = cb;
         int fp = fe_type_fp(type);
@@ -3522,7 +3606,7 @@ static int fe_free_stmt(Fe *f) {
     }
     f->p = save;
     if (bound != 0 || id < g_fe_nparams) return -1;
-    if (f->symbols.locals[id].storage > FE_IN_VLA_ARENA || f->symbols.locals[id].va) return -1;
+    if (f->symbols.locals[id].storage > FE_IN_VLA_ARENA) return -1;
     int type = f->symbols.locals[id].type;
     if (!fe_type_is_pointer(type) || fe_type_is_array(type)) return -1;
     if (fe_seen(g_fe_loose, g_fe_nloose, id) || !fe_library_now(f, 0)) return -1;
@@ -7123,6 +7207,8 @@ static int fe_try_ind_var(Fe *f, const char *init_p, const char *cond_p, const c
     sp = fe_ind_ws(sp);
     if (*sp != ')') return 0;
     if (!fe_ind_body_clean(body_p, tok)) return 0;
+    int index = fe_find_loc(f, tok);
+    if (index < 0 || f->symbols.locals[index].storage != 0 || fe_ind_address_taken(g_fe_body, tok)) return 0;
     int hi_off = -1, hi_sz = 0, hi_uns = 0;
     if (!is_const) {
         if (strcmp(htok, tok) == 0 || !fe_ind_body_clean(body_p, htok) || !fe_ind_body_straight(body_p, htok, le)) return 0;
@@ -7131,7 +7217,7 @@ static int fe_try_ind_var(Fe *f, const char *init_p, const char *cond_p, const c
             if (strcmp(f->symbols.locals[i].name, htok) == 0) { lid = i; break; }
         if (lid < 0 || f->symbols.locals[lid].storage != 0) return 0;
         int ty = f->symbols.locals[lid].type;
-        if ((ty & FT_VOLATILE) || !fe_int_type(ty)) return 0;
+        if ((ty & FT_VOLATILE) || !fe_int_type(ty) || fe_ind_address_taken(g_fe_body, htok)) return 0;
         hi_off = f->symbols.locals[lid].off;
         hi_sz = fe_type_size(f, ty);
         hi_uns = (ty & FT_UNSIGNED) != 0;
@@ -9947,12 +10033,6 @@ named_call: ;
     if (bound != 0) id = -1;
     int gid = (id < 0 && !local_enum) ? fe_find_glob(f, name) : -1;
     int linked_fn = id >= 0 && f->symbols.locals[id].storage == FE_LINKED_FUNCTION;
-    if (id >= 0 && f->symbols.locals[id].va) {
-        if (f->symbols.locals[id].va == FE_VA_LOCAL) fe_object_addr(f, id, -1);
-        else tf_ld64(f->out, f->symbols.locals[id].off);
-        fe_tag(f, fe_type_pointer(f, FT_VOID));
-        return;
-    }
     if (!f->in_const_init && ((id >= 0 && !linked_fn) || gid >= 0)) {
         int type = id >= 0 ? f->symbols.locals[id].type : f->symbols.globals[gid].type;
         int cb = id >= 0 ? f->symbols.locals[id].cb : f->symbols.globals[gid].cb;
@@ -10379,7 +10459,7 @@ static int fe_try_rhs_local(Fe *f, int min_prec) {
     int li = fe_find_loc(f, id);
     if (li < 0) { f->p = save; return 0; }
     struct FeLocal *lc = &f->symbols.locals[li];
-    if (lc->storage || lc->va || lc->cb ||
+    if (lc->storage || lc->cb ||
         (lc->type != FT_INT && lc->type != FT_UINT && lc->type != FT_LONG && lc->type != FT_ULONG)) {
         f->p = save; return 0;
     }
@@ -10670,7 +10750,7 @@ static void fe_discard_expr(Fe *f) {
             int li = fe_find_loc(f, id);
             if (li >= 0) {
                 struct FeLocal *lc = &f->symbols.locals[li];
-                if (!lc->storage && !lc->va && !lc->cb &&
+                if (!lc->storage && !lc->cb &&
                     (lc->type == FT_INT || lc->type == FT_UINT || lc->type == FT_LONG || lc->type == FT_ULONG)) {
                     int w = (lc->type == FT_INT || lc->type == FT_UINT) ? 4 : 8;
                     if (w == 4) fprintf(f->out, ".ld r0 r7 %d 4\n", lc->off);
@@ -12071,7 +12151,7 @@ static void fe_block_extern_object(Fe *f, const char *name, int type, int natura
     int symbol = fe_linked_symbol(f, link, unit);
     if (symbol < 0) return;
     f->symbols.block_symbols[symbol].weak |= attrs.weak;
-    int id = fe_add_loc(f, name, 0, 0, type, natural, cb);
+    int id = fe_add_loc(f, name, 0, type, natural, cb);
     if (id < 0) return;
     f->symbols.locals[id].storage = FE_LINKED_OBJECT;
     f->symbols.locals[id].off = symbol;
@@ -12096,7 +12176,7 @@ static void fe_block_static(Fe *f, const char *name, int type, int cb, int align
     if (fe_vm_type(f, type)) { f->err = 1; return; }
     int gid = fe_new_global(f);
     if (gid < 0) return;
-    int id = fe_add_loc(f, name, 0, 0, type, align, cb);
+    int id = fe_add_loc(f, name, 0, type, align, cb);
     if (id < 0) return;
     struct FeGlobal *g = &f->symbols.globals[gid];
     struct FeLocal *loc = &f->symbols.locals[id];
@@ -12162,15 +12242,6 @@ static void fe_assign_or_decl(Fe *f) {
     int external = fe_eat(f, "extern");
     int local_static = fe_eat(f, "static");
     if (fe_struct_def(f)) return;
-    if (!external && fe_eat(f, "va_list")) {
-        do {
-            char name[FE_NAME_CAP];
-            if (!fe_ident(f, name, sizeof(name))) { f->err = 1; return; }
-            fe_add_loc(f, name, 1, FE_VA_LOCAL, 0, 0, 0);
-        } while (!f->err && fe_eat(f, ","));
-        if (!fe_eat(f, ";")) f->err = 1;
-        return;
-    }
     int decl_align = 0, type_cb = 0, spec_external = 0;
     struct FeAttrs prefix = {0};
     int base = fe_decl_base_attrs(f, &decl_align, &type_cb, &spec_external, &prefix, FE_ATTR_OBJECT);
@@ -12204,7 +12275,7 @@ static void fe_assign_or_decl(Fe *f) {
                 if (fi < 0) return;
                 int prototype = fe_signature(f, -cb)->nargs >= 0 ? -cb :
                                 fe_visible_prototype(f, fi, fe_find_loc(f, name));
-                int id = fe_add_loc(f, name, 0, 0, 0, 0, prototype);
+                int id = fe_add_loc(f, name, 0, 0, 0, prototype);
                 if (id < 0) return;
                 f->symbols.locals[id].storage = FE_LINKED_FUNCTION;
                 f->symbols.locals[id].off = fi;
@@ -12251,7 +12322,7 @@ static void fe_assign_or_decl(Fe *f) {
             int fixed = size > FE_FRAME_SZ - at - (f->hw_stack ? 16 : 0) - headroom;
             if (!fixed && !vla) f->next_off = at;
             int words = !fixed && size ? fe_aligned(size, 8) / 8 : 1;
-            int id = fe_add_loc(f, name, words, 0, type, effective, cb);
+            int id = fe_add_loc(f, name, words, type, effective, cb);
             if (id < 0) return;
             int off = f->symbols.locals[id].off;
             if (vla) {
@@ -12994,6 +13065,61 @@ static uint64_t fe_num_bits(const struct FeNum *n, int fp) {
     return sign | (((uint64_t)(e - 1) << frac) + (n->hi >> (63 - frac)));
 }
 
+/* Whether the text from P to END names what a block declares: 2 for an object, a typedef or an enumerator,
+ * 1 for a tag, which may be one of the file. */
+static int fe_names_block(Fe *f, const char *p, const char *end) {
+    const char *save = f->p;
+    int found = 0;
+    for (f->p = p; f->p < end && found < 2; ) {
+        char name[FE_NAME_CAP];
+        int kind;
+        fe_ws(f);
+        if (isdigit((unsigned char)*f->p)) {
+            while (fe_ident_char(*f->p) || *f->p == '.') f->p++;
+        } else if (!fe_ident_char(*f->p)) f->p++;
+        else if (!fe_ident(f, name, sizeof name)) break;
+        else if (fe_tag_word(name)) found = 1;
+        else {
+            int id = fe_binding(f, name, &kind);
+            if (kind >= 0 && (kind == 0 ? f->symbols.locals[id].order : kind == 1 ? f->symbols.typedefs[id].order :
+                              f->symbols.enums[id].order) > f->symbols.file_order) found = 2;
+        }
+    }
+    f->p = save;
+    return found;
+}
+
+/* The initializers of static objects are compiled behind the program, where the names of a block are gone:
+ * one that has such a name is evaluated here. */
+static void fe_block_number(Fe *f, struct FeStore *s, int type) {
+    int names = f->cur_name ? fe_names_block(f, s->src, s->end) : 0;
+    if (!names || f->err) return;
+    int source, i = f->call.constant.nnums;
+    f->p = s->src;
+    int64_t value = fe_const_expr(f, 1, -1, 0, &source);
+    fe_ws(f);
+    if (!f->err && (f->p != s->end || !fe_const_arithmetic(source))) f->err = 1;
+    if (!f->err) {
+        fe_const_convert(f, source, fe_param_identity(f, type), value);
+        struct FeNum *nums = fe_reserve(f, f->call.constant.nums, &f->call.constant.num_cap, i, sizeof(*nums));
+        if (!nums) return;
+        f->call.constant.nums = nums;
+        nums[i] = f->call.constant.num;
+        s->reloc = f->call.constant.nnums = i + 1;
+    } else if (names == 1) f->err = 0;
+    f->p = s->end;
+}
+
+/* N as a constant expression, exact in every format that holds it. */
+static void fe_num_text(const struct FeNum *n, int fp, char *out, size_t size) {
+    const char *sign = n->neg ? "-" : "", *tail = fp == FE_FWIDE ? "L" : "";
+    if (n->cls == FE_NUM_FINITE)
+        snprintf(out, size, "%s0x%llx.%016llxp%d%s", sign, (unsigned long long)n->hi, (unsigned long long)n->lo, n->exp - 63, tail);
+    else if (n->cls == FE_NUM_ZERO) snprintf(out, size, "%s0.0%s", sign, tail);
+    else if (n->cls == FE_NUM_INF) snprintf(out, size, "%s1.0%s/0.0%s", sign, tail, tail);
+    else snprintf(out, size, "0.0%s/0.0%s", tail, tail);
+}
+
 static void fe_file_scalar(Fe *f, int gid, int off, int type, int cb, int field) {
     int i = fe_init_slot(f, gid, off, type);
     if (i < 0) return;
@@ -13014,6 +13140,7 @@ static void fe_file_scalar(Fe *f, int gid, int off, int type, int cb, int field)
             f->p++;
         }
         s->end = f->p;
+        fe_block_number(f, s, type);
     } else {
         int source, ptr = fe_type_is_pointer(type) || cb;
         int64_t value = fe_const_expr(f, 1, ptr ? i : -1, cb, &source);
@@ -13053,10 +13180,15 @@ static void fe_emit_global_init(Fe *f) {
         int fp = fe_type_fp(type), reloc = s->reloc;
         f->unit = s->unit;
         if (fp == FE_FWIDE) {
+            char number[80];
             f->p = s->src;
+            if (reloc) {
+                fe_num_text(&f->call.constant.nums[reloc - 1], fp, number, sizeof number);
+                f->p = number;
+            }
             fe_assign_value(f);
             fe_ws(f);
-            if (f->p != s->end) f->err = 1;
+            if (f->p != (reloc ? number + strlen(number) : s->end)) f->err = 1;
             fe_fp_convert(f, "r0", f->last_dbl, fp, f->last_uns);
         } else if (reloc < 0 || s->string) {
             if (s->string) fprintf(f->out, ".lea r0 __s%d\n", s->string - 1);
@@ -13842,6 +13974,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
         }
         f.symbols.nlocs = 0;
         f.cur_name = 0;
+        f.symbols.file_order = f.symbols.binding_order;
         if (fe_file_decl(&f)) continue;
         if (f.err) break;
         int ret_dbl = 0, ret_type = 0, ret_cb = 0, ret_record = 0;
@@ -13905,11 +14038,10 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
                 for (;;) {
                     if (fe_eat(&f, "...")) { variadic = 1; break; }
                     if (nparams >= FE_MAX_ARGS) { f.err = 1; break; }
-                    int cb = 0, is_va = fe_eat(&f, "va_list");
+                    int cb = 0;
                     char pname[FE_NAME_CAP]; pname[0] = 0;
-                    int type = is_va ? FT_VOID + FT_PTR : fe_param_shape(&f, pname, &cb);
-                    int palign = !is_va && f.call.types.named_align ? f.call.types.named_align : fe_type_align(&f, type);
-                    if (is_va) fe_ident(&f, pname, sizeof(pname));
+                    int type = fe_param_shape(&f, pname, &cb);
+                    int palign = f.call.types.named_align ? f.call.types.named_align : fe_type_align(&f, type);
                     int psz = fe_type_size(&f, type), arg_fp = fe_type_fp(type);
                     if (f.err || arg_fp == FE_FWIDE || (!psz && !fe_zero_sized(&f, type))) { f.err = 1; break; }
                     params[2 * nparams] = fe_param_identity(&f, type);
@@ -13919,8 +14051,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
                         param_record[nparams] = rs + 1;
                         has_record = 1;
                     }
-                    int psid = is_va ? FE_VA_PARAM : 0;
-                    if (pname[0] && fe_add_loc(&f, pname, 1, psid, type, palign, cb) < 0) break;
+                    if (pname[0] && fe_add_loc(&f, pname, 1, type, palign, cb) < 0) break;
                     if (arg_fp == FE_F64) pdbl_mask |= fe_host_arg_bit(nparams);
                     if (arg_fp == FE_F32) pflt_mask |= fe_host_arg_bit(nparams);
                     nparams++;
@@ -14482,6 +14613,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
     for (int si = 0; si < f.nstrs; si++) free(f.strings[si].bytes);
     free(f.strings);
     free(f.stores);
+    free(f.call.constant.nums);
     free(f.call.types.arrays);
     free(f.symbols.locals);
     free(f.symbols.globals);
