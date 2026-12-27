@@ -18,6 +18,14 @@ struct timespec { long tv_sec, tv_nsec; };
 #include "imports.h"
 #define stdout (*slot_stdout())
 #define errno (*__cx_errno_ptr())
+/* What snprintf.cx takes from its caller. */
+#include <stdarg.h>
+typedef __WCHAR_TYPE__ wchar_t;
+#ifdef P9_DARWIN
+#define EILSEQ 92
+#else
+#define EILSEQ 84
+#endif
 /* snprintf.cx tests a conversion letter with strchr; the bridge imports no string search,
  * so a local one stands in. */
 static const char *p9_strchr(const char *s, int c) {
@@ -28,7 +36,7 @@ static const char *p9_strchr(const char *s, int c) {
 }
 #define strchr p9_strchr
 /* Use the locked cx formatter, not host printf. It is a real variadic
- * function (va_list); snprintf.cx includes <stdarg.h> itself. */
+ * function (va_list). */
 #include "snprintf.cx"
 static int print_string(const char *fmt, const char *s) {
     char text[64];
