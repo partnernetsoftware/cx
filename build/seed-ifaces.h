@@ -268,19 +268,22 @@ const char *fe_setjmp_refusal(const char *body, const char *call);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_decl_check)
-/* CXIF v0 module cx_decl_check src-sha256 4761fd0a26e30203 -- generated, do not edit */
-#ifndef CXIF_cx_decl_check_4761fd0a26e30203
-#define CXIF_cx_decl_check_4761fd0a26e30203
+/* CXIF v0 module cx_decl_check src-sha256 4aae9bfa9b1c3c31 -- generated, do not edit */
+#ifndef CXIF_cx_decl_check_4aae9bfa9b1c3c31
+#define CXIF_cx_decl_check_4aae9bfa9b1c3c31
 enum { DC_TYPE = 1, DC_OBJECT, DC_FUNCTION, DC_ENUMERATOR, DC_PARAMETER };
 enum { DC_EXTERN = 1, DC_INIT = 2, DC_VOID = 4, DC_FN = 8, DC_UNSURE = 16 };
+enum { DC_WEAK = 32, DC_LOCAL = 64 };
 enum { DC_HASH = 4096, DC_DEPTH = 200, DC_KEYS = 256 };
 typedef struct { const char *name; int len, kind, flags, next; unsigned hash; } DcName;
-typedef struct { const char *p; const char *what, *at; int len; int lost; int depth; int scope; int nnames, cap_names; const char *word; int wlen, wkey; unsigned whash; DcName *names; int heads[DC_HASH]; } Dc;
+typedef struct { const char *name, *init, *end; int len, unit, flags; const char *weak; int word, group; } DcObject;
+typedef struct { const char *p; const char *what, *at; int len; int lost; int depth; int scope; int nnames, cap_names; const char *word; int wlen, wkey; unsigned whash; DcName *names; int unit; int weak; int objects, nobjects, cap_objects, group; DcObject *object; int heads[DC_HASH]; } Dc;
 typedef struct { int is_void, is_fn, unsure, is_static, is_extern, is_typedef, quals, record; } DcSpec;
 typedef struct { const char *name, *params; int len; unsigned hash; int fn, array, pointer; int open; } DcShape;
 enum { DC_START = 1, DC_DIGIT = 2, DC_WORD = DC_START | DC_DIGIT, DC_PLAIN = 4, DC_BLANK = 8, DC_COMMA = 16, DC_SEMI = 32, DC_ASK = 64, DC_COLON = 128, DC_OPEN = 256, DC_CLOSE = 512, DC_SPACE = 1024, DC_QUOTE = 2048 };
 enum { DC_K_HARD = 1, DC_K_QUAL = 2, DC_K_EXTENSION = 4, DC_K_ATOMIC = 8, DC_K_CALL = 16, DC_K_TYPE = 32, DC_K_VOID = 64, DC_K_STORAGE = 128, DC_K_FUNCTION = 256, DC_K_RECORD = 512, DC_K_TYPEOF = 1024, DC_K_LEADS = 2048, DC_K_STATEMENT = 4096, DC_K_ASM_WORD = 8192, DC_K_ASM = 1 << 14, DC_K_ASSERT = 1 << 15, DC_K_HEAD = 1 << 16, DC_K_FOR = 1 << 17, DC_K_DO = 1 << 18, DC_K_CASE = 1 << 19, DC_K_ELSE = 1 << 20, DC_K_ATTRIBUTE = 1 << 21, DC_K_EXTRA = DC_K_QUAL | DC_K_EXTENSION | DC_K_ATOMIC | DC_K_CALL, DC_K_DECLARES = DC_K_TYPE | DC_K_STORAGE | DC_K_FUNCTION | DC_K_RECORD | DC_K_TYPEOF | DC_K_LEADS };
 const char *dc_first_error(const char *text, int (*unit_at)(const char *), const char **at, int *len);
+void dc_weak_objects(char *text, int (*unit_at)(const char *), int (*rank)(int));
 #endif
 #endif
 
