@@ -1,13 +1,17 @@
 #pragma cx use tape_raise
-/* tools/check-tape-build-ir.cx -- Deterministic R4 Tape self-compile cost gate.
- * Measures Callgrind Ir and clean getrusage(RUSAGE_CHILDREN) minflt for default
- * vs --via-tape self-compilation, enforcing monotonic ceilings from
- * facts/tape-build-ir-ratchet.tsv; a ceiling goes up only through a reviewed raise row
- * (tools/tape_raise.cx), whose note sits in the notes column and names the row's version and commit.
+/* tools/check-tape-build-ir.cx -- the cost of compiling this compiler (R4), each back end against its own past.
+ * The previous public release and the candidate compile the same sources, once with the default back end and once
+ * with --via-tape.  For each back end the candidate may take at most the ceiling of
+ * facts/tape-build-ir-ratchet.tsv, in thousandths of what the previous release takes, of Cachegrind Ir and of minor
+ * page faults of a clean run.  A ratio of the two back ends would pass a slowdown of both; it is printed only.
+ * A ceiling goes down, except through a reviewed raise row (tools/tape_raise.cx), whose note sits in the notes
+ * column and names the row's version and commit.  The first row is 1050 for all four, so it cannot be a raise.
+ * --check hashes the two compilers and the sources itself and takes only measurements of those; TAG is the
+ * previous release, and each compiler must say the version it is passed as.
  * Usage:
  *   check-tape-build-ir --self-test
- *   check-tape-build-ir --collect <def|tape> <g3_bin> <out_tsv>
- *   check-tape-build-ir --check <def_tsv> <tape_tsv>
+ *   check-tape-build-ir --collect <def|tape> <cx_bin> <out_tsv>
+ *   check-tape-build-ir --check <tag> <prev_cx> <cand_cx> <prev_def_tsv> <prev_tape_tsv> <cand_def_tsv> <cand_tape_tsv>
  */
 
 enum {
@@ -16,47 +20,132 @@ enum {
     TBIR_PATH_LIM = 512
 };
 
+/* the ceilings of a row, in the order of the table */
+enum { DEF_IR, TAPE_IR, DEF_FLT, TAPE_FLT, NCAP };
+/* the four measurements, in the order of --check */
+enum { PREV_DEF, PREV_TAPE, CAND_DEF, CAND_TAPE, NSHARD };
+
+#define RATCHET_HEAD "version\tcommit\tdef_ir_max_milli\ttape_ir_max_milli\tdef_minflt_max_milli\ttape_minflt_max_milli\tnotes"
+#define SHARD_HEAD "backend\tir\tminflt\tbytes\tcompiler\tsources\n"
+#define COUNT_LIMIT 1000000000000000LL /* 1000 times a count, and a count times MILLI_LIMIT, fit in long long */
+#define MILLI_LIMIT 9000L
+#define FIRST_MILLI 1050L
+#define TABLE_LIMIT 262144
+/* one measurement: a clean run, then the counted one with the seconds that are left; its workflow step ends at 88 */
+#define COLLECT_SECONDS 85
+
+struct Shard {
+    long long ir, minflt, bytes;
+    char compiler[17], sources[17]; /* FNV-1a of the compiler file and of the sources it compiled, with their names */
+};
+
 static int within_milli(long long num, long long den, long max_milli) {
-    if (num <= 0 || den <= 0 || max_milli <= 0) return 0;
+    if (num <= 0 || den <= 0 || max_milli <= 0 || num > COUNT_LIMIT || den > COUNT_LIMIT || max_milli > MILLI_LIMIT) return 0;
     return num * 1000LL <= den * (long long)max_milli;
+}
+
+/* Cut LINE at its tabs: the number of columns, or -1 when there are more than MAX. */
+static int columns(char *line, char **col, int max) {
+    int n = 0;
+    for (char *p = line;; p++) {
+        if (n == max) return -1;
+        col[n++] = p;
+        p = strchr(p, '\t');
+        if (!p) return n;
+        *p = 0;
+    }
+}
+
+/* the whole of S is a decimal number from 1 to MAX, digits only */
+static int whole_number(const char *s, long long max, long long *v) {
+    long long x = 0;
+    if (*s < '1' || *s > '9') return 0;
+    for (; *s >= '0' && *s <= '9'; s++) {
+        x = x * 10 + (*s - '0');
+        if (x > max) return 0;
+    }
+    *v = x;
+    return *s == 0;
+}
+
+static int hex_of(const char *s, size_t least, size_t most) {
+    size_t n = strlen(s);
+    return n >= least && n <= most && strspn(s, "0123456789abcdef") == n;
+}
+
+/* The text of PATH with a zero after it: its length, or -1 when it cannot be read whole, does not fit in CAP or
+ * holds a zero byte. */
+static long read_whole(const char *path, char *buf, size_t cap) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    size_t n = fread(buf, 1, cap, f);
+    int bad = ferror(f);
+    if (fclose(f)) bad = 1;
+    if (bad || n == cap || memchr(buf, 0, n)) return -1;
+    buf[n] = 0;
+    return (long)n;
 }
 
 static char g_ir_why[192];
 static struct TapeRaise g_ir_raise[TAPE_RAISE_MAX];
 static int g_ir_nraise;
 
-/* Parse ratchet table from buffer; ceilings never go up except by a raise row live at CURRENT. */
-static int parse_ratchet_buf(const char *buf, const char *current, long *ir_cap_out, long *flt_cap_out) {
+/* Parse the table; ceilings never go up except by a raise row live at CURRENT.  CAP gets those in force. */
+static int parse_ratchet_buf(const char *buf, const char *current, long *cap) {
     const char *p = buf;
     int first = 1, rows = 0;
-    long prev_ir = 0, prev_flt = 0;
     g_ir_why[0] = 0;
     g_ir_nraise = 0;
     while (*p) {
         const char *ls = p;
         while (*p && *p != '\n') p++;
         const char *le = p;
-        if (*p == '\n') p++;
+        if (!*p) {
+            snprintf(g_ir_why, sizeof g_ir_why, "the last line is cut short");
+            return -1;
+        }
+        p++;
         if (ls == le || *ls == '#') continue;
-        if (first) { first = 0; continue; }
         char line[512];
         size_t n = (size_t)(le - ls);
-        if (n >= sizeof line) return -1;
+        if (n >= sizeof line) {
+            snprintf(g_ir_why, sizeof g_ir_why, "row %d too long", rows + 1);
+            return -1;
+        }
         memcpy(line, ls, n);
         line[n] = 0;
-        char ver[64], sha[64];
-        long ir_m = 0, flt_m = 0;
-        if (sscanf(line, "%63s\t%63s\t%ld\t%ld", ver, sha, &ir_m, &flt_m) != 4 || ir_m <= 0 || flt_m <= 0) {
-            snprintf(g_ir_why, sizeof g_ir_why, "row %d malformed", rows + 1);
+        if (first) {
+            first = 0;
+            if (!strcmp(line, RATCHET_HEAD)) continue;
+            snprintf(g_ir_why, sizeof g_ir_why, "other header");
             return -1;
         }
         const char *note = line;
-        for (int t = 0; t < 4 && note; t++) {
+        for (int t = 0; t < 2 + NCAP && note; t++) {
             note = strchr(note, '\t');
             if (note) note++;
         }
+        char cut[sizeof line], *col[3 + NCAP];
+        memcpy(cut, line, n + 1);
+        long v[NCAP], ver_n[3];
+        int bad = columns(cut, col, 3 + NCAP) != 3 + NCAP || !tape_raise_version(col[0], ver_n) || !hex_of(col[1], 7, 40);
+        for (int i = 0; !bad && i < NCAP; i++) {
+            long long x = 0;
+            bad = !whole_number(col[2 + i], MILLI_LIMIT, &x);
+            v[i] = (long)x;
+        }
+        if (bad) {
+            snprintf(g_ir_why, sizeof g_ir_why, "row %d malformed", rows + 1);
+            return -1;
+        }
+        const char *ver = col[0], *sha = col[1];
+        for (int i = 0; rows == 0 && i < NCAP; i++)
+            if (v[i] != FIRST_MILLI) {
+                snprintf(g_ir_why, sizeof g_ir_why, "the first row is not %ld for all", FIRST_MILLI);
+                return -1;
+            }
         int raise = 0;
-        if (rows > 0 && note) {
+        if (rows > 0) {
             if (g_ir_nraise == TAPE_RAISE_MAX) {
                 snprintf(g_ir_why, sizeof g_ir_why, "more than %d raise rows", TAPE_RAISE_MAX);
                 return -1;
@@ -68,47 +157,37 @@ static int parse_ratchet_buf(const char *buf, const char *current, long *ir_cap_
                 snprintf(g_ir_why, sizeof g_ir_why, "raise %s: note names %s %s", ver, r->version, r->commit);
                 return -1;
             }
-            long vals[2] = {ir_m, flt_m}, caps[2] = {prev_ir, prev_flt};
-            if (raise && !tape_raise_add(g_ir_raise, &g_ir_nraise, vals, caps, 2, g_ir_why, sizeof g_ir_why))
+            if (raise && !tape_raise_add(g_ir_raise, &g_ir_nraise, v, cap, NCAP, g_ir_why, sizeof g_ir_why))
                 return -1;
         }
-        if (rows > 0 && !raise && (ir_m > prev_ir || flt_m > prev_flt)) {
-            snprintf(g_ir_why, sizeof g_ir_why, "row %d widens a ceiling without a raise note", rows + 1);
-            return -1;
-        }
-        long seen[2] = {ir_m, flt_m};
-        tape_raise_row(g_ir_raise, g_ir_nraise, seen, 2);
-        prev_ir = ir_m;
-        prev_flt = flt_m;
+        for (int i = 0; rows > 0 && !raise && i < NCAP; i++)
+            if (v[i] > cap[i]) {
+                snprintf(g_ir_why, sizeof g_ir_why, "row %d widens a ceiling without a raise note", rows + 1);
+                return -1;
+            }
+        tape_raise_row(g_ir_raise, g_ir_nraise, v, NCAP);
+        memcpy(cap, v, sizeof v);
         rows++;
     }
-    if (rows == 0) return -1;
-    long final[2] = {prev_ir, prev_flt};
-    if (!tape_raise_close(g_ir_raise, g_ir_nraise, final, 2, g_ir_why, sizeof g_ir_why)) return -1;
-    if (ir_cap_out) *ir_cap_out = prev_ir;
-    if (flt_cap_out) *flt_cap_out = prev_flt;
-    return 0;
+    if (rows == 0) {
+        snprintf(g_ir_why, sizeof g_ir_why, "no row");
+        return -1;
+    }
+    return tape_raise_close(g_ir_raise, g_ir_nraise, cap, NCAP, g_ir_why, sizeof g_ir_why) ? 0 : -1;
 }
 
-static int load_ratchet(const char *path, long *ir_cap_out, long *flt_cap_out) {
+static int load_ratchet(const char *path, long *cap) {
     char current[64];
     if (!tape_raise_current(current, sizeof current)) {
         snprintf(g_ir_why, sizeof g_ir_why, "unreadable VERSION");
         return -1;
     }
-    FILE *f = fopen(path, "rb");
-    if (!f) return -1;
-    fseek(f, 0, 2);
-    long sz = ftell(f);
-    fseek(f, 0, 0);
-    if (sz <= 0 || sz > 262144) { fclose(f); return -1; }
-    char *buf = (char *)malloc((size_t)sz + 1);
-    if (!buf) { fclose(f); return -1; }
-    size_t rd = fread(buf, 1, (size_t)sz, f);
-    fclose(f);
-    buf[rd] = 0;
-    int rc = parse_ratchet_buf(buf, current, ir_cap_out, flt_cap_out);
-    free(buf);
+    static char buf[TABLE_LIMIT];
+    if (read_whole(path, buf, sizeof buf) < 0) {
+        snprintf(g_ir_why, sizeof g_ir_why, "not readable as a whole");
+        return -1;
+    }
+    int rc = parse_ratchet_buf(buf, current, cap);
     if (!rc) rc = tape_raise_notes(g_ir_raise, g_ir_nraise, current, g_ir_why, sizeof g_ir_why) ? 0 : -1;
     return rc;
 }
@@ -127,9 +206,10 @@ static int read_sources(char srcs[TBIR_MAX_SOURCES][256], int *out_n) {
         memcpy(srcs[n], line, len + 1);
         n++;
     }
+    int bad = ferror(f);
     fclose(f);
     *out_n = n;
-    return n > 0 ? 0 : -1;
+    return n > 0 && !bad ? 0 : -1;
 }
 
 /* Read child cumulative minor page faults (field 11, cminflt) from /proc/self/stat. */
@@ -156,12 +236,12 @@ static long read_cminflt(void) {
     return v;
 }
 
-static int run_with_minflt(char **av, long *minflt_out) {
+static int run_with_minflt(char **av, int seconds, long *minflt_out) {
     long f0 = read_cminflt();
     if (f0 < 0) return -1;
     char *out = 0;
     size_t out_n = 0;
-    int rc = cx_runv_timeout(av, 60, &out, &out_n);
+    int rc = cx_runv_timeout(av, seconds, &out, &out_n);
     free(out);
     long f1 = read_cminflt();
     if (rc != 0 || f1 < f0) return -1;
@@ -169,7 +249,7 @@ static int run_with_minflt(char **av, long *minflt_out) {
     return 0;
 }
 
-static long long parse_callgrind_ir(const char *path) {
+static long long counted_ir(const char *path) {
     FILE *f = fopen(path, "r");
     if (!f) return -1;
     char line[512];
@@ -181,6 +261,40 @@ static long long parse_callgrind_ir(const char *path) {
     }
     fclose(f);
     return ir;
+}
+
+/* FNV-1a of the bytes of PATH on top of H; 0 when it cannot be read */
+static int hash_file(const char *path, unsigned long long *h) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    static unsigned char b[65536];
+    size_t n;
+    while ((n = fread(b, 1, sizeof b, f)) > 0)
+        for (size_t i = 0; i < n; i++) *h = (*h ^ b[i]) * 0x100000001b3ULL;
+    int ok = !ferror(f);
+    fclose(f);
+    return ok;
+}
+
+/* SOURCES is of the names and the contents of the files that src/selfhost-sources.txt lists now. */
+static int hash_sources(char srcs[TBIR_MAX_SOURCES][256], int n, char *hex) {
+    unsigned long long h = 0xcbf29ce484222325ULL;
+    for (int i = 0; i < n; i++) {
+        for (const char *c = srcs[i];; c++) {
+            h = (h ^ (unsigned char)*c) * 0x100000001b3ULL;
+            if (!*c) break;
+        }
+        if (!hash_file(srcs[i], &h)) return 0;
+    }
+    snprintf(hex, 17, "%016llx", h);
+    return 1;
+}
+
+static int hash_compiler(const char *path, char *hex) {
+    unsigned long long h = 0xcbf29ce484222325ULL;
+    if (!hash_file(path, &h)) return 0;
+    snprintf(hex, 17, "%016llx", h);
+    return 1;
 }
 
 static int do_collect(const char *backend, const char *g3, const char *out_tsv) {
@@ -195,6 +309,13 @@ static int do_collect(const char *backend, const char *g3, const char *out_tsv) 
         fprintf(stderr, "TAPE_BUILD_IR FAIL read src/selfhost-sources.txt\n");
         return 1;
     }
+    char compiler[17], sources[17];
+    remove(out_tsv); /* a measurement that fails leaves none */
+    if (!hash_compiler(g3, compiler) || !hash_sources(srcs, nsrc, sources)) {
+        fprintf(stderr, "TAPE_BUILD_IR FAIL read the compiler or its sources\n");
+        return 1;
+    }
+    time_t start = time(0);
     const char *tmp_base = getenv("TMPDIR");
     char fallback_tmp[16];
     if (!tmp_base || !*tmp_base) {
@@ -210,7 +331,7 @@ static int do_collect(const char *backend, const char *g3, const char *out_tsv) 
     char out_bin[TBIR_PATH_LIM], cg_out[TBIR_PATH_LIM], cg_arg[TBIR_PATH_LIM];
     snprintf(out_bin, sizeof out_bin, "%s/out.bin", dir);
     snprintf(cg_out, sizeof cg_out, "%s/cg.out", dir);
-    snprintf(cg_arg, sizeof cg_arg, "--callgrind-out-file=%s", cg_out);
+    snprintf(cg_arg, sizeof cg_arg, "--cachegrind-out-file=%s", cg_out);
 
     /* 1. Clean run for getrusage(RUSAGE_CHILDREN) minflt */
     char *av_clean[TBIR_MAX_ARGV];
@@ -226,7 +347,7 @@ static int do_collect(const char *backend, const char *g3, const char *out_tsv) 
     av_clean[ac] = 0;
 
     long minflt = -1;
-    if (run_with_minflt(av_clean, &minflt) != 0 || minflt <= 0) {
+    if (run_with_minflt(av_clean, COLLECT_SECONDS / 2, &minflt) != 0 || minflt <= 0) {
         fprintf(stderr, "TAPE_BUILD_IR FAIL clean run backend=%s\n", backend);
         unlink(out_bin); rmdir(dir);
         return 1;
@@ -234,25 +355,27 @@ static int do_collect(const char *backend, const char *g3, const char *out_tsv) 
     struct stat st;
     long bytes = (stat(out_bin, &st) == 0) ? (long)st.st_size : 0;
 
-    /* 2. Callgrind run for deterministic Ir */
+    /* 2. Cachegrind counts the same instructions as Callgrind in about half the time */
     char *av_cg[TBIR_MAX_ARGV];
     int vc = 0;
     av_cg[vc++] = "valgrind";
-    av_cg[vc++] = "--tool=callgrind";
+    av_cg[vc++] = "--tool=cachegrind";
+    av_cg[vc++] = "--cache-sim=no";
     av_cg[vc++] = cg_arg;
     for (int i = 0; i < ac; i++) av_cg[vc++] = av_clean[i];
     av_cg[vc] = 0;
 
     char *out = 0;
     size_t out_n = 0;
-    int rc = cx_runv_timeout(av_cg, 240, &out, &out_n);
+    int rc = cx_runv_timeout(av_cg, COLLECT_SECONDS - (int)(time(0) - start), &out, &out_n);
     free(out);
-    long long ir = (rc == 0) ? parse_callgrind_ir(cg_out) : -1;
+    long long ir = (rc == 0) ? counted_ir(cg_out) : -1;
     unlink(out_bin);
     unlink(cg_out);
     rmdir(dir);
     if (rc != 0 || ir <= 0) {
-        fprintf(stderr, "TAPE_BUILD_IR FAIL callgrind backend=%s rc=%d ir=%lld\n", backend, rc, ir);
+        fprintf(stderr, "TAPE_BUILD_IR FAIL cachegrind backend=%s rc=%d%s ir=%lld\n", backend, rc,
+                rc == 124 ? " (out of time)" : "", ir);
         return 1;
     }
     FILE *of = fopen(out_tsv, "w");
@@ -260,151 +383,287 @@ static int do_collect(const char *backend, const char *g3, const char *out_tsv) 
         fprintf(stderr, "TAPE_BUILD_IR FAIL open %s\n", out_tsv);
         return 1;
     }
-    fprintf(of, "backend\tir\tminflt\tbytes\n%s\t%lld\t%ld\t%ld\n", backend, ir, minflt, bytes);
+    fprintf(of, SHARD_HEAD "%s\t%lld\t%ld\t%ld\t%s\t%s\n", backend, ir, minflt, bytes, compiler, sources);
     if (fclose(of) != 0) return 1;
-    printf("TAPE_BUILD_IR_COLLECT backend=%s ir=%lld minflt=%ld bytes=%ld\n", backend, ir, minflt, bytes);
+    printf("TAPE_BUILD_IR_COLLECT backend=%s ir=%lld minflt=%ld bytes=%ld compiler=%s sources=%s\n", backend, ir,
+           minflt, bytes, compiler, sources);
     return 0;
 }
 
-static int parse_collect_buf(const char *buf, const char *expect_backend,
-                             long long *ir_out, long *flt_out, long *bytes_out) {
-    const char *nl1 = strchr(buf, '\n');
-    if (!nl1) return -1;
-    size_t hlen = (size_t)(nl1 - buf);
-    if (hlen != 23 || strncmp(buf, "backend\tir\tminflt\tbytes", 23) != 0) return -1;
-    const char *row = nl1 + 1;
-    if (!*row) return -1;
-    const char *nl2 = strchr(row, '\n');
-    if (nl2 && nl2[1] != 0) return -1; /* strictly 1 data row */
-    char b[32];
-    long long ir = 0;
-    long flt = 0, bytes = 0;
-    if (sscanf(row, "%31s\t%lld\t%ld\t%ld", b, &ir, &flt, &bytes) != 4) return -1;
-    if (strcmp(b, expect_backend) != 0) return -1;
-    if (ir <= 0 || flt <= 0 || bytes <= 0) return -1;
-    if (ir_out) *ir_out = ir;
-    if (flt_out) *flt_out = flt;
-    if (bytes_out) *bytes_out = bytes;
+static int parse_collect_buf(const char *buf, const char *expect_backend, struct Shard *s) {
+    size_t head = strlen(SHARD_HEAD);
+    if (strncmp(buf, SHARD_HEAD, head)) return -1;
+    const char *row = buf + head, *nl = strchr(row, '\n');
+    if (!nl || nl[1]) return -1; /* exactly one data row */
+    char cut[256], *col[6];
+    size_t n = (size_t)(nl - row);
+    if (n >= sizeof cut) return -1;
+    memcpy(cut, row, n);
+    cut[n] = 0;
+    if (columns(cut, col, 6) != 6 || strcmp(col[0], expect_backend) || !whole_number(col[1], COUNT_LIMIT, &s->ir) ||
+        !whole_number(col[2], COUNT_LIMIT, &s->minflt) || !whole_number(col[3], COUNT_LIMIT, &s->bytes) ||
+        !hex_of(col[4], 16, 16) || !hex_of(col[5], 16, 16)) return -1;
+    strcpy(s->compiler, col[4]);
+    strcpy(s->sources, col[5]);
     return 0;
 }
 
-static int read_collect_tsv(const char *path, const char *expect_backend,
-                            long long *ir_out, long *flt_out, long *bytes_out) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return -1;
+static int read_collect_tsv(const char *path, const char *expect_backend, struct Shard *s) {
     char buf[512];
-    size_t rd = fread(buf, 1, sizeof buf - 1, f);
-    fclose(f);
-    buf[rd] = 0;
-    return parse_collect_buf(buf, expect_backend, ir_out, flt_out, bytes_out);
+    return read_whole(path, buf, sizeof buf) < 0 ? -1 : parse_collect_buf(buf, expect_backend, s);
 }
 
-static int do_check(const char *def_tsv, const char *tape_tsv) {
-    long ir_cap = 0, flt_cap = 0;
-    if (load_ratchet("facts/tape-build-ir-ratchet.tsv", &ir_cap, &flt_cap) != 0) {
+/* The measurements must be of the compiler PREV, of the compiler CAND and of SOURCES: 0, or what is wrong. */
+static const char *unbound(const struct Shard *s, const char *prev, const char *cand, const char *sources) {
+    if (!strcmp(prev, cand)) return "previous and candidate are one compiler";
+    for (int i = 0; i < NSHARD; i++) {
+        if (strcmp(s[i].compiler, i < CAND_DEF ? prev : cand))
+            return i < CAND_DEF ? "a previous measurement is not of the previous release" : "a candidate measurement is not of the candidate";
+        if (strcmp(s[i].sources, sources)) return "a measurement is not of the current sources";
+    }
+    return 0;
+}
+
+/* TEXT is what "cx --version" prints; TAG is vX.Y.Z */
+static int says_version(const char *text, const char *tag) {
+    size_t n = strlen(tag);
+    return n > 1 && tag[0] == 'v' && !strncmp(text, "cx ", 3) && !strncmp(text + 3, tag + 1, n - 1) &&
+           (text[n + 2] == ' ' || text[n + 2] == '\n');
+}
+
+static int compiler_is(const char *path, const char *tag) {
+    char *av[] = {(char *)path, "--version", 0}, *out = 0;
+    size_t n = 0;
+    char text[128];
+    int rc = cx_runv_timeout(av, 5, &out, &n);
+    snprintf(text, sizeof text, "%.*s", (int)(out ? n : 0), out ? out : "");
+    free(out);
+    return !rc && says_version(text, tag);
+}
+
+/* OVER[i] is 1 when the candidate is above ceiling i; the result is how many are. */
+static int judge(const struct Shard *s, const long *cap, int *over) {
+    over[DEF_IR] = !within_milli(s[CAND_DEF].ir, s[PREV_DEF].ir, cap[DEF_IR]);
+    over[TAPE_IR] = !within_milli(s[CAND_TAPE].ir, s[PREV_TAPE].ir, cap[TAPE_IR]);
+    over[DEF_FLT] = !within_milli(s[CAND_DEF].minflt, s[PREV_DEF].minflt, cap[DEF_FLT]);
+    over[TAPE_FLT] = !within_milli(s[CAND_TAPE].minflt, s[PREV_TAPE].minflt, cap[TAPE_FLT]);
+    return over[DEF_IR] + over[TAPE_IR] + over[DEF_FLT] + over[TAPE_FLT];
+}
+
+static double delta_pct(long long now, long long before) { return ((double)now / (double)before - 1.0) * 100.0; }
+
+static int do_check(const char *tag, const char *prev_cx, const char *cand_cx, char **path) {
+    long cap[NCAP];
+    if (load_ratchet("facts/tape-build-ir-ratchet.tsv", cap) != 0) {
         fprintf(stderr, "TAPE_BUILD_IR FAIL facts/tape-build-ir-ratchet.tsv refused: %s\n", g_ir_why);
         return 1;
     }
     char raise_sum[256];
     tape_raise_summary(g_ir_raise, g_ir_nraise, raise_sum, sizeof raise_sum);
-    long long def_ir = 0, tape_ir = 0;
-    long def_flt = 0, tape_flt = 0, def_b = 0, tape_b = 0;
-    if (read_collect_tsv(def_tsv, "def", &def_ir, &def_flt, &def_b) != 0 ||
-        read_collect_tsv(tape_tsv, "tape", &tape_ir, &tape_flt, &tape_b) != 0) {
-        fprintf(stderr, "TAPE_BUILD_IR FAIL invalid or mismatched shards\n");
+    struct Shard s[NSHARD];
+    for (int i = 0; i < NSHARD; i++)
+        if (read_collect_tsv(path[i], i == PREV_DEF || i == CAND_DEF ? "def" : "tape", &s[i]) != 0) {
+            fprintf(stderr, "TAPE_BUILD_IR FAIL %s is not a measurement of its back end\n", path[i]);
+            return 1;
+        }
+    char srcs[TBIR_MAX_SOURCES][256], prev[17], cand[17], sources[17], current[64];
+    int nsrc = 0;
+    if (read_sources(srcs, &nsrc) || !hash_sources(srcs, nsrc, sources) || !hash_compiler(prev_cx, prev) ||
+        !hash_compiler(cand_cx, cand) || !tape_raise_current(current, sizeof current)) {
+        fprintf(stderr, "TAPE_BUILD_IR FAIL read the compilers or the current sources\n");
         return 1;
     }
-    int ir_ok = within_milli(tape_ir, def_ir, ir_cap);
-    int flt_ok = within_milli(tape_flt, def_flt, flt_cap);
-    printf("TAPE_BUILD_IR %s def_ir=%lld tape_ir=%lld ir_ratio=%.6f ir_cap_milli=%ld def_minflt=%ld tape_minflt=%ld minflt_ratio=%.6f minflt_cap_milli=%ld R4_IR=%s R4_MINFLT=%s %s\n",
-           (ir_ok && flt_ok) ? "PASS" : "FAIL",
-           def_ir, tape_ir, (double)tape_ir / (double)def_ir, ir_cap,
-           def_flt, tape_flt, (double)tape_flt / (double)def_flt, flt_cap,
-           ir_ok ? "PASS" : "FAIL", flt_ok ? "PASS" : "FAIL", raise_sum);
-    return (ir_ok && flt_ok) ? 0 : 1;
+    if (!compiler_is(prev_cx, tag) || !compiler_is(cand_cx, current) || !strcmp(tag, current)) {
+        fprintf(stderr, "TAPE_BUILD_IR FAIL %s is not %s, or %s is not %s\n", prev_cx, tag, cand_cx, current);
+        return 1;
+    }
+    const char *why = unbound(s, prev, cand, sources);
+    if (why) {
+        fprintf(stderr, "TAPE_BUILD_IR FAIL %s\n", why);
+        return 1;
+    }
+    int over[NCAP], bad = judge(s, cap, over);
+    static const char *const name[2] = {"def", "tape"};
+    for (int b = 0; b < 2; b++) {
+        const struct Shard *p = &s[PREV_DEF + b], *c = &s[CAND_DEF + b];
+        printf("TAPE_BUILD_IR %s backend=%s prev_ir=%lld cand_ir=%lld %s_delta_pct=%.3f ir_cap_milli=%ld prev_minflt=%lld cand_minflt=%lld %s_minflt_delta_pct=%.3f minflt_cap_milli=%ld R4_IR=%s R4_MINFLT=%s\n",
+               over[DEF_IR + b] || over[DEF_FLT + b] ? "FAIL" : "PASS", name[b], p->ir, c->ir, name[b],
+               delta_pct(c->ir, p->ir), cap[DEF_IR + b], p->minflt, c->minflt, name[b], delta_pct(c->minflt, p->minflt),
+               cap[DEF_FLT + b], over[DEF_IR + b] ? "FAIL" : "PASS", over[DEF_FLT + b] ? "FAIL" : "PASS");
+    }
+    printf("TAPE_BUILD_IR %s over=%d tape_to_def prev=%.6f cand=%.6f (not judged) %s\n", bad ? "FAIL" : "PASS", bad,
+           (double)s[PREV_TAPE].ir / (double)s[PREV_DEF].ir, (double)s[CAND_TAPE].ir / (double)s[CAND_DEF].ir, raise_sum);
+    return bad ? 1 : 0;
+}
+
+static int g_cases;
+static int case_fail(const char *kind, const char *name, const char *got) {
+    fprintf(stderr, "TAPE_BUILD_IR_SELFTEST FAIL %s: %s (%s)\n", kind, name, got);
+    return 1;
 }
 
 static int do_selftest(void) {
-    long ir_cap = 0, flt_cap = 0;
-    if (load_ratchet("facts/tape-build-ir-ratchet.tsv", &ir_cap, &flt_cap) != 0) {
-        fprintf(stderr, "TAPE_BUILD_IR_SELFTEST FAIL facts/tape-build-ir-ratchet.tsv refused: %s\n", g_ir_why);
-        return 1;
-    }
+    long real[NCAP];
+    if (load_ratchet("facts/tape-build-ir-ratchet.tsv", real) != 0)
+        return case_fail("table", "facts/tape-build-ir-ratchet.tsv", g_ir_why);
     char raise_sum[256];
     tape_raise_summary(g_ir_raise, g_ir_nraise, raise_sum, sizeof raise_sum);
-    /* Neg 1: ir +1 milli over cap must fail */
-    if (!within_milli(ir_cap, 1000, ir_cap) || within_milli(ir_cap + 1, 1000, ir_cap)) {
-        fprintf(stderr, "TAPE_BUILD_IR_SELFTEST FAIL neg_ir\n");
-        return 1;
-    }
-    /* Neg 2: minflt +1 milli over cap must fail */
-    if (!within_milli(flt_cap, 1000, flt_cap) || within_milli(flt_cap + 1, 1000, flt_cap)) {
-        fprintf(stderr, "TAPE_BUILD_IR_SELFTEST FAIL neg_minflt\n");
-        return 1;
-    }
-    /* Neg 3: widening ratchet must fail */
-    const char *bad_widen =
-        "version\tcommit\tcompile_ir_max_milli\tminflt_max_milli\tnotes\n"
-        "v0.5.136\tb66def21\t1073\t3082\tbase\n"
-        "v0.5.137\tdeadbeef\t1074\t3082\twidened\n";
-    if (parse_ratchet_buf(bad_widen, "v0.5.137", 0, 0) == 0) {
-        fprintf(stderr, "TAPE_BUILD_IR_SELFTEST FAIL neg_widen\n");
-        return 1;
-    }
-    /* Raise rows: a live raise lifts the minflt ceiling; a missing approver, an expired raise still in
-     * force and a note naming another commit are refused by name; an expired raise brought back passes. */
-    const char *head = "version\tcommit\tcompile_ir_max_milli\tminflt_max_milli\tnotes\n"
-                       "v0.5.136\ta562ef6a\t1073\t2657\tbase\n";
-    static const struct { const char *rows, *current, *want; long flt; } raise[] = {
-        {"v0.5.148\t4e6f7c49\t1073\t2700\tkind=raise;version=v0.5.148;commit=4e6f7c49;approver=cc;expires=v0.5.149;reason=r\n",
-         "v0.5.148", 0, 2700},
-        {"v0.5.148\t4e6f7c49\t1073\t2700\tkind=raise;version=v0.5.148;commit=4e6f7c49;expires=v0.5.149;reason=r\n",
-         "v0.5.148", "missing approver", 0},
-        {"v0.5.148\t4e6f7c49\t1073\t2700\tkind=raise;version=v0.5.148;commit=4e6f7c49;approver=cc;expires=v0.5.149;reason=r\n",
-         "v0.5.149", "expired at v0.5.149", 0},
-        {"v0.5.148\t4e6f7c49\t1073\t2700\tkind=raise;version=v0.5.148;commit=4e6f7c49;approver=cc;expires=v0.5.149;reason=r\n"
-         "v0.5.149\t9a7f2d91\t1073\t2650\tback\n",
-         "v0.5.149", 0, 2650},
-        {"v0.5.148\t9a7f2d91\t1073\t2700\tkind=raise;version=v0.5.148;commit=4e6f7c49;approver=cc;expires=v0.5.149;reason=r\n",
-         "v0.5.148", "note names", 0},
-        {"v0.5.148\t4e6f7c49\t1073\tx2700\tkind=raise;version=v0.5.148;commit=4e6f7c49;approver=cc;expires=v0.5.149;reason=r\n",
-         "v0.5.148", "malformed", 0},
+
+    /* the candidate against the previous release, in thousandths of it, under ceilings of 1050; EXTRA counts are
+     * added after that.  OVER is the ceilings that must be named, one bit each. */
+    static const struct { const char *name; int milli[NCAP], extra[NCAP], over; } growth[] = {
+        {"default 5.1% more", {1051, 1000, 1000, 1000}, {0}, 1 << DEF_IR},
+        {"Tape 5.1% more", {1000, 1051, 1000, 1000}, {0}, 1 << TAPE_IR},
+        {"both 6% more, the ratio of the two unchanged", {1060, 1060, 1000, 1000}, {0}, 1 << DEF_IR | 1 << TAPE_IR},
+        {"both 4.9% more", {1049, 1049, 1000, 1000}, {0}, 0},
+        {"both exactly at the ceiling", {1050, 1050, 1050, 1050}, {0}, 0},
+        {"default one instruction above", {1050, 1050, 1000, 1000}, {1, 0, 0, 0}, 1 << DEF_IR},
+        {"Tape one instruction above", {1050, 1050, 1000, 1000}, {0, 1, 0, 0}, 1 << TAPE_IR},
+        {"default one page fault above", {1000, 1000, 1050, 1050}, {0, 0, 1, 0}, 1 << DEF_FLT},
+        {"Tape one page fault above", {1000, 1000, 1050, 1050}, {0, 0, 0, 1}, 1 << TAPE_FLT},
+        {"default 20% less, Tape as before", {800, 1000, 1000, 1000}, {0}, 0},
+        {"default 20% less, Tape 5.1% more", {800, 1051, 1000, 1000}, {0}, 1 << TAPE_IR},
+        {"everything unchanged", {1000, 1000, 1000, 1000}, {0}, 0},
     };
-    for (size_t i = 0; i < sizeof raise / sizeof raise[0]; i++) {
-        char text[1024];
-        long ic = 0, fc = 0;
-        snprintf(text, sizeof text, "%s%s", head, raise[i].rows);
-        int rc = parse_ratchet_buf(text, raise[i].current, &ic, &fc);
-        if (raise[i].want ? rc == 0 || !strstr(g_ir_why, raise[i].want) : rc != 0 || fc != raise[i].flt) {
-            fprintf(stderr, "TAPE_BUILD_IR_SELFTEST FAIL neg_raise case %d: %s\n", (int)i, g_ir_why);
-            return 1;
+    static const long at5[NCAP] = {1050, 1050, 1050, 1050};
+    for (size_t i = 0; i < sizeof growth / sizeof growth[0]; i++, g_cases++) {
+        struct Shard s[NSHARD] = {{23000000000LL, 8000, 1, "", ""}, {24000000000LL, 14000, 1, "", ""}};
+        s[CAND_DEF].ir = s[PREV_DEF].ir / 1000 * growth[i].milli[DEF_IR] + growth[i].extra[DEF_IR];
+        s[CAND_TAPE].ir = s[PREV_TAPE].ir / 1000 * growth[i].milli[TAPE_IR] + growth[i].extra[TAPE_IR];
+        s[CAND_DEF].minflt = s[PREV_DEF].minflt / 1000 * growth[i].milli[DEF_FLT] + growth[i].extra[DEF_FLT];
+        s[CAND_TAPE].minflt = s[PREV_TAPE].minflt / 1000 * growth[i].milli[TAPE_FLT] + growth[i].extra[TAPE_FLT];
+        int over[NCAP], got = 0;
+        judge(s, at5, over);
+        for (int k = 0; k < NCAP; k++) got |= over[k] << k;
+        if (got != growth[i].over) return case_fail("growth", growth[i].name, got ? "too many or other ceilings" : "accepted");
+    }
+    if (within_milli(COUNT_LIMIT + 1, COUNT_LIMIT, MILLI_LIMIT) || !within_milli(COUNT_LIMIT, COUNT_LIMIT, 1000))
+        return case_fail("growth", "a count that overflows", "accepted");
+    g_cases++;
+
+    /* the measurements against the compilers and sources at hand: A is the previous release, B the candidate, S the
+     * current sources; T are older sources */
+#define A "aaaaaaaaaaaaaaaa"
+#define B "bbbbbbbbbbbbbbbb"
+#define S "5555555555555555"
+#define T "7777777777777777"
+    static const struct { const char *name, *compiler[NSHARD], *sources[NSHARD], *cand, *want; } bind[] = {
+        {"the right ones", {A, A, B, B}, {S, S, S, S}, B, 0},
+        {"both pairs exchanged", {B, B, A, A}, {S, S, S, S}, B, "not of the previous release"},
+        {"all four of the previous release", {A, A, A, A}, {S, S, S, S}, B, "not of the candidate"},
+        {"all four of the candidate", {B, B, B, B}, {S, S, S, S}, B, "not of the previous release"},
+        {"all four of the same older sources", {A, A, B, B}, {T, T, T, T}, B, "not of the current sources"},
+        {"the candidate of older sources", {A, A, B, B}, {S, S, T, T}, B, "not of the current sources"},
+        {"one of older sources", {A, A, B, B}, {S, S, S, T}, B, "not of the current sources"},
+        {"one previous of the candidate", {A, B, B, B}, {S, S, S, S}, B, "not of the previous release"},
+        {"one candidate of the previous release", {A, A, B, A}, {S, S, S, S}, B, "not of the candidate"},
+        {"one compiler passed as both", {A, A, A, A}, {S, S, S, S}, A, "one compiler"},
+    };
+    for (size_t i = 0; i < sizeof bind / sizeof bind[0]; i++, g_cases++) {
+        struct Shard s[NSHARD];
+        for (int k = 0; k < NSHARD; k++) {
+            strcpy(s[k].compiler, bind[i].compiler[k]);
+            strcpy(s[k].sources, bind[i].sources[k]);
         }
+        const char *got = unbound(s, A, bind[i].cand, S);
+        if (bind[i].want ? !got || !strstr(got, bind[i].want) : got != 0)
+            return case_fail("measurements", bind[i].name, got ? got : "accepted");
     }
-    if (!tape_raise_selftest()) {
-        fprintf(stderr, "TAPE_BUILD_IR_SELFTEST FAIL raise notes\n");
-        return 1;
+    if (!says_version("cx 0.5.158 (logic)\n", "v0.5.158") || says_version("cx 0.5.158 (logic)\n", "v0.5.15") ||
+        says_version("cx 0.5.158 (logic)\n", "v0.5.157") || says_version("cx 0.5.158 (logic)\n", ""))
+        return case_fail("measurements", "the version a compiler says", "misread");
+    g_cases++;
+
+    /* the file of one measurement */
+#define ROW "\t14541585134\t6835\t2300000\t" A "\t" S "\n"
+    static const struct { const char *name, *text, *backend; int want; } file[] = {
+        {"default", SHARD_HEAD "def" ROW, "def", 0},
+        {"Tape", SHARD_HEAD "tape" ROW, "tape", 0},
+        {"default passed as Tape", SHARD_HEAD "def" ROW, "tape", -1},
+        {"Tape passed as default", SHARD_HEAD "tape" ROW, "def", -1},
+        {"two rows", SHARD_HEAD "def" ROW "def" ROW, "def", -1},
+        {"no row", SHARD_HEAD, "def", -1},
+        {"no final newline", SHARD_HEAD "def\t1\t1\t1\t" A "\t" S, "def", -1},
+        {"no compiler", "backend\tir\tminflt\tbytes\ndef\t1\t1\t1\n", "def", -1},
+        {"short hash", SHARD_HEAD "def\t1\t1\t1\taaaa\t" S "\n", "def", -1},
+        {"no instructions", SHARD_HEAD "def\t0\t1\t1\t" A "\t" S "\n", "def", -1},
+        {"instructions with junk after", SHARD_HEAD "def\t1050junk\t1\t1\t" A "\t" S "\n", "def", -1},
+        {"instructions with a sign", SHARD_HEAD "def\t+1\t1\t1\t" A "\t" S "\n", "def", -1},
+        {"a column more", SHARD_HEAD "def\t1\t1\t1\t" A "\t" S "\t1\n", "def", -1},
+        {"too many instructions", SHARD_HEAD "def\t1000000000000001\t1\t1\t" A "\t" S "\n", "def", -1},
+    };
+    for (size_t i = 0; i < sizeof file / sizeof file[0]; i++, g_cases++) {
+        struct Shard s;
+        if (parse_collect_buf(file[i].text, file[i].backend, &s) != file[i].want)
+            return case_fail("file", file[i].name, file[i].want ? "accepted" : "refused");
     }
-    /* Neg 4: duplicate def passed as tape must fail */
-    const char *sample_def = "backend\tir\tminflt\tbytes\ndef\t14541585134\t6835\t2300000\n";
-    const char *sample_tape = "backend\tir\tminflt\tbytes\ntape\t15293960608\t20061\t3400000\n";
-    if (parse_collect_buf(sample_def, "tape", 0, 0, 0) == 0) {
-        fprintf(stderr, "TAPE_BUILD_IR_SELFTEST FAIL neg_dup_def\n");
-        return 1;
+
+    /* the table: every ceiling may go down only; a live raise lifts its own */
+#define NOTE(who) "kind=raise;version=v0.5.160;commit=4e6f7c49;" who "expires=v0.5.161;reason=r\n"
+#define ONE(a, b, c, d) RATCHET_HEAD "\nv0.5.159\ta562ef6a\t" a "\t" b "\t" c "\t" d "\tbase\n"
+#define BASE RATCHET_HEAD "\nv0.5.159\ta562ef6a\t1050\t1050\t1050\t1050\tbase\n"
+    static const struct { const char *name, *text, *current, *want; long cap[NCAP]; } table[] = {
+        {"one row", BASE, "v0.5.160", 0, {1050, 1050, 1050, 1050}},
+        {"all lower", BASE "v0.5.160\tb0b0b0b\t1040\t1030\t1020\t1010\tlower\n", "v0.5.160", 0, {1040, 1030, 1020, 1010}},
+        {"default Ir widened", BASE "v0.5.160\tb0b0b0b\t1051\t1050\t1050\t1050\tx\n", "v0.5.160", "widens", {0}},
+        {"Tape Ir widened", BASE "v0.5.160\tb0b0b0b\t1050\t1051\t1050\t1050\tx\n", "v0.5.160", "widens", {0}},
+        {"default minflt widened", BASE "v0.5.160\tb0b0b0b\t1050\t1050\t1051\t1050\tx\n", "v0.5.160", "widens", {0}},
+        {"Tape minflt widened", BASE "v0.5.160\tb0b0b0b\t1050\t1050\t1050\t1051\tx\n", "v0.5.160", "widens", {0}},
+        {"the table of the ratio", "version\tcommit\tcompile_ir_max_milli\tminflt_max_milli\tnotes\nv0.5.148\ta\t985\t2657\tx\n",
+         "v0.5.160", "other header", {0}},
+        {"live raise of the last ceiling", BASE "v0.5.160\t4e6f7c49\t1050\t1050\t1050\t1080\t" NOTE("approver=cc;"), "v0.5.160", 0,
+         {1050, 1050, 1050, 1080}},
+        {"raise without approver", BASE "v0.5.160\t4e6f7c49\t1050\t1050\t1050\t1080\t" NOTE(""), "v0.5.160", "missing approver", {0}},
+        {"expired raise", BASE "v0.5.160\t4e6f7c49\t1050\t1050\t1050\t1080\t" NOTE("approver=cc;"), "v0.5.161",
+         "expired at v0.5.161", {0}},
+        {"expired raise brought back", BASE "v0.5.160\t4e6f7c49\t1050\t1050\t1050\t1080\t" NOTE("approver=cc;")
+         "v0.5.161\tb0b0b0b\t1050\t1050\t1050\t1050\tback\n", "v0.5.161", 0, {1050, 1050, 1050, 1050}},
+        {"raise that names another commit", BASE "v0.5.160\t9a7f2d91\t1050\t1050\t1050\t1080\t" NOTE("approver=cc;"), "v0.5.160",
+         "note names", {0}},
+        {"not a number", BASE "v0.5.160\tb0b0b0b\t1050\tx1050\t1050\t1050\tx\n", "v0.5.160", "malformed", {0}},
+        {"first row looser by one", ONE("1051", "1050", "1050", "1050"), "v0.5.160", "first row", {0}},
+        {"first row looser by one, last column", ONE("1050", "1050", "1050", "1051"), "v0.5.160", "first row", {0}},
+        {"first row stricter", ONE("1050", "1040", "1050", "1050"), "v0.5.160", "first row", {0}},
+        {"junk after the last ceiling", ONE("1050", "1050", "1050", "1050junk"), "v0.5.160", "malformed", {0}},
+        {"junk after an inner ceiling", ONE("1050", "1050 ", "1050", "1050"), "v0.5.160", "malformed", {0}},
+        {"a sign", ONE("+1050", "1050", "1050", "1050"), "v0.5.160", "malformed", {0}},
+        {"a space before", ONE("1050", "1050", " 1050", "1050"), "v0.5.160", "malformed", {0}},
+        {"a leading zero", ONE("01050", "1050", "1050", "1050"), "v0.5.160", "malformed", {0}},
+        {"an empty ceiling", ONE("1050", "", "1050", "1050"), "v0.5.160", "malformed", {0}},
+        {"a column more", ONE("1050", "1050", "1050", "1050\t1050"), "v0.5.160", "malformed", {0}},
+        {"no notes column", RATCHET_HEAD "\nv0.5.159\ta562ef6a\t1050\t1050\t1050\t1050\n", "v0.5.160", "malformed", {0}},
+        {"commit that is none", RATCHET_HEAD "\nv0.5.159\tx\t1050\t1050\t1050\t1050\tbase\n", "v0.5.160", "malformed", {0}},
+        {"version that is none", RATCHET_HEAD "\n0.5.159\ta562ef6a\t1050\t1050\t1050\t1050\tbase\n", "v0.5.160", "malformed", {0}},
+        {"last line cut short", BASE "v0.5.160\tb0b0b0b\t1040\t1040\t1040\t1040\tlow", "v0.5.160", "cut short", {0}},
+        {"header only", RATCHET_HEAD "\n", "v0.5.160", "no row", {0}},
+        {"empty", "", "v0.5.160", "no row", {0}},
+        {"a ceiling of ten times", BASE "v0.5.160\tb0b0b0b\t1050\t10000\t1050\t1050\tx\n", "v0.5.160", "malformed", {0}},
+    };
+    for (size_t i = 0; i < sizeof table / sizeof table[0]; i++, g_cases++) {
+        long cap[NCAP];
+        int rc = parse_ratchet_buf(table[i].text, table[i].current, cap);
+        if (table[i].want ? rc == 0 || !strstr(g_ir_why, table[i].want) : rc != 0 || memcmp(cap, table[i].cap, sizeof cap))
+            return case_fail("table", table[i].name, rc ? g_ir_why : "accepted, or other ceilings");
     }
-    /* Neg 5: swapped tape passed as def must fail */
-    if (parse_collect_buf(sample_tape, "def", 0, 0, 0) == 0) {
-        fprintf(stderr, "TAPE_BUILD_IR_SELFTEST FAIL neg_swap\n");
-        return 1;
+    /* a table that cannot be read: a directory gives a read error, the other file is longer than the limit */
+    static const char *const unreadable[] = {"src", "src/cx_main.cx", "src/no-such-table.tsv"};
+    for (int i = 0; i < 3; i++, g_cases++) {
+        long cap[NCAP];
+        if (load_ratchet(unreadable[i], cap) == 0 || !strstr(g_ir_why, "not readable as a whole"))
+            return case_fail("table", unreadable[i], "read");
     }
-    printf("TAPE_BUILD_IR_SELFTEST PASS ir_cap=%ld minflt_cap=%ld neg_ir=PASS neg_minflt=PASS neg_widen=PASS neg_dup_def=PASS neg_swap=PASS neg_raise=PASS %s\n",
-           ir_cap, flt_cap, raise_sum);
+    if (!tape_raise_selftest()) return case_fail("table", "raise notes", "refused");
+    g_cases++;
+    printf("TAPE_BUILD_IR_SELFTEST PASS cases=%d caps=%ld,%ld,%ld,%ld %s\n", g_cases, real[DEF_IR], real[TAPE_IR],
+           real[DEF_FLT], real[TAPE_FLT], raise_sum);
     return 0;
 }
 
+/* check-mutation passes a scratch directory after --self-test; nothing is written there */
 int main(int argc, char **argv) {
-    if (argc == 2 && strcmp(argv[1], "--self-test") == 0) return do_selftest();
+    if ((argc == 2 || argc == 3) && strcmp(argv[1], "--self-test") == 0) return do_selftest();
     if (argc == 5 && strcmp(argv[1], "--collect") == 0) return do_collect(argv[2], argv[3], argv[4]);
-    if (argc == 4 && strcmp(argv[1], "--check") == 0) return do_check(argv[2], argv[3]);
-    fprintf(stderr, "usage: check-tape-build-ir --self-test | --collect <def|tape> <g3> <out_tsv> | --check <def_tsv> <tape_tsv>\n");
+    if (argc == 9 && strcmp(argv[1], "--check") == 0) return do_check(argv[2], argv[3], argv[4], argv + 5);
+    fprintf(stderr, "usage: check-tape-build-ir --self-test | --collect <def|tape> <cx_bin> <out_tsv> | --check <tag> <prev_cx> <cand_cx> <prev_def_tsv> <prev_tape_tsv> <cand_def_tsv> <cand_tape_tsv>\n");
     return 2;
 }
