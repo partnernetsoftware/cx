@@ -4,6 +4,7 @@
  * Linux-only sections (3c reads /proc/self/maps, 5b the CXTB block cache) print
  * an explicit SKIP line on macOS instead of passing silently.
  */
+#pragma cx use sys.posix
 #pragma cx use sys.proc
 
 /* The host target this gate was built for; `cx run --check` runs on it. */
@@ -54,6 +55,40 @@ static int check_red(char *cx, const char *scr, const char *name, const char *sr
     return 0;
 }
 
+/* A program that faults ends as wanted: with this code, or by this signal, and with this text, or without
+ * a word of the checker.  A program that prints a line "WANT ..." states the text by itself. */
+static int check_fault(char *cx, const char *scr, const char *name, const char *src, const char *want, int code, int sig) {
+    char path[512], out[2048], own[256];
+    if (cx_fmt(path, sizeof path, "%s/%s.c", scr, name) || write_src(path, src)) return -1;
+    char *av[] = { cx, "run", "--check", path, 0 };
+    sy_spawn_t opts;
+    sy_exit_t st;
+    sy_spawn_init(&opts);
+    opts.argv = av;
+    opts.env = environ;
+    int cut = 0;
+    out[0] = 0;
+    int rc = sy_proc_run_capture(&opts, out, sizeof out, &cut, &st);
+    unlink(path);
+    const char *said = strstr(out, "cx-check:"), *line = strstr(out, "WANT ");
+    int ok = !rc && !cut && (sig ? st.sig == sig : !st.sig && st.code == code);
+    if (!want) ok = ok && !said;
+    else ok = ok && said && strstr(said, want);
+    if (ok && want && !strcmp(want, "nearest_alloc_id=")) {
+        size_t n = line ? strcspn(line + 5, "\n") : 0;
+        ok = n > 0 && n < sizeof own - 1;
+        if (ok) {
+            memcpy(own, line + 5, n);
+            own[n] = '\n';
+            own[n + 1] = 0;
+            ok = strstr(line + 5 + n, own) != 0;
+        }
+    }
+    if (!ok) fprintf(stderr, "TAPE_HEAP_SAFETY FAIL fault=%s sp=%d sig=%d code=%d want=%s out=[%s]\n",
+                     name, rc, st.sig, st.code, want ? want : "no report", out);
+    return ok ? 0 : -1;
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) {
         fputs("usage: check-tape-heap-safety <cx_bin> <scratch_dir>\n", stderr);
@@ -66,13 +101,13 @@ int main(int argc, char **argv) {
 
     /* 1. Red tests: all must exit 120 with exact diagnostic */
     if (check_red(cx, scr, "uaf_read",
-                  "#include <stdlib.h>\nint main(void){int *p=malloc(16);p[0]=7;free(p);return p[0];}\n",
+                  "#include <stdlib.h>\nint main(void){int *p=malloc(16),*q=p;p[0]=7;free(q);return p[0];}\n",
                   "heap-uaf") != 0) return 1;
     if (check_red(cx, scr, "uaf_write",
-                  "#include <stdlib.h>\nint main(void){int *p=malloc(16);free(p);p[0]=9;return 0;}\n",
+                  "#include <stdlib.h>\nint main(void){int *p=malloc(16),*q=p;free(q);p[0]=9;return 0;}\n",
                   "heap-uaf") != 0) return 1;
     if (check_red(cx, scr, "double_free",
-                  "#include <stdlib.h>\nint main(void){void *p=malloc(16);free(p);free(p);return 0;}\n",
+                  "#include <stdlib.h>\nint main(void){void *p=malloc(16),*q=p;free(q);free(p);return 0;}\n",
                   "heap-double-free") != 0) return 1;
     if (check_red(cx, scr, "realloc_shrink_uaf",
                   "#include <stdlib.h>\nint main(void){int *p=malloc(64);p[0]=5;int *q=realloc(p,16);int x=p[0];free(q);return x;}\n",
@@ -117,25 +152,80 @@ int main(int argc, char **argv) {
     for (int i = 0; i < noob; i++)
         if (check_red(cx, scr, oob[i][0], oob[i][1], oob[i][2]) != 0) return 1;
 
-    /* 2. Non-heap crash negative control: NULL deref must die by SIGSEGV, NOT heap-uaf/120 */
-    char p_null[512], out[1024];
-    if (cx_fmt(p_null, sizeof p_null, "%s/null_deref.c", scr) ||
-        write_src(p_null, "#include <stdlib.h>\nint main(void){void *q=malloc(16);free(q);volatile int *p=0;return *p;}\n") != 0) return 2;
-    char *av_null[] = { cx, "run", "--check", p_null, 0 };
-    sy_spawn_t opts;
-    sy_exit_t st;
-    sy_spawn_init(&opts);
-    opts.argv = av_null;
-    opts.env = environ;
-    int cut = 0;
-    out[0] = 0;
-    int sp_rc = sy_proc_run_capture(&opts, out, sizeof out, &cut, &st);
-    unlink(p_null);
-    if (sp_rc != 0 || st.sig != 11 || strstr(out, "heap-uaf")) {
-        fprintf(stderr, "TAPE_HEAP_SAFETY FAIL null-deref sp=%d sig=%d code=%d out=[%s]\n", sp_rc, st.sig, st.code, out);
-        return 1;
-    }
+    /* 2. A fault outside the pages of every block is named by facts: the address, the nearest live block and the
+     *    distance to it. A signal that has no address of a fault is not named and ends the program as without
+     *    --check. */
+#define NEAR(KEEP, DROP, AT) \
+    "#include <stdlib.h>\n#include <stdio.h>\n#include <unistd.h>\n#include <sys/mman.h>\n" \
+    "int main(void){\n" \
+    "  char *lo=malloc(16), *gap=mmap(0,1048576,3,MAP_PRIVATE|MAP_ANON,-1,0), *hi=malloc(16), *at=gap+" AT ";\n" \
+    "  if (gap==(char*)MAP_FAILED || munmap(gap,1048576)) return 3;\n" \
+    "  char s[200]; int after = at > " KEEP "; unsigned long d = after ? at-(" KEEP "+16) : " KEEP "-at;\n" \
+    "  int n = d > 16777216 ? snprintf(s,sizeof s,\"WANT nearest_alloc_id=none (no live block within 16 MiB)\\n\")\n" \
+    "    : snprintf(s,sizeof s,\"WANT nearest_alloc_id=%d block_size=16 %s=%lu (possible heap-buffer-%s)\\n\",\n" \
+    "      " KEEP "==lo ? 1 : 2, after ? \"bytes_past_end\" : \"bytes_before_start\", d, after ? \"overflow\" : \"underflow\");\n" \
+    "  if (write(1,s,n)!=n) return 4;\n" \
+    "  free(" DROP "); *(volatile char*)at=1; return 0;}\n"
+    static const struct { const char *name, *src, *want; int code, sig; } faults[] = {
+        { "null_read", "#include <stdlib.h>\nint main(void){void *q=malloc(16);free(q);volatile int *p=0;return *p;}\n",
+          "ERROR null-dereference addr=0x0\n", 120, 0 },
+        { "null_member", "#include <stdlib.h>\nstruct s { char pad[4000]; int m; };\n"
+          "int main(void){free(malloc(16));struct s *volatile p=0;p->m=1;return 0;}\n",
+          "ERROR null-dereference addr=0xfa0\n", 120, 0 },
+        { "null_call", "#include <stdlib.h>\nint main(void){free(malloc(16));void (*volatile f)(void)=0;f();return 0;}\n",
+          "ERROR null-dereference addr=0x0\n", 120, 0 },
+        { "null_page_end", "#include <stdlib.h>\nint main(void){free(malloc(16));*(volatile char *)0xfffful=1;return 0;}\n",
+          "ERROR null-dereference addr=0xffff\n", 120, 0 },
+        { "after_null_page", "#include <stdlib.h>\nint main(void){free(malloc(16));*(volatile char *)0x10000ul=1;return 0;}\n",
+          "ERROR invalid-access addr=0x10000 nearest_alloc_id=none (no live block within 16 MiB)\n", 120, 0 },
+        { "far_address", "#include <stdlib.h>\n"
+          "int main(void){char *h=malloc(16);h[0]=1;*(volatile char *)0x100000000000ul=1;return h[0];}\n",
+          "ERROR invalid-access addr=0x100000000000 nearest_alloc_id=none (no live block within 16 MiB)\n", 120, 0 },
+        { "near_first_block", NEAR("lo", "hi", "524288"), "nearest_alloc_id=", 120, 0 },
+        { "near_second_block", NEAR("hi", "lo", "524288"), "nearest_alloc_id=", 120, 0 },
+        { "near_two_low", NEAR("(labs(at-lo)<labs(at-hi)?lo:hi)", "0", "200000"), "nearest_alloc_id=", 120, 0 },
+        { "near_two_high", NEAR("(labs(at-lo)<labs(at-hi)?lo:hi)", "0", "800000"), "nearest_alloc_id=", 120, 0 },
+        { "raised_signal", "#include <stdlib.h>\n#include <signal.h>\n#include <unistd.h>\n"
+          "int main(void){free(malloc(16));kill(getpid(),SIGSEGV);return 0;}\n", 0, 0, 11 },
+#if defined(__linux__) && defined(__x86_64__)
+        /* the processor gives no address for an access that is not canonical */
+        { "not_canonical", "#include <stdlib.h>\n"
+          "int main(void){free(malloc(16));*(volatile char *)0x8000000000000000ul=1;return 0;}\n", 0, 0, 11 },
+#endif
+    };
+    enum { nfaults = sizeof faults / sizeof faults[0] };
+    for (int i = 0; i < nfaults; i++)
+        if (check_fault(cx, scr, faults[i].name, faults[i].src, faults[i].want, faults[i].code, faults[i].sig)) return 1;
+#if defined(__linux__)
+    /* 4 MiB under a local with 1 MiB of stack: a stack overflow most likely, so there is no line. */
+    sy_rlimit_t stack, small;
+    if (sy_getrlimit(3 /* SY_RLIM_STACK of sys.posix */, &stack)) return 2;
+    small = stack;
+    small.cur = 1048576;
+    if (sy_setrlimit(3 /* SY_RLIM_STACK of sys.posix */, &small)) return 2;
+    int under = check_fault(cx, scr, "under_the_stack",
+                            "#include <stdlib.h>\n"
+                            "int main(void){free(malloc(16));char a[16];*(volatile char *)(a-4194304)=1;return 0;}\n", 0, 0, 11);
+    if (sy_setrlimit(3 /* SY_RLIM_STACK of sys.posix */, &stack) || under) return 1;
+#endif
+    /* A protected page: macOS sends SIGBUS, whose code does not tell the cause, so the line names none. */
+    if (check_fault(cx, scr, "protected_page",
+                    "#include <stdlib.h>\n#include <sys/mman.h>\n"
+                    "int main(void){free(malloc(16));char *p=mmap(0,65536,0,MAP_PRIVATE|MAP_ANON,-1,0);\n"
+                    "  if (p==(char*)MAP_FAILED) return 3; *(volatile char*)p=1; return 0;}\n",
+                    darwin ? "ERROR bus-error addr=0x" : "ERROR invalid-access addr=0x", 120, darwin ? 10 : 0)) return 1;
+    /* A new block holds a byte that is not zero, as far as 1 MiB; calloc gives zeros, also for a used block. */
+    if (check_fault(cx, scr, "fill",
+                    "#include <stdlib.h>\n#include <string.h>\n"
+                    "static int all(const unsigned char *p,int from,int to,int v){for(int i=from;i<to;i++)if(p[i]!=v)return 0;return 1;}\n"
+                    "int main(void){\n"
+                    "  unsigned char *p=malloc(100); if(!all(p,0,100,0xa7)) return 1; memset(p,1,100);\n"
+                    "  p=realloc(p,300); if(!all(p,0,100,1)||!all(p,100,300,0xa7)) return 2; free(p);\n"
+                    "  p=calloc(30,10); if(!all(p,0,300,0)) return 3; free(p);\n"
+                    "  p=malloc(1048577); if(!all(p,0,1048576,0xa7)||p[1048576]) return 4; free(p);\n"
+                    "  return 0;}\n", 0, 0, 0)) return 1;
 
+    char out[1024];
     /* 3. Valid zero-false-positive cases */
     char p_ok[512];
     if (cx_fmt(p_ok, sizeof p_ok, "%s/valid_heap.c", scr) ||
@@ -360,9 +450,9 @@ block_cache_done:
     unlink(p_iso);
 
     if (darwin) {
-        printf("TAPE_HEAP_SAFETY PASS host=%s red=7/7 oob=%d/%d null_sigsegv=PASS valid=6/6 valid_guard=PASS refuse=3/3 cache_iso=PASS\n", host, noob, noob);
+        printf("TAPE_HEAP_SAFETY PASS host=%s red=7/7 oob=%d/%d faults=%d/%d fill=PASS valid=6/6 valid_guard=PASS refuse=3/3 cache_iso=PASS\n", host, noob, noob, nfaults + 1, nfaults + 1);
         return 0;
     }
-    printf("TAPE_HEAP_SAFETY PASS red=7/7 oob=%d/%d null_sigsegv=PASS valid=6/6 valid_guard=PASS refuse=3/3 cache_iso=PASS\n", noob, noob);
+    printf("TAPE_HEAP_SAFETY PASS red=7/7 oob=%d/%d faults=%d/%d fill=PASS valid=6/6 valid_guard=PASS refuse=3/3 cache_iso=PASS\n", noob, noob, nfaults + 2, nfaults + 2);
     return 0;
 }
