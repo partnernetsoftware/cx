@@ -150,10 +150,11 @@ int cli_test(int argc, char **argv);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_fp_literal)
-/* CXIF v0 module cx_fp_literal src-sha256 5c97ec303842224b -- generated, do not edit */
-#ifndef CXIF_cx_fp_literal_5c97ec303842224b
-#define CXIF_cx_fp_literal_5c97ec303842224b
+/* CXIF v0 module cx_fp_literal src-sha256 0f428891cca54377 -- generated, do not edit */
+#ifndef CXIF_cx_fp_literal_0f428891cca54377
+#define CXIF_cx_fp_literal_0f428891cca54377
 int64_t fp_dec_strto(const char *s, const char **end, int64_t *a, int64_t *b, int format, int after, int *range, uint64_t *mant);
+uint64_t fp_fold_nan(uint64_t a, uint64_t b, int product);
 void fp_m2_set_dispatch(void *fn);
 int64_t fp_decimal_literal_bits(const char *s, const char **end);
 int64_t fp_decimal_x87(const char *s, const char **end, uint64_t *m);
@@ -390,9 +391,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 7a2aad34a455f7f3 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_7a2aad34a455f7f3
-#define CXIF_cx_tape_front_7a2aad34a455f7f3
+/* CXIF v0 module cx_tape_front src-sha256 09df911910c37ad3 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_09df911910c37ad3
+#define CXIF_cx_tape_front_09df911910c37ad3
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi, weak, no_stack_check; int realigned; int text; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
