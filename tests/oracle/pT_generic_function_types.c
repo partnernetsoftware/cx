@@ -32,18 +32,10 @@ static int matrix[2][3];
 static int square[3][3];
 static const int matrix_of_constants[1][3];
 
-/* Tape does not take const callback * as an association. */
-#ifdef __CX_TAPE_STDIO_H
-#define KEPT double *
-#define IF_KEPT(e, want) (want)
-#else
-#define KEPT const callback *
-#define IF_KEPT(e, want) (e)
-#endif
 #define KIND(e) _Generic(e, int (*)(int): 1, int (*)(int, int): 2, int (*)(void): 3, int (*)(int, ...): 4, \
     int (*)(int (*)(int), int): 5, int (*)(int *): 6, int (*)(const int *): 7, int (*)(struct record): 8, \
     void (*)(void): 9, void (*)(int *): 10, words *: 11, chars *: 12, make: 13, make_words: 14, \
-    callback *: 15, KEPT: 16, int (*)[3]: 17, const int (*)[3]: 18, int *: 19, const int *: 20, \
+    callback *: 15, const callback *: 16, int (*)[3]: 17, const int (*)[3]: 18, int *: 19, const int *: 20, \
     const char *: 21, char *: 22, int: 23, default: 0)
 
 static void parameters(int f(int), words w, const char *plain(int), callback c, number *n, int m[][3], const int (*q)[3]) {
@@ -72,7 +64,7 @@ int main(void) {
     printf("%d %d %s\n", KIND(outside), KIND(outside(1)), outside(2));
     printf("%d %d %d %d\n", KIND(quiet), KIND(set), KIND(1 ? local : 0), KIND(1 ? one : local));
     printf("%d %d %d %d %d\n", KIND(p->n), KIND(p->w), KIND(p->c), KIND(p->t[1]), KIND(p->plain));
-    printf("%d %d %d %d\n", KIND(p->t), IF_KEPT(KIND(kept->t), 16), IF_KEPT(KIND(&kept->c), 16), IF_KEPT(KIND(&p->k), 16));
+    printf("%d %d %d %d\n", KIND(p->t), KIND(kept->t), KIND(&kept->c), KIND(&p->k));
     printf("%d %d %d %d\n", KIND(speak(1)), KIND(edit(1)), KIND(p->w(1)), KIND(p->plain(1)));
     printf("%d %d %d %d %d\n", KIND(rows), KIND(fixed), KIND(&a), KIND(matrix), KIND(&matrix[1]));
     printf("%d %d %d %d %d\n", KIND(p->row), KIND(*rows), KIND(*fixed), KIND(&matrix), KIND(&square));

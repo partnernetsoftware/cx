@@ -9,9 +9,8 @@
 
 typedef char *Text;
 struct rec { int a[3]; const int c[2]; int *p; const char *names[2]; };
-/* Tape keeps the qualifier of a cast in __typeof__ and reads the level of a const loosely, and the default x86_64 back end loses the volatile of an element:
- * there only the values are printed. */
-#if defined(__CX_TAPE_STDIO_H) || (defined(__cx__) && defined(__x86_64__))
+/* The default x86_64 back end loses volatile on an array element. */
+#if defined(__cx__) && defined(__x86_64__) && !defined(__CX_TAPE_STDIO_H)
 #define ONLY_ARM64(e, value) (value)
 #else
 #define ONLY_ARM64(e, value) (e)

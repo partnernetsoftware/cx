@@ -2,9 +2,8 @@
    or declared through a type name; its own qualifiers go (C99 6.7.3p3, 6.5.2.2p5). va_arg gives its type the same way. */
 #include <stdarg.h>
 #include <stdio.h>
-/* Tape loses the qualifiers of a function definition, and the default x86_64 back end those of a call through a pointer:
-   only the values are looked at there. */
-#if defined(__CX_TAPE_STDIO_H) || (defined(__cx__) && defined(__x86_64__))
+/* The default x86_64 back end loses qualifiers on indirect calls. */
+#if defined(__cx__) && defined(__x86_64__) && !defined(__CX_TAPE_STDIO_H)
 #define IS(want, e) checks++;
 #else
 #define IS(want, e) { checks++; if ((e) != (want)) printf("line %d: %d, not %d\n", __LINE__, (e), (want)); }
