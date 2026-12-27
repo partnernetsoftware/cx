@@ -53,8 +53,33 @@ void *memchr(const void *p, int c, unsigned long n) {
  }
  return 0;
 }
+void *memcpy(void *p, const void *q, unsigned long n);
+/* Blocks that do not overlap go to memcpy. Overlapping ones are moved away from the overlap
+ * (upward target: from the top down) in pieces that are each a copy between blocks that do not
+ * overlap: pieces as long as the distance when that is 256 bytes or more, else 256-byte pieces
+ * by way of a buffer of this function. Nothing here needs memcpy to copy in a given order. */
 void *memmove(void *p, const void *q, unsigned long n) {
- unsigned char *d = p; const unsigned char *s = q;
- if ((unsigned long)d > (unsigned long)s && (unsigned long)d - (unsigned long)s < n) {
-  while (n) { --n; d[n] = s[n]; }
- } else for (unsigned long i = 0; i < n; i++) d[i] = s[i]; return p; }
+ unsigned char *d = p; const unsigned char *s = q; unsigned char t[256];
+ unsigned long k, i = 0;
+ if ((unsigned long)d > (unsigned long)s) {
+  k = (unsigned long)d - (unsigned long)s;
+  if (k >= n) { memcpy(d, s, n); return p; }
+  if (k >= 256) {
+   while (n >= k) { n -= k; memcpy(d + n, s + n, k); }
+   memcpy(d, s, n);
+  } else {
+   while (n >= 256) { n -= 256; memcpy(t, s + n, 256); memcpy(d + n, t, 256); }
+   memcpy(t, s, n); memcpy(d, t, n);
+  }
+ } else if ((unsigned long)d < (unsigned long)s) {
+  k = (unsigned long)s - (unsigned long)d;
+  if (k >= n) { memcpy(d, s, n); return p; }
+  if (k >= 256) {
+   while (n - i >= k) { memcpy(d + i, s + i, k); i += k; }
+   memcpy(d + i, s + i, n - i);
+  } else {
+   while (n - i >= 256) { memcpy(t, s + i, 256); memcpy(d + i, t, 256); i += 256; }
+   memcpy(t, s + i, n - i); memcpy(d + i, t, n - i);
+  }
+ }
+ return p; }
