@@ -131,6 +131,17 @@ static void wide(void) {
     want_int(__LINE__, va("a%lsb", broken), -1);
     want_int(__LINE__, errno, EILSEQ);
     LITERAL("axb", "a%.1lsb", broken); /* the precision ends before the other one */
+    /* a stream has what is in front of the character, as with glibc */
+    FILE *f = fopen("printf_rare.tmp", "w+");
+    want_int(__LINE__, f != 0, 1);
+    if (!f) return;
+    errno = 0;
+    want_int(__LINE__, fprintf(f, "%d%2000s%ls!", 42, "x", broken), -1);
+    want_int(__LINE__, errno, EILSEQ);
+    want_int(__LINE__, fprintf(f, "[%s]", "y"), 3);
+    want_int(__LINE__, (int)ftell(f), 2005);
+    fclose(f);
+    remove("printf_rare.tmp");
 }
 
 int main(void) {
