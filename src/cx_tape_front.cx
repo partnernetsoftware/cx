@@ -343,6 +343,11 @@ enum {
 #define FE_FRAME_SZ 4096
 #define FPX_STREAMS     (1ULL << 53)
 #define FE_HELPER_SPACE (4 * FE_FRAME_SZ)
+/* The workspace of a helper that compiled code calls is FE_HELPER_SPACE - FE_FRAME_SZ bytes.  It starts at
+   r7 - FE_WS_BELOW, below the frame and its link words, and sp is below it only during the call (fe_ws_begin), so a
+   function that prints does not keep 12 KiB of stack while it calls others.  On win/x86_64 (UNWIND_INFO needs rsp to
+   stay where the entry put it), in the raw protocol and at start it is in the frame, from r7 + FE_FRAME_SZ. */
+#define FE_WS_BELOW (FE_HELPER_SPACE - FE_FRAME_SZ + FE_MAX_ALIGN)
 #define FE_FRAME_MAX (2 * FE_HELPER_SPACE)
 /* A formatter keeps all of its state in the helper frame one FE_FRAME_SZ above its caller, so two threads,
    or a signal handler and what it interrupts, never share it. Above the helpers' own slots (0..463):
@@ -437,6 +442,10 @@ struct FeConst {
     const char *note;  /* why a constant expression has no value, reported if the input is refused */
 };
 
+/* The body being compiled: the alignment its frame needs, whether helper calls put their workspace below the frame,
+   how many groups of such calls are open, and the most bytes below r7 that one of them uses. */
+typedef struct { int align, below, depth, need; } FeWork;
+
 typedef struct {
     int va_first;
     int main_seen;
@@ -447,6 +456,7 @@ typedef struct {
     int environ_used;
     int environ_ref; /* the program refers to an environ of its own declarations; fe_environ_end decides whose it is */
     int expr_off, expr_hold; /* the first frame slot after the locals of the current statement; in a statement expression */
+    FeWork ws;
     FeTypes types;
     struct FeConst constant;
 } FeCall;
@@ -1085,9 +1095,43 @@ static void fe_need(Fe *f, int end) {
     if (end > f->peak) f->peak = end;
 }
 
+/* OFF aligned for an object of the frame, whose own alignment follows from the largest one asked for. */
+static int fe_frame_aligned(Fe *f, int off, int align) {
+    if (align > f->call.ws.align) f->call.ws.align = align;
+    return fe_aligned(off, align);
+}
+
 static void fe_slots(Fe *f, int end) {
     f->next_off = end;
     fe_need(f, end);
+}
+
+/* The workspace of the helpers, relative to r7. */
+static int fe_ws_base(const Fe *f) {
+    return f->call.ws.below ? -FE_WS_BELOW : FE_FRAME_SZ;
+}
+
+/* sp = r7 - BYTES, a multiple of 16. The entry checked the stack down to the lowest one (ws.need). Uses r6. */
+static void fe_ws_sp(Fe *f, int bytes) {
+    if (bytes > f->call.ws.need) f->call.ws.need = bytes;
+    fprintf(f->out, "imm r6 %d\nsub64 r6 r7 r6\ncall __tape_set_sp\n", bytes);
+}
+
+/* Around everything that writes the workspace or calls a helper which uses it. Groups nest; the outermost one moves
+ * sp, and leaves it below the link words of any frame (fe_frame_finish). */
+static void fe_ws_begin(Fe *f) {
+    if (!f->call.ws.below) fe_need(f, FE_HELPER_SPACE);
+    else if (!f->call.ws.depth++) fe_ws_sp(f, FE_WS_BELOW);
+}
+
+static void fe_ws_end(Fe *f) {
+    if (f->call.ws.below && !--f->call.ws.depth) fe_ws_sp(f, 48);
+}
+
+/* Between the frame (r7) and the workspace: IN before the call of a helper, then back. */
+static void fe_ws_move(Fe *f, int in) {
+    int base = fe_ws_base(f);
+    fprintf(f->out, "imm r6 %d\n%s64 r7 r7 r6\n", base < 0 ? -base : base, (base > 0) == in ? "add" : "sub");
 }
 
 /* Reserve BYTES of the frame. What does not fit its first FE_FRAME_SZ bytes goes above the workspace of the
@@ -1096,7 +1140,7 @@ static void fe_slots(Fe *f, int end) {
 static int fe_slot(Fe *f, int bytes) {
     int off = f->next_off, end = FE_FRAME_SZ;
     if (bytes > end - off && f->hw_stack) {
-        if (off < FE_HELPER_SPACE) off = FE_HELPER_SPACE;
+        if (off < FE_HELPER_SPACE && !f->call.ws.below) off = FE_HELPER_SPACE;
         end = FE_FRAME_MAX;
     }
     if (bytes > end - off) { f->err = 1; return 0; }
@@ -4068,9 +4112,15 @@ static void fe_emit_stdio_helpers(Fe *f, int file) {
     /* The same helpers for compiled code, which is one frame below them. */
     static const char *const up[] = {"__tape_fmt_start", "__tape_file_fmt_start", "__tape_emit",
                                      "__tape_print_cstr", "__tape_fmt_end", "__tsf_overflow"};
-    for (int i = 0; i < (int)(sizeof up / sizeof up[0]); i++)
-        fprintf(out, "%s_up:\nimm r6 %d\nadd64 r7 r7 r6\ncall %s\nimm r6 %d\nsub64 r7 r7 r6\nret\n",
-                up[i], FE_FRAME_SZ, up[i], FE_FRAME_SZ);
+    f->call.ws.below = f->hw_stack && !f->win_x64; /* as in a body */
+    for (int i = 0; i < (int)(sizeof up / sizeof up[0]); i++) {
+        fprintf(out, "%s_up:\n", up[i]);
+        fe_ws_move(f, 1);
+        fprintf(out, "call %s\n", up[i]);
+        fe_ws_move(f, 0);
+        fputs("ret\n", out);
+    }
+    f->call.ws.below = 0;
     fe_emit_stdio_float(out);
     /* The sized converters share a field writer: body, byte count, width,
      * flags, packed one/two-byte prefix, minimum body length in r0..r5. */
@@ -4081,10 +4131,11 @@ static void fe_emit_stdio_helpers(Fe *f, int file) {
 static void fe_emit_vformat(FILE *out, int fprintf_addr) {
     if (fprintf_addr) fprintf(out,
         "__tape_fprintf:\nstore64 r7 384 r1\nstore64 r7 392 r2\nimm r1 0\nimm r2 0\n"
-        "call __tape_file_fmt_start_up\nload64 r0 r7 384\nimm r1 16\nadd64 r1 r7 r1\n"
+        "imm r6 %d\nadd64 r7 r7 r6\ncall __tape_file_fmt_start\nimm r6 %d\nsub64 r7 r7 r6\n"
+        "load64 r0 r7 384\nimm r1 16\nadd64 r1 r7 r1\n"
         "load64 r2 r7 392\nimm r3 3\nshl64 r2 r2 r3\nadd64 r2 r7 r2\n"
         "imm r6 %d\nadd64 r7 r7 r6\ncall __tape_dynformat\nimm r6 %d\nsub64 r7 r7 r6\nret\n",
-        FE_FRAME_SZ, FE_FRAME_SZ);
+        FE_FRAME_SZ, FE_FRAME_SZ, FE_FRAME_SZ, FE_FRAME_SZ);
     fputs(tape_stdio_text(6), out);
     const char *flags = "-0+ #";
     for (int i = 0; flags[i]; i++)
@@ -4422,9 +4473,11 @@ static void fe_object_addr(Fe *f, int id, int gid) {
 
 static void fe_stdio_call(Fe *f, const char *name) {
     /* Handwritten formatters can nest field, sink and append workspaces. */
-    fe_need(f, FE_HELPER_SPACE);
-    fprintf(f->out, "imm r6 %d\nadd64 r7 r7 r6\ncall %s\nimm r6 %d\nsub64 r7 r7 r6\n",
-            FE_FRAME_SZ, name, FE_FRAME_SZ);
+    fe_ws_begin(f);
+    fe_ws_move(f, 1);
+    fprintf(f->out, "call %s\n", name);
+    fe_ws_move(f, 0);
+    fe_ws_end(f);
 }
 
 static void fe_stdio_start(Fe *f, int fd) {
@@ -4452,7 +4505,7 @@ static void fe_wide_copy(Fe *f, const char *base, int off) {
 }
 
 static void fe_wide_arg(Fe *f, int index, int arg) {
-    fprintf(f->out, "imm r6 %d\nstore64 r7 %d r6\n", arg, FE_FRAME_SZ + index * 8);
+    fprintf(f->out, "imm r6 %d\nstore64 r7 %d r6\n", arg, fe_ws_base(f) + index * 8);
 }
 
 static int fe_wide_mode(Fe *f) {
@@ -4468,14 +4521,18 @@ static void fe_wide_convert(Fe *f, int from, int to, int uns) {
         if (from == FE_F32) fe_fp_convert(f, "r0", FE_F32, FE_F64, 0);
         fputs("mov r1 r0\n", f->out);
         fe_wide_addr(f, "r0", off);
+        fe_ws_begin(f);
         fe_wide_arg(f, 2, from ? 0 : uns ? 2 : 1);
         fe_wide_arg(f, 3, fe_wide_mode(f));
         fe_stdio_call(f, "__tape_wide_from");
+        fe_ws_end(f);
         fe_wide_addr(f, "r0", off);
     } else {
         fprintf(f->out, "imm r1 %d\n", to == FE_F64 ? 0 : to == FE_F32 ? 3 : uns ? 2 : 1);
+        fe_ws_begin(f);
         fe_wide_arg(f, 2, fe_wide_mode(f));
         fe_stdio_call(f, "__tape_wide_to");
+        fe_ws_end(f);
     }
 }
 
@@ -4519,12 +4576,19 @@ enum { FE_WIDE_FMT_CAP = 18000 };
 
 static void fe_wide_format_call(Fe *f, int flags, char spec) {
     f->numeric_need |= FE_WIDE_FORMAT;
-    /* above every live slot, also those of a frame beyond the helper space */
-    int text = f->next_off > FE_FMT_WIDE_OFF ? (f->next_off + 15) & -16 : FE_FMT_WIDE_OFF;
-    fe_need(f, text + FE_WIDE_FMT_CAP);
+    int ws = fe_ws_base(f), text;
+    if (f->call.ws.below) {
+        /* below the workspace, for this conversion */
+        text = -FE_WS_BELOW - fe_aligned(FE_WIDE_FMT_CAP, FE_MAX_ALIGN);
+        fe_ws_sp(f, -text);
+    } else {
+        /* above every live slot, also those of a frame beyond the helper space */
+        text = f->next_off > FE_FMT_WIDE_OFF ? (f->next_off + 15) & -16 : FE_FMT_WIDE_OFF;
+        fe_need(f, text + FE_WIDE_FMT_CAP);
+    }
     fprintf(f->out, "store64 r7 %d r0\nstore64 r7 %d r2\nimm r3 32\nshl64 r1 r1 r3\n"
                     "imm r3 %d\nor64 r1 r1 r3\nstore64 r7 %d r1\n",
-            FE_FRAME_SZ + 16, FE_FRAME_SZ + 32, flags * 256 + spec, FE_FRAME_SZ + 24);
+            ws + 16, ws + 32, flags * 256 + spec, ws + 24);
     fe_wide_addr(f, "r0", text);
     fprintf(f->out, "imm r1 %d\n", FE_WIDE_FMT_CAP);
     fe_wide_arg(f, 5, fe_wide_mode(f));
@@ -4533,11 +4597,11 @@ static void fe_wide_format_call(Fe *f, int flags, char spec) {
     fprintf(f->out, "imm r2 %d\nult64 r2 r0 r2\njumpz r2 L%d\n"
                     "mov r1 r0\nimm r0 %d\nadd64 r0 r7 r0\ncall __tape_emit_up\njump L%d\n"
                     "L%d:\ncall __tsf_overflow_up\nL%d:\n", FE_WIDE_FMT_CAP, fail, text, end, fail, end);
+    if (f->call.ws.below) fe_ws_sp(f, FE_WS_BELOW);
 }
 
 /* Validate literal directives before emitting their specialized calls. */
 static void fe_format(Fe *f, int mode, int checked) {
-    fe_need(f, FE_HELPER_SPACE);
     int sp = f->next_off;
     int dst = 0, cap = 0;
     if (mode == 3) {
@@ -4586,6 +4650,7 @@ static void fe_format(Fe *f, int mode, int checked) {
     }
     if (!fe_eat(f, ")")) { f->err = 1; return; }
     f->has_stdio = 1;
+    fe_ws_begin(f);
     if (!mode) fe_stdio_start(f, 1);
     else if (mode == 3) {
         fprintf(f->out, "load64 r0 r7 %d\nimm r1 0\nimm r2 0\ncall __tape_file_fmt_start_up\n", dst);
@@ -4613,6 +4678,7 @@ static void fe_format(Fe *f, int mode, int checked) {
         fprintf(f->out, "load64 r0 r7 %d\nimm r1 %d\nadd64 r1 r7 r1\nimm r2 %d\nadd64 r2 r7 r2\n",
                 fmt_off, sp0, f->next_off);
         fe_stdio_call(f, "__tape_dynformat");
+        fe_ws_end(f);
         if (checked) fprintf(f->out, "load64 r1 r7 %d\nult64 r0 r0 r1\nimm r1 1\nxor64 r0 r0 r1\n", cap);
         f->next_off = sp;
         f->call.vformat = 1;
@@ -4694,6 +4760,7 @@ static void fe_format(Fe *f, int mode, int checked) {
         }
     }
     fprintf(f->out, "call __tape_fmt_end_up\n");
+    fe_ws_end(f);
     if (checked) fprintf(f->out, "load64 r1 r7 %d\nult64 r0 r0 r1\nimm r1 1\nxor64 r0 r0 r1\n", cap);
     f->next_off = sp;
     f->last_dbl = 0; f->last_uns = 0; f->last_u32 = 0;
@@ -4722,6 +4789,7 @@ static void fe_vformat(Fe *f, int mode) {
     fe_assign_value(f);
     int va = fe_spill_arg(f);
     if (!fe_eat(f, ")")) { f->err = 1; return; }
+    fe_ws_begin(f);
     if (!mode) fe_stdio_start(f, 1);
     else {
         if (mode == 3) fprintf(f->out, "load64 r0 r7 %d\nimm r1 0\nimm r2 0\n", sink);
@@ -4734,6 +4802,7 @@ static void fe_vformat(Fe *f, int mode) {
     }
     fprintf(f->out, "load64 r0 r7 %d\nload64 r1 r7 %d\n", fmt, va);
     fe_stdio_call(f, "__tape_vformat");
+    fe_ws_end(f);
     f->next_off = sp;
     f->has_stdio = 1;
     f->call.vformat = 1;
@@ -4790,7 +4859,6 @@ static int fe_scan_inline(Fe *f) {
 }
 
 static void fe_stdio_sscanf(Fe *f) {
-    fe_need(f, FE_HELPER_SPACE);
     int sp = f->next_off;
     fe_assign_value(f);
     int input = fe_spill_arg(f);
@@ -4807,8 +4875,10 @@ static void fe_stdio_sscanf(Fe *f) {
     if (f->err || !fe_eat(f, ")")) { f->err = 1; return; }
     f->has_stdio = f->call.stdio_scan = 1;
     int end = f->lbl_id++;
-    fprintf(f->out, "load64 r0 r7 %d\nimm r6 %d\nadd64 r7 r7 r6\ncall __tss_start\n",
-            input, FE_FRAME_SZ);
+    fe_ws_begin(f);
+    fprintf(f->out, "load64 r0 r7 %d\n", input);
+    fe_ws_move(f, 1);
+    fputs("call __tss_start\n", f->out);
     for (int i = 0; fmt[i];) {
         unsigned char c = fmt[i++];
         if (isspace(c)) {
@@ -4847,7 +4917,7 @@ static void fe_stdio_sscanf(Fe *f) {
         }
         if (c != 'n' && c != 'c') fputs("call __tss_ws\n", f->out);
         if (suppress) fputs("imm r3 0\n", f->out);
-        else fprintf(f->out, "load64 r3 r7 %d\n", args[ai++] - FE_FRAME_SZ);
+        else fprintf(f->out, "load64 r3 r7 %d\n", args[ai++] - fe_ws_base(f));
         if (c == 's' || c == 'c') {
             if (c == 'c' && width < 0) width = 1;
             fprintf(f->out, "imm r0 %d\nimm r4 %d\ncall __tss_text\n", width, c == 's');
@@ -4860,7 +4930,9 @@ static void fe_stdio_sscanf(Fe *f) {
         }
         fprintf(f->out, "jumpz r0 L%d\n", end);
     }
-    fprintf(f->out, "L%d:\nload64 r0 r7 80\nimm r6 %d\nsub64 r7 r7 r6\n", end, FE_FRAME_SZ);
+    fprintf(f->out, "L%d:\nload64 r0 r7 80\n", end);
+    fe_ws_move(f, 0);
+    fe_ws_end(f);
     f->next_off = sp;
     f->last_dbl = f->last_uns = f->last_u32 = 0;
 }
@@ -5006,12 +5078,13 @@ static int fe_stdio_builtin(Fe *f, const char *name) {
             fe_assign_value(f);
             fprintf(f->out, "mov r1 r0\nload64 r0 r7 %d\ncall __tape_strcmp\n", off);
         } else {
-            fe_need(f, FE_HELPER_SPACE);
             if (op == 3) {
                 if (!fe_eat(f, ",")) { f->err = 1; return 1; }
                 fe_assign_value(f);
-                fputs("imm r1 0\nimm r2 0\ncall __tape_fmt_start_up\n", f->out);
-            } else fe_stdio_start(f, 1);
+            }
+            fe_ws_begin(f);
+            if (op == 3) fputs("imm r1 0\nimm r2 0\ncall __tape_fmt_start_up\n", f->out);
+            else fe_stdio_start(f, 1);
             tf_ld64(f->out, off);
             if (op == 1) fe_stdio_call(f, "__tape_putchar");
             else fprintf(f->out, "imm r1 -1\ncall __tape_print_cstr_up\n");
@@ -5020,6 +5093,7 @@ static int fe_stdio_builtin(Fe *f, const char *name) {
                 fe_stdio_call(f, "__tape_putchar");
             }
             fprintf(f->out, "call __tape_fmt_end_up\n");
+            fe_ws_end(f);
             if (op == 1) {
                 int end = f->lbl_id++;
                 fprintf(f->out, "imm r1 0\nsle64 r1 r0 r1\njumpz r1 L%d\njump L%d\n"
@@ -5164,7 +5238,7 @@ static int fe_ms_record_copies(Fe *f, const FeCallback *sig, const int *arg_off,
         int sid = fe_type_sid(f, sig->params[2 * a]);
         if (sid < 0 || fe_ms_slot_record(f, sid)) continue;
         FeStruct *s = f->symbols.structs[sid];
-        int dst = fe_aligned(end, s->align > 16 ? s->align : 16);
+        int dst = fe_frame_aligned(f, end, s->align > 16 ? s->align : 16);
         if (s->size > FE_HELPER_SPACE - dst) {
             int pos = fe_arena_temp(f, s->size, end);
             if (f->err) return end;
@@ -5549,7 +5623,7 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
     if (ret >= 0) {
         FeStruct *s = f->symbols.structs[ret];
         if (s->incomplete) { f->err = 1; return; }
-        result = fe_aligned(base, s->align);
+        result = fe_frame_aligned(f, base, s->align);
         int end = result + fe_aligned(s->size, 8);
         if (end > FE_FRAME_SZ) {
             big_result = fe_arena_temp(f, s->size, fe_slot(f, 8));
@@ -5597,7 +5671,7 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
                     } else {
                         FeStruct *s = f->symbols.structs[sid];
                         /* MS x64: the copy behind a record argument is 16-aligned */
-                        int dst = fe_aligned(f->next_off, f->win_x64 && s->align < 16 ? 16 : s->align);
+                        int dst = fe_frame_aligned(f, f->next_off, f->win_x64 && s->align < 16 ? 16 : s->align);
                         int end = dst + fe_aligned(s->size, 8);
                         if (end > FE_FRAME_SZ - 8) {
                             int pos = fe_arena_temp(f, s->size, fe_slot(f, 8));
@@ -5717,17 +5791,27 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
         ctx_start = fe_ctx_thread_start(f);
     }
     /* The first two arguments travel in registers. Place the rest above
-     * the last spill, never over a live record or the indirect target. */
-    int stride = nargs > 2 ? outgoing : 0;
-    if (!f->hw_stack || (!name && sig->variadic)) {
+     * the last spill, never over a live record or the indirect target, unless
+     * their spill slots already are the row that the callee reads. */
+    int stride = nargs > 2 ? outgoing : 0, in_place = 0;
+    int workspace = !f->hw_stack || (!name && sig->variadic);
+    if (workspace && f->call.ws.below) {
+        fe_ws_begin(f);
+        stride = fe_ws_base(f);
+    } else if (workspace) {
         /* Raw protocol and indirect fprintf use the helper workspace. */
         stride = outgoing > FE_FRAME_SZ ? outgoing : FE_FRAME_SZ;
         fe_need(f, stride + FE_HELPER_SPACE - FE_FRAME_SZ);
-    } else if (sig->variadic) {
-        stride = outgoing;
+    } else if (stride) {
+        in_place = arg_off[2] >= 16;
+        for (int a = 3; a < nargs; a++) in_place &= arg_off[a] == arg_off[2] + (a - 2) * 8;
+        if (in_place) stride = arg_off[2] - 16;
+    }
+    if (!workspace && sig->variadic) {
+        if (!in_place) stride = outgoing;
         fe_need(f, stride + FE_MAX_ARGS * 8);
-    } else if (stride) fe_need(f, stride + nargs * 8);
-    for (int a = 2; a < nargs; a++)
+    } else if (!workspace && stride) fe_need(f, stride + nargs * 8);
+    for (int a = 2; a < nargs && !in_place; a++)
         fprintf(f->out, "load64 r2 r7 %d\nstore64 r7 %d r2\n", arg_off[a], stride + a * 8);
     if (f->darwin && sig->variadic && nargs < 4) {
         /* The optional open/openat/fcntl/ioctl argument may be absent. */
@@ -5742,6 +5826,9 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
         char label[32];
         const char *target = fi >= 0 ? fe_fn_label(f, fi, label) : name;
         int proto = f->win_pe && fi >= 0 ? fe_win_import_proto(f, fi, cb) : 0;
+        /* The thunk of a UCRT or kernel32 import takes the third argument in r2, where copying it to the row left
+         * it. No function of the import table has a fourth. */
+        if (in_place && nargs == 3 && f->win_pe && tape_pe64_crt_iat_off(target) >= 0) fputs("load64 r2 r7 16\n", f->out);
         /* win/x86_64 host import (plans/win64-unannotated-fnptr-abi-design.md T1): a call to an external
            function with no definition here, whose prototype the 4-integer import thunk can carry, names the
            target __cxw4.<name>.  The lowerer binds that to a definition if one appears later, else to a
@@ -5803,6 +5890,7 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
         else fprintf(f->out, "callr r5\n");
     }
     if (stride) fprintf(f->out, "imm r6 %d\nsub64 r7 r7 r6\n", stride);
+    if (workspace) fe_ws_end(f);
     if (ret >= 0) {
         if (big_result >= 0) fe_fixed_addr(f, "r0", "r1", big_result);
         else fprintf(f->out, "imm r1 %d\nadd64 r0 r7 r1\n", result);
@@ -5968,7 +6056,7 @@ static void fe_compound_literal(Fe *f, int type, int cb) {
     int align = fe_type_align(f, type);
     if (!align || f->in_const_init) { f->err = 1; return; }
     int keep = f->next_off;
-    int off = fe_aligned(keep, align > 8 ? align : 8);
+    int off = fe_frame_aligned(f, keep, align > 8 ? align : 8);
     int room = FE_FRAME_SZ - off, temp = -1;
     if (!size) {
         type = fe_init_extent(f, type, cb, room);
@@ -6210,8 +6298,10 @@ static void fe_wide_compute(Fe *f, int op, int left) {
     fe_wide_convert(f, ld, FE_FWIDE, fe_type_unsigned(left));
     if (op >= FB_LT) {
         fprintf(f->out, "load64 r1 r7 %d\n", rslot);
+        fe_ws_begin(f);
         fe_wide_arg(f, 2, mode);
         fe_stdio_call(f, "__tape_wide_cmp");
+        fe_ws_end(f);
         int target = op == FB_LT || op == FB_LE ? -1 : op == FB_GT || op == FB_GE ? 1 : 0;
         fprintf(f->out, "imm r1 %d\n%s r1 r0 r1\n", target, op == FB_NE ? "ne" : "eq");
         if (op == FB_LE || op == FB_GE) fputs("imm r2 0\neq r0 r0 r2\nor64 r0 r0 r1\n", f->out);
@@ -6219,11 +6309,13 @@ static void fe_wide_compute(Fe *f, int op, int left) {
         fe_tag(f, FT_INT);
     } else {
         int dst = fe_wide_slot(f);
-        fprintf(f->out, "mov r1 r0\nload64 r6 r7 %d\nstore64 r7 %d r6\n", rslot, FE_FRAME_SZ + 16);
+        fe_ws_begin(f);
+        fprintf(f->out, "mov r1 r0\nload64 r6 r7 %d\nstore64 r7 %d r6\n", rslot, fe_ws_base(f) + 16);
         fe_wide_arg(f, 3, op - FB_ADD);
         fe_wide_arg(f, 4, mode);
         fe_wide_addr(f, "r0", dst);
         fe_stdio_call(f, "__tape_wide_binary");
+        fe_ws_end(f);
         fe_wide_addr(f, "r0", dst);
         fe_tag(f, FT_LDOUBLE);
     }
@@ -10014,7 +10106,7 @@ static void fe_arena_alloc(Fe *f, int type, int addr_off) {
    frame it admits.  The held body text runs from g_fe_body_pos to END. */
 static int fe_leaf_body(Fe *f, int fi, size_t end) {
     if (f->cur_weak || f->symbols.functions[fi].no_stack_check || f->arena.used || f->symbols.functions[fi].addr_taken ||
-        f->peak + 16 + FE_MAX_ALIGN - 1 > FE_LEAF_RESERVE || g_tf_oom)
+        f->peak + 16 + f->call.ws.align - 1 > FE_LEAF_RESERVE || g_tf_oom)
         return 0;
     for (size_t i = g_fe_body_pos; i < end; ) {
         const char *l = g_tf_buf + i;
@@ -10318,17 +10410,20 @@ static void fe_frame_finish(Fe *f, int fi) {
          * known. Keep r0/r1, the incoming argument base (r3), and the
          * hidden result pointer (r4) live until the parameter copy. */
         char label[32];
+        int checks = !leaf && f->runtime && !f->win_pe && !f->symbols.functions[fi].no_stack_check;
+        /* the check covers the workspace below the frame too: it compares the lowest sp, then r7 goes up to the frame */
+        int ws = checks ? fe_aligned(f->call.ws.need, f->call.ws.align) : 0;
         if (f->runtime && !f->win_pe) fprintf(out, "%s:\n", fe_def_label(f, fi, label));
         else fprintf(out, "__ca_%d:\n", f->fn_scope);
         fprintf(out, "call __tape_get_sp\nmov r3 r7\nimm r2 %d\nsub64 r7 r6 r2\n"
                      "imm r2 %d\nand64 r7 r7 r2\n",
-                f->peak, -FE_MAX_ALIGN);
+                f->peak + ws, -f->call.ws.align);
         if (leaf) {
             /* a leaf: its caller's check kept FE_LEAF_RESERVE bytes for it (fe_leaf_body) */
             struct FeFunction *fn = &f->symbols.functions[fi];
             fn->leaf_entry = f->fn_scope + 1;
             fn->leaf_pos = f->cur_fn_pos;
-        } else if (f->runtime && !f->win_pe && !f->symbols.functions[fi].no_stack_check) {
+        } else if (checks) {
             /* The limit applies to Tape's own stacks (the main thread and threads Tape starts): a frame
                below the guard traps unless the entry sp (r6) is more than 64 KiB below the guard, checked
                in __c_sk<n> off the hot path.  Such an entry sp is another stack (sigaltstack, a coroutine
@@ -10340,8 +10435,9 @@ static void fe_frame_finish(Fe *f, int fi) {
             /* "mov r2 r6" before the resume label: x86_64 then sees r2 dead on the fall-through and keeps
                the compare and branch fused */
             fprintf(out, "mov r2 r6\n__c_sr%d:\n", f->fn_scope);
+            if (ws) fprintf(out, "imm r6 %d\nadd64 r7 r7 r6\n", ws);
         }
-        const char *entry_sp = f->runtime && !f->win_pe && !f->symbols.functions[fi].no_stack_check ? "" : "mov r2 r6\n";
+        const char *entry_sp = checks ? "" : "mov r2 r6\n";
         /* win/x86_64 puts the machine frame the shared UNWIND_INFO of Tape bodies reads at rsp, which stays
          * at r7-mf for the whole body: [rsp] the return address, [rsp+8] the caller's r7, [rsp+16] the entry
          * rsp, [rsp+24] the caller's rsp (entry rsp + 8).  The UNWIND_INFO is rsp-based and never reads r9:
@@ -10355,7 +10451,7 @@ static void fe_frame_finish(Fe *f, int fi) {
         else
             fprintf(out, "%simm r6 %d\nsub64 r6 r7 r6\ncall __tape_set_sp\n"
                          "store64 r7 -16 r2\nstore64 r7 -8 r3\n",
-                    (leaf ? "mov r2 r6\n" : entry_sp), a->used ? f->arena.ctx ? 48 : 32 : 16);
+                    entry_sp, a->used ? f->arena.ctx ? 48 : 32 : 16);
     } else fprintf(out, "__ca_%d:\n", f->fn_scope);
     if (a->used) {
         if (f->arena.ctx) fprintf(out, "store64 r7 %d r5\nmov r2 r5\nload64 r5 r2 %d\nstore64 r7 %d r5\n", FE_CTX_SLOT, FE_CTX_CURSOR, a->entry_off);
@@ -11276,7 +11372,7 @@ static void fe_tail_expr(Fe *f) {
     }
     if (fe_flag_record(f, sid)) { fe_atomic_error(f, "atomic_flag read"); return; }
     int size = f->symbols.structs[sid]->size, align = f->symbols.structs[sid]->align;
-    int at = fe_aligned(f->next_off, align > 8 ? align : 8);
+    int at = fe_frame_aligned(f, f->next_off, align > 8 ? align : 8);
     if (size > FE_FRAME_SZ - at - 1024) {
         int pos = fe_arena_temp(f, size, fe_slot(f, 8));
         if (f->err) return;
@@ -11375,7 +11471,7 @@ static void fe_assign_or_decl(Fe *f) {
                 fe_block_static(f, name, type, cb, effective, init);
                 continue;
             }
-            int at = fe_aligned(f->next_off, effective > 8 ? effective : 8);
+            int at = fe_frame_aligned(f, f->next_off, effective > 8 ? effective : 8);
             if (init && !size) {
                 type = fe_init_extent(f, type, cb, FE_FRAME_SZ - at);
                 size = fe_type_size(f, type);
@@ -12960,6 +13056,9 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
         f.cur_fn_pos = fname_pos;
         f.arena.unchecked = f.symbols.functions[fi].no_stack_check;
         f.fn_scope = f.lbl_id++;
+        f.call.ws.align = 16;
+        f.call.ws.below = f.hw_stack && !f.win_x64;
+        f.call.ws.depth = f.call.ws.need = 0;
         char label[32];
         if (f.runtime && !f.win_pe) {
             /* the body stays in the buffer until fe_frame_finish puts the entry in front of it; the text
@@ -12992,7 +13091,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
             if (!param_record[a]) {
                 if (loc->align <= 8) continue;
                 /* the argument slots hold 8-byte alignment only */
-                int slot = fe_aligned(f.next_off, loc->align);
+                int slot = fe_frame_aligned(&f, f.next_off, loc->align);
                 if (slot > FE_FRAME_SZ - 16 - f.arena.nparam_bounds * 8 - 8) { f.err = 1; break; }
                 fprintf(out, "load64 r0 r7 %d\nstore64 r7 %d r0\n", loc->off, slot);
                 loc->off = slot;
@@ -13001,7 +13100,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
             }
             FeStruct *s = f.symbols.structs[param_record[a] - 1];
             int align = loc->align > s->align ? loc->align : s->align;
-            int dst = fe_aligned(f.next_off, align > 8 ? align : 8);
+            int dst = fe_frame_aligned(&f, f.next_off, align > 8 ? align : 8);
             int end = dst + fe_aligned(s->size, 8);
             if (runtime) f.has_stdio = 1;
             /* one that does not fit is copied to the arena once the arena is entered */
@@ -13045,6 +13144,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
         fe_block_tags(&f, param_tags); /* the parameters share the scope of the body */
         if (is_main || f.cur_ret_type == FT_VOID) fprintf(out, "imm r0 0\n");
         fe_frame_finish(&f, fi);
+        f.call.ws.below = 0;
         f.cur_weak = 0;
     }
     f.symbols.in_runtime = 0; /* static initializers of the program are resolved by name below */
