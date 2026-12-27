@@ -16,6 +16,9 @@ extern __typeof__(letter) *constant;
 extern __attribute__((aligned(16))) int wide, wider[3];
 extern _Alignas(16) int apart, (*(nested[2]));
 extern __signed__ char small;
+_Bool truth;
+extern __typeof__(truth) flag, flags[2], *mark;
+extern __typeof__(_Bool) sign;
 extern int (*call)(int), (*calls[3])(int), ((deep)[2]);
 extern R (*make)(int), *(*find)(int);
 extern double (*scale)(double);
@@ -63,6 +66,15 @@ int main(void) {
     }
     printf("%d %d %d %d\n", one, other, row[2], named);
     printf("%d %d %d %d\n", calls[2](3), make(4).c, (int)scale(2.5), small);
+    flag = 2; flags[1] = 4; sign = 8; /* a _Bool stays one */
+    printf("%d %d %d ", flag, flags[1], sign);
+    *mark = 0;
+    printf("%d %d\n", flag, _Generic(flag, _Bool: 1, default: 0));
+    {
+        extern __typeof__(truth) flag, flags[2];
+        flag = 2; flags[0] = 4;
+        printf("%d %d\n", flag, flags[0]);
+    }
     printf("%d %d %d\n", first.a + second.a, (int)sizeof(own) + (int)sizeof(also), hides());
     return 0;
 }
@@ -81,3 +93,4 @@ Call call = next, calls[3] = {next, next, next};
 Make make = build;
 Find find = lookup;
 Scale scale = twice;
+_Bool flag, flags[2], *mark = &flag, sign;
