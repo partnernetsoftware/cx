@@ -2804,6 +2804,12 @@ static int64_t fe_const_unary(Fe *f, int i, int cb, int *result) {
                 /* An address constant cast to another pointer type, such as
                    (void *)&config: relocate against the cast's type. */
                 if (i >= 0) {
+                    const char *inner = f->p;
+                    int from = 0;
+                    while (fe_eat(f, "(") && fe_type_name(f, &from, &align) && fe_type_is_pointer(from) && fe_eat_ch(f, ')'))
+                        inner = f->p;
+                    if (f->err) return 0;
+                    f->p = inner;
                     int source = fe_file_address(f, i, FT_VOID_PTR, 0);
                     if (f->err) return 0;
                     if (source) { *result = type; return f->stores[i].value; }
@@ -6944,6 +6950,7 @@ static const struct FeNumericCall {
     {"atan2f", "__tap_atan2", FE_NUM_MATH, 2, 0, 1},
 };
 
+#define FPX_VALUES (1ULL << 55) /* functions that make the call of a library function whose address is taken */
 static const struct FeNumericCall *fe_numeric_row(const char *name) {
     for (unsigned j = 0; j < sizeof fe_numeric_calls / sizeof fe_numeric_calls[0]; j++)
         if (!strcmp(name, fe_numeric_calls[j].name)) return &fe_numeric_calls[j];
@@ -7651,12 +7658,35 @@ static int fe_math_arity(const char *name) {
     return p ? (p->integer ? 0 : p->argc) : fe_sqrt_width(name) != 0;
 }
 
+/* A library function that is written in place has no label. Its value is the function "__cxv_NAME" that makes the call:
+ * enter that, or return -1 for another name. fe_value_source gives its text. */
+static int fe_value_declare(Fe *f, const char *name) {
+    const char *text = builtin_abi_value_type(name), *at = f->p;
+    if (!text) return -1;
+    char value[FE_NAME_CAP];
+    int locals = f->symbols.nlocs, cb = 0, sig = 0;
+    FeParamBound *bounds = f->arena.param_bounds;
+    f->p = text + 7; /* "static " */
+    int type = fe_simple_type(f, &cb);
+    if (type) type = fe_decl_shape(f, type, value, 0, -FE_OBJECT_CAP, &cb);
+    if (!f->err && type && fe_eat(f, "(")) sig = fe_callback_params(f, type, cb);
+    f->p = at;
+    f->symbols.nlocs = locals;
+    f->arena.param_bounds = bounds;
+    if (f->err || !sig) { f->err = 1; return -1; }
+    int fi = fe_declare_fn(f, value, 0);
+    if (fi < 0) return -1;
+    f->symbols.functions[fi].cb = f->symbols.functions[fi].prototype = sig;
+    f->posix_pending |= FPX_VALUES;
+    return fi;
+}
+
 /* <math.h> of --via-tape declares no function that is called in place. A value of one needs the declaration:
  * enter that of NAME, or return -1 for a name that is no such function. */
 static int fe_numeric_declare(Fe *f, const char *name) {
     static const char params[4][16] = {"double)", "double,double)", "float)", "float,float)"};
     int argc = fe_math_arity(name);
-    if (!argc) return -1;
+    if (!argc) return fe_value_declare(f, name);
     const struct FeNumericCall *p = fe_numeric_row(name);
     int single = p ? p->single : fe_sqrt_width(name) == 32;
     const char *at = f->p;
@@ -8505,6 +8535,18 @@ static int fe_ctx_thread_start(Fe *f) {
     return 1;
 }
 
+static int fe_value_source(Fe *f) {
+    const char *text = "";
+    for (int i = 0; i < f->symbols.nfuncs && text; i++) {
+        const struct FeFunction *fn = &f->symbols.functions[i];
+        if (strncmp(fn->name, "__cxv_", 6) || fn->definition) continue;
+        const char *body = builtin_abi_value_type(fn->name + 6);
+        if (body) text = fe_win_source(f, body, text);
+    }
+    f->p = text;
+    return text != 0;
+}
+
 static int fe_emit_posix(Fe *f) {
     if (f->arena.ctx && f->has_stdio) f->posix_pending |= FPX_STREAMS;
     if (f->arena.ctx && f->posix_pending & (FPX_STREAMS | FPX_ENV | FPX_POPEN | FPX_ATEXIT | FPX_TIME)) f->posix_pending |= FPX_ALLOC;
@@ -8523,8 +8565,9 @@ static int fe_emit_posix(Fe *f) {
         }
     }
     if (!pending) return 0;
-    uint64_t group = pending & (0ULL - pending);
+    uint64_t group = pending & FPX_VALUES ? FPX_VALUES : pending & (0ULL - pending);
     f->posix_emitted |= group;
+    if (group == FPX_VALUES) return fe_value_source(f); /* they are functions of the program */
     if (group != FPX_TIME_HELPERS) {
         if (!f->symbols.fn_base && f->symbols.nfuncs) f->symbols.fn_user_n = f->symbols.nfuncs;
         f->symbols.fn_base = f->symbols.nfuncs;
@@ -9573,7 +9616,8 @@ named_call: ;
     }
     if (fi < 0) fi = fe_numeric_declare(f, name);
     if (fi >= 0) {
-        if ((!f->win_pe || fe_math_arity(name)) && f->audit_calls && !private_fn && !calendar)
+        if ((!f->win_pe || fe_math_arity(name)) && f->audit_calls && !private_fn && !calendar &&
+            strncmp(f->symbols.functions[fi].name, "__cxv_", 6)) /* those get a body */
             f->symbols.functions[fi].referenced = 1;
         if (f->unit && !f->symbols.functions[fi].definition) f->symbols.functions[fi].ref_unit = f->unit;
         fe_fn_address(f, "r0", fi);
@@ -10889,8 +10933,17 @@ static void fe_file_select(Fe *f, struct FeInitNode *z, int first) {
             first = 0;
         } else if (fe_eat_ch(f, '[')) {
             uint64_t at = (uint64_t)fe_iconst(f);
+            int count = fe_type_is_array(z->type) ? fe_type_extent(f, z->type) : 0;
+            if (count > 0 && at == (uint64_t)count && fe_eat_ch(f, ']')) { /* the end of the array */
+                z->type = fe_type_element(f, z->type);
+                z->off += count * fe_type_size(f, z->type);
+                return;
+            }
             if (!fe_type_is_array(z->type) || at > FE_OBJECT_CAP || !fe_eat_ch(f, ']') ||
                 !fe_init_child(f, z, z, (int)at, 0)) { f->err = 1; return; }
+        } else if (fe_type_is_array(z->type) && fe_eat(f, "->")) {
+            if (!fe_init_child(f, z, z, 0, 0)) { f->err = 1; return; }
+            first = 1;
         } else return;
     }
 }
@@ -12111,6 +12164,8 @@ static int fe_file_address(Fe *f, int i, int type, int cb) {
     }
     if (f->err) return 0;
     f->p = base;
+    int parens = 0;
+    while (address && fe_eat(f, "(")) parens++;
     fe_ws(f);
     const char *name_start = f->p;
     char name[FE_NAME_CAP];
@@ -12130,8 +12185,12 @@ static int fe_file_address(Fe *f, int i, int type, int cb) {
     int fi = gid < 0 ? fe_find_fn(f, name) : -1;
     if (gid < 0 && fi < 0 && (cb || void_ptr)) fi = fe_numeric_declare(f, name);
     if (gid < 0 && (cb || (void_ptr && fi >= 0))) {
+        const char *name_end = f->p;
+        while (parens && fe_eat(f, ")")) parens--;
+        if (parens) f->err = 1;
         struct FeStore *s = &f->stores[i];
-        if (fi >= 0 && f->symbols.functions[fi].unit) {
+        if (fi >= 0 && (f->symbols.functions[fi].unit || !strncmp(f->symbols.functions[fi].name, "__cxv_", 6))) {
+            if (cb && !fe_callback_compatible(f, cb, f->symbols.functions[fi].cb)) f->err = 1;
             s->reloc = fi + 2;
             return FT_VOID_PTR;
         }
@@ -12141,7 +12200,7 @@ static int fe_file_address(Fe *f, int i, int type, int cb) {
         }
         s->reloc = 1;
         s->src = name_start;
-        s->end = f->p;
+        s->end = name_end;
         if (!strcmp(name, "fprintf")) f->call.fprintf_addr = f->has_stdio = 1;
         if (!strcmp(name, "getc") || !strcmp(name, "fgetc") || !strcmp(name, "getchar")) {
             f->has_stdio = 1;
@@ -12171,8 +12230,12 @@ static int fe_file_address(Fe *f, int i, int type, int cb) {
     struct FeGlobal *g = &f->symbols.globals[gid];
     z.off = 0; z.type = g->type; z.cb = g->cb;
     fe_file_select(f, &z, 0);
+    for (; parens; parens--) {
+        if (!fe_eat(f, ")")) { f->err = 1; return 0; }
+        fe_file_select(f, &z, 0);
+    }
 relocate:
-    if (!address && !fe_type_is_array(z.type)) { f->err = 1; return 0; }
+    if (!address && (!fe_type_is_array(z.type) || z.off >= fe_type_size(f, f->symbols.globals[gid].type))) { f->err = 1; return 0; }
     int source = address ? fe_type_pointer(f, z.type) : fe_type_decay(f, z.type);
     if (!fe_pointer_converts(f, type, source)) f->err = 1;
     f->stores[i].reloc = -gid - 1;
