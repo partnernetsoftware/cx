@@ -12,6 +12,7 @@ typedef int (*callback)(int);
 struct record { int a; };
 struct holder { number *n; words *w; callback c, t[2]; const callback k; int row[2][3]; const char *(*plain)(int); };
 
+const char *nowhere(int); /* only its type is used */
 static int one(int a) { return a + 1; }
 static int two(int a, int b) { return a + b; }
 static int none(void) { return 7; }
@@ -62,6 +63,7 @@ int main(void) {
     printf("%d %d %d %d %d\n", KIND(local), KIND(*local), KIND(table[1]), KIND(pair), KIND(empty));
     printf("%d %d %d\n", KIND((0, say)), KIND(*&say), KIND(1 ? say : speak));
     printf("%d %d %s\n", KIND(outside), KIND(outside(1)), outside(2));
+    printf("%d %d %d %d %d\n", KIND(&outside), KIND(*outside), KIND(nowhere), KIND(&nowhere), KIND(*nowhere));
     printf("%d %d %d %d\n", KIND(quiet), KIND(set), KIND(1 ? local : 0), KIND(1 ? one : local));
     printf("%d %d %d %d %d\n", KIND(p->n), KIND(p->w), KIND(p->c), KIND(p->t[1]), KIND(p->plain));
     printf("%d %d %d %d\n", KIND(p->t), KIND(kept->t), KIND(&kept->c), KIND(&p->k));
