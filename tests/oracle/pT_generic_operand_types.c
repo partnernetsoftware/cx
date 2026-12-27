@@ -2,7 +2,7 @@
 /* The type of an operand of _Generic: a call that returns signed char or long long, a member of a volatile object,
  * a compound literal of a qualified type and typeof of a type or of a qualified name. */
 struct pair { int left; int right[3]; };
-typedef struct { int number; int row[3]; const int fixed; int grid[2][3]; struct pair pair; } record;
+typedef struct { int number; int row[3]; const int fixed; int grid[2][3]; struct pair pair; int **names; } record;
 
 static signed char small(int x) { return (signed char)x; }
 static long long wide(int x) { return x * 5000000000ll; }
@@ -30,6 +30,7 @@ int main(void) {
     printf("%d %d %d %d\n", KIND(shaky.number), KIND(&still.number), KIND(still.row), KIND(&still.fixed));
     printf("%d %d %d %d\n", KIND(&(*seen).number), KIND(&(*at).number), KIND(&(*at).fixed), KIND(&(*plainly).number));
     printf("%d %d %d %d\n", KIND(&(*at).row), KIND(&(*seen).pair.left), KIND(&(seen->pair).left), KIND(&(at->pair).right[1]));
+    printf("%d %d %d %d\n", KIND(at->names[1]), KIND(seen->names[1]), KIND(*at->names), KIND(&at->names[1][2]));
     printf("%d %d %d %d\n", KIND(&(**through).number), KIND(&(seen[0]).number), KIND(&((*at)).number), KIND(&(shaky).number));
     printf("%d %d %d\n", KIND((const int){1}), KIND(&(const int){1}), KIND((volatile int){1}));
     printf("%d %d %d\n", KIND((__typeof__(int) *)0), KIND((__typeof__(const int) *)0), KIND((__typeof__(signed char) *)0));

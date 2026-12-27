@@ -188,9 +188,9 @@ const char *tape_heap_shared_text(void);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_builtin_abi)
-/* CXIF v0 module cx_builtin_abi src-sha256 fe148d29c808312a -- generated, do not edit */
-#ifndef CXIF_cx_builtin_abi_fe148d29c808312a
-#define CXIF_cx_builtin_abi_fe148d29c808312a
+/* CXIF v0 module cx_builtin_abi src-sha256 52a9d3ca51d2bcec -- generated, do not edit */
+#ifndef CXIF_cx_builtin_abi_52a9d3ca51d2bcec
+#define CXIF_cx_builtin_abi_52a9d3ca51d2bcec
 enum { WRAPPER = 1024 };
 void tape_set_heap_shared(int v);
 int tape_heap_shared(void);
@@ -200,7 +200,6 @@ const char *builtin_abi_header_decls(int header);
 int builtin_abi_runtime_decl(const char *name);
 const char *builtin_abi_time_types(int os_kind);
 const char *builtin_abi_time_record(int os_kind);
-const char *builtin_abi_calendar_record(void);
 const char *builtin_abi_time_constants(int os_kind);
 int builtin_abi_scalar(const char *name, int os_kind);
 const char *builtin_abi_records(int os_kind);
@@ -234,6 +233,7 @@ const char *builtin_abi_default_use(void);
 const char *builtin_abi_fd_mode(int os_kind);
 const char *builtin_abi_arm64_write(void);
 const char *builtin_abi_locked_atexit(int tape);
+const char *builtin_abi_calendar_record(void);
 #endif
 #endif
 
