@@ -42,6 +42,27 @@ struct wide open = {1.5, 10};
 int __attribute__((aligned(64))) target = 11;
 static int own __attribute__((aligned(64))) = 12;
 
+/* Each of these takes 8 bytes more than a multiple of 64 with the room to align it, so at most one of them stands at such a
+ * multiple by chance. An address that is not rounded shows in the others: the room holds zeros. */
+extern int first, second, third;
+extern char byte;
+extern long word;
+extern int first_again __asm__("first"), second_again __asm__("second"), third_again __asm__("third");
+extern char byte_again __asm__("byte");
+extern long word_again __asm__("word");
+static int labels(void) {
+    return first_again + second_again * 10 + third_again * 100 + byte_again * 1000 + (int)word_again * 10000;
+}
+int first __attribute__((aligned(64))) = 1;
+int second __attribute__((aligned(64))) = 2;
+char byte __attribute__((aligned(64))) = 4;
+int third __attribute__((aligned(64))) = 3;
+long word __attribute__((aligned(64))) = 5;
+static int low_bits(void) {
+    return (int)(((unsigned long)&first | (unsigned long)&second | (unsigned long)&third | (unsigned long)&byte |
+                  (unsigned long)&word) % 64);
+}
+
 static int after(void) {
     return number + late * 2 + typed * 3 + twice * 5 + row[0] + row[2] * 7 + both.a + (int)both.b * 11 + (pointer == &number) * 13 +
            target * 17 + own * 19;
@@ -52,5 +73,6 @@ int main(void) {
     change();
     printf("%d %d %d %d\n", before(), after(), row[1], renamed == target);
     printf("%g %d %d\n", place()->d, place()->n, place() == &open);
+    printf("%d %d\n", labels(), low_bits());
     return 0;
 }
