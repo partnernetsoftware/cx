@@ -2,10 +2,10 @@
 
 - **Version**: `v0.5.158`
 - **Pinned `cx-pkgs` commit**: `af455e8838e8da67d7f70b3d3fb77cfb982cee05` (`std.lock.tsv`)
-- Release tag: Pending
-- Release assets (six targets): Pending
-- Windows Authenticode signing: Pending
-- Final SHA-256 checksums: Pending
+- Release tag: `v0.5.158` -> `90a5d4d6e15d0d77224c04b70a18c6983dd727e9`
+- Release assets (six targets): `cx.com` (6920176 bytes), `SHA256SUMS.txt`, `cx.com.prov.tsv`
+- Windows Authenticode signing: Valid, O=PARTNERNET SOFTWARE PTY LTD; Microsoft RFC3161 2026-12-27T10:22:04.8540000Z; run 52093796785, attempt 1
+- Final SHA-256 checksums: `cx.com` `9dbf5f58e649fa37f994235520aeb042c38d28d14f0db98f1851fdf22dc3838b`; `SHA256SUMS.txt` `686293cf28aa21f2b6450f85bc68b7a844b134c012f33818268d14101561191a`; `cx.com.prov.tsv` `9fd0b736b2661c8d58183086254cb9593b94cf113ba37954b5414eb1c539836b`
 
 ## Who needs to recompile
 
