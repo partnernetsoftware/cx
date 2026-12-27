@@ -150,9 +150,9 @@ int cli_test(int argc, char **argv);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_fp_literal)
-/* CXIF v0 module cx_fp_literal src-sha256 0f428891cca54377 -- generated, do not edit */
-#ifndef CXIF_cx_fp_literal_0f428891cca54377
-#define CXIF_cx_fp_literal_0f428891cca54377
+/* CXIF v0 module cx_fp_literal src-sha256 6986fcf643303ede -- generated, do not edit */
+#ifndef CXIF_cx_fp_literal_6986fcf643303ede
+#define CXIF_cx_fp_literal_6986fcf643303ede
 int64_t fp_dec_strto(const char *s, const char **end, int64_t *a, int64_t *b, int format, int after, int *range, uint64_t *mant);
 uint64_t fp_fold_nan(uint64_t a, uint64_t b, int product);
 void fp_m2_set_dispatch(void *fn);
