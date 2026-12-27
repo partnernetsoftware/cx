@@ -42,13 +42,9 @@ void qsort(void *base, size_t nmemb, size_t size, int (*cmp)(const void *, const
     int depth = ds[sp];
     while (hi > lo) {
       if (hi - lo < 16) {
-        for (size_t i = lo + 1; i <= hi; i++) {
-          size_t j = i;
-          while (j > lo && (int)cmp(a + (j - 1) * size, a + j * size) > 0) {
-            cx_qswap(a + (j - 1) * size, a + j * size, size);
-            j--;
-          }
-        }
+        char *first = a + lo * size, *last = a + hi * size;
+        for (char *p = first + size; p <= last; p += size)
+          for (char *q = p, *o; q > first && (int)cmp(o = q - size, q) > 0; q = o) cx_qswap(o, q, size);
         break;
       }
       if (depth <= 0) {
@@ -62,15 +58,16 @@ void qsort(void *base, size_t nmemb, size_t size, int (*cmp)(const void *, const
       if ((int)cmp(a + hi * size, a + m * size) < 0) cx_qswap(a + hi * size, a + m * size, size);
       cx_qswap(a + m * size, a + (hi - 1) * size, size);
       char *piv = a + (hi - 1) * size;
-      size_t i = lo, j = hi - 1;
+      char *first = a + lo * size, *l = first, *r = piv;
       while (1) {
-        do { i++; } while ((int)cmp(a + i * size, piv) < 0);
-        do { j--; } while ((int)cmp(a + j * size, piv) > 0);
-        if (i >= j) break;
-        cx_qswap(a + i * size, a + j * size, size);
+        for (l += size; (int)cmp(l, piv) < 0; l += size) if (l == piv) break;
+        for (r -= size; (int)cmp(r, piv) > 0; r -= size) if (r == first) break;
+        if (l >= r) break;
+        cx_qswap(l, r, size);
       }
-      cx_qswap(a + i * size, a + (hi - 1) * size, size);
-      size_t lsz = i > lo ? i - lo : 0, rsz = hi > i ? hi - i : 0;
+      cx_qswap(l, piv, size);
+      size_t i = lo + (size_t)(l - first) / size;
+      size_t lsz = i - lo, rsz = hi - i;
       if (lsz < rsz) {
         if (i + 1 < hi) { ls[sp] = i + 1; hs[sp] = hi; ds[sp] = depth; sp++; }
         if (i > lo) hi = i - 1; else break;
