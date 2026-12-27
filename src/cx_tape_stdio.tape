@@ -1519,10 +1519,11 @@ __tss_long_done:
 ret
 %part 10
 __tss_start:
+jumpz r0 __tss_mark_eof
 store64 r7 64 r0
 store64 r7 72 r0
-imm r0 0
-store64 r7 80 r0
+imm r1 0
+store64 r7 80 r1
 ret
 __tss_ws:
 load64 r0 r7 64
