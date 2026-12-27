@@ -265,6 +265,22 @@ const char *fe_setjmp_refusal(const char *body, const char *call);
 #endif
 #endif
 
+#if !defined(CX_SEED_SKIP_cx_decl_check)
+/* CXIF v0 module cx_decl_check src-sha256 1182450d821f535a -- generated, do not edit */
+#ifndef CXIF_cx_decl_check_1182450d821f535a
+#define CXIF_cx_decl_check_1182450d821f535a
+enum { DC_TYPE = 1, DC_OBJECT, DC_FUNCTION, DC_ENUMERATOR, DC_PARAMETER };
+enum { DC_EXTERN = 1, DC_INIT = 2, DC_VOID = 4, DC_FN = 8, DC_UNSURE = 16 };
+enum { DC_HASH = 4096, DC_DEPTH = 200 };
+typedef struct { const char *name; int len, kind, flags, next; unsigned hash; } DcName;
+typedef struct { const char *p; const char *what, *at; int len; int lost; int depth; int scope; int nnames, cap_names; DcName *names; int heads[DC_HASH]; } Dc;
+typedef struct { int is_void, is_fn, unsure, is_static, is_extern, is_typedef, quals, record; } DcSpec;
+typedef struct { const char *name, *params; int len; int fn, array, pointer; int open; } DcShape;
+enum { DC_START = 1, DC_DIGIT = 2, DC_PLAIN = 4 };
+const char *dc_first_error(const char *text, int (*unit_at)(const char *), const char **at, int *len);
+#endif
+#endif
+
 #if !defined(CX_SEED_SKIP_cx_tape_opset_gen)
 /* CXIF v0 module cx_tape_opset_gen src-sha256 7b3e318bf10873a0 -- generated, do not edit */
 #ifndef CXIF_cx_tape_opset_gen_7b3e318bf10873a0

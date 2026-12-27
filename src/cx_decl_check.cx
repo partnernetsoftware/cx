@@ -1,0 +1,642 @@
+#pragma cx module cx_decl_check
+
+/* Declarations that C does not allow and that a back end which reads one declaration after the other does not see: a name
+ * declared twice in one scope, an object or a parameter of type void, a flexible array member that is not the last of
+ * several. The text is preprocessed. Only a certain error is reported: what this reader
+ * does not understand is passed over, up to the end of that external declaration. */
+
+enum { DC_TYPE = 1, DC_OBJECT, DC_FUNCTION, DC_ENUMERATOR, DC_PARAMETER };
+enum { DC_EXTERN = 1, DC_INIT = 2, DC_VOID = 4, DC_FN = 8, DC_UNSURE = 16 };
+enum { DC_HASH = 4096, DC_DEPTH = 200 };
+
+typedef struct { const char *name; int len, kind, flags, next; unsigned hash; } DcName;
+typedef struct {
+    const char *p;
+    const char *what, *at; /* the error and the name that it is about */
+    int len;
+    int lost;              /* something is not understood */
+    int depth;
+    int scope;             /* the first name of the scope */
+    int nnames, cap_names;
+    DcName *names;
+    int heads[DC_HASH];    /* index + 1 */
+} Dc;
+typedef struct { int is_void, is_fn, unsure, is_static, is_extern, is_typedef, quals, record; } DcSpec;
+typedef struct {
+    const char *name, *params;
+    int len;
+    int fn, array, pointer; /* the declarator nearest to the name; any star */
+    int open;               /* the first bracket is empty */
+} DcShape;
+
+static void dc_specs(Dc *d, DcSpec *s);
+static void dc_declarator(Dc *d, DcShape *s);
+static void dc_statement(Dc *d, int sub);
+static void dc_declaration(Dc *d, int file);
+
+/* What a character can be: the first of a word, a digit, one that dc_pass passes over. */
+enum { DC_START = 1, DC_DIGIT = 2, DC_PLAIN = 4 };
+static unsigned char dc_class[256];
+static void dc_classes(void) {
+    for (int c = 1; c < 256; c++) {
+        int letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c > 127;
+        dc_class[c] = letter ? DC_START | DC_PLAIN : c >= '0' && c <= '9' ? DC_DIGIT | DC_PLAIN
+                    : strchr("()[]{}\"',;:?/#\\", c) ? 0 : DC_PLAIN;
+    }
+}
+static int dc_start(int c) { return dc_class[(unsigned char)c] & DC_START; }
+static int dc_digit(int c) { return dc_class[(unsigned char)c] & DC_DIGIT; }
+
+static const char *dc_blank(const char *p) {
+    for (;;) {
+        if (*p == ' ' || (*p >= 9 && *p <= 13)) p++;
+        else if (*p == '\\' && (p[1] == '\n' || p[1] == '\r')) p++;
+        else if (*p == '/' && p[1] == '/') while (*p && *p != '\n') p++;
+        else if (*p == '/' && p[1] == '*') {
+            for (p += 2; *p && !(*p == '*' && p[1] == '/'); p++) {}
+            if (*p) p += 2;
+        } else if (*p == '#') while (*p && (*p != '\n' || p[-1] == '\\')) p++;
+        else return p;
+    }
+}
+static int dc_len(const char *p) {
+    const char *q = p;
+    if (dc_class[(unsigned char)*q] & DC_START) while (dc_class[(unsigned char)*q] & (DC_START | DC_DIGIT)) q++;
+    return (int)(q - p);
+}
+/* The end of the token at P. */
+static const char *dc_next(const char *p) {
+    int n = dc_len(p);
+    if (n) return p + n;
+    if (*p == '"' || *p == '\'') {
+        int quote = *p++;
+        while (*p && *p != quote) p += *p == '\\' && p[1] ? 2 : 1;
+        return *p ? p + 1 : p;
+    }
+    if (dc_digit(*p) || (*p == '.' && dc_digit(p[1]))) {
+        while (dc_start(*p) || dc_digit(*p) || *p == '.' || ((*p == '+' || *p == '-') && strchr("eEpP", p[-1]))) p++;
+        return p;
+    }
+    return *p ? p + 1 : p;
+}
+static void dc_step(Dc *d) { d->p = dc_blank(dc_next(d->p)); }
+/* To the next bracket, literal or character of ",;:?" behind the token at the cursor: all between is passed over. */
+static void dc_pass(Dc *d) {
+    const char *p = dc_next(d->p);
+    for (;;) {
+        while (dc_class[(unsigned char)*p] & DC_PLAIN) p++;
+        const char *q = dc_blank(p);
+        if (q == p) break;
+        p = q;
+    }
+    d->p = p;
+}
+static int dc_word(const char *p, const char *list) {
+    if (!dc_start(*p)) return 0;
+    for (const char *q = list; *q; q++) {
+        if (*q == *p) {
+            int i = 1;
+            while (q[i] && q[i] == p[i]) i++;
+            if (!q[i] && !(dc_class[(unsigned char)p[i]] & (DC_START | DC_DIGIT))) return 1;
+        }
+        while (*q) q++;
+    }
+    return 0;
+}
+static int dc_eat(Dc *d, int c) {
+    if (*d->p != c) return 0;
+    dc_step(d);
+    return 1;
+}
+static void dc_error(Dc *d, const char *what, const char *at, int len) {
+    if (d->what || d->lost) return;
+    d->what = what;
+    d->at = at;
+    d->len = len;
+}
+
+/* Pass over the bracket at the cursor and all inside it; the declarations of a statement expression are read. */
+static void dc_skip(Dc *d) {
+    int close = *d->p == '(' ? ')' : *d->p == '[' ? ']' : '}', round = close == ')';
+    if (++d->depth > DC_DEPTH) d->lost = 1;
+    dc_step(d);
+    if (round && *d->p == '{') dc_statement(d, 0);
+    while (!d->lost && *d->p != close) {
+        if (*d->p == '(' || *d->p == '[' || *d->p == '{') dc_skip(d);
+        else if (!*d->p || *d->p == ')' || *d->p == ']' || *d->p == '}') d->lost = 1;
+        else dc_pass(d);
+    }
+    if (!d->lost) dc_step(d);
+    d->depth--;
+}
+/* Up to one of the characters STOP, which are some of ",;:?", outside brackets. */
+static void dc_until(Dc *d, const char *stop) {
+    while (!d->lost && !d->what && *d->p && !strchr(stop, *d->p)) {
+        if (*d->p == '(' || *d->p == '[' || *d->p == '{') dc_skip(d);
+        else if (*d->p == ')' || *d->p == ']' || *d->p == '}') d->lost = 1;
+        else dc_pass(d);
+    }
+    if (!*d->p) d->lost = 1;
+}
+
+static unsigned dc_hash(const char *p, int n) {
+    unsigned h = 5381u;
+    for (int i = 0; i < n; i++) h = h * 33u + (unsigned char)p[i];
+    return h;
+}
+static int dc_find(Dc *d, const char *p, int n) {
+    unsigned h = dc_hash(p, n);
+    for (int i = d->heads[h % DC_HASH]; i; i = d->names[i - 1].next) {
+        DcName *v = &d->names[i - 1];
+        if (v->hash == h && v->len == n && !memcmp(v->name, p, (size_t)n)) return i;
+    }
+    return 0;
+}
+static DcName *dc_grow(Dc *d) {
+    if (d->nnames == d->cap_names) {
+        int next = d->cap_names ? d->cap_names * 2 : 1024;
+        DcName *grown = (DcName *)realloc(d->names, (size_t)next * sizeof *grown);
+        if (!grown) { d->lost = 1; return 0; }
+        d->names = grown;
+        d->cap_names = next;
+    }
+    return &d->names[d->nnames++];
+}
+static void dc_leave(Dc *d, int names) {
+    while (d->nnames > names) {
+        DcName *v = &d->names[--d->nnames];
+        d->heads[v->hash % DC_HASH] = v->next;
+    }
+}
+static void dc_declare(Dc *d, const char *p, int n, int kind, int flags, int file) {
+    if (d->lost || d->what || !n) return;
+    int i = dc_find(d, p, n);
+    if (i > d->scope) {
+        DcName *v = &d->names[i - 1];
+        int same = v->kind == kind, sure = !((v->flags | flags) & DC_UNSURE);
+        if (v->kind == DC_PARAMETER) dc_error(d, "second declaration of parameter", p, n);
+        else if (kind == DC_ENUMERATOR && same) dc_error(d, "second enumerator", p, n);
+        else if (!same && (sure || v->kind == DC_ENUMERATOR || kind == DC_ENUMERATOR || (v->kind == DC_TYPE) != (kind == DC_TYPE)))
+            dc_error(d, "another kind of name in this scope is", p, n);
+        else if (same && kind == DC_OBJECT && file && (v->flags & flags & DC_INIT)) dc_error(d, "second definition of", p, n);
+        else if (same && kind == DC_OBJECT && !file && sure && !(v->flags & flags & DC_EXTERN))
+            dc_error(d, "second declaration in one block of", p, n);
+        v->flags |= flags;
+        return;
+    }
+    DcName *v = dc_grow(d);
+    if (!v) return;
+    v->name = p;
+    v->len = n;
+    v->kind = kind;
+    v->flags = flags;
+    v->hash = dc_hash(p, n);
+    v->next = d->heads[v->hash % DC_HASH];
+    d->heads[v->hash % DC_HASH] = d->nnames;
+}
+static const char dc_quals[] = "const\0volatile\0restrict\0__const\0__const__\0__volatile\0__volatile__\0__restrict\0__restrict__\0"
+                               "__extension__\0";
+static const char dc_calls[] = "__attribute__\0__attribute\0__declspec\0_Alignas\0__asm__\0__asm\0asm\0";
+static const char dc_types[] = "void\0char\0short\0int\0long\0float\0double\0signed\0unsigned\0_Bool\0_Complex\0"
+                               "__signed\0__signed__\0__int128\0";
+static const char dc_storage[] = "static\0extern\0typedef\0register\0auto\0";
+static const char dc_functions[] = "inline\0__inline\0__inline__\0_Noreturn\0_Thread_local\0__thread\0";
+static const char dc_records[] = "struct\0union\0enum\0";
+static const char dc_typeof[] = "typeof\0__typeof\0__typeof__\0_Atomic\0";
+
+/* Qualifiers and attributes. */
+static int dc_extras(Dc *d) {
+    int quals = 0;
+    for (;;) {
+        if (!*d->p || !strchr("_acvr", *d->p)) return quals; /* no word of these lists */
+        if (dc_word(d->p, dc_quals)) {
+            quals |= !dc_word(d->p, "__extension__\0");
+            dc_step(d);
+        } else if (dc_word(d->p, "_Atomic\0") && *dc_blank(d->p + 7) != '(') dc_step(d);
+        else if (dc_word(d->p, dc_calls)) {
+            dc_step(d);
+            while (dc_word(d->p, "volatile\0__volatile__\0goto\0inline\0")) dc_step(d);
+            if (*d->p != '(') { d->lost = 1; return quals; }
+            dc_skip(d);
+        } else return quals;
+        if (d->lost) return quals;
+    }
+}
+/* Whether the word at P, which is no keyword, is the name of a type where a declaration can stand. */
+static int dc_type_name(Dc *d, const char *p) {
+    int n = dc_len(p), i = n ? dc_find(d, p, n) : 0;
+    if (!n || i) return i && d->names[i - 1].kind == DC_TYPE;
+    p = dc_blank(p + n);
+    if (*p == '*') { /* no name is multiplied that is not declared */
+        do p = dc_blank(p + 1); while (*p == '*');
+        while (dc_word(p, dc_quals)) p = dc_blank(dc_next(p));
+        return dc_len(p) || *p == ',' || *p == ')';
+    }
+    return dc_len(p) != 0;
+}
+static int dc_starts_declaration(Dc *d, const char *p) {
+    int n = dc_len(p), i = n ? dc_find(d, p, n) : 0;
+    if (!n || i) return i && d->names[i - 1].kind == DC_TYPE && *dc_blank(p + n) != ':';
+    if (dc_word(p, dc_types) || dc_word(p, dc_storage) || dc_word(p, dc_functions) || dc_word(p, dc_records) || dc_word(p, dc_typeof))
+        return 1;
+    if (dc_word(p, "_Alignas\0const\0volatile\0__const\0__volatile__\0")) return 1;
+    if (dc_word(p, "__extension__\0")) return dc_starts_declaration(d, dc_blank(dc_next(p)));
+    if (dc_word(p, "return\0goto\0case\0default\0else\0do\0sizeof\0break\0continue\0if\0for\0while\0switch\0__asm__\0__asm\0asm\0"))
+        return 0;
+    return *dc_blank(dc_next(p)) != ':' && dc_type_name(d, p);
+}
+
+/* The members of a structure behind its brace. */
+static void dc_members(Dc *d, int is_union) {
+    int named = 0;
+    if (++d->depth > DC_DEPTH) d->lost = 1;
+    while (!d->lost && !d->what && *d->p != '}') {
+        if (dc_eat(d, ';')) continue;
+        if (dc_word(d->p, "_Static_assert\0static_assert\0")) { dc_until(d, ";"); continue; }
+        DcSpec s;
+        memset(&s, 0, sizeof s);
+        s.record = 1; /* a structure without a name puts its members here */
+        dc_specs(d, &s);
+        if (dc_eat(d, ';')) { named += s.record < 0; continue; }
+        do {
+            DcShape m;
+            dc_declarator(d, &m);
+            if (d->lost) return;
+            if (m.len && s.is_void && !m.pointer && !m.fn) dc_error(d, "type void of member", m.name, m.len);
+            int bits = dc_eat(d, ':'), open = m.array && m.open && !is_union;
+            if (bits) dc_until(d, ",;");
+            dc_extras(d);
+            if (open && !named) dc_error(d, "no member before the flexible array", m.name, m.len);
+            if (open && !(*d->p == ';' && *dc_blank(d->p + 1) == '}')) {
+                const char *p = d->p;
+                while (*p == ';') p = dc_blank(p + 1);
+                if (*p != '}') dc_error(d, "a member follows the flexible array", m.name, m.len);
+            }
+            named += m.len != 0;
+        } while (!d->lost && dc_eat(d, ','));
+        if (!dc_eat(d, ';') && *d->p != '}') d->lost = 1;
+    }
+    d->depth--;
+}
+static void dc_enumerators(Dc *d) {
+    while (!d->lost && !d->what && *d->p != '}') {
+        const char *name = d->p;
+        int n = dc_len(name);
+        if (!n) { d->lost = 1; return; }
+        dc_step(d);
+        dc_extras(d);
+        if (dc_eat(d, '=')) {
+            while (!d->lost && *d->p && *d->p != ',' && *d->p != '}') {
+                if (*d->p == '(' || *d->p == '[' || *d->p == '{') dc_skip(d);
+                else dc_step(d);
+            }
+        }
+        dc_declare(d, name, n, DC_ENUMERATOR, 0, 0);
+        if (!dc_eat(d, ',') && *d->p != '}') d->lost = 1;
+    }
+}
+/* struct, union or enum at the cursor. */
+static void dc_record(Dc *d, DcSpec *s) {
+    int is_enum = dc_word(d->p, "enum\0"), is_union = dc_word(d->p, "union\0");
+    int inside = s->record;
+    s->record = 0;
+    dc_step(d);
+    dc_extras(d);
+    int n = dc_len(d->p);
+    if (n) dc_step(d);
+    dc_extras(d);
+    if (*d->p != '{') { if (!n) d->lost = 1; return; }
+    if (d->lost) return;
+    dc_step(d);
+    if (is_enum) dc_enumerators(d);
+    else {
+        int shown = 0;
+        if (inside && !n) { /* does it have a member name? */
+            const char *q = d->p;
+            int depth = 1;
+            while (depth && *q) {
+                if (*q == '{') depth++;
+                if (*q == '}') depth--;
+                q = dc_blank(dc_next(q));
+            }
+            while (dc_word(q, "__attribute__\0")) {
+                q = dc_blank(dc_next(q));
+                for (depth = 0; *q;) {
+                    if (*q == '(') depth++;
+                    if (*q == ')') depth--;
+                    q = dc_blank(dc_next(q));
+                    if (!depth) break;
+                }
+            }
+            shown = *q == ';';
+        }
+        dc_members(d, is_union);
+        if (shown) s->record = -1;
+    }
+    if (d->what) return;
+    if (!dc_eat(d, '}')) d->lost = 1;
+}
+
+/* The words before the declarators. */
+static void dc_specs(Dc *d, DcSpec *s) {
+    int typed = 0, record = s->record;
+    memset(s, 0, sizeof *s);
+    s->record = record;
+    while (!d->lost && !d->what) {
+        s->quals |= dc_extras(d);
+        const char *p = d->p;
+        int n = dc_len(p);
+        if (d->lost || !n) break;
+        if (dc_word(p, dc_storage)) {
+            s->is_static |= *p == 's';
+            s->is_extern |= *p == 'e';
+            s->is_typedef |= *p == 't';
+            dc_step(d);
+        } else if (dc_word(p, dc_functions)) dc_step(d);
+        else if (dc_word(p, dc_types)) {
+            typed = 1;
+            s->is_void |= dc_word(p, "void\0");
+            dc_step(d);
+        } else if (dc_word(p, dc_records)) {
+            if (typed) { d->lost = 1; break; }
+            typed = 1;
+            dc_record(d, s);
+        } else if (dc_word(p, dc_typeof)) {
+            typed = s->unsure = 1;
+            dc_step(d);
+            if (*d->p != '(') { d->lost = 1; break; }
+            dc_skip(d);
+        } else {
+            int i = dc_find(d, p, n);
+            if (typed || (i && d->names[i - 1].kind != DC_TYPE)) break;
+            if (i) {
+                s->is_void = (d->names[i - 1].flags & DC_VOID) != 0;
+                s->is_fn = (d->names[i - 1].flags & DC_FN) != 0;
+                s->unsure = (d->names[i - 1].flags & DC_UNSURE) != 0;
+            } else {
+                const char *q = dc_blank(p + n);
+                if (!dc_len(q) && *q != '*' && *q != ')' && *q != ',' && !(*q == '(' && *dc_blank(q + 1) == '*')) break;
+                s->unsure = 1;
+                if (dc_len(q) && *p == '_' && p[1] == '_') { dc_step(d); continue; } /* a word of an extension */
+            }
+            typed = 1;
+            dc_step(d);
+        }
+    }
+    if (!typed) s->unsure = 1;
+}
+
+/* The parameters behind the parenthesis at the cursor, up to the one that closes the list. */
+static void dc_params(Dc *d, int definition) {
+    int count = 0, alone = 0;
+    dc_step(d);
+    while (!d->lost && !d->what && *d->p != ')') {
+        if (*d->p == '.') {
+            if (alone) dc_error(d, "another parameter beside", "void", 4);
+            while (dc_eat(d, '.')) {}
+            break;
+        }
+        DcSpec s;
+        DcShape m;
+        const char *start = d->p;
+        memset(&s, 0, sizeof s);
+        dc_specs(d, &s);
+        dc_declarator(d, &m);
+        dc_extras(d);
+        if (d->lost || d->p == start) { d->lost = 1; return; }
+        if (s.is_static || s.is_extern || s.is_typedef) dc_error(d, "storage class of parameter", m.len ? m.name : "", m.len);
+        int is_void = s.is_void && !m.pointer && !m.array && !m.fn;
+        if (alone || (is_void && count)) dc_error(d, "another parameter beside", "void", 4);
+        if (is_void && m.len && definition) dc_error(d, "type void of parameter", m.name, m.len);
+        if (is_void && !m.len && s.quals) dc_error(d, "qualified parameter", "void", 4);
+        alone = is_void && !m.len;
+        count++;
+        if (m.len) dc_declare(d, m.name, m.len, DC_PARAMETER, 0, 0);
+        if (!dc_eat(d, ',') && *d->p != ')') d->lost = 1;
+    }
+    if (!d->what && !dc_eat(d, ')')) d->lost = 1;
+}
+static void dc_declarator(Dc *d, DcShape *s) {
+    memset(s, 0, sizeof *s);
+    if (++d->depth > DC_DEPTH) d->lost = 1;
+    dc_extras(d);
+    while (!d->lost && *d->p == '*') {
+        s->pointer = 1;
+        dc_step(d);
+        dc_extras(d);
+    }
+    int inner = 0;
+    if (*d->p == '(' && !d->lost) {
+        const char *q = dc_blank(d->p + 1);
+        if (*q == '*' || *q == '(' || *q == '[' || dc_word(q, dc_calls) || (dc_len(q) && !dc_starts_declaration(d, q))) {
+            dc_step(d);
+            int pointer = s->pointer;
+            dc_declarator(d, s);
+            if (!dc_eat(d, ')')) d->lost = 1;
+            inner = s->pointer;
+            s->pointer |= pointer;
+        }
+    } else if (dc_len(d->p)) {
+        s->name = d->p;
+        s->len = dc_len(d->p);
+        dc_step(d);
+    }
+    /* what stands nearest to the name decides: in (*p)(void) that is the star */
+    int near = s->fn || s->array || inner;
+    dc_extras(d);
+    while (!d->lost && !d->what && (*d->p == '[' || *d->p == '(')) {
+        if (*d->p == '[') {
+            if (!near) s->open = *dc_blank(d->p + 1) == ']';
+            if (!near) s->array = 1;
+            dc_skip(d);
+        } else {
+            if (!near) { s->fn = 1; s->params = d->p; }
+            int scope = d->scope, names = d->nnames;
+            d->scope = names;
+            dc_params(d, 0);
+            dc_leave(d, names);
+            d->scope = scope;
+        }
+        near = 1;
+        dc_extras(d);
+    }
+    d->depth--;
+}
+
+/* Up to the comma or the semicolon behind an initializer; a comma between ? and : ends nothing. */
+static void dc_initializer(Dc *d) {
+    for (int choices = 0;;) {
+        dc_until(d, ",;?:");
+        if (d->lost || d->what || *d->p == ';' || (*d->p == ',' && !choices)) return;
+        choices += *d->p == '?' ? 1 : *d->p == ':' ? -1 : 0;
+        dc_step(d);
+    }
+}
+/* The body of a function whose parameters stand at PARAMS; they share the scope of the outermost block. */
+static void dc_body(Dc *d, const char *params) {
+    int scope = d->scope, names = d->nnames;
+    const char *body = d->p;
+    d->scope = names;
+    if (params) {
+        d->p = params;
+        dc_params(d, 1);
+        d->p = body;
+    }
+    dc_step(d);
+    while (!d->lost && !d->what && *d->p != '}') dc_statement(d, 0);
+    if (!d->what && !d->lost) dc_step(d);
+    dc_leave(d, names);
+    d->scope = scope;
+}
+static void dc_declaration(Dc *d, int file) {
+    DcSpec s;
+    memset(&s, 0, sizeof s);
+    dc_specs(d, &s);
+    if (d->lost || d->what || dc_eat(d, ';')) return;
+    do {
+        DcShape v;
+        dc_declarator(d, &v);
+        if (d->lost || d->what) return;
+        if (!v.len) { d->lost = 1; return; }
+        int plain = !v.pointer && !v.array && !v.fn, fn = v.fn || (plain && s.is_fn);
+        int flags = (s.is_extern ? DC_EXTERN : 0) | (s.unsure && !v.pointer && !v.fn && !v.array ? DC_UNSURE : 0);
+        if (s.is_typedef) {
+            flags |= (plain && s.is_void ? DC_VOID : 0) | (fn ? DC_FN : 0);
+            dc_declare(d, v.name, v.len, DC_TYPE, flags, file);
+        } else {
+            if (s.is_void && !v.pointer && !v.fn && (!s.is_extern || v.array))
+                dc_error(d, "type void of", v.name, v.len);
+            if (!file && v.fn && s.is_static) dc_error(d, "static function declared in a block:", v.name, v.len);
+            if (*d->p == '=') flags |= DC_INIT;
+            dc_declare(d, v.name, v.len, fn ? DC_FUNCTION : DC_OBJECT, flags, file);
+        }
+        if (dc_eat(d, '=')) dc_initializer(d);
+        else if (v.fn && *d->p == '{') {
+            if (!file) d->lost = 1; /* a function in a function */
+            else dc_body(d, v.params);
+            return;
+        } else if (v.fn && file && *d->p != ',' && *d->p != ';') { /* the types of the parameters stand before the body */
+            while (!d->lost && *d->p && *d->p != '{') dc_step(d);
+            if (*d->p == '{') dc_body(d, 0);
+            return;
+        }
+    } while (!d->lost && !d->what && dc_eat(d, ','));
+    if (!d->what && !dc_eat(d, ';')) d->lost = 1;
+}
+
+static void dc_statement(Dc *d, int sub) {
+    if (++d->depth > DC_DEPTH) d->lost = 1;
+    int scope = d->scope, names = d->nnames;
+    if (d->lost) return;
+    dc_extras(d);
+    const char *p = d->p;
+    if (*p == '{') {
+        d->scope = names;
+        dc_step(d);
+        while (!d->lost && !d->what && *d->p != '}') dc_statement(d, 0);
+        if (!d->what && !d->lost) dc_step(d);
+    } else if (dc_eat(d, ';')) {
+    } else if (dc_word(p, "if\0while\0switch\0")) {
+        dc_step(d);
+        if (*d->p == '(') dc_skip(d);
+        else d->lost = 1;
+        if (!d->lost && !d->what) dc_statement(d, 1);
+        if (*p == 'i' && !d->lost && !d->what && dc_word(d->p, "else\0")) {
+            dc_step(d);
+            dc_statement(d, 1);
+        }
+    } else if (dc_word(p, "for\0")) {
+        dc_step(d);
+        d->scope = names;
+        if (!dc_eat(d, '(')) d->lost = 1;
+        else if (dc_starts_declaration(d, d->p)) dc_declaration(d, 0);
+        else {
+            dc_until(d, ";");
+            dc_eat(d, ';');
+        }
+        dc_until(d, ";");
+        dc_eat(d, ';');
+        while (!d->lost && !d->what && *d->p != ')') {
+            if (*d->p == '(' || *d->p == '[' || *d->p == '{') dc_skip(d);
+            else if (*d->p) dc_step(d);
+            else d->lost = 1;
+        }
+        if (!d->lost && !d->what) {
+            dc_step(d);
+            dc_statement(d, 1);
+        }
+    } else if (dc_word(p, "do\0")) {
+        dc_step(d);
+        dc_statement(d, 1);
+        dc_until(d, ";");
+        dc_eat(d, ';');
+    } else if (dc_word(p, "case\0")) {
+        int choices = 0;
+        dc_step(d);
+        while (!d->lost && !d->what && (*d->p != ':' || choices)) {
+            if (*d->p == '?') choices++;
+            if (*d->p == ':') choices--;
+            if (*d->p == '(' || *d->p == '[' || *d->p == '{') dc_skip(d);
+            else if (*d->p && *d->p != '}') dc_step(d);
+            else d->lost = 1;
+        }
+        dc_eat(d, ':');
+        if (*d->p != '}') dc_statement(d, sub);
+    } else if (dc_len(p) && *dc_blank(dc_next(p)) == ':') { /* a label or default */
+        dc_step(d);
+        dc_step(d);
+        if (*d->p != '}') dc_statement(d, sub);
+    } else if (dc_word(p, "_Static_assert\0static_assert\0__asm__\0__asm\0asm\0") || !dc_starts_declaration(d, p)) {
+        dc_until(d, ";");
+        dc_eat(d, ';');
+    } else {
+        if (sub) dc_error(d, "a declaration needs a block:", p, dc_len(p));
+        dc_declaration(d, 0);
+        d->depth--;
+        return; /* the names stay */
+    }
+    dc_leave(d, names);
+    d->scope = scope;
+    d->depth--;
+}
+
+/* The first error in the declarations of TEXT, with the place and the length of its name, or 0. UNIT_AT gives the file of
+ * a place: two files of one program have no scope in common. */
+const char *dc_first_error(const char *text, int (*unit_at)(const char *), const char **at, int *len) {
+    Dc *d = (Dc *)calloc(1, sizeof *d);
+    if (!d) return 0;
+    int unit = 0;
+    dc_classes();
+    d->p = dc_blank(text);
+    while (*d->p && !d->what) {
+        int here = unit_at(d->p);
+        if (here != unit) {
+            dc_leave(d, 0);
+            unit = here;
+        }
+        const char *start = d->p;
+        int names = d->nnames;
+        d->lost = d->depth = d->scope = 0;
+        if (dc_eat(d, ';')) continue;
+        if (dc_word(start, "_Static_assert\0static_assert\0__asm__\0__asm\0asm\0")) dc_until(d, ";");
+        else dc_declaration(d, 1);
+        if (!d->lost || d->what) continue;
+        /* not understood: pass over it */
+        int depth = 0;
+        dc_leave(d, names);
+        for (d->p = start; *d->p;) {
+            int c = *d->p;
+            if (c == '(' || c == '[' || c == '{') depth++;
+            if (c == ')' || c == ']' || c == '}') depth--;
+            dc_step(d);
+            if (depth <= 0 && (c == ';' || (c == '}' && !strchr(";,=", *d->p) && *d->p != '*' && !dc_len(d->p)))) break;
+            if (depth <= 0 && c == '}' && dc_starts_declaration(d, d->p)) break;
+        }
+    }
+    const char *what = d->what;
+    *at = d->at;
+    *len = d->len;
+    free(d->names);
+    free(d);
+    return what;
+}
