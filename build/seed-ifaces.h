@@ -188,9 +188,9 @@ const char *tape_heap_shared_text(void);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_builtin_abi)
-/* CXIF v0 module cx_builtin_abi src-sha256 52a9d3ca51d2bcec -- generated, do not edit */
-#ifndef CXIF_cx_builtin_abi_52a9d3ca51d2bcec
-#define CXIF_cx_builtin_abi_52a9d3ca51d2bcec
+/* CXIF v0 module cx_builtin_abi src-sha256 d477192f05d8fa73 -- generated, do not edit */
+#ifndef CXIF_cx_builtin_abi_d477192f05d8fa73
+#define CXIF_cx_builtin_abi_d477192f05d8fa73
 enum { WRAPPER = 1024 };
 void tape_set_heap_shared(int v);
 int tape_heap_shared(void);
@@ -223,6 +223,7 @@ const char *builtin_abi_ctype_extra_src(void);
 int builtin_abi_need_scanf_family(const char *src);
 const char *builtin_abi_value_type(const char *name);
 const char *builtin_abi_value(const char *name, int arm64, int os_kind);
+const char *builtin_abi_library(const char *name, const char **header);
 const char *builtin_abi_scanf_src(void);
 const char *builtin_abi_locked(const char *src, const char *end);
 const char *builtin_abi_host_heap(const char *heap);
@@ -398,9 +399,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 5b43fc442ace30ea -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_5b43fc442ace30ea
-#define CXIF_cx_tape_front_5b43fc442ace30ea
+/* CXIF v0 module cx_tape_front src-sha256 7efa0091e968f454 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_7efa0091e968f454
+#define CXIF_cx_tape_front_7efa0091e968f454
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi, weak, no_stack_check; int realigned; int text; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
@@ -473,7 +474,7 @@ struct FeInit { int gid, start, high, stride, zero_extent, arena_pos, limit; str
 struct FeInitNode { int type, off, index, cb; };
 struct FeBitLayout { int end, pos, ms_unit, ms_end; };
 void fe_set_no_bounds(int v);
-void tape_set_unit_vis(int (*see)(int, int), int (*supplied)(const char *), int (*header)(const char *), int (*includes)(int, int));
+void tape_set_unit_vis(int (*see)(int, int), int (*supplied)(const char *), int (*header)(const char *), int (*includes)(int, int), int (*declares)(const char *, const char *));
 const char *tape_win_posix_unavailable(const char *name, size_t len);
 int tape_win_posix_maybe(const char *src);
 void tape_win_posix_refuse(const char *name);
