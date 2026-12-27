@@ -64,7 +64,8 @@
   In the default backend a target inside `[__cxsv.lo, __cxsv.hi)` that is headed `CXSV` is called at its
   body directly, so calls between CX functions keep the CX convention.
 - **Shape letters:** `i` INTEGER, `d` double, `f` float, `S<size><class per eightbyte>` a record of up to
-  16 bytes, `M<size>` a record in memory. The result letter comes first: `v`, `d`, `f` or a record letter.
+  16 bytes (class `s` SSE, `i` INTEGER, `n` padding only), `M`, `L` or `X<size>` (3, 5 or 7 hexadecimal
+  digits) a record in memory, after an `a` when it is 16-byte aligned. The result letter comes first: `v`, `d`, `f` or a record letter.
 
 ## 4. Limits
 
