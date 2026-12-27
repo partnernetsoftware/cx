@@ -1,4 +1,8 @@
 /* C99 6.5.8, 6.5.9: < > <= >= bind tighter than == and !=. Each line has the values of one pair of operands. */
+/* Newer releases of clang refuse a < b < c without parentheses, unless its warning is off. */
+#ifdef __clang__
+#pragma clang diagnostic ignored "-Wparentheses"
+#endif
 #include <math.h>
 #include <stdio.h>
 
