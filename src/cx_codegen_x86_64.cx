@@ -1605,7 +1605,13 @@ static int parse_const_expr(Cg *g, int min_prec, int64_t *out, int *fp_kind, uin
                 else while (eat_kw(g, "const") || eat_kw(g, "volatile")) {}
             }
             if (bt == 2 && flt) { flt = 0; uns = 0; } /* signed char */
-            if ((bt == 1 || bt == 2) && !flt && eat_ch(g, ')')) {
+            if (bt == 1 && flt && fp_kind && !ice && eat_ch(g, ')')) {
+                int real = 0;
+                if (!parse_const_expr(g, 11, &rhs, &real, 0) || real > 2) return 0;
+                kind = flt == 2 ? 1 : 2;
+                rhs = x64_const_f64(rhs, real > 0 ? real : real == -1 || real == -3 ? -1 : 0, kind == 1 && real <= 0);
+                if (kind == 1) rhs = x64_round_f32(rhs);
+            } else if ((bt == 1 || bt == 2) && !flt && eat_ch(g, ')')) {
                 const char *operand = g->p;
                 int real = 0;
                 if (!parse_const_expr(g, 11, &rhs, 0, 0) || *g->p == '.' || isalpha((unsigned char)*g->p)) {
@@ -8566,100 +8572,176 @@ static int x64_read_string(Cg *g, char *bytes, int cap) {
     return n;
 }
 
-/* Parse a relocatable address, leaving non-address constants to the
- * caller. Delay the relocation until the selected arm is known. */
-static int x64_static_address(Cg *g, int *target, int *offset) {
+static int x64_static_sum(Cg *g, int *target, int64_t *at, int64_t *step);
+
+/* The bytes of what A describes: an object, or an array with all its dimensions; 0 if that is not known. */
+static int64_t x64_static_extent(Cg *g, X64Address *a, int elements) {
+    int64_t bytes = x64_object_width(g, a->ty);
+    if (a->no_bounds == 2 && elements) return 0;
+    if (elements && a->count) bytes *= a->count;
+    if (a->is_ptr_arr) return bytes;
+    return bytes * (a->dim2 ? a->dim2 : 1) * (a->dim3 ? a->dim3 : 1) * (a->dim4 ? a->dim4 : 1);
+}
+
+/* An object with static storage whose place is known while compiling: name, (name), and behind it [2] and .member. */
+static int x64_static_object(Cg *g, X64Address *a, int *base, int64_t *at) {
+    skip_ws(g);
+    if (eat_ch(g, '(')) {
+        if (!x64_static_object(g, a, base, at) || !eat_ch(g, ')')) return 0;
+    } else {
+        char name[64];
+        if (!read_ident(g, name)) return 0;
+        int li = find_local_idx(g, name);
+        int gi = li < 0 ? find_global_idx(g, name) : -1;
+        if (li >= 0 ? !g->locals[li].static_doff : gi < 0) return 0;
+        /* a per-thread errno has no address before the program runs */
+        if (x64_errno(g, gi) && (g->os_kind || tape_threaded() || tape_heap_shared() > 1)) return cg_refuse(g, "static-address", "errno");
+        *at = 0;
+        *base = li >= 0 ? g->locals[li].static_doff : g->globals[gi].data_off;
+        if (gi >= 0 && g->globals[gi].extern_name[0]) { /* a declaration in a block: the object of the file, if it is known */
+            int known = x64_global_slot(g, g->globals[gi].extern_name, g->globals[gi].extern_unit, 0);
+            if (known >= 0 && !g->globals[known].extern_name[0]) *base = g->globals[known].data_off;
+        }
+        if ((gi >= 0 && g->globals[gi].generic_array_ptr) || !x64_named_type(g, li, gi, a)) {
+            if (g->err) return 0;
+            memset(a, 0, sizeof *a);
+        }
+    }
+    for (;;) {
+        int arrow = eat_2(g, '-', '>');
+        if (arrow || eat_ch(g, '.')) {
+            char member[64];
+            if (arrow != (a->count != 0) || (arrow && a->dim2) || cx_ty_ptr(a->ty) || cx_ty_base(a->ty) != 6 || !read_ident(g, member)) return 0;
+            StructInfo *s = &g->structs[cx_ty_sid(a->ty)];
+            int f = find_field_idx(g, cx_ty_sid(a->ty), member);
+            if (f < 0 || s->field_bit_width[f]) return 0;
+            *at += s->field_off[f];
+            a->ty = x64_member_type(g, s, f);
+            a->count = s->field_count[f]; a->dim2 = s->field_dim2[f]; a->dim3 = s->field_dim3[f]; a->dim4 = 0;
+            a->is_ptr_arr = 0;
+            a->no_bounds = s->field_is_arr[f] && !s->field_size[f] ? 2 : 0;
+        } else if (eat_ch(g, '[')) {
+            int64_t index = 0, stride = x64_static_extent(g, a, 0);
+            if (!a->count) return 0;
+            if (stride <= 0 || !parse_const_int(g, &index) || !eat_ch(g, ']') || index > 2147483647 / stride || index < -(2147483647 / stride))
+                return cg_refuse(g, "static-address", "subscript");
+            *at += index * stride;
+            a->count = a->is_ptr_arr ? 0 : a->dim2;
+            a->dim2 = a->dim3; a->dim3 = a->dim4; a->dim4 = 0;
+            a->is_ptr_arr = a->no_bounds = 0;
+        } else return 1;
+    }
+}
+
+/* The type name of a cast to a pointer, with its parentheses; *STEP becomes the bytes of what it points to. */
+static int x64_static_pointer_cast(Cg *g, int64_t *step) {
+    const char *start = g->p;
+    X64GenericType ty;
+    memset(&ty, 0, sizeof ty);
+    if (!eat_ch(g, '(')) return 0;
+    const char *end = x64_skip_generic_item(g->p, ')', ')');
+    if (*end != ')' || !x64_generic_type(g, end, &ty, 0) || !cx_ty_ptr(ty.ty) || (ty.array_kind && ty.array_kind != 2)) {
+        g->p = start;
+        return 0;
+    }
+    g->p = end + 1;
+    uint32_t to = cx_ty_deref(ty.ty);
+    *step = ty.row ? 0 : ty.array_kind ? (int64_t)x64_object_width(g, to) * ty.extent : !cx_ty_ptr(to) && !cx_ty_base(to) ? 1 : x64_object_width(g, to);
+    return 1;
+}
+
+/* The operand of + and - in x64_static_address; *AT is the byte offset behind TARGET, *STEP what one more adds to it. */
+static int x64_static_term(Cg *g, int *target, int64_t *at, int64_t *step) {
     skip_ws(g);
     const char *start = g->p;
     if (*start == '(') {
         int saved_rolen = g->rolen;
-        g->p++;
-        int inner = 0;
-        if (x64_static_address(g, &inner, offset) && eat_ch(g, ')')) {
-            *target = inner;
-            return 1;
+        if (x64_static_pointer_cast(g, step)) {
+            int64_t width = 0;
+            if (x64_static_term(g, target, at, &width)) return 1;
+        } else {
+            g->p = start + 1;
+            if (!g->err && x64_static_sum(g, target, at, step) && eat_ch(g, ')')) {
+                skip_ws(g);
+                if (*g->p != '[' && *g->p != '.' && (*g->p != '-' || g->p[1] != '>')) return 1;
+            }
         }
+        if (g->err) return 0;
         g->rolen = saved_rolen;
         g->p = start;
     }
+    if (*start == '"') {
+        int str = g->rolen;
+        int cap = MAX_RODATA - str - 1;
+        if (cap < 0) return cg_refuse(g, "static-local", "literal-capacity");
+        int n = x64_read_string(g, (char *)g->rodata + str, cap);
+        if (g->err) return 0;
+        if (n > cap) return cg_refuse(g, "static-local", "literal-capacity");
+        g->rodata[str + n] = 0;
+        g->rolen += n + 1;
+        x64_mark_ro(g, str, n + 1, 1);
+        *target = str;
+        *at = 0;
+        *step = 1;
+        return 1;
+    }
+    if (eat_kw(g, "_Generic")) {
+        const char *sel = 0, *end = 0;
+        if (!x64_parse_generic_select(g, &sel, &end)) return 0;
+        g->p = sel;
+        int found = x64_static_sum(g, target, at, step);
+        skip_ws(g);
+        if (g->err || !found || (*g->p != ',' && *g->p != ')')) { g->p = start; return 0; }
+        g->p = end;
+        return 1;
+    }
+    X64Address a;
+    int address = eat_ch(g, '&');
+    if (!x64_static_object(g, &a, target, at) || (!address && !a.count)) { g->p = start; return 0; }
+    *step = x64_static_extent(g, &a, address);
+    return 1;
+}
+
+static int x64_static_sum(Cg *g, int *target, int64_t *at, int64_t *step) {
+    skip_ws(g);
+    const char *start = g->p;
     if (*start != '"') {
         int64_t cond = 0;
         if (parse_const_expr(g, 1, &cond, 0, 0) && eat_ch(g, '?')) {
-            int yes, no, yes_offset = 0, no_offset = 0;
-            if (!x64_static_address(g, &yes, &yes_offset) || !eat_ch(g, ':') || !x64_static_address(g, &no, &no_offset))
+            int no;
+            int64_t no_at = 0, no_step = 0;
+            if (!x64_static_sum(g, target, at, step) || !eat_ch(g, ':') || !x64_static_sum(g, &no, &no_at, &no_step))
                 return cg_refuse(g, "static-address", "conditional");
-            *target = cond ? yes : no;
-            *offset = cond ? yes_offset : no_offset;
+            if (!cond) { *target = no; *at = no_at; *step = no_step; }
             return 1;
         }
+        if (g->err) return 0;
         g->p = start;
-        if (eat_kw(g, "_Generic")) {
-            const char *sel = 0, *end = 0;
-            if (!x64_parse_generic_select(g, &sel, &end)) return 0;
-            g->p = sel;
-            int found = x64_static_address(g, target, offset);
-            skip_ws(g);
-            if (g->err || !found || (*g->p != ',' && *g->p != ')')) { g->p = start; return 0; }
-            g->p = end;
-            return 1;
-        }
-        int addr = eat_ch(g, '&');
-        char name[64];
-        if (!read_ident(g, name)) { g->p = start; return 0; }
-        int li = find_local_idx(g, name);
-        int gi = li < 0 ? find_global_idx(g, name) : -1;
-        int base = 0, width = 0;
-        if (li >= 0 && g->locals[li].static_doff) {
-            LocalInfo *v = &g->locals[li];
-            base = v->static_doff;
-            if (x64_ptr_is_array(v->ptr_kind)) {
-                width = x64_object_width(g, v->access_ty);
-                if (v->dim2) width *= v->dim2;
-                if (v->dim3) width *= v->dim3;
-            }
-        } else if (gi >= 0) {
-            /* a per-thread errno has no address before the program runs */
-            if (x64_errno(g, gi) && (g->os_kind || tape_threaded() || tape_heap_shared() > 1)) return cg_refuse(g, "static-address", "errno");
-            base = g->globals[gi].data_off;
-            if (g->globals[gi].extern_name[0]) { /* a declaration in a block: the object of the file, if it is known */
-                int known = x64_global_slot(g, g->globals[gi].extern_name, g->globals[gi].extern_unit, 0);
-                if (known >= 0 && !g->globals[known].extern_name[0]) base = g->globals[known].data_off;
-            }
-            width = g->globals[gi].elem_size;
-            if (g->globals[gi].dim2) width *= g->globals[gi].dim2;
-            if (g->globals[gi].dim3) width *= g->globals[gi].dim3;
-        } else { g->p = start; return 0; }
-        int64_t index = 0;
-        if (addr && eat_ch(g, '[')) {
-            if (!width || !parse_const_int(g, &index) || !eat_ch(g, ']'))
-                return cg_refuse(g, "static-address", "subscript");
-        } else if (!addr) {
-            if (!width) { g->p = start; return 0; }
-            if (eat_ch(g, '+') && !parse_const_int(g, &index))
-                return cg_refuse(g, "static-address", "offset");
-        }
-        /* BSS offsets are encoded as -1-offset until layout. */
-        if (index < 0 || (index && (base < X64_EXTERN_BASE + MAX_GLOBALS ||
-            index > (2147483647 - (base < 0 ? -1 - base : base)) / width)))
-            return cg_refuse(g, "static-address", "offset");
-        *offset = (int)index * (base < 0 ? -width : width);
-        *target = base + *offset;
-        return 1;
     }
-    int str = g->rolen;
-    int cap = MAX_RODATA - str - 1;
-    if (cap < 0) return cg_refuse(g, "static-local", "literal-capacity");
-    int n = x64_read_string(g, (char *)g->rodata + str, cap);
-    if (g->err) return 0;
-    if (n > cap) return cg_refuse(g, "static-local", "literal-capacity");
-    g->rodata[str + n] = 0;
-    g->rolen += n + 1;
-    x64_mark_ro(g, str, n + 1, 1);
-    int64_t index = 0;
-    if (eat_ch(g, '+') && (!parse_const_int(g, &index) || index < 0 || index > n + 1))
-        return cg_refuse(g, "static-address", "literal offset");
-    *target = str + (int)index;
-    *offset = (int)index;
+    if (!x64_static_term(g, target, at, step)) return 0;
+    for (;;) {
+        skip_ws(g);
+        char op = *g->p;
+        if (op != '+' && op != '-') return 1;
+        g->p++;
+        int64_t count = 0;
+        if (*step <= 0 || !parse_const_expr(g, 6, &count, 0, 0) || count > 2147483647 / *step || count < -(2147483647 / *step))
+            return cg_refuse(g, "static-address", "offset");
+        *at += op == '+' ? count * *step : -count * *step;
+    }
+}
+
+/* Parse a relocatable address, leaving non-address constants to the
+ * caller. Delay the relocation until the selected arm is known. */
+static int x64_static_address(Cg *g, int *target, int *offset) {
+    int base = 0;
+    int64_t at = 0, step = 0;
+    if (!x64_static_sum(g, &base, &at, &step)) return 0;
+    /* BSS offsets are encoded as -1-offset until layout. */
+    if (at < 0 || (at && (base < X64_EXTERN_BASE + MAX_GLOBALS || at > 2147483647 - (base < 0 ? -1 - (int64_t)base : base))))
+        return cg_refuse(g, "static-address", "offset");
+    *offset = base < 0 ? (int)-at : (int)at;
+    *target = base + *offset;
     return 1;
 }
 
@@ -15780,8 +15862,10 @@ static int x64_static_local_alloc(Cg *g, int bytes, int align, int initialized) 
 
 /* The constant initializer of an integer object, or of a POINTER, which takes no floating value. */
 static int x64_static_integer(Cg *g, int64_t *value, int boolean, int pointer) {
-    int kind = 0;
-    if (!x64_const_cond(g, value, &kind) || kind > 2 || (*g->p != ';' && *g->p != ',' && *g->p != '}')) return 0;
+    int kind = 0, casts = 0;
+    int64_t step;
+    while (pointer && x64_static_pointer_cast(g, &step)) casts = 1; /* (T *)0 */
+    if (g->err || !(casts ? parse_const_expr(g, 11, value, 0, 0) : x64_const_cond(g, value, &kind)) || kind > 2 || (*g->p != ';' && *g->p != ',' && *g->p != '}')) return 0;
     if (kind > 0) {
         if (pointer) return 0;
         double real;
@@ -19472,7 +19556,8 @@ static void x64_external_declaration(Cg *g) {
                         cx_ty_make(7, 0, gptr + !g->structs[gsid].td_function, 0, gsid + 1) : 0;
                     int nitems = decl_n, open = !decl_n && *g->p != '=';
                     int record_array = !gptr && g->structs[gsid].nfields;
-                    if (fn_ty && eat_ch(g, '=')) {
+                    uint32_t pointer_ty = fn_ty ? fn_ty : gptr && g->structs[gsid].nfields ? cx_ty_make(6, 0, gptr, 0, gsid) : 0;
+                    if (pointer_ty && eat_ch(g, '=')) {
                         if (!eat_ch(g, '{')) { cg_refuse(g, "fnptr-decl", "array initializer"); return; }
                         if (!nitems) {
                             const char *init = g->p;
@@ -19486,7 +19571,7 @@ static void x64_external_declaration(Cg *g) {
                         }
                         memset(g->rodata + arr_off, 0, (size_t)nitems * 8);
                         g->rolen += nitems * 8;
-                        x64_init_static_array(g, fn_ty, arr_off, 8, nitems, inner[0], inner[1]);
+                        x64_init_static_array(g, pointer_ty, arr_off, 8, nitems, inner[0], inner[1]);
                         if (g->err) return;
                     } else if (record_array && eat_ch(g, '=')) {
                         if (!eat_ch(g, '{')) { cg_refuse(g, "aggregate-init", "expected brace"); return; }
@@ -19613,9 +19698,9 @@ static void x64_external_declaration(Cg *g) {
                         while (ep-- > 0) { if (!eat_ch(g, ')')) { g->err = 1; return; } }
                     } else if (gptr && x64_file_literal_address(g, cx_ty_make(6, 0, gptr, 0, gsid), off)) {
                         if (g->err) return;
-                    } else if (function_depth > 1 && x64_static_address(g, &target, &shift)) {
+                    } else if (gptr && x64_static_address(g, &target, &shift)) {
                         if (!x64_relocate_offset(g, off, target, shift)) return;
-                    } else if (function_depth > 1 && !x64_init_braced(g)) { /* PF *q = 0; */
+                    } else if (gptr && !x64_init_braced(g)) { /* PF *q = 0; */
                         int64_t value = 0;
                         if (!x64_static_integer(g, &value, 0, 1)) { g->err = 1; return; }
                         memcpy(g->rodata + off, &value, 8);
