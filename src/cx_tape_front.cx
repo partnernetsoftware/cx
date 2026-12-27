@@ -457,7 +457,7 @@ typedef struct {
     int va_first;
     int main_seen;
     int has_exit;
-    int vformat;
+    int vformat, rare_format, reads_stdin;
     int stdio_scan, stdio_perror;
     int fprintf_addr, alt_stack;
     int environ_used;
@@ -4564,6 +4564,16 @@ static int fe_stream_hook(Fe *f, char *out, size_t cap, const char *name) {
                     FE_FRAME_SZ, target, FE_FRAME_SZ) < (int)cap ? 0 : -1;
 }
 
+/* %ls and %lc write UTF-8; a surrogate or a value past 0x10ffff is EILSEQ. */
+static void fe_emit_wide_text(Fe *f) {
+    fputs(tape_stdio_text(44), f->out);
+    fprintf(f->out, "__tsf_ilseq:\n%s",
+            f->win_pe ? "call _errno\nimm r4 42\n.st r0 0 r4 4\n" :
+            f->darwin ? ".lea r3 __cx_errno\nimm r4 92\n.st r3 0 r4 4\n" :
+            f->arena.ctx == FE_CTX_HOST ? ".lea r3 __cx_errno\nimm r4 84\n.st r3 0 r4 4\n" : ".lea r3 __cx_errno\nimm r4 84\nstore64 r3 0 r4\n");
+    fputs("jump __tem_error\n", f->out);
+}
+
 static void fe_emit_stdio_helpers(Fe *f, int file) {
     FILE *out = f->out;
     /* fputs and fprintf write to the descriptor from here. A stream may have read ahead, so the file goes
@@ -4647,6 +4657,10 @@ static void fe_emit_stdio_helpers(Fe *f, int file) {
     /* The sized converters share a field writer: body, byte count, width,
      * flags, packed one/two-byte prefix, minimum body length in r0..r5. */
     fputs(tape_stdio_text(5), out);
+    if (f->call.rare_format || f->call.vformat || f->call.fprintf_addr) {
+        fputs(tape_stdio_text(43), out); /* %a, and the count of %n */
+        fe_emit_wide_text(f);
+    } else fputs("__tsff_hex:\nret\n", out);
 }
 
 /* As in C, the caller owns the extent of its va_list. */
@@ -4666,9 +4680,9 @@ static void fe_emit_vformat(FILE *out, int fprintf_addr) {
     for (int i = 0; flags[i]; i++)
         fprintf(out, "__tv_flag%d:\nimm r1 %d\njump __tv_flag_add\n", i, 1 << i);
     fputs(tape_stdio_text(7), out);
-    const char *specs = "diuxXocspfFeEgG";
+    const char *specs = "diuxXocspfFeEgGaAn";
     const char *labels[] = {"dec", "dec", "uns", "uns", "uns", "uns", "text", "text", "text",
-                            "flt", "flt", "flt", "flt", "flt", "flt"};
+                            "flt", "flt", "flt", "flt", "flt", "flt", "flt", "flt", "cnt"};
     for (int i = 0; specs[i]; i++)
         fprintf(out, "imm r1 %d\nne r1 r0 r1\njumpz r1 __tv_%s\n", (int)specs[i], labels[i]);
     fputs(tape_stdio_text(8), out);
@@ -5288,13 +5302,21 @@ static void fe_format(Fe *f, int mode, int checked) {
         } else if (fmt[i] == 'L') mod = fmt[i++];
         if (i >= flen || !fmt[i] || ai >= nargs) { f->err = 1; break; }
         char spec = fmt[i++];
+        if (strchr("aAn", spec) || (mod == 'l' && strchr("cs", spec))) f->call.rare_format = 1;
         if (mod == 'L' && fe_long_double(f) == FT_DOUBLE && strchr("fFeEgG", spec)) mod = 0;
         if (wide[ai] != (mod == 'L')) { f->err = 1; break; }
         tf_ld64(f->out, arg_slots[ai++]);
         if (strchr("diuxXo", spec) && mod != 'L') {
             fe_trunc_r0(f, sz, spec != 'd' && spec != 'i');
-        } else if (strchr("fFeEgG", spec) && (!mod || mod == 'l' || mod == 'L')) {
+        } else if (strchr("fFeEgG", spec) && (!mod || mod == 'l' || mod == 'L') || (strchr("aA", spec) && (!mod || mod == 'l'))) {
             if (prec > FE_FMT_FP_PREC) { f->err = 1; break; }
+        } else if (mod == 'l' && strchr("cs", spec)) {
+            if (spec == 'c' && (prec >= 0 || poff >= 0)) { f->err = 1; break; }
+        } else if (spec == 'n' && mod != 'L') {
+            /* the count so far, of the size of the length modifier */
+            fprintf(f->out, "imm r1 %d\n", sz == 8 ? 0 : 64 - 8 * sz);
+            fe_stdio_call(f, "__tsf_count");
+            continue;
         } else if (mod || !strchr("csp", spec) || (spec == 'c' && (prec >= 0 || poff >= 0))) {
             f->err = 1; break;
         }
@@ -5303,7 +5325,8 @@ static void fe_format(Fe *f, int mode, int checked) {
         if (mod == 'L') fe_wide_format_call(f, flags, spec);
         else {
             fprintf(f->out, "imm r3 %d\nimm r4 %d\n", flags, (int)spec);
-            fe_stdio_call(f, strchr("fFeEgG", spec) ? "__tsf_float" : "__tsf_field");
+            fe_stdio_call(f, strchr("fFeEgGaA", spec) ? "__tsf_float" : mod != 'l' ? "__tsf_field" :
+                             spec == 's' ? "__tsf_wide" : spec == 'c' ? "__tsf_wchar" : "__tsf_field");
         }
     }
     fprintf(f->out, "call __tape_fmt_end_up\n");
@@ -8162,7 +8185,14 @@ static const struct FePosixCall *fe_posix_row(const char *name) {
 
 /* The signature of a runtime function whose undeclared use needs one: execl and execlp are variadic, and each of
  * these may have its address taken without a declaration. */
+/* The program takes standard input by its name or through a function that reads it. */
+static void fe_note_stdin(Fe *f, const char *name) {
+    if (f->symbols.in_runtime) return;
+    if (!strcmp(name, "stdin") || !strcmp(name, "getchar") || !strcmp(name, "scanf") || !strcmp(name, "vscanf")) f->call.reads_stdin = 1;
+}
+
 static int fe_posix_proto(Fe *f, const char *name) {
+    fe_note_stdin(f, name);
     const struct FePosixCall *p = fe_posix_row(name);
     if (!p || !(p->runtime & (FPX_EXECL | FPX_EXECLP | FPX_POPEN))) return 0;
     int text = (FT_PTR + fe_plain_char(f)) | FT_CONST, close = !strcmp(name, "pclose");
@@ -8382,6 +8412,7 @@ static const struct FeWinAbsent *fe_win_absent_row(const char *name) {
 }
 
 static int fe_posix_builtin(Fe *f, const char *name) {
+    fe_note_stdin(f, name);
     const struct FeDarwinImport *dimp = fe_dimp_find_unit(name, f->unit);
     if (dimp && !dimp->inert) {
         fprintf(stderr, "cx: CXM-import-no-proto libSystem import '%s' called without prototype\n", name);
@@ -9962,6 +9993,7 @@ named_call: ;
     if (stream || !strcmp(name, "NULL")) {
         fprintf(f->out, "imm r0 %d\n", stream);
         if (stream) fe_tag(f, FT_FILE_PTR);
+        fe_note_stdin(f, name);
         return;
     }
     if (!own_fn && !strcmp(name, "errno")) {
@@ -10116,6 +10148,7 @@ named_call: ;
         f->has_stdio = 1;
         f->posix_pending |= FPX_FILE | FPX_ALLOC;
         fe_builtin_address(f, "r0", name, (int)strlen(name));
+        fe_note_stdin(f, name);
         fe_tag(f, FT_VOID + FT_PTR);
         int params[] = {FT_FILE_PTR, 0};
         f->callbacks.last_cb = fe_callback_fp(f, strcmp(name, "getchar") != 0, 0, 0, 0, FT_INT, 0, params);
@@ -12908,6 +12941,7 @@ static int fe_file_address(Fe *f, int i, int type, int cb) {
         s->end = f->p;
         if (!strcmp(name, "fprintf")) f->call.fprintf_addr = f->has_stdio = 1;
         if (!strcmp(name, "getc") || !strcmp(name, "fgetc") || !strcmp(name, "getchar")) {
+            if (!strcmp(name, "getchar")) f->call.reads_stdin = 1;
             f->has_stdio = 1;
             f->posix_pending |= FPX_FILE | FPX_ALLOC;
         }
@@ -14225,6 +14259,13 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
             if (in) fe_stdio_call(&f, in);
         }
         if (f.has_stdio) fputs("call __tape_stdout_flush\n", out);
+        if (f.call.reads_stdin && f.posix_emitted & FPX_FILE) {
+            /* the next program that reads the same input starts at the first byte this one has not read */
+            char label[32];
+            const char *drop = fe_runtime_label(&f, "__cx_file_rdrop", label);
+            fputs("imm r0 3\nimm r1 1\n", out);
+            if (drop) fe_stdio_call(&f, drop);
+        }
         fputs("load64 r0 r7 0\nret\n", out);
     } else fputs("jump main\n", out);
     if (runtime && !is_win) fputs("__c_stack_fail:\n.lea r0 __c_stack_msg\nimm r1 30\nimm r2 2\n"
