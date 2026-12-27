@@ -1,8 +1,9 @@
 /* Calls through dlsym pointers and library callbacks on osx/x86_64.  Built with -DHOST_LIBRARY by the system
  * compiler this is the library; built by CX it is the program, which takes the library's path.  The default backend
  * passed a float as a double and gave the library callbacks that read their floating arguments from integer
- * registers.  tools/check-win-host-calls.cx builds the program and looks for the conversions; the macos-x86_64 job
- * runs it on both backends. */
+ * registers.  It also left the upper half of the int that an imported function returns as it was.
+ * tools/check-win-host-calls.cx builds the program and looks for the conversions; the macos-x86_64 job runs it on both
+ * backends. */
 #include <stdarg.h>
 typedef struct { float a, b; } F2;
 typedef struct { double a; long b; } Dl;
@@ -51,8 +52,10 @@ double c_results(Mf f, Ml g, Mb h, Ff k) {
 #include <stdio.h>
 #pragma cx import "libSystem" dlopen
 #pragma cx import "libSystem" dlsym
+#pragma cx import "libSystem" close
 extern void *dlopen(const char *, int);
 extern void *dlsym(void *, const char *);
+extern int close(int);
 
 static int bad;
 static void is(const char *what, double got, double want) {
@@ -83,6 +86,7 @@ static double va(int n, ...) {
     return s;
 }
 static Dd global = dd;
+static long long closed(void) { return close(-1) + 4660LL; }
 struct Table { Mix mix; Va va; };
 
 /* The pointers under test, once with the library's functions and once with the program's own. */
@@ -123,6 +127,7 @@ int main(int argc, char **argv) {
     is("callback records", rc(records), 140);
     is("callback results", sc(f2, dl, big, ff), 214381.5);
     is("same address", global == dd, 1);
+    is("int of an import", (double)closed(), 4659);
     puts(bad ? "DARWIN_X64_POINTER_CALLS FAIL" : "DARWIN_X64_POINTER_CALLS PASS");
     return bad;
 }
