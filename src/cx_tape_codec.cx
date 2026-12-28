@@ -652,7 +652,10 @@ void tape_elf_dyn_phdrs(unsigned char *elf, uint64_t area_off, uint64_t area_va,
     tape_put_u16(elf + 56, (uint16_t)(g_elf_dyn_interp / 56));                               /* e_phnum */
 }
 
-static int tape_write_file_atomic(const char *path, const unsigned char *buf, size_t len, int executable) {
+struct TapePart { const unsigned char *bytes; size_t size; }; /* no BYTES: zeroes */
+
+/* The file holds the N parts one behind another. */
+static int tape_write_parts_atomic(const char *path, const struct TapePart *parts, int n_parts, int executable) {
     char tmp[1024];
     int mode = 0, has_mode = 0;
     struct stat st;
@@ -665,6 +668,7 @@ static int tape_write_file_atomic(const char *path, const unsigned char *buf, si
     } else if (errno != ENOENT) {
         return -1;
     }
+    static const unsigned char zeroes[4096];
     int fd = -1;
     int pid = (int)getpid();
     int create_mode = executable ? 0777 : 0666;
@@ -679,17 +683,20 @@ static int tape_write_file_atomic(const char *path, const unsigned char *buf, si
         if (errno != EEXIST) return -1;
     }
     if (fd < 0) return -1;
-    size_t off = 0;
-    while (off < len) {
-        long w = write(fd, buf + off, len - off);
-        if (w <= 0) {
-            int err = w < 0 ? errno : EIO;
-            close(fd);
-            unlink(tmp);
-            errno = err;
-            return -1;
+    for (int i = 0; i < n_parts; i++) {
+        size_t off = 0;
+        while (off < parts[i].size) {
+            size_t left = parts[i].size - off;
+            long w = parts[i].bytes ? write(fd, parts[i].bytes + off, left) : write(fd, zeroes, left < sizeof zeroes ? left : sizeof zeroes);
+            if (w <= 0) {
+                int err = w < 0 ? errno : EIO;
+                close(fd);
+                unlink(tmp);
+                errno = err;
+                return -1;
+            }
+            off += (size_t)w;
         }
-        off += (size_t)w;
     }
     if (fsync(fd) != 0) {
         int err = errno;
@@ -719,6 +726,11 @@ static int tape_write_file_atomic(const char *path, const unsigned char *buf, si
     return 0;
 }
 
+static int tape_write_file_atomic(const char *path, const unsigned char *buf, size_t len, int executable) {
+    struct TapePart whole = {buf, len};
+    return tape_write_parts_atomic(path, &whole, 1, executable);
+}
+
 /* One r-x PT_LOAD for the headers and code, one rw- PT_LOAD for data and bss.
  * File data immediately follows code (16-byte aligned) with zero page-padding hole;
  * data_off is the virtual offset from base satisfying data_off % page == file_data_off % page
@@ -745,9 +757,11 @@ int tape_image_elf(const struct TapeImage *e, const char *path, int machine,
     size_t phoff = (data_end + 7u) & ~(size_t)7u;
     int ro = e->ro.length != 0;
     size_t ro_file = (phoff + 168u + page - 1) & ~(page - 1);
-    size_t total = ro ? ro_file + (size_t)e->ro.length : phoff + 112u;
-    unsigned char *elf = calloc(1, total);
-    if (!elf) return -1;
+    size_t phdrs = ro ? 168u : 112u, total = ro ? ro_file + (size_t)e->ro.length : phoff + phdrs;
+    /* The code, the data and the constants go to the file from where they are.  Only the pieces around them are made here. */
+    unsigned char head[256] = {0}, gap[16] = {0}, none[16] = {0}, tail[8 + 168] = {0}, *elf = head;
+    if (code_off > sizeof head) return -1;
+    size_t rows = phoff - data_end; /* zeroes before the program headers */
     memcpy(elf, "\177ELF\002\001\001", 7);
     tape_put_u16(elf + 16, 2);
     tape_put_u16(elf + 18, (uint16_t)machine);
@@ -757,7 +771,7 @@ int tape_image_elf(const struct TapeImage *e, const char *path, int machine,
     tape_put_u16(elf + 52, 64);
     tape_put_u16(elf + 54, 56);
     tape_put_u16(elf + 56, (uint16_t)(2 + ro));
-    unsigned char *ph = elf + phoff;
+    unsigned char *ph = tail + rows;
     tape_put_u32(ph, 1);
     tape_put_u32(ph + 4, 5);
     tape_put_u64(ph + 16, base);
@@ -774,22 +788,34 @@ int tape_image_elf(const struct TapeImage *e, const char *path, int machine,
     tape_put_u64(ph + 32, data_end - file_data_off);
     tape_put_u64(ph + 40, phoff - file_data_off + (unsigned)data->bss);
     tape_put_u64(ph + 48, page);
-    memcpy(elf + code_off, e->code, code_size);
-    if (data->length) memcpy(elf + file_data_off, data->bytes, (size_t)data->length);
     /* ET_EXEC has a fixed load address. Resolve pointers in the file, not
-     * on first use: the loader can leave the table's cold pages untouched. */
+     * on first use: the loader can leave the table's cold pages untouched.
+     * The image is written once, so the chain of them may go. */
     if (data->refs) {
         int pool = tape_lower_data_find(data, "__s0", 1);
-        if (pool < 0) { free(elf); return -1; }
+        if (pool < 0) return -1;
         for (int link = data->refs; link;) {
-            unsigned char *p = elf + file_data_off + link - 1;
+            unsigned char *p = data->bytes + link - 1;
             uint32_t off = tape_data_word(p);
             link = (int)tape_data_word(p + 4);
-            if (off > (uint32_t)(data->length - pool)) { free(elf); return -1; }
+            if (off > (uint32_t)(data->length - pool)) return -1;
             tape_put_u64(p, base + data_off + pool + off);
         }
     }
     int64_t dyn_at = tape_elf_dyn_take();
+    if (ro && dyn_at < 0) elf_put_ph(ph + 56, 1, ro_file, base + tape_elf_ro_off(e, data_off, page), (size_t)e->ro.length, page);
+    struct TapePart parts[7] = {{head, code_off}, {e->code, code_size}, {gap, file_data_off - code_end},
+                                {data->length ? data->bytes : none, data_end - file_data_off}, {tail, rows + phdrs},
+                                {0, ro_file - phoff - phdrs}, {e->ro.bytes, (size_t)e->ro.length}};
+    int n_parts = ro ? 7 : 5;
+    if (dyn_at < 0 && !embed_elf_active()) {
+        g_elf_dyn_a64 = 0;
+        return tape_write_parts_atomic(path, parts, n_parts, 1);
+    }
+    elf = calloc(1, total);
+    if (!elf) { g_elf_dyn_a64 = 0; return -1; }
+    size_t at = 0;
+    for (int i = 0; i < n_parts; at += parts[i++].size) if (parts[i].bytes) memcpy(elf + at, parts[i].bytes, parts[i].size);
     if (dyn_at >= 0) {
         if (machine != (g_elf_dyn_a64 ? 183 : 62) || embed_elf_active() ||
             (uint64_t)dyn_at + 56 * (TAPE_ELF_DYN_PH + ro) > code_size) {
@@ -802,11 +828,7 @@ int tape_image_elf(const struct TapeImage *e, const char *path, int machine,
         memset(elf + phoff, 0, sizeof loads);
         if (!ro) total = phoff;
         tape_elf_dyn_phdrs(elf, code_off + (uint64_t)dyn_at, base + code_off + (uint64_t)dyn_at, loads);
-    }
-    if (ro) {
-        size_t at = dyn_at < 0 ? phoff + 112u : code_off + (size_t)dyn_at + 56 * TAPE_ELF_DYN_PH;
-        elf_put_ph(elf + at, 1, ro_file, base + tape_elf_ro_off(e, data_off, page), (size_t)e->ro.length, page);
-        memcpy(elf + ro_file, e->ro.bytes, (size_t)e->ro.length);
+        if (ro) elf_put_ph(elf + code_off + (size_t)dyn_at + 56 * TAPE_ELF_DYN_PH, 1, ro_file, base + tape_elf_ro_off(e, data_off, page), (size_t)e->ro.length, page);
     }
     g_elf_dyn_a64 = 0;
     if (embed_elf_active()) {

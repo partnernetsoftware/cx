@@ -321,9 +321,9 @@ const char *tape_opset_rows(void);
     !defined(CX_SEED_SKIP_cx_cli_host) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_codec src-sha256 1fc0351365ff7661 -- generated, do not edit */
-#ifndef CXIF_cx_tape_codec_1fc0351365ff7661
-#define CXIF_cx_tape_codec_1fc0351365ff7661
+/* CXIF v0 module cx_tape_codec src-sha256 2007c631b8afa05b -- generated, do not edit */
+#ifndef CXIF_cx_tape_codec_2007c631b8afa05b
+#define CXIF_cx_tape_codec_2007c631b8afa05b
 enum { TAPE_THREAD_START = 1, TAPE_THREAD_GET, TAPE_THREAD_SET, TAPE_THREAD_TCB };
 enum { TAPE_LEAF_RESERVE = 512 };
 enum { CX_TCB_FLOOR = 8, CX_TCB_ERRNO = 16, CX_TCB_SIZE = 32 };
@@ -344,6 +344,7 @@ enum { TAPE_WIN_IMPORTS = 64 };
 struct TapeWinImports { char names[TAPE_WIN_IMPORTS][64]; const char *list[TAPE_WIN_IMPORTS]; int n; int at[TAPE_WIN_IMPORTS], of[TAPE_WIN_IMPORTS], loads; };
 struct TapeImage { unsigned char *code; int len, cap, overflow, entry_fix, has_linux_syscall; const char *entry; struct TapeLowerData data; struct TapeLowerData text; struct TapeLowerData ro; struct TapeLowerLabels labels; struct TapeLowerFixes fixes; struct TapeWinImports *win; struct TapeUnwind *unwinds; int unwind_n, unwind_cap; int *framed; int framed_n, framed_cap; const char *loader[4]; int loader_at[4], loader_n; };
 enum { TAPE_ELF_DYN_PH = 6, TAPE_ELF_DYN_DT = 14 };
+struct TapePart { const unsigned char *bytes; size_t size; };
 enum { PE64_HEAD = 120, PE64_SECTIONS = 7 };
 enum { PE64_UCRT_DLLS = 9, PE64_UCRT_NAMES = 47 };
 enum { PE64_IAT = 16, PE64_K32_NAMES = 4, PE64_FIXED_SLOTS = PE64_K32_NAMES + 1 + PE64_UCRT_NAMES + PE64_UCRT_DLLS };
