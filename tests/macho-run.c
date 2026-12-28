@@ -3,18 +3,31 @@
  * image.  Used by tools/check-darwin-run.cx.  Usage: macho-run IMAGE */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <complex.h>
 #include <fcntl.h>
+#include <math.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 static void *thread_self(void) { return 0; }
 static void *stack_address(void *t) { (void)t; return (void *)(((uintptr_t)__builtin_frame_address(0) + 65536) & ~4095ul); }
 static size_t stack_size(void *t) { (void)t; return 4 << 20; }
 static int descriptor_flags(int fd, int command) { return command == 1 ? fcntl(fd, F_GETFD) : -1; }
+/* an IPv4 address and the two numeric flags, as macOS writes them */
+static int name_info(const unsigned char *at, unsigned size, char *host, unsigned nh, char *port, unsigned np, int flags) {
+    struct sockaddr_in a = {AF_INET};
+    (void)size;
+    memcpy(&a.sin_port, at + 2, 6);
+    return getnameinfo((void *)&a, sizeof a, host, nh, port, np, (flags & 2 ? NI_NUMERICHOST : 0) | (flags & 8 ? NI_NUMERICSERV : 0));
+}
 static int *error_address(void) { return &errno; }
 
 /* A loader with one library, the program itself, which has only malloc. */
@@ -43,6 +56,8 @@ static const struct { const char *name; void *function; } imports[] = {
     {"_lseek", lseek}, {"_isatty", isatty}, {"_malloc", malloc}, {"_free", free}, {"_mmap", darwin_mmap}, {"_mprotect", mprotect}, {"_munmap", munmap}, {"_fcntl", descriptor_flags},
     {"_pthread_self", thread_self}, {"_pthread_get_stackaddr_np", stack_address}, {"_pthread_get_stacksize_np", stack_size},
     {"_open", open}, {"_dlopen", loader_open}, {"_dlsym", loader_find}, {"_dlclose", loader_close}, {"_dlerror", loader_error},
+    {"_j0", j0}, {"_difftime", difftime}, {"_remquof", remquof}, {"_cabs", cabs}, {"_conj", conj}, {"_conjf", conjf}, {"_lldiv", lldiv},
+    {"_getnameinfo", name_info}, {"_getenv", getenv}, {"_inet_ntoa", inet_ntoa},
 };
 enum { IMPORTS = sizeof imports / sizeof *imports, SEGMENTS = 16 };
 
