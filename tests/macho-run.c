@@ -121,5 +121,15 @@ int main(int argc, char **argv, char **envp) {
     for (int i = 0; i < segments; i++) if (length[i]) mprotect((void *)start[i], length[i], PROT_READ | PROT_WRITE | PROT_EXEC);
     if (!base || !entry) return refuse("no entry");
     __builtin___clear_cache((char *)base, (char *)base + entry + 65536);
-    exit(((int (*)(int, char **, char **))(base + entry))(argc - 1, argv + 1, envp));
+    /* as macOS starts a program: arguments, environment and the strings of the loader are one vector */
+    int variables = 0;
+    while (envp[variables]) variables++;
+    static char self[16 + 4096] = "executable_path=";
+    char **vector = calloc(argc + variables + 4, sizeof *vector), **list = vector + argc, **apple = list + variables + 1;
+    if (!vector || !realpath(argv[1], self + 16)) return refuse("no path");
+    memcpy(vector, argv + 1, (argc - 1) * sizeof *vector);
+    memcpy(list, envp, variables * sizeof *vector);
+    apple[0] = self;
+    environ = list;
+    exit(((int (*)(int, char **, char **, char **))(base + entry))(argc - 1, vector, list, apple));
 }
