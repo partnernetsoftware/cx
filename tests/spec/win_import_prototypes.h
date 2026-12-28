@@ -82,6 +82,7 @@ int WideCharToMultiByte(UINT, DWORD, LPCWSTR, int, LPSTR, int, LPCSTR, LPBOOL);
 FILE *__acrt_iob_func(unsigned);
 int *__p___argc(void);
 char ***__p___argv(void);
+char ***__p__environ(void);
 int _configure_narrow_argv(int);
 intptr_t _get_osfhandle(int);
 int _open_osfhandle(intptr_t, int);
