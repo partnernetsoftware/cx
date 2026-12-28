@@ -1,4 +1,4 @@
-// covers: C99-7.15.1.1 C99-6.5.2.2
+// covers: C99-7.15 C99-6.5.2.2
 /* Records of 1 to 48 bytes as variadic arguments, each followed by an int, a double and a second record: the member
  * types decide which registers a platform uses, the size how many words the record takes.  Only members are
  * compared, padding has no value. */
