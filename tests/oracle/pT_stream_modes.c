@@ -1,12 +1,13 @@
 /* C99 7.19.5.4 to 7.19.5.6: freopen, setvbuf and setbuf.  What an unbuffered stream reads or writes is seen through a second
  * descriptor of the same open file. */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 
-static char name[2][64];
+static char name[2][256];
 static int at; /* the descriptor of the stream under test */
 
 static long size_of(const char *path) {
@@ -22,6 +23,10 @@ static long size_of(const char *path) {
 
 static void put(const char *path, const char *text) {
     FILE *f = fopen(path, "wb");
+    if (!f) {
+        fprintf(stderr, "fopen wb failed: %s\n", path);
+        exit(1);
+    }
     fputs(text, f);
     fclose(f);
 }
@@ -29,6 +34,10 @@ static void put(const char *path, const char *text) {
 static void show(const char *path) {
     char b[64];
     FILE *f = fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "fopen rb failed: %s\n", path);
+        exit(1);
+    }
     size_t n = fread(b, 1, sizeof b - 1, f);
     b[n] = 0;
     fprintf(stderr, "[%s]\n", b);
@@ -46,9 +55,11 @@ int main(void) {
     char line[32];
     int fd = dup(1), pid = getpid();
     FILE *f, *g;
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !tmp[0]) tmp = "/tmp";
     dup2(1, 2); /* the results go to standard output through the unbuffered stream */
-    snprintf(name[0], sizeof name[0], "cx_modes_a_%d.txt", pid);
-    snprintf(name[1], sizeof name[1], "cx_modes_b_%d.txt", pid);
+    snprintf(name[0], sizeof name[0], "%s/cx_modes_a_%d.txt", tmp, pid);
+    snprintf(name[1], sizeof name[1], "%s/cx_modes_b_%d.txt", tmp, pid);
     put(name[0], "first\nsecond\nthird\n");
     put(name[1], "0123456789");
 
