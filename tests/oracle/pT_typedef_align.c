@@ -33,6 +33,9 @@ typedef struct { char c; int a; } L3 __attribute__((aligned(1)));
 
 struct Last { char c; I2 a, *p; const I3 b; I1 d; _Alignas(I2) char e; };
 struct Bits { char c; I2 b : 3; I2 d : 30; } __attribute__((gcc_struct));
+struct Zero { char c; I2 : 0; char e; } __attribute__((gcc_struct));
+struct Field { char c; I2 b : 3; int d : 3 A16; int : 0 A32; char e; } __attribute__((gcc_struct));
+struct Packed { char c; I2 b : 3; I2 : 0; char e; } __attribute__((gcc_struct, packed));
 
 static char g0 = 1;
 static I2 g1 = 7;
@@ -74,6 +77,10 @@ int main(void) {
     SHOW(N1); SHOW(N2); SHOW(L1); SHOW(L2); SHOW(L3);
     printf("%d %d %d %d\n", (int)sizeof(I2), (int)sizeof(R2), (int)sizeof(V2), (int)sizeof(struct Last));
     printf("%d %d\n", (int)sizeof(struct Bits), (int)__alignof__(struct Bits));
+    struct { struct Zero z; struct Field f; struct Packed p; } in = { .z.e = 1, .f.b = 2, .f.d = 3, .f.e = 4, .p.b = 1, .p.e = 5 };
+    printf("%d %d %d\n", (int)sizeof in.z, (int)__alignof__(struct Zero), (int)(&in.z.e - (char *)&in.z));
+    printf("%d %d %d %d %d\n", (int)sizeof in.f, (int)__alignof__(struct Field), (int)(&in.f.e - (char *)&in.f), in.f.b, in.f.d);
+    printf("%d %d %d %d\n", (int)sizeof in.p, (int)__alignof__(struct Packed), (int)(&in.p.e - (char *)&in.p), in.p.b);
 
     char c = 1;
     I2 x = 2;
