@@ -15,6 +15,7 @@
 #else
 extern void *dlopen(const char *, int);
 extern void *dlsym(void *, const char *);
+extern int dlclose(void *);
 enum { RTLD_NOW = 2 };
 #endif
 
@@ -106,6 +107,7 @@ static struct Flex k_mkflex(int k) { struct Flex r = {k * 3}; return r; }
 static int k_page(int k, struct Page p) { return k + p.c[0] * 10 + p.c[1499] * 100 + p.z * 1000; }
 static struct Page k_mkpage(int k) { struct Page r = {{0}, k * 2}; r.c[0] = k; r.c[1499] = k + 1; return r; }
 #ifndef SB_NO_HOST_LIST
+static void *(*const k_open)(const char *, int) = dlopen;
 static double k_list(va_list ap) {
     double s = 0;
     for (int i = 0; i < 7; i++) { s = s * 3 + va_arg(ap, int); s = s * 3 + va_arg(ap, double); }
@@ -249,6 +251,11 @@ int main(int argc, char **argv) {
         ok = r == 20526906.5;
     }
     if (is("to-cx-list-record")) { CLISTR p = (CLISTR)sym("c_list_record"); ok = p(k_list_record) == 45.5; }
+    if (is("loader-values")) { /* the loader itself, as values */
+        int (*shut)(void *) = dlclose;
+        void *(*find)(void *, const char *) = dlsym, *h = k_open(argv[1], RTLD_NOW);
+        ok = h && ((DF)find(h, "h_f"))(2.5f) == 5.0 && !find(h, "no_such_name") && k_open == dlopen && !shut(h);
+    }
 #endif
     if (is("to-host-shadowing-name")) { double k_va = 1.5; ok = ((DDD)sym("h_dd"))(k_va, 0.25) == 6.25; }
     if (ok < 0) return 4;
