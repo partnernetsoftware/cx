@@ -49,9 +49,9 @@ int pe64_import_ret_gen(const char *dll_name, int *args);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_commands)
-/* CXIF v0 module cx_commands src-sha256 77dff53037ab23a8 -- generated, do not edit */
-#ifndef CXIF_cx_commands_77dff53037ab23a8
-#define CXIF_cx_commands_77dff53037ab23a8
+/* CXIF v0 module cx_commands src-sha256 78e808313c35b2de -- generated, do not edit */
+#ifndef CXIF_cx_commands_78e808313c35b2de
+#define CXIF_cx_commands_78e808313c35b2de
 int cli_command_at(int i, const char **name, const char **usage, const char **refusal, int *action, int *min_args);
 const char *cli_exit_help(void);
 int cli_exit_ok(void);
