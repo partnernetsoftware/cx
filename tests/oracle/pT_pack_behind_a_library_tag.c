@@ -6,11 +6,11 @@
 
 #pragma pack(1)
 struct user { char c; struct timespec *t; };
-struct after { char c; long l; };
+struct after { char c; long long l; };
 #pragma pack(2)
-struct even { char c; long l; };
+struct even { char c; long long l; };
 #pragma pack()
-struct plain { char c; long l; };
+struct plain { char c; long long l; };
 
 int main(void) {
     struct timespec { char c; short n; } own = {1, 2};

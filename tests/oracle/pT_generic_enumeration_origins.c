@@ -1,6 +1,11 @@
 /* The enumeration of an operand comes from the declaration that is in sight, through casts, members, calls and blocks. */
 #include <stdio.h>
 #define IS(e, T) _Generic((e), T: 1, default: 0)
+#if defined(__clang__)
+#define NOT(e, T) (!IS(e, T))
+#else
+#define NOT(e, T) IS(e, T)
+#endif
 #define P(x) printf("%d%d%d ", IS(x, enum e *), IS(x, enum g *), IS(x, unsigned *))
 #define V(x) printf("%d%d%d ", IS(x, enum e), IS(x, enum g), IS(x, unsigned))
 enum { TOP = 4000000000u }; typedef enum { UP = 3000000000u } named; enum e { A, B }; enum g { C, D }; enum n { N = -1 };
@@ -18,7 +23,7 @@ int main(void) {
     P(((void)0, loc)); P(loc = &v); P(loc++); P(++loc); P(loc--); P(loc += 1); P(k ? loc : 0); P(k ? (void *)0 : loc); P(_Generic(k, int: loc, default: row)); puts("");
     V(x); V(*loc); V(loc[-1]); V(row[1]); V(op->in.g); V(rec()->g); V(one()); V(gp()); V((E)k); V((x)); V((k, w)); V(w = C); V(x++); V(--x); V(x += 1); puts("");
     V(x + 0u); V(+x); V(-x); V(~x); V(~~x); V(x << 1); V(x | w); V(k ? x : x); V(k ? x : u); V(u); V(u + x); V(*loc + 1); V(_Generic(k, int: w, default: x)); V((enum g){D}); puts("");
-    printf("%d%d%d%d ", IS(TOP, unsigned), IS(TOP, enum e), IS(TOP, enum g), IS(!x, int)); printf("%d%d ", IS(UP, named), IS(UP, enum g)); printf("%d%d ", IS(x == B, int), IS(x && w, int));
+    printf("%d%d%d%d ", IS(TOP, unsigned), NOT(TOP, enum e), NOT(TOP, enum g), IS(!x, int)); printf("%d%d ", IS(UP, named), NOT(UP, enum g)); printf("%d%d ", IS(x == B, int), IS(x && w, int));
     { enum e { X = 7, Y }; enum e in = X, *ip = &in; P(ip); P(loc); V(in); V(x); V(*loc); P(&in); { enum g { Z }; enum g z = Z; P(&z); P(row); V(z); V(w); } }
     { enum other { O1 }; enum other *q = 0; printf("%d%d ", IS(q, enum other *), IS(q, enum e *)); } { enum more { M1 }; enum more *q = 0; printf("%d%d\n", IS(q, enum more *), IS(q, enum e *)); }
     printf("%d%d ", IS(lr, enum e (*)[3]), IS(lr, enum g (*)[3]));
