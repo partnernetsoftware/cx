@@ -17,6 +17,7 @@ store64 r7 280 r4
 imm r1 32
 or64 r4 r4 r1
 store64 r7 360 r4
+store64 r7 352 r2
 slt64 r6 r2 r5
 jumpz r6 __tsff_prec_check
 imm r2 6
@@ -67,6 +68,10 @@ imm r3 4503599627370495
 and64 r0 r0 r3
 ne r6 r2 r1
 jumpz r6 __tsff_special
+load64 r6 r7 360
+imm r3 97
+ne r6 r6 r3
+jumpz r6 __tsff_hex
 jumpz r2 __tsff_subnormal
 imm r3 4503599627370496
 or64 r0 r0 r3
@@ -839,6 +844,9 @@ imm r0 1
 imm r6 255
 ult64 r6 r6 r4
 add64 r0 r0 r6
+imm r6 65535
+ult64 r6 r6 r4
+add64 r0 r0 r6
 __tsf_prefix_len:
 store64 r7 136 r0
 imm r4 0
@@ -1216,11 +1224,34 @@ jump __tv_error
 __tv_text:
 load64 r3 r7 448
 jumpz r3 __tv_text_arg
+imm r1 2
+ne r1 r3 r1
+jumpz r1 __tv_wtext
 jump __tv_error
 __tv_text_arg:
 call __tape_varg
 jumpz r2 __tv_error
 jump __tv_field
+__tv_wtext:
+call __tape_varg
+jumpz r2 __tv_error
+load64 r1 r7 416
+load64 r2 r7 408
+load64 r3 r7 424
+load64 r4 r7 440
+imm r5 115
+ne r5 r4 r5
+jumpz r5 __tv_wstr
+imm r5 99
+ne r5 r4 r5
+jumpz r5 __tv_wchar
+jump __tv_error
+__tv_wstr:
+call __tsf_wide
+jump __tv_loop
+__tv_wchar:
+call __tsf_wchar
+jump __tv_loop
 __tv_flt:
 load64 r3 r7 448
 imm r1 1
@@ -1241,6 +1272,12 @@ load64 r1 r7 432
 shl64 r0 r0 r1
 shr64 r0 r0 r1
 jump __tv_field
+__tv_cnt:
+call __tape_varg
+jumpz r2 __tv_error
+load64 r1 r7 432
+call __tsf_count
+jump __tv_loop
 __tv_uns:
 call __tape_varg
 jumpz r2 __tv_error
