@@ -24,6 +24,7 @@ struct DoublePadFloat { double d; int : 20; float f; };
 struct NestedPad { float f; struct { float g; int : 8; }; struct { int : 3; } h; };
 struct DoublePad { double d; int : 20; };
 struct PadDouble { int : 20; double d; };
+union FloatOrPad { float f; int : 20; };
 typedef int (*IENDS)(struct DoublePad, int, struct PadDouble, int);
 typedef int (*IPADS)(int, struct FloatPad, double, struct FloatPadDouble, struct DoublePadFloat, struct NestedPad, int);
 typedef struct FloatPad (*FPADI)(int);
@@ -52,6 +53,12 @@ static struct FloatPadDouble k_mkfpd(int k) { struct FloatPadDouble r = {k, k + 
 static struct DoublePadFloat k_mkdpf(int k) { struct DoublePadFloat r = {k, k + 1}; return r; }
 static struct NestedPad k_mknpad(int k) { struct NestedPad r = {k, {k + 1}}; return r; }
 
+static int k_union(union FloatOrPad a, int k) { return a.f * 10 + k; }
+static union FloatOrPad k_mkunion(int k) { union FloatOrPad r; r.f = k; return r; }
+typedef int (*IU)(union FloatOrPad, int);
+typedef union FloatOrPad (*UI)(int);
+typedef int (*CU)(IU, UI);
+
 int main(int argc, char **argv) {
     void *lib = argc == 3 ? dlopen(argv[1], RTLD_NOW) : 0;
     if (!lib) return 3;
@@ -70,6 +77,8 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[2], "to-cx-unnamed-bits-alone")) ok = ((CENDS)dlsym(lib, "c_ends"))(k_ends, k_mkdpad, k_mkpd) == 4321;
     if (!strcmp(argv[2], "to-cx-unnamed-bits"))
         ok = ((CPADS)dlsym(lib, "c_pads"))(k_pads, k_mkfpad, k_mkfpd, k_mkdpf, k_mknpad) == 6815;
+    if (!strcmp(argv[2], "to-host-unnamed-bits-union")) ok = ((IU)dlsym(lib, "h_union"))(((UI)dlsym(lib, "h_mkunion"))(3), 1) == 31;
+    if (!strcmp(argv[2], "to-cx-unnamed-bits-union")) ok = ((CU)dlsym(lib, "c_union"))(k_union, k_mkunion) == 42;
     if (!strcmp(argv[2], "to-host-huge-result")) {
         static char guard[100000];
         int touched = 0;

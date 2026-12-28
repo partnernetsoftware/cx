@@ -106,7 +106,6 @@ static int k_flex(int k, struct Flex x) { return k * 10 + x.n; }
 static struct Flex k_mkflex(int k) { struct Flex r = {k * 3}; return r; }
 static int k_page(int k, struct Page p) { return k + p.c[0] * 10 + p.c[1499] * 100 + p.z * 1000; }
 static struct Page k_mkpage(int k) { struct Page r = {{0}, k * 2}; r.c[0] = k; r.c[1499] = k + 1; return r; }
-#ifndef SB_NO_HOST_LIST
 static void *(*const k_open)(const char *, int) = dlopen;
 static double k_list(va_list ap) {
     double s = 0;
@@ -127,7 +126,6 @@ static double k_list_pointer(va_list *ap) {
     va_end(copy);
     return first == 1 && second == 1.5 && va_arg(*ap, int) == -2 ? all : 0;
 }
-#endif
 
 static double k_va(int n, ...) {
     va_list ap;
@@ -245,7 +243,6 @@ int main(int argc, char **argv) {
     if (is("to-host-aligned-16") || is("to-cx-aligned-16")) ok = 1;
 #endif
     if (is("cx-variadic-pointer")) { DVA va = k_va; ok = va(6, 1, 2.0, 3, 4.0, 5, 6.0) == 123456.0; }
-#ifndef SB_NO_HOST_LIST
     if (is("to-cx-list") || is("to-cx-list-pointer")) {
         double r = want[10] ? ((CLISTP)sym("c_list_pointer"))(k_list_pointer, 1, LIST) : ((CLIST)sym("c_list"))(k_list, 1, LIST);
         ok = r == 20526906.5;
@@ -256,7 +253,6 @@ int main(int argc, char **argv) {
         void *(*find)(void *, const char *) = dlsym, *h = k_open(argv[1], RTLD_NOW);
         ok = h && ((DF)find(h, "h_f"))(2.5f) == 5.0 && !find(h, "no_such_name") && k_open == dlopen && !shut(h);
     }
-#endif
     if (is("to-host-shadowing-name")) { double k_va = 1.5; ok = ((DDD)sym("h_dd"))(k_va, 0.25) == 6.25; }
     if (ok < 0) return 4;
     printf("%s %d\n", want, ok);

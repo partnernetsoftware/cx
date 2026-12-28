@@ -126,6 +126,7 @@ struct DoublePadFloat { double d; int : 20; float f; };
 struct NestedPad { float f; struct { float g; int : 8; }; struct { int : 3; } h; };
 struct DoublePad { double d; int : 20; };
 struct PadDouble { int : 20; double d; };
+union FloatOrPad { float f; int : 20; };
 typedef int (*IENDS)(struct DoublePad, int, struct PadDouble, int);
 typedef int (*IPADS)(int, struct FloatPad, double, struct FloatPadDouble, struct DoublePadFloat, struct NestedPad, int);
 int h_pads(int k, struct FloatPad a, double x, struct FloatPadDouble b, struct DoublePadFloat c, struct NestedPad d, int n) {
@@ -149,3 +150,7 @@ double c_list_pointer(double (*cb)(va_list *), int n, ...) { va_list v; va_start
 struct Mixed { double a; long b; };
 static double pass_list(double (*cb)(va_list), int n, ...) { va_list v; va_start(v, n); double r = cb(v); va_end(v); return r; }
 double c_list_record(double (*cb)(va_list)) { struct Mixed s = {2.5, 40}; return pass_list(cb, 1, s, 3); }
+/* A union of a float and an unnamed bit-field is no floating aggregate to GCC. */
+int h_union(union FloatOrPad a, int k) { return a.f * 10 + k; }
+union FloatOrPad h_mkunion(int k) { union FloatOrPad r; r.f = k; return r; }
+int c_union(int (*f)(union FloatOrPad, int), union FloatOrPad (*m)(int)) { return f(m(4), 2); }

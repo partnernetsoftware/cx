@@ -423,9 +423,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 aa7e3970e5373f15 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_aa7e3970e5373f15
-#define CXIF_cx_tape_front_aa7e3970e5373f15
+/* CXIF v0 module cx_tape_front src-sha256 7931f89e5176809b -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_7931f89e5176809b
+#define CXIF_cx_tape_front_7931f89e5176809b
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi, weak, no_stack_check; int realigned; int text; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
@@ -444,7 +444,7 @@ struct FeConst { struct FeNum num; const char *note; struct FeNum *nums; int nnu
 typedef struct { int align, below, depth, need; int calls, fn, plain; uint64_t cut[8], glued[8]; } FeWork;
 typedef struct { int va_first; int main_seen, main_params; int has_exit; int vformat, rare_format, reads_stdin, dyn_wide; int stdio_scan, stdio_perror; int alt_stack; int environ_used; int environ_ref; int expr_off, expr_hold; FeWork ws; FeTypes types; struct FeConst constant; } FeCall;
 typedef struct { char name[FE_NAME_CAP]; int off, fp, type, align, sid, ptr, cb, width, uns, bits, shift; } FeField;
-typedef struct { char name[FE_NAME_CAP]; FeField *fields; int field_cap; int align, atomic_align, is_union; int nfields; int size; int incomplete; int unit; int seen_unit; } FeStruct;
+typedef struct { char name[FE_NAME_CAP]; FeField *fields; int field_cap; int align, atomic_align, is_union; int nfields; int size; unsigned pad_bytes; int incomplete; int unit; int seen_unit; } FeStruct;
 enum { FE_F64 = 1, FE_F32 = 2, FE_FWIDE = 3 };
 typedef struct { uint32_t pdbl, pflt; int nargs, variadic, ret_type, ret_dbl, ret_cb, ms_abi; int params[2 * FE_MAX_ARGS]; } FeCallback;
 typedef struct { int type_cb, last_cb; FeCallback *cb; int ncbs, cap; } FeCallbacks;
