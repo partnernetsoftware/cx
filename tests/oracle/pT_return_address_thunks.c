@@ -7,7 +7,12 @@
 
 typedef unsigned long long U;
 
-__attribute__((section(".text"))) static const unsigned char blob[] = {0xc3, 0x90, 0x90, 0x90};
+#if defined(__APPLE__) && !defined(__cx__)
+#define TEXT "__TEXT,__const"
+#else
+#define TEXT ".text"
+#endif
+__attribute__((section(TEXT))) static const unsigned char blob[] = {0xc3, 0x90, 0x90, 0x90};
 
 static volatile int sink;
 static void *here;

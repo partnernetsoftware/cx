@@ -20,8 +20,11 @@
 #if !defined(stdin) || !defined(stdout) || !defined(stderr)
 #error streams
 #endif
-#if !defined(va_start) || !defined(va_arg) || !defined(va_end) || !defined(va_copy) || !defined(setjmp)
-#error stdarg.h or setjmp.h
+#if !defined(va_start) || !defined(va_arg) || !defined(va_end) || !defined(va_copy)
+#error stdarg.h
+#endif
+#if !defined(setjmp) && (!defined(__APPLE__) || defined(__cx__)) /* the header of Apple has a function only */
+#error setjmp.h
 #endif
 #if !defined(EDOM) || !defined(ERANGE) || !defined(EILSEQ) || EDOM <= 0 || ERANGE == EDOM || ENOENT != 2
 #error errno.h

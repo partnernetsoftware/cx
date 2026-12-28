@@ -2,6 +2,11 @@
 /* GNU C: the alignment of an object can stand in a later declaration than the first use of the object. All uses mean one
  * object, in the function before that declaration, behind it, and through an asm label. */
 #include <stdio.h>
+#if defined(__clang__) && defined(__APPLE__)
+#define LABEL(name) __asm__("_" name) /* the name of a C object in a Mach-O file */
+#else
+#define LABEL(name) __asm__(name)
+#endif
 
 struct pair { char a; long b; };
 struct wide;
@@ -11,7 +16,7 @@ extern int row[3];
 extern struct pair both;
 extern int *pointer;
 extern struct wide open;
-extern int renamed __asm__("target");
+extern int renamed LABEL("target");
 static int own;
 static char odd = 3;
 
@@ -47,9 +52,9 @@ static int own __attribute__((aligned(64))) = 12;
 extern int first, second, third;
 extern char byte;
 extern long word;
-extern int first_again __asm__("first"), second_again __asm__("second"), third_again __asm__("third");
-extern char byte_again __asm__("byte");
-extern long word_again __asm__("word");
+extern int first_again LABEL("first"), second_again LABEL("second"), third_again LABEL("third");
+extern char byte_again LABEL("byte");
+extern long word_again LABEL("word");
 static int labels(void) {
     return first_again + second_again * 10 + third_again * 100 + byte_again * 1000 + (int)word_again * 10000;
 }
