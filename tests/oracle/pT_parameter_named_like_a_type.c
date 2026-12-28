@@ -1,6 +1,8 @@
 // covers: C99-6.7.5.3
-/* No header of this file declares these names except size_t, so each other one is that of a parameter and not the type of one. */
-#include <stdio.h>
+/* Nothing here declares these names except size_t, so each other one is that of a parameter and not the type of one.
+ * No header is included: those of Windows and macOS declare some of them. */
+typedef __SIZE_TYPE__ size_t;
+int printf(const char *, ...);
 
 static double add(double a, double b) { return a + b; }
 static float mixed(float a, int b) { return a + b; }
