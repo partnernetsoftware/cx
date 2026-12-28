@@ -15,6 +15,60 @@ are in `AGENTS.md`. Product vision and positioning: `docs/BLUEPRINT.md` (this fi
 conflicts about current state). Update the "Status" and "Roadmap" sections in place; never append
 history here.
 
+## Direction: one back end, one language, all the way down
+
+One file of a few megabytes compiles, runs and tests programs on six targets, without a runtime to
+install and without another toolchain. Every program is to go through one representation, Tape: what
+is improved there once is improved on every target. A correct result comes before everything below
+(D3 in `plans/north-star.md`); the rest is in order of work.
+
+### 1. One back end
+
+- Tape becomes the default on all six targets in v0.5.159. The release waits for it.
+- The older code generators get no more repairs. They stay for one release behind a switch, for
+  comparison, and are then removed (`plans/p5-tape-ir-design.md`, T3).
+- Done when, on all six targets: the whole test corpus passes on Tape, the compiler built by itself
+  through Tape is a fixed point, and every valid program that the older generators build and run
+  correctly also builds and runs correctly on Tape.
+
+### 2. No silent error
+
+- The goal: every run-time memory error is refused by the compiler, proved impossible, or reported at
+  run time with file, line and kind.
+- Order: arrays and known sizes, pointers that carry a count, use after free, stack overflow and
+  exhausted memory, null. New checks go into the Tape path only.
+- Done when every case of the memory-safety test set is caught on all six targets in a normal build.
+  The share of checks that is proved, and so costs nothing at run time, is published with each release.
+
+### 3. Speed that stays
+
+- The time of Tape code against `gcc -O2` on `bench/` is measured at the switch and published.
+- Steps: cheaper calls, registers kept across blocks, loops over bytes and arrays, inlining of small
+  functions, then a second, optimising tier that works on the same Tape.
+- Goals, not promises: within 2 times `gcc -O2` first, then 1.5 times (D6), then 1.3 times. Each step
+  needs a measured gain on real programs and the same results on all targets.
+
+### 4. An ecosystem that is used, not counted
+
+- Real software is the test: a shell compared with bash on thousands of scripts, a bundler compared
+  file by file with an established one, a proof checker that accepts a large mathematical library,
+  network protocols that talk to other implementations.
+- Each package has a contract, a version, a hash and checks on every target it names. A fault found in
+  an application is repaired in the layer it belongs to, not worked around.
+- A newcomer, human or agent, must be able to write a correct program from the guide alone.
+
+### 5. Then the system itself
+
+- From v0.6 on the same language is to reach down to an operating system, first as a guest in our own
+  virtual machine.
+
+### How we work
+
+- Measure first, and publish the number also when it is a bad one.
+- A test is never weakened to become green. A fault gets a small case before it gets a repair.
+- What is not supported is refused early and clearly, never answered wrongly.
+- A hard item is split until its first part can be finished; the goal is not lowered.
+
 ## 1. What cx is
 
 - `cx.com`: one Actually Portable Executable that compiles and runs C99 and the `.cx` dialect,
