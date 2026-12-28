@@ -11992,7 +11992,11 @@ static void fe_stack_check(Fe *f, const char *reg, const char *slow, int n) {
  * moves, so an object or a row of arguments never lies across a cut (fe_glue).  Everything in the body that names a
  * place of the frame is one of the forms below; a body with another one keeps the plain frame. */
 enum { FE_TRIM_CUTS = 4 };
-struct FeTrim { int n, size, from[FE_TRIM_CUTS + 1], to[FE_TRIM_CUTS + 1]; };
+struct FeTrim { int n, size, sum, bare, from[FE_TRIM_CUTS + 1], to[FE_TRIM_CUTS + 1]; };
+
+/* On arm64 such a frame has no link words: sp is a multiple of 16 at every entry, so r7 and the size give the entry sp,
+ * and the caller keeps its own r7 beside the return address.  Windows keeps the plain call. */
+static int fe_trim_bare(const Fe *f) { return f->runtime && f->runtime->arm64 && !f->win_pe; }
 
 /* Where the part with offset OFF is now, or -1. */
 static int fe_trim_place(const struct FeTrim *t, int off) {
@@ -12015,27 +12019,28 @@ static int fe_trim_int(const char **p, int *v) {
 }
 
 /* Chooses the cuts of a frame of PEAK bytes.  sp is a multiple of 16 at a call; above it are the part that stays, the two
- * link words and on x86_64 the return address, so a part ends at 8 mod 16. */
+ * link words and on x86_64 the return address, so a part ends at 8 mod 16; without link words at 0.  Returns whether
+ * the frame is to be rewritten. */
 static int fe_trim_cuts(const FeWork *w, int peak, struct FeTrim *t) {
-    int last = 0, sum = 0, end[FE_TRIM_CUTS + 1];
+    int last = 0, sum = 0, end[FE_TRIM_CUTS + 1], over = t->bare ? 0 : 8;
     t->n = 0;
     t->from[0] = 0;
     for (int at = 8; at + 16 <= peak && t->n < FE_TRIM_CUTS; at += 8) {
         if (!(w->cut[at >> 9] >> (at >> 3 & 63) & 1) || w->glued[at >> 9] >> (at >> 3 & 63) & 1) continue;
-        int next = fe_aligned(sum + at - last + 8, 16) - 8;
-        if (fe_aligned(next + peak - at + 8, 16) - 8 - next < 16) break;
+        int next = fe_aligned(sum + at - last + over, 16) - over;
+        if (fe_aligned(next + peak - at + over, 16) - over - next < 16) break;
         end[t->n++] = sum = next;
         t->from[t->n] = last = at;
     }
-    end[t->n] = sum = fe_aligned(sum + peak - last + 8, 16) - 8;
+    end[t->n] = t->sum = sum = fe_aligned(sum + peak - last + over, 16) - over;
     for (int i = 0; i <= t->n; i++) t->to[i] = sum - end[i];
     t->size = peak;
-    return t->n ? sum : 0;
+    return t->n || t->bare;
 }
 
-/* Writes the body from FROM on for the frame T of SUM bytes to OUT, which has ROOM bytes; without T only drops the marks.
+/* Writes the body from FROM on for the frame T to OUT, which has ROOM bytes; without T only drops the marks.
  * Returns the length, or 0 for a body with a form that is not known here. */
-static size_t fe_trim_write(const struct FeTrim *t, int sum, size_t from, char *out, size_t room) {
+static size_t fe_trim_write(const struct FeTrim *t, size_t from, char *out, size_t room) {
     const char *s = g_tf_buf + from, *end = g_tf_buf + g_tf_len, *imm = 0;
     size_t on = 0, imm_at = 0;
     int value = 0, bump = 0, moved = 0, raised = 0;
@@ -12075,7 +12080,14 @@ static size_t fe_trim_write(const struct FeTrim *t, int sum, size_t from, char *
                 int off, to;
                 p = slot;
                 if (!fe_trim_int(&p, &off)) return 0;
-                if (!bump && (off == -16 || off == -8)) to = sum + 16 + off; /* the link words */
+                if (t->bare && !bump && (off == -16 || off == -8)) {
+                    /* the exit: "load64 r6 r7 -16" is the entry sp, "load64 r7 r7 -8" the r7 the caller has */
+                    if (off == -16) on += (size_t)snprintf(out + on, room - on, "imm r6 %d\nadd64 r6 r7 r6\n", t->sum);
+                    imm = 0;
+                    s = nl + 1;
+                    continue;
+                }
+                if (!bump && (off == -16 || off == -8)) to = t->sum + 16 + off; /* the link words */
                 else if ((to = fe_trim_place(t, off + bump)) < 0) return 0;
                 else to -= moved;
                 memcpy(out + on, s, (size_t)(slot - s));
@@ -12117,30 +12129,31 @@ static size_t fe_trim_write(const struct FeTrim *t, int sum, size_t from, char *
     return bump || raised ? 0 : on;
 }
 
-/* Rewrites the held body from FROM on.  Returns the bytes below the link words of the new frame, or 0 when the frame
+/* Rewrites the held body from FROM on.  Returns the bytes below the link words of the new frame, or -1 when the frame
  * stays plain. */
 static int fe_trim_calls(Fe *f, int fi, size_t from) {
     FeWork *w = &f->call.ws;
     struct FeTrim t;
-    int marks = w->calls, sum = 0;
+    int marks = w->calls;
     w->calls = 0;
-    if (!marks || g_tf_oom) return 0;
-    if (!w->plain && !w->need && w->align == 16 && !f->arena.used && !f->arena.nlabels && !f->arena.ngotos &&
-        f->call.va_first < 0 && f->peak <= FE_FRAME_SZ && !f->symbols.functions[fi].no_stack_check)
-        sum = fe_trim_cuts(w, f->peak, &t);
-    /* a number grows by 5 digits at most, and a mark becomes three lines */
+    if (!marks || g_tf_oom) return -1;
+    t.bare = fe_trim_bare(f);
+    int trim = f->symbols.functions[fi].recursive && !w->plain && !w->need && w->align == 16 && !f->arena.used &&
+        !f->arena.nlabels && !f->arena.ngotos && f->call.va_first < 0 && f->peak <= FE_FRAME_SZ &&
+        !f->symbols.functions[fi].no_stack_check && fe_trim_cuts(w, f->peak, &t);
+    /* a number grows by 5 digits at most, and a mark or the exit becomes three lines at most */
     size_t len = g_tf_len - from, room = len * 2 + (size_t)marks * 128 + 64, on = 0;
     char *out = malloc(room);
-    if (!out) { g_tf_oom = 1; return 0; }
-    if (sum) on = fe_trim_write(&t, sum, from, out, room);
-    if (!on) { sum = 0; on = fe_trim_write(0, 0, from, out, room); }
+    if (!out) { g_tf_oom = 1; return -1; }
+    if (trim) on = fe_trim_write(&t, from, out, room);
+    if (!on) { trim = 0; on = fe_trim_write(0, from, out, room); }
     g_tf_len = from;
     if (on && tf_buf_room(on)) {
         memcpy(g_tf_buf + from, out, on);
         g_tf_len += on;
     } else g_tf_oom = 1;
     free(out);
-    return sum;
+    return trim ? t.sum : -1;
 }
 
 static void fe_frame_finish(Fe *f, int fi) {
@@ -12161,7 +12174,8 @@ static void fe_frame_finish(Fe *f, int fi) {
     else if (f->hw_stack) fputs("load64 r6 r7 -16\nload64 r7 r7 -8\ncall __tape_set_sp\n", out);
     fputs("ret\n", out);
     if (g_fe_body_hold) fe_thread_merges(f, g_fe_body_pos);
-    int links = g_fe_body_hold ? fe_trim_calls(f, fi, g_fe_body_pos) : 0; /* where the link words are, 0: below r7 */
+    int links = g_fe_body_hold ? fe_trim_calls(f, fi, g_fe_body_pos) : -1; /* where the link words are, -1: below r7 */
+    int bare = links >= 0 && fe_trim_bare(f); /* there are none */
     size_t entry_pos = g_tf_len;
     int leaf = g_fe_body_hold && fe_leaf_body(f, fi, entry_pos);
     if (f->hw_stack) {
@@ -12176,7 +12190,7 @@ static void fe_frame_finish(Fe *f, int fi) {
         else fprintf(out, "__ca_%d:\n", f->fn_scope);
         fprintf(out, "call __tape_get_sp\nmov r3 r7\nimm r2 %d\nsub64 r7 r6 r2\n"
                      "imm r2 %d\nand64 r7 r7 r2\n",
-                links ? links + 16 : f->peak + ws, -f->call.ws.align);
+                bare ? links : links >= 0 ? links + 16 : f->peak + ws, -f->call.ws.align);
         if (leaf) {
             /* a leaf: its caller's check kept FE_LEAF_RESERVE bytes for it (fe_leaf_body) */
             struct FeFunction *fn = &f->symbols.functions[fi];
@@ -12207,7 +12221,8 @@ static void fe_frame_finish(Fe *f, int fi) {
                          "store64 r7 %d r2\nstore64 r7 %d r3\nload64 r6 r2 0\nstore64 r7 %d r6\n"
                          "imm r6 8\nadd64 r6 r2 r6\nstore64 r7 %d r6\n",
                     entry_sp, mf, 16 - mf, 8 - mf, -mf, 24 - mf);
-        else if (links)
+        else if (bare) fputs("mov r6 r7\ncall __tape_set_sp\n", out);
+        else if (links >= 0)
             fprintf(out, "%smov r6 r7\ncall __tape_set_sp\nstore64 r7 %d r2\nstore64 r7 %d r3\n", entry_sp, links, links + 8);
         else
             fprintf(out, "%simm r6 %d\nsub64 r6 r7 r6\ncall __tape_set_sp\n"
