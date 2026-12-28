@@ -27,6 +27,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 #if !defined(_WIN32)
 #include <unistd.h>
@@ -46,7 +47,7 @@ void cxm_dep(int kind, const char *path, const char *name, int len);
 #define CXM_NAMEW 128
 #define CXM_SRCMAX 1048576
 #define CXM_IFMAX 262144
-#define CXM_ITEMS 8192
+#define CXM_ITEMS_INIT 8192
 #define CXM_SYMS 4096
 #define CXM_SYMW 64
 #define CXM_MACROS 1024
@@ -97,8 +98,9 @@ char cxm_sym[CXM_SYMS][CXM_SYMW]; int cxm_symu[CXM_SYMS]; int cxm_syml[CXM_SYMS]
 int cxm_symb[CXM_SYMS]; int cxm_syme[CXM_SYMS]; int cxm_nsym;
 static int cxm_hd[512], cxm_hn[CXM_SYMS], cxm_cb[CXM_SYMS]; /* name hash chains: index + 1, zero is end */
 /* the file being scanned: its items and macros */
-int cxm_ib[CXM_ITEMS]; int cxm_ie[CXM_ITEMS]; int cxm_ibody[CXM_ITEMS]; int cxm_iline[CXM_ITEMS]; int cxm_icond[CXM_ITEMS];
-int cxm_ikind[CXM_ITEMS]; int cxm_nitem;
+int *cxm_ib; int *cxm_ie; int *cxm_ibody; int *cxm_iline; int *cxm_icond;
+int *cxm_ikind; int cxm_nitem; int cxm_icap;
+static int *cxm_pk;
 char cxm_mac[CXM_MACROS][CXM_SYMW]; int cxm_nmac;
 /* -funit: cxm_expand keeps only the command-line units. Their direct `use`
    still yields a CXIF declaration; the used modules' bodies stay out of the
@@ -1901,6 +1903,20 @@ int cxm_ownschk(int u) {
     return 0;
 }
 /* scan the loaded unit: directives (mode 0: the unisa pragmas), then the file-scope items (cxm_ib..) */
+static int cxm_grow_items(int u, int line) {
+    int ncap = cxm_icap ? cxm_icap * 2 : CXM_ITEMS_INIT;
+    if (ncap <= cxm_icap || (size_t)ncap > ((size_t)-1) / sizeof(int)) { cxm_start(u, line); cxm_m("out of memory growing CXM_ITEMS for the module scan"); return cxm_fail(); }
+    int *p;
+    p = (int *)realloc(cxm_ib, (size_t)ncap * sizeof(int)); if (!p) { cxm_start(u, line); cxm_m("out of memory growing CXM_ITEMS for the module scan"); return cxm_fail(); } cxm_ib = p;
+    p = (int *)realloc(cxm_ie, (size_t)ncap * sizeof(int)); if (!p) { cxm_start(u, line); cxm_m("out of memory growing CXM_ITEMS for the module scan"); return cxm_fail(); } cxm_ie = p;
+    p = (int *)realloc(cxm_ibody, (size_t)ncap * sizeof(int)); if (!p) { cxm_start(u, line); cxm_m("out of memory growing CXM_ITEMS for the module scan"); return cxm_fail(); } cxm_ibody = p;
+    p = (int *)realloc(cxm_iline, (size_t)ncap * sizeof(int)); if (!p) { cxm_start(u, line); cxm_m("out of memory growing CXM_ITEMS for the module scan"); return cxm_fail(); } cxm_iline = p;
+    p = (int *)realloc(cxm_icond, (size_t)ncap * sizeof(int)); if (!p) { cxm_start(u, line); cxm_m("out of memory growing CXM_ITEMS for the module scan"); return cxm_fail(); } cxm_icond = p;
+    p = (int *)realloc(cxm_ikind, (size_t)ncap * sizeof(int)); if (!p) { cxm_start(u, line); cxm_m("out of memory growing CXM_ITEMS for the module scan"); return cxm_fail(); } cxm_ikind = p;
+    p = (int *)realloc(cxm_pk, (size_t)ncap * sizeof(int)); if (!p) { cxm_start(u, line); cxm_m("out of memory growing CXM_ITEMS for the module scan"); return cxm_fail(); } cxm_pk = p;
+    cxm_icap = ncap;
+    return 0;
+}
 int cxm_scan(int u, int mode) {
     char *s; int n; int i; int line; int bol; int depth; int cond; int seen; int ib; int iline; int icond; int body; int eq; int last; int q; int e;
     s = cxm_src; n = cxm_nsrc; i = 0; line = 1; bol = 1; depth = 0; cond = 0; seen = 0;
@@ -1933,13 +1949,13 @@ int cxm_scan(int u, int mode) {
         if (s[i] == '}') {
             if (depth > 0) depth = depth - 1;
             if (depth == 0 && body >= 0) {
-                if (cxm_nitem >= CXM_ITEMS) { cxm_start(u, line); cxm_m("too many file-scope items for the module scan"); return cxm_fail(); }
+                if (cxm_nitem >= cxm_icap && cxm_grow_items(u, line)) return 1;
                 cxm_ib[cxm_nitem] = ib; cxm_ie[cxm_nitem] = i + 1; cxm_ibody[cxm_nitem] = body; cxm_iline[cxm_nitem] = iline;
                 cxm_icond[cxm_nitem] = icond; cxm_nitem = cxm_nitem + 1; ib = 0 - 1; i = i + 1; last = '}'; continue;
             }
         }
         if (s[i] == ';' && depth == 0) {
-            if (cxm_nitem >= CXM_ITEMS) { cxm_start(u, line); cxm_m("too many file-scope items for the module scan"); return cxm_fail(); }
+            if (cxm_nitem >= cxm_icap && cxm_grow_items(u, line)) return 1;
             cxm_ib[cxm_nitem] = ib; cxm_ie[cxm_nitem] = i + 1; cxm_ibody[cxm_nitem] = 0 - 1; cxm_iline[cxm_nitem] = iline;
             cxm_icond[cxm_nitem] = icond; cxm_nitem = cxm_nitem + 1; ib = 0 - 1;
         }
@@ -3132,12 +3148,11 @@ static int cxm_proto(char *s, int k, char *out, int cap, int *npos) {
    functions are left alone.  Returns the number of insertion segments (each
    OFF/PST/PLEN triple addresses a slice of OUT), or -1 on scan failure. */
 #define CXM_PKMAX 4096
-static int cxm_pk[CXM_ITEMS];
 int cxm_prelude(char *src, int n, int *offs, int *pst, int *pln, char *out, int cap) {
     int k; int j; int nb; int nl; int isfn; int m; int nseg; int npos; int sbeg;
     if (cxm_buf(src, n)) return 0 - 1;
     if (cxm_scan(0, 0)) return 0 - 1;
-    if (cxm_nitem > CXM_ITEMS) return 0 - 1;
+    if (cxm_nitem > cxm_icap) return 0 - 1;
     k = 0;
     while (k < cxm_nitem) {
         cxm_pk[k] = 0 - 1;
