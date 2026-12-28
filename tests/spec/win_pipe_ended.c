@@ -1,6 +1,6 @@
 /* An int result of -1 from the C library of Windows fails and returns; nothing may start again.
  *   - a pipe whose reader has ended: the command of popen ends at once, so one of the writes finds the pipe closed;
- *     pclose still gives the exit code of the command;
+ *     errno is 22 (EINVAL), which the C library of Windows makes of ERROR_NO_DATA; pclose still gives the exit code;
  *   - a closed and an invalid descriptor for read, write and close;
  *   - strncmp below zero, as a wider integer;
  *   - standard output whose reader has ended: this program again, with the argument "out", on a pipe closed at once.
@@ -30,7 +30,7 @@ int main(int argc, char **argv) {
         tries++;
     }
     int why = errno, bad = ferror(f) != 0, rc = pclose(f);
-    if (put >= 0 || !why || !bad || rc != 3) { fail++; printf("pipe put=%d errno=%d ferror=%d close=%d\n", put, why, bad, rc); }
+    if (put >= 0 || why != 22 || !bad || rc != 3) { fail++; printf("pipe put=%d errno=%d ferror=%d close=%d\n", put, why, bad, rc); }
 
     char c = 0;
     int fd = open(argv[0], O_RDONLY);
