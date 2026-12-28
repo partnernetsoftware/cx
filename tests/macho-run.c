@@ -17,10 +17,27 @@ static size_t stack_size(void *t) { (void)t; return 4 << 20; }
 static int descriptor_flags(int fd, int command) { return command == 1 ? fcntl(fd, F_GETFD) : -1; }
 static int *error_address(void) { return &errno; }
 
+/* A loader with one library, the program itself, which has only malloc. */
+static const char *loader_text;
+static char loader_program;
+static void *loader_open(const char *path, int mode) {
+    if (!path && mode & 3) return &loader_program; /* RTLD_LAZY or RTLD_NOW */
+    loader_text = "no library";
+    return 0;
+}
+static void *loader_find(void *library, const char *name) {
+    if (library == &loader_program && !strcmp(name, "malloc")) return malloc;
+    loader_text = "no symbol";
+    return 0;
+}
+static int loader_close(void *library) { return library == &loader_program ? 0 : -1; }
+static const char *loader_error(void) { const char *text = loader_text; loader_text = 0; return text; }
+
 static const struct { const char *name; void *function; } imports[] = {
     {"___error", error_address}, {"_exit", exit}, {"__exit", _exit}, {"_write", write}, {"_read", read}, {"_close", close},
     {"_lseek", lseek}, {"_isatty", isatty}, {"_malloc", malloc}, {"_free", free}, {"_mmap", mmap}, {"_munmap", munmap}, {"_fcntl", descriptor_flags},
     {"_pthread_self", thread_self}, {"_pthread_get_stackaddr_np", stack_address}, {"_pthread_get_stacksize_np", stack_size},
+    {"_dlopen", loader_open}, {"_dlsym", loader_find}, {"_dlclose", loader_close}, {"_dlerror", loader_error},
 };
 enum { IMPORTS = sizeof imports / sizeof *imports, SEGMENTS = 16 };
 

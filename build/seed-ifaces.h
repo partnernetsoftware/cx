@@ -189,9 +189,9 @@ const char *tape_heap_shared_text(void);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_builtin_abi)
-/* CXIF v0 module cx_builtin_abi src-sha256 9aba8fdec75beb77 -- generated, do not edit */
-#ifndef CXIF_cx_builtin_abi_9aba8fdec75beb77
-#define CXIF_cx_builtin_abi_9aba8fdec75beb77
+/* CXIF v0 module cx_builtin_abi src-sha256 3db60f403e47f72c -- generated, do not edit */
+#ifndef CXIF_cx_builtin_abi_3db60f403e47f72c
+#define CXIF_cx_builtin_abi_3db60f403e47f72c
 enum { ABI_SCALARS, ABI_DARWIN_SCALARS, ABI_WIN_SCALARS, ABI_RESULTS, ABI_SYSCALLS, ABI_LIBRARY, ABI_RESERVED, ABI_TABLES };
 enum { WRAPPER = 1024 };
 void tape_set_heap_shared(int v);
