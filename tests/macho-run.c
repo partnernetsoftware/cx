@@ -42,7 +42,7 @@ static const struct { const char *name; void *function; } imports[] = {
     {"___error", error_address}, {"_exit", exit}, {"__exit", _exit}, {"_write", write}, {"_read", read}, {"_close", close},
     {"_lseek", lseek}, {"_isatty", isatty}, {"_malloc", malloc}, {"_free", free}, {"_mmap", darwin_mmap}, {"_mprotect", mprotect}, {"_munmap", munmap}, {"_fcntl", descriptor_flags},
     {"_pthread_self", thread_self}, {"_pthread_get_stackaddr_np", stack_address}, {"_pthread_get_stacksize_np", stack_size},
-    {"_dlopen", loader_open}, {"_dlsym", loader_find}, {"_dlclose", loader_close}, {"_dlerror", loader_error},
+    {"_open", open}, {"_dlopen", loader_open}, {"_dlsym", loader_find}, {"_dlclose", loader_close}, {"_dlerror", loader_error},
 };
 enum { IMPORTS = sizeof imports / sizeof *imports, SEGMENTS = 16 };
 
