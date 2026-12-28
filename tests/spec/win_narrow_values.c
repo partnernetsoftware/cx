@@ -11,7 +11,7 @@
 typedef void *H;
 int AssignProcessToJobObject(H, H); int CloseHandle(H); int CreateHardLinkA(const char *, const char *, void *);
 int CreateProcessA(const char *, char *, void *, void *, int, unsigned, void *, const char *, void *, void *);
-int FindClose(H); int FindNextFileA(H, void *); int FlushInstructionCache(H, const void *, unsigned long long);
+int FindClose(H); H FindFirstFileA(const char *, void *); int FindNextFileA(H, void *); int FlushInstructionCache(H, const void *, unsigned long long);
 unsigned GetCurrentProcessId(void); unsigned GetEnvironmentVariableA(const char *, char *, unsigned);
 int GetExitCodeProcess(H, unsigned *); unsigned GetFileAttributesA(const char *); int GetFileInformationByHandle(H, void *);
 int GetFileInformationByHandleEx(H, int, void *, unsigned); unsigned GetFinalPathNameByHandleW(H, unsigned short *, unsigned, unsigned);
@@ -77,7 +77,10 @@ int main(int argc, char **argv) {
     *(unsigned *)block = 104;
     IS(CreateProcessA(0, text, 0, 0, 0, 0, 0, 0, block, block + 20), 0);
     IS(FindClose(0), 0);
-    IS(FindNextFileA(0, text), 0);
+    if (!GetModuleFileNameA(0, text, 1000)) puts("no name of the program"), fails++;
+    H one = FindFirstFileA(text, block); /* this file only; FindNextFileA reads through its handle and faults for 0 */
+    if (one == (H)-1LL) puts("the program is not found"), fails++;
+    else { IS(FindNextFileA(one, block), 0); IS(FindClose(one), 1); }
     INT(FlushInstructionCache(GetCurrentProcess(), 0, 0));
     UNSIGNED(GetCurrentProcessId());
     IS(GetEnvironmentVariableA("CX_NO_SUCH_NAME", text, 8), 0);
@@ -87,7 +90,8 @@ int main(int argc, char **argv) {
     IS(GetFinalPathNameByHandleW(0, wide, 8, 0), 0);
     UNSIGNED(GetLastError());
     UNSIGNED(GetModuleFileNameA(0, text, 1000));
-    IS(GetVolumeInformationByHandleW(0, 0, 0, 0, 0, 0, 0, 0), 0);
+    static unsigned serial; /* with nothing to write it answers 1 for any handle; the number of a volume needs a handle that is one */
+    IS(GetVolumeInformationByHandleW((H)-1LL, 0, 0, &serial, 0, 0, 0, 0), 0);
     INT(HeapFree(GetProcessHeap(), 0, 0));
     IS(MoveFileExA("?/?", "?/?", 0), 0);
     IS(MultiByteToWideChar(65001, 0, "ab", -1, wide, 1000), 3);
