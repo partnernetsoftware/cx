@@ -7,7 +7,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+#ifndef FAULT
+#define FAULT 0           /* a child fails: 1 exits, 2 gets a signal, 3 has no process, 4 is not there to wait for */
+#endif
 enum { WORKERS = 4, SLOTS = 64, ROUNDS = 40000, FORKS = 60 };
 struct block { unsigned long size, tag; };
 static struct block *box[SLOTS];
@@ -104,8 +108,10 @@ static int start(long i) {
 static void join(long i) { while (__atomic_load_n(&tid[i], __ATOMIC_ACQUIRE)) usleep(100); }
 #endif
 
+static long now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000 + t.tv_nsec / 1000000; }
+
 int main(void) {
-    int child_bad = 0;
+    int child_bad = 0, stuck = 0;
     long m = 0, f = 0, wrong = 0;
     char name[64], line[64];
     snprintf(name, sizeof name, "/tmp/c1a-heap-%d", (int)getpid());
@@ -125,8 +131,10 @@ int main(void) {
     }
     for (long i = 0; i < WORKERS; i++) if (!start(i)) { puts("C1A_LINUX_HEAP FAIL start"); return 2; }
     for (int i = 0; i < FORKS; i++) {
-        pid_t pid = fork();
+        pid_t pid = FAULT == 3 ? -1 : fork();
         if (pid == 0) {
+            if (FAULT == 1) _exit(1);
+            if (FAULT == 2) { signal(SIGTERM, SIG_DFL); kill(getpid(), SIGTERM); }
             char *p = malloc(1000), *q = calloc(1, 5000), *r = malloc(300000);
             if (!p || !q || !r || q[0] || q[4999]) _exit(1);
             memset(p, 7, 1000);
@@ -134,8 +142,11 @@ int main(void) {
             _exit(42);
         }
         int st = 0, got = 0;
-        for (int k = 0; pid > 0 && k < 2000 && !(got = waitpid(pid, &st, WNOHANG)); k++) usleep(1000);
-        if (pid > 0 && !got) kill(pid, 9); /* it waits for a lock that nobody holds */
+        if (FAULT == 4) waitpid(pid, &st, 0); /* nobody is left to wait for */
+        long until = now_ms() + 3000;
+        while (pid > 0 && !(got = waitpid(pid, &st, WNOHANG)) && now_ms() < until) usleep(1000);
+        /* it waits for a lock that nobody holds; a child that ended, or was never there, is another failure */
+        if (pid > 0 && got == 0) { stuck = 1; kill(pid, 9); }
         if (got <= 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 42) { child_bad++; break; }
     }
     __atomic_store_n(&stop, 1, __ATOMIC_RELEASE);
@@ -149,7 +160,7 @@ int main(void) {
     unlink(name);
     for (int i = 0; i < WORKERS; i++) torn += noted[i];
     for (int i = 0; i < SLOTS; i++) if (box[i]) { if (!intact(box[i])) wrong++; free(box[i]); f++; }
-    if (wrong || torn || child_bad || m != f) { printf("C1A_LINUX_HEAP FAIL wrong=%ld torn=%ld children=%d made=%ld freed=%ld\n", wrong, torn, child_bad, m, f); return 1; }
+    if (wrong || torn || child_bad || m != f) { printf("C1A_LINUX_HEAP FAIL stuck=%d wrong=%ld torn=%ld children=%d made=%ld freed=%ld\n", stuck, wrong, torn, child_bad, m, f); return 1; }
     puts("C1A_LINUX_HEAP PASS");
     return 0;
 }
