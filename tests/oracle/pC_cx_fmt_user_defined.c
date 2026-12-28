@@ -1,6 +1,5 @@
 /* A program may have a function cx_fmt of its own: its calls go there, with its parameter types. */
 #include <stdio.h>
-#ifndef __CX_LINUX_TAPE__ /* Tape keeps the name for the library */
 int cx_fmt(int a, double b);
 static int twice(int a) { return cx_fmt(a, 2.5) * 2; }
 int cx_fmt(int a, double b) { return a + (int)(b * 2); }
@@ -15,11 +14,8 @@ static int wrong(void) {
     printf("%d %d %d %d, not 6 11 12 6\n", got[0], got[1], got[2], got[3]);
     return 1;
 }
-#endif
 int main(void) {
-#ifndef __CX_LINUX_TAPE__
     if (wrong()) return 1;
-#endif
     puts("cx_fmt of the program end");
     return 0;
 }
