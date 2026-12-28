@@ -516,7 +516,14 @@ struct FeConst {
 
 /* The body being compiled: the alignment its frame needs, whether helper calls put their workspace below the frame,
    how many groups of such calls are open, and the most bytes below r7 that one of them uses. */
-typedef struct { int align, below, depth, need; } FeWork;
+/* For the calls that may recurse (fe_trim_calls): how many the body has and in which function, whether something needs
+   the plain frame, and by words of the frame, 8 * 64 for its FE_FRAME_SZ bytes, the offsets that are free from there on
+   and those inside an object. */
+typedef struct {
+    int align, below, depth, need;
+    int calls, fn, plain;
+    uint64_t cut[8], glued[8];
+} FeWork;
 
 typedef struct {
     int va_first;
@@ -581,6 +588,7 @@ struct FeFunction {
        function value then names its checked entry __ck<scope>, emitted after the last unit */
     int leaf_entry;
     const char *leaf_pos;
+    int recursive; /* it may come to be called again before it returns (fe_may_recurse) */
     int sv_alias; /* its SysV entry names it __svf<index>: the name itself is too long */
 };
 
@@ -1320,11 +1328,19 @@ static void fe_need(Fe *f, int end) {
 
 /* OFF aligned for an object of the frame, whose own alignment follows from the largest one asked for. */
 static int fe_frame_aligned(Fe *f, int off, int align) {
+    if (align > 8) f->call.ws.plain = 1;
     if (align > f->call.ws.align) f->call.ws.align = align;
     return fe_aligned(off, align);
 }
 
+/* The words from FROM to END keep their order and stay together: an object or a row of arguments. */
+static void fe_glue(Fe *f, int from, int end) {
+    if (end > FE_FRAME_SZ) end = FE_FRAME_SZ;
+    for (int at = (from & -8) + 8; at < end; at += 8) f->call.ws.glued[at >> 9] |= 1UL << (at >> 3 & 63);
+}
+
 static void fe_slots(Fe *f, int end) {
+    if (end - f->next_off > 8) fe_glue(f, f->next_off, end);
     f->next_off = end;
     fe_need(f, end);
 }
@@ -6774,6 +6790,15 @@ static void fe_extend_result(Fe *f, int type) {
 }
 
 static int fe_ctx_thread_start(Fe *f);
+/* 1 when the function FI may call the current one again: it is that one, may recurse itself, or is still unknown. */
+static int fe_may_recurse(Fe *f, const char *name, int fi) {
+    struct FeFunction *fn = &f->symbols.functions[fi];
+    if (!g_fe_body_hold || f->symbols.in_runtime) return 0;
+    if (fn->definition ? fi != f->call.ws.fn && !fn->recursive : builtin_abi_result(name) != 0) return 0;
+    f->symbols.functions[f->call.ws.fn].recursive = 1;
+    return 1;
+}
+
 static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int implicit_slot) {
     const char *args = f->p;
     fe_note_call(f, name);
@@ -6813,7 +6838,7 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
             if (f->err) return;
         } else fe_slots(f, end);
     }
-    int live = f->next_off, callee = live;
+    int live = f->next_off, callee = live, held = 0; /* held: the end of the objects the arguments point to */
     if (!name) {
         /* Indirection alone must not pull Unix I/O into freestanding PE. */
         if (f->runtime || f->win_rt) f->has_stdio = 1;
@@ -6825,6 +6850,7 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
             if (nargs == FE_MAX_ARGS) { f->err = 1; break; }
             /* A nested argument may grow the callback table. Resolve its
              * signature again before looking up the next by-value record. */
+            int before = f->next_off;
             if (sig_id) sig = fe_signature(f, sig_id);
             int record = nargs < sig->nargs ? fe_type_sid(f, sig->params[2 * nargs]) + 1 : 0;
             if (record) {
@@ -6926,6 +6952,7 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
             /* A sole argument is already in r0; no later expression can
              * clobber it before the call. */
             fe_ws(f);
+            if (f->next_off > before) held = f->next_off;
             if (nargs || *f->p != ')') arg_off[nargs] = fe_spill_arg(f);
             nargs++;
         } while (fe_eat(f, ","));
@@ -7004,6 +7031,8 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
      * their spill slots already are the row that the callee reads. */
     int stride = nargs > 2 ? outgoing : 0, in_place = 0;
     int workspace = !f->hw_stack || (!name && sig->variadic);
+    int slots = nargs + (f->darwin && sig->variadic && nargs < 4);
+    if (sig->variadic && slots < 2) slots = 2;
     if (workspace && f->call.ws.below) {
         fe_ws_begin(f);
         stride = fe_ws_base(f);
@@ -7020,8 +7049,7 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
     }
     if (!workspace && sig->variadic) {
         if (!in_place) stride = outgoing;
-        int slots = nargs + (f->darwin && nargs < 4);
-        fe_need(f, stride + (slots < 2 ? 2 : slots) * 8);
+        fe_need(f, stride + slots * 8);
     } else if (!workspace && stride) fe_need(f, stride + nargs * 8);
     for (int a = 2; a < nargs && !in_place; a++)
         fprintf(f->out, "load64 r2 r7 %d\nstore64 r7 %d r2\n", arg_off[a], stride + a * 8);
@@ -7031,6 +7059,26 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
     }
     if (big_result >= 0) fe_fixed_addr(f, "r4", "r6", big_result);
     else if (ret >= 0) fprintf(f->out, "imm r6 %d\nadd64 r4 r7 r6\n", result);
+    /* the row in the frame; the one of a workspace is outside */
+    int row = workspace || (nargs <= 2 && !sig->variadic) ? 0 : stride + slots * 8;
+    /* A variadic callee with one named parameter stores its second argument in front of the row.  fe_trim_write moves
+     * r7 with the word at stride + 16, which is behind a row of two. */
+    if (row) fe_glue(f, stride + (sig->variadic ? 8 : 16), slots > 2 ? row : stride + 24);
+    int row_mark = row && !stride && g_fe_body_hold && !f->symbols.in_runtime; /* r7 moves only when the row does */
+    int marked = name && fi >= 0 && !workspace && !ctx_start && fe_may_recurse(f, name, fi);
+    if (marked) {
+        /* free during the call: what is behind the live slots, the objects of the arguments and the row */
+        int free_at = f->next_off > row ? f->next_off : row;
+        if (free_at < held) free_at = held;
+        if (free_at < 8) free_at = 8;
+        if (free_at < FE_FRAME_SZ) f->call.ws.cut[free_at >> 9] |= 1UL << (free_at >> 3 & 63);
+        f->call.ws.calls++;
+        fprintf(f->out, "`%d\n", free_at);
+    }
+    if (row_mark) {
+        f->call.ws.calls++;
+        fputs("`+\n", f->out);
+    }
     if (stride) fprintf(f->out, "imm r6 %d\nadd64 r7 r7 r6\n", stride);
     if (name) {
         if (fi >= 0 && f->unit && !f->symbols.functions[fi].definition)
@@ -7103,6 +7151,8 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
         else fprintf(f->out, "callr r5\n");
     }
     if (stride) fprintf(f->out, "imm r6 %d\nsub64 r7 r7 r6\n", stride);
+    if (row_mark) fputs("`-\n", f->out);
+    if (marked) fputs("`\n", f->out);
     if (workspace) fe_ws_end(f);
     if (ret >= 0) {
         if (big_result >= 0) fe_fixed_addr(f, "r0", "r1", big_result);
@@ -11934,6 +11984,165 @@ static void fe_stack_check(Fe *f, const char *reg, const char *slow, int n) {
     fprintf(f->out, "jumpz r2 %s%d\n", slow, n);
 }
 
+/* A call that may recurse takes only the live part of its caller's frame.
+ * Such a call stands in the held body between "`<n>" and "`", where n is the first frame offset that is free during it.
+ * A call whose row of arguments is at r7 itself stands between "`+" and "`-": r7 has to follow the row.
+ * The frame is cut at these offsets and its parts change places: the first one goes to the top, under the link words,
+ * and what is free during the call to the bottom.  There sp goes up over it for the call.  Inside a part nothing
+ * moves, so an object or a row of arguments never lies across a cut (fe_glue).  Everything in the body that names a
+ * place of the frame is one of the forms below; a body with another one keeps the plain frame. */
+enum { FE_TRIM_CUTS = 4 };
+struct FeTrim { int n, size, from[FE_TRIM_CUTS + 1], to[FE_TRIM_CUTS + 1]; };
+
+/* Where the part with offset OFF is now, or -1. */
+static int fe_trim_place(const struct FeTrim *t, int off) {
+    if (off < 0 || off >= t->size) return -1;
+    int i = t->n;
+    while (t->from[i] > off) i--;
+    return t->to[i] + off - t->from[i];
+}
+
+/* Reads a decimal at *P, moves *P behind it. */
+static int fe_trim_int(const char **p, int *v) {
+    const char *s = *p;
+    int neg = *s == '-', n = 0;
+    s += neg;
+    if (*s < '0' || *s > '9') return 0;
+    while (*s >= '0' && *s <= '9' && n < 100000000) n = n * 10 + *s++ - '0';
+    *v = neg ? -n : n;
+    *p = s;
+    return 1;
+}
+
+/* Chooses the cuts of a frame of PEAK bytes.  sp is a multiple of 16 at a call; above it are the part that stays, the two
+ * link words and on x86_64 the return address, so a part ends at 8 mod 16. */
+static int fe_trim_cuts(const FeWork *w, int peak, struct FeTrim *t) {
+    int last = 0, sum = 0, end[FE_TRIM_CUTS + 1];
+    t->n = 0;
+    t->from[0] = 0;
+    for (int at = 8; at + 16 <= peak && t->n < FE_TRIM_CUTS; at += 8) {
+        if (!(w->cut[at >> 9] >> (at >> 3 & 63) & 1) || w->glued[at >> 9] >> (at >> 3 & 63) & 1) continue;
+        int next = fe_aligned(sum + at - last + 8, 16) - 8;
+        if (fe_aligned(next + peak - at + 8, 16) - 8 - next < 16) break;
+        end[t->n++] = sum = next;
+        t->from[t->n] = last = at;
+    }
+    end[t->n] = sum = fe_aligned(sum + peak - last + 8, 16) - 8;
+    for (int i = 0; i <= t->n; i++) t->to[i] = sum - end[i];
+    t->size = peak;
+    return t->n ? sum : 0;
+}
+
+/* Writes the body from FROM on for the frame T of SUM bytes to OUT, which has ROOM bytes; without T only drops the marks.
+ * Returns the length, or 0 for a body with a form that is not known here. */
+static size_t fe_trim_write(const struct FeTrim *t, int sum, size_t from, char *out, size_t room) {
+    const char *s = g_tf_buf + from, *end = g_tf_buf + g_tf_len, *imm = 0;
+    size_t on = 0, imm_at = 0;
+    int value = 0, bump = 0, moved = 0, raised = 0;
+    while (s < end) {
+        const char *nl = memchr(s, '\n', (size_t)(end - s)), *p = s;
+        if (!nl) return 0;
+        size_t n = (size_t)(nl + 1 - s);
+        if (*s == '`') {
+            int live = 0, i = 0;
+            p++;
+            if (*p == '+' || (*p == '-' && nl == p + 1)) {
+                int to = t ? fe_trim_place(t, 16) : 16;
+                if (to < 0 || bump) return 0;
+                if (to != 16)
+                    on += (size_t)snprintf(out + on, room - on, "imm r6 %d\n%s r7 r7 r6\n", to - 16, *p == '+' ? "add64" : "sub64");
+            } else if (t && fe_trim_int(&p, &live)) {
+                while (i < t->n && t->from[i + 1] < live) i++;
+                raised = i < t->n;
+                if (raised) on += (size_t)snprintf(out + on, room - on, "imm r6 %d\nadd64 r6 r7 r6\ncall __tape_set_sp\n", t->to[i]);
+            } else if (raised) {
+                on += (size_t)snprintf(out + on, room - on, "mov r6 r7\ncall __tape_set_sp\n");
+                raised = 0;
+            }
+            s = nl + 1;
+            continue;
+        }
+        if (t) {
+            const char *r7 = 0;
+            for (const char *q = s; q + 2 < nl; q++) if (q[0] == ' ' && q[1] == 'r' && q[2] == '7') r7 = q + 1; /* the last one is the base */
+            if (n > 14 && !memcmp(s, "call .ret_addr", 14)) return 0; /* reads the link words */
+            const char *slot = 0;
+            if (r7 && r7[2] == ' ' && (r7[3] == '-' || (r7[3] >= '0' && r7[3] <= '9'))) slot = r7 + 3;
+            else if (n > 9 && !memcmp(s, "tpush r", 7)) slot = s + 9;
+            else if (n > 8 && !memcmp(s, "tpop r", 6)) slot = s + 8;
+            if (slot) {
+                /* load, store or callm: r7 OFFSET; tpush, tpop: REGISTER OFFSET, from r7 without naming it */
+                int off, to;
+                p = slot;
+                if (!fe_trim_int(&p, &off)) return 0;
+                if (!bump && (off == -16 || off == -8)) to = sum + 16 + off; /* the link words */
+                else if ((to = fe_trim_place(t, off + bump)) < 0) return 0;
+                else to -= moved;
+                memcpy(out + on, s, (size_t)(slot - s));
+                on += (size_t)(slot - s);
+                on += (size_t)snprintf(out + on, room - on, "%d", to);
+                memcpy(out + on, p, (size_t)(nl + 1 - p));
+                on += (size_t)(nl + 1 - p);
+                imm = 0;
+                s = nl + 1;
+                continue;
+            }
+            if (r7) {
+                /* "imm rK N" and then "add64 rD r7 rK", or "sub64 r7 r7 rK" after a call with a row of arguments */
+                int back = !memcmp(s, "sub64 r7 r7 r", 13), to;
+                if (!imm || n != 15 || memcmp(s + 5, " r", 2) || memcmp(s + 8, " r7 r", 5) || s[13] != imm[5] ||
+                    (!back && memcmp(s, "add64", 5))) return 0;
+                if (back) {
+                    if (!bump || value != bump) return 0;
+                    to = moved;
+                    bump = moved = 0;
+                } else if (s[7] == '7') {
+                    /* the callee reads its third argument at r7 + 16 */
+                    if (bump || (to = fe_trim_place(t, value + 16)) < 0) return 0;
+                    bump = value;
+                    moved = to -= 16;
+                } else if (bump || (to = fe_trim_place(t, value)) < 0) return 0;
+                on = imm_at + (size_t)snprintf(out + imm_at, room - imm_at, "imm r%c %d\n", imm[5], to);
+            }
+            imm = 0;
+            if (!memcmp(s, "imm r", 5) && s[6] == ' ') {
+                p = s + 7;
+                if (fe_trim_int(&p, &value) && p == nl) { imm = s; imm_at = on; }
+            }
+        }
+        memcpy(out + on, s, n);
+        on += n;
+        s = nl + 1;
+    }
+    return bump || raised ? 0 : on;
+}
+
+/* Rewrites the held body from FROM on.  Returns the bytes below the link words of the new frame, or 0 when the frame
+ * stays plain. */
+static int fe_trim_calls(Fe *f, int fi, size_t from) {
+    FeWork *w = &f->call.ws;
+    struct FeTrim t;
+    int marks = w->calls, sum = 0;
+    w->calls = 0;
+    if (!marks || g_tf_oom) return 0;
+    if (!w->plain && !w->need && w->align == 16 && !f->arena.used && !f->arena.nlabels && !f->arena.ngotos &&
+        f->call.va_first < 0 && f->peak <= FE_FRAME_SZ && !f->symbols.functions[fi].no_stack_check)
+        sum = fe_trim_cuts(w, f->peak, &t);
+    /* a number grows by 5 digits at most, and a mark becomes three lines */
+    size_t len = g_tf_len - from, room = len * 2 + (size_t)marks * 128 + 64, on = 0;
+    char *out = malloc(room);
+    if (!out) { g_tf_oom = 1; return 0; }
+    if (sum) on = fe_trim_write(&t, sum, from, out, room);
+    if (!on) { sum = 0; on = fe_trim_write(0, 0, from, out, room); }
+    g_tf_len = from;
+    if (on && tf_buf_room(on)) {
+        memcpy(g_tf_buf + from, out, on);
+        g_tf_len += on;
+    } else g_tf_oom = 1;
+    free(out);
+    return sum;
+}
+
 static void fe_frame_finish(Fe *f, int fi) {
     FeArena *a = &f->arena;
     FILE *out = f->out;
@@ -11952,6 +12161,7 @@ static void fe_frame_finish(Fe *f, int fi) {
     else if (f->hw_stack) fputs("load64 r6 r7 -16\nload64 r7 r7 -8\ncall __tape_set_sp\n", out);
     fputs("ret\n", out);
     if (g_fe_body_hold) fe_thread_merges(f, g_fe_body_pos);
+    int links = g_fe_body_hold ? fe_trim_calls(f, fi, g_fe_body_pos) : 0; /* where the link words are, 0: below r7 */
     size_t entry_pos = g_tf_len;
     int leaf = g_fe_body_hold && fe_leaf_body(f, fi, entry_pos);
     if (f->hw_stack) {
@@ -11966,7 +12176,7 @@ static void fe_frame_finish(Fe *f, int fi) {
         else fprintf(out, "__ca_%d:\n", f->fn_scope);
         fprintf(out, "call __tape_get_sp\nmov r3 r7\nimm r2 %d\nsub64 r7 r6 r2\n"
                      "imm r2 %d\nand64 r7 r7 r2\n",
-                f->peak + ws, -f->call.ws.align);
+                links ? links + 16 : f->peak + ws, -f->call.ws.align);
         if (leaf) {
             /* a leaf: its caller's check kept FE_LEAF_RESERVE bytes for it (fe_leaf_body) */
             struct FeFunction *fn = &f->symbols.functions[fi];
@@ -11997,6 +12207,8 @@ static void fe_frame_finish(Fe *f, int fi) {
                          "store64 r7 %d r2\nstore64 r7 %d r3\nload64 r6 r2 0\nstore64 r7 %d r6\n"
                          "imm r6 8\nadd64 r6 r2 r6\nstore64 r7 %d r6\n",
                     entry_sp, mf, 16 - mf, 8 - mf, -mf, 24 - mf);
+        else if (links)
+            fprintf(out, "%smov r6 r7\ncall __tape_set_sp\nstore64 r7 %d r2\nstore64 r7 %d r3\n", entry_sp, links, links + 8);
         else
             fprintf(out, "%simm r6 %d\nsub64 r6 r7 r6\ncall __tape_set_sp\n"
                          "store64 r7 -16 r2\nstore64 r7 -8 r3\n",
@@ -12419,8 +12631,10 @@ static int fe_init_room(Fe *f, struct FeInit *in, int end) {
         if (in->gid == -1) fe_init_zero(f, in, in->high, end - in->high, 0);
         in->high = end;
     }
-    if (in->gid == -1 && in->arena_pos < 0 && fe_aligned(end, 8) > f->next_off)
+    if (in->gid == -1 && in->arena_pos < 0 && fe_aligned(end, 8) > f->next_off) {
+        fe_glue(f, f->next_off - 8, fe_aligned(end, 8)); /* one more part of the object */
         fe_slots(f, fe_aligned(end, 8));
+    }
     return 1;
 }
 
@@ -14949,6 +15163,10 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
         f.call.ws.align = 16;
         f.call.ws.below = f.hw_stack && !f.win_x64;
         f.call.ws.depth = f.call.ws.need = 0;
+        f.call.ws.calls = f.call.ws.plain = 0;
+        f.call.ws.fn = fi;
+        memset(f.call.ws.cut, 0, sizeof f.call.ws.cut);
+        memset(f.call.ws.glued, 0, sizeof f.call.ws.glued);
         char label[32];
         if (f.runtime && !f.win_pe) {
             /* the body stays in the buffer until fe_frame_finish puts the entry in front of it; the text
