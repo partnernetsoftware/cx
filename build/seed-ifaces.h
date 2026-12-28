@@ -423,9 +423,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 ba4df822acd88405 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_ba4df822acd88405
-#define CXIF_cx_tape_front_ba4df822acd88405
+/* CXIF v0 module cx_tape_front src-sha256 78378b18478a776d -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_78378b18478a776d
+#define CXIF_cx_tape_front_78378b18478a776d
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi, weak, no_stack_check; int realigned; int text; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
@@ -442,7 +442,7 @@ enum { FE_NUM_ZERO, FE_NUM_FINITE, FE_NUM_INF, FE_NUM_NAN };
 struct FeNum { int cls, neg, exp; uint64_t hi, lo; };
 struct FeConst { struct FeNum num; const char *note; struct FeNum *nums; int nnums, num_cap; };
 typedef struct { int align, below, depth, need; int calls, fn, plain; uint64_t cut[8], glued[8]; } FeWork;
-typedef struct { int va_first; int main_seen, main_params; int has_exit; int vformat, rare_format, reads_stdin, dyn_wide; int stdio_scan, stdio_perror; int alt_stack; int environ_used; int environ_ref; int expr_off, expr_hold; FeWork ws; FeTypes types; struct FeConst constant; } FeCall;
+typedef struct { int va_first; int main_seen, main_params; int has_exit; int vformat, rare_format, dyn_wide; int stdio_scan, stdio_perror; int alt_stack; int environ_used; int environ_ref; int expr_off, expr_hold; FeWork ws; FeTypes types; struct FeConst constant; } FeCall;
 typedef struct { char name[FE_NAME_CAP]; int off, fp, type, align, sid, ptr, cb, width, uns, bits, shift; } FeField;
 typedef struct { char name[FE_NAME_CAP]; FeField *fields; int field_cap; int align, atomic_align, is_union; int nfields; int size; unsigned pad_bytes; int incomplete; int unit; int seen_unit; const char *at, *end; } FeStruct;
 enum { FE_F64 = 1, FE_F32 = 2, FE_FWIDE = 3 };
