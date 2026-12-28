@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <netdb.h>
+#include <signal.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <stdint.h>
@@ -14,13 +15,20 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 static void *thread_self(void) { return 0; }
 static void *stack_address(void *t) { (void)t; return (void *)(((uintptr_t)__builtin_frame_address(0) + 65536) & ~4095ul); }
 static size_t stack_size(void *t) { (void)t; return 4 << 20; }
-static int descriptor_flags(int fd, int command) { return command == 1 ? fcntl(fd, F_GETFD) : -1; }
+/* 1 F_GETFD, 3 F_GETFL and 4 F_SETFL with the flags as macOS numbers them */
+static int descriptor_flags(int fd, int command, int value) {
+    if (command == 4) return fcntl(fd, F_SETFL, (value & 8 ? O_APPEND : 0) | (value & 4 ? O_NONBLOCK : 0));
+    int flags = command == 1 ? fcntl(fd, F_GETFD) : command == 3 ? fcntl(fd, F_GETFL) : -1;
+    return command != 3 || flags < 0 ? flags : (flags & 3) | (flags & O_APPEND ? 8 : 0) | (flags & O_NONBLOCK ? 4 : 0);
+}
 /* an IPv4 address and the two numeric flags, as macOS writes them */
 static int name_info(const unsigned char *at, unsigned size, char *host, unsigned nh, char *port, unsigned np, int flags) {
     struct sockaddr_in a = {AF_INET};
@@ -29,6 +37,17 @@ static int name_info(const unsigned char *at, unsigned size, char *host, unsigne
     return getnameinfo((void *)&a, sizeof a, host, nh, port, np, (flags & 2 ? NI_NUMERICHOST : 0) | (flags & 8 ? NI_NUMERICSERV : 0));
 }
 static int *error_address(void) { return &errno; }
+/* the flags as macOS numbers them; on arm64 it takes the mode, a variable argument, from the stack */
+static int open_flags(int flags) {
+    return (flags & 3) | (flags & 0x8 ? O_APPEND : 0) | (flags & 0x200 ? O_CREAT : 0) | (flags & 0x400 ? O_TRUNC : 0) | (flags & 0x800 ? O_EXCL : 0);
+}
+#ifdef __aarch64__
+static int open_file(const char *path, int flags, long a, long b, long c, long d, long e, long f, int mode) { return open(path, open_flags(flags), mode); }
+static int file_control(int fd, int command, long a, long b, long c, long d, long e, long f, int value) { return descriptor_flags(fd, command, value); }
+#else
+#define file_control descriptor_flags
+static int open_file(const char *path, int flags, int mode) { return open(path, open_flags(flags), mode); }
+#endif
 
 /* A loader with one library, the program itself, which has only malloc. */
 static const char *loader_text;
@@ -53,11 +72,16 @@ static void *darwin_mmap(void *at, size_t n, int prot, int flags, int fd, off_t 
 
 static const struct { const char *name; void *function; } imports[] = {
     {"___error", error_address}, {"_exit", exit}, {"__exit", _exit}, {"_write", write}, {"_read", read}, {"_close", close},
-    {"_lseek", lseek}, {"_isatty", isatty}, {"_malloc", malloc}, {"_free", free}, {"_mmap", darwin_mmap}, {"_mprotect", mprotect}, {"_munmap", munmap}, {"_fcntl", descriptor_flags},
+    {"_lseek", lseek}, {"_isatty", isatty}, {"_malloc", malloc}, {"_free", free}, {"_mmap", darwin_mmap}, {"_mprotect", mprotect}, {"_munmap", munmap}, {"_fcntl", file_control},
     {"_pthread_self", thread_self}, {"_pthread_get_stackaddr_np", stack_address}, {"_pthread_get_stacksize_np", stack_size},
-    {"_open", open}, {"_dlopen", loader_open}, {"_dlsym", loader_find}, {"_dlclose", loader_close}, {"_dlerror", loader_error},
+    {"_open", open_file}, {"_dlopen", loader_open}, {"_dlsym", loader_find}, {"_dlclose", loader_close}, {"_dlerror", loader_error},
     {"_j0", j0}, {"_difftime", difftime}, {"_remquof", remquof}, {"_cabs", cabs}, {"_conj", conj}, {"_conjf", conjf}, {"_lldiv", lldiv},
     {"_getnameinfo", name_info}, {"_getenv", getenv}, {"_inet_ntoa", inet_ntoa},
+    {"_remove", remove}, {"_unlink", unlink}, {"_rename", rename}, {"_mkdir", mkdir}, {"_rmdir", rmdir}, {"_access", access}, {"_getpid", getpid},
+    {"_calloc", calloc}, {"_realloc", realloc}, {"_setenv", setenv}, {"_unsetenv", unsetenv}, {"_dup", dup}, {"_dup2", dup2}, {"_pipe", pipe},
+    {"_fork", fork}, {"_waitpid", waitpid}, {"_execv", execv}, {"_ftruncate", ftruncate}, {"_fsync", fsync}, {"_abort", abort}, {"_chdir", chdir},
+    {"_strdup", strdup}, {"_chmod", chmod}, {"_strerror", strerror}, {"_perror", perror}, {"_getcwd", getcwd}, {"_inet_ntop", inet_ntop},
+    {"_inet_pton", inet_pton}, {"_mkstemp", mkstemp}, {"_kill", kill}, {"_time", time}, {"_clock", clock},
 };
 enum { IMPORTS = sizeof imports / sizeof *imports, SEGMENTS = 16 };
 
