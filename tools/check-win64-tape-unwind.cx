@@ -8,8 +8,11 @@
  * At a stack overflow Windows unwinds from the instruction that touched the guard page.  Each prologue access below
  * everything touched before may be that one: it has to be at most a page further down, and the unwind from it has to
  * give the caller's rip and rsp (touches=<t>).  A recursive function that prints, four pages a level, is among them.
+ * A body that writes the workspace of a helper moves rsp below its frame and back (__tape_move_sp); the model executes each
+ * move where it stands, and unwinds from every touch and from every call behind it.
  * It also measures one level of a recursive one-slot function (the G1E depth fixture) from two prologues run
  * back to back and requires at most 64 bytes, so sum_rec(10000) keeps fitting the 1 MiB stack reserve.
+ * A function that prints takes at most 128 bytes: the workspace is not part of its frame.
  * The fixture's fputs/fflush on stderr pass a Tape FILE *, which UCRT would dereference: no call in .text
  * may reach the import slot of any UCRT function taking a FILE * (ucrt_file_calls=0).
  * Native Windows decides (win64_native_edge); this check is its red-first model and runs anywhere.
@@ -217,6 +220,17 @@ static int run_to(unsigned long long rip, unsigned long long stop, unsigned long
 
 static unsigned long long body_r9;
 
+/* The length of a move of the machine frame at C, N bytes left: lea r8, [r9 + disp], a probe, four words, mov rsp, r8; 0: none. */
+static unsigned move_size(const unsigned char *c, unsigned n) {
+    static const unsigned char probe[] = {0x49, 0x89, 0xe2, 0x4d, 0x8d, 0x92, 0x00, 0xf0, 0xff, 0xff};
+    if (n < 100 || c[0] != 0x4d || c[1] != 0x8d || (c[2] != 0x81 && c[2] != 0x41)) return 0;
+    unsigned k = c[2] == 0x81 ? 7 : 4;
+    if (memcmp(c + k, probe, sizeof probe)) return 0;
+    for (k += sizeof probe; k + 3 <= 100; k++)
+        if (c[k] == 0x4c && c[k + 1] == 0x89 && c[k + 2] == 0xc4) return k + 3;
+    return 0;
+}
+
 /* run_to for the prologue at ENTRY, with its touches checked */
 static int run_prologue(unsigned long long entry, unsigned long long r[16]) {
     touch_sp = touch_low = r[RSP];
@@ -227,7 +241,7 @@ static int run_prologue(unsigned long long entry, unsigned long long r[16]) {
 
 /* stack bytes one level of a recursive one-slot Tape function takes on win/x86_64 (the G1E depth fixture:
    sum_rec(10000) must fit the 1 MiB PE stack reserve), from two prologues run back to back; -1 on failure */
-static int depth_level(const char *cx) {
+static int depth_level(const char *cx, int *print_level) {
     char dir[512], src[600], exe[600];
     if (gate_tmp(dir, sizeof dir, "cx-win64-depth")) return -1;
     snprintf(src, sizeof src, "%s/depth.c", dir);
@@ -236,7 +250,10 @@ static int depth_level(const char *cx) {
     int ok = f && fputs("#include <stdio.h>\n"
                         "static long long sum_rec(long long n) { if (n <= 0) return 0; return n + sum_rec(n - 1); }\n"
                         "static int pages(int n) { printf(\"%d\\n\", n); return n ? pages(n - 1) + n : 0; }\n"
-                        "int main(void) { return sum_rec(10000) == 50005000 ? pages(0) : 1; }\n", f) >= 0 && !fclose(f);
+                        "struct big { char v[9000]; };\n" /* the copy for a call through a pointer is in the frame */
+                        "static struct big one; static int (*volatile take)(struct big);\n"
+                        "static int wide(int n) { return n ? wide(n - 1) + n : take ? take(one) : 0; }\n"
+                        "int main(void) { return sum_rec(10000) == 50005000 ? pages(0) + wide(0) : 1; }\n", f) >= 0 && !fclose(f);
     char *av[] = {(char *)cx, "--via-tape", "-b", "win/x86_64", src, "-o", exe, 0};
     ok = ok && !cx_runv_timeout(av, 60, 0, 0) && pe_load(exe);
     unlink(src); unlink(exe); rmdir(dir);
@@ -263,7 +280,9 @@ static int depth_level(const char *cx) {
         if (STACK_TOP - 4096 - first > 8192) { large++; continue; }
         r[RSP] -= 8;
         if (!store(r[RSP], entry + 5) || !run_to(entry, entry + 5, r)) return -1;
+        /* the first one is sum_rec, the second one prints */
         if (level < 0) level = (int)(first - r[RSP]);
+        else if (*print_level < 0) *print_level = (int)(first - r[RSP]);
     }
     return large ? level : -1;
 }
@@ -320,7 +339,7 @@ int main(int argc, char **argv) {
         if (sec[i].va == 0x1000) { text = sec[i].va; text_n = sec[i].rawsz < sec[i].size ? sec[i].rawsz : sec[i].size; }
     const unsigned char *code = at_rva(text, text_n);
     if (!code) { fputs("WIN64_TAPE_UNWIND FAIL no .text\n", stderr); return 1; }
-    int bodies = 0, calls = 0, stubs = 0, bad = 0;
+    int bodies = 0, calls = 0, stubs = 0, moves = 0, bad = 0;
     for (unsigned at = 0; at + 10 <= text_n; at++) {
         /* a Tape function: "jmp prologue" right before its body, the prologue opening with mov r8, rsp */
         if (code[at] != 0xe9) continue;
@@ -337,6 +356,20 @@ int main(int argc, char **argv) {
         body_r9 = r[R9];
         /* the body runs to the next prologue; calls are e8 rel32 into the image */
         for (unsigned c = at + 5; c + 5 <= (unsigned)tgt && c + 5 <= text_n; c++) {
+            unsigned move = move_size(code + c, text_n - c);
+            if (move) {
+                touch_sp = entry_sp;
+                touch_low = r[RSP];
+                r[R9] = body_r9;
+                if (!run_to(base + text + c, base + text + c + move, r)) {
+                    bad++;
+                    fprintf(stderr, "WIN64_TAPE_UNWIND FAIL move=0x%llx\n", base + text + c);
+                }
+                touch_sp = 0;
+                moves++;
+                c += move - 1;
+                continue;
+            }
             if (code[c] != 0xe8) continue;
             long long dst = (long long)c + 5 + (int)rd32(code + c + 1);
             unsigned db, de, du;
@@ -395,14 +428,18 @@ int main(int argc, char **argv) {
         bad++;
         fputs("WIN64_TAPE_UNWIND FAIL no UCRT FILE * import found (the fixed table imports fflush)\n", stderr);
     }
-    int level = depth_level(argv[1]);
+    int print_level = -1, level = depth_level(argv[1], &print_level);
     if (level < 0 || level > 64) {
         bad++;
         fprintf(stderr, "WIN64_TAPE_UNWIND FAIL depth_level=%d (a one-slot recursive frame must take at most 64 bytes)\n", level);
     }
+    if (print_level < 0 || print_level > 128) {
+        bad++;
+        fprintf(stderr, "WIN64_TAPE_UNWIND FAIL print_level=%d (a function that prints must take at most 128 bytes)\n", print_level);
+    }
     bad += touch_bad;
-    int ok = !bad && bodies > 0 && calls > 0 && stubs > 0 && touches >= bodies;
-    printf("WIN64_TAPE_UNWIND %s bodies=%d calls=%d stubs=%d touches=%d depth_level=%d ucrt_file_calls=%d file_imports=%d failed=%d\n",
-           ok ? "PASS" : "FAIL", bodies, calls, stubs, touches, level, file_calls, file_imports, bad);
+    int ok = !bad && bodies > 0 && calls > 0 && stubs > 0 && moves > 0 && touches >= bodies;
+    printf("WIN64_TAPE_UNWIND %s bodies=%d calls=%d stubs=%d moves=%d touches=%d depth_level=%d print_level=%d ucrt_file_calls=%d file_imports=%d failed=%d\n",
+           ok ? "PASS" : "FAIL", bodies, calls, stubs, moves, touches, level, print_level, file_calls, file_imports, bad);
     return !ok;
 }
