@@ -747,20 +747,58 @@ store64 r6 16 r5
 __tem_done:
 ret
 __tape_strnlen:
-imm r2 0
+jumpz r1 __tsn_max
+add64 r1 r0 r1
+ult64 r5 r1 r0
+jumpz r5 __tsn_first
+imm r1 -1
+__tsn_first:
+imm r5 -8
+and64 r2 r0 r5
+sub64 r5 r0 r2
+imm r3 3
+shl64 r5 r5 r3
 imm r3 1
-__tsn_loop:
-eq r5 r2 r1
-jumpz r5 __tsn_byte
-jump __tsn_end
-__tsn_byte:
-add64 r5 r0 r2
-.ld r5 r5 0 1
+shl64 r5 r3 r5
+sub64 r5 r5 r3
+load64 r3 r2 0
+or64 r3 r3 r5
+__tsn_word:
+imm r6 72340172838076673
+sub64 r5 r3 r6
+imm r6 -9187201950435737472
+and64 r5 r5 r6
+jumpz r5 __tsn_next
+and64 r3 r3 r5
+xor64 r5 r5 r3
+jumpz r5 __tsn_next
+imm r3 1
+sub64 r3 r5 r3
+xor64 r5 r5 r3
+imm r3 72340172838076673
+and64 r5 r5 r3
+mul64 r5 r5 r3
+imm r3 56
+lshr64 r5 r5 r3
+add64 r2 r2 r5
+imm r3 1
+sub64 r2 r2 r3
+ult64 r5 r2 r1
 jumpz r5 __tsn_end
-add64 r2 r2 r3
-jump __tsn_loop
+sub64 r0 r2 r0
+ret
+__tsn_next:
+imm r5 8
+add64 r2 r2 r5
+ult64 r5 r2 r1
+jumpz r5 __tsn_end
+load64 r3 r2 0
+jump __tsn_word
 __tsn_end:
-mov r0 r2
+sub64 r0 r1 r0
+ret
+__tsn_max:
+imm r0 0
 ret
 __tape_strcmp:
 imm r4 1

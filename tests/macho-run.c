@@ -33,9 +33,14 @@ static void *loader_find(void *library, const char *name) {
 static int loader_close(void *library) { return library == &loader_program ? 0 : -1; }
 static const char *loader_error(void) { const char *text = loader_text; loader_text = 0; return text; }
 
+/* MAP_ANON is 0x1000 on macOS; MAP_PRIVATE and the protections have one value on both */
+static void *darwin_mmap(void *at, size_t n, int prot, int flags, int fd, off_t off) {
+    return mmap(at, n, prot, (flags & ~0x1000) | (flags & 0x1000 ? MAP_ANONYMOUS : 0), fd, off);
+}
+
 static const struct { const char *name; void *function; } imports[] = {
     {"___error", error_address}, {"_exit", exit}, {"__exit", _exit}, {"_write", write}, {"_read", read}, {"_close", close},
-    {"_lseek", lseek}, {"_isatty", isatty}, {"_malloc", malloc}, {"_free", free}, {"_mmap", mmap}, {"_munmap", munmap}, {"_fcntl", descriptor_flags},
+    {"_lseek", lseek}, {"_isatty", isatty}, {"_malloc", malloc}, {"_free", free}, {"_mmap", darwin_mmap}, {"_mprotect", mprotect}, {"_munmap", munmap}, {"_fcntl", descriptor_flags},
     {"_pthread_self", thread_self}, {"_pthread_get_stackaddr_np", stack_address}, {"_pthread_get_stacksize_np", stack_size},
     {"_dlopen", loader_open}, {"_dlsym", loader_find}, {"_dlclose", loader_close}, {"_dlerror", loader_error},
 };
