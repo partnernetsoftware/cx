@@ -8,8 +8,8 @@ static int sum(int n) {
     for (int i = 0; i < n; i++) s += a[i];
     return s;
 }
-static long two(unsigned n, int m) {
-    long a[6] = {1, 2, 3, 4, 5, 6}, s = 0;
+static long long two(unsigned n, int m) {
+    long long a[6] = {1, 2, 3, 4, 5, 6}, s = 0;
     short b[5] = {7, 8, 9, 10, 11};
     for (unsigned i = 0; i < n; i++)
         for (int k = 0; k < m; k++) s = s * 3 + a[i] * b[k];
@@ -39,7 +39,7 @@ int main(void) {
     for (volatile int k = 0; k < 3; k++)
         for (int i = 0; i < n; i++) count[i] += i + k;
     printf("%d %d %d\n", sum(8), sum(7), sum(0));
-    printf("%ld %ld\n", two(6, 5), two(1, 0));
+    printf("%lld %lld\n", two(6, 5), two(1, 0));
     printf("%d %d\n", first("abcxef", 6), first("abc", 3));
     printf("%d %.2f\n", deep(3), mean(8, 0.5));
     printf("%d %d %d\n", count[0], count[2], count[4]);

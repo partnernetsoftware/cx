@@ -9,38 +9,38 @@ void look(void) { found = dlsym(0, "none"); }
 #include <stdarg.h>
 #include <stdio.h>
 
-static long total(int n, ...) {
+static long long total(int n, ...) {
     va_list ap;
-    long s = n;
+    long long s = n;
     va_start(ap, n);
     while (n-- > 0) s = s * 10 + va_arg(ap, int);
     va_end(ap);
     return s;
 }
-static long mixed(const char *f, ...) {
+static long long mixed(const char *f, ...) {
     va_list ap;
-    long s = 1;
+    long long s = 1;
     va_start(ap, f);
-    for (; *f; f++) s = s * 7 + (*f == 'd' ? (long)(va_arg(ap, double) * 4) : *f == 'l' ? va_arg(ap, long) : va_arg(ap, int));
+    for (; *f; f++) s = s * 7 + (*f == 'd' ? (long long)(va_arg(ap, double) * 4) : *f == 'l' ? va_arg(ap, long long) : va_arg(ap, int));
     va_end(ap);
     return s;
 }
 /* leaves other values where the next frames will be */
-static long same(long v) {
-    volatile long old[60];
+static long long same(long long v) {
+    volatile long long old[60];
     for (int i = 0; i < 60; i++) old[i] = 8 * i + 1;
     return v + (old[7] != 57);
 }
 
 #define LOCALS0
 #define SUM0 0
-#define LOCALS1 long a = n + 1;
+#define LOCALS1 long long a = n + 1;
 #define SUM1 a * 2
-#define LOCALS2 LOCALS1 long b = n + 2;
+#define LOCALS2 LOCALS1 long long b = n + 2;
 #define SUM2 (SUM1 + b * 3)
-#define LOCALS3 LOCALS2 long c = n + 3;
+#define LOCALS3 LOCALS2 long long c = n + 3;
 #define SUM3 (SUM2 + c * 4)
-#define LOCALS4 LOCALS3 long d = n + 4;
+#define LOCALS4 LOCALS3 long long d = n + 4;
 #define SUM4 (SUM3 + d * 5)
 #define DEPTH0(call) call
 #define DEPTH1(call) same(n + 1) + (call)
@@ -48,13 +48,13 @@ static long same(long v) {
 #define CALL1 total(1, n + 1)
 #define CALL2 mixed("i", n)
 #define CALL3 total(2, n, n + 1)
-#define CALL4 mixed("dil", n * 0.25, n, 7L)
+#define CALL4 mixed("dil", n * 0.25, n, 7LL)
 #define FUNCTION(L, D, C)                                                \
-    static long f##L##D##C(int n) {                                      \
+    static long long f##L##D##C(int n) {                                      \
         if (same(n) <= 0) return 1;                                      \
-        long t = CALL##C;                                                \
+        long long t = CALL##C;                                                \
         LOCALS##L                                                        \
-        long r = DEPTH##D(f##L##D##C(n - 1));                            \
+        long long r = DEPTH##D(f##L##D##C(n - 1));                            \
         t += CALL##C;                                                    \
         t += total(7, n, n, n, n, n, n, n);                              \
         return (r * 3 + t + SUM##L) % 100003;                            \
@@ -70,36 +70,36 @@ ALL(FUNCTION)
 #define LONG3 total(7, n, 1, 2, 3, 4, 5, 6)
 #define LONG4 total(8, n, 1, 2, 3, 4, 5, 6, 7)
 #define WIDE(L, D, C)                                                                   \
-    static long g##L##D##C(int n, long p, long q, long o) {                              \
+    static long long g##L##D##C(int n, long long p, long long q, long long o) {                              \
         if (same(n) <= 0) return p + q * 2 + o * 3;                                      \
         LOCALS##L                                                                       \
-        long r = g##L##D##C(n - 1, p + n, q + 2, o + 3);                                 \
+        long long r = g##L##D##C(n - 1, p + n, q + 2, o + 3);                                 \
         r += DEPTH##D(LONG##C);                                                         \
         return (r * 3 + p + q + o + SUM##L) % 100003;                                    \
     }
 ALL(WIDE)
 
 /* one variadic function calls itself through another, by a pointer */
-static long walk(int n, ...);
-static long visit(int n, long seed) {
-    long (*p)(int, ...) = walk;
-    long v = n <= 0 ? seed : p(n - 1, seed + n, n * 0.5) + total(3, n, 1, 2);
+static long long walk(int n, ...);
+static long long visit(int n, long long seed) {
+    long long (*p)(int, ...) = walk;
+    long long v = n <= 0 ? seed : p(n - 1, seed + n, n * 0.5) + total(3, n, 1, 2);
     return (v + mixed("ld", seed, 0.25)) % 100003;
 }
-static long walk(int n, ...) {
+static long long walk(int n, ...) {
     va_list ap;
     va_start(ap, n);
-    long seed = va_arg(ap, long);
+    long long seed = va_arg(ap, long long);
     double half = va_arg(ap, double);
     va_end(ap);
-    return visit(n, seed) + (long)(half * 2);
+    return visit(n, seed) + (long long)(half * 2);
 }
 
-#define PRINT(L, D, C) printf(#L #D #C " %ld\n", f##L##D##C(4));
-#define PRINT_WIDE(L, D, C) printf(#L #D #C " %ld\n", g##L##D##C(4, 1, 2, 3));
+#define PRINT(L, D, C) printf(#L #D #C " %lld\n", f##L##D##C(4));
+#define PRINT_WIDE(L, D, C) printf(#L #D #C " %lld\n", g##L##D##C(4, 1, 2, 3));
 int main(void) {
     ALL(PRINT)
     ALL(PRINT_WIDE)
-    printf("%ld\n", walk(6, 3L, 1.5));
+    printf("%lld\n", walk(6, 3LL, 1.5));
     return 0;
 }
