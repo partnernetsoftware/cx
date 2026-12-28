@@ -421,9 +421,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 691cf149a6903180 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_691cf149a6903180
-#define CXIF_cx_tape_front_691cf149a6903180
+/* CXIF v0 module cx_tape_front src-sha256 a1f8c251db13e5c6 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_a1f8c251db13e5c6
+#define CXIF_cx_tape_front_a1f8c251db13e5c6
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi, weak, no_stack_check; int realigned; int text; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
@@ -473,7 +473,7 @@ typedef struct { const char *p; const char *posix_limit; FILE *out; struct FeSym
 enum { FE_WIDE_MATH = 32, FE_WIDE_FORMAT = 64 };
 enum { FB_NONE, FB_ADD, FB_SUB, FB_MUL, FB_DIV, FB_MOD, FB_SHL, FB_SHR, FB_AND, FB_XOR, FB_OR, FB_LT, FB_LE, FB_GT, FB_GE, FB_EQ, FB_NE, FB_LAND, FB_LOR };
 struct FeAddress;
-enum { FE_DECL_OPTIONAL = 1, FE_DECL_PARAM = 2, FE_DECL_PROTO = 4, FE_DECL_FIELD = 8 };
+enum { FE_DECL_OPTIONAL = 1, FE_DECL_PARAM = 2, FE_DECL_PROTO = 4, FE_DECL_FIELD = 8, FE_DECL_FILE = 16 };
 enum { FE_SC_STATIC = 1, FE_SC_EXTERN = 2, FE_SC_TYPEDEF = 4, FE_SC_NORETURN = 8, FE_SC_AUTO = 16, FE_SC_REGISTER = 32, FE_SC_CLASS = FE_SC_STATIC | FE_SC_EXTERN | FE_SC_TYPEDEF | FE_SC_AUTO | FE_SC_REGISTER };
 enum { FE_FN_CALL = 2 };
 struct FeDarwinImport { char cname[130]; char msym[130]; int inert; int unit; int bound; };
