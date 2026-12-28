@@ -51,6 +51,5 @@ int main(int argc, char **argv) {
     if (cva(k_va) != 14.5) return 1;
     /* the other file declares these without '...' */
     if (!dirty(5) || other_sort() != 12345) return 3;
-    if (!dirty(6) || other_calls() != 71115) return 4;
-    return 0;
+    return dirty(6) && other_calls() == 71115 ? 0 : 4;
 }
