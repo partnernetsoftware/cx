@@ -6,11 +6,7 @@ static double cx_trig_eval(double x, int cosine) {
     memcpy(&bits, &x, 8);
     int negative = bits < 0;
     int exp = (int)((bits >> 52) & 2047);
-    if (exp == 2047) {
-        bits |= 0x8000000000000L;
-        memcpy(&x, &bits, 8);
-        return x;
-    }
+    if (exp == 2047) return x - x; /* quiet a NaN or produce the target's invalid result */
     if (exp < 996) {
         if (cosine) return 1.0;
         return x;
