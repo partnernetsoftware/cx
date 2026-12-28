@@ -25,8 +25,8 @@ is improved there once is improved on every target. A correct result comes befor
 ### 1. One back end
 
 - Tape becomes the default on all six targets in v0.5.159. The release waits for it.
-- The older code generators get no more repairs. They stay for one release behind a switch, for
-  comparison, and are then removed (`plans/p5-tape-ir-design.md`, T3).
+- A target gets no more repairs of the older code generators once it has switched. When all six have
+  switched, those generators are archived under a tag and removed from the tree and from `cx.com`.
 - Done when, on all six targets: the whole test corpus passes on Tape, the compiler built by itself
   through Tape is a fixed point, and every valid program that the older generators build and run
   correctly also builds and runs correctly on Tape.
