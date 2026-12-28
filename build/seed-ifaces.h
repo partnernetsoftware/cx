@@ -5,9 +5,9 @@
 #define CX_HOST_SEED_IFACES
 
 #if !defined(CX_SEED_SKIP_cx_module_io)
-/* CXIF v0 module cx_module_io src-sha256 68d5bb12bb624a45 -- generated, do not edit */
-#ifndef CXIF_cx_module_io_68d5bb12bb624a45
-#define CXIF_cx_module_io_68d5bb12bb624a45
+/* CXIF v0 module cx_module_io src-sha256 fdecb937ccf20fde -- generated, do not edit */
+#ifndef CXIF_cx_module_io_fdecb937ccf20fde
+#define CXIF_cx_module_io_fdecb937ccf20fde
 int module_read(char *path, char *buf, int cap);
 int module_write(char *path, char *buf, int n);
 void module_output_set_cli_path(const char *path, int (*replace)(const char *, const char *));
