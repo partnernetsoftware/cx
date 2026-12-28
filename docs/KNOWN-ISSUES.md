@@ -127,6 +127,7 @@ the range was run.
   trailing `char s[2]` traps. A failing `--via-tape` check (bounds, stack or arena) prints
   `cx: <reason> at <file>:<line>` and exits with status 125. The x86_64 default back end refuses
   `s[0]` by name (`CXM-array-extent`).
+  For an out-of-bounds access, Tape writes `cx: bounds check failed at <file>:<line>` to stderr and exits with status 125; legacy Linux x86_64 raises `SIGILL` (shell status 132).
 - **Workaround (older releases):** declare the trailing member as a C99 flexible array member,
   `char s[];`.
 
