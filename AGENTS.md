@@ -43,8 +43,9 @@ tool that needs the word writes it in two parts. History, tags, `archive/` and p
 - Layered freeze alignment (`company-dev-hub/docs/products/cx-freeze-spec.md` v1.5): base
   sealing (F3/F4) requires the 8-capability complete basis to pass its 6-target probe suite
   (target `v0.5.140` for full F5/F6/F8/F9 freeze); during the pre-`v0.5.140` breaking window,
-  only `agy2` (`bbt-zgrid`) is protected; until the Tape front-end resolves Darwin `__syscall*`
-  refusal, `osx` targets retain the legacy backend as default.
+  only `agy2` (`bbt-zgrid`) is protected; on macOS Tape refuses a raw
+  `__syscall*` that a program writes itself, by design: use `std` `sys.*`. When `osx` targets switch
+  their default is decided by the table of switch conditions alone.
 
 ## 3. Tests are the product's quality; do not bend them
 
