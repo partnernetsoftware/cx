@@ -29,8 +29,11 @@ static int holds(const char *name, const char *text) {
     return n == strlen(text) && !memcmp(b, text, n);
 }
 
-int main(void) {
-    static const char a[] = "cx_stdio_modes_a.tmp", b[] = "cx_stdio_modes_b.tmp";
+int main(int argc, char **argv) {
+    char a[384], b[384];
+    const char *base = (argc > 1 && argv[1][0]) ? argv[1] : "cx_stdio_modes";
+    snprintf(a, sizeof a, "%s_a.tmp", base);
+    snprintf(b, sizeof b, "%s_b.tmp", base);
     static char own[BUFSIZ];
     char line[8];
     int c;

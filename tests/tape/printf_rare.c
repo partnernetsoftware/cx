@@ -97,7 +97,7 @@ static void count(void) {
     want_int(__LINE__, strcmp(out, "ab"), 0);
 }
 
-static void wide(void) {
+static void wide(const char *path) {
     wchar_t text[80], open[3] = {L'x', L'y', L'z'}; /* no end: the precision keeps the call inside */
     wint_t k = L'k';
     static const wchar_t broken[] = {L'x', 0xdfff, 0}; /* half of a pair */
@@ -132,7 +132,7 @@ static void wide(void) {
     want_int(__LINE__, errno, EILSEQ);
     LITERAL("axb", "a%.1lsb", broken); /* the precision ends before the other one */
     /* a stream has what is in front of the character, as with glibc */
-    FILE *f = fopen("printf_rare.tmp", "w+");
+    FILE *f = fopen(path, "w+");
     want_int(__LINE__, f != 0, 1);
     if (!f) return;
     errno = 0;
@@ -141,14 +141,15 @@ static void wide(void) {
     want_int(__LINE__, fprintf(f, "[%s]", "y"), 3);
     want_int(__LINE__, (int)ftell(f), 2005);
     fclose(f);
-    remove("printf_rare.tmp");
+    remove(path);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc < 2) return 2; /* the file it writes: the working directory may be read-only */
     setlocale(LC_ALL, "C.UTF-8"); /* for a C library that converts by the locale */
     hex();
     count();
-    wide();
+    wide(argv[1]);
     printf("PRINTF_RARE %s cases=%d bad=%d\n", bad ? "FAIL" : "PASS", cases, bad);
     return bad != 0;
 }
