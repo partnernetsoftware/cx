@@ -12,6 +12,9 @@ int _isatty(int); /* isatty */
 int _open(const char *, int, ...); /* open */
 size_t fwrite(const void *, size_t, size_t, FILE *);
 int fflush(FILE *);
+int _fileno(FILE *);
+FILE *_popen(const char *, const char *);
+int _pclose(FILE *);
 int puts(const char *);
 char *_getcwd(char *, int); /* getcwd */
 int _chdir(const char *); /* chdir */

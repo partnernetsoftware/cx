@@ -15,7 +15,7 @@ static double cxm_double(unsigned long u) {
     memcpy(&x, &u, 8);
     return x;
 }
-static double cxm_nan(void) { return cxm_double(0x7ff8000000000000UL); }
+static double cxm_nan(void) { return cxm_double(0xfff8000000000000UL); }
 static double cxm_inf(void) { return cxm_double(0x7ff0000000000000UL); }
 static double cxm_fabs(double x) { return cxm_double(cxm_bits(x) & 0x7fffffffffffffffUL); }
 
@@ -119,7 +119,7 @@ static double cxm_atan(double x) {
 static double cxm_inverse(double x, int cos_mode) {
     double a = cxm_fabs(x);
     if (a != a) return x + x;
-    if (a > 1.0) return cxm_nan();
+    if (a > 1.0) return cxm_double(0x7ff8000000000000UL);
     if (!cos_mode && x == 0.0) return x;
     long double v = (long double)a;
     long double t;
