@@ -92,10 +92,21 @@ int main(void) {
     int k = 0;
     while (k < 5) {
         k++;
+#ifdef __clang__ /* clang binds these jumps to the inner loop, GCC and cx to the enclosing one (-Wgcc-compat) */
+        while (({ if (k == 3) goto left; 0; })) printf("never\n");
+        do seen = k; while (({ if (k == 2) goto next; 0; }));
+#else
         while (({ if (k == 3) break; 0; })) printf("never\n");
         do seen = k; while (({ if (k == 2) continue; 0; }));
+#endif
         printf("k%d ", k);
+#ifdef __clang__
+    next:;
+#endif
     }
+#ifdef __clang__
+left:;
+#endif
     printf("%d %d\n", k, seen);
     for (k = 0; k < 3; k++) {
         int hits = 0;

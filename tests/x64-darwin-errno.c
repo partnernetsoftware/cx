@@ -1,3 +1,8 @@
+/* With -DRAW_SYSCALL the program also makes system calls of its own, which only --legacy-codegen has on macOS. */
+#ifndef RAW_SYSCALL
+#pragma cx import "libSystem" socketpair
+int socketpair(int, int, int, int *);
+#endif
 #include <errno.h>
 #include <stdio.h>
 
@@ -20,7 +25,11 @@ int main(void) {
     if (connect(-1, addr, sizeof addr) != -1 || errno != EBADF) return 7;
     int ends[2];
     /* Darwin socketpair(AF_UNIX, SOCK_STREAM, 0, ends); no remote peer. */
+#ifdef RAW_SYSCALL
     if (__syscall6(135, 1, 1, 0, (long)ends, 0)) return 8;
+#else
+    if (socketpair(1, 1, 0, ends)) return 8;
+#endif
     if (EAGAIN != 35 || EWOULDBLOCK != EAGAIN || EINPROGRESS != 36) return 9;
     if (recv(ends[0], &ch, 1, 0x80) != -1 || errno != EAGAIN) return 10;
     ch = 'x';
@@ -29,7 +38,9 @@ int main(void) {
     if (recv(ends[0], &ch, 1, 0x80) != 1 || ch != 'x' || errno != EAGAIN) return 12;
     errno = 123;
     if (close(ends[0]) || close(ends[1]) || getpid() <= 0 || errno != 123) return 13;
+#ifdef RAW_SYSCALL
     if (__syscall6(3, -1, (long)&ch, 1, 0, 0) != -EBADF || errno != 123) return 14;
+#endif
     if (isatty(-1) != 0 || errno != EBADF) return 15;
     long huge = 1L << 62;
     errno = 123;
