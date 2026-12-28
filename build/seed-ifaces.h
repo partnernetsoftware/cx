@@ -317,9 +317,9 @@ const char *tape_opset_rows(void);
     !defined(CX_SEED_SKIP_cx_cli_host) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_codec src-sha256 64404d2e20c00cfc -- generated, do not edit */
-#ifndef CXIF_cx_tape_codec_64404d2e20c00cfc
-#define CXIF_cx_tape_codec_64404d2e20c00cfc
+/* CXIF v0 module cx_tape_codec src-sha256 a1941a59e9ac7413 -- generated, do not edit */
+#ifndef CXIF_cx_tape_codec_a1941a59e9ac7413
+#define CXIF_cx_tape_codec_a1941a59e9ac7413
 enum { TAPE_THREAD_START = 1, TAPE_THREAD_GET, TAPE_THREAD_SET, TAPE_THREAD_TCB };
 enum { TAPE_LEAF_RESERVE = 512 };
 enum { CX_TCB_FLOOR = 8, CX_TCB_ERRNO = 16, CX_TCB_SIZE = 32 };
@@ -336,7 +336,7 @@ struct TapeUnwind { int off, len; unsigned char info[96]; };
 struct TapeImage { unsigned char *code; int len, cap, overflow, entry_fix, has_linux_syscall; const char *entry; struct TapeLowerData data; struct TapeLowerData text; struct TapeLowerData ro; struct TapeLowerLabels labels; struct TapeLowerFixes fixes; const char *const *win_imports; int win_import_n; struct TapeUnwind *unwinds; int unwind_n, unwind_cap; int *framed; int framed_n, framed_cap; const char *loader[4]; int loader_at[4], loader_n; };
 enum { TAPE_ELF_DYN_PH = 6, TAPE_ELF_DYN_DT = 14 };
 enum { PE64_RSRC_MANIFEST = 160 };
-enum { PE64_UCRT_DLLS = 9, PE64_UCRT_NAMES = 46 };
+enum { PE64_UCRT_DLLS = 9, PE64_UCRT_NAMES = 47 };
 enum { PE64_EXT_BASE = 0xa00, PE64_EXT_DIR = ((PE64_UCRT_DLLS + 3) * 20 + 7) / 8 * 8 };
 struct TapePeLayout { uint32_t text, rdata, pdata, data, imports, reloc, rsrc, count, user[8], ro; };
 enum { TAPE_CXTB_VERSION = 2, TAPE_CXTB_X64 = 1, TAPE_CXTB_A64 = 2 };
@@ -426,9 +426,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 d3ba4713a19daa5f -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_d3ba4713a19daa5f
-#define CXIF_cx_tape_front_d3ba4713a19daa5f
+/* CXIF v0 module cx_tape_front src-sha256 3b7acc9ba6b492b5 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_3b7acc9ba6b492b5
+#define CXIF_cx_tape_front_3b7acc9ba6b492b5
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi, weak, no_stack_check, gnu_inline; int realigned; int text; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
@@ -445,7 +445,7 @@ enum { FE_NUM_ZERO, FE_NUM_FINITE, FE_NUM_INF, FE_NUM_NAN };
 struct FeNum { int cls, neg, exp; uint64_t hi, lo; };
 struct FeConst { struct FeNum num; const char *note; struct FeNum *nums; int nnums, num_cap; };
 typedef struct { int align, below, depth, need; int calls, fn, plain; uint64_t cut[8], glued[8]; } FeWork;
-typedef struct { int va_first; int main_seen, main_params; int has_exit; int vformat, rare_format, dyn_wide; int stdio_scan, stdio_perror; int alt_stack; int environ_used; int environ_ref; int expr_off, expr_hold; FeWork ws; FeTypes types; struct FeConst constant; } FeCall;
+typedef struct { int va_first; int main_seen, main_params; int has_exit; int vformat, rare_format, dyn_wide; int stdio_scan, stdio_perror; int alt_stack; int environ_used; int environ_ref; int darwin_void_list; int expr_off, expr_hold; FeWork ws; FeTypes types; struct FeConst constant; } FeCall;
 typedef struct { char name[FE_NAME_CAP]; int off, fp, type, align, sid, ptr, cb, width, uns, bits, shift; } FeField;
 typedef struct { char name[FE_NAME_CAP]; FeField *fields; int field_cap; int align, atomic_align, is_union; int nfields; int size; unsigned pad_bytes; int incomplete; int unit; int seen_unit; const char *at, *end; } FeStruct;
 enum { FE_F64 = 1, FE_F32 = 2, FE_FWIDE = 3 };
@@ -463,7 +463,7 @@ struct FeEnumerator { char name[FE_NAME_CAP]; int64_t val; int order, type, unit
 struct FeEnumTag { char name[FE_NAME_CAP]; int type, forward, unit; const char *body; };
 enum { FE_AHEAD_UNSURE = 2, FE_AHEAD_END };
 struct FeSymbols { int td_aligned; int64_t static_bytes; struct FeLocal *locals; int nlocs, local_cap; struct FeGlobal *globals; int nglobs, global_cap; struct FeBlockSymbol *block_symbols; int nblock_symbols, block_symbol_cap; FeStruct **structs; int nstructs, struct_cap, struct_slots; struct FePair { int a, b, same; } *pairs; int npairs, pair_cap; struct FeAhead { const char *at, *tag; int len, kind; } *ahead; int nahead, ahead_cap; const char *ahead_from, *ahead_end; int scope_structs; int scope_tags; int for_clause; struct FeEnumerator *enums; int nenums, enum_cap, enum_ht_n; int *enum_ht; unsigned enum_ht_cap; struct FeEnumTag *enum_tags; int nenum_tags, enum_tag_cap; unsigned time_seen; struct FeTypedef *typedefs; int ntds, td_cap, binding_order, td_ht_n; int file_order; int *td_ht; unsigned td_ht_cap; struct FeFunction *functions; int nfuncs, fn_cap, ndefinitions, fn_ht_n, fn_base, fn_limit, fn_user_n; int *fn_ht; unsigned fn_ht_cap; struct { int objects, types, constants; } from, end; int in_runtime; int named; int incomplete; const char *incomplete_at; };
-struct TapeRuntime { const char *(*decimal)(void); const char *(*reduce)(void); const char *(*trig)(void); const char *(*math)(void); const char *(*perror_source)(void); const char *(*time_fmt)(void); const char *(*time_helpers)(void); const char *(*qsort_source)(void); int arm64; const char *(*wide_math)(void); const char *(*wide_format)(void); int (*abi_const)(const char *, int, int64_t *); const char *(*directory)(void); const char *(*runv_source)(void); const char *(*string_extra)(void); const char *(*bit_overflow)(void); const char *(*linux_time)(void); const char *(*linux_clock)(void); const char *(*linux_system)(void); const char *(*net_str)(void); const char *(*net_ntop)(void); const char *(*net_parse6)(void); const char *(*net_res)(void); const char *(*net_gai)(void); const char *(*sleep_source)(const char *); const char *(*rmtree_source)(int); int darwin; int heap_check; int win; int (*static_cross_unit)(const char *, int, int); int (*location)(const char *, char *, size_t); int hosted; const char *(*source_name)(const char *); int check_only; int fixed_elf; };
+struct TapeRuntime { const char *(*decimal)(void); const char *(*reduce)(void); const char *(*trig)(void); const char *(*math)(void); const char *(*perror_source)(void); const char *(*time_fmt)(void); const char *(*time_helpers)(void); const char *(*qsort_source)(void); int arm64; const char *(*wide_math)(void); const char *(*wide_format)(void); int (*abi_const)(const char *, int, int64_t *); const char *(*directory)(void); const char *(*runv_source)(void); const char *(*string_extra)(void); const char *(*bit_overflow)(void); const char *(*linux_time)(void); const char *(*linux_clock)(void); const char *(*linux_system)(void); const char *(*net_str)(void); const char *(*net_ntop)(void); const char *(*net_parse6)(void); const char *(*net_res)(void); const char *(*net_gai)(void); const char *(*sleep_source)(const char *); const char *(*rmtree_source)(int); int darwin; int heap_check; int win; int (*static_cross_unit)(const char *, int, int); int (*location)(const char *, char *, size_t); int hosted; const char *(*source_name)(const char *); int check_only; int fixed_elf; const char *(*jit_import)(const char *, int *, int *); };
 enum { FE_TRAP_BOUNDS, FE_TRAP_STACK, FE_TRAP_ARENA, FE_TRAP_HOST, FE_TRAP_NO_ENTRY, FE_TRAP_VALIST, FE_TRAP_CASE };
 struct FeTrap { int kind; char where[192]; };
 typedef struct { char name[FE_NAME_CAP]; int vm; } FeJump;
@@ -497,7 +497,7 @@ enum { FE_NUM_DEC = 1, FE_NUM_TRIG = 2, FE_NUM_MATH = 4, FE_NUM_EXTRA = 8, FE_NU
 enum { FPX_ALLOC = 1, FPX_ENV = 2, FPX_FILE = 4, FPX_POLL = 8, FPX_CWD = 16, FPX_DUP2 = 32, FPX_TTY = 64, FPX_TEMP = 128, FPX_QSORT = 256, FPX_TIME = 512, FPX_TIME_HELPERS = 1024, FPX_TIME_FORMAT = 2048, FPX_STRCPY = 4096, FPX_FGETS = 8192, FPX_STRING = 16384, FPX_DIR = 32768, FPX_HASH = 65536, FPX_RUNV = 131072, FPX_REALPATH = 262144, FPX_ATEXIT = 524288, FPX_EXECVP = 1048576, FPX_REMOVE = 2097152, FPX_PATH_JOIN = 4194304, FPX_LINUX_TIME = 8388608, FPX_LINUX_CLOCK = 16777216, FPX_LINUX_SYSTEM = 33554432 };
 struct FeLinuxCall { const char *name; short x64, arm; char min, max, leading_dir, tail_kind, raw; int result; };
 struct FePosixCall { const char *name; uint64_t runtime; int other_result; const char *needs; };
-enum { FD_ALIAS = 1, FD_EXT, FD_INO, FD_MODE, FD_MODEAT, FD_ENV };
+enum { FD_ALIAS = 1, FD_EXT, FD_INO, FD_MODE, FD_MODEAT };
 struct FeDarwinCall { const char *name; unsigned char min, max; short result; unsigned char action; };
 enum { FE_MAX_DIMP = 512 };
 struct FeLibraryValue { const char *name, *result, *params, *args, *body; };
@@ -513,6 +513,7 @@ struct FeInitNode { int type, off, index, cb, end; };
 struct FeBitLayout { int64_t end; int64_t pos; int run, run_bits, run_type, run_left; };
 enum { FE_INLINE_PLACE = 1 << 30 };
 enum { FE_USES_LOADER = 1, FE_USES_TEXT = 2, FE_USES_MAPS = 4, FE_USES_LINES = 8 };
+enum { FE_THREADS = 1, FE_ALIGN_GREW = 2, FE_DARWIN_VOID_LIST = 4, FE_KERNEL_CALLS = 8 };
 void fe_set_no_bounds(int v);
 void tape_set_unit_vis(int (*see)(int, int), int (*supplied)(const char *), int (*header)(const char *), int (*includes)(int, int), int (*declares)(const char *, const char *), int (*named_type)(const char *, int));
 void tape_set_unit_place(int (*fn)(int));
@@ -564,9 +565,9 @@ int asm_x64_atomic(unsigned char *b, int *n, int cap, int op, int width);
     !defined(CX_SEED_SKIP_cx_tape_codec) && \
     !defined(CX_SEED_SKIP_cx_asm_x86_64) && \
     !defined(CX_SEED_SKIP_cx_lower_x64)
-/* CXIF v0 module cx_lower_x64 src-sha256 36c87612663f0c06 -- generated, do not edit */
-#ifndef CXIF_cx_lower_x64_36c87612663f0c06
-#define CXIF_cx_lower_x64_36c87612663f0c06
+/* CXIF v0 module cx_lower_x64 src-sha256 a058996631f26f4e -- generated, do not edit */
+#ifndef CXIF_cx_lower_x64_a058996631f26f4e
+#define CXIF_cx_lower_x64_a058996631f26f4e
 struct X64FpSlot { int w, has_reg, reg, has_base, breg, has_zext32; int32_t off, bdisp; };
 enum { X64_IMAGE_ELF, X64_IMAGE_CXTB, X64_IMAGE_DARWIN, X64_IMAGE_HOSTED = 5 };
 struct X64LblKill { uint32_t off; uint32_t hash; uint8_t kill; };
@@ -593,9 +594,9 @@ int tape_cxtb_load(const char *path, const unsigned char *expect_key, int force_
     !defined(CX_SEED_SKIP_cx_tape_codec) && \
     !defined(CX_SEED_SKIP_cx_asm_arm64) && \
     !defined(CX_SEED_SKIP_cx_lower_a64)
-/* CXIF v0 module cx_lower_a64 src-sha256 d7e9379b713d0e96 -- generated, do not edit */
-#ifndef CXIF_cx_lower_a64_d7e9379b713d0e96
-#define CXIF_cx_lower_a64_d7e9379b713d0e96
+/* CXIF v0 module cx_lower_a64 src-sha256 e58251b002e4c1c5 -- generated, do not edit */
+#ifndef CXIF_cx_lower_a64_e58251b002e4c1c5
+#define CXIF_cx_lower_a64_e58251b002e4c1c5
 enum { A64_MAX_WORDS = 1 << 22 };
 enum { A64_PART = 0x1fffe };
 struct A64SvItem { char kind; char fp; char unnamed; int n, size; };

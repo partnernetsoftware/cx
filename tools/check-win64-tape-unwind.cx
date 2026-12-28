@@ -175,6 +175,19 @@ static void touch(unsigned long long rip, unsigned long long a, const unsigned l
     touch_low = a;
 }
 
+/* Maximum consecutive PCs after installing rsp without a valid caller.
+ * Six frame-construction instructions and the jump; arena setup adds ten.
+ * No allowance in a return path. Unknown instructions fail closed.
+ * The frame is 48 bytes with an arena, 48 or 32 without: a body that moves rsp for its workspace keeps 48. */
+static const int gap_limit[] = {7, 17};
+static int arena, gap_count, gap_max[2], tail_pcs, callback_pcs;
+
+static int caller_at(unsigned long long pc, const unsigned long long r[16], unsigned long long entry_sp) {
+    unsigned long long u[16];
+    memcpy(u, r, sizeof u);
+    return unwind(&pc, u) && pc == RA_MARK && u[RSP] == entry_sp + 8;
+}
+
 /* execute the prologue subset from RIP until it jumps to STOP (or, when STOP is 0, until "sub rsp, imm32");
  * 0 on anything outside the subset */
 static int run_to(unsigned long long rip, unsigned long long stop, unsigned long long r[16]) {
@@ -183,6 +196,16 @@ static int run_to(unsigned long long rip, unsigned long long stop, unsigned long
         if (stop && rip == stop) return 1;
         const unsigned char *p = rip >= base ? at_rva((unsigned)(rip - base), 16) : 0;
         if (!p) return 0;
+        if (stop && touch_sp && r[RSP] != touch_sp) {
+            if (!caller_at(rip, r, touch_sp)) gap_count++;
+            /* Arena cursor setup on its successful path. None of these
+             * instructions changes the frame or writes a link word. */
+            if (p[0] == 0x48 && p[1] == 0xba) { arena = 1; rip += 10; continue; }
+            if (!memcmp(p, "\x48\x8b\x3a", 3) || !memcmp(p, "\x48\x89\x3a", 3)) { rip += 3; continue; }
+            if (!memcmp(p, "\x48\x81\xff", 3)) { rip += 7; continue; }
+            if (!memcmp(p, "\x41\x0f\x96\xc0", 4) || !memcmp(p, "\x45\x0f\xb6\xc0", 4)) { rip += 4; continue; }
+            if (p[0] == 0x0f && p[1] == 0x87) { rip += 6; continue; }
+        }
         int rex = 0, k = 0;
         if ((p[0] & 0xf0) == 0x40) rex = p[k++];
         int w = rex & 8, rr = (rex & 4) << 1, rb = (rex & 1) << 3, op = p[k++];
@@ -234,9 +257,14 @@ static unsigned move_size(const unsigned char *c, unsigned n) {
 /* run_to for the prologue at ENTRY, with its touches checked */
 static int run_prologue(unsigned long long entry, unsigned long long r[16]) {
     touch_sp = touch_low = r[RSP];
+    gap_count = arena = 0;
     int ok = run_to(entry, entry + 5, r);
     touch_sp = 0;
-    return ok;
+    if (!ok) return 0;
+    unsigned long long frame = r[R9] - r[RSP];
+    if (frame != 48 && (arena || frame != 32)) return 0;
+    if (gap_count > gap_max[arena]) gap_max[arena] = gap_count;
+    return gap_count <= gap_limit[arena];
 }
 
 /* stack bytes one level of a recursive one-slot Tape function takes on win/x86_64 (the G1E depth fixture:
@@ -324,6 +352,75 @@ static int calls_through(const unsigned char *code, unsigned text, unsigned n, u
     return hits;
 }
 
+/* The two loads and every probe PC, even the downward walk skipped on
+ * return, still have the machine frame. Only ret uses the entry rsp. */
+static int tape_tail(unsigned end, const unsigned long long regs[16], unsigned long long entry) {
+    static const unsigned char probe[] = {
+        0x49,0x89,0xe2, 0x4d,0x8d,0x92,0,0xf0,0xff,0xff, 0x4d,0x39,0xc2, 0x76,5,
+        0x45,0x85,0x12, 0xeb,0xef, 0x45,0x85,0, 0x4c,0x89,0xc4, 0xc3};
+    static const unsigned char pcs[] = {0,4,8,11,18,21,23,26,28,31,34};
+    unsigned long long r[16];
+    memcpy(r, regs, sizeof r);
+    unsigned start = end - 35;
+    const unsigned char *p = at_rva(start, 35);
+    if (!p || memcmp(p, "\x4d\x8b\x41", 3) || memcmp(p + 4, "\x4d\x8b\x49", 3) ||
+        memcmp(p + 8, probe, sizeof probe)) return 0;
+    if (arena) {
+        const unsigned char *q = at_rva(start - 17, 17);
+        if (!q || q[0] != 0x48 || q[1] != 0xba || memcmp(q + 10, "\x49\x8b\x49\xf0\x48\x89\x0a", 7)) return 0;
+        if (!caller_at(base + start - 17, r, entry) || !caller_at(base + start - 7, r, entry) ||
+            !caller_at(base + start - 3, r, entry)) return 0;
+        tail_pcs += 3;
+    }
+    for (unsigned i = 0; i < sizeof pcs; i++) {
+        int off = pcs[i];
+        if (!caller_at(base + start + off, r, entry)) return 0;
+        tail_pcs++;
+        if (!off && !load(r[R9] + (signed char)p[3], &r[R8])) return 0;
+        if (off == 4 && !load(r[R9] + (signed char)p[7], &r[R9])) return 0;
+        if (off == 31) r[RSP] = r[R8];
+    }
+    return r[RSP] == entry && r[R9] == R9_MARK;
+}
+
+/* Decode the saves independently of .xdata. Until the canonical add,
+ * apply the real record at each XMM load. Windows recognizes add/pop/ret
+ * and each of its suffixes by scanning forward, not by replaying .xdata. */
+static int callback_tail(unsigned begin, unsigned end) {
+    static const unsigned char pops[] = {0x41,0x5f,0x41,0x5e,0x41,0x5d,0x41,0x5c,0x5f,0x5e,0x5b,0x5d,0xc3};
+    if (end - begin < 127 + 118) return 0;
+    const unsigned char *head = at_rva(begin, 127), *p = at_rva(end - 118, 118);
+    if (!head || !p || memcmp(head + 15, "\x48\x81\xec\xa8\0\0\0", 7) ||
+        memcmp(head + 120, "\x48\x81\xec", 3)) return 0;
+    unsigned block = rd32(head + 123);
+    unsigned long long entry = STACK_TOP - 4088, r[16] = {0};
+    memset(stack, 0, sizeof stack);
+    if (!store(entry, RA_MARK)) return 0;
+    r[RSP] = entry - 64 - 168 - block;
+    /* A split deallocation leaves the XMM loads outside the recognized
+     * epilogue. Use the actual rsp there, not the one .xdata expects. */
+    const unsigned char *prev = at_rva(end - 125, 7);
+    if (prev && !memcmp(prev, "\x48\x81\xc4", 3)) r[RSP] += rd32(prev + 3);
+    unsigned off = 0;
+    for (int k = 0; k < 10; k++) {
+        if (!caller_at(base + end - 118 + off, r, entry)) return 0;
+        callback_pcs++;
+        if (p[off++] != 0xf3 || (k >= 2 && p[off++] != 0x44)) return 0;
+        if (p[off++] != 0x0f || p[off++] != 0x6f || p[off++] != (0x84 | (((6 + k) & 7) << 3)) ||
+            p[off++] != 0x24 || rd32(p + off) != block + 16u * k) return 0;
+        off += 4;
+    }
+    if (memcmp(p + off, "\x48\x81\xc4", 3) || memcmp(p + off + 7, pops, sizeof pops)) return 0;
+    unsigned add = rd32(p + off + 3);
+    for (int i = 0; i <= 9; i++) {
+        unsigned long long slot = r[RSP] + (i ? 0 : add) + 8 * (i ? 9 - i : 8), ra;
+        if (slot != entry || !load(slot, &ra) || ra != RA_MARK) return 0;
+        callback_pcs++;
+        r[RSP] += i ? 8 : add;
+    }
+    return r[RSP] == entry + 8;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) { fputs("usage: check-win64-tape-unwind CX_BIN\n", stderr); return 2; }
     char dir[512], out[600];
@@ -340,6 +437,22 @@ int main(int argc, char **argv) {
     const unsigned char *code = at_rva(text, text_n);
     if (!code) { fputs("WIN64_TAPE_UNWIND FAIL no .text\n", stderr); return 1; }
     int bodies = 0, calls = 0, stubs = 0, moves = 0, bad = 0;
+    int callbacks = 0, tails = 0, returns = 0, restores = 0;
+    /* Count exits separately so an unrecognized entry cannot skip its tail. */
+    for (unsigned i = 0; i + 4 <= text_n; i++) {
+        if (!memcmp(code + i, "\x4c\x89\xc4\xc3", 4)) returns++;
+        if (!memcmp(code + i, "\xf3\x0f\x6f\xb4", 4)) restores++;
+    }
+    static const unsigned char saves[] = {0x55,0x48,0x89,0xe5,0x53,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57};
+    for (unsigned at = 0; at + sizeof saves <= text_n; at++) {
+        if (memcmp(code + at, saves, sizeof saves)) continue;
+        unsigned b, e, u;
+        callbacks++;
+        if (!lookup(text + at, &b, &e, &u) || b != text + at || !callback_tail(b, e)) {
+            fprintf(stderr, "WIN64_TAPE_UNWIND FAIL callback=0x%x\n", text + at);
+            bad++;
+        }
+    }
     for (unsigned at = 0; at + 10 <= text_n; at++) {
         /* a Tape function: "jmp prologue" right before its body, the prologue opening with mov r8, rsp */
         if (code[at] != 0xe9) continue;
@@ -351,7 +464,16 @@ int main(int argc, char **argv) {
         unsigned long long entry_sp = STACK_TOP - 4096;
         r[RSP] = entry_sp;
         r[R9] = R9_MARK;
-        if (!store(entry_sp, RA_MARK) || !run_prologue(entry, r)) continue;
+        if (!store(entry_sp, RA_MARK) || !run_prologue(entry, r)) {
+            fprintf(stderr, "WIN64_TAPE_UNWIND FAIL prologue=0x%llx gap=%d\n", entry, gap_count);
+            bad++;
+            continue;
+        }
+        if (tape_tail(text + (unsigned)tgt, r, entry_sp)) tails++;
+        else {
+            fprintf(stderr, "WIN64_TAPE_UNWIND FAIL epilogue=0x%llx\n", base + text + tgt);
+            bad++;
+        }
         bodies++;
         body_r9 = r[R9];
         /* the body runs to the next prologue; calls are e8 rel32 into the image */
@@ -438,7 +560,10 @@ int main(int argc, char **argv) {
         fprintf(stderr, "WIN64_TAPE_UNWIND FAIL print_level=%d (a function that prints must take at most 128 bytes)\n", print_level);
     }
     bad += touch_bad;
-    int ok = !bad && bodies > 0 && calls > 0 && stubs > 0 && moves > 0 && touches >= bodies;
+    printf("WIN64_TAILS tails=%d/%d pcs=%d callbacks=%d pcs=%d gaps=%d/%d,%d/%d\n",
+           tails, bodies, tail_pcs, callbacks, callback_pcs, gap_max[0], gap_limit[0], gap_max[1], gap_limit[1]);
+    int ok = !bad && bodies > 0 && tails == bodies && returns == bodies && callbacks > 0 && callbacks == restores &&
+             calls > 0 && stubs > 0 && moves > 0 && touches >= bodies;
     printf("WIN64_TAPE_UNWIND %s bodies=%d calls=%d stubs=%d moves=%d touches=%d depth_level=%d print_level=%d ucrt_file_calls=%d file_imports=%d failed=%d\n",
            ok ? "PASS" : "FAIL", bodies, calls, stubs, moves, touches, level, print_level, file_calls, file_imports, bad);
     return !ok;

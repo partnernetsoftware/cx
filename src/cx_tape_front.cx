@@ -548,6 +548,7 @@ typedef struct {
     int alt_stack;
     int environ_used;
     int environ_ref; /* the program refers to an environ of its own declarations; fe_environ_end decides whose it is */
+    int darwin_void_list; /* an extern void * left undefined after all units */
     int expr_off, expr_hold; /* the first frame slot after the locals of the current statement; in a statement expression */
     FeWork ws;
     FeTypes types;
@@ -759,6 +760,7 @@ struct TapeRuntime {
     const char *(*source_name)(const char *); /* the full spelling of a name the preprocessor shortened */
     int check_only; /* cx check: a file without main is fine */
     int fixed_elf; /* only a fixed-address executable, never a cached or hosted image */
+    const char *(*jit_import)(const char *, int *, int *);
 };
 
 /* A Tape-inserted runtime check (bounds, stack, arena): each failing check jumps to its own stub. */
@@ -5478,7 +5480,7 @@ static int fe_attributes(Fe *f, struct FeAttrs *attrs, int context) {
             if (len < 0 || !fe_eat(f, ")")) { f->err = 1; break; }
             if (!strcmp(sect, ".text")) {
                 attrs->text = 1;
-                if (f->runtime && !f->win_pe && !f->darwin && !f->sysv_host)
+                if (f->runtime && !f->win_pe && !f->sysv_host)
                     f->sysv_host = f->runtime->arm64 ? 2 : 1;
             }
             else if (strcmp(sect, ".rodata") && strcmp(sect, ".data")) {
@@ -6149,10 +6151,20 @@ static int fe_align_grew(Fe *f) {
     return 1;
 }
 
+/* libSystem owns the slot. Its address stays valid when setenv replaces the vector. */
+static void fe_env_slot(Fe *f, const char *reg) {
+    fprintf(f->out, ".lea %s __cx_darwin_env_slot\nload64 %s %s 0\n", reg, reg, reg);
+}
+
 static void fe_global_addr(Fe *f, const char *reg, int gid) {
     struct FeGlobal *g = &f->symbols.globals[gid];
     if (f->unit && !g->defined) g->ref_unit = f->unit;
-    if (fe_environ_kind(f, g)) f->call.environ_ref = 1;
+    int kind = fe_environ_kind(f, g);
+    if (kind) f->call.environ_ref = 1;
+    if (f->darwin && (kind == 1 || (kind == 2 && f->call.darwin_void_list))) {
+        fe_env_slot(f, reg);
+        return;
+    }
     if (g->weak && !g->defined && !fe_is_environ(f, g)) {
         int symbol = fe_linked_symbol(f, g->name, g->unit);
         if (symbol < 0) return;
@@ -7648,11 +7660,6 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
                 int sid = f->place ? fe_type_sid(f, f->last_type) : -1;
                 int variadic = sig->nargs < 0 || (sig->variadic && nargs >= sig->nargs);
                 if (sid >= 0 && variadic) {
-                    if (sv_ok && !f->sv.maps_code && !fe_va_inline(f)) {
-                        fputs("cx: CXM-sysv-fnptr: a record passed by value through a variadic function pointer\n", stderr);
-                        f->err = 1;
-                        break;
-                    }
                     if (fe_flag_record(f, sid)) { fe_atomic_error(f, "atomic_flag argument"); break; }
                     records[nargs] = f->last_type;
                     if (f->win_x64 && (ms_ok || sig->variadic) && fe_ms_slot_record(f, sid)) {
@@ -9458,7 +9465,7 @@ static const struct FePosixCall fe_posix_calls[] = {
 /* Only integer/pointer calls cross this bridge. A declared symbol binds
  * after the user unit, so a user definition still wins. The same allowlist
  * serves direct builtins, callbacks and the shared C runtime fragments. */
-enum { FD_ALIAS = 1, FD_EXT, FD_INO, FD_MODE, FD_MODEAT, FD_ENV };
+enum { FD_ALIAS = 1, FD_EXT, FD_INO, FD_MODE, FD_MODEAT };
 struct FeDarwinCall {
     const char *name;
     unsigned char min, max;
@@ -9483,7 +9490,7 @@ static const struct FeDarwinCall fe_darwin_calls[] = {
     {"mkdtemp",1,1,FT_PTR + FT_CHAR,0}, {"mkstemp",1,1,FT_INT,0},
     {"malloc",1,1,FT_VOID_PTR,0}, {"calloc",2,2,FT_VOID_PTR,0}, {"realloc",2,2,FT_VOID_PTR,0},
     {"free",1,1,FT_VOID,0}, {"strdup",1,1,FT_PTR + FT_CHAR,0},
-    {"getenv",1,1,FT_PTR + FT_CHAR,0}, {"setenv",3,3,FT_INT,FD_ENV}, {"unsetenv",1,1,FT_INT,FD_ENV},
+    {"getenv",1,1,FT_PTR + FT_CHAR,0}, {"setenv",3,3,FT_INT,0}, {"unsetenv",1,1,FT_INT,0},
     {"fork",0,0,FT_INT,0}, {"waitpid",3,3,FT_INT,0}, {"kill",2,2,FT_INT,0}, {"setpgid",2,2,FT_INT,0},
     {"execve",3,3,FT_INT,0}, {"execv",2,2,FT_INT,0}, {"execvp",2,2,FT_INT,0}, {"abort",0,0,FT_VOID,0},
     {"getpid",0,0,FT_INT,0}, {"getppid",0,0,FT_INT,0}, {"getuid",0,0,FT_UINT,0},
@@ -9542,14 +9549,6 @@ static void fe_darwin_invoke(Fe *f, const struct FeDarwinCall *p) {
     }
     fprintf(f->out, "call .d.%s%s\n", name, suffix);
     if (p->result == FT_INT || p->result == FT_UINT) fe_trunc_r0(f, 4, p->result == FT_UINT);
-    if (action == FD_ENV) {
-        /* libSystem can replace the environment vector on a successful edit. */
-        int ok = f->lbl_id++, done = f->lbl_id++;
-        f->call.environ_used = 1;
-        fprintf(f->out, "jumpz r0 L%d\njump L%d\nL%d:\ncall .d._NSGetEnviron\n"
-                        "load64 r0 r0 0\n.lea r1 environ\nstore64 r1 0 r0\nimm r0 0\nL%d:\n",
-                ok, done, ok, done);
-    }
 }
 
 static void fe_darwin_direct(Fe *f, const struct FeDarwinCall *p) {
@@ -9711,6 +9710,18 @@ static void fe_darwin_bind(Fe *f) {
             continue;
         }
         const struct FeDarwinCall *p = fe_darwin_find_rt(f->runtime, fn->name);
+        struct FeDarwinCall jit;
+        if (!p && f->runtime && f->runtime->jit_import) {
+            int arity, result;
+            const char *symbol = f->runtime->jit_import(fn->name, &arity, &result);
+            if (symbol) {
+                jit.name = symbol + 1; /* .d. adds the Mach-O underscore */
+                jit.min = jit.max = arity;
+                jit.result = result == 'p' ? FT_VOID_PTR : result == 'v' ? FT_VOID : FT_INT;
+                jit.action = 0;
+                p = &jit;
+            }
+        }
         if (!p) {
             uint64_t group = 0;
             for (unsigned j = 0; j < sizeof fe_posix_calls / sizeof fe_posix_calls[0]; j++)
@@ -11481,7 +11492,15 @@ static int fe_emit_posix(Fe *f) {
     }
     else if (group == FPX_POLL) f->p = tape_stdio_text(15);
     else if (group == FPX_CWD) f->p = tape_stdio_text(f->win_pe ? 32 : 16);
-    else if (group == FPX_DUP2) f->p = tape_stdio_text(17);
+    else if (group == FPX_DUP2) f->p = f->win_pe ?
+        "int *_errno(void);\n"
+        "int dup2(int oldfd, int newfd) {\n"
+        " static int (__attribute__((ms_abi)) *fn)(int, int);\n"
+        " if (!fn) fn = (int (__attribute__((ms_abi)) *)(int, int))\n"
+        "  __cxk_GetProcAddress(__cxk_LoadLibraryA(\"api-ms-win-crt-stdio-l1-1-0.dll\"), \"_dup2\");\n"
+        " if (!fn) { errno = 40; return -1; }\n"
+        " if (fn(oldfd, newfd) < 0) { errno = *_errno(); return -1; }\n"
+        " return newfd; }\n" : tape_stdio_text(17);
     else if (group == FPX_TTY) f->p = tape_stdio_text(18);
     else if (group == FPX_TEMP && f->win_pe)
         /* RtlGenRandom, whose result is a BOOLEAN */
@@ -12261,7 +12280,8 @@ named_call: ;
     if (!own_fn && !strcmp(name, "environ")) {
         f->has_stdio = f->call.environ_used = 1;
         if (f->win_pe) f->posix_pending |= FPX_WIN_ENVP;
-        fputs(".lea r0 environ\n", f->out);
+        if (f->darwin) fe_env_slot(f, "r0");
+        else fputs(".lea r0 environ\n", f->out);
         fe_place(f, fe_type_pointer(f, FT_PTR + fe_plain_char(f)), -1, -1, 0);
         fe_postfix_place(f);
         return;
@@ -15601,6 +15621,7 @@ relocate:
     if (!fe_pointer_converts(f, type, source)) f->err = 1;
     if (f->symbols.globals[gid].asm_name[0]) f->symbols.globals[gid].asm_used = 1;
     f->stores[i].reloc = -gid - 1;
+    if (f->darwin && fe_environ_kind(f, &f->symbols.globals[gid])) f->call.environ_ref = 1;
     f->stores[i].value = z.off;
     return source;
 }
@@ -16849,8 +16870,12 @@ static void fe_mixed_streams(Fe *f, const char *src) {
     f->err = 1;
 }
 
+/* What a reading learns too late, and the next one is told: the alignment of every object is in g_fe_final_align. */
+enum { FE_THREADS = 1, FE_ALIGN_GREW = 2, FE_DARWIN_VOID_LIST = 4, FE_KERNEL_CALLS = 8 };
+
 static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
-                      const struct TapeRuntime *runtime, int thread_start, int *quantum) {
+                      const struct TapeRuntime *runtime, int options, int *quantum) {
+    int thread_start = options & FE_THREADS;
     /* The caller owns the source through emission. */
     FILE *out = fopen(tape_out_path, "w");
     if (!out) return -1;
@@ -16891,7 +16916,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
         f.sysv_host = 1;
     /* So does machine code that the program writes to memory it maps for execution, whether or not it also has code in
        .text.  Only a program that loads a host library keeps the rules of that. */
-    if (runtime && !is_win && !runtime->darwin && !loads && fe_maps_code(c_src))
+    if (runtime && !is_win && !loads && fe_maps_code(c_src))
         f.sysv_host = f.sv.maps_code = 1;
     /* Windows arm64: a DLL may call any function whose address it gets (CreateThread, qsort). */
     if (is_win && runtime->arm64) f.sysv_host = 1;
@@ -16901,6 +16926,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
     f.abi_const = runtime ? runtime->abi_const : 0;
     f.darwin = runtime && runtime->darwin;
     f.thread_start = thread_start;
+    f.call.darwin_void_list = options & FE_DARWIN_VOID_LIST;
     int tcb = thread_start && runtime && !is_win && !f.darwin;
     f.arena.ctx = tcb ? FE_CTX_THREAD : runtime && !is_win && !f.darwin && !runtime->hosted && !runtime->heap_check && tape_heap_shared() ?
             (tape_heap_shared() > 1 ? FE_CTX_HOST : FE_CTX_TABLE) : FE_CTX_ONE;
@@ -17521,6 +17547,17 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
     }
     if (f.darwin && !f.err) fe_darwin_bind_imports(&f);
     fe_environ_end(&f);
+    int retry = 0;
+    if (f.darwin) {
+        int gid = fe_global_slot(&f, "environ", 0, 0);
+        if (gid >= 0 && fe_is_environ(&f, &f.symbols.globals[gid])) {
+            if (f.symbols.globals[gid].defined) f.call.environ_used = 1;
+            /* Only an unresolved void * needs another pass. A late private
+               definition must compile exactly like any other object. */
+            if (f.call.environ_used && fe_environ_kind(&f, &f.symbols.globals[gid]) == 2 && !f.call.darwin_void_list)
+                retry = FE_DARWIN_VOID_LIST;
+        }
+    }
     f.symbols.nlocs = 0;
     f.next_off = 16;
     f.symbols.fn_base = 0;
@@ -17567,9 +17604,11 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
     }
     /* read back: r0 and r1 no longer hold the guard after the calls above */
     if (f.call.alt_stack) fputs(".lea r3 __stk_guard\nload64 r1 r3 0\n.lea r3 __stk_alt\nstore64 r3 24 r1\n", out);
+    if (f.darwin && f.call.environ_used)
+        fputs(".bss __cx_darwin_env_slot 8\ncall .d._NSGetEnviron\n.lea r1 __cx_darwin_env_slot\nstore64 r1 0 r0\n", out);
     fe_emit_global_init(&f);
     fe_environ_end(&f); /* an initializer can hold the address */
-    if (f.call.environ_used) {
+    if (!f.darwin && f.call.environ_used) {
         int defined = 0; /* the program gives the first list itself */
         for (int gid = 0; gid < f.symbols.nglobs; gid++) {
             struct FeGlobal *g = &f.symbols.globals[gid];
@@ -17579,7 +17618,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
         }
         if (!defined) {
             char label[32];
-            const char *envp = is_win ? fe_runtime_label(&f, "__cx_win_envp", label) : f.darwin ? "__tape_darwin_envp" : "__tape_linux_envp";
+            const char *envp = is_win ? fe_runtime_label(&f, "__cx_win_envp", label) : "__tape_linux_envp";
             fputs(".bss environ 8\n", out);
             if (is_win && envp) fe_stdio_call(&f, envp);
             else if (envp) fprintf(out, "call %s\n", envp);
@@ -17823,6 +17862,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
     for (int gid = 0; gid < f.symbols.nglobs; gid++) {
         struct FeGlobal *global = &f.symbols.globals[gid];
         if (!global->defined) continue;
+        if (f.darwin && fe_is_environ(&f, global)) continue;
         if (global->materialized) {
             static_bytes += global->table_size;
             continue;
@@ -17927,20 +17967,23 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
     }
     free(f.file_runtime);
     for (int i = 0; i < numeric_count; i++) free(numeric_source[i]);
-    if (again) return 4;
-    return f.err ? -1 : (f.thread_referenced && !thread_start) | grew << 1;
+    if (again) return FE_KERNEL_CALLS;
+    if (f.thread_referenced && !thread_start) retry |= FE_THREADS;
+    if (grew) retry |= FE_ALIGN_GREW;
+    return f.err ? -1 : retry;
 }
 
 int tape_c_to_asm_with_runtime(const char *c_src, const char *tape_out_path,
                               const struct TapeRuntime *runtime) {
     int quantum = FE_MAX_ALIGN;
     g_fe_kernel_calls = 0;
-    int threaded = runtime && tape_threaded(), rc = fe_c_to_asm(c_src, tape_out_path, runtime, threaded, &quantum);
+    int options = runtime && tape_threaded() ? FE_THREADS : 0;
+    int rc = fe_c_to_asm(c_src, tape_out_path, runtime, options, &quantum);
     /* The driver has the answer; a caller without one learns it here.  Only actual calls require the per-thread stack floor in every frame.
      * The common, single-threaded path keeps its original Tape byte-for-byte. */
     while (rc > 0) {
-        if (rc & 1) threaded = 1;
-        rc = fe_c_to_asm(c_src, tape_out_path, runtime, threaded, &quantum);
+        options |= rc & ~FE_ALIGN_GREW;
+        rc = fe_c_to_asm(c_src, tape_out_path, runtime, options, &quantum);
     }
     free(g_fe_final_align);
     g_fe_final_align = 0;
