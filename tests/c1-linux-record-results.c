@@ -1,7 +1,7 @@
 /* Two threads call functions that return records: each result belongs to its own call. */
 #include <stdio.h>
 #include <stdlib.h>
-enum { ROUNDS = 12000 };
+enum { ROUNDS = 12000, MEETINGS = 3 };
 typedef struct { short v[3]; } Small;
 typedef struct { long v[5]; } Middle;
 typedef struct { long v[200]; } Large;
@@ -14,9 +14,18 @@ static int small_bad(Small r, long s) { return r.v[0] != s || r.v[1] != s || r.v
 static int middle_bad(Middle r, long s) { int n = 0; for (int i = 0; i < 5; i++) n += r.v[i] != s; return n != 0; }
 static int large_bad(Large r, long s) { int n = 0; for (int i = 0; i < 200; i++) n += r.v[i] != s; return n != 0; }
 
+/* Returns 0 when both threads are here for the Nth time, so each has had its call by then. */
+static long at[2];
+static long both(long id, long n) {
+    __atomic_store_n(&at[id], n, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&at[!id], __ATOMIC_ACQUIRE) < n) {}
+    return 0;
+}
+
 static void work(void *arg) {
     long id = (long)arg, s = id ? 1111 : 22;
     Middle (*volatile call)(long) = middle;
+    for (int i = 1; i <= MEETINGS; i++) bad[id][2] += large(s).v[both(id, i)] != s;   /* a result in one place for both is wrong here each time */
     for (int i = 0; i < ROUNDS; i++) {
         bad[id][0] += small_bad(small(s), s);
         bad[id][1] += middle_bad(middle(s), s);
