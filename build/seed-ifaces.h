@@ -421,9 +421,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 a1f8c251db13e5c6 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_a1f8c251db13e5c6
-#define CXIF_cx_tape_front_a1f8c251db13e5c6
+/* CXIF v0 module cx_tape_front src-sha256 e861b07b1e4d0c8e -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_e861b07b1e4d0c8e
+#define CXIF_cx_tape_front_e861b07b1e4d0c8e
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi, weak, no_stack_check; int realigned; int text; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
@@ -440,7 +440,7 @@ enum { FE_NUM_ZERO, FE_NUM_FINITE, FE_NUM_INF, FE_NUM_NAN };
 struct FeNum { int cls, neg, exp; uint64_t hi, lo; };
 struct FeConst { struct FeNum num; const char *note; struct FeNum *nums; int nnums, num_cap; };
 typedef struct { int align, below, depth, need; int calls, fn, plain; uint64_t cut[8], glued[8]; } FeWork;
-typedef struct { int va_first; int main_seen, main_params; int has_exit; int vformat, rare_format, reads_stdin; int stdio_scan, stdio_perror; int alt_stack; int environ_used; int environ_ref; int expr_off, expr_hold; FeWork ws; FeTypes types; struct FeConst constant; } FeCall;
+typedef struct { int va_first; int main_seen, main_params; int has_exit; int vformat, rare_format, reads_stdin, dyn_wide; int stdio_scan, stdio_perror; int alt_stack; int environ_used; int environ_ref; int expr_off, expr_hold; FeWork ws; FeTypes types; struct FeConst constant; } FeCall;
 typedef struct { char name[FE_NAME_CAP]; int off, fp, type, align, sid, ptr, cb, width, uns, bits, shift; } FeField;
 typedef struct { char name[FE_NAME_CAP]; FeField *fields; int field_cap; int align, atomic_align, is_union; int nfields; int size; int incomplete; int unit; int seen_unit; } FeStruct;
 enum { FE_F64 = 1, FE_F32 = 2, FE_FWIDE = 3 };
@@ -484,8 +484,8 @@ struct FeFreed { int n, id[FE_MAX_FREED], sure[FE_MAX_FREED]; };
 enum { FE_FMT_LEFT = 1, FE_FMT_ZERO = 2, FE_FMT_PLUS = 4, FE_FMT_SPACE = 8, FE_FMT_ALT = 16 };
 enum { FE_FMT_FP_PREC = 1074 };
 struct FeRuntimeSpan { const char *from, *to; };
-enum { FE_CTX_SLOT = -48, FE_CTX_CURSOR = 24, FE_CTX_LIMIT = 32, FE_CTX_GUARD = 40, FE_CTX_NEWEST = 40, FE_CTX_NEXT = 48, FE_CTX_SELF = 56, FE_REGION = 64 };
 enum { FE_WIDE_FMT_CAP = 18000 };
+enum { FE_CTX_SLOT = -48, FE_CTX_CURSOR = 24, FE_CTX_LIMIT = 32, FE_CTX_GUARD = 40, FE_CTX_NEWEST = 40, FE_CTX_NEXT = 48, FE_CTX_SELF = 56, FE_REGION = 64 };
 struct FePlace { int type, sid, field, cb; };
 enum { FE_NUM_DEC = 1, FE_NUM_TRIG = 2, FE_NUM_MATH = 4, FE_NUM_EXTRA = 8, FE_NUM_HYP = 16, FE_NUM_HYP_MATH = 20, FE_NUM_LDEC = 128 };
 enum { FPX_ALLOC = 1, FPX_ENV = 2, FPX_FILE = 4, FPX_POLL = 8, FPX_CWD = 16, FPX_DUP2 = 32, FPX_TTY = 64, FPX_TEMP = 128, FPX_QSORT = 256, FPX_TIME = 512, FPX_TIME_HELPERS = 1024, FPX_TIME_FORMAT = 2048, FPX_STRCPY = 4096, FPX_FGETS = 8192, FPX_STRING = 16384, FPX_DIR = 32768, FPX_HASH = 65536, FPX_RUNV = 131072, FPX_REALPATH = 262144, FPX_ATEXIT = 524288, FPX_EXECVP = 1048576, FPX_REMOVE = 2097152, FPX_PATH_JOIN = 4194304, FPX_LINUX_TIME = 8388608, FPX_LINUX_CLOCK = 16777216, FPX_LINUX_SYSTEM = 33554432 };
