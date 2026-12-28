@@ -631,7 +631,9 @@ struct FeGlobal {
     int type, align, defined, initialized, cb, unit, ref_unit, weak, asm_used;
     int view_unit, seen_type; /* TYPE as file view_unit declares it; the composite of the earlier files, else 0 */
     int hidden_unit; /* the last file with a static function of its name */
-    int text; /* placed in the code segment with its initializer bytes, not in .bss */
+    int materialized; /* initializer bytes already placed in the image, not in .bss */
+    int table; /* contiguous stores eligible for byte emission */
+    int table_size; /* capture before block-scope record tags leave scope */
     int placed; /* the least alignment that its address was rounded to, 0 when nothing took the address */
     int next;   /* 1 + the entry before it in its list of g_fe_globs */
     int tail; /* bytes behind the type, for the elements of a flexible array member (GNU C) */
@@ -643,7 +645,7 @@ struct FeLocal {
 };
 
 enum { FE_LISTS = 1024 }; /* lists of a hash table, a power of two */
-struct FeString { char *bytes; int len, next; /* 1 + the entry before it in its list of g_fe_strs */ };
+struct FeString { char *bytes; int len, pool_off, next; /* 1 + the entry before it in its list of g_fe_strs */ };
 static int g_fe_globs[FE_LISTS], g_fe_strs[FE_LISTS]; /* 1 + the last object (fe_name_global) and string of each list */
 struct FeStore {
     int gid, off, type, field, string, reloc, unit; /* a floating store with a nonzero RELOC has the constant of that number */
@@ -756,6 +758,7 @@ struct TapeRuntime {
     int hosted;
     const char *(*source_name)(const char *); /* the full spelling of a name the preprocessor shortened */
     int check_only; /* cx check: a file without main is fine */
+    int fixed_elf; /* only a fixed-address executable, never a cached or hosted image */
 };
 
 /* A Tape-inserted runtime check (bounds, stack, arena): each failing check jumps to its own stub. */
@@ -1564,6 +1567,7 @@ static int fe_add_str(Fe *f, const char *s, int len, char *owned) {
     }
     items[id].bytes = owned;
     items[id].len = len;
+    items[id].pool_off = id ? items[id - 1].pool_off + tape_data_span(items[id - 1].len) : 0;
     items[id].next = *head;
     *head = id + 1;
     f->nstrs++;
@@ -14606,6 +14610,40 @@ static void fe_emit_block_symbols(Fe *f) {
     }
 }
 
+/* Pool pointers can share one base. Keep the original ordered stores for
+ * other addresses and for designators that might overwrite a pointer.
+ * FE_INIT_STRING uses reloc for the literal unit width, not an address. */
+static int fe_static_init(Fe *f, int gid, int type, int cb) {
+    int first = f->nginit;
+    type = fe_init_root(f, type, cb, 0, gid, -1);
+    if (f->err || !f->hw_stack || cb || first == f->nginit) return type;
+    int size = fe_type_size(f, type);
+    if (size <= 0 || size >= TAPE_LOWER_DATA_CAP) return type;
+    int64_t budget = 16LL * (f->nginit - first);
+    int after_pointer = 0;
+    for (int i = first; i < f->nginit; i++) {
+        const struct FeStore *s = &f->stores[i];
+        if (s->gid != gid || s->off < after_pointer) return type;
+        int64_t width = s->value;
+        if (s->type == FE_INIT_STRING) budget += width;
+        else if (s->type) {
+            if (s->reloc || fe_type_fp(s->type) == FE_FWIDE) return type;
+            if (s->string) {
+                if ((s->off & 7) || s->value < 0 || s->value > f->strings[s->string - 1].len) return type;
+                after_pointer = s->off + 8;
+            }
+            width = s->field ? ((s->field & 255) + (s->field >> 8) + 7) / 8 : fe_shape_size(s->type);
+        }
+        if (width > size - s->off) return type;
+    }
+    /* Do not expand a few sparse stores into a large file. */
+    if (size <= budget) {
+        f->symbols.globals[gid].table = f->nginit - first;
+        f->symbols.globals[gid].table_size = size;
+    }
+    return type;
+}
+
 static void fe_block_static(Fe *f, const char *name, int type, int cb, int align, int init) {
     if (fe_vm_type(f, type)) { f->err = 1; return; }
     int gid = fe_new_global(f);
@@ -14622,7 +14660,13 @@ static void fe_block_static(Fe *f, const char *name, int type, int cb, int align
     loc->storage = FE_IN_STATIC;
     loc->off = gid;
     fe_section_object(f, gid);
-    if (init) type = fe_init_root(f, type, cb, 0, gid, -1);
+    if (init) type = fe_static_init(f, gid, type, cb);
+    if (f->symbols.globals[gid].table) {
+        /* Defer storage and size accounting to the file object pass. */
+        f->symbols.globals[gid].defined = 1;
+        f->symbols.locals[id].type = f->symbols.globals[gid].type = type;
+        return;
+    }
     int bytes = fe_type_size(f, type);
     if (!bytes && !fe_zero_sized(f, type)) { f->err = 1; return; }
     bytes += f->symbols.globals[gid].tail;
@@ -15678,6 +15722,84 @@ static void fe_file_scalar(Fe *f, int gid, int off, int type, int cb, int field)
     }
 }
 
+/* Replay stores in source order, including clears and partial-byte writes.
+ * All native targets use little-endian scalar storage. */
+static void fe_emit_table(Fe *f, int first, int gid, int size, int ro) {
+    struct FeGlobal *g = &f->symbols.globals[gid];
+    unsigned char *data = calloc((size_t)size, 1);
+    if (!data) { f->err = 1; return; }
+    int head = 0;
+    for (int i = first; i < first + g->table; i++) {
+        const struct FeStore *s = &f->stores[i];
+        unsigned char *p = data + s->off;
+        if (!s->type) { memset(p, 0, (size_t)s->value); continue; }
+        if (s->type == FE_INIT_STRING) {
+            const char *src = s->src;
+            if (sl_read(&src, p, (int)s->value / s->reloc, s->reloc) < 0) {
+                free(data);
+                f->err = 1;
+                return;
+            }
+            continue;
+        }
+        /* Until bound, a pointer's two halves hold a byte offset from
+         * __s0 and a link to the preceding slot. Null slots stay zero. */
+        if (s->string) {
+            tape_put_u32(p, (uint32_t)(f->strings[s->string - 1].pool_off + s->value));
+            tape_put_u32(p + 4, (uint32_t)head);
+            head = s->off + 1;
+            continue;
+        }
+        uint64_t value = (uint64_t)s->value;
+        if (s->field) {
+            int bits = s->field & 255, shift = s->field >> 8;
+            while (bits) {
+                int n = bits < 8 - shift ? bits : 8 - shift;
+                unsigned mask = ((1u << n) - 1) << shift;
+                *p = (*p & ~mask) | (((unsigned)value << shift) & mask);
+                p++;
+                value >>= n;
+                bits -= n;
+                shift = 0;
+            }
+        } else {
+            int width = fe_shape_size(s->type);
+            for (int b = 0; b < width; b++) {
+                p[b] = (unsigned char)value;
+                value >>= 8;
+            }
+        }
+    }
+    char label[32], hex[512];
+    const char *digits = "0123456789abcdef";
+    fprintf(f->out, ".str %s %d:", fe_global_label(f, gid, label), size);
+    for (int at = 0; at < size;) {
+        int n = size - at < 256 ? size - at : 256;
+        for (int j = 0; j < n; j++) {
+            unsigned byte = data[at + j];
+            hex[2*j] = digits[byte >> 4];
+            hex[2*j+1] = digits[byte & 15];
+        }
+        tf_buf_write(hex, 2 * (size_t)n);
+        at += n;
+    }
+    if (head && f->runtime->fixed_elf) fprintf(f->out, " refs:%d\n", head);
+    else {
+        fputs(ro ? " ro\n" : "\n", f->out);
+        if (head) {
+            /* The loader chooses the base for PE, Mach-O and cached code.
+             * Walk just the live slots once, before constructors. */
+            int loop = f->lbl_id++, done = f->lbl_id++;
+            fprintf(f->out, ".lea r1 %s\n.lea r2 __s0\nimm r3 %d\nimm r4 1\nsub64 r1 r1 r4\n"
+                    "L%d:\nadd64 r4 r1 r3\n.ld r0 r4 0 4\n.ld r3 r4 4 4\nadd64 r0 r2 r0\n"
+                    "store64 r4 0 r0\njumpz r3 L%d\njump L%d\nL%d:\n",
+                    fe_global_label(f, gid, label), head, loop, done, loop, done);
+        }
+    }
+    free(data);
+    g->materialized = 1;
+}
+
 static void fe_emit_global_init(Fe *f) {
     const char *cursor = f->p;
     int unit = f->unit;
@@ -15686,6 +15808,21 @@ static void fe_emit_global_init(Fe *f) {
         int keep = f->next_off;
         struct FeStore *s = &f->stores[i];
         int gid = s->gid, off = s->off, type = s->type;
+        int count = f->symbols.globals[gid].table;
+        if (count) {
+            int obj = f->symbols.globals[gid].type;
+            int elem = fe_type_leaf(f, obj), fp = fe_type_fp(elem);
+            int ro = fe_type_is_array(obj) && fe_object_quals(elem) == FT_CONST &&
+                     (fe_int_type(elem) || fp == FE_F32 || fp == FE_F64);
+            /* Read-only labels are 16-aligned, initialized data labels 8-aligned.
+             * Larger alignments need the existing padded BSS and address rounding. */
+            if (fe_final_align(f, gid) <= (ro ? 16 : 8)) {
+                fe_emit_table(f, i, gid, f->symbols.globals[gid].table_size, ro);
+                i += count - 1;
+                continue;
+            }
+            f->symbols.globals[gid].table = 0;
+        }
         if (!type) {
             fe_global_addr(f, "r1", gid);
             fe_emit_init_zero(f, "r1", off, (int)s->value);
@@ -15895,14 +16032,14 @@ static int fe_file_decl(Fe *f) {
         if (!ext) g->defined = 1;
         if (attrs.text) {
             if (ext || g->initialized || !fe_eat(f, "=")) { f->err = 1; return 1; }
-            g->initialized = g->defined = g->text = 1;
+            g->initialized = g->defined = g->materialized = 1;
             if (!fe_text_object(f, gid)) return 1;
             continue;
         }
         if (fe_eat(f, "=")) {
             if (g->initialized) { f->err = 1; return 1; }
             g->initialized = g->defined = 1;
-            int initialized_type = fe_init_root(f, type, cb, 0, gid, -1);
+            int initialized_type = fe_static_init(f, gid, type, cb);
             f->symbols.globals[gid].type = initialized_type;
         }
     } while (!f->err && fe_eat(f, ","));
@@ -17684,20 +17821,23 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
     }
     int64_t static_bytes = f.symbols.static_bytes + (f.arena.needed ? FE_ARENA_CAP : 0);
     for (int gid = 0; gid < f.symbols.nglobs; gid++) {
-        if (!f.symbols.globals[gid].defined) continue;
-        int type = fe_global_type(&f, &f.symbols.globals[gid]);
-        int size = fe_type_size(&f, type), align = f.symbols.globals[gid].align;
+        struct FeGlobal *global = &f.symbols.globals[gid];
+        if (!global->defined) continue;
+        if (global->materialized) {
+            static_bytes += global->table_size;
+            continue;
+        }
+        int type = fe_global_type(&f, global);
+        int size = global->table_size ? global->table_size : fe_type_size(&f, type), align = global->align;
         if (fe_type_is_array(type) && !fe_type_extent(&f, type)) {
             int elem = fe_type_element(&f, type);
             size = fe_type_size(&f, elem);
             if (fe_zero_sized(&f, elem)) size = 1;
         }
-        if (!fe_type_is_array(type) && fe_type_sid(&f, type) < 0 && !fe_type_fp(type)) size = 8;
+        if (!global->table_size && !fe_type_is_array(type) && fe_type_sid(&f, type) < 0 && !fe_type_fp(type)) size = 8;
         if (!size && fe_zero_sized(&f, type)) size = 1;
         if (!size) { f.err = 1; break; }
-        size += f.symbols.globals[gid].tail;
-        if (f.symbols.globals[gid].asm_name[0] && !f.symbols.globals[gid].defined) continue;
-        if (f.symbols.globals[gid].text) continue; /* its bytes are in the code segment */
+        size += global->tail;
         char label[32];
         fprintf(out, ".bss %s %d\n", fe_global_label(&f, gid, label), size + (align > 8 ? align - 1 : 0));
         static_bytes += size;

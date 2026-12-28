@@ -179,6 +179,7 @@ struct TapeLowerData {
     int line_capacity;
     int cursor, filled;
     char *input;
+    int refs; /* one plus the first data offset in the fixed-image pointer chain */
 };
 
 /* Native fgets can cost a syscall per byte. Keep read-ahead per lowering,
@@ -267,6 +268,9 @@ int tape_lower_read_line(struct TapeLowerData *d, FILE *f, char *scratch, int si
     return 1;
 }
 
+/* Each initialized record has a trailing zero and starts on an eight-byte boundary. */
+int tape_data_span(int bytes) { return (bytes + 8) & ~7; }
+
 int tape_lower_data_add(struct TapeLowerData *d, const char *name, const char *text, int bss) {
     char *end;
     long n = strtol(text, &end, 10);
@@ -278,7 +282,7 @@ int tape_lower_data_add(struct TapeLowerData *d, const char *name, const char *t
     } else {
         if (*end != ':' || n >= TAPE_LOWER_DATA_CAP - d->length) return -1;
         offset = d->length;
-        int next = (offset + (int)n + 8) & ~7;
+        int next = offset + tape_data_span((int)n);
         if (next > d->capacity) {
             int cap = d->capacity ? d->capacity : 4096;
             while (cap < next) cap *= 2;
@@ -342,6 +346,30 @@ int tape_lower_data_find(const struct TapeLowerData *d, const char *name, int pr
     return found;
 }
 
+static uint32_t tape_data_word(const unsigned char *p) {
+    return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+/* A refs:HEAD suffix links pointer slots within this record in descending
+ * order. Both links and HEAD are byte offsets plus one (zero ends the list).
+ * Validate before following a link, and splice into the image-wide chain. */
+static int tape_data_refs(struct TapeLowerData *d, int start, const char *record, const char *head) {
+    char *end;
+    long link = strtol(head, &end, 10);
+    long limit = strtol(record, 0, 10);
+    if (*end || link < 1 || link > limit) return -1;
+    while (link) {
+        long at = link - 1;
+        if ((at & 7) || at + 8 > limit) return -1;
+        unsigned char *p = d->bytes + start + at;
+        link = tape_data_word(p + 4);
+        tape_put_u32(p + 4, (uint32_t)d->refs);
+        d->refs = start + (int)at + 1;
+        limit = at;
+    }
+    return 0;
+}
+
 void tape_lower_data_free(struct TapeLowerData *d) {
     free(d->input);
     free(d->ht);
@@ -388,6 +416,7 @@ struct TapeImage {
     /* ".str NAME N:HEX text" records: constant objects the lowerers append to the code (read-only, executable)
        and bind as code labels */
     struct TapeLowerData text;
+    struct TapeLowerData ro; /* read-only, never executable */
     struct TapeLowerLabels labels;
     struct TapeLowerFixes fixes;
     /* win/x86_64 PE: kernel32.dll imports named by the program (__cxw4.<name> calls), in IAT order */
@@ -474,10 +503,10 @@ static void elf_dyn_thread_me(unsigned char *code, size_t n) {
 /* Fill the zeroed table area at CODE + AT, mapped at AREA_VA, and mark the next image dynamic; GOT slot i
  * of NAMES is at GOT_VA + 8 * i.  The program headers are written with the image, which knows the
  * segments (tape_elf_dyn_phdrs). */
-void tape_elf_dyn_write(unsigned char *code, size_t at, uint64_t area_va, int n, const char *const *names,
-                        uint64_t got_va) {
+static void elf_dyn_write(unsigned char *code, size_t at, uint64_t area_va, int n, const char *const *names,
+                          uint64_t got_va, int ro) {
     unsigned char *a = code + at;
-    size_t o = 56 * TAPE_ELF_DYN_PH;
+    size_t o = 56 * (TAPE_ELF_DYN_PH + ro);
     elf_dyn_thread_me(code, at);
     g_elf_dyn_at = (int64_t)at;
     g_elf_dyn_interp = o;
@@ -519,6 +548,16 @@ void tape_elf_dyn_write(unsigned char *code, size_t at, uint64_t area_va, int n,
     }
 }
 
+void tape_elf_dyn_write(unsigned char *code, size_t at, uint64_t area_va, int n, const char *const *names,
+                        uint64_t got_va) {
+    elf_dyn_write(code, at, area_va, n, names, got_va, 0);
+}
+
+void tape_elf_dyn_write_image(struct TapeImage *e, size_t at, uint64_t area_va, int n,
+                              const char *const *names, uint64_t got_va) {
+    elf_dyn_write(e->code, at, area_va, n, names, got_va, e->ro.length != 0);
+}
+
 static void elf_put_ph(unsigned char *ph, uint32_t type, uint64_t off, uint64_t vaddr, uint64_t size,
                        uint64_t align) {
     tape_put_u32(ph, type);
@@ -542,14 +581,14 @@ int64_t tape_elf_dyn_take(void) {
 
 void tape_elf_dyn_phdrs(unsigned char *elf, uint64_t area_off, uint64_t area_va, const unsigned char *loads) {
     unsigned char *p = elf + area_off;
-    elf_put_ph(p, 6, area_off, area_va, 56 * TAPE_ELF_DYN_PH, 8);                          /* PT_PHDR */
+    elf_put_ph(p, 6, area_off, area_va, g_elf_dyn_interp, 8);                               /* PT_PHDR */
     elf_put_ph(p + 56, 3, area_off + g_elf_dyn_interp, area_va + g_elf_dyn_interp, strlen(elf_interp()) + 1, 1);
     memcpy(p + 112, loads, 112);                                                            /* PT_LOAD x2 */
     elf_put_ph(p + 224, 2, area_off + g_elf_dyn_dynamic, area_va + g_elf_dyn_dynamic, 16 * TAPE_ELF_DYN_DT, 8);
     elf_put_ph(p + 280, 7, area_off, area_va, 8, 8);                                        /* PT_TLS, no bytes in the file */
     tape_put_u64(p + 280 + 32, 0);
     tape_put_u64(elf + 32, area_off);                                                       /* e_phoff */
-    tape_put_u16(elf + 56, TAPE_ELF_DYN_PH);                                                /* e_phnum */
+    tape_put_u16(elf + 56, (uint16_t)(g_elf_dyn_interp / 56));                               /* e_phnum */
 }
 
 static int tape_write_file_atomic(const char *path, const unsigned char *buf, size_t len, int executable) {
@@ -624,6 +663,13 @@ static int tape_write_file_atomic(const char *path, const unsigned char *buf, si
  * data_off is the virtual offset from base satisfying data_off % page == file_data_off % page
  * and virtual-page isolation (rw_page >= rx_end_page; lowerers use 4 KiB on x86_64, 64 KiB on arm64).
  * The program header table follows the data, or sits in the dynamic table area (tape_elf_dyn_write). */
+/* Both the file and virtual ranges start on fresh pages. No literal bytes
+ * may also be mapped through the final page of the RX or RW load. */
+size_t tape_elf_ro_off(const struct TapeImage *e, size_t data_off, size_t page) {
+    size_t end = data_off + (size_t)(e->data.length ? e->data.length : 16) + (size_t)e->data.bss;
+    return (end + page - 1) & ~(page - 1);
+}
+
 int tape_image_elf(const struct TapeImage *e, const char *path, int machine,
                    uint64_t base, size_t code_off, size_t code_size, size_t data_off) {
     if (tape_aot_link_hook) tape_aot_link_hook();
@@ -636,7 +682,9 @@ int tape_image_elf(const struct TapeImage *e, const char *path, int machine,
     if ((data_off & (page - 1u)) != (file_data_off & (page - 1u)) || rw_page < rx_end_page) return -1;
     size_t data_end = file_data_off + (size_t)(data->length ? data->length : 16);
     size_t phoff = (data_end + 7u) & ~(size_t)7u;
-    size_t total = phoff + 112u;
+    int ro = e->ro.length != 0;
+    size_t ro_file = (phoff + 168u + page - 1) & ~(page - 1);
+    size_t total = ro ? ro_file + (size_t)e->ro.length : phoff + 112u;
     unsigned char *elf = calloc(1, total);
     if (!elf) return -1;
     memcpy(elf, "\177ELF\002\001\001", 7);
@@ -647,7 +695,7 @@ int tape_image_elf(const struct TapeImage *e, const char *path, int machine,
     tape_put_u64(elf + 32, phoff);
     tape_put_u16(elf + 52, 64);
     tape_put_u16(elf + 54, 56);
-    tape_put_u16(elf + 56, 2);
+    tape_put_u16(elf + 56, (uint16_t)(2 + ro));
     unsigned char *ph = elf + phoff;
     tape_put_u32(ph, 1);
     tape_put_u32(ph + 4, 5);
@@ -667,10 +715,23 @@ int tape_image_elf(const struct TapeImage *e, const char *path, int machine,
     tape_put_u64(ph + 48, page);
     memcpy(elf + code_off, e->code, code_size);
     if (data->length) memcpy(elf + file_data_off, data->bytes, (size_t)data->length);
+    /* ET_EXEC has a fixed load address. Resolve pointers in the file, not
+     * on first use: the loader can leave the table's cold pages untouched. */
+    if (data->refs) {
+        int pool = tape_lower_data_find(data, "__s0", 1);
+        if (pool < 0) { free(elf); return -1; }
+        for (int link = data->refs; link;) {
+            unsigned char *p = elf + file_data_off + link - 1;
+            uint32_t off = tape_data_word(p);
+            link = (int)tape_data_word(p + 4);
+            if (off > (uint32_t)(data->length - pool)) { free(elf); return -1; }
+            tape_put_u64(p, base + data_off + pool + off);
+        }
+    }
     int64_t dyn_at = tape_elf_dyn_take();
     if (dyn_at >= 0) {
         if (machine != (g_elf_dyn_a64 ? 183 : 62) || embed_elf_active() ||
-            (uint64_t)dyn_at + 56 * TAPE_ELF_DYN_PH > code_size) {
+            (uint64_t)dyn_at + 56 * (TAPE_ELF_DYN_PH + ro) > code_size) {
             g_elf_dyn_a64 = 0;
             free(elf);
             return -1;
@@ -678,8 +739,13 @@ int tape_image_elf(const struct TapeImage *e, const char *path, int machine,
         unsigned char loads[112];
         memcpy(loads, elf + phoff, sizeof loads);
         memset(elf + phoff, 0, sizeof loads);
-        total = phoff;
+        if (!ro) total = phoff;
         tape_elf_dyn_phdrs(elf, code_off + (uint64_t)dyn_at, base + code_off + (uint64_t)dyn_at, loads);
+    }
+    if (ro) {
+        size_t at = dyn_at < 0 ? phoff + 112u : code_off + (size_t)dyn_at + 56 * TAPE_ELF_DYN_PH;
+        elf_put_ph(elf + at, 1, ro_file, base + tape_elf_ro_off(e, data_off, page), (size_t)e->ro.length, page);
+        memcpy(elf + ro_file, e->ro.bytes, (size_t)e->ro.length);
     }
     g_elf_dyn_a64 = 0;
     if (embed_elf_active()) {
@@ -869,7 +935,7 @@ static int pe_pd_insert(uint32_t *pd, int n, uint32_t v) {
 }
 
 struct TapePeLayout {
-    uint32_t text, rdata, pdata, data, imports, reloc, rsrc, count, user[8];
+    uint32_t text, rdata, pdata, data, imports, reloc, rsrc, count, user[8], ro;
 };
 
 int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machine,
@@ -884,7 +950,10 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
     size_t rdata_raw = 0xa00u, rdata_vsz = 0x1000u;
     /* Dynamic per-function .pdata intervals from 0 + entry jump target + sorted unique function/helper offsets + code_len. */
     unsigned extra = machine == 0x8664 ? (unsigned)e->framed_n + (unsigned)e->unwind_n : 2u * (unsigned)e->unwind_n;
-    uint32_t *pd_offs = malloc((size_t)(e->labels.count + 4u + extra) * sizeof *pd_offs);
+    /* One extra boundary per full ARM64 xdata length suffices for all leaf gaps. */
+    const uint32_t leaf_span = 0x3ffffu * 4u;
+    size_t splits = machine == 0x8664 ? 0 : code_len / leaf_span;
+    uint32_t *pd_offs = malloc((e->labels.count + 4u + extra + splits) * sizeof *pd_offs);
     if (!pd_offs) return -1;
     int pd_n = 0;
     pd_offs[pd_n++] = 0u;
@@ -951,6 +1020,13 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
     uint32_t code_end = (uint32_t)code_len;
     if (machine != 0x8664) code_end = (code_end + 3u) & ~3u;
     if (pd_offs[pd_n - 1] < code_end) pd_offs[pd_n++] = code_end;
+    /* A large literal pool or initializer can span more than 18 bits of
+     * words. Recorded frames were already split by the lowerer. */
+    if (splits) {
+        for (int i = 1; i < pd_n; i++)
+            if (pd_offs[i] - pd_offs[i - 1] > leaf_span)
+                pd_n = pe_pd_insert(pd_offs, pd_n, pd_offs[i - 1] + leaf_span);
+    }
     int n_pd = pd_n > 1 ? pd_n - 1 : 1;
     if (machine != 0x8664) {
         for (int pi = 0, ui = 0; pi < n_pd; pi++) {
@@ -980,6 +1056,11 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
         for (int i = 0; i < e->unwind_n; i++) unw_sz += ((size_t)e->unwinds[i].len + 3u) & ~(size_t)3u;
         if (e->framed_n > 0) unw_sz += sizeof tape_win64_body_unwind;
         rdata_raw = pe_align(unw_base + unw_sz, 0x200u);
+        rdata_vsz = pe_align(rdata_raw, 0x1000u);
+    }
+    size_t ro_start = rdata_raw;
+    if (e->ro.length) {
+        rdata_raw = pe_align(ro_start + (size_t)e->ro.length, 0x200u);
         rdata_vsz = pe_align(rdata_raw, 0x1000u);
     }
     uint32_t pdata_sz = (uint32_t)n_pd * ((machine == 0x8664) ? 12u : 8u);
@@ -1041,7 +1122,7 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
     uint32_t imports = rdata_rva + (ext_sz ? PE64_EXT_BASE : 0x40u);
     if (layout) {
         struct TapePeLayout current = {text_rva, rdata_rva, pdata_rva, data_rva, imports,
-                                       reloc_rva, rsrc_rva, (uint32_t)nus, {0}};
+                                       reloc_rva, rsrc_rva, (uint32_t)nus, {0}, rdata_rva + (uint32_t)ro_start};
         for (int i = 0; i < nus; i++) current.user[i] = us_rva[i];
         if (!path) *layout = current;
         else if (memcmp(layout, &current, sizeof current)) {
@@ -1155,6 +1236,7 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
     uint32_t imp_dir_end = 0x40u + (uint32_t)(PE64_UCRT_DLLS + 2) * 20u;
     if (imp_dir_end > 0x120u) { free(pe); free(sorted_rvas); return -1; }
     unsigned char *rd = pe + rdata_foff;
+    if (e->ro.length) memcpy(rd + ro_start, e->ro.bytes, (size_t)e->ro.length);
     uint32_t h_exit = rdata_rva + 0x156u, h_std = rdata_rva + 0x164u, h_write = rdata_rva + 0x174u, h_guar = rdata_rva + 0x180u;
     uint32_t dll_rva = rdata_rva + 0x148u;
     tape_put_u64(rd + 0x00, h_exit); tape_put_u64(rd + 0x08, h_std); tape_put_u64(rd + 0x10, h_write); tape_put_u64(rd + 0x18, h_guar);
@@ -1413,7 +1495,9 @@ int tape_image_cxtb_win(const struct TapeImage *e, const char *out_path,
     size_t text_off = 0x4000u; /* 16 KiB file section alignment (0x3fff) */
     size_t ro_off = pe_align(text_off + text_len, 0x4000u);
     size_t data_len = (size_t)(e->data.length > 0 ? e->data.length : 16);
-    size_t data_off = ro_off + 0x4000u;
+    size_t ro_prefix = target == TAPE_CXTB_WIN_X64 ? 32u : 0u;
+    size_t ro_size = e->ro.length ? ro_prefix + (size_t)e->ro.length : 0x1000u;
+    size_t data_off = ro_off + pe_align(ro_size, 0x4000u);
     size_t total = pe_align(data_off + data_len, 0x1000u);
     unsigned char *buf = calloc(1, total);
     if (!buf) return -1;
@@ -1421,7 +1505,8 @@ int tape_image_cxtb_win(const struct TapeImage *e, const char *out_path,
     tape_put_u32(buf + 24, (uint32_t)text_off);
     tape_put_u32(buf + 28, (uint32_t)text_len);
     tape_put_u32(buf + 32, (uint32_t)ro_off);
-    tape_put_u32(buf + 36, 0x1000u);
+    tape_put_u32(buf + 36, (uint32_t)ro_size);
+    if (e->ro.length) memcpy(buf + ro_off + ro_prefix, e->ro.bytes, (size_t)e->ro.length);
     tape_put_u32(buf + 40, (uint32_t)data_off);
     tape_put_u32(buf + 44, (uint32_t)data_len);
     tape_put_u32(buf + 48, (uint32_t)(e->data.bss > 0 ? e->data.bss : 0));
@@ -2006,7 +2091,16 @@ int tape_lower_next(struct TapeLowerInput *in, struct TapeImage *e, FILE *f,
             int bss = strcmp(p, ".bss") == 0;
             if (bss || strcmp(p, ".str") == 0) {
                 int text = !bss && nt == 4 && !strcmp(toks[3], "text");
-                if ((nt != 3 && !text) || tape_lower_data_add(text ? &e->text : &e->data, toks[1], toks[2], bss)) {
+                int refs = !bss && nt == 4 && !strncmp(toks[3], "refs:", 5);
+                int ro = !bss && nt == 4 && !strcmp(toks[3], "ro");
+                int start = e->data.length;
+                struct TapeLowerData *dest = text ? &e->text : ro ? &e->ro : &e->data;
+                if (ro && (dest->length & 8)) {
+                    memset(dest->bytes + dest->length, 0, 8);
+                    dest->length += 8;
+                }
+                if ((nt != 3 && !text && !refs && !ro) || tape_lower_data_add(dest, toks[1], toks[2], bss) ||
+                    (refs && tape_data_refs(&e->data, start, toks[2], toks[3] + 5))) {
                     in->reason = "invalid data record or data limit";
                     return -1;
                 }
@@ -2120,6 +2214,7 @@ int tape_lower_centry_target(const struct TapeLowerFixes *f, const struct TapeLo
 void tape_image_free(struct TapeImage *e) {
     tape_lower_data_free(&e->data);
     tape_lower_data_free(&e->text);
+    tape_lower_data_free(&e->ro);
     free(e->unwinds);
     free(e->framed);
     free(e->labels.slots);

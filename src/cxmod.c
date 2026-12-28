@@ -22,7 +22,14 @@
    The driver supplies cxm_rd (length, -1 ENOENT only, -2 too large, -3 other read/open/close error), cxm_wr (write a file) and cxm_say
    (bytes to fd 1 or 2).  Inspection: -cx-interface M.cx prints the CXIF, -cx-plan prints the units as TSV:
    index, compile path, forced includes. */
+/* Use the driver runtime when available. Standalone C drivers link the
+   planner without that runtime and need the portable implementation. */
+#ifdef __UNISA__
+#define cxm_sha256_hex cx_sha256_hex
+#else
 #include "../include/unisa_sha256.h"
+#define cxm_sha256_hex unisa_sha256_hex
+#endif
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -951,7 +958,7 @@ int cxm_toml_root(int u, int line, char *w, int n, char *dir, int dl, int len, c
             char got_sha[65];
             if (fr == 0 - 1) return cxm_rootbad_line(u, line, lockfile, lock_fline, "missing locked module in offline cache; run cx pkg fetch");
             if (fr < 0) return cxm_rootbad_line(u, line, lockfile, lock_fline, "cannot read locked module");
-            unisa_sha256_hex(cxm_cmp, (size_t)fr, got_sha);
+            cxm_sha256_hex(cxm_cmp, (size_t)fr, got_sha);
             if (!cxm_eqn(got_sha, 64, lock_sha))
                 return cxm_rootbad_line(u, line, lockfile, lock_fline, "sha256 mismatch for locked module");
         }
@@ -2432,7 +2439,7 @@ int cxm_text(int u, int full, char *sym, char *alias) {
     return 0;
 }
 int cxm_outsha(char *hex) {
-    unisa_sha256_hex(cxm_out, (size_t)cxm_nout, hex);
+    cxm_sha256_hex(cxm_out, (size_t)cxm_nout, hex);
     return 0;
 }
 /* finish a renamed-body path at out[p]: <sha16 of cxm_out>.cx, so the name follows the bytes
@@ -2654,7 +2661,7 @@ int cxm_rewrite_multi(int u, int v, char *out) {
 }
 int cxm_srcsha(int u) {
     char hex[65];
-    unisa_sha256_hex(cxm_src, (size_t)cxm_nsrc, hex);
+    cxm_sha256_hex(cxm_src, (size_t)cxm_nsrc, hex);
     cxm_cpyn(cxm_sha[u], hex, 16, 17);
     return 0;
 }
