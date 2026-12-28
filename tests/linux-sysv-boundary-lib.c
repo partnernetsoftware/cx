@@ -143,3 +143,9 @@ int c_pads(IPADS f, struct FloatPad (*a)(int), struct FloatPadDouble (*b)(int), 
            struct NestedPad (*d)(int)) {
     return f(1, a(3), 2, b(4), c(5), d(6), 7);
 }
+/* a list that the platform's compiler made: the first arguments are still in registers */
+double c_list(double (*cb)(va_list), int n, ...) { va_list v; va_start(v, n); double r = cb(v); va_end(v); return r; }
+double c_list_pointer(double (*cb)(va_list *), int n, ...) { va_list v; va_start(v, n); double r = cb(&v); va_end(v); return r; }
+struct Mixed { double a; long b; };
+static double pass_list(double (*cb)(va_list), int n, ...) { va_list v; va_start(v, n); double r = cb(v); va_end(v); return r; }
+double c_list_record(double (*cb)(va_list)) { struct Mixed s = {2.5, 40}; return pass_list(cb, 1, s, 3); }

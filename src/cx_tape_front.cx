@@ -495,6 +495,14 @@ typedef struct {
     int *arrays;
     int narrays, array_cap;
     int evaluates; /* the type read next is of a cast or a declaration of a block (1) or of sizeof (2), and is evaluated */
+    int va_array; /* index plus one of the va_list array entry, kept apart from a program's own arrays */
+    int va_next; /* __cx_va_gp and __cx_va_fp are called */
+    /* The shapes of the records that __cx_va_rec<i> reads: size, kind (S, M or the float letter of an
+     * AAPCS64 homogeneous aggregate), the two x86_64 classes or the member count, and 16-byte alignment. */
+    struct FeVaRec { int size, align; char kind, cls[2]; } *va_rec;
+    int va_nrec, va_rec_cap, va_words_helper;
+    int va_host_record;
+    int va_record, va_cursor, va_words, va_entered; /* the platform's va_list record: its type, cursor offset and size */
     int param_word; /* register or inline was read in a type name or parameter */
     int named_align; /* the alignment a typedef name gives the type read last, 0 without one */
     int indirect; /* the unevaluated operand read last came through a pointer or call, which loses that alignment */
@@ -590,6 +598,9 @@ struct FeFunction {
     const char *leaf_pos;
     int recursive; /* it may come to be called again before it returns (fe_may_recurse) */
     int sv_alias; /* its SysV entry names it __svf<index>: the name itself is too long */
+    /* a file without its '...' passes it a structure by address; its body reads the bytes of one */
+    int fixed_record_call;
+    int va_body;
 };
 
 struct FeGlobal {
@@ -723,7 +734,7 @@ struct TapeRuntime {
 };
 
 /* A Tape-inserted runtime check (bounds, stack, arena): each failing check jumps to its own stub. */
-enum { FE_TRAP_BOUNDS, FE_TRAP_STACK, FE_TRAP_ARENA, FE_TRAP_HOST, FE_TRAP_NO_ENTRY };
+enum { FE_TRAP_BOUNDS, FE_TRAP_STACK, FE_TRAP_ARENA, FE_TRAP_HOST, FE_TRAP_NO_ENTRY, FE_TRAP_VALIST };
 struct FeTrap { int kind; char where[192]; };
 
 typedef struct {
@@ -1795,7 +1806,7 @@ static int fe_zero_sized(Fe *f, int type) {
 static int fe_type_array(Fe *f, int elem, int extent) {
     FeTypes *t = &f->call.types;
     for (int i = 0; i < t->narrays; i++)
-        if (t->arrays[2 * i] == elem && t->arrays[2 * i + 1] == extent)
+        if (i + 1 != t->va_array && t->arrays[2 * i] == elem && t->arrays[2 * i + 1] == extent)
             return (i + 1) * FT_ARRAY;
     if (t->narrays == t->array_cap) {
         int cap = t->array_cap ? t->array_cap * 2 : 16;
@@ -1859,6 +1870,150 @@ static int fe_trap(Fe *f, int kind, const char *pos) {
     /* checks of one line share the previous stub */
     if (f->ntraps && t[-1].kind == kind && !strcmp(t[-1].where, t->where)) return f->ntraps - 1;
     return f->ntraps++;
+}
+
+/* A program that can receive host pointers may be given a va_list that host code made, with arguments still in
+ * registers (x86_64 SysV and AAPCS64 Linux). */
+static int fe_va_host(Fe *f) { return f->sysv_host && f->call.types.va_words > 1; }
+
+/* The address of the next argument of the record r0 points to, general (FP 0) or floating: from the registers
+ * while the record has some left, else at the cursor.  r0 in and out, r1..r3 used. */
+static void fe_emit_va_next(FILE *out, int sysv, int fp) {
+    const char *name = fp ? "__cx_va_fp" : "__cx_va_gp";
+    int step = fp ? 16 : 8, cursor = sysv ? 8 : 0;
+    fprintf(out, "%s:\n", name);
+    if (sysv)
+        fprintf(out, ".ld r1 r0 %d 4\nimm r2 %d\nult64 r2 r1 r2\njumpz r2 %s_stack\n"
+                     "load64 r2 r0 16\nadd64 r2 r2 r1\nimm r3 %d\nadd64 r1 r1 r3\n.st r0 %d r1 4\n",
+                fp ? 4 : 0, fp ? 176 : 48, name, step, fp ? 4 : 0);
+    else /* AAPCS64: the offset is negative while registers are left, and may pass 0 */
+        fprintf(out, ".ld r1 r0 %d 4\nimm r2 2147483648\nule64 r2 r2 r1\njumpz r2 %s_stack\nimm r3 32\nshl64 r2 r1 r3\nshr64 r2 r2 r3\n"
+                     "load64 r3 r0 %d\nadd64 r2 r2 r3\nimm r3 %d\nadd64 r1 r1 r3\n.st r0 %d r1 4\n",
+                fp ? 28 : 24, name, fp ? 16 : 8, step, fp ? 28 : 24);
+    fprintf(out, "mov r0 r2\nret\n%s_stack:\nload64 r1 r0 %d\nimm r2 8\nadd64 r2 r1 r2\nstore64 r0 %d r2\n"
+                 "mov r0 r1\nret\n", name, cursor, cursor);
+}
+
+static int fe_sv_mark(Fe *f, int sid, int base, int *eight, int depth);
+static int fe_a64_hfa(Fe *f, int sid, int *fp, int *count, int depth);
+
+/* Where host code may make a va_list, CX passes a record variadic argument as the platform does, its bytes in
+ * the slots, so that a list is the same whoever made it.  A program that only maps code keeps the record's address
+ * in the slot: its calls through pointers pass records to stubs by address. */
+static int fe_va_inline(Fe *f) { return fe_va_host(f) && !f->sv.maps_code; }
+
+/* Where va_list is a platform record (SysV and AAPCS64 Linux): a variadic function of the program has a platform entry, so host code may call it.  The entry puts the
+ * address of its va_list record in the word below the argument block; a call of the program puts 0 there, so each
+ * of its calls through a pointer, and of a variadic function, has a block of its own.  Frame of a variadic
+ * function: the address of the block behind its named parameters, then that word. */
+/* osx/arm64 and win/arm64: va_list is one cursor over 8-byte words, and the platform passes variadic arguments as
+ * such words.  Their entry puts the address of the caller's first unnamed word below the block, where a call of the
+ * program puts 0. */
+static int fe_va_cursor(Fe *f) {
+    return f->sysv_host == 2 && f->call.types.va_words == 1 && (f->darwin || f->win_pe) && !f->sv.maps_code;
+}
+static int fe_va_entry(Fe *f) { return fe_va_inline(f) || fe_va_cursor(f); }
+/* Whether the function being compiled has such an entry.  Not those of the library text appended after the
+ * program (posix_emitted): some are called without that word, and no host code is given their address. */
+static int fe_va_entered(Fe *f) { return fe_va_entry(f) && !f->posix_emitted; }
+
+/* The shape of record SID as a variadic argument, as an index into va_rec; -1 when it has none here. */
+static int fe_va_rec_shape(Fe *f, int sid) {
+    FeStruct *st = f->symbols.structs[sid];
+    /* as the platform places it on the stack: x86_64 at its own alignment, AAPCS64 at 16 at most.  Tape aligns
+     * frames to FE_MAX_ALIGN, so that is the most kept here. */
+    int most = f->call.types.va_cursor == 8 ? FE_MAX_ALIGN : 16;
+    struct FeVaRec r = {st->size, st->align > most ? most : st->align > 8 ? st->align : 8, 'M', {'n', 'n'}};
+    if (r.size <= 0) return -1;
+    if (f->call.types.va_cursor == 8) {
+        int eight[2] = {-1, -1};
+        if (r.size <= 16 && fe_sv_mark(f, sid, 0, eight, 0)) {
+            r.kind = 'S';
+            for (int k = 0; k < 2 && 8 * k < r.size; k++) r.cls[k] = "nis"[eight[k] + 1];
+        }
+    } else {
+        int fp = 0, count = 0, hfa = fe_a64_hfa(f, sid, &fp, &count, 0);
+        if (hfa < 0) r.kind = 'Q'; /* a long double member: on the stack only, a host list in registers stops */
+        else if (hfa && count >= 1 && count <= 4 && r.size == count * (fp == FE_F64 ? 8 : 4)) {
+            r.kind = fp == FE_F64 ? 'd' : 'f';
+            r.cls[0] = (char)count;
+        } else if (r.size <= 16) r.kind = 'S';
+    }
+    FeTypes *t = &f->call.types;
+    for (int i = 0; i < t->va_nrec; i++)
+        if (t->va_rec[i].size == r.size && t->va_rec[i].align == r.align && t->va_rec[i].kind == r.kind &&
+            t->va_rec[i].cls[0] == r.cls[0] && t->va_rec[i].cls[1] == r.cls[1]) return i;
+    if (!fe_table_reserve(f, (void **)&t->va_rec, &t->va_rec_cap, t->va_nrec, sizeof *t->va_rec)) return -1;
+    t->va_rec[t->va_nrec] = r;
+    return t->va_nrec++;
+}
+
+/* __cx_va_rec<i>: r0 = the list, r1 = 32 bytes of scratch; returns the address of the next record argument, by
+ * the platform's rules.  A list that CX code made has used its registers up. */
+static void fe_emit_va_record(FILE *out, const struct FeVaRec *r, int i, int sysv) {
+    int words = (r->size + 7) / 8, at = sysv ? 8 : 0;
+    fprintf(out, "__cx_va_rec%d:\n", i);
+    if (!sysv && r->kind == 'M') { /* passed by reference, by CX code and by the host */
+        fprintf(out, "call __cx_va_gp\nload64 r0 r0 0\nret\n");
+        return;
+    }
+    if (sysv && r->kind == 'S') {
+        int ni = 0, nf = 0;
+        for (int k = 0; k < words; k++) { ni += r->cls[k] == 'i'; nf += r->cls[k] == 's'; }
+        if (ni) fprintf(out, ".ld r2 r0 0 4\nimm r3 %d\nule64 r2 r2 r3\njumpz r2 __cx_va_rec%d_stack\n", 48 - 8 * ni, i);
+        if (nf) fprintf(out, ".ld r2 r0 4 4\nimm r3 %d\nule64 r2 r2 r3\njumpz r2 __cx_va_rec%d_stack\n", 176 - 16 * nf, i);
+        for (int k = 0; k < words; k++) {
+            if (r->cls[k] == 'n') continue;
+            int off = r->cls[k] == 's' ? 4 : 0, step = r->cls[k] == 's' ? 16 : 8;
+            fprintf(out, ".ld r2 r0 %d 4\nload64 r3 r0 16\nadd64 r2 r2 r3\nload64 r2 r2 0\nstore64 r1 %d r2\n"
+                         ".ld r2 r0 %d 4\nimm r3 %d\nadd64 r2 r2 r3\n.st r0 %d r2 4\n", off, 8 * k, off, step, off);
+        }
+        fputs("mov r0 r1\nret\n", out);
+    } else if (!sysv && r->kind == 'S') {
+        /* the general registers left, as a positive number of bytes: -gr_offs */
+        fprintf(out, ".ld r2 r0 24 4\nimm r3 2147483648\nule64 r3 r3 r2\njumpz r3 __cx_va_rec%d_stack\nimm r3 32\nshl64 r2 r2 r3\nshr64 r2 r2 r3\n", i);
+        /* a 16-byte aligned record starts at an even register: gr_offs, negative, rounds up */
+        if (r->align > 8) fputs("imm r3 15\nadd64 r2 r2 r3\nimm r3 -16\nand64 r2 r2 r3\n", out);
+        fprintf(out, "imm r3 0\nsub64 r3 r3 r2\nimm r1 %d\nule64 r3 r1 r3\njumpz r3 __cx_va_rec%d_full\n"
+                     "load64 r3 r0 8\nadd64 r3 r3 r2\nimm r1 %d\nadd64 r2 r2 r1\n.st r0 24 r2 4\nmov r0 r3\nret\n"
+                     "__cx_va_rec%d_full:\nimm r2 0\n.st r0 24 r2 4\n", 8 * words, i, 8 * words, i);
+    } else if (!sysv) {
+        int count = r->cls[0], size = r->kind == 'd' ? 8 : 4;
+        fprintf(out, ".ld r2 r0 28 4\nimm r3 2147483648\nule64 r3 r3 r2\njumpz r3 __cx_va_rec%d_stack\nimm r3 32\nshl64 r2 r2 r3\nshr64 r2 r2 r3\n"
+                     "imm r3 0\nsub64 r3 r3 r2\nstore64 r1 24 r3\nimm r3 %d\nstore64 r1 16 r3\n", i, 16 * count);
+        /* r1's words 2 and 3 are free only for up to two doubles or four floats, so compare before copying */
+        fprintf(out, "load64 r3 r1 24\nload64 r2 r1 16\nule64 r3 r2 r3\njumpz r3 __cx_va_rec%d_full\n", i);
+        for (int k = 0; k < count; k++)
+            fprintf(out, ".ld r2 r0 28 4\nimm r3 32\nshl64 r2 r2 r3\nshr64 r2 r2 r3\nload64 r3 r0 16\n"
+                         "add64 r2 r2 r3\n.ld r3 r2 %d %d\n.st r1 %d r3 %d\n", 16 * k, size, size * k, size);
+        fprintf(out, ".ld r2 r0 28 4\nimm r3 %d\nadd64 r2 r2 r3\n.st r0 28 r2 4\nmov r0 r1\nret\n"
+                     "__cx_va_rec%d_full:\nimm r2 0\n.st r0 28 r2 4\n", 16 * count, i);
+    }
+    fprintf(out, "__cx_va_rec%d_stack:\nload64 r2 r0 %d\n", i, at);
+    if (r->align > 8) fprintf(out, "imm r3 %d\nadd64 r2 r2 r3\nimm r3 %d\nand64 r2 r2 r3\n", r->align - 1, -r->align);
+    fprintf(out, "imm r3 %d\nadd64 r3 r2 r3\nstore64 r0 %d r3\nmov r0 r2\nret\n", 8 * words, at);
+}
+
+/* r0 = the next argument word of the va_list record r0 points to. */
+static void fe_va_word(Fe *f, int fp) {
+    int at = f->call.types.va_cursor;
+    if (!fe_va_host(f)) {
+        fprintf(f->out, "load64 r1 r0 %d\nimm r2 8\nadd64 r2 r1 r2\nstore64 r0 %d r2\nload64 r0 r1 0\n", at, at);
+        return;
+    }
+    f->call.types.va_next = 1;
+    fprintf(f->out, "call __cx_va_%s\nload64 r0 r0 0\n", fp ? "fp" : "gp");
+}
+
+/* A record argument is read at the cursor only, which is right for a list that CX code made: its argument
+ * registers count as used up.  A list that host code made may still have arguments in registers: stop instead of
+ * reading other values.  REG holds the list's address. */
+static void fe_va_own_check(Fe *f, const char *reg) {
+    if (!fe_va_host(f)) return;
+    int sysv = f->call.types.va_cursor == 8;
+    /* reg_save_area (x86_64) and __gr_top (arm64) are 0 only in a list that CX code made */
+    fprintf(f->out, "load64 r2 %s %d\nimm r3 0\neq r2 r2 r3\njumpz r2 __c_trap%d\n", reg, sysv ? 16 : 8,
+            fe_trap(f, FE_TRAP_VALIST, f->p));
 }
 
 static void fe_emit_size(Fe *f, int type, const char *dst, const char *tmp, const char *test) {
@@ -2046,13 +2201,22 @@ static int fe_nested_pointer(Fe *f, int type, int nested) {
     return fe_type_qualify(f, fe_type_pointer(f, base), fe_object_quals(nested));
 }
 
-static int fe_va_list_word(const char *word) { return !strcmp(word, "va_list"); }
-
+static void fe_va_copy_record(Fe *f, int dest);
 static int fe_named_integer(Fe *f, const char *name) {
+    /* va_list is an array of one record, so that it decays to the record's address wherever it is passed. */
+    if (!strcmp(name, "va_list") || !strcmp(name, "__builtin_va_list")) {
+        FeTypes *t = &f->call.types;
+        if (!t->va_array) {
+            int type = fe_type_array(f, t->va_record, -1); /* a new entry: no real array has this extent */
+            if (!type) return 0;
+            t->va_array = type / FT_ARRAY;
+            t->arrays[2 * t->va_array - 1] = 1;
+        }
+        return t->va_array * FT_ARRAY;
+    }
     int scalar = builtin_abi_scalar(name, f->win_pe ? 2 : f->darwin);
     if (!scalar) return 0;
     if (!strcmp(name, "FILE")) return FT_FILE;
-    if (fe_va_list_word(name)) return fe_type_array(f, FT_LONG, 1);
     int width = scalar & 15;
     int rank = width == 1 ? FT_SCHAR : width == 2 ? FT_SHORT : width == 4 ? FT_INT : scalar & 32 ? FT_LLONG : FT_LONG;
     return rank | (scalar & 16 ? FT_UNSIGNED : 0);
@@ -5233,7 +5397,23 @@ static void fe_emit_stdio_helpers(Fe *f, int file) {
 }
 
 /* As in C, the caller owns the extent of its va_list. */
-static void fe_emit_vformat(FILE *out, int fprintf_addr) {
+/* TEXT with its first OLD replaced by NEW. */
+static void fe_emit_text_with(FILE *out, const char *text, const char *old, const char *new_text) {
+    const char *at = strstr(text, old);
+    if (!at) { fputs("__cx_missing_formatter_text:\njump __cx_no_such_label\n", out); return; }
+    /* fputs, not one fprintf: the output's formatted writes have a bounded buffer. */
+    size_t head = (size_t)(at - text);
+    char *first = (char *)malloc(head + 1);
+    if (!first) { fputs("__cx_missing_formatter_text:\njump __cx_no_such_label\n", out); return; }
+    memcpy(first, text, head);
+    first[head] = 0;
+    fputs(first, out);
+    free(first);
+    fputs(new_text, out);
+    fputs(at + strlen(old), out);
+}
+
+static void fe_emit_vformat(FILE *out, int fprintf_addr, int host) {
     if (fprintf_addr) fprintf(out,
         "__tape_fprintf:\nstore64 r7 384 r1\nstore64 r7 392 r2\nimm r1 0\nimm r2 0\n"
         "imm r6 %d\nadd64 r7 r7 r6\ncall __tape_file_fmt_start\nimm r6 %d\nsub64 r7 r7 r6\n"
@@ -5241,7 +5421,18 @@ static void fe_emit_vformat(FILE *out, int fprintf_addr) {
         "load64 r2 r7 392\nimm r3 3\nshl64 r2 r2 r3\nadd64 r2 r7 r2\n"
         "imm r6 %d\nadd64 r7 r7 r6\ncall __tape_dynformat\nimm r6 %d\nsub64 r7 r7 r6\nret\n",
         FE_FRAME_SZ, FE_FRAME_SZ, FE_FRAME_SZ, FE_FRAME_SZ);
-    fputs(tape_stdio_text(6), out);
+    /* For a va_list that host code may have made, the argument fetches go by the list's record: r2 is then 1, never
+     * the end of an argument array, and the cursor's slot keeps the record's address. */
+    if (host) fe_emit_text_with(out, tape_stdio_text(6), "__tape_varg:\n",
+                                "__tape_vformat_host:\nimm r2 1\njump __tape_dynformat\n"
+                                "__tv_rec_gp:\nload64 r0 r7 392\ncall __cx_va_gp\njump __tv_rec_load\n"
+                                "__tv_rec_fp:\nload64 r0 r7 392\ncall __cx_va_fp\n"
+                                "__tv_rec_load:\nload64 r0 r0 0\nimm r2 1\nret\n"
+                                "__tape_vargf:\nload64 r2 r7 400\nimm r1 1\nne r1 r2 r1\njumpz r1 __tv_rec_fp\n"
+                                "jump __tv_varg\n"
+                                "__tape_varg:\nload64 r2 r7 400\nimm r1 1\nne r1 r2 r1\njumpz r1 __tv_rec_gp\n"
+                                "__tv_varg:\n");
+    else fputs(tape_stdio_text(6), out);
     const char *flags = "-0+ #";
     for (int i = 0; flags[i]; i++)
         fprintf(out, "imm r1 %d\nne r1 r0 r1\njumpz r1 __tv_flag%d\n", (int)flags[i], i);
@@ -5254,7 +5445,9 @@ static void fe_emit_vformat(FILE *out, int fprintf_addr) {
                             "flt", "flt", "flt", "flt", "flt", "flt", "flt", "flt", "cnt"};
     for (int i = 0; specs[i]; i++)
         fprintf(out, "imm r1 %d\nne r1 r0 r1\njumpz r1 __tv_%s\n", (int)specs[i], labels[i]);
-    fputs(tape_stdio_text(8), out);
+    if (host) fe_emit_text_with(out, tape_stdio_text(8), "jumpz r1 __tv_error\ncall __tape_varg\n",
+                                "jumpz r1 __tv_error\ncall __tape_vargf\n");
+    else fputs(tape_stdio_text(8), out);
 }
 
 /* C-locale token helpers. The number parser accepts a bounded field and
@@ -5967,7 +6160,11 @@ static void fe_vformat(Fe *f, int mode) {
         fprintf(f->out, "call %s\n", mode == 3 ? "__tape_file_fmt_start_up" : "__tape_fmt_start_up");
     }
     fprintf(f->out, "load64 r0 r7 %d\nload64 r1 r7 %d\n", fmt, va);
-    fe_stdio_call(f, "__tape_vformat");
+    if (fe_va_host(f)) { fe_stdio_call(f, "__tape_vformat_host"); f->call.types.va_next = 1; }
+    else {
+        if (f->call.types.va_cursor) fprintf(f->out, "imm r2 %d\nadd64 r1 r1 r2\n", f->call.types.va_cursor);
+        fe_stdio_call(f, "__tape_vformat");
+    }
     fe_ws_end(f);
     f->next_off = sp;
     f->has_stdio = 1;
@@ -6282,14 +6479,24 @@ static int fe_stdio_builtin(Fe *f, const char *name) {
 /* Each variadic argument occupies one aligned Tape word. A va_list holds
  * its cursor; passing it to a helper passes the address of that cursor. */
 static int fe_ms_slot_record(Fe *f, int sid);
+/* Copy the va_list record r0 points to into the one whose address is saved in DEST; r0 ends as DEST's. */
+static void fe_va_copy_record(Fe *f, int dest) {
+    fprintf(f->out, "mov r2 r0\nload64 r0 r7 %d\n", dest);
+    for (int w = 0; w < f->call.types.va_words; w++)
+        fprintf(f->out, "load64 r1 r2 %d\nstore64 r0 %d r1\n", w * 8, w * 8);
+}
+
 static int fe_va_builtin(Fe *f, const char *name) {
+    if (!strncmp(name, "__builtin_", 10)) name += 10;
     int op = !strcmp(name, "va_start") ? 1 : !strcmp(name, "va_arg") ? 2 :
              !strcmp(name, "va_copy") ? 3 : !strcmp(name, "va_end") ? 4 : 0;
     if (!op) return 0;
     fe_assign_value(f);
+    if (f->err) return 1;
+    int at = f->call.types.va_cursor; /* the next slot's address within the record r0 points to */
     if (op == 4) {
         if (!fe_eat(f, ")")) f->err = 1;
-        fprintf(f->out, "imm r1 0\nstore64 r0 0 r1\n");
+        fprintf(f->out, "imm r1 0\nstore64 r0 %d r1\n", at);
         fe_value_type(f, 0, 0, 0);
         return 1;
     }
@@ -6300,15 +6507,44 @@ static int fe_va_builtin(Fe *f, const char *name) {
             strcmp(last, f->symbols.locals[f->call.va_first - 1].name) != 0 || !fe_eat(f, ")")) {
             f->err = 1; return 1;
         }
-        if (f->hw_stack) fprintf(f->out, "load64 r1 r7 %d\n", f->call.va_first * 8);
-        else fputs("mov r1 r7\n", f->out);
-        fprintf(f->out, "imm r2 %d\nadd64 r1 r1 r2\nstore64 r0 0 r1\n", f->call.va_first * 8);
+        /* The argument registers count as used up: every variadic argument is in a slot at the cursor.
+         * x86_64 SysV marks that with gp_offset 48 and fp_offset 176, arm64 with offsets 0. */
+        for (int w = 0; w < f->call.types.va_words; w++)
+            if (w * 8 != at)
+                fprintf(f->out, "imm r1 %lld\nstore64 r0 %d r1\n",
+                        !w && at == 8 ? 48LL + (176LL << 32) : 0LL, w * 8);
+        int from_host = -1, started = -1;
+        if (fe_va_entered(f) && !fe_va_cursor(f)) { /* a host caller's record is the list */
+            int own = f->lbl_id++;
+            from_host = f->lbl_id++;
+            started = f->lbl_id++;
+            fprintf(f->out, "load64 r1 r7 %d\njumpz r1 L%d\nL%d:\n", f->call.va_first * 8 + 8, own, from_host);
+            for (int w = 0; w < f->call.types.va_words; w++)
+                fprintf(f->out, "load64 r2 r1 %d\nstore64 r0 %d r2\n", w * 8, w * 8);
+            fprintf(f->out, "jump L%d\nL%d:\n", started, own);
+            for (int w = 0; w < f->call.types.va_words; w++)
+                if (w * 8 != at)
+                    fprintf(f->out, "imm r1 %lld\nstore64 r0 %d r1\n", !w ? 48LL + (176LL << 32) : 0LL, w * 8);
+        }
+        if (fe_va_inline(f)) /* the caller's block, which holds every word of the arguments */
+            fprintf(f->out, "load64 r1 r7 %d\nimm r2 %d\nadd64 r1 r1 r2\nstore64 r0 %d r1\n", f->call.va_first * 8,
+                    f->call.va_first * 8, at);
+        else if (fe_va_entered(f) && fe_va_cursor(f)) { /* a host caller's words stay where they are */
+            int own = f->lbl_id++, set = f->lbl_id++;
+            fprintf(f->out, "load64 r1 r7 %d\njumpz r1 L%d\njump L%d\nL%d:\n", f->call.va_first * 8 + 8, own, set, own);
+            fprintf(f->out, "load64 r1 r7 %d\nimm r2 %d\nadd64 r1 r1 r2\nL%d:\nstore64 r0 %d r1\n", f->call.va_first * 8,
+                    f->call.va_first * 8, set, at); /* the caller's block, as below */
+        } else if (f->hw_stack)
+            fprintf(f->out, "load64 r1 r7 %d\nimm r2 %d\nadd64 r1 r1 r2\nstore64 r0 %d r1\n", f->call.va_first * 8,
+                    f->call.va_first * 8, at);
+        else fprintf(f->out, "imm r1 %d\nadd64 r1 r7 r1\nstore64 r0 %d r1\n", f->call.va_first * 8, at);
+        if (started >= 0) fprintf(f->out, "L%d:\n", started);
         fe_value_type(f, 0, 0, 0);
     } else if (op == 3) {
         int dest = fe_spill_arg(f);
         fe_assign_value(f);
         if (!fe_eat(f, ")")) { f->err = 1; return 1; }
-        fprintf(f->out, "load64 r1 r0 0\nload64 r0 r7 %d\nstore64 r0 0 r1\n", dest);
+        fe_va_copy_record(f, dest);
         f->next_off = dest;
         fe_value_type(f, 0, 0, 0);
     } else {
@@ -6318,7 +6554,7 @@ static int fe_va_builtin(Fe *f, const char *name) {
         int ptype = 0, palign = 0, psig = 0;
         if (fe_type_name_ex(f, &ptype, &palign, 0, &psig) && psig >= 0 &&
             (psig > 0 || fe_type_is_pointer(ptype)) && fe_eat(f, ")")) {
-            fprintf(f->out, "load64 r1 r0 0\nimm r2 8\nadd64 r2 r1 r2\nstore64 r0 0 r2\nload64 r0 r1 0\n");
+            fe_va_word(f, 0);
             fe_value_type(f, 0, 1, 0);
             f->callbacks.last_cb = psig;
             f->last_type = ptype;
@@ -6329,8 +6565,36 @@ static int fe_va_builtin(Fe *f, const char *name) {
         int record = fe_record_type(f);
         if (record >= 0) {
             if (f->symbols.structs[record]->incomplete || !fe_eat(f, ")")) { f->err = 1; return 1; }
-            fprintf(f->out, "load64 r1 r0 0\nimm r2 8\nadd64 r2 r1 r2\nstore64 r0 0 r2\n%s\n",
-                    f->win_x64 && fe_ms_slot_record(f, record) ? "mov r0 r1" : "load64 r0 r1 0");
+            if (f->symbols.structs[record]->size <= 0 && !f->win_pe) { /* nothing was passed */
+                int none = fe_slot(f, 32);
+                fprintf(f->out, "imm r1 %d\nadd64 r0 r7 r1\n", none);
+                fe_record_result(f, record);
+                return 1;
+            }
+            if (fe_va_inline(f)) {
+                int shape = fe_va_rec_shape(f, record);
+                if (shape >= 0 && f->call.types.va_rec[shape].kind == 'Q') fe_va_own_check(f, "r0");
+                if (shape < 0) {
+                    fputs("cx: CXM-tape-va-record: no va_arg for this record type\n", stderr);
+                    f->err = 1;
+                    return 1;
+                }
+                f->call.types.va_next = 1;
+                int scratch = fe_slot(f, 32);
+                fprintf(f->out, "imm r1 %d\nadd64 r1 r7 r1\ncall __cx_va_rec%d\n", scratch, shape);
+            } else {
+                fe_va_own_check(f, "r0");
+                /* A host caller passes a record of up to 16 bytes, and on osx a homogeneous floating one, as its
+                 * bytes; the list holds its address.  A program that reads such a record gets no entry. */
+                if (fe_va_cursor(f) && !f->posix_emitted) {
+                    int fp = 0, count = 0;
+                    if (f->symbols.structs[record]->size <= 16 ||
+                        (f->darwin && fe_a64_hfa(f, record, &fp, &count, 0) > 0 && count <= 4))
+                        f->call.types.va_host_record = 1;
+                }
+                fprintf(f->out, "load64 r1 r0 %d\nimm r2 8\nadd64 r2 r1 r2\nstore64 r0 %d r2\n%s\n", at, at,
+                        f->win_x64 && fe_ms_slot_record(f, record) ? "mov r0 r1" : "load64 r0 r1 0");
+            }
             fe_record_result(f, record);
             return 1;
         }
@@ -6339,7 +6603,8 @@ static int fe_va_builtin(Fe *f, const char *name) {
         int fp = fe_type_fp(type), sz = fe_type_size(f, type), uns = fe_type_unsigned(type), stars = 0;
         while (fe_eat(f, "*")) stars++;
         if (!fe_eat(f, ")") || (!stars && (sz < 4 || fp == FE_F32))) { f->err = 1; return 1; }
-        fprintf(f->out, "load64 r1 r0 0\nimm r2 8\nadd64 r2 r1 r2\nstore64 r0 0 r2\nload64 r0 r1 0\n");
+        if (!stars && fp == FE_FWIDE) fe_va_own_check(f, "r0"); /* a host list holds another format: stop */
+        fe_va_word(f, !stars && fp);
         if (!stars && !fp) fe_trunc_r0(f, sz, uns);
         fe_value_type(f, stars ? 0 : fp, stars || f->callbacks.type_cb || uns,
                       !stars && !fp && !f->callbacks.type_cb && uns && sz == 4);
@@ -6506,7 +6771,10 @@ static int fe_builtin_address(Fe *f, const char *reg, const char *name, int n) {
     }
     if (f->win_x64) fprintf(f->out, ".lea %s __cxmse.%s.%.*s\n", reg, shape, label ? (int)strlen(label) : n, label ? label : name);
     else if (f->sysv_host && sv_shape) fprintf(f->out, ".lea %s __cxsve.%s.%.*s\n", reg, sv_shape, label ? (int)strlen(label) : n, label ? label : name);
-    else if (f->sysv_host && f->sv.maps_code) fe_raw_address(f, reg, name, n, label, -1);
+    /* a variadic builtin reads its arguments by slot like any variadic CX function: its value is a guard too */
+    else if (f->sysv_host && (f->sv.maps_code ||
+                              (shape[strlen(shape) - 1] == '1' && !f->win_pe && !(f->darwin && f->sysv_host == 2))))
+        fe_raw_address(f, reg, name, n, label, -1);
     else fprintf(f->out, ".lea %s %.*s\n", reg, label ? (int)strlen(label) : n, label ? label : name);
     return 1;
 }
@@ -6514,9 +6782,42 @@ static int fe_builtin_address(Fe *f, const char *reg, const char *name, int n) {
 static int fe_sv_shape(Fe *f, char *out, size_t cap, const FeCallback *sig, int nargs, uint32_t dbl, uint32_t flt,
                        uint32_t word, const int *records);
 
+/* The platform call stub takes one slot an argument, with a record's address in it.  A call through a pointer that
+ * may reach a variadic function of the program has its records as bytes in the block, so the way to the stub writes
+ * the block again from the arguments' own places, ARG_OFF in the frame STRIDE below. */
+static void fe_sv_slots(Fe *f, const int *arg_off, int nargs, int stride) {
+    if (nargs >= 2) fprintf(f->out, "load64 r1 r7 %d\n", arg_off[1] - stride);
+    for (int a = 2; a < nargs; a++)
+        fprintf(f->out, "load64 r2 r7 %d\nstore64 r7 %d r2\n", arg_off[a] - stride, a * 8);
+}
+
 /* A symbol has at most 63 bytes: "__cxsve." + shape + "." + "__svf<n>".  In a program that maps code a longer shape
  * stays in the Tape convention, in the function's value and in the call alike; the call checks its target. */
 static int fe_code_shape(const char *shape) { return strlen(shape) <= 42; }
+
+/* The value of the variadic function FI: __cxsvh.<trap>.<index>.<shape of the named arguments>.<label>, its SysV
+ * entry.  The lowerer makes it a guard instead when the program has no such function of its own (__cxvh<index>).
+ * 0 when that name is too long. */
+static int fe_va_address(Fe *f, const char *reg, int fi, const char *shape, const char *target) {
+    char where[sizeof f->traps->where], alias[32];
+    snprintf(where, sizeof where, "function %s", f->symbols.functions[fi].name);
+    int k = 0;
+    while (k < f->ntraps && (f->traps[k].kind != FE_TRAP_NO_ENTRY || strcmp(f->traps[k].where, where))) k++;
+    if (k == f->ntraps) {
+        k = fe_trap(f, FE_TRAP_NO_ENTRY, 0);
+        if (k < 0) { f->err = 1; return 1; }
+        snprintf(f->traps[k].where, sizeof f->traps[k].where, "%s", where);
+    }
+    if (strlen(shape) + strlen(target) > 40) {
+        f->symbols.functions[fi].sv_alias = 1;
+        snprintf(alias, sizeof alias, "__svf%d", fi);
+        target = alias;
+    }
+    char entry[128];
+    if (snprintf(entry, sizeof entry, "__cxsvh.%d.%d.%s.%s", k, fi, shape, target) > 63) return 0;
+    fprintf(f->out, ".lea %s %s\n", reg, entry);
+    return 1;
+}
 
 /* the value of function FI as a pointer: its MS entry on win/x86_64, its SysV entry on lnx/x86_64 with
  * host libraries, else its label */
@@ -6531,10 +6832,19 @@ static void fe_fn_address(Fe *f, const char *reg, int fi) {
         return;
     }
     if (f->sysv_host && strcmp(fn->name, "__tape_linux_sigret")) {
-        if (fn->cb && sig->variadic && f->sv.args && !f->sv.maps_code && !f->win_pe && !(f->darwin && f->sysv_host == 2)) {
+        if (fn->cb && sig->variadic && fe_va_entry(f) &&
+            fe_sv_shape(f, shape, sizeof shape, sig, sig->nargs, sig->pdbl, sig->pflt, 0, 0) && fe_code_shape(shape) &&
+            fe_va_address(f, reg, fi, shape, target)) return; /* else no name for the entry: a guard */
+        if (fn->cb && sig->variadic && !f->win_pe && !(f->darwin && f->sysv_host == 2)) {
             /* a host caller passes variadic arguments by class; CX reads them by slot */
-            fprintf(stderr, "cx: CXM-sysv-variadic-callback: %s is variadic and cannot be called from host code\n", fn->name);
-            f->err = 1;
+            if (f->sv.args && !f->sv.maps_code) {
+                fprintf(stderr, "cx: CXM-sysv-variadic-callback: %s is variadic and cannot be called from host code\n", fn->name);
+                f->err = 1;
+                return;
+            }
+            /* held as a value it can still reach the host, so the value is a guard, never the function: a call of
+             * the program goes on to the function, a call of the host stops */
+            fe_raw_address(f, reg, fn->name, (int)strlen(fn->name), target, fi);
             return;
         }
         if (!fn->cb || sig->variadic || !fe_sv_shape(f, shape, sizeof shape, sig, sig->nargs, sig->pdbl, sig->pflt, 0, 0) ||
@@ -6543,7 +6853,7 @@ static void fe_fn_address(Fe *f, const char *reg, int fi) {
             else fprintf(f->out, ".lea %s %s\n", reg, target);
             return;
         }
-        if (f->sv.maps_code && 8 + strlen(shape) + 1 + strlen(target) > 63) {
+        if (8 + strlen(shape) + 1 + strlen(target) > 63) {
             f->symbols.functions[fi].sv_alias = 1;
             snprintf(label, sizeof label, "__svf%d", fi);
             target = label;
@@ -6567,6 +6877,11 @@ static void fe_fn_address(Fe *f, const char *reg, int fi) {
     for (int a = 0; a < sig->nargs; a++)
         if (fe_ms_slot_record(f, fe_type_sid(f, sig->params[2 * a]))) rec |= 1u << a;
     fe_ms_shape(shape, sizeof shape, sig->nargs, sig->pdbl | rec, sig->pflt | rec, fe_ms_ret(f, sig), sig->variadic);
+    if (8 + strlen(shape) + 1 + strlen(target) > 63) {
+        f->symbols.functions[fi].sv_alias = 1;
+        snprintf(label, sizeof label, "__svf%d", fi);
+        target = label;
+    }
     /* Tape symbols keep 63 bytes; a truncated entry name could bind the wrong body */
     if (8 + strlen(shape) + 1 + strlen(target) > 63) {
         fprintf(stderr, "cx: CXM-win64-fnptr: the MS x64 entry name of %s exceeds 63 bytes\n", fn->name);
@@ -6681,8 +6996,9 @@ static int fe_sv_record(Fe *f, int type, char *out) {
         return 1;
     }
     int size = f->symbols.structs[sid]->size, eight[2] = {-1, -1};
+    if (size <= 0) return -1; /* the platform passes nothing for a record without members */
     if (f->symbols.structs[sid]->align == 16) *out++ = 'a';
-    if (size > 16 || size <= 0 || !fe_sv_mark(f, sid, 0, eight, 0)) fe_sv_memory(out, size);
+    if (size > 16 || !fe_sv_mark(f, sid, 0, eight, 0)) fe_sv_memory(out, size);
     else snprintf(out, 8, "S%02x%c%s", size, "nis"[eight[0] + 1], size > 8 ? (eight[1] < 0 ? "n" : eight[1] ? "s" : "i") : "");
     return 1;
 }
@@ -6865,7 +7181,7 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
                 int sid = f->place ? fe_type_sid(f, f->last_type) : -1;
                 int variadic = sig->nargs < 0 || (sig->variadic && nargs >= sig->nargs);
                 if (sid >= 0 && variadic) {
-                    if (sv_ok && !f->sv.maps_code) {
+                    if (sv_ok && !f->sv.maps_code && !fe_va_inline(f)) {
                         fputs("cx: CXM-sysv-fnptr: a record passed by value through a variadic function pointer\n", stderr);
                         f->err = 1;
                         break;
@@ -7013,9 +7329,56 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
         }
         fprintf(f->out, "call .d.&%s\n", imported->msym);
     }
+    /* The slot of each argument and, for a record that travels as its bytes, the words it takes. */
+    int slot_of[FE_MAX_ARGS], rec_words[FE_MAX_ARGS], nslots = 0, rec_align = 0, inline_rec = 0;
+    /* A variadic callee reads its arguments at this block and writes the second one there, so every call that such
+     * a function may answer has one of its own: also a call through any pointer, whatever its type says, and a
+     * call by name without a prototype. */
+    int va_block = fe_va_entry(f) && (!name || !sig || sig->variadic || sig->nargs < 0 ||
+                                     (f->unit && fi >= 0)); /* another unit may define it variadic */
+    int unnamed_from = fe_va_inline(f) ? 1 : sig && sig->variadic && !f->win_pe ? sig->nargs > 1 ? sig->nargs : 1 : nargs;
+    if (unnamed_from < nargs) { /* a record without members takes no argument word, as in GNU C */
+        int kept = unnamed_from;
+        for (int a = unnamed_from; a < nargs; a++) {
+            int sid = records[a] ? fe_type_sid(f, records[a]) : -1;
+            if (sid >= 0 && f->symbols.structs[sid]->size <= 0) continue;
+            arg_off[kept] = arg_off[a];
+            records[kept++] = records[a];
+        }
+        nargs = kept;
+    }
+    int va_word = fe_va_entry(f) && va_block; /* see fe_va_entry: a call with a block says it is no host call */
+    if (name && fi >= 0 && f->unit && fe_va_inline(f) && !sig->variadic && sig->nargs > 0)
+        for (int a = 0; a < sig->nargs; a++)
+            if (fe_type_sid(f, sig->params[2 * a]) >= 0) f->symbols.functions[fi].fixed_record_call = 1;
+    for (int a = 0; a < nargs; a++) {
+        rec_words[a] = 0;
+        int sid = records[a] && fe_va_inline(f) ? fe_type_sid(f, records[a]) : -1;
+        if (sid >= 0) {
+            int shape = fe_va_rec_shape(f, sid);
+            if (shape < 0) {
+                fputs("cx: CXM-tape-va-record: no variadic form for this record type\n", stderr);
+                f->err = 1;
+                return;
+            }
+            const struct FeVaRec *r = &f->call.types.va_rec[shape];
+            /* AAPCS64 passes a large record that is no homogeneous aggregate by reference, as CX does */
+            if (f->call.types.va_cursor == 8 || r->kind != 'M') {
+                rec_words[a] = (r->size + 7) / 8;
+                inline_rec = 1;
+                if (r->align > 8) {
+                    if (r->align > rec_align) rec_align = r->align;
+                    nslots = fe_aligned(nslots, r->align / 8);
+                }
+            }
+        }
+        slot_of[a] = nslots;
+        nslots += rec_words[a] ? rec_words[a] : 1;
+    }
     if (nargs >= 2) {
         tf_ld64(f->out, arg_off[0]);
-        fprintf(f->out, "load64 r1 r7 %d\n", arg_off[1]);
+        if (rec_words[1]) fprintf(f->out, "load64 r2 r7 %d\nload64 r1 r2 0\n", arg_off[1]);
+        else fprintf(f->out, "load64 r1 r7 %d\n", arg_off[1]);
     }
     int ctx_start = 0;
     if (name && tape_linux_thread_op(name) == TAPE_THREAD_START) {
@@ -7029,12 +7392,11 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
     /* The first two arguments travel in registers. Place the rest above
      * the last spill, never over a live record or the indirect target, unless
      * their spill slots already are the row that the callee reads. */
-    int stride = nargs > 2 ? outgoing : 0, in_place = 0;
+    int stride = nargs > 2 || va_block || (inline_rec && nslots > 2) ? outgoing : 0, in_place = 0;
     int workspace = !f->hw_stack || (!name && sig->variadic);
-    int slots = nargs + (f->darwin && sig->variadic && nargs < 4);
-    if (sig->variadic && slots < 2) slots = 2;
     if (workspace && f->call.ws.below) {
         fe_ws_begin(f);
+        if (va_word) fe_ws_sp(f, FE_WS_BELOW + 16); /* room for the word below the block */
         stride = fe_ws_base(f);
     } else if (workspace) {
         /* Raw protocol and indirect fprintf use the helper workspace. */
@@ -7042,6 +7404,7 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
         fe_need(f, stride + FE_HELPER_SPACE - FE_FRAME_SZ);
     } else if (stride) {
         in_place = arg_off[2] >= 16;
+        if (va_block || inline_rec) in_place = 0;
         for (int a = 3; a < nargs; a++) in_place &= arg_off[a] == arg_off[2] + (a - 2) * 8;
         /* a variadic function stores its second argument there when it has one named parameter */
         if (sig->variadic) in_place &= arg_off[1] == arg_off[2] - 8;
@@ -7049,21 +7412,50 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
     }
     if (!workspace && sig->variadic) {
         if (!in_place) stride = outgoing;
-        fe_need(f, stride + slots * 8);
+        fe_need(f, stride + (nargs < 2 ? 2 : nargs + (f->darwin && nargs < 4)) * 8);
     } else if (!workspace && stride) fe_need(f, stride + nargs * 8);
-    for (int a = 2; a < nargs && !in_place; a++)
-        fprintf(f->out, "load64 r2 r7 %d\nstore64 r7 %d r2\n", arg_off[a], stride + a * 8);
-    if (f->darwin && sig->variadic && nargs < 4) {
+    int below = workspace && f->call.ws.below; /* the block starts the workspace, which FE_MAX_ALIGN aligns */
+    if (rec_align) { /* an aligned record keeps its alignment in the callee */
+        int at = fe_frame_aligned(f, below ? 0 : stride, rec_align);
+        if (!below) stride = at;
+    }
+    if (va_word) {
+        /* the word below the block */
+        if (!below) {
+            int need = outgoing + 8;
+            if (stride < need) stride = need;
+            stride = fe_aligned(stride, rec_align > 16 ? rec_align : 16);
+        }
+        fprintf(f->out, "imm r2 0\nstore64 r7 %d r2\n", stride - 8);
+    }
+    int slots = nslots + (f->darwin && sig->variadic && nslots < 4);
+    if (slots < 2) slots = 2;
+    if ((va_block || inline_rec) && !below) fe_need(f, stride + slots * 8);
+    for (int a = 1; a < nargs && !in_place; a++) {
+        if (rec_words[a]) {
+            int w = a == 1 && slot_of[a] == 1;
+            if (rec_words[a] - w > 8) {
+                f->call.types.va_words_helper = 1;
+                fprintf(f->out, "load64 r2 r7 %d\nimm r3 %d\nadd64 r2 r2 r3\nimm r3 %d\nadd64 r3 r7 r3\nimm r4 %d\n"
+                                "call __cx_va_copy_words\n", arg_off[a], w * 8, stride + (slot_of[a] + w) * 8,
+                        rec_words[a] - w);
+            } else for (; w < rec_words[a]; w++)
+                fprintf(f->out, "load64 r2 r7 %d\nload64 r3 r2 %d\nstore64 r7 %d r3\n", arg_off[a], w * 8,
+                        stride + (slot_of[a] + w) * 8);
+        } else if (a >= 2 || slot_of[a] != a)
+            fprintf(f->out, "load64 r2 r7 %d\nstore64 r7 %d r2\n", arg_off[a], stride + slot_of[a] * 8);
+    }
+    if (f->darwin && sig->variadic && nslots < 4) {
         /* The optional open/openat/fcntl/ioctl argument may be absent. */
-        fprintf(f->out, "imm r2 0\nstore64 r7 %d r2\n", stride + nargs * 8);
+        fprintf(f->out, "imm r2 0\nstore64 r7 %d r2\n", stride + nslots * 8);
     }
     if (big_result >= 0) fe_fixed_addr(f, "r4", "r6", big_result);
     else if (ret >= 0) fprintf(f->out, "imm r6 %d\nadd64 r4 r7 r6\n", result);
     /* the row in the frame; the one of a workspace is outside */
-    int row = workspace || (nargs <= 2 && !sig->variadic) ? 0 : stride + slots * 8;
-    /* A variadic callee with one named parameter stores its second argument in front of the row.  fe_trim_write moves
-     * r7 with the word at stride + 16, which is behind a row of two. */
-    if (row) fe_glue(f, stride + (sig->variadic ? 8 : 16), slots > 2 ? row : stride + 24);
+    int row = workspace || (nargs <= 2 && !sig->variadic && !va_block && !inline_rec) ? 0 : stride + slots * 8;
+    /* The word below the block and the second word, which the callee reads and writes, stay with the row.  fe_trim_write
+     * moves r7 with the word at stride + 16, which is behind a row of two. */
+    if (row) fe_glue(f, stride + (va_word ? -8 : sig->variadic || va_block || inline_rec ? 8 : 16), slots > 2 ? row : stride + 24);
     int row_mark = row && !stride && g_fe_body_hold && !f->symbols.in_runtime; /* r7 moves only when the row does */
     int marked = name && fi >= 0 && !workspace && !ctx_start && fe_may_recurse(f, name, fi);
     if (marked) {
@@ -7118,6 +7510,27 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
     } else {
         if (!member || ms_ok) fprintf(f->out, "load64 r5 r7 %d\n", callee - stride);
         fprintf(f->out, "imm r2 %d\n", nargs);
+        int lbl_followed = -1; /* past the call of a function reached through its guard */
+        if (sv_ok && !f->sv.maps_code && ((!f->win_pe && !(f->darwin && f->sysv_host == 2)) || fe_va_cursor(f))) {
+            /* a guard of a variadic function, whatever type the call has: go to the function */
+            int lbl_in = f->lbl_id++, lbl_done = f->lbl_id++;
+            if (member) fprintf(f->out, "load64 r5 r7 %d\n", callee - stride);
+            fprintf(f->out,
+                    ".lea r6 __cx_sv_raw\nule64 r3 r6 r5\njumpz r3 L%d\n"
+                    ".lea r6 __cx_sv_end\nule64 r3 r6 r5\njumpz r3 L%d\njump L%d\n"
+                    "L%d:\nimm r3 4\nsub64 r6 r5 r3\n.ld r6 r6 0 4\nadd64 r5 r5 r6\n"
+                    "imm r3 4294967296\nsub64 r5 r5 r3\n",
+                    lbl_done, lbl_in, lbl_done, lbl_in);
+            if (!sig->variadic) { /* the function has the Tape convention, whatever the type says: no platform stub */
+                lbl_followed = f->lbl_id++;
+                int fixed_record = 0; /* passed by address here, read as bytes there: stop */
+                for (int i = 0; i < sig->nargs; i++) fixed_record |= fe_va_inline(f) && fe_type_sid(f, sig->params[2 * i]) >= 0;
+                if (fixed_record) fprintf(f->out, "jump __c_trap%d\n", fe_trap(f, FE_TRAP_HOST, f->p));
+                else fprintf(f->out, "callr r5\njump L%d\n", lbl_followed);
+            }
+            fprintf(f->out, "L%d:\n", lbl_done);
+            if (member) fprintf(f->out, "store64 r7 %d r5\n", callee - stride);
+        }
         char sv_shape[96];
         if (ms_ok) {
             char shape[96];
@@ -7125,10 +7538,11 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
             fprintf(f->out, "call __cxms.%s\n", shape);
         } else if (sv_ok && !(f->win_pe && sig->variadic) &&
                    ((fe_sv_shape(f, sv_shape, sizeof sv_shape, sig, nargs, ms_dbl, ms_flt, sv_word, records) &&
-                     (!f->sv.maps_code || sig->variadic || fe_code_shape(sv_shape))) || (f->sv.maps_code && (*sv_shape = 0, 1)))) {
+                     (!f->sv.maps_code || sig->variadic || fe_code_shape(sv_shape))) || (!f->err && (*sv_shape = 0, 1)))) {
             if (member) fprintf(f->out, "load64 r5 r7 %d\n", callee - stride);
             if (sig->variadic || !*sv_shape) {
-                /* A variadic CX function, or one whose shape has no SysV entry, has the Tape convention; any other
+                /* A variadic CX function, and any CX function at a call with no platform form (long double, a shape
+                 * too long), has the Tape convention; any other
                  * target, as code of a host library or in mapped memory, has that of the platform.  A program that
                  * maps code gives such a function out as a guard, between __cx_sv_raw and __cx_sv_end; the function
                  * is at the guard + the (negative) word before it.  Else its value is its label, before
@@ -7138,17 +7552,22 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
                         ".lea r6 %s\nule64 r3 r6 r5\njumpz r3 L%d\n"
                         ".lea r6 %s\nule64 r3 r6 r5\njumpz r3 L%d\nL%d:\n",
                         maps ? "__cx_sv_raw" : "__entry", lbl_sv, maps ? "__cx_sv_end" : "__cx_code_end", lbl_cx, lbl_sv);
-                if (*sv_shape) fprintf(f->out, "call __cxsvs.%s\njump L%d\n", sv_shape, lbl_done);
+                if (*sv_shape) {
+                    if (inline_rec) fe_sv_slots(f, arg_off, nargs, stride);
+                    fprintf(f->out, "call __cxsvs.%s\njump L%d\n", sv_shape, lbl_done);
+                }
                 else fprintf(f->out, "jump __c_trap%d\n", fe_trap(f, FE_TRAP_HOST, f->p));
                 fprintf(f->out, "L%d:\n", lbl_cx);
                 if (maps) fprintf(f->out, "imm r3 4\nsub64 r6 r5 r3\n.ld r6 r6 0 4\nadd64 r5 r5 r6\nimm r3 4294967296\nsub64 r5 r5 r3\n");
                 fprintf(f->out, "callr r5\nL%d:\n", lbl_done);
             } else {
+                if (inline_rec) fe_sv_slots(f, arg_off, nargs, stride);
                 fprintf(f->out, "call __cxsvs.%s\n", sv_shape);
             }
         } else if (member) fprintf(f->out, "callm r7 %d\n", callee - stride);
         else if (sig->ms_abi && f->win_pe) fprintf(f->out, "call __tape_ms_abi_call\n");
         else fprintf(f->out, "callr r5\n");
+        if (lbl_followed >= 0) fprintf(f->out, "L%d:\n", lbl_followed);
     }
     if (stride) fprintf(f->out, "imm r6 %d\nsub64 r7 r7 r6\n", stride);
     if (row_mark) fputs("`-\n", f->out);
@@ -8694,7 +9113,7 @@ static void fe_darwin_bind_dimp(Fe *f, struct FeFunction *fn, struct FeDarwinImp
         return;
     }
     for (int k = 0; k < n; k++) {
-        if (sig->params[2 * k + 1]) {
+        if (sig->params[2 * k + 1] && !f->sysv_host) { /* else the value of a function is a host entry */
             fprintf(stderr, "cx: CXM-import-abi callback parameter unsupported for libSystem import '%s'\n", fn->name);
             f->err = 1;
             return;
@@ -11387,6 +11806,21 @@ static void fe_assignment(Fe *f) {
     int simple = !op && f->p[0] == '=';
     if (!simple && (!op || op > FB_OR || f->p[len] != '=')) return;
     f->p += simple ? 1 : len + 1;
+    if (simple && f->place == 1 && !f->in_const_init && f->call.types.va_array &&
+        f->last_type == f->call.types.va_array * FT_ARRAY) {
+        /* Assigning a va_list member or typedef copies the record, as on targets where va_list is assignable. */
+        int dest = fe_spill_arg(f);
+        fe_assign_value(f);
+        int vt = f->last_type & ~FT_QUALS; /* another va_list: its array, or a parameter's record pointer */
+        if (!f->err && vt != f->call.types.va_array * FT_ARRAY &&
+            vt != fe_type_pointer(f, f->call.types.va_record)) f->err = 1;
+        if (f->err) return;
+        fe_va_copy_record(f, dest);
+        f->next_off = dest;
+        fe_tag(f, FT_VOID_PTR);
+        f->place = 0;
+        return;
+    }
     if (f->place != 1 || f->in_const_init || fe_type_is_array(f->last_type)) { f->err = 1; return; }
     int target = g_fe_obj; /* the local this assignment stores to */
     struct FePlace p = fe_get_place(f);
@@ -14728,6 +15162,49 @@ static int fe_word_in(const char *p, const char *list) {
     return 0;
 }
 
+/* Whether the program S uses the function NAME of the dynamic loader: it calls or declares one and defines none.  An
+ * object, a type, a pointer or a function of the program with that name loads nothing.  A static function counts as
+ * the loader's, because another file may mean the real one. */
+static int fe_names_loader(const char *s, const char *name) {
+    size_t len = strlen(name);
+    int found = 0, is_static = 0, is_extern = 0, after = 0; /* since the last ; { }: these words; AFTER is the character before */
+    for (const char *p = s; p && *p; ) {
+        const char *q = *p == '#' ? strchr(p, '\n') : fe_skip_opaque(p);
+        if (!q) break;
+        if (q != p) { p = q; continue; }
+        if (isspace((unsigned char)*p)) { p++; continue; }
+        if (!isalnum((unsigned char)*p) && *p != '_') {
+            if (*p == ';' || *p == '{' || *p == '}') is_static = is_extern = 0;
+            after = *p == '>' && after != '-' ? 0 : *p == '>' ? '.' : *p;
+            p++;
+            continue;
+        }
+        while (isalnum((unsigned char)*q) || *q == '_') q++;
+        int hit = (size_t)(q - p) == len && !memcmp(p, name, len) && after != '.', opened = after == '(';
+        if (fe_word_in(p, "static ")) is_static = 1;
+        if (fe_word_in(p, "extern ")) is_extern = 1;
+        after = 'a';
+        p = q;
+        if (!hit) continue;
+        while (*q && (isspace((unsigned char)*q) || fe_skip_opaque(q) != q)) q = isspace((unsigned char)*q) ? q + 1 : fe_skip_opaque(q);
+        if (*q != '(') {
+            found |= is_extern || (opened && *q == ')'); /* extern Loader dlopen; and (dlopen)("a", 1) */
+            continue;
+        }
+        found = 1;
+        int depth = 0;
+        do {
+            const char *skip = fe_skip_opaque(q);
+            if (skip != q) { q = skip; continue; }
+            depth += (*q == '(') - (*q == ')');
+            q++;
+        } while (*q && depth);
+        while (isspace((unsigned char)*q)) q++;
+        if (*q == '{' && !is_static) return 0; /* the program has its own, in every file */
+    }
+    return found;
+}
+
 /* Whether the source may map memory for execution: a call of mmap or mprotect whose protection is not plainly a
  * constant without PROT_EXEC (4).  Not calls: a member; a declaration, which has the name after a type, `int mprotect(`
  * or `void *mmap(`.  Any other `*` before the name multiplies, and what is
@@ -14809,11 +15286,11 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
        keeps Tape pointers, because an image with entries cannot run in the JIT arena (src/cx_main.cx darwin_lower). */
     if (runtime && runtime->darwin && runtime->arm64 && strstr(c_src, "#pragma cx_darwin_import ")) f.sysv_host = 1;
     /* Naming the dynamic loader: SysV (x86_64) or AAPCS64 (arm64) pointer boundaries. */
-    if (runtime && !is_win && !f.sysv_host) f.sysv_host = fe_names_word(c_src, "dlopen") || fe_names_word(c_src, "dlsym");
+    if (runtime && !is_win && !f.sysv_host) f.sysv_host = fe_names_loader(c_src, "dlopen") || fe_names_loader(c_src, "dlsym");
     int loads = f.sysv_host;
     /* Machine code placed with section(".text") / __section__(".text") follows the platform
        convention even when the object is defined after its caller. */
-    if (runtime && !is_win && !runtime->darwin && !f.sysv_host && fe_has_text_section_attr(c_src))
+    if (runtime && !is_win && !(runtime->darwin && !runtime->arm64) && !f.sysv_host && fe_has_text_section_attr(c_src))
         f.sysv_host = 1;
     /* So does machine code that the program writes to memory it maps for execution, whether or not it also has code in
        .text.  Only a program that loads a host library keeps the rules of that. */
@@ -14843,6 +15320,19 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
     if (!f.err && !fe_struct_def(&f)) f.err = 1;
     f.p = builtin_abi_time_constants(is_win ? 2 : f.darwin);
     if (!fe_file_decl(&f)) f.err = 1;
+    /* va_list as the platform lays it out.  CX code reads only the cursor: x86_64 SysV's overflow_arg_area,
+     * AAPCS64's __stack, and elsewhere the whole of the pointer that va_list is. */
+    int arm = runtime && runtime->arm64;
+    f.p = !is_win && !arm ? "struct __cx_va_list { unsigned gp_offset, fp_offset; char *cursor; void *reg_save_area; };"
+        : !is_win && !f.darwin ? "struct __cx_va_list { char *cursor; void *gr_top, *vr_top; int gr_offs, vr_offs; };"
+        : "struct __cx_va_list { char *cursor; };";
+    f.call.types.va_cursor = !is_win && !arm ? 8 : 0;
+    f.call.types.va_words = !is_win && !arm ? 3 : !is_win && !f.darwin ? 4 : 1;
+    if (!f.err && !fe_struct_def(&f)) f.err = 1;
+    f.p = "struct __cx_va_list";
+    int va_align = 0, va_sig = 0;
+    if (!f.err && !fe_type_name_ex(&f, &f.call.types.va_record, &va_align, 0, &va_sig)) f.err = 1;
+    if (!f.err && !f.call.types.va_record) f.err = 1;
     f.p = builtin_abi_time_decls();
     unsigned numeric_done = 0;
     char *numeric_source[7] = {0};
@@ -15163,7 +15653,8 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
         if (!def->definition) def->definition = ++f.symbols.ndefinitions;
         if (f.symbols.nlocs != nparams || (variadic && !nparams)) { f.err = 1; break; }
         f.call.va_first = variadic ? nparams : -1;
-        if (variadic) f.next_off = (f.hw_stack ? nparams + 1 : FE_MAX_ARGS) * 8;
+        def->va_body = variadic;
+        if (variadic) f.next_off = (f.hw_stack ? nparams + (fe_va_entry(&f) ? 2 : 1) : FE_MAX_ARGS) * 8;
         f.cur_ret_type = ret_type;
         g_fe_nguards = g_fe_nlive_gotos = 0;
         g_fe_freed.n = g_fe_nderef = g_fe_nfresh = g_fe_nloose = g_fe_stmt_expr_depth = g_fe_sizeof_depth = 0;
@@ -15195,6 +15686,13 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
         else if (f.hw_stack) fprintf(out, "%s:\njump __ca_%d\n__cb_%d:\n", fe_def_label(&f, fi, label), f.fn_scope, f.fn_scope);
         else fprintf(out, "%s:\n", fe_def_label(&f, fi, label));
         int is_main = !f.symbols.functions[fi].unit && strcmp(fname, "main") == 0;
+        /* the lowerer looks for this to know that the entry of a variadic function has a function to enter */
+        if (variadic && fe_va_entered(&f)) {
+            fprintf(out, "__cxvh%d:\n", fi);
+            /* once: every entry then keeps the word below the argument block that such a function reads */
+            if (!f.call.types.va_entered) fputs("__cx_va_word:\n", out);
+            f.call.types.va_entered = 1;
+        }
         if (nparams >= 1) fprintf(out, "store64 r7 %d r0\n", f.symbols.locals[0].off);
         if (f.hw_stack) {
             for (int a = 2; a < nparams; a++)
@@ -15208,6 +15706,9 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
             }
         }
         if (nparams >= 2 || (variadic && !f.hw_stack)) fprintf(out, "store64 r7 8 r1\n");
+        if (variadic && fe_va_entered(&f))
+            /* the start code calls main and keeps no such word */
+            fprintf(out, "%s\nstore64 r7 %d r2\n", is_main ? "imm r2 0" : "load64 r2 r3 -8", nparams * 8 + 8);
         if (ret_record) {
             if (is_main || f.next_off > FE_FRAME_SZ - 8) { f.err = 1; break; }
             f.cur_result_off = f.next_off;
@@ -15286,9 +15787,12 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
             fprintf(out, "%s:\njump __cx_weak_fn_%d_1\n", fe_fn_label(&f, i, label), i);
     }
     for (int i = 0; !f.err && i < f.symbols.nfuncs; i++) {
-        char label[32];
-        if (f.symbols.functions[i].sv_alias)
-            fprintf(out, "__svf%d:\njump %s\n", i, fe_fn_value_label(&f, i, label));
+        if (f.symbols.functions[i].va_body && f.symbols.functions[i].fixed_record_call) {
+            fprintf(stderr, "cx: CXM-tape-va-record: %s is variadic, and a file that declares it without '...' passes it a structure\n",
+                    f.symbols.functions[i].name);
+            f.err = 1;
+            break;
+        }
     }
     if (!f.err && f.static_cross_unit) {
         for (int i = 0; i < f.symbols.nfuncs; i++) {
@@ -15423,6 +15927,11 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
     if (tcb) fputs("__c_tcb_fail:\n.lea r0 __c_tcb_msg\nimm r1 34\nimm r2 2\ncall __tape_write_fd\nimm r0 127\n"
                    "call __tape_exit\n.str __c_tcb_msg 34:63783a2063616e6e6f7420736574207468652074687265616420706f"
                    "696e7465720a\n", out);
+    /* last: the values of the initializers above can still ask for one */
+    for (int i = 0; i < f.symbols.nfuncs; i++) {
+        char label[32];
+        if (f.symbols.functions[i].sv_alias) fprintf(out, "__svf%d:\njump %s\n", i, fe_fn_value_label(&f, i, label));
+    }
     if (f.arena.ctx) {
         fprintf(out, "__cx_ctx_arena_size:\nimm r0 %d\nret\n__cx_ctx_arena:\n", f.arena.needed ? FE_ARENA_CAP : 0);
         if (f.arena.needed)
@@ -15452,11 +15961,12 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
     /* Tape-inserted checks: "cx: <reason> at <file>:<line>" on stderr, then exit status 125. */
     static const char *const trap_reason[] = {"bounds check failed", "stack limit exceeded", "arena limit exceeded",
                                               "machine code called without a C calling convention",
-                                              "machine code called a function that has no C calling convention"};
+                                              "machine code called a function that has no C calling convention",
+                                              "va_list made by host code (not supported yet)"};
     /* Share the reason and path across adjacent sites of each kind. A failed
        stack probe cannot spill to its prospective frame. The write helpers
        preserve r3 (suffix group) and r4 (byte offset and length). */
-    int previous[5] = {-1, -1, -1, -1, -1};
+    int previous[6] = {-1, -1, -1, -1, -1, -1};
     /* __c_sko: is the entry sp (r2) of a frame below the guard on another stack?  r5 = 1 when it is more
        than 64 KiB below the guard (run on), else 0 (trap).  r2 is kept; r6 is free (the resumed prologue
        sets it). */
@@ -15612,6 +16122,16 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
                 (long long)static_bytes, f.arena.needed ? " and arena" : "", FE_OBJECT_CAP);
         f.err = 1;
     }
+    if (f.call.types.va_next || (fe_va_host(&f) && (f.call.vformat || f.call.fprintf_addr))) {
+        int sysv = f.call.types.va_cursor == 8;
+        fe_emit_va_next(out, sysv, 0);
+        fe_emit_va_next(out, sysv, 1);
+        for (int i = 0; i < f.call.types.va_nrec; i++) fe_emit_va_record(out, &f.call.types.va_rec[i], i, sysv);
+    }
+    if (f.call.types.va_words_helper)
+        fputs("__cx_va_copy_words:\njumpz r4 __cx_va_copy_done\nload64 r6 r2 0\nstore64 r3 0 r6\nimm r6 8\n"
+              "add64 r2 r2 r6\nadd64 r3 r3 r6\nimm r6 1\nsub64 r4 r4 r6\njump __cx_va_copy_words\n"
+              "__cx_va_copy_done:\nret\n", out);
     /* The public C entry exits without writing the diagnostic return word. */
     if ((runtime && !is_win) || f.ntraps || f.has_stdio || f.c_exit || f.arena.needed) fprintf(out, ".stdio\n");
     if (f.has_stdio) {
@@ -15624,7 +16144,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
         }
         fe_emit_stdio_helpers(&f, (f.posix_emitted & FPX_FILE) != 0);
         fe_emit_stdout(&f);
-        if (f.call.vformat || f.call.fprintf_addr) fe_emit_vformat(out, f.call.fprintf_addr);
+        if (f.call.vformat || f.call.fprintf_addr) fe_emit_vformat(out, f.call.fprintf_addr, fe_va_host(&f));
         if (f.call.stdio_scan) fe_emit_stdio_scan(&f);
         if (f.call.stdio_perror &&
             fe_emit_stdio_perror(out, runtime ? runtime->perror_source() : 0, f.win_pe,
@@ -15657,6 +16177,8 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
     free(f.arena.vms);
     free(f.arena.gotos);
     free(f.arena.labels);
+    if (fe_va_cursor(&f)) fprintf(out, "__cx_va_cursor:\n");
+    if (f.call.types.va_host_record) fprintf(out, "__cx_va_hostrec:\n");
     fprintf(out, "__cx_code_end:\n.end\n");
     if (g_tf_hold || g_tf_oom) f.err = 1; /* an unmatched push, or a push rewrite that did not fit */
     g_tf_hold = 0;

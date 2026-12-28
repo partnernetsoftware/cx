@@ -80,6 +80,11 @@ typedef int (*CDIRTY)(IDIRTY);
 typedef int (*INARROW)(signed char, unsigned char, short, unsigned short);
 typedef int (*INARROWS)(int, int, int, int, int, int, short, unsigned char);
 struct Ops { int id; INARROW narrow; };
+typedef double (*CLIST)(double (*)(va_list), int, ...);
+typedef double (*CLISTP)(double (*)(va_list *), int, ...);
+typedef double (*CLISTR)(double (*)(va_list));
+/* seven general and nine floating arguments: one of each kind is past the registers */
+#define LIST 1, 1.5, -2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 7.5, 8.5, 9.5
 
 static double k_d(double a) { return a * 3; }
 static double k_f(float a) { return a * 3; }
@@ -100,6 +105,27 @@ static int k_flex(int k, struct Flex x) { return k * 10 + x.n; }
 static struct Flex k_mkflex(int k) { struct Flex r = {k * 3}; return r; }
 static int k_page(int k, struct Page p) { return k + p.c[0] * 10 + p.c[1499] * 100 + p.z * 1000; }
 static struct Page k_mkpage(int k) { struct Page r = {{0}, k * 2}; r.c[0] = k; r.c[1499] = k + 1; return r; }
+#ifndef SB_NO_HOST_LIST
+static double k_list(va_list ap) {
+    double s = 0;
+    for (int i = 0; i < 7; i++) { s = s * 3 + va_arg(ap, int); s = s * 3 + va_arg(ap, double); }
+    s = s * 3 + va_arg(ap, double);
+    return s * 3 + va_arg(ap, double);
+}
+struct Mixed { double a; long b; };
+static double k_list_record(va_list ap) { struct Mixed s = va_arg(ap, struct Mixed); return s.a + s.b + va_arg(ap, int); }
+
+/* a copy starts where the list is; the list moves for the caller */
+static double k_list_pointer(va_list *ap) {
+    va_list copy;
+    va_copy(copy, *ap);
+    int first = va_arg(*ap, int);
+    double second = va_arg(*ap, double);
+    double all = k_list(copy);
+    va_end(copy);
+    return first == 1 && second == 1.5 && va_arg(*ap, int) == -2 ? all : 0;
+}
+#endif
 
 static double k_va(int n, ...) {
     va_list ap;
@@ -217,6 +243,13 @@ int main(int argc, char **argv) {
     if (is("to-host-aligned-16") || is("to-cx-aligned-16")) ok = 1;
 #endif
     if (is("cx-variadic-pointer")) { DVA va = k_va; ok = va(6, 1, 2.0, 3, 4.0, 5, 6.0) == 123456.0; }
+#ifndef SB_NO_HOST_LIST
+    if (is("to-cx-list") || is("to-cx-list-pointer")) {
+        double r = want[10] ? ((CLISTP)sym("c_list_pointer"))(k_list_pointer, 1, LIST) : ((CLIST)sym("c_list"))(k_list, 1, LIST);
+        ok = r == 20526906.5;
+    }
+    if (is("to-cx-list-record")) { CLISTR p = (CLISTR)sym("c_list_record"); ok = p(k_list_record) == 45.5; }
+#endif
     if (is("to-host-shadowing-name")) { double k_va = 1.5; ok = ((DDD)sym("h_dd"))(k_va, 0.25) == 6.25; }
     if (ok < 0) return 4;
     printf("%s %d\n", want, ok);
