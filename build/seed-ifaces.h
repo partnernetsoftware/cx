@@ -421,9 +421,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 84ee8a76434d57c4 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_84ee8a76434d57c4
-#define CXIF_cx_tape_front_84ee8a76434d57c4
+/* CXIF v0 module cx_tape_front src-sha256 31ec0d62150e28f4 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_31ec0d62150e28f4
+#define CXIF_cx_tape_front_31ec0d62150e28f4
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi, weak, no_stack_check; int realigned; int text; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
@@ -447,9 +447,10 @@ enum { FE_F64 = 1, FE_F32 = 2, FE_FWIDE = 3 };
 typedef struct { uint32_t pdbl, pflt; int nargs, variadic, ret_type, ret_dbl, ret_cb, ms_abi; int params[2 * FE_MAX_ARGS]; } FeCallback;
 typedef struct { int type_cb, last_cb; FeCallback *cb; int ncbs, cap; } FeCallbacks;
 struct FeFunction { int no_stack_check; char name[FE_NAME_CAP]; char asm_name[FE_NAME_CAP]; int has_record, priority[2], definition, cb, unit; int header; int strong, strong_body, weak_bodies, first_weak, weak_place, open_body, weak_unit, def_unit; int returns_pointer; uint64_t return_calls; const char *def_pos; const char *last_pos; int prototype; int referenced, ref_unit, implicit_arity; int addr_taken; int leaf_entry; const char *leaf_pos; int recursive; int sv_alias; int adapter; int by_name; int fixed_record_call; int va_body; const struct FeLibraryValue *library; };
-struct FeGlobal { const char *section; char name[FE_NAME_CAP]; char asm_name[FE_NAME_CAP]; int type, align, defined, initialized, cb, unit, ref_unit, weak; int view_unit, seen_type; int hidden_unit; int text; int placed; };
+struct FeGlobal { const char *section; char name[FE_NAME_CAP]; char asm_name[FE_NAME_CAP]; int type, align, defined, initialized, cb, unit, ref_unit, weak; int view_unit, seen_type; int hidden_unit; int text; int placed; int next; };
 struct FeLocal { char name[FE_NAME_CAP]; int type, align, order, cb, off, storage; };
-struct FeString { char *bytes; int len; };
+enum { FE_LISTS = 1024 };
+struct FeString { char *bytes; int len, next; };
 struct FeStore { int gid, off, type, field, string, reloc, unit; int64_t value; const char *src, *end; };
 struct FeBlockSymbol { char name[FE_NAME_CAP]; int used, unit, weak; int type, view_unit; };
 struct FeTypedef { char name[FE_NAME_CAP]; int type, order, cb, unit; int align; int used; };
@@ -504,6 +505,7 @@ struct FeInitUnion { int off, type, member, depth; };
 struct FeInit { int gid, start, high, stride, zero_extent, arena_pos, limit; struct FeInitUnion unions[128]; int nunions; };
 struct FeInitNode { int type, off, index, cb, end; };
 struct FeBitLayout { int64_t end; int64_t pos; int run, run_bits, run_type, run_left; };
+enum { FE_USES_LOADER = 1, FE_USES_TEXT = 2, FE_USES_MAPS = 4, FE_USES_LINES = 8 };
 void fe_set_no_bounds(int v);
 void tape_set_unit_vis(int (*see)(int, int), int (*supplied)(const char *), int (*header)(const char *), int (*includes)(int, int), int (*declares)(const char *, const char *), int (*named_type)(const char *, int));
 void tape_set_unit_place(int (*fn)(int));
