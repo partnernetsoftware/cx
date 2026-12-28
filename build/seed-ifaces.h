@@ -449,9 +449,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 db86fbc9370ab099 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_db86fbc9370ab099
-#define CXIF_cx_tape_front_db86fbc9370ab099
+/* CXIF v0 module cx_tape_front src-sha256 eea231c4c95c0fdd -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_eea231c4c95c0fdd
+#define CXIF_cx_tape_front_eea231c4c95c0fdd
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi, weak, no_stack_check, gnu_inline; int realigned; int text; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
