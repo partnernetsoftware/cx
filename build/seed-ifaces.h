@@ -80,9 +80,9 @@ const char *cli_options_help(void);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_cli_host)
-/* CXIF v0 module cx_cli_host src-sha256 eebbb3965716b455 -- generated, do not edit */
-#ifndef CXIF_cx_cli_host_eebbb3965716b455
-#define CXIF_cx_cli_host_eebbb3965716b455
+/* CXIF v0 module cx_cli_host src-sha256 16fbc56df43b3a64 -- generated, do not edit */
+#ifndef CXIF_cx_cli_host_16fbc56df43b3a64
+#define CXIF_cx_cli_host_16fbc56df43b3a64
 const char *cli_host_path(const char *self, char *path, int cap);
 int cli_host_kind(const char *path);
 int cli_host_replace_output(const char *from, const char *to);
