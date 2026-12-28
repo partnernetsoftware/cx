@@ -52,6 +52,7 @@ int main(void) {
     same("eight arguments, text", text[0] == 'a' && text[1] == 'b' && text[2] == 1, 1);
     long block[13] = {104}, made[3] = {0};
     int (*process)(const char *, char *, void *, void *, int, u32, void *, const char *, void *, void *) = CreateProcessA;
+    same("an address of the other file, where the type is another", other_value(4) == (void *)process, 1);
     same("ten arguments", process("no-such-program.exe", 0, 0, 0, 0, 0, 0, 0, block, made), 0);
     same("ten arguments, error", GetLastError(), 2);
 
