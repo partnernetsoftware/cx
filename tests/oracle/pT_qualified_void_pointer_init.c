@@ -4,7 +4,7 @@ static int f(int a) { return a + 1; }
 static int g = 7;
 typedef void *VP;
 static void *const p = f;
-static void *const t[] = {f, &g, 0};
+static void *const t[3] = {f, &g, 0};
 static void *volatile v = f;
 static const VP q = f;
 static struct { int k; void *const p; void *const a[2]; } s = {1, f, {&g, f}};
