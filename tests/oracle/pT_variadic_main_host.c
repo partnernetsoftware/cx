@@ -59,7 +59,7 @@ int main(int argc, ...) {
     int (*p)(int, struct Empty, int, int) = fixed;
     Two q = a_callback_whose_name_leaves_no_room_for_the_shape_of_its_entry;
     printf("%d %d\n", argc, argv && argv[0] && !argv[argc]);
-    printf("%d %d %d %d\n", digits(1, e, 2, e, 3), digits(1, 2, e, e, 3, e), after_empty(5, e, 6), empty_first(e, 7, 8));
+    printf("%d %d %d %d\n", digits(1, e, 2, e, 3) == 123, digits(1, 2, e, e, 3, e) == 123, after_empty(5, e, 6), empty_first(e, 7, 8));
     printf("%d %d\n", fixed(1, e, 2, 3), p(4, e, 5, 6));
     struct Tiny t = {1};
     struct Row w = {1.5f, 2, 3};
