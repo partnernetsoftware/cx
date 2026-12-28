@@ -3,6 +3,11 @@
 #ifdef MISSING_IMPORT
 extern int Beep(unsigned frequency, unsigned milliseconds);
 int main(void) { return Beep(440, 1); }
+#elif defined WRITE_CODE
+int main(void) { *(volatile int *)(void *)main = 0; return 0; }
+#elif defined WIDE_RESULT /* the function returns 32 bits; what the upper half holds is not known: 5 with the highest bit, 7 without, 6 for 0 */
+extern unsigned long long GetTickCount(void);
+int main(void) { long long t = (long long)GetTickCount(); return t < 0 ? 5 : t >> 32 ? 7 : 6; }
 #else
 #include <fcntl.h>
 #include <stdio.h>

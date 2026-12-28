@@ -1,20 +1,28 @@
 /* Run a program of cx for win/arm64 on Linux arm64 (usually under qemu-aarch64): win_a64_run PROGRAM [ARG...]
- * It maps the image at its base and binds its imports to functions here.  It shows what the generated code does with
- * registers, stack and memory.  It is emulation, not a run on Windows: no loader checks, no unwinding, no guard page, no thread block.
+ * It moves the image from its preferred base when the image allows that, applies its relocations, gives every section the
+ * rights it asks for, and binds its imports to functions here.  The program runs on a stack of the size that the image
+ * reserves; a page is added only when the program touches the one next to the last.  After a call of an import the registers
+ * that a call may change, and the upper half of a 32-bit result, hold other values: WIN_A64_UPPER, eight hexadecimal digits, is
+ * that half, 0xdeadbeef without it.  A result that is wrongly read as 64 bits is negative with its highest bit and positive
+ * without, and a program may hide the mistake with one of the two.  It is emulation, not a run on Windows:
+ * no loader checks, no unwinding, no exceptions, no thread block, one thread.
  *
  * It has these functions, on bytes and ASCII names only:
  *   kernel32: ExitProcess SetThreadStackGuarantee GetLastError SetLastError GetStdHandle WriteFile ReadFile CloseHandle CreateFileW
- *     DeleteFileW MoveFileExW GetProcessHeap HeapAlloc HeapReAlloc HeapFree MultiByteToWideChar WideCharToMultiByte
+ *     DeleteFileW MoveFileExW MoveFileExA GetFileAttributesW GetFileAttributesA GetFileInformationByHandle GetCurrentDirectoryW
+ *     FindFirstFileW FindNextFileW FindClose GetProcessHeap HeapAlloc HeapReAlloc HeapFree MultiByteToWideChar WideCharToMultiByte
  *     GetEnvironmentVariableA SetEnvironmentVariableA LoadLibraryA GetProcAddress FreeLibrary GetCurrentProcessId
- *     GetTickCount64 Sleep QueryPerformanceCounter QueryPerformanceFrequency GetSystemTimeAsFileTime
- *   C runtime: _write _read _wopen _open_osfhandle _close _lseeki64 _chsize_s _commit _isatty _unlink _setmode _set_fmode puts putchar
- *     fflush malloc calloc realloc free exit _configure_narrow_argv __p___argc __p___argv _errno _set_invalid_parameter_handler strlen
- *     strcmp strncmp memcpy memmove memset memcmp getenv qsort _time64 _localtime64 _gmtime64 _mktime64
+ *     GetTickCount GetTickCount64 Sleep QueryPerformanceCounter QueryPerformanceFrequency GetSystemTimeAsFileTime SystemFunction036
+ *   C runtime: _write _read _wopen _open_osfhandle _get_osfhandle _close _lseeki64 _chsize_s _commit _isatty _unlink _setmode
+ *     _set_fmode puts putchar fflush malloc calloc realloc free exit _configure_narrow_argv __p___argc __p___argv _errno
+ *     _set_invalid_parameter_handler strlen strcmp strncmp memcpy memmove memset memcmp getenv qsort _time64 _localtime64
+ *     _gmtime64 _mktime64 _wstat64 _waccess _wmkdir _wrmdir _wchmod _wchdir
  * A call of any other import, or of one of these with a value it does not handle, ends the run with a message.
  *
  * Exit status: the program's; 96 when it reaches a system call instruction, which Windows does not have; 97 for an import
- * or a value that is not supported; 98 for a file it cannot load. */
+ * or a value that is not supported; 98 for a file it cannot load; 99 when it faults, with the place. */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <malloc.h>
@@ -23,6 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -33,6 +42,7 @@ static int prog_argc;
 static char **prog_argv;
 static unsigned last_error;
 static unsigned char *base;
+static unsigned long image_size;
 
 static void unsupported(const char *what) { fprintf(stderr, "win_a64_run: unsupported %s\n", what); _exit(97); }
 static void unsupported_import(const char *name) { fprintf(stderr, "win_a64_run: unsupported import %s\n", name); _exit(97); }
@@ -130,6 +140,7 @@ static int k_unload(long library) { return 1; }
 static int k_pid(void) { return getpid(); }
 static long nanoseconds(int clock) { struct timespec t; clock_gettime(clock, &t); return t.tv_sec * 1000000000L + t.tv_nsec; }
 static long k_ticks(void) { return nanoseconds(CLOCK_MONOTONIC) / 1000000; }
+static unsigned k_ticks32(void) { return (unsigned)k_ticks(); }
 static void k_sleep(unsigned ms) { struct timespec t = {ms / 1000, ms % 1000 * 1000000L}; nanosleep(&t, 0); }
 static int k_counter(long *v) { *v = nanoseconds(CLOCK_MONOTONIC); return 1; }
 static int k_frequency(long *v) { *v = 1000000000L; return 1; }
@@ -166,27 +177,129 @@ static void *c_handler(void *f) { return 0; } /* there was none before; none is 
 static struct tm *c_local(const long *t) { return localtime(t); }
 static struct tm *c_utc(const long *t) { return gmtime(t); }
 
-static const struct { const char *name; void *function; } known[] = {
-    {"ExitProcess", k_exit}, {"SetThreadStackGuarantee", k_guarantee}, {"GetLastError", k_get_error}, {"SetLastError", k_set_error},
-    {"GetStdHandle", k_std}, {"WriteFile", k_write}, {"ReadFile", k_read}, {"CloseHandle", k_close}, {"CreateFileW", k_create},
-    {"DeleteFileW", k_delete}, {"MoveFileExW", k_move}, {"GetProcessHeap", k_heap}, {"HeapAlloc", k_alloc}, {"HeapReAlloc", k_realloc},
-    {"HeapFree", k_free}, {"MultiByteToWideChar", k_to_wide}, {"WideCharToMultiByte", k_to_bytes},
-    {"GetEnvironmentVariableA", k_get_env}, {"SetEnvironmentVariableA", k_set_env}, {"LoadLibraryA", k_load},
-    {"GetProcAddress", k_address}, {"FreeLibrary", k_unload}, {"GetCurrentProcessId", k_pid}, {"GetTickCount64", k_ticks},
-    {"Sleep", k_sleep}, {"QueryPerformanceCounter", k_counter}, {"QueryPerformanceFrequency", k_frequency},
-    {"GetSystemTimeAsFileTime", k_file_time},
-    {"_write", c_write}, {"_read", c_read}, {"_wopen", c_open}, {"_open_osfhandle", c_handle}, {"_close", c_close},
-    {"_lseeki64", c_seek}, {"_chsize_s", c_chsize}, {"_commit", c_commit}, {"_isatty", c_isatty}, {"_unlink", c_unlink},
-    {"_setmode", c_setmode}, {"_set_fmode", c_set_fmode}, {"puts", c_puts}, {"putchar", c_putchar}, {"fflush", c_fflush},
-    {"malloc", malloc}, {"calloc", calloc}, {"realloc", realloc}, {"free", free}, {"exit", k_exit},
-    {"_configure_narrow_argv", c_narrow_argv}, {"__p___argc", c_argc}, {"__p___argv", c_argv}, {"_errno", c_errno},
-    {"_set_invalid_parameter_handler", c_handler}, {"strlen", strlen}, {"strcmp", strcmp}, {"strncmp", strncmp}, {"memcpy", memcpy},
-    {"memmove", memmove}, {"memset", memset}, {"memcmp", memcmp}, {"getenv", getenv}, {"qsort", qsort}, {"_time64", time},
-    {"_localtime64", c_local}, {"_gmtime64", c_utc}, {"_mktime64", mktime}};
+/* what the function returns: i 32 bits (the upper half of x0 is then anything), p 64 bits, v nothing */
+#define I(n, f) {n, f, 'i'}
+#define P(n, f) {n, f, 'p'}
+#define V(n, f) {n, f, 'v'}
+static void put(void *to, int at, unsigned long v, int n) { memcpy((char *)to + at, &v, (size_t)n); }
+static int c_wstat(const wide *w, void *to) {
+    char path[4096];
+    struct stat s;
+    name_of(path, sizeof path, w);
+    if (stat(path, &s)) return -1;
+    memset(to, 0, 56);
+    put(to, 6, s.st_mode & 0177777, 2);
+    put(to, 8, 1, 2);
+    put(to, 24, (unsigned long)s.st_size, 8);
+    put(to, 32, (unsigned long)s.st_atime, 8);
+    put(to, 40, (unsigned long)s.st_mtime, 8);
+    put(to, 48, (unsigned long)s.st_ctime, 8);
+    return 0;
+}
+static int c_wrmdir(const wide *w) { char path[4096]; name_of(path, sizeof path, w); return rmdir(path); }
+static long c_os_handle(int fd) { return fcntl(fd, F_GETFD) < 0 ? -1 : fd; }
+static int k_information(long fd, void *to) {
+    struct stat s;
+    if (fstat((int)fd, &s)) return result(0);
+    unsigned long written = (unsigned long)s.st_mtime * 10000000 + 116444736000000000ul;
+    put(to, 0, S_ISDIR(s.st_mode) ? 16 : 32, 4);
+    for (int at = 4; at < 28; at += 8) put(to, at, written, 8);
+    put(to, 28, s.st_dev, 4);
+    put(to, 32, (unsigned long)s.st_size >> 32, 4);
+    put(to, 36, (unsigned long)s.st_size, 4);
+    put(to, 40, s.st_nlink, 4);
+    put(to, 44, s.st_ino >> 32, 4);
+    put(to, 48, s.st_ino, 4);
+    return 1;
+}
+static unsigned k_attributes(const char *name) {
+    char path[4096];
+    struct stat s;
+    int n = 0;
+    for (; name[n] && n < 4095; n++) path[n] = (char)(name[n] == '\\' ? '/' : name[n]);
+    path[n] = 0;
+    if (stat(path, &s)) { result(0); return ~0u; }
+    return S_ISDIR(s.st_mode) ? 16 : 128;
+}
+static unsigned k_attributes_w(const wide *w) { char path[4096]; name_of(path, sizeof path, w); return k_attributes(path); }
+static int c_waccess(const wide *w, int mode) { char path[4096]; name_of(path, sizeof path, w); return access(path, mode & 6); }
+static int c_wmkdir(const wide *w) { char path[4096]; name_of(path, sizeof path, w); return mkdir(path, 0777); }
+static int c_wchmod(const wide *w, int mode) { char path[4096]; name_of(path, sizeof path, w); return chmod(path, mode & 0x80 ? 0755 : 0555); }
+static int c_wchdir(const wide *w) { char path[4096]; name_of(path, sizeof path, w); return chdir(path); }
+static unsigned k_directory(unsigned cap, wide *out) {
+    char path[4096];
+    if (!getcwd(path, sizeof path)) return (unsigned)result(0);
+    unsigned n = (unsigned)strlen(path);
+    if (n >= cap) return n + 1;
+    for (unsigned i = 0; i <= n; i++) out[i] = (wide)(unsigned char)path[i];
+    return n;
+}
 
+static int k_move_a(const char *from, const char *to, unsigned flags) {
+    wide a[4096], b[4096];
+    int i = 0;
+    for (; from[i] && i < 4095; i++) a[i] = (wide)(unsigned char)from[i];
+    a[i] = 0;
+    if (!to) unsupported("MoveFileExA");
+    for (i = 0; to[i] && i < 4095; i++) b[i] = (wide)(unsigned char)to[i];
+    b[i] = 0;
+    return k_move(a, b, flags);
+}
+static int k_random(void *p, unsigned n) { return getentropy(p, n) == 0; }
+
+static int found(DIR *d, void *to) {
+    struct dirent *e = readdir(d);
+    if (!e) { last_error = 18; return 0; }
+    memset(to, 0, 592);
+    put(to, 0, e->d_type == DT_DIR ? 16 : 128, 4);
+    for (int i = 0; e->d_name[i]; i++) put(to, 44 + 2 * i, (unsigned char)e->d_name[i], 2);
+    return 1;
+}
+static long k_find_first(const wide *w, void *to) {
+    char path[4096];
+    name_of(path, sizeof path, w);
+    size_t n = strlen(path);
+    if (n < 2 || strcmp(path + n - 2, "/*")) unsupported("pattern of FindFirstFileW");
+    path[n - 1] = 0;
+    DIR *d = opendir(path);
+    if (!d) { last_error = 3; return -1; }
+    if (found(d, to)) return (long)d;
+    closedir(d);
+    return -1;
+}
+static int k_find_next(long d, void *to) { return found((DIR *)d, to); }
+static int k_find_close(long d) { return !closedir((DIR *)d); }
+
+static const struct { const char *name; void *function; char kind; } known[] = {
+    I("GetTickCount", k_ticks32),
+    P("FindFirstFileW", k_find_first), I("FindNextFileW", k_find_next), I("FindClose", k_find_close),
+    I("MoveFileExA", k_move_a), I("SystemFunction036", k_random),
+    I("GetFileAttributesW", k_attributes_w), I("_waccess", c_waccess), I("_wmkdir", c_wmkdir), I("_wchmod", c_wchmod), I("_wchdir", c_wchdir),
+    I("GetCurrentDirectoryW", k_directory),
+    I("_wstat64", c_wstat), I("_wrmdir", c_wrmdir), P("_get_osfhandle", c_os_handle), I("GetFileInformationByHandle", k_information),
+    I("GetFileAttributesA", k_attributes),
+    V("ExitProcess", k_exit), I("SetThreadStackGuarantee", k_guarantee), I("GetLastError", k_get_error), V("SetLastError", k_set_error),
+    P("GetStdHandle", k_std), I("WriteFile", k_write), I("ReadFile", k_read), I("CloseHandle", k_close), P("CreateFileW", k_create),
+    I("DeleteFileW", k_delete), I("MoveFileExW", k_move), P("GetProcessHeap", k_heap), P("HeapAlloc", k_alloc), P("HeapReAlloc", k_realloc),
+    I("HeapFree", k_free), I("MultiByteToWideChar", k_to_wide), I("WideCharToMultiByte", k_to_bytes),
+    I("GetEnvironmentVariableA", k_get_env), I("SetEnvironmentVariableA", k_set_env), P("LoadLibraryA", k_load),
+    P("GetProcAddress", k_address), I("FreeLibrary", k_unload), I("GetCurrentProcessId", k_pid), P("GetTickCount64", k_ticks),
+    V("Sleep", k_sleep), I("QueryPerformanceCounter", k_counter), I("QueryPerformanceFrequency", k_frequency),
+    V("GetSystemTimeAsFileTime", k_file_time),
+    I("_write", c_write), I("_read", c_read), I("_wopen", c_open), I("_open_osfhandle", c_handle), I("_close", c_close),
+    P("_lseeki64", c_seek), I("_chsize_s", c_chsize), I("_commit", c_commit), I("_isatty", c_isatty), I("_unlink", c_unlink),
+    I("_setmode", c_setmode), I("_set_fmode", c_set_fmode), I("puts", c_puts), I("putchar", c_putchar), I("fflush", c_fflush),
+    P("malloc", malloc), P("calloc", calloc), P("realloc", realloc), V("free", free), V("exit", k_exit),
+    I("_configure_narrow_argv", c_narrow_argv), P("__p___argc", c_argc), P("__p___argv", c_argv), P("_errno", c_errno),
+    P("_set_invalid_parameter_handler", c_handler), P("strlen", strlen), I("strcmp", strcmp), I("strncmp", strncmp), P("memcpy", memcpy),
+    P("memmove", memmove), P("memset", memset), I("memcmp", memcmp), P("getenv", getenv), V("qsort", qsort), P("_time64", time),
+    P("_localtime64", c_local), P("_gmtime64", c_utc), P("_mktime64", mktime)};
+
+static void *guarded(void *f, char kind);
+static int refuse(const char *what);
 static void *find(const char *name) {
     for (unsigned i = 0; i < sizeof known / sizeof known[0]; i++)
-        if (!strcmp(known[i].name, name)) return known[i].function;
+        if (!strcmp(known[i].name, name)) return guarded(known[i].function, known[i].kind);
     return 0;
 }
 static void *k_address(long library, const char *name) {
@@ -213,11 +326,77 @@ static void *stub(const char *name) {
     return t;
 }
 
+static unsigned long stack_low, stack_done; /* the reserved area; the lowest page that is there */
 static void trap(int sig, siginfo_t *info, void *context) {
-    unsigned long pc = ((ucontext_t *)context)->uc_mcontext.pc;
-    fprintf(stderr, "win_a64_run: system call instruction at image + 0x%lx\n", pc - (unsigned long)base);
-    _exit(96);
+    ucontext_t *c = context;
+    unsigned long pc = c->uc_mcontext.pc, at = (unsigned long)info->si_addr, in = pc - (unsigned long)base;
+    if (sig == SIGTRAP && *(unsigned *)pc == 0xd4200000u) {
+        fprintf(stderr, "win_a64_run: system call instruction at image + 0x%lx\n", in);
+        _exit(96);
+    }
+    /* Windows adds one page when the program touches the guard page, and no other; code of the host is not the program's */
+    if (sig == SIGSEGV && at >= stack_low + 8192 && at < stack_done && (at >= stack_done - 4096 || in >= image_size)) {
+        unsigned long low = at & ~4095ul;
+        if (!mprotect((void *)low, stack_done - low, PROT_READ | PROT_WRITE)) { stack_done = low; return; }
+    }
+    fprintf(stderr, "win_a64_run: signal %d at image + 0x%lx (lr image + 0x%lx), address 0x%lx, sp 0x%lx, stack from 0x%lx\n", sig, in,
+            c->uc_mcontext.regs[30] - (unsigned long)base, at, c->uc_mcontext.sp, stack_done);
+    _exit(99);
 }
+/* A function of the system may leave any value in the registers that a call may change, and in the upper half of a 32-bit result. */
+static void *guarded(void *f, char kind) {
+    static unsigned upper;
+    if (!upper) {
+        const char *v = getenv("WIN_A64_UPPER");
+        upper = v ? (unsigned)strtoul(v, 0, 16) : 0xdeadbeefu;
+        if (!upper) _exit(refuse("WIN_A64_UPPER is no number, or 0"));
+    }
+    static unsigned *page;
+    static int at = 4096;
+    if (at + 48 > 4096) page = mmap(0, 16384, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), at = 0;
+    if (page == MAP_FAILED) _exit(98);
+    unsigned *t = page + at, *p = t;
+    at += 48;
+    *p++ = 0xa9bf7bfd; /* stp x29, x30, [sp, #-16]! */
+    unsigned *load = p++;
+    *p++ = 0xd63f0200; /* blr x16 */
+    if (kind == 'i') *p++ = 0xf2e00000 | upper >> 16 << 5, *p++ = 0xf2c00000 | (upper & 0xffff) << 5; /* movk x0, #high, lsl 48; movk x0, #low, lsl 32 */
+    if (kind == 'v') *p++ = 0xd29bd5a0;
+    for (unsigned r = 1; r < 18; r++) *p++ = 0xd29bd5a0 | r; /* movz xr, #0xdead */
+    for (unsigned r = 0; r < 8; r++) *p++ = 0x4f07e7e0 | r;  /* movi vr.16b, #0xff */
+    *p++ = 0xa8c17bfd; /* ldp x29, x30, [sp], #16 */
+    *p++ = 0xd65f03c0;
+    if ((p - t) & 1) p++;
+    *load = 0x58000010 | (unsigned)(p - load) << 5; /* ldr x16, f */
+    memcpy(p, &f, 8);
+    __builtin___clear_cache((char *)t, (char *)(p + 2));
+    return t;
+}
+static unsigned u16(const unsigned char *p);
+static unsigned u32(const unsigned char *p);
+/* every section gets the rights that the image asks for */
+static void protect(const unsigned char *pe) {
+    const unsigned char *s = pe + 24 + u16(pe + 20);
+    mprotect(base, u32(pe + 80), PROT_READ);
+    for (unsigned i = 0; i < u16(pe + 6); i++, s += 40) {
+        unsigned how = u32(s + 36), span = u32(s + 8);
+        mprotect(base + u32(s + 12), (span + 4095) & ~4095u,
+                 (how >> 30 & 1 ? PROT_READ : 0) | (how >> 31 ? PROT_WRITE : 0) | (how >> 29 & 1 ? PROT_EXEC : 0));
+    }
+}
+/* the program runs on a stack of the size that the image reserves, with the pages that it commits */
+static void enter(void *start, unsigned long reserve, unsigned long commit) {
+    char *low = mmap(0, reserve, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (low == MAP_FAILED) _exit(98);
+    stack_low = (unsigned long)low;
+    stack_done = stack_low + reserve - ((commit + 4095) & ~4095ul);
+    mprotect((void *)stack_done, stack_low + reserve - stack_done, PROT_READ | PROT_WRITE);
+    register void *f __asm__("x9") = start;
+    register unsigned long top __asm__("x10") = stack_low + reserve - 64;
+    register void (*end)(int) __asm__("x19") = exit;
+    __asm__ volatile("mov sp, x10\nblr x9\nblr x19\n" : : "r"(f), "r"(top), "r"(end) : "x0", "x30", "memory");
+}
+
 
 static unsigned u16(const unsigned char *p) { return p[0] | p[1] << 8; }
 static unsigned u32(const unsigned char *p) { unsigned v; memcpy(&v, p, 4); return v; }
@@ -234,8 +413,11 @@ int main(int argc, char **argv) {
     unsigned size = u32(pe + 80), headers = u32(pe + 84);
     if (u32(pe) != 0x4550 || u16(pe + 4) != 0xaa64 || u16(pe + 24) != 0x20b) return refuse("no PE32+ image for arm64");
     if (headers > len || headers > size || section + 40 * u16(pe + 6) > file + headers) return refuse("bad headers");
-    base = mmap((void *)u64(pe + 48), size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-    if (base != (unsigned char *)u64(pe + 48)) return refuse("the image base is not free");
+    /* Windows moves an image that allows it, and such an image has to say where its addresses are */
+    unsigned long want = u64(pe + 48), moved = u16(pe + 94) & 0x40 ? 0x310000000ul : 0;
+    base = mmap((void *)(want + moved), size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (base != (unsigned char *)(want + moved)) return refuse("the image base is not free");
+    image_size = size;
     memcpy(base, file, headers);
     for (unsigned i = 0; i < u16(pe + 6); i++, section += 40) {
         unsigned span = u32(section + 8), at = u32(section + 12), n = u32(section + 16), from = u32(section + 20);
@@ -245,6 +427,18 @@ int main(int argc, char **argv) {
         if (u32(section + 36) & 0x20000000u) /* code: a system call would be answered by Linux; make it a trap */
             for (unsigned k = 0; k + 4 <= n; k += 4)
                 if ((u32(base + at + k) & 0xffe0001fu) == 0xd4000001u) memcpy(base + at + k, "\0\0\x20\xd4", 4); /* brk #0 */
+    }
+    for (unsigned at = u32(pe + 176), end = at + u32(pe + 180); moved && at < end;) { /* the relocation table */
+        unsigned page = u32(base + at), n = u32(base + at + 4);
+        if (n < 8 || n > end - at) return refuse("bad relocation block");
+        for (unsigned k = 8; k < n; k += 2) {
+            unsigned r = u16(base + at + k), to = page + (r & 4095);
+            if (!(r >> 12)) continue;
+            if (r >> 12 != 10 || to > size - 8) return refuse("unknown relocation");
+            unsigned long v = u64(base + to) + moved;
+            memcpy(base + to, &v, 8);
+        }
+        at += n;
     }
     for (unsigned char *d = base + u32(pe + 144); u32(d + 12); d += 20) {
         unsigned long *slot = (unsigned long *)(base + u32(d + 16));
@@ -256,12 +450,19 @@ int main(int argc, char **argv) {
         }
     }
     __builtin___clear_cache((char *)base, (char *)base + size);
+    protect(pe);
     struct sigaction act;
     memset(&act, 0, sizeof act);
     act.sa_sigaction = trap;
-    act.sa_flags = SA_SIGINFO;
+    act.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    static char other[65536];
+    stack_t alt = {other, 0, sizeof other};
+    sigaltstack(&alt, 0);
     sigaction(SIGTRAP, &act, 0);
+    sigaction(SIGILL, &act, 0);
+    sigaction(SIGSEGV, &act, 0);
+    sigaction(SIGBUS, &act, 0);
     prog_argc = argc - 1;
     prog_argv = argv + 1;
-    exit(((int (*)(void))(base + u32(pe + 40)))());
+    enter((void *)(base + u32(pe + 40)), u64(pe + 96), u64(pe + 104));
 }
