@@ -40,7 +40,7 @@ cx <subcommand> [options] [target] [args...]
 Set `CX_TIMING=1` to report successful executable builds on stderr. Five
 `CX_TIMING` lines report `preprocess`, `parse`, `lower`, `link`, and `total` in
 integer microseconds (`elapsed_us`). Preprocessing includes module planning;
-the total covers planning through executable output. The default backend
+the total covers planning through executable output. The legacy backend
 runs parsing and lowering together: `parse` is marked `combined=lower` and
 that time is reported under `lower`. Timing does not affect stdout or the
 executable, and is silent when disabled. It does not time `cx run`, `cx check`,
