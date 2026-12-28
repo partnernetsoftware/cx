@@ -137,7 +137,11 @@ static unsigned k_get_env(const char *name, char *out, unsigned cap) {
     memcpy(out, v, n + 1);
     return n;
 }
-static int k_set_env(const char *name, const char *v) { return result(!(v ? setenv(name, v, 1) : unsetenv(name))); }
+static int drive_strings; /* the environment has one whose name begins with "="; a program that PowerShell starts has none */
+static int k_set_env(const char *name, const char *v) {
+    if (*name == '=') return drive_strings = v != 0, 1;
+    return result(!(v ? setenv(name, v, 1) : unsetenv(name)));
+}
 static long k_load(const char *name) { return 1; }
 static int k_unload(long library) { return 1; }
 static int k_pid(void) { return getpid(); }
@@ -301,6 +305,8 @@ static long c_spawnve(int mode, const char *path, char **args, char **env) {
     size_t n = 0;
     if (mode || !strchr(path, '/')) unsupported("_spawnve");
     if (access(path, R_OK)) return -1;
+    /* the UCRT looks for such a string without an end */
+    if (env && !drive_strings) { fprintf(stderr, "win_a64_run: _spawnve reads past the environment\n"); _exit(99); }
     for (int i = 0; args[i]; i++) {
         if (n + strlen(args[i]) + 2 > sizeof line) unsupported("length of a command line");
         n += (size_t)sprintf(line + n, "%s%s", i ? " " : "", args[i]);
