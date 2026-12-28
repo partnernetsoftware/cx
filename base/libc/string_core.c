@@ -54,14 +54,16 @@ void *memchr(const void *p, int c, unsigned long n) {
  return 0;
 }
 void *memcpy(void *p, const void *q, unsigned long n);
-/* Blocks that do not overlap go to memcpy. Overlapping ones are moved away from the overlap
- * (upward target: from the top down) in pieces that are each a copy between blocks that do not
- * overlap: pieces as long as the distance when that is 256 bytes or more, else 256-byte pieces
- * by way of a buffer of this function. Nothing here needs memcpy to copy in a given order. */
+/* The destination starts below the source. Tape can use its forward copy
+ * kernel here; a host C memcpy would require disjoint ranges. */
+static void __cx_move_forward(unsigned char *d, const unsigned char *s, unsigned long n) {
+ for (unsigned long i = 0; i < n; i++) d[i] = s[i];
+}
 void *memmove(void *p, const void *q, unsigned long n) {
  unsigned char *d = p; const unsigned char *s = q; unsigned char t[256];
- unsigned long k, i = 0;
+ unsigned long k;
  if ((unsigned long)d > (unsigned long)s) {
+  /* Copy backwards in disjoint pieces, staging only close upward moves. */
   k = (unsigned long)d - (unsigned long)s;
   if (k >= n) { memcpy(d, s, n); return p; }
   if (k >= 256) {
@@ -72,14 +74,6 @@ void *memmove(void *p, const void *q, unsigned long n) {
    memcpy(t, s, n); memcpy(d, t, n);
   }
  } else if ((unsigned long)d < (unsigned long)s) {
-  k = (unsigned long)s - (unsigned long)d;
-  if (k >= n) { memcpy(d, s, n); return p; }
-  if (k >= 256) {
-   while (n - i >= k) { memcpy(d + i, s + i, k); i += k; }
-   memcpy(d + i, s + i, n - i);
-  } else {
-   while (n - i >= 256) { memcpy(t, s + i, 256); memcpy(d + i, t, 256); i += 256; }
-   memcpy(t, s + i, n - i); memcpy(d + i, t, n - i);
-  }
+  __cx_move_forward(d, s, n);
  }
  return p; }
