@@ -12,11 +12,13 @@
  *     DeleteFileW MoveFileExW MoveFileExA GetFileAttributesW GetFileAttributesA GetFileInformationByHandle GetCurrentDirectoryW
  *     FindFirstFileW FindNextFileW FindClose GetProcessHeap HeapAlloc HeapReAlloc HeapFree MultiByteToWideChar WideCharToMultiByte
  *     GetEnvironmentVariableA SetEnvironmentVariableA LoadLibraryA GetProcAddress FreeLibrary GetCurrentProcessId
+ *     CreateThread GetExitCodeThread WaitForSingleObject CreateProcessA
  *     GetTickCount GetTickCount64 Sleep QueryPerformanceCounter QueryPerformanceFrequency GetSystemTimeAsFileTime SystemFunction036
  *   C runtime: _write _read _wopen _open_osfhandle _get_osfhandle _close _lseeki64 _chsize_s _commit _isatty _unlink _setmode
  *     _set_fmode puts putchar fflush malloc calloc realloc free exit _configure_narrow_argv __p___argc __p___argv _errno
  *     _set_invalid_parameter_handler strlen strcmp strncmp memcpy memmove memset memcmp getenv qsort _time64 _localtime64
- *     _gmtime64 _mktime64 _wstat64 _waccess _wmkdir _wrmdir _wchmod _wchdir
+ *     _gmtime64 _mktime64 _wstat64 _waccess _wmkdir _wrmdir _wchmod _wchdir _spawnve _spawnvpe _putenv_s _initterm
+ *     _initialize_narrow_environment
  * A call of any other import, or of one of these with a value it does not handle, ends the run with a message.
  *
  * Exit status: the program's; 96 when it reaches a system call instruction, which Windows does not have; 97 for an import
@@ -32,6 +34,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -270,6 +273,67 @@ static long k_find_first(const wide *w, void *to) {
 static int k_find_next(long d, void *to) { return found((DIR *)d, to); }
 static int k_find_close(long d) { return !closedir((DIR *)d); }
 
+
+/* the thread runs to its end at once; its handle is the place of its exit code */
+static void *k_thread(void *security, unsigned long stack, unsigned (*entry)(void *), void *argument, unsigned flags, unsigned *id) {
+    static unsigned code;
+    if (security || stack || flags || id) unsupported("CreateThread");
+    code = entry(argument);
+    return &code;
+}
+static int k_thread_code(unsigned *thread, unsigned *code) { *code = *thread; return 1; }
+static unsigned k_wait(void *thread, unsigned ms) { return 0; }
+/* only the start of a program that is not there: the last arguments come on the stack */
+static int k_process(const char *path, char *line, void *a, void *b, int inherit, unsigned flags, void *env, const char *dir, unsigned *start, void *made) {
+    if (!path || !access(path, F_OK) || !start || *start != 104 || !made) unsupported("CreateProcessA");
+    last_error = 2;
+    return 0;
+}
+static void c_initterm(void (**at)(void), void (**end)(void)) { for (; at < end; at++) if (*at) (*at)(); }
+static int c_narrow_env(void) { return 0; }
+
+/* The UCRT joins the arguments with one space each and nothing else; the start of the child splits the line at spaces and tabs
+ * outside quotes: 2n \ before a quote are n of them, one more makes the quote a character. */
+int main(int argc, char **argv);
+static int c_putenv(const char *name, const char *value) { return *value ? setenv(name, value, 1) : unsetenv(name); }
+static long c_spawnve(int mode, const char *path, char **args, char **env) {
+    static char line[32768], text[32768], *to[256];
+    size_t n = 0;
+    if (mode || !strchr(path, '/')) unsupported("_spawnve");
+    if (access(path, R_OK)) return -1;
+    for (int i = 0; args[i]; i++) {
+        if (n + strlen(args[i]) + 2 > sizeof line) unsupported("length of a command line");
+        n += (size_t)sprintf(line + n, "%s%s", i ? " " : "", args[i]);
+    }
+    fflush(0);
+    int pid = fork(), status;
+    if (pid) return pid < 0 || waitpid(pid, &status, 0) != pid ? -1 : WIFEXITED(status) ? WEXITSTATUS(status) : 99;
+    char *p = line, *o = text;
+    int count = 1;
+    to[0] = "win_a64_run";
+    for (;;) {
+        int in = 0;
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        if (count == 255) unsupported("number of arguments");
+        to[count++] = o;
+        for (; *p && (in || (*p != ' ' && *p != '\t')); p++) {
+            int back = 0;
+            while (*p == '\\') back++, p++;
+            if (*p != '"') { while (back--) *o++ = '\\'; if (!*p || (!in && (*p == ' ' || *p == '\t'))) break; *o++ = *p; continue; }
+            for (int i = 0; i < back / 2; i++) *o++ = '\\';
+            if (back & 1) *o++ = '"';
+            else in = !in;
+        }
+        *o++ = 0;
+    }
+    to[count] = 0;
+    if (env) environ = env;
+    munmap(base, image_size);
+    last_error = 0;
+    exit(main(count, to)); /* loads the image again */
+}
+
 static const struct { const char *name; void *function; char kind; } known[] = {
     I("GetTickCount", k_ticks32),
     P("FindFirstFileW", k_find_first), I("FindNextFileW", k_find_next), I("FindClose", k_find_close),
@@ -293,6 +357,9 @@ static const struct { const char *name; void *function; char kind; } known[] = {
     I("_configure_narrow_argv", c_narrow_argv), P("__p___argc", c_argc), P("__p___argv", c_argv), P("_errno", c_errno),
     P("_set_invalid_parameter_handler", c_handler), P("strlen", strlen), I("strcmp", strcmp), I("strncmp", strncmp), P("memcpy", memcpy),
     P("memmove", memmove), P("memset", memset), I("memcmp", memcmp), P("getenv", getenv), V("qsort", qsort), P("_time64", time),
+    P("CreateThread", k_thread), I("GetExitCodeThread", k_thread_code), I("WaitForSingleObject", k_wait), {"CreateProcessA", k_process, 0},
+    V("_initterm", c_initterm), I("_initialize_narrow_environment", c_narrow_env),
+    P("_spawnve", c_spawnve), P("_spawnvpe", c_spawnve), I("_putenv_s", c_putenv),
     P("_localtime64", c_local), P("_gmtime64", c_utc), P("_mktime64", mktime)};
 
 static void *guarded(void *f, char kind);
@@ -343,8 +410,10 @@ static void trap(int sig, siginfo_t *info, void *context) {
             c->uc_mcontext.regs[30] - (unsigned long)base, at, c->uc_mcontext.sp, stack_done);
     _exit(99);
 }
-/* A function of the system may leave any value in the registers that a call may change, and in the upper half of a 32-bit result. */
+/* A function of the system may leave any value in the registers that a call may change, and in the upper half of a 32-bit result.
+ * One without a kind has arguments on the stack, which the code here would move: it is called as it is. */
 static void *guarded(void *f, char kind) {
+    if (!kind) return f;
     static unsigned upper;
     if (!upper) {
         const char *v = getenv("WIN_A64_UPPER");

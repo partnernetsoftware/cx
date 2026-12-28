@@ -1,6 +1,7 @@
 #pragma cx module cx_tape_codec
 #pragma cx use cx_tape_opset_gen
 #pragma cx use compiler.cx_embed
+#pragma cx use compiler.cx_pe64_rets_gen
 #pragma cx use compiler.cx_cli_host
 
 /* Shared text instructions and lowering support. */
@@ -408,6 +409,16 @@ struct TapeUnwind { int off, len; unsigned char info[96]; };
 static const unsigned char tape_win64_body_unwind[12] = {
     0x01, 0x00, 0x03, 0x00, 0x00, 0x94, 0x01, 0x00, 0x00, 0x0a, 0x00, 0x00};
 
+/* The imports a program names, in the order they were met.  Copies: a fixup added later may move the names. */
+enum { TAPE_WIN_IMPORTS = 64 };
+struct TapeWinImports {
+    char names[TAPE_WIN_IMPORTS][64];
+    const char *list[TAPE_WIN_IMPORTS];
+    int n;
+    /* the code that loads a slot, and its import, or -1 - the offset of a slot of the fixed directory */
+    int at[TAPE_WIN_IMPORTS], of[TAPE_WIN_IMPORTS], loads;
+};
+
 struct TapeImage {
     unsigned char *code;
     int len, cap, overflow, entry_fix, has_linux_syscall;
@@ -419,9 +430,8 @@ struct TapeImage {
     struct TapeLowerData ro; /* read-only, never executable */
     struct TapeLowerLabels labels;
     struct TapeLowerFixes fixes;
-    /* win/x86_64 PE: kernel32.dll imports named by the program (__cxw4.<name> calls), in IAT order */
-    const char *const *win_imports;
-    int win_import_n;
+    /* PE: the imports named by the program */
+    struct TapeWinImports *win; /* owned; 0 for another system */
     /* PE unwind records by code offset (owned); ARM64 emits them in address order. */
     struct TapeUnwind *unwinds;
     int unwind_n, unwind_cap;
@@ -868,29 +878,57 @@ static uint32_t pe64_ucrt_iat_off_by_idx(int idx) {
     return 0u;
 }
 
-/* Program-named kernel32.dll imports (plans/win64-unannotated-fnptr-abi-design.md T1) live in a block at
- * .rdata + 0xa00 on win/x86_64: a copy of the fixed import directory plus one more kernel32.dll descriptor
- * and the null terminator, then that descriptor's IAT, ILT, DLL name and hint/name entries.  Programs
- * without such imports keep the fixed layout byte for byte. */
-enum { PE64_EXT_BASE = 0xa00, PE64_EXT_DIR = ((PE64_UCRT_DLLS + 3) * 20 + 7) / 8 * 8 };
+/* Imports the program names (plans/win64-unannotated-fnptr-abi-design.md T1) live in a block at
+ * .rdata + 0xa00: a copy of the fixed import directory plus one more kernel32.dll descriptor, one of ucrtbase.dll
+ * when the C runtime has some of the names, and the null terminator, then an IAT and an ILT of each, the DLL names and
+ * the hint/name entries.  Programs without such imports keep the fixed layout byte for byte. */
+enum { PE64_EXT_BASE = 0xa00 };
 
-uint32_t tape_pe64_ext_iat_off(int idx) {
-    return (uint32_t)PE64_EXT_BASE + (uint32_t)PE64_EXT_DIR + (uint32_t)idx * 8u;
-}
-
-/* The block names kernel32.dll alone, whose functions start with a capital but for these; an image that takes
- * any other name from it does not load. */
+/* The block names kernel32.dll and ucrtbase.dll, and an image that takes any other name from them does not load.
+ * The functions of the first start with a capital but for these. */
 static int pe64_kernel_name(const char *name) {
     return (name[0] >= 'A' && name[0] <= 'Z') || !strncmp(name, "lstr", 4) || !strncmp(name, "_l", 2) ||
            !strcmp(name, "_hread") || !strcmp(name, "_hwrite");
 }
 
-/* bytes of the block for N imports NAMES; 0 if a name is no kernel32.dll function or longer than 255 bytes */
+/* the C runtime has NAME, by the import table of facts/libc-bridge.tsv */
+static int pe64_crt_name(const char *name) {
+    int args;
+    return !(name[0] >= 'A' && name[0] <= 'Z') && pe64_import_ret_gen(name, &args) != 0;
+}
+
+int tape_pe64_import_known(const char *name) { return pe64_crt_name(name) || pe64_kernel_name(name); }
+
+/* The name under which the C runtime exports a function that CX calls NAME. */
+const char *tape_pe64_export_name(const char *name) {
+    static const char *const other[][2] = {{"mktime", "_mktime64"}, {"time", "_time64"}, {"_ux_errno", "_errno"}, {"__rename", "rename"}};
+    for (unsigned i = 0; i < sizeof other / sizeof *other; i++) if (!strcmp(name, other[i][0])) return other[i][1];
+    return name;
+}
+
+static int pe64_ext_crt_count(const char *const *names, int n) {
+    int count = 0;
+    for (int i = 0; i < n; i++) count += pe64_crt_name(names[i]);
+    return count;
+}
+
+/* the bytes of the directory of the block when CRT of its names come from ucrtbase.dll */
+static uint32_t pe64_ext_dir(int crt) { return (uint32_t)((PE64_UCRT_DLLS + 3 + (crt != 0)) * 20 + 7) / 8 * 8; }
+
+/* The slot of import IDX of the N at NAMES: those of kernel32.dll first, a null slot, then those of ucrtbase.dll. */
+uint32_t tape_pe64_ext_iat_off(const char *const *names, int n, int idx) {
+    int crt = pe64_ext_crt_count(names, n), own = pe64_crt_name(names[idx]), before = pe64_ext_crt_count(names, idx);
+    int slot = own ? n - crt + 1 + before : idx - before;
+    return (uint32_t)PE64_EXT_BASE + pe64_ext_dir(crt) + (uint32_t)slot * 8u;
+}
+
+/* bytes of the block for N imports NAMES; 0 if neither library has a name or it is longer than 255 bytes */
 static size_t pe64_ext_size(const char *const *names, int n) {
-    size_t sz = (size_t)PE64_EXT_DIR + (size_t)(n + 1) * 16u + 14u;
+    int crt = pe64_ext_crt_count(names, n);
+    size_t sz = (size_t)pe64_ext_dir(crt) + (size_t)(n + 1 + (crt != 0)) * 16u + 14u + (crt ? 14u : 0u);
     for (int i = 0; i < n; i++) {
         size_t l = strlen(names[i]);
-        if (!pe64_kernel_name(names[i])) {
+        if (!tape_pe64_import_known(names[i])) {
             fprintf(stderr, "cx: CXM-win-import-unknown: %s is declared, but neither the program nor kernel32.dll has it\n", names[i]);
             return 0;
         }
@@ -903,13 +941,41 @@ static size_t pe64_ext_size(const char *const *names, int n) {
 int tape_pe64_crt_iat_off(const char *name) {
     if (!name || !name[0]) return -1;
     if (!strncmp(name, "__cxu.", 6)) name += 6;
-    if (strcmp(name, "mktime") == 0) name = "_mktime64";
-    else if (strcmp(name, "time") == 0) name = "_time64";
-    else if (strcmp(name, "_ux_errno") == 0) name = "_errno";
+    name = tape_pe64_export_name(name);
     for (int i = 0; i < PE64_UCRT_NAMES; i++) {
         if (strcmp(name, g_pe64_ucrt_names[i]) == 0) return (int)pe64_ucrt_iat_off_by_idx(i);
     }
     return -1;
+}
+
+/* The index of NAME among the imports of the program, entered when new; -1 when the table is full. */
+int tape_pe64_import_slot(struct TapeWinImports *w, const char *name) {
+    int k = 0;
+    name = tape_pe64_export_name(name);
+    while (k < w->n && strcmp(w->list[k], name)) k++;
+    if (k < w->n) return k;
+    if (k == TAPE_WIN_IMPORTS || strlen(name) >= sizeof w->names[0]) return -1;
+    strcpy(w->names[k], name);
+    w->list[k] = w->names[k];
+    w->n++;
+    return k;
+}
+
+/* AT in the code loads the slot of the import NAME. */
+int tape_pe64_import_load(struct TapeWinImports *w, const char *name, int at) {
+    int fixed = tape_pe64_crt_iat_off(name), k = fixed >= 0 ? -1 - fixed : tape_pe64_import_slot(w, name);
+    if (w->loads == TAPE_WIN_IMPORTS || (fixed < 0 && k < 0)) {
+        fprintf(stderr, "REFUSE tape-lower: more than %d Win32 imports\n", TAPE_WIN_IMPORTS);
+        return -1;
+    }
+    w->at[w->loads] = at;
+    w->of[w->loads++] = k;
+    return 0;
+}
+
+uint32_t tape_pe64_load_slot(const struct TapeWinImports *w, int load) {
+    int k = w->of[load];
+    return k < 0 ? (uint32_t)(-1 - k) : tape_pe64_ext_iat_off(w->list, w->n, k);
 }
 
 int tape_pe64_win32_import_kind(const char *name) {
@@ -1040,8 +1106,8 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
         }
     }
     size_t ext_sz = 0;
-    if (e->win_import_n > 0) {
-        ext_sz = pe64_ext_size(e->win_imports, e->win_import_n);
+    if (e->win && e->win->n > 0) {
+        ext_sz = pe64_ext_size(e->win->list, e->win->n);
         if (!ext_sz) { free(pd_offs); return -1; }
         rdata_raw = pe_align((size_t)PE64_EXT_BASE + ext_sz, 0x200u);
         rdata_vsz = pe_align(rdata_raw, 0x1000u);
@@ -1185,7 +1251,7 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
     /* Data directories (at opt + 112) */
     /* Dynamic pdata_sz computed above from per-function intervals. */
     tape_put_u32(opt + 112 + 1 * 8, imports);
-    tape_put_u32(opt + 112 + 1 * 8 + 4, (uint32_t)(PE64_UCRT_DLLS + (ext_sz ? 3 : 2)) * 20u);
+    tape_put_u32(opt + 112 + 1 * 8 + 4, (uint32_t)(PE64_UCRT_DLLS + (ext_sz ? 3 + (pe64_ext_crt_count(e->win->list, e->win->n) != 0) : 2)) * 20u);
     tape_put_u32(opt + 112 + 2 * 8, rsrc_rva);          tape_put_u32(opt + 112 + 2 * 8 + 4, rsrc_sz); /* Resource */
     tape_put_u32(opt + 112 + 3 * 8, pdata_rva);         tape_put_u32(opt + 112 + 3 * 8 + 4, pdata_sz); /* Exception */
     tape_put_u32(opt + 112 + 5 * 8, reloc_blk_sz ? reloc_rva : 0u);
@@ -1293,21 +1359,25 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
         free(pe); free(sorted_rvas); return -1;
     }
     if (ext_sz) {
-        int n = e->win_import_n;
-        uint32_t x = PE64_EXT_BASE, iat = tape_pe64_ext_iat_off(0), ilt = iat + (uint32_t)(n + 1) * 8u;
-        uint32_t s = ilt + (uint32_t)(n + 1) * 8u;
+        int n = e->win->n, crt = pe64_ext_crt_count(e->win->list, n);
+        uint32_t x = PE64_EXT_BASE, iat = x + pe64_ext_dir(crt), slots = (uint32_t)(n + 1 + (crt != 0)) * 8u;
+        uint32_t s = iat + 2u * slots;
         memcpy(rd + x, rd + 0x40, (size_t)(PE64_UCRT_DLLS + 1) * 20u);
         unsigned char *d = rd + x + (PE64_UCRT_DLLS + 1) * 20;
-        tape_put_u32(d + 0, rdata_rva + ilt);
-        tape_put_u32(d + 12, rdata_rva + s);
-        tape_put_u32(d + 16, rdata_rva + iat);
-        memcpy(rd + s, "kernel32.dll", 13);
-        s += 14u;
+        for (int lib = 0; lib < 1 + (crt != 0); lib++, d += 20) {
+            uint32_t first = iat + (lib ? (uint32_t)(n - crt + 1) * 8u : 0u);
+            tape_put_u32(d + 0, rdata_rva + first + slots);
+            tape_put_u32(d + 12, rdata_rva + s);
+            tape_put_u32(d + 16, rdata_rva + first);
+            memcpy(rd + s, lib ? "ucrtbase.dll" : "kernel32.dll", 13);
+            s += 14u;
+        }
         for (int i = 0; i < n; i++) {
-            size_t l = strlen(e->win_imports[i]);
-            tape_put_u64(rd + iat + (uint32_t)i * 8u, rdata_rva + s);
-            tape_put_u64(rd + ilt + (uint32_t)i * 8u, rdata_rva + s);
-            memcpy(rd + s + 2u, e->win_imports[i], l + 1u);
+            size_t l = strlen(e->win->list[i]);
+            uint32_t slot = tape_pe64_ext_iat_off(e->win->list, n, i);
+            tape_put_u64(rd + slot, rdata_rva + s);
+            tape_put_u64(rd + slot + slots, rdata_rva + s);
+            memcpy(rd + s + 2u, e->win->list[i], l + 1u);
             s += (uint32_t)((2u + l + 1u + 1u) & ~(size_t)1u);
         }
         if (s != PE64_EXT_BASE + ext_sz) { free(pe); free(sorted_rvas); return -1; }
@@ -2212,12 +2282,25 @@ int tape_lower_centry_target(const struct TapeLowerFixes *f, const struct TapeLo
     return 1;
 }
 
+/* The platform entry ENTRY, a prefix and a shape before the name, belongs to a function that the program does not
+ * define: an import has the platform convention itself, so its value is a jump through its slot, of any shape and one
+ * for each name.  Its label goes to LABEL.  0: the program defines it, or no library has it. */
+int tape_pe64_import_value(const struct TapeLowerLabels *labels, const char *entry, const char **name, char label[80]) {
+    const char *dot = strrchr(entry, '.');
+    if (tape_lower_label_find(labels, entry) >= 0 || !dot || tape_lower_label_find(labels, dot + 1) >= 0) return 0;
+    *name = dot + 1;
+    if (tape_pe64_crt_iat_off(*name) < 0 && !tape_pe64_import_known(tape_pe64_export_name(*name))) return 0;
+    snprintf(label, 80, "__cxwa.%s", tape_pe64_export_name(*name));
+    return strlen(label) < 64;
+}
+
 void tape_image_free(struct TapeImage *e) {
     tape_lower_data_free(&e->data);
     tape_lower_data_free(&e->text);
     tape_lower_data_free(&e->ro);
     free(e->unwinds);
     free(e->framed);
+    free(e->win);
     free(e->labels.slots);
     free(e->fixes.entries);
     free(e->code);
