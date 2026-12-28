@@ -1,4 +1,5 @@
-/* Usage: check-tape-runtime-names CX [KIND | images | windows]
+/* Usage: check-tape-runtime-names CX [KIND | images | windows | --values | --keep-values | --value=NAME]
+ * --values checks library function pointers, --keep-values also keeps sources, images and observations.
  * With a kind of entity only its programs run, with "images" only the comparison of images, with "windows" only that of
  * functions on the two Windows targets.
  * The runtime that the Tape front adds to a program calls its own functions, whatever the program names after them.
@@ -238,22 +239,301 @@ static int same_image(const char *cx, const char *dir, int kind, const char *tar
     return ok;
 }
 
+static const char *const targets[] = {"lnx/x86_64", "lnx/arm64", "osx/x86_64", "osx/arm64", "win/x86_64", "win/arm64"};
+static const char probe_path[] = "facts/tape-value-probes.tsv";
+enum { PAIR, EXITS, ABORTS, BATCH = 32 };
+struct Probe {
+    char *name, *setup, *args, *observe, *finish, *targets;
+    int mode, varargs;
+};
+static struct Probe *probes;
+static int nprobes;
+
+static int probe_index(const char *name, int len) {
+    for (int i = 0; i < nprobes; i++)
+        if ((int)strlen(probes[i].name) == len && !memcmp(probes[i].name, name, (size_t)len)) return i;
+    return -1;
+}
+
+/* The sets overlap. Check membership, not counts, and also exercise additional
+ * rows (for instance static functions supplied by the math header). */
+static int probe_coverage(void) {
+    char *text = read_text("src/cx_tape_front.cx", 0);
+    int ok = 1;
+    for (int t = 0; t < 6; t++) {
+        const char *key = t == 5 ? " fe_kernel_calls[] = {" :
+                          t == 4 ? "static const struct FeLibraryValue fe_library_values[] = {" : tables[t];
+        char *p = text ? strstr(text, key) : 0, *end = p ? strstr(p, "\n};") : 0;
+        int found = 0;
+        while (end && (p = strstr(p, "{\"")) && p < end) {
+            p += 2;
+            int len = 0;
+            while (in_name((unsigned char)p[len])) len++;
+            if (!len || p[len] != '"') {
+                fprintf(stderr, "TAPE_VALUES malformed entry in %s near %.60s\n", key, p);
+                ok = 0;
+                break;
+            }
+            if (t != 4 && !strncmp(p, "__", 2)) continue;
+            if (t == 5) {
+                char *last = strchr(p, '}');
+                if (!last || last >= end) return 0;
+                if (last[-1] == '3') continue; /* private runtime imports */
+            }
+            found++;
+            if (probe_index(p, len) < 0) {
+                fprintf(stderr, "TAPE_VALUES missing %.*s in %s (from %s)\n", len, p, probe_path, key);
+                ok = 0;
+            }
+        }
+        if (!found) { fprintf(stderr, "TAPE_VALUES cannot read src/cx_tape_front.cx table %s\n", key); ok = 0; }
+    }
+    free(text);
+    if (probe_index("sqrt", 4) < 0 || probe_index("sqrtf", 5) < 0) {
+        fprintf(stderr, "TAPE_VALUES require both sqrt and sqrtf in %s\n", probe_path);
+        ok = 0;
+    }
+    return ok;
+}
+
+static int probe_row(char *line) {
+    char *field[6];
+    for (int i = 0; i < 6; i++) {
+        field[i] = line;
+        char *tab = strchr(line, '\t');
+        if ((tab != 0) != (i < 5) || !*line || tab == line) return 0;
+        if (tab) { *tab = 0; line = tab + 1; }
+    }
+    if (strlen(field[0]) >= NAME || isdigit((unsigned char)*field[0])) return 0;
+    for (char *p = field[0]; *p; p++) if (!in_name((unsigned char)*p)) return 0;
+    if (probe_index(field[0], (int)strlen(field[0])) >= 0) {
+        fprintf(stderr, "TAPE_VALUES duplicate name %s\n", field[0]);
+        return 0;
+    }
+    struct Probe *q = &probes[nprobes++];
+    q->name = field[0];
+    q->setup = strcmp(field[1], "-") ? field[1] : "";
+    q->args = strcmp(field[2], "-") ? field[2] : "";
+    q->observe = field[3];
+    q->finish = strcmp(field[4], "-") ? field[4] : "";
+    q->targets = field[5];
+    q->varargs = has_word(q->setup, "tv_last");
+    q->mode = !strcmp(q->observe, "EXIT") ? EXITS : !strcmp(q->observe, "ABORT") ? ABORTS : PAIR;
+    char *at = strchr(q->observe, '@');
+    if (q->mode == PAIR && (!at || strchr(at + 1, '@'))) return 0;
+    if (!strncmp(q->setup, "extern ", 7) && !strchr(q->setup, ';')) return 0;
+    if (strcmp(q->targets, "all"))
+        for (char *p = q->targets; *p; p++) if (!strchr("low", *p) || strchr(p + 1, *p)) return 0;
+    return 1;
+}
+
+static int parse_probes(char *text) {
+    if (!text) return 0;
+    size_t rows = 1;
+    for (const char *s = text; *s; s++) if (*s == '\n') rows++;
+    probes = calloc(rows, sizeof *probes);
+    if (!probes) return 0;
+    int line = 0;
+    for (char *p = text; p && *p; ) {
+        char *next = strchr(p, '\n');
+        if (next) *next++ = 0;
+        size_t len = strlen(p);
+        if (len && p[len-1] == '\r') p[len-1] = 0;
+        line++;
+        if (line == 1 ? strcmp(p, "name\tsetup\targs\tobserve\tfinish\ttargets") != 0 : !probe_row(p)) {
+            fprintf(stderr, "TAPE_VALUES invalid %s:%d near %.80s\n", probe_path, line, p);
+            return 0;
+        }
+        p = next;
+    }
+    if (!nprobes) { fprintf(stderr, "TAPE_VALUES cannot read probes from %s\n", probe_path); return 0; }
+    return probe_coverage();
+}
+
+/* Terminating calls run in separate images, checking both exit statuses. */
+static void probe_functions(FILE *f, struct Probe *q, int side) {
+    char *name = q->name, *setup = q->setup;
+    if (!strncmp(setup, "extern ", 7)) {
+        char *after = strchr(setup, ';') + 1;
+        fprintf(f, "%.*s\n", (int)(after - setup), setup);
+        setup = after;
+    }
+    if (side != 0) fprintf(f, "static __typeof__(&%s) tv_table_%s[2] = {%s, &%s};\n", name, name, name, name);
+    for (int k = 0; k < 2; k++) {
+        if (side >= 0 && side != k) continue;
+        fprintf(f, "static long tv_%d_%s(", k, name);
+        if (k) fprintf(f, "__typeof__(&%s) tv_fn", name);
+        if (q->varargs) fprintf(f, "%sint tv_last, ...", k ? ", " : "");
+        else if (!k) fputs("void", f);
+        fprintf(f, ") {\n%s\nlong tv_result = (long)(", setup);
+        const char *expr = q->mode == PAIR ? q->observe : "(@, 0)";
+        const char *at = strchr(expr, '@');
+        const char *call = k ? "tv_fn" : name;
+        fprintf(f, "%.*s%s(%s)%s);\n", (int)(at - expr), expr, call, q->args, at + 1);
+        /* Additional calls in the same probe use the same route. */
+        const char *rest = q->finish;
+        while ((at = strchr(rest, '@'))) {
+            fprintf(f, "%.*s%s", (int)(at - rest), rest, call);
+            rest = at + 1;
+        }
+        fprintf(f, "%s\nreturn tv_result;\n}\n", rest);
+    }
+}
+
+static int write_probes(const char *src, char os, struct Probe **batch, int count, int side) {
+    FILE *f = fopen(src, "wb");
+    if (!f) return 0;
+    fputs("#include <stdio.h>\n#include <stdlib.h>\n#include <stdarg.h>\n#include <stdint.h>\n#include <string.h>\n"
+          "#include <ctype.h>\n#include <math.h>\n#include <time.h>\n#include <errno.h>\n#include <unistd.h>\n"
+          "#include <fcntl.h>\n#include <sys/types.h>\n#include <sys/stat.h>\n#include <sys/time.h>\n#include <signal.h>\n"
+          "#include <dirent.h>\n#include <termios.h>\n#include <sys/socket.h>\n#include <sys/ioctl.h>\n#include <netdb.h>\n"
+          "#include <arpa/inet.h>\n#include <poll.h>\n", f);
+    if (os == 'w') fputs("#include <winsock2.h>\n", f);
+    else fputs("#include <sys/mman.h>\n#include <sys/mount.h>\n#include <sys/wait.h>\n", f);
+    if (os == 'o') fputs("#include <sys/sysctl.h>\n", f);
+    fputs("static int tv_cmp(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }\n"
+          "static void tv_done(void) {}\n", f);
+    for (int i = 0; i < count; i++) probe_functions(f, batch[i], side);
+    fputs("int main(void) {\n", f);
+    for (int i = 0; i < count; i++) {
+        struct Probe *q = batch[i];
+        char *name = q->name;
+        fputs("{\n", f);
+        if (side != 0)
+            fprintf(f, "if (!tv_table_%s[0] || tv_table_%s[0] != &%s || tv_table_%s[1] != %s) "
+                    "{ puts(\"pointer mismatch: %s\"); return 101; }\n", name, name, name, name, name, name);
+        if (side != 1) fprintf(f, "long a = tv_0_%s(%s);\n", name, q->varargs ? "0" : "");
+        if (side != 0) fprintf(f, "long b = tv_1_%s(tv_table_%s[0]%s);\n", name, name, q->varargs ? ", 0" : "");
+        if (side < 0) fprintf(f, "printf(\"%s %%ld %%ld\\n\", a, b);\nif (a != b) return 102;\n", name);
+        fputs("}\n", f);
+    }
+    if (side < 0) fputs("puts(\"TAPE_VALUES_DONE\");\n", f);
+    fprintf(f, "return %d;\n}\n", batch[0]->mode == EXITS ? 103 : 0);
+    return !fclose(f);
+}
+
+static int probe_image(const char *cx, const char *dir, int t, const char *runner, struct Probe **batch, int count, int side) {
+    const char *target = targets[t];
+    char src[1100], bin[1080], work[1100], log[1100];
+    snprintf(bin, sizeof bin, "%s/%d-%s-%s", dir, t, batch[0]->name, side < 0 ? "pair" : side ? "indirect" : "direct");
+    snprintf(src, sizeof src, "%s.c", bin);
+    snprintf(log, sizeof log, "%s.log", bin);
+    snprintf(work, sizeof work, "%s.work", bin);
+    if (!write_probes(src, *target, batch, count, side)) {
+        fprintf(stderr, "TAPE_VALUES cannot write %s\n", src);
+        return 0;
+    }
+    char *build[] = {(char *)cx, "--via-tape", "-b", (char *)target, src, "-o", bin, 0};
+    char *out = 0;
+    size_t n = 0;
+    int rc = cx_runv_timeout(build, 60, &out, &n);
+    /* Recheck the direct baseline too. A newly available target must acquire
+     * a pointer test even if the target mask in the table has not changed. */
+    int excluded = side == 0 && batch[0]->mode == PAIR;
+    int run = !rc && !excluded && t < 2;
+    int ok = excluded ? rc == 1 : !rc;
+    if (run) {
+        free(out); out = 0; n = 0;
+        char *av[] = {"/bin/sh", "-c", "ulimit -c 0 && cd \"$1\" && shift && exec \"$@\" </dev/null", "sh", work,
+                      runner ? (char *)runner : bin, runner ? bin : 0, 0};
+        rc = mkdir(work, 0700) ? -1 : cx_runv_timeout(av, 20, &out, &n);
+        const char done[] = "TAPE_VALUES_DONE\n";
+        ok = side >= 0 ? rc == (batch[0]->mode == ABORTS ? 134 : 37) :
+             !rc && n >= sizeof done - 1 && !memcmp(out + n - (sizeof done - 1), done, sizeof done - 1);
+        cx_rmtree(work);
+    }
+    FILE *f = fopen(log, "wb");
+    if (f) {
+        fprintf(f, "%s %s rc=%d\n", target, run ? "run" : "build", rc);
+        if (n && fwrite(out, 1, n, f) != n) ok = 0;
+        if (fclose(f)) ok = 0;
+    } else ok = 0;
+    if (!ok) {
+        size_t start = run && n > 500 ? n - 500 : 0;
+        fprintf(stderr, "TAPE_RUNTIME_NAMES DIFF values target=%s %s rc=%d src=%s\n%.*s\n", target, run ? "run" : "build",
+                rc, src, (int)(n > 500 ? 500 : n), out ? out + start : "");
+    }
+    free(out);
+    return ok;
+}
+
+static int check_values(const char *cx, const char *dir, const char *arm, int x64, const char *only) {
+    char *text = read_text(probe_path, 0);
+    if (!parse_probes(text)) { free(probes); free(text); return 0; }
+    if (only) {
+        int i = probe_index(only, (int)strlen(only));
+        if (i < 0) {
+            fprintf(stderr, "TAPE_VALUES unknown function %s\n", only);
+            free(probes);
+            free(text);
+            return 0;
+        }
+        probes[0] = probes[i];
+        nprobes = 1;
+    }
+    int ok = 1;
+    for (int t = 0; t < 6; t++) {
+        const char *runner = t == 1 ? arm : !t && !x64 ? "qemu-x86_64-static" : 0;
+        struct Probe *batch[BATCH];
+        int count = 0, pass = 0, total = 0, unavailable = 0;
+        for (int i = 0; i <= nprobes; i++) {
+            if (i < nprobes) {
+                struct Probe *q = &probes[i];
+                if (strcmp(q->targets, "all") && !strchr(q->targets, *targets[t])) {
+                    if (probe_image(cx, dir, t, runner, &q, 1, 0)) unavailable++;
+                    continue;
+                }
+                total++;
+                if (q->mode != PAIR) {
+                    int good = 1;
+                    for (int side = 0; side < 2; side++) good &= probe_image(cx, dir, t, runner, &q, 1, side);
+                    pass += good;
+                    continue;
+                }
+                batch[count++] = q;
+            }
+            if (count && (count == BATCH || i == nprobes)) {
+                if (probe_image(cx, dir, t, runner, batch, count, -1)) pass += count;
+                count = 0;
+            }
+        }
+        printf("TAPE_VALUES target=%s names=%d/%d compile_only=%d direct_refused=%d/%d\n",
+               targets[t], pass, total, t < 2 ? 0 : total, unavailable, nprobes - total);
+        if ((!only && !total) || pass != total || total + unavailable != nprobes) ok = 0;
+    }
+    printf("TAPE_VALUES %s rows=%d\n", ok ? "PASS" : "FAIL", nprobes);
+    free(probes);
+    free(text);
+    return ok;
+}
+
 int main(int argc, char **argv) {
-    const char *only = argc == 3 ? argv[2] : 0; /* a kind, "images" or "windows" */
-    int windows = only && !strcmp(only, "windows"), known = !only || windows || !strcmp(only, "images");
+    const char *only = argc == 3 ? argv[2] : 0;
+    int keep = only && !strcmp(only, "--keep-values");
+    const char *selector = only && !strncmp(only, "--value=", 8) ? only + 8 : 0;
+    int values = selector || keep || (only && !strcmp(only, "--values"));
+    int windows = only && !strcmp(only, "windows");
+    int known = !only || values || windows || !strcmp(only, "images");
     for (int k = 0; !known && k < (int)(sizeof kinds / sizeof kinds[0]); k++) known = !strcmp(only, kinds[k].id);
-    if ((argc != 2 && argc != 3) || !known) { fputs("usage: check-tape-runtime-names CX [KIND | images | windows]\n", stderr); return 2; }
+    if ((argc != 2 && argc != 3) || !known) { fputs("usage: check-tape-runtime-names CX [KIND | images | windows | --values | --keep-values | --value=NAME]\n", stderr); return 2; }
     const char *host = target_ref_host();
     int x64 = !strcmp(host, "lnx/x86_64");
     if (!x64 && strcmp(host, "lnx/arm64")) {
         fprintf(stderr, "TAPE_RUNTIME_NAMES requires a Linux host, got %s\n", host);
         return 2;
     }
-    if (!read_names()) { fputs("TAPE_RUNTIME_NAMES cannot read the tables of src/cx_tape_front.cx\n", stderr); return 2; }
+    if (!values && !read_names()) { fputs("TAPE_RUNTIME_NAMES cannot read the tables of src/cx_tape_front.cx\n", stderr); return 2; }
     char dir[960];
     if (gate_tmp(dir, sizeof dir, "cx-runtime-names")) return 2;
     const char *acc = 0, *runner = 0;
-    if (target_ref_select("lnx/arm64", &acc, &runner)) return 2;
+    if (target_ref_select("lnx/arm64", &acc, &runner)) { rmdir(dir); return 2; }
+    if (values) {
+        int ok = check_values(argv[1], dir, runner, x64, selector);
+        if (keep || !ok) fprintf(stderr, "TAPE_VALUES artifacts=%s\n", dir);
+        else cx_rmtree(dir);
+        if (ok) puts("TAPE_RUNTIME_NAMES PASS values");
+        return !ok;
+    }
     int pass = 0, total = 0, owned[MAX_NAMES] = {0}, used = 0;
     for (int p = 0; p < IMAGES; p++)
         for (int k = 0; k < (int)(sizeof kinds / sizeof kinds[0]); k++) {
@@ -261,13 +541,12 @@ int main(int argc, char **argv) {
             if (x64) total++, pass += one(argv[1], dir, p, k, "lnx/x86_64", 0, owned);
             total++, pass += one(argv[1], dir, p, k, "lnx/arm64", runner, owned);
         }
-    static const char *const targets[] = {"lnx/x86_64", "lnx/arm64", "osx/x86_64", "osx/arm64", "win/x86_64", "win/arm64"};
     int same = 0, images = 0;
     for (int k = 0; k < OBJECTS && (!only || windows || !strcmp(only, "images")); k++) {
         if (windows && strcmp(kinds[k].id, "function")) continue;
         for (int t = windows ? 4 : 0; t < 6; t++) images++, same += same_image(argv[1], dir, k, targets[t]);
     }
-    rmdir(dir);
+    cx_rmtree(dir);
     for (int i = 0; i < nnames; i++) used += owned[i];
     int ok = pass == total && same == images && (only || used == nnames);
     printf("TAPE_RUNTIME_NAMES %s programs=%d/%d images=%d/%d names=%d/%d a64_runner=%s\n", ok ? "PASS" : "FAIL", pass, total, same, images, used, nnames,

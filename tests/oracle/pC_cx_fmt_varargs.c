@@ -20,7 +20,6 @@ static char text[512];
 static double half(int a) { return a / 2.0; }
 static void show(int rc) { printf("%d [%s]\n", rc, text); }
 
-#ifndef __CX_LINUX_TAPE__ /* Tape names no function cx_fmt, keeps the cut text and does not test the destination */
 static int bad;
 static void check(int line, int rc, int want_rc, const char *want) {
     if (rc == want_rc && !strcmp(text, want)) return;
@@ -46,8 +45,9 @@ static void addresses(void) {
     check(__LINE__, p(text, sizeof text, "%d %g %s", 7, 5.5, "x"), 0, "7 5.5 x");
     check(__LINE__, (*q)(text, sizeof text, "%g %d", 6.5, p == q), 0, "6.5 1");
     check(__LINE__, p(text, 4, "%g", 123.25), 1, "");
+    check(__LINE__, p(0, 8, "x"), 1, "");
+    check(__LINE__, p(text, 0, "x"), 1, "");
 }
-#endif
 
 int main(void) {
     double d = -3.25;
@@ -71,13 +71,11 @@ int main(void) {
     show(cx_fmt(text, 6, "%.3f", 1.125));
     printf("%d\n", cx_fmt(text, 5, "%.3f", 1.125));
     show(cx_fmt(text, 1, "%s", ""));
-#ifndef __CX_LINUX_TAPE__
     addresses();
     check(__LINE__, cx_fmt(text, 5, "%.3f", 1.125), 1, "");
     check(__LINE__, cx_fmt(0, 8, "x"), 1, "");
     check(__LINE__, cx_fmt(text, 0, "x"), 1, "");
     if (bad) return 1;
-#endif
     puts("cx_fmt end");
     return 0;
 }
