@@ -3,29 +3,34 @@
 #include <stdio.h>
 #include <string.h>
 
-int my_puts(const char *) __asm__("puts");
-int my_printf(const char *, ...) __asm__("printf");
-int my_abs(int) __asm__("abs");
-long my_strtol(const char *, char **, int) __asm__("strtol");
-void *my_malloc(unsigned long) __asm__("malloc");
-void my_free(void *) __asm__("free");
-char *my_getenv(const char *) __asm__("getenv");
-unsigned long my_strlen(const char *) __asm__("strlen");
-void *my_memcpy(void *, const void *, unsigned long) __asm__("memcpy");
-int my_strcmp(const char *, const char *) __asm__("strcmp");
-int my_snprintf(char *, unsigned long, const char *, ...) __asm__("snprintf");
-void my_qsort(void *, unsigned long, unsigned long, int (*)(const void *, const void *)) __asm__("qsort");
-int my_atoi(const char *) __asm__("atoi");
-int my_toupper(int) __asm__("toupper");
-double my_fabs(double) __asm__("fabs");
-double my_pow(double, double) __asm__("pow");
+#if defined(__APPLE__) && defined(__clang__) /* names in the object file begin with _ there */
+#define LABEL(n) "_" n
+#else
+#define LABEL(n) n
+#endif
+int my_puts(const char *) __asm__(LABEL("puts"));
+int my_printf(const char *, ...) __asm__(LABEL("printf"));
+int my_abs(int) __asm__(LABEL("abs"));
+long my_strtol(const char *, char **, int) __asm__(LABEL("strtol"));
+void *my_malloc(unsigned long) __asm__(LABEL("malloc"));
+void my_free(void *) __asm__(LABEL("free"));
+char *my_getenv(const char *) __asm__(LABEL("getenv"));
+unsigned long my_strlen(const char *) __asm__(LABEL("strlen"));
+void *my_memcpy(void *, const void *, unsigned long) __asm__(LABEL("memcpy"));
+int my_strcmp(const char *, const char *) __asm__(LABEL("strcmp"));
+int my_snprintf(char *, unsigned long, const char *, ...) __asm__(LABEL("snprintf"));
+void my_qsort(void *, unsigned long, unsigned long, int (*)(const void *, const void *)) __asm__(LABEL("qsort"));
+int my_atoi(const char *) __asm__(LABEL("atoi"));
+int my_toupper(int) __asm__(LABEL("toupper"));
+double my_fabs(double) __asm__(LABEL("fabs"));
+double my_pow(double, double) __asm__(LABEL("pow"));
 
 /* the program has these itself: a definition before the use and one after it */
 static int own_calls;
 int own_first(int x) { own_calls++; return x + 100; }
-int to_first(int) __asm__("own_first");
+int to_first(int) __asm__(LABEL("own_first"));
 int own_last(int);
-int to_last(int) __asm__("own_last");
+int to_last(int) __asm__(LABEL("own_last"));
 
 static unsigned long (*const length)(const char *) = my_strlen;
 static int (*table[2])(const char *) = {my_puts, my_atoi};

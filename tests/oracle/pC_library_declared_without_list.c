@@ -4,6 +4,7 @@
    none is converted (6.5.2.2p6); older forms are in tools/check-own-library-names.cx. */
 #include <stdio.h>
 #include <string.h>
+#undef strcpy /* a macro in the macOS header; C99 7.1.4 allows this */
 #if defined(__clang__)
 #pragma clang diagnostic ignored "-Wunknown-warning-option"
 #pragma clang diagnostic ignored "-Wdeprecated-non-prototype" /* () is what this program is about */

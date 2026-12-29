@@ -7,6 +7,9 @@ int printf(const char *, ...);
 #define CODE(n) __attribute__((section(".text"), aligned(n)))
 #endif
 extern const int later[2];
+#if defined(__clang__) /* it ignores an alignment that comes after the definition */
+extern const int later[2] __attribute__((aligned(64)));
+#endif
 CODE(32) const int first[2] = {12, 13};
 CODE(16) const int later[2] = {22, 23};
 extern const int later[2] __attribute__((aligned(64)));

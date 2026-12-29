@@ -84,7 +84,11 @@ int main(void) {
     printf("mix %d\n", n);
 
     Deep a = TO63(B16, B4, B, 7), b = {TO63(E16, E4, E, 7)}, c = {TO63(S16, S4, S, ) = 7, .b = 5};
+#if defined(__clang__) /* clang stops at 256 and counts the braces of main too */
+    int local[1] = {8};
+#else
     int local ONE256 = OPEN256 8 CLOSE256;
+#endif
     printf("records %d %d %d %d\n", (int)sizeof(Deep), sum(&braced), sum(&elided), sum(&designated));
     printf("records %d %d %d\n", sum(&a), sum(&b), sum(&c));
     struct Mid mid = {1, {{{2, 3}, 4}, {{5}, 6}}, 7, 8};
