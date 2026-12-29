@@ -108,6 +108,7 @@ Some of the faults that could give a wrong result without a message:
 ## Open known issues
 
 - On macOS ARM64, a program run with `--check` that is ended by a `SIGSEGV` or `SIGBUS` which another process sent can sometimes be reported as `invalid-access` or `null-dereference`. It then exits with status 120 instead of ending by the signal. In a test where a new child process sent the signal at once, this happened in about 3 of 100 runs. Programs that run without `--check` are not affected. The check that causes it was added in v0.5.159.
+- On Windows x86_64 and ARM64, after `dup2` puts a file on descriptor 0 or 1, a child process that the program then starts can fail to use it: the child's output does not reach the file, or the child cannot read its input. In the native test a child's error output on descriptor 2 did reach the file. Workaround: declare `void _set_app_type(int);` and call `_set_app_type(1)` at the start of `main`. This was measured for descriptor 1 on both targets, not for descriptor 0 (KI-159-02).
 
 C features that cx v0.5.159 refuses at compile time, as v0.5.158 did:
 
