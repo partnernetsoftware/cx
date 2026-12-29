@@ -16,6 +16,10 @@
 #define STRING(e) printf("%d %d %d %d %d %s\n", (int)sizeof(e), (int)sizeof(*(e)), (int)sizeof((e) - (e)), (int)sizeof((e)[0] + 1), _Generic((e) + 1, char *: 1, void *: 2, default: 3), #e);
 #define POINTER(e) printf("%d %d %d %s\n", (int)sizeof(e), (int)sizeof(1 ? 0 : (e)), _Generic((e), char *: 1, void *: 2, default: 3), #e);
 #define WIDE(e) printf("%d %d %d %s\n", (int)sizeof(e), (int)sizeof((e) + 1), (int)sizeof(1 ? 0 : (e)), #e);
+/* The columns of INTEGER.  time_t is long long on Windows, where the default back end gives mktime the type long: 3 is either
+ * of them here, and tests/tape/type_of_mktime.c asks for time_t itself. */
+#define TIME(e) printf("%d %d %d %d %d %d %s\n", (int)sizeof(e), (int)sizeof((e) + 1), (int)sizeof(-(e)), (int)sizeof(1 ? 0 : (e)), \
+    (int)sizeof((0, (e))), _Generic((e) + 1, int: 1, unsigned: 2, long: 3, unsigned long: 4, default: _Generic((e) + 1, time_t: 3, default: 5)), #e);
 static void see(FILE *f, char *b, int n, double d, float s, va_list ap) {
     INTEGER(remove("n"))
     INTEGER(rename("a","b"))
@@ -60,7 +64,7 @@ static void see(FILE *f, char *b, int n, double d, float s, va_list ap) {
     INTEGER(atol("1"))
     INTEGER(strtol("1",0,0))
     INTEGER(ftell(f))
-    INTEGER(mktime(0))
+    TIME(mktime(0))
     /* time_t and clock_t are other integer types on Windows and macOS. */
     WIDE(time(0))
     WIDE(clock() + 0L)

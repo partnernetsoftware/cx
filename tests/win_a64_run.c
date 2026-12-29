@@ -129,8 +129,21 @@ static int k_to_bytes(unsigned page, unsigned flags, const wide *s, int n, char 
     for (int i = 0; i < n; i++) out[i] = (char)s[i];
     return n;
 }
+/* Windows has an environment of its own, and the C library has a copy: SetEnvironmentVariableA changes only the first,
+ * _putenv_s both.  These are the changes of the first since the start; no value is a removed variable. */
+static struct { char *name, *value; } changed[64];
+static int changes;
+static int change(const char *name, const char *value) {
+    int i = 0;
+    while (i < changes && strcmp(changed[i].name, name)) i++;
+    if (i == 64) { errno = ENOMEM; return 0; }
+    if (i == changes) changed[changes++].name = strdup(name);
+    changed[i].value = value ? strdup(value) : 0;
+    return changed[i].name && (!value || changed[i].value);
+}
 static unsigned k_get_env(const char *name, char *out, unsigned cap) {
     const char *v = getenv(name);
+    for (int i = 0; i < changes; i++) if (!strcmp(changed[i].name, name)) v = changed[i].value;
     if (!v) { last_error = 203; return 0; }
     unsigned n = (unsigned)strlen(v);
     if (n >= cap) return n + 1;
@@ -140,7 +153,7 @@ static unsigned k_get_env(const char *name, char *out, unsigned cap) {
 static int drive_strings; /* the environment has one whose name begins with "="; a program that PowerShell starts has none */
 static int k_set_env(const char *name, const char *v) {
     if (*name == '=') return drive_strings = v != 0, 1;
-    return result(!(v ? setenv(name, v, 1) : unsetenv(name)));
+    return result(change(name, v));
 }
 static long k_load(const char *name) { return 1; }
 static int k_unload(long library) { return 1; }
@@ -299,7 +312,13 @@ static int c_narrow_env(void) { return 0; }
 /* The UCRT joins the arguments with one space each and nothing else; the start of the child splits the line at spaces and tabs
  * outside quotes: 2n \ before a quote are n of them, one more makes the quote a character. */
 int main(int argc, char **argv);
-static int c_putenv(const char *name, const char *value) { return *value ? setenv(name, value, 1) : unsetenv(name); }
+/* the program may write to the text that getenv gives, so each one is new */
+static int c_putenv(const char *name, const char *value) {
+    if (!change(name, *value ? value : 0)) return ENOMEM;
+    if (!*value) return unsetenv(name);
+    char *text = malloc(strlen(name) + strlen(value) + 2);
+    return !text || (sprintf(text, "%s=%s", name, value), putenv(text));
+}
 static long c_spawnve(int mode, const char *path, char **args, char **env) {
     static char line[32768], text[32768], *to[256];
     size_t n = 0;
@@ -335,6 +354,8 @@ static long c_spawnve(int mode, const char *path, char **args, char **env) {
     }
     to[count] = 0;
     if (env) environ = env;
+    else for (int i = 0; i < changes; i++) changed[i].value ? setenv(changed[i].name, changed[i].value, 1) : unsetenv(changed[i].name);
+    changes = 0;
     munmap(base, image_size);
     last_error = 0;
     exit(main(count, to)); /* loads the image again */
