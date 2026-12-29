@@ -1,5 +1,6 @@
 /* A library function declared with () has the parameters of the library (C99 6.7.5.3p15, 7.1.4p2), also after its header,
-   in a block and by address.  A function that the program defines itself later is its own. */
+   in a block and by address.  A function that the program defines itself later is its own.  Every result here is the one of
+   the library and every argument has the promoted type of its parameter; older forms are in tools/check-own-library-names.cx. */
 #include <stdio.h>
 #include <string.h>
 #if defined(__clang__)
@@ -16,7 +17,7 @@ double strtod();
 double frexp();
 double fabs();
 double floor(), ceil();
-char *malloc(); /* the type it had before void * */
+void *malloc();
 void *calloc();
 void free();
 char *getenv();
@@ -25,10 +26,7 @@ char *strchr();
 int atoi(), putchar();
 int abs();
 long atol();
-long time();
 void qsort();
-int open();
-int close();
 double atan2();
 double atan2(double, double);
 double atan2();
@@ -45,16 +43,14 @@ int main(void) {
     printf("%g %g %g %g\n", strtod("1.5x", &end), fabs(-3.5), floor(-1.5), ceil(1.5));
     double part = frexp(8.0, &e);
     printf("%s %g %d\n", end, part, e);
-    char *p = malloc(8UL), *q = calloc(2UL, 4UL);
+    char *p = malloc((size_t)8), *q = calloc((size_t)2, (size_t)4);
     strcpy(p, "abc");
     printf("%s %d %d\n", p, q[7], (int)(strchr(p, 'c') - p));
     free(p);
     free(q);
     printf("%d %d %ld %d\n", atoi("12"), abs(-4), atol("77"), getenv("CX_NO_SUCH_NAME") == 0);
-    qsort(v, 4UL, sizeof *v, order);
-    printf("%d%d%d%d %d\n", v[0], v[1], v[2], v[3], time((long *)0) > 0);
-    int d = open("/dev/null", 0);
-    printf("%d %d\n", d >= 0, d < 0 || close(d));
+    qsort(v, (size_t)4, sizeof *v, order);
+    printf("%d%d%d%d\n", v[0], v[1], v[2], v[3]);
     printf("%g\n", atan2(0, 1)); /* a list was seen: the call converts */
     {
         char *strrchr();
