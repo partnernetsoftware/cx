@@ -428,9 +428,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 126fb27d699d9ec8 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_126fb27d699d9ec8
-#define CXIF_cx_tape_front_126fb27d699d9ec8
+/* CXIF v0 module cx_tape_front src-sha256 19836f623dfaa30e -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_19836f623dfaa30e
+#define CXIF_cx_tape_front_19836f623dfaa30e
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi, weak, no_stack_check, gnu_inline; int realigned; int text; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
@@ -453,7 +453,7 @@ typedef struct { char name[FE_NAME_CAP]; FeField *fields; int field_cap; int ali
 enum { FE_F64 = 1, FE_F32 = 2, FE_FWIDE = 3 };
 typedef struct { uint32_t pdbl, pflt; int nargs, variadic, ret_type, ret_dbl, ret_cb, ms_abi; int params[2 * FE_MAX_ARGS]; } FeCallback;
 typedef struct { int type_cb, last_cb; FeCallback *cb; int ncbs, cap; } FeCallbacks;
-struct FeFunction { int no_stack_check; char name[FE_NAME_CAP]; char asm_name[FE_NAME_CAP]; int has_record, priority[2], definition, cb, unit; int header; int header_body; int strong, strong_body, weak_bodies, first_weak, weak_place, open_body, weak_unit, def_unit; int inline_body, inline_unit, inline_gnu, external_unit; int returns_pointer; uint64_t return_calls; const char *def_pos; const char *last_pos; int prototype; int identifier_sig; int referenced, ref_unit, implicit_arity, asm_used; int addr_taken; int leaf_entry; const char *leaf_pos; int recursive; int sv_alias; int late_value; int adapter; int by_name; int fixed_record_call; int va_body; const struct FeLibraryValue *library; };
+struct FeFunction { int no_stack_check; char name[FE_NAME_CAP]; char asm_name[FE_NAME_CAP]; int has_record, priority[2], definition, cb, unit; int header; int header_body; int strong, strong_body, weak_bodies, first_weak, weak_place, open_body, weak_unit, def_unit; int inline_body, inline_unit, inline_gnu, external_unit; int returns_pointer; uint64_t return_calls; const char *def_pos; const char *last_pos; int prototype; int open_sig; int identifier_sig; int referenced, ref_unit, implicit_arity, asm_used; int addr_taken; int leaf_entry; const char *leaf_pos; int recursive; int sv_alias; int late_value; int adapter; int by_name; int fixed_record_call; int va_body; const struct FeLibraryValue *library; };
 struct FeGlobal { const char *section; char name[FE_NAME_CAP]; char asm_name[FE_NAME_CAP]; int type, align, defined, initialized, cb, unit, ref_unit, weak, asm_used; int view_unit, seen_type; int hidden_unit; int materialized; int table; int table_size; int placed; int next; int tail; };
 struct FeLocal { char name[FE_NAME_CAP]; int type, align, order, cb, off, storage; };
 enum { FE_LISTS = 1024 };
@@ -464,7 +464,7 @@ struct FeTypedef { char name[FE_NAME_CAP]; int type, order, cb, unit; int align;
 struct FeEnumerator { char name[FE_NAME_CAP]; int64_t val; int order, type, unit; };
 struct FeEnumTag { char name[FE_NAME_CAP]; int type, forward, unit; const char *body; };
 enum { FE_AHEAD_UNSURE = 2, FE_AHEAD_END };
-struct FeSymbols { int td_aligned; int64_t static_bytes; struct FeLocal *locals; int nlocs, local_cap; struct FeGlobal *globals; int nglobs, global_cap; struct FeBlockSymbol *block_symbols; int nblock_symbols, block_symbol_cap; FeStruct **structs; int nstructs, struct_cap, struct_slots; struct FePair { int a, b, same; } *pairs; int npairs, pair_cap; struct FeAhead { const char *at, *tag; int len, kind; } *ahead; int nahead, ahead_cap; const char *ahead_from, *ahead_end; int scope_structs; int scope_tags; int for_clause; struct FeEnumerator *enums; int nenums, enum_cap, enum_ht_n; int *enum_ht; unsigned enum_ht_cap; struct FeEnumTag *enum_tags; int nenum_tags, enum_tag_cap; unsigned time_seen; struct FeTypedef *typedefs; int ntds, td_cap, binding_order, td_ht_n; int file_order; int *td_ht; unsigned td_ht_cap; struct FeFunction *functions; int nfuncs, fn_cap, ndefinitions, fn_ht_n, fn_base, fn_limit, fn_user_n; int *fn_ht; unsigned fn_ht_cap; struct { int objects, types, constants; } from, end; int in_runtime; int named; int incomplete; const char *incomplete_at; int no_member_of; const char *no_member_at; char no_member[FE_NAME_CAP]; int own_imports; };
+struct FeSymbols { int td_aligned; int64_t static_bytes; struct FeLocal *locals; int nlocs, local_cap; struct FeGlobal *globals; int nglobs, global_cap; struct FeBlockSymbol *block_symbols; int nblock_symbols, block_symbol_cap; FeStruct **structs; int nstructs, struct_cap, struct_slots; struct FePair { int a, b, same; } *pairs; int npairs, pair_cap; struct FeAhead { const char *at, *tag; int len, kind; } *ahead; int nahead, ahead_cap; const char *ahead_from, *ahead_end; int scope_structs; int scope_tags; int for_clause; struct FeEnumerator *enums; int nenums, enum_cap, enum_ht_n; int *enum_ht; unsigned enum_ht_cap; struct FeEnumTag *enum_tags; int nenum_tags, enum_tag_cap; unsigned time_seen; struct FeTypedef *typedefs; int ntds, td_cap, binding_order, td_ht_n; int file_order; int *td_ht; unsigned td_ht_cap; struct FeFunction *functions; int nfuncs, fn_cap, ndefinitions, fn_ht_n, fn_base, fn_limit, fn_user_n; int *fn_ht; unsigned fn_ht_cap; struct { int objects, types, constants; } from, end; int in_runtime; int library_errno; int named; int incomplete; const char *incomplete_at; int no_member_of; const char *no_member_at; char no_member[FE_NAME_CAP]; int own_imports; };
 struct TapeRuntime { const char *(*decimal)(void); const char *(*reduce)(void); const char *(*trig)(void); const char *(*math)(void); const char *(*perror_source)(void); const char *(*time_fmt)(void); const char *(*time_helpers)(void); const char *(*qsort_source)(void); int arm64; const char *(*wide_math)(void); const char *(*wide_format)(void); int (*abi_const)(const char *, int, int64_t *); const char *(*directory)(void); const char *(*runv_source)(void); const char *(*string_extra)(void); const char *(*bit_overflow)(void); const char *(*linux_time)(void); const char *(*linux_clock)(void); const char *(*linux_system)(void); const char *(*net_str)(void); const char *(*net_ntop)(void); const char *(*net_parse6)(void); const char *(*net_res)(void); const char *(*net_gai)(void); const char *(*sleep_source)(const char *); const char *(*rmtree_source)(int); int darwin; int heap_check; int win; int (*static_cross_unit)(const char *, int, int); int (*location)(const char *, char *, size_t); int hosted; const char *(*source_name)(const char *); int check_only; int fixed_elf; const char *(*jit_import)(const char *, int *, int *); };
 enum { FE_TRAP_BOUNDS, FE_TRAP_STACK, FE_TRAP_ARENA, FE_TRAP_HOST, FE_TRAP_NO_ENTRY, FE_TRAP_VALIST, FE_TRAP_CASE };
 struct FeTrap { int kind; char where[192]; };
@@ -517,7 +517,7 @@ struct FeInit { int gid, start, high, stride, zero_extent, arena_pos, limit; str
 struct FeBitLayout { int64_t end; int64_t pos; int run, run_bits, run_type, run_left; };
 enum { FE_INLINE_PLACE = 1 << 30 };
 enum { FE_USES_LOADER = 1, FE_USES_TEXT = 2, FE_USES_MAPS = 4, FE_USES_LINES = 8 };
-enum { FE_THREADS = 1, FE_ALIGN_GREW = 2, FE_DARWIN_VOID_LIST = 4, FE_KERNEL_CALLS = 8 };
+enum { FE_THREADS = 1, FE_ALIGN_GREW = 2, FE_DARWIN_VOID_LIST = 4, FE_KERNEL_CALLS = 8, FE_LIBRARY_ERRNO = 16 };
 void fe_set_no_bounds(int v);
 void tape_set_unit_vis(int (*see)(int, int), int (*supplied)(const char *), int (*header)(const char *), int (*includes)(int, int), int (*declares)(const char *, const char *), int (*named_type)(const char *, int));
 void tape_set_unit_place(int (*fn)(int));

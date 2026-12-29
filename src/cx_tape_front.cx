@@ -625,6 +625,7 @@ struct FeFunction {
     const char *def_pos;
     const char *last_pos; /* the last definition, weak or not */
     int prototype; /* Visible file-scope signature; old-style definitions have only an ABI cb. */
+    int open_sig; /* the signature of a file-scope declaration with (), which tells nothing of the parameters; else 0 */
     int identifier_sig; /* Promoted definition signature, even across a later empty declaration. */
     int referenced, ref_unit, implicit_arity, asm_used;
     /* a function value was taken (its address escapes to pointer calls or host code) */
@@ -735,6 +736,7 @@ struct FeSymbols {
     /* While the runtime of cx is parsed, the ordinary names of the program are hidden: the entries FROM to END - 1. */
     struct { int objects, types, constants; } from, end;
     int in_runtime;
+    int library_errno; /* a reading before this one met an errno that is only declared: the name is the errno of <errno.h> */
     int named; /* the failure was reported with the name it is about */
     int incomplete; /* the record without members whose size was last wanted, at INCOMPLETE_AT */
     const char *incomplete_at;
@@ -1271,6 +1273,7 @@ static int fe_find_glob(Fe *f, const char *name) {
     fe_binding(f, name, &kind);
     if (kind == 2) return -1;
     int gid = fe_global_slot(f, name, f->unit, 1);
+    if (gid >= 0 && f->symbols.library_errno && !f->symbols.globals[gid].unit && !strcmp(name, "errno")) return -1;
     return gid >= 0 && f->unit && f->symbols.globals[gid].hidden_unit == f->unit ? -1 : gid;
 }
 
@@ -2817,6 +2820,20 @@ static int fe_is_environ(Fe *f, const struct FeGlobal *g) {
     return kind == 1 || (kind == 2 && !g->defined);
 }
 
+/* Once all declarations are read: `extern int errno;` that no unit defines is the errno of <errno.h>.  As a program may
+ * define one of its own behind the uses, it is read again then, with library_errno: the name is no object of it. */
+static int fe_errno_undefined(Fe *f) {
+    if (f->symbols.library_errno) return 0;
+    int gid = fe_global_slot(f, "errno", 0, 0);
+    const struct FeGlobal *g = gid < 0 ? 0 : &f->symbols.globals[gid];
+    if (g) return !g->defined && !g->weak && !g->asm_name[0] && fe_param_identity(f, g->type) == FT_INT;
+    for (int i = 0; i < f->symbols.nblock_symbols; i++) {
+        const struct FeBlockSymbol *s = &f->symbols.block_symbols[i];
+        if (s->used && !s->unit && !s->weak && !strcmp(s->name, "errno")) return fe_param_identity(f, s->type) == FT_INT;
+    }
+    return 0;
+}
+
 /* Once all declarations are read: does the program refer to the list of strings of the library? */
 static void fe_environ_end(Fe *f) {
     int ref = f->call.environ_ref, gid = fe_global_slot(f, "environ", 0, 0);
@@ -2854,23 +2871,6 @@ static const char *fe_fn_value_label(Fe *f, int fi, char label[32]) {
     if (!fn->leaf_entry) return fe_fn_label(f, fi, label);
     snprintf(label, 32, "__ck%d", fn->leaf_entry - 1);
     return label;
-}
-
-/* C99 7.1.4p2: a file may declare a library function without its header. One that a header defines as a static function,
- * and that no file of the program defines, is that function. */
-static void fe_bind_header_functions(Fe *f) {
-    for (int k = f->symbols.fn_base; k < f->symbols.nfuncs; k++) {
-        struct FeFunction *body = &f->symbols.functions[k];
-        if (!body->header || !body->unit || body->definition <= 0) continue;
-        for (int i = f->symbols.fn_base; i < f->symbols.nfuncs; i++) {
-            struct FeFunction *fn = &f->symbols.functions[i];
-            if (fn->unit || fn->definition || !fn->cb || fn->library || fn->asm_name[0] || strcmp(fn->name, body->name) ||
-                !fe_callback_compatible(f, fn->cb, body->cb)) continue;
-            fn->definition = 1;
-            fn->header_body = k + 1;
-            if (fn->addr_taken) body->addr_taken = 1;
-        }
-    }
 }
 
 /* The label a definition's body starts at: a body that is or may turn weak gets its own, and the function's name is bound
@@ -3019,9 +3019,11 @@ static int fe_time_decl_accepts(Fe *f, int fi, int cb) {
     if (fe_callback_compatible(f, own, cb)) return 1;
     if (seen || own <= 0 || cb <= 0) return 0;
     FeCallback *left = fe_signature(f, own), *right = fe_signature(f, cb);
-    if (left->nargs != right->nargs || left->variadic != right->variadic || left->ret_cb || right->ret_cb ||
+    int open = right->nargs < 0; /* () agrees with any of these lists: none has a type that a call promotes */
+    if ((!open && left->nargs != right->nargs) || left->variadic != right->variadic || left->ret_cb || right->ret_cb ||
         !(fe_time_type_accepts(f, left->ret_type, right->ret_type) ||
           (fe_int_type(left->ret_type) && fe_int_type(right->ret_type)))) return 0;
+    if (open) return 1;
     for (int i = 0; i < 2 * left->nargs; i += 2)
         if (left->params[i + 1] || right->params[i + 1] ||
             !fe_time_type_accepts(f, left->params[i], right->params[i])) return 0;
@@ -10467,6 +10469,50 @@ static int fe_value_proto(Fe *f, const char *name) {
     return cb;
 }
 
+/* May the program's declaration of FN name a function of the signature CB?  C99 6.7.5.3p15: `double sqrt();` agrees with
+ * `double sqrt(double)`. An old `char *malloc();` does so too: a call takes the result in the type written. So does
+ * `int open();`: the system calls with an optional argument find it where any other argument is. */
+static int fe_declared_as(Fe *f, const struct FeFunction *fn, int cb) {
+    int own = fn->open_sig && !fn->prototype ? fn->open_sig : fn->cb;
+    if (fe_callback_compatible(f, own, cb)) return 1;
+    const FeCallback *left = fe_signature(f, own);
+    if (left->nargs >= 0) return 0;
+    FeCallback lib = *fe_signature(f, cb);
+    if (fe_type_is_pointer(left->ret_type) && fe_type_is_pointer(lib.ret_type)) lib.ret_type = left->ret_type;
+    if (fe_linux_row(fn->name)) lib.variadic = 0;
+    return fe_callback_compatible(f, own, fe_callback_fp(f, lib.nargs, lib.variadic, lib.pdbl, lib.pflt, lib.ret_type, lib.ret_cb, lib.params));
+}
+
+/* C99 7.1.4p2: a file may declare a library function without its header. One that a header defines as a static function,
+ * and that no file of the program defines, is that function. */
+static void fe_bind_header_functions(Fe *f) {
+    for (int k = f->symbols.fn_base; k < f->symbols.nfuncs; k++) {
+        struct FeFunction *body = &f->symbols.functions[k];
+        if (!body->header || !body->unit || body->definition <= 0) continue;
+        for (int i = f->symbols.fn_base; i < f->symbols.nfuncs; i++) {
+            struct FeFunction *fn = &f->symbols.functions[i];
+            if (fn->unit || fn->definition || !fn->cb || fn->library || fn->asm_name[0] || strcmp(fn->name, body->name) ||
+                !fe_declared_as(f, fn, body->cb)) continue;
+            fn->definition = 1;
+            fn->header_body = k + 1;
+            if (fn->addr_taken) body->addr_taken = 1;
+        }
+    }
+}
+
+/* A library function that the program only declares with (), or in a block, has the parameters of the library. That is
+ * known when all files are read, as each may still define the name itself. */
+static void fe_complete_library_functions(Fe *f) {
+    for (int i = f->time_decls; i < f->symbols.nfuncs && !f->err; i++) {
+        struct FeFunction *fn = &f->symbols.functions[i];
+        if (fn->definition || !fn->cb || fn->prototype || fn->unit || fn->library || fn->asm_name[0]) continue;
+        int cb = fe_value_proto(f, fn->name);
+        if (!cb || !fe_declared_as(f, fn, cb)) continue;
+        FeCallback sig = *fe_signature(f, cb), *own = fe_signature(f, fn->cb);
+        fn->cb = fn->prototype = fe_callback_fp(f, sig.nargs, sig.variadic, sig.pdbl, sig.pflt, own->ret_type, own->ret_cb, sig.params);
+    }
+}
+
 /* The headers leave out calls expanded in place. One the program imports is no such call: it has the C prototype. */
 static int fe_import_declare(Fe *f, const char *name) {
     int cb = fe_value_proto(f, name), fi = cb && !f->err ? fe_declare_fn(f, name, 0) : -1;
@@ -12689,7 +12735,8 @@ named_call: ;
                 fe_postfix_place(f);
                 return;
             }
-            if (f->audit_calls && !f->win_pe && !calendar) f->symbols.functions[fi].referenced = 1;
+            /* On Windows fe_call marks one with a prototype. */
+            if (f->audit_calls && !calendar && (!f->win_pe || !f->symbols.functions[fi].prototype)) f->symbols.functions[fi].referenced = 1;
         }
         if (fi < 0) {
             if (fe_va_builtin(f, name) || fe_memory_builtin(f, name) ||
@@ -15041,6 +15088,7 @@ static void fe_block_extern_object(Fe *f, const char *name, int type, int natura
             fe_name_global(f, gid);
         }
     }
+    if (f->symbols.library_errno && named && !unit && !strcmp(link, "errno") && fe_find_loc(f, link) < 0) return;
     int symbol = fe_linked_symbol(f, link, unit);
     if (symbol < 0) return;
     f->symbols.block_symbols[symbol].weak |= attrs.weak;
@@ -17329,7 +17377,7 @@ static void fe_mixed_streams(Fe *f, const char *src) {
 }
 
 /* What a reading learns too late, and the next one is told: the alignment of every object is in g_fe_final_align. */
-enum { FE_THREADS = 1, FE_ALIGN_GREW = 2, FE_DARWIN_VOID_LIST = 4, FE_KERNEL_CALLS = 8 };
+enum { FE_THREADS = 1, FE_ALIGN_GREW = 2, FE_DARWIN_VOID_LIST = 4, FE_KERNEL_CALLS = 8, FE_LIBRARY_ERRNO = 16 };
 
 static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
                       const struct TapeRuntime *runtime, int options, int *quantum) {
@@ -17357,6 +17405,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
     int is_win = runtime && runtime->win;
     f.sleep_source = runtime ? runtime->sleep_source : 0;
     f.static_cross_unit = runtime ? runtime->static_cross_unit : 0;
+    f.symbols.library_errno = (options & FE_LIBRARY_ERRNO) != 0;
     f.win_pe = is_win;
     f.win_x64 = is_win && !runtime->arm64;
     /* Darwin x86_64 always links libSystem.B.dylib: cross-boundary function pointers may arrive
@@ -17419,7 +17468,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
     char *numeric_source[7] = {0};
     int numeric_count = 0, library_cursor = 0;
     char library_text[512];
-    int user_done = 0, ctors = 0, dtors = 0;
+    int user_done = 0, ctors = 0, dtors = 0, find_errno = 0;
 
     /* Only startup and the raw protocol need static scratch. */
     int stack_align = f.hw_stack ? FE_MAX_ALIGN : *quantum;
@@ -17467,6 +17516,9 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
                 fe_doubts_settle(&f);
                 if (f.err) break;
                 fe_bind_header_functions(&f);
+                fe_complete_library_functions(&f);
+                if (f.err) break;
+                if ((find_errno = fe_errno_undefined(&f))) { f.err = 1; break; } /* ends the pass, as fe_kernel_handler does */
                 for (int i = 0; i < f.symbols.nfuncs; i++) {
                     struct FeFunction *fn = &f.symbols.functions[i];
                     if (fn->definition >= 0) continue;
@@ -17726,7 +17778,8 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
             (ret_type != FT_VOID || nparams || variadic)) f.err = 1;
         if (f.err) break;
         int sig = fe_callback_fp(&f, nparams, variadic, pdbl_mask, pflt_mask, ret_type, ret_cb, params);
-        if (fi < f.time_decls && !fe_time_decl_accepts(&f, fi, sig)) {
+        int open_sig = old_style && !nparams ? fe_callback_fp(&f, -1, 0, 0, 0, ret_type, ret_cb, 0) : 0;
+        if (fi < f.time_decls && !fe_time_decl_accepts(&f, fi, open_sig ? open_sig : sig)) {
             fe_refuse_at(&f, f.p, "conflicting-declaration", fname);
             break;
         }
@@ -17752,6 +17805,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
         } else if (!old_style && fn->identifier_sig &&
                    !fe_identifier_compatible(&f, fname, fn->identifier_sig, sig)) break;
         if (!old_style) fn->prototype = sig;
+        if (open_sig) fn->open_sig = open_sig;
         if (!old_style || !fn->prototype) {
             fn->cb = sig;
             fn->has_record = has_record;
@@ -18468,6 +18522,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
     free(f.file_runtime);
     for (int i = 0; i < numeric_count; i++) free(numeric_source[i]);
     if (again) return FE_KERNEL_CALLS;
+    if (find_errno) return FE_LIBRARY_ERRNO;
     if (f.thread_referenced && !thread_start) retry |= FE_THREADS;
     if (grew) retry |= FE_ALIGN_GREW;
     return f.err ? -1 : retry;
