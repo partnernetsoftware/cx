@@ -72,9 +72,8 @@ int main(int argc, char **argv) {
     if (nr != 6 || strcmp(buf, "xyz123") != 0) return fail(11);
     if (r4 != 0) { errno = e4; return fail(12); }
 
-    /* Extended \\?\ path > 1023 chars:
-     * - default backend MUST create/write/read back (ENAMETOOLONG is rejected);
-     * - tape backend MUST return -1 with ENAMETOOLONG. */
+    /* An extended \\?\ path of more than 1023 characters is created, written, renamed, read back and removed, as in the C
+     * runtime (ENAMETOOLONG is refused). */
     int long_checked = 0;
     if (tmp[0] && tmp[1] == ':') {
         char base[1400];
@@ -99,36 +98,37 @@ int main(int argc, char **argv) {
             if (strlen(lpath) > 1024) {
                 errno = 0;
                 int lfd = open(lpath, O_CREAT | O_TRUNC | O_RDWR, 0666);
-                if (is_tape) {
-                    if (lfd >= 0 || errno != ENAMETOOLONG) {
-                        int le = errno;
-                        if (lfd >= 0) { close(lfd); remove(lpath); }
-                        for (int i = ndirs - 1; i >= 0; i--) rmdir(dirs[i]);
-                        errno = le;
-                        return fail(15);
-                    }
-                    long_checked = 1;
-                } else {
-                    if (lfd < 0) {
-                        int le = errno;
-                        for (int i = ndirs - 1; i >= 0; i--) rmdir(dirs[i]);
-                        errno = le;
-                        return fail(14);
-                    }
-                    write(lfd, "longok", 6);
-                    close(lfd);
-                    int rfd = open(lpath, O_RDONLY, 0);
-                    char lbuf[16] = {0};
-                    if (rfd < 0 || read(rfd, lbuf, 6) != 6 || strcmp(lbuf, "longok") != 0) {
-                        if (rfd >= 0) close(rfd);
-                        remove(lpath);
-                        for (int i = ndirs - 1; i >= 0; i--) rmdir(dirs[i]);
-                        return fail(13);
-                    }
-                    close(rfd);
-                    remove(lpath);
-                    long_checked = 1;
+                if (lfd < 0) {
+                    int le = errno;
+                    for (int i = ndirs - 1; i >= 0; i--) rmdir(dirs[i]);
+                    errno = le;
+                    return fail(14);
                 }
+                write(lfd, "longok", 6);
+                close(lfd);
+                char lnew[1500];
+                snprintf(lnew, sizeof lnew, "%s\\g.tmp", base);
+                if (rename(lpath, lnew) != 0) {
+                    int le = errno;
+                    remove(lpath);
+                    for (int i = ndirs - 1; i >= 0; i--) rmdir(dirs[i]);
+                    errno = le;
+                    return fail(15);
+                }
+                strcpy(lpath, lnew);
+                int rfd = open(lpath, O_RDONLY, 0);
+                char lbuf[16] = {0};
+                if (rfd < 0 || read(rfd, lbuf, 6) != 6 || strcmp(lbuf, "longok") != 0) {
+                    if (rfd >= 0) close(rfd);
+                    remove(lpath);
+                    for (int i = ndirs - 1; i >= 0; i--) rmdir(dirs[i]);
+                    return fail(13);
+                }
+                close(rfd);
+                if (remove(lpath) != 0 || access(lpath, 0) == 0) return fail(17);
+                FILE *lf = fopen(lpath, "wb");
+                if (!lf || fclose(lf) || unlink(lpath) != 0) return fail(18);
+                long_checked = 1;
             }
         }
         for (int i = ndirs - 1; i >= 0; i--) rmdir(dirs[i]);
