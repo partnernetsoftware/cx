@@ -4,11 +4,11 @@
 
 | Field | Value |
 |---|---|
-| Active | `v0.5.159` (in development) |
-| Latest released | `v0.5.158` ([release notes](release/notes-v0.5.158.md)) |
+| Active | `v0.5.160` (in development) |
+| Latest released | `v0.5.159` ([release notes](release/notes-v0.5.159.md)) |
 | Logic arm (`cx.com`) | Active default (`~/.local/share/cx-lgc/<tag>/cx.com`) |
 | NN arm (`cx-nn.com`) | Paused (no active release target) |
-| Spec version | Current (`v0.5.159`; history lives in `release/` and `git log`) |
+| Spec version | Current (`v0.5.160`; history lives in `release/` and `git log`) |
 
 Single source for what cx is, where things are, what is done and what is next. Rules for agents
 are in `AGENTS.md`. Product vision and positioning: `docs/BLUEPRINT.md` (this file wins on
@@ -24,7 +24,7 @@ is improved there once is improved on every target. A correct result comes befor
 
 ### 1. One back end
 
-- Tape becomes the default on all six targets in v0.5.159. The release waits for it.
+- Tape is the only back end on all six targets since v0.5.159.
 - A target gets no more repairs of the older code generators once it has switched. When all six have
   switched, those generators are archived under a tag and removed from the tree and from `cx.com`.
 - Done when, on all six targets: the whole test corpus passes on Tape, the compiler built by itself
@@ -114,5 +114,5 @@ Historical releases through `v0.5.155` are archived in `release/notes-v*.md` and
 
 | Version | Scope | Exit gate |
 |---|---|---|
-| v0.5.158 | Released: Package module paths and installation | Signed public assets verified |
-| v0.5.159 | Active: Fix the public known issues; make the Tape back end the default on all six targets | Known-issue regression tests and the full gates under Tape on the six targets |
+| v0.5.159 | Released: Public known issues fixed; Tape is the only back end on all six targets | Signed public assets verified |
+| v0.5.160 | Active: Put the module structure (layers, libraries, packages) in order | Module tests and the full gates on the six targets |
