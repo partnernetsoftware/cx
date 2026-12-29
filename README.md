@@ -39,10 +39,9 @@ cx -DDEBUG=1 -I include app.c -- --verbose
 cx -o hello hello.c          # write an executable for this host (or: cx hello.cx -o hello)
 cx -b win/arm64 -o hello.exe hello.c   # cross-compile (multi-file .cx/-b also accepts trailing -o)
 cx -E file.c                 # preprocess only
-cx --legacy-codegen -o hello hello.c  # select the old backend, retained for one release after the switch
 ```
 
-Tape is the default backend for all six targets; `--via-tape` names it.
+Every target is compiled by one backend, Tape; `--via-tape` is accepted for old scripts and has no effect.
 
 Meaning-changing options (`-D -U -I -E -o`, and `-x c`) behave as in gcc; options cx does not implement are
 refused with exit code 2, never ignored. `-O0 -O1 -O2 -O3 -Os -Og`, `-g`, warning options `-W...`,

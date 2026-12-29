@@ -55,6 +55,8 @@ int main(void) {
     if (fd >= 0) {
         v = write(fd, "ab", 2);
         if (v != 2) { printf("FAIL write long=%ld\n", v); g_fail++; }
+        v = isatty(fd); vv = isatty(fd); uv = isatty(fd);
+        if (v || vv || uv) { printf("FAIL isatty long=%ld long_long=%lld unsigned_long=%lu\n", v, vv, uv); g_fail++; }
         v = close(fd);
         if (v != 0) { printf("FAIL close long=%ld\n", v); g_fail++; }
     }

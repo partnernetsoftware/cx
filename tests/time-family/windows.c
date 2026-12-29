@@ -69,10 +69,6 @@ int main(int argc, char **argv) {
     failed_time = 1;
     if (time(&t) != -1 || t != r) return 63;
     printf("time64:4294967297;time-failure:1;");
-#ifndef CLOCK_AT_RUN_TIME /* the C runtime is asked, not __cx_win_clock */
-    if (clock() != (clock_t)-1) return 63;
-    printf("clock-failure:1;");
-#endif
     if (!file(0xd53e7fffu,-1,999999900) || !file(0xd53e8000u,0,0) || !file(0xd53e8001u,0,100)) return 64;
     if (!q(1,3,0,333333333) || !q(2,3,0,666666666) || !q(3,3,1,0) || !q(10000001,10000000,1,100) ||
         !q(9223372036854775806LL,9223372036854775807LL,0,999999999) ||

@@ -1,4 +1,4 @@
-/* Regression test: 63 MiB static array works on win/x86_64 and win/arm64 default backends (64 MiB limit). */
+/* A static array of 63 MiB on Windows. */
 #include <stdio.h>
 
 static unsigned char buf[63 * 1024 * 1024];

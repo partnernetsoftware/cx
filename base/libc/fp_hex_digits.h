@@ -1,5 +1,4 @@
-/* %a/%A writer for src/cx_f64_format_runtime.cx, embedded only for programs with a
- * literal %a or %A conversion (cx_libc_need_hexfloat). As glibc prints them: LEAD is the
+/* %a/%A writer for base/libc/wide_format.c. As glibc prints them: LEAD is the
  * digit before the point, FRAC the ND fraction digits left-aligned in 64 bits, EXP the binary
  * exponent. Without a precision trailing zero digits go; with one the value rounds to
  * nearest-even on the kept digits. */

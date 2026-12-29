@@ -1,4 +1,4 @@
-/* Negative regression test: 65 MiB static array is refused by the older back ends. */
+/* A static array of more than 64 MiB, the limit of an earlier code generator for Windows. */
 #include <stdio.h>
 
 static unsigned char buf[65 * 1024 * 1024];

@@ -1,6 +1,7 @@
 /* Runs a macOS image that cx wrote on Linux with the same processor: maps its segments, fills its import table with
  * functions of the C library here and calls its entry.  It shows what the program computes, not that macOS takes the
- * image.  Used by tools/check-darwin-run.cx.  Usage: macho-run IMAGE */
+ * image.  Used by tools/check-darwin-run.cx, tools/check-execl-varargs.cx and
+ * tools/check-arm64-sym-parity.cx.  Usage: macho-run IMAGE */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <complex.h>
@@ -16,6 +17,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -23,9 +25,10 @@
 static void *thread_self(void) { return 0; }
 static void *stack_address(void *t) { (void)t; return (void *)(((uintptr_t)__builtin_frame_address(0) + 65536) & ~4095ul); }
 static size_t stack_size(void *t) { (void)t; return 4 << 20; }
-/* 1 F_GETFD, 3 F_GETFL and 4 F_SETFL with the flags as macOS numbers them */
+/* 0 F_DUPFD, 1 F_GETFD, 3 F_GETFL and 4 F_SETFL with the flags as macOS numbers them */
 static int descriptor_flags(int fd, int command, int value) {
     if (command == 4) return fcntl(fd, F_SETFL, (value & 8 ? O_APPEND : 0) | (value & 4 ? O_NONBLOCK : 0));
+    if (command == 0) return fcntl(fd, F_DUPFD, value);
     int flags = command == 1 ? fcntl(fd, F_GETFD) : command == 3 ? fcntl(fd, F_GETFL) : -1;
     return command != 3 || flags < 0 ? flags : (flags & 3) | (flags & O_APPEND ? 8 : 0) | (flags & O_NONBLOCK ? 4 : 0);
 }
@@ -40,6 +43,7 @@ static int name_info(const unsigned char *at, unsigned size, char *host, unsigne
 static void *darwin_realloc(void *block, size_t n) { return realloc(block, n >> 63 && n < (size_t)-8192 ? 3u << 20 : n); }
 
 static int *error_address(void) { return &errno; }
+static char ***environment_address(void) { return &environ; }
 /* the flags as macOS numbers them; on arm64 it takes the mode, a variable argument, from the stack */
 static int open_flags(int flags) {
     return (flags & 3) | (flags & 0x8 ? O_APPEND : 0) | (flags & 0x200 ? O_CREAT : 0) | (flags & 0x400 ? O_TRUNC : 0) | (flags & 0x800 ? O_EXCL : 0);
@@ -51,6 +55,58 @@ static int file_control(int fd, int command, long a, long b, long c, long d, lon
 #define file_control descriptor_flags
 static int open_file(const char *path, int flags, int mode) { return open(path, open_flags(flags), mode); }
 #endif
+
+/* The calls below give the error numbers of macOS; those up to 34 are the same but for EDEADLK and EAGAIN. */
+static int darwin_error(int result) {
+    static const struct { int here, there; } numbers[] = {
+        {EDEADLK, 11}, {EAGAIN, 35}, {ELOOP, 62}, {ENAMETOOLONG, 63}, {ENOTEMPTY, 66}, {EOVERFLOW, 84}, {EOPNOTSUPP, 102}, {ENOSYS, 78}};
+    if (result != -1) return result;
+    for (unsigned i = 0; i < sizeof numbers / sizeof *numbers; i++) if (errno == numbers[i].here) { errno = numbers[i].there; return -1; }
+    if (errno > 0 && errno < 35) return -1;
+    fprintf(stderr, "macho-run: no macOS number for error %d\n", errno);
+    _exit(97);
+}
+/* struct stat of macOS with inodes of 64 bits, 144 bytes; no flags and no generation here, and the time of birth is not known */
+static int file_status(int fd, uint8_t *to) {
+    struct stat st;
+    if (darwin_error(fstat(fd, &st))) return -1;
+    uint32_t dev = major(st.st_dev) << 24 | minor(st.st_dev), rdev = major(st.st_rdev) << 24 | minor(st.st_rdev), block = st.st_blksize;
+    uint16_t mode = st.st_mode, links = st.st_nlink;
+    uint64_t inode = st.st_ino, size = st.st_size, blocks = st.st_blocks;
+    memset(to, 0, 144);
+    memcpy(to, &dev, 4); memcpy(to + 4, &mode, 2); memcpy(to + 6, &links, 2); memcpy(to + 8, &inode, 8);
+    memcpy(to + 16, &st.st_uid, 4); memcpy(to + 20, &st.st_gid, 4); memcpy(to + 24, &rdev, 4);
+    memcpy(to + 32, &st.st_atim, 16); memcpy(to + 48, &st.st_mtim, 16); memcpy(to + 64, &st.st_ctim, 16);
+    memcpy(to + 96, &size, 8); memcpy(to + 104, &blocks, 8); memcpy(to + 112, &block, 4);
+    return 0;
+}
+static int execute_path(const char *file, char **argv) { return darwin_error(execvp(file, argv)); }
+/* AT_FDCWD is -2 on macOS */
+static int open_at(int dir, const char *path, int flags, int mode) {
+    static const struct { int there, here; } bits[] = {{0x4, O_NONBLOCK}, {0x8, O_APPEND}, {0x100, O_NOFOLLOW}, {0x200, O_CREAT},
+        {0x400, O_TRUNC}, {0x800, O_EXCL}, {0x100000, O_DIRECTORY}, {0x1000000, O_CLOEXEC}};
+    int here = flags & 3, rest = flags & ~3;
+    for (unsigned i = 0; i < sizeof bits / sizeof *bits; i++) if (rest & bits[i].there) { here |= bits[i].here; rest &= ~bits[i].there; }
+    if (rest || here == 3) { fprintf(stderr, "macho-run: openat: unknown flags 0x%x\n", flags); _exit(97); }
+    return darwin_error(openat(dir == -2 ? AT_FDCWD : dir, path, here, mode));
+}
+#ifdef __aarch64__
+#define FSTAT "_fstat"
+static int open_file_at(int dir, const char *path, int flags, long a, long b, long c, long d, long e, int mode) { return open_at(dir, path, flags, mode); }
+#else
+#define FSTAT "_fstat$INODE64" /* _fstat alone has inodes of 32 bits */
+#define open_file_at open_at
+#endif
+/* the buffer of the caller has PATH_MAX of macOS, 1024 bytes */
+static char *real_path(const char *path, char *to) {
+    char *text = realpath(path, 0);
+    if (text && strlen(text) >= 1024) { free(text); text = 0; errno = ENAMETOOLONG; }
+    if (!text) { darwin_error(-1); return 0; }
+    if (!to) return text;
+    strcpy(to, text);
+    free(text);
+    return to;
+}
 
 /* A loader with one library, the program itself, which has only malloc. */
 static const char *loader_text;
@@ -85,6 +141,8 @@ static const struct { const char *name; void *function; } imports[] = {
     {"_fork", fork}, {"_waitpid", waitpid}, {"_execv", execv}, {"_ftruncate", ftruncate}, {"_fsync", fsync}, {"_abort", abort}, {"_chdir", chdir},
     {"_strdup", strdup}, {"_chmod", chmod}, {"_strerror", strerror}, {"_perror", perror}, {"_getcwd", getcwd}, {"_inet_ntop", inet_ntop},
     {"_inet_pton", inet_pton}, {"_mkstemp", mkstemp}, {"_kill", kill}, {"_time", time}, {"_clock", clock},
+    {FSTAT, file_status}, {"_execvp", execute_path}, {"_openat", open_file_at}, {"_realpath$DARWIN_EXTSN", real_path},
+    {"__NSGetEnviron", environment_address},
 };
 enum { IMPORTS = sizeof imports / sizeof *imports, SEGMENTS = 16 };
 

@@ -1,7 +1,7 @@
-/* The functions that src/cx_codegen_x86_64.cx and src/cx_pe64.cx import, as the Windows SDK and the UCRT declare them, with
-   the C name after a function whose thunk has another one.  The argument counts agree with the headers of mingw-w64.
-   tools/check-win-import-rets.cx compares those of facts/libc-bridge.tsv with these, and
-   those of its thunks that supply arguments, the last six lines, with the ones here. */
+/* The functions of facts/libc-bridge.tsv and of Tape that a Windows image imports, as the Windows SDK and the UCRT declare
+   them, with the C name after a function that CX calls by another one.  The argument counts agree with the headers of
+   mingw-w64.  tools/check-win-import-rets.cx compares the import table and the calls of Tape with these, and the
+   functions of the Tape runtime, the last four lines, with their definitions. */
 int *_errno(void); /* _ux_errno */
 char *getenv(const char *);
 int _read(int, void *, unsigned); /* read */
@@ -98,9 +98,34 @@ long long _time64(long long *);
 clock_t clock(void);
 int putchar(int);
 int system(const char *);
-HANDLE __cx_win_open_rp(LPCWSTR);
+void ExitProcess(UINT);
+HANDLE GetStdHandle(DWORD);
+BOOL WriteFile(HANDLE, LPCVOID, DWORD, LPDWORD, LPOVERLAPPED);
+BOOL FreeLibrary(HMODULE);
+ULONGLONG GetTickCount64(void);
+BOOL CreatePipe(PHANDLE, PHANDLE, LPSECURITY_ATTRIBUTES, DWORD);
+BOOL SetHandleInformation(HANDLE, DWORD, DWORD);
+DWORD GetCurrentDirectoryW(DWORD, LPWSTR);
+HANDLE FindFirstFileW(LPCWSTR, LPWIN32_FIND_DATAW);
+BOOL FindNextFileW(HANDLE, LPWIN32_FIND_DATAW);
+DWORD GetFileAttributesW(LPCWSTR);
+BOOLEAN CreateSymbolicLinkW(LPCWSTR, LPCWSTR, DWORD);
+BOOL DeleteFileW(LPCWSTR);
+BOOL MoveFileExW(LPCWSTR, LPCWSTR, DWORD);
+int _wopen(const wchar_t *, int, ...);
+errno_t _chsize_s(int, long long);
+int _wrmdir(const wchar_t *);
+struct tm *_localtime64(const long long *);
+struct tm *_gmtime64(const long long *);
+long long _mktime64(struct tm *);
+size_t strlen(const char *);
+int strcmp(const char *, const char *);
+int strncmp(const char *, const char *, size_t);
+void *memcpy(void *, const void *, size_t);
+void *memmove(void *, const void *, size_t);
+void *memset(void *, int, size_t);
+int memcmp(const void *, const void *, size_t);
 HANDLE __cx_win_create_out(LPCSTR, LPSECURITY_ATTRIBUTES);
 BOOL __cx_win_spawn(LPSTR, LPSTARTUPINFOA, LPPROCESS_INFORMATION);
-BOOL __cx_win_spawn_suspend(LPSTR, LPSTARTUPINFOA, LPPROCESS_INFORMATION);
 BOOL __cxrt_win_spawn_suspend(LPSTR, LPSTARTUPINFOA, LPPROCESS_INFORMATION);
 int __cx_win_w2u8(LPCWSTR, int, LPSTR, int);

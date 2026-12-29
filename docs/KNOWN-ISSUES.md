@@ -83,6 +83,7 @@ the range was run.
   explicit native ABI) and 8 on arm64. Exceeding a limit fails at compile time (no silent
   wrong value). `--via-tape` supports up to 32.
 - **Workaround:** pass extra arguments in a struct.
+- **From v0.5.159:** every target is compiled by Tape, the only back end; `--via-tape` has no effect.
 
 ## 5. `cx_runv_timeout` ignores the limit and reports a signal death as 0 (silent wrong value)
 
@@ -199,7 +200,8 @@ the range was run.
   temporaries of the expression, need more than 16 KiB of stack is refused
   (`CXM-win64-fnptr`). A structure of more than about 16,300 bytes can be refused, depending
   on those temporaries.
-- **Workaround:** pass a pointer to the structure, or build with the default back end.
+- **Workaround:** pass a pointer to the structure, or build with the default back end (up to v0.5.158).
+- **From v0.5.159:** every target is compiled by Tape, the only back end; `--via-tape` has no effect.
 
 ## 17. A declaration that lists several functions is refused
 
@@ -217,6 +219,7 @@ the range was run.
   | `int v, f(int);`, a variable and a function | refused | refused | refused |
 
 - **Workaround:** declare each function on its own.
+- **From v0.5.159:** every target is compiled by Tape, the only back end; `--via-tape` has no effect.
 
 ## 18. `--via-tape` limits the structures in one variable argument list
 
@@ -225,4 +228,5 @@ the range was run.
 - **What happens:** a call that passes structures through `...` is refused
   (`CXM-variadic-record`) when their copies, together with the temporaries of the expression,
   need more than 4,088 bytes.
-- **Workaround:** pass a pointer to the structure, or use the default back end.
+- **Workaround:** pass a pointer to the structure, or use the default back end (up to v0.5.158).
+- **From v0.5.159:** every target is compiled by Tape, the only back end; `--via-tape` has no effect.
