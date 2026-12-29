@@ -293,9 +293,14 @@ static int tf_fprintf(FILE *fp, const char *fmt, ...) {
         int ok = 1, overflow = 0;
         va_list ap; va_start(ap, fmt);
         for (const char *p = fmt; *p; ) {
-            if (*p != '%') {
-                if (on >= 511) { ok = 0; overflow = 1; break; }
-                out[on++] = *p++;
+            int c = *p;
+            if (c != '%') {
+                do {
+                    if (on >= 511) { ok = 0; overflow = 1; break; }
+                    out[on++] = (char)c;
+                    c = *++p;
+                } while (c && c != '%');
+                if (!ok) break;
                 continue;
             }
             p++;
@@ -461,6 +466,18 @@ static struct TfPush tf_push(FILE *out, int slot) {
 }
 static void tf_pop(FILE *out, struct TfPush p, int r) {
     if (!p.stack) { fprintf(out, "load64 r%d r7 %d\n", r, p.slot); return; }
+    size_t at = p.pos + 6;
+    while (at < g_tf_len && g_tf_buf[at] != '\n') at++;
+    /* only a constant came after the push: the pushed value stays in its register */
+    if (r == 1 && !g_tf_oom && g_tf_len - p.pos < 64 && at + 8 < g_tf_len && !memcmp(g_tf_buf + p.pos, "tpush ", 6) &&
+        !memcmp(g_tf_buf + at + 1, "imm r0 ", 7) && !memchr(g_tf_buf + at + 1, '\n', g_tf_len - at - 2)) {
+        static const char move[] = "mov r1 r0";
+        memmove(g_tf_buf + p.pos + sizeof move - 1, g_tf_buf + at, g_tf_len - at);
+        memcpy(g_tf_buf + p.pos, move, sizeof move - 1);
+        g_tf_len -= at - (p.pos + sizeof move - 1);
+        g_tf_hold--;
+        return;
+    }
     int stack = g_tf_events == p.events;
     if (!stack) {
         /* still held: the push text is in the buffer at p.pos */
@@ -6105,6 +6122,26 @@ static void fe_fp_binary(Fe *f, const char *op, int lhs, int lhs_uns) {
     fe_value_type(f, fp, 0, 0);
 }
 
+/* 1 when the text OUT, of E bytes, ends in a line that compares integers into r0: r0 is 0 or 1 there.  INVERT turns
+ * that line into the opposite comparison ("a < b" into "b <= a"). */
+static int fe_compared(char *out, size_t e, int invert) {
+    static const char ops[][7] = {"eq", "ne", "slt64", "sle64", "ult64", "ule64"};
+    if (e < 13 || out[e - 1] != '\n' || out[e - 3] != 'r' || memcmp(out + e - 10, " r0 r", 5)) return 0;
+    char *end = out + e - 10;
+    for (int i = 0; i < 6; i++) {
+        size_t n = strlen(ops[i]);
+        if (e < n + 11) continue;
+        char *op = end - n;
+        if (op[-1] != '\n' || memcmp(op, ops[i], n)) continue;
+        if (invert) {
+            memcpy(op, ops[i ^ 1], n);
+            if (i > 1) { char a = end[5]; end[5] = end[8]; end[8] = a; }
+        }
+        return 1;
+    }
+    return 0;
+}
+
 static void fe_truth(Fe *f, int invert) {
     if (f->last_type == FT_VOID) { f->err = 1; return; }
     if (f->last_dbl == FE_FWIDE) {
@@ -6113,6 +6150,10 @@ static void fe_truth(Fe *f, int invert) {
     } else if (f->last_dbl) {
         fprintf(f->out, "imm r1 %lld\nand64 r0 r0 r1\n",
                 f->last_dbl == FE_F32 ? 2147483647LL : 9223372036854775807LL);
+    } else if (f->out == g_tf_fp && g_fe_body_hold && fe_compared(g_tf_buf, g_tf_len, invert)) {
+        /* only in a held body: elsewhere the line before may be written out already, which depends on the length of names */
+        fe_value_type(f, 0, 0, 0);
+        return;
     }
     fprintf(f->out, "imm r1 0\n%s r0 r0 r1\n", invert ? "eq" : "ne");
     fe_value_type(f, 0, 0, 0);
@@ -13390,13 +13431,16 @@ static int fe_line_sets_r0(const char *p, size_t n) {
  * is already 0 there (or already 0 standing for an "||" that holds).  Those jumps go straight on: to LF when K
  * is 0 (r0 stays 0), past the merge's test when K is 1, if r0 is dead there (a new label when there is none).
  * LT's block and the jump over it go, and the other path falls into the test.  The merges of a body lie in
- * it, so the held body text [FROM, end) is rewritten in place when the body is complete. */
+ * it, so the held body text [FROM, end) is rewritten in place when the body is complete.
+ * The left side of "||" is tested for zero ("LE: / imm r1 0 / eq r0 r0 r1 / jumpz r0 LF"): there K stands for 1 - K,
+ * and the comparison on the other path, when the merge is gone, is turned into its opposite. */
+#define FE_MERGE_NOT "imm r1 0\neq r0 r0 r1\n"
 struct FeMerge {
     long t, e, lf, to;      /* LT, LE, LF and where the jumps to LT go */
     long last;              /* where they end up once every merge on the way is gone, -1 before it is known */
-    size_t del, del_end;    /* "jump LE / LT: / imm r0 K" lines */
+    size_t del, del_end;    /* "jump LE / LT: / imm r0 K / LE:" lines: only that jump names LE */
     size_t test_end;        /* end of the "jumpz r0 LF" line */
-    int imm1, ok, fresh;
+    int imm1, ok, fresh, inverted;
 };
 struct FeMergeRef { long label; int merge, is_t; int refs, refs0; };
 
@@ -13417,6 +13461,33 @@ static struct FeMergeRef *fe_merge_ref(struct FeMergeRef *r, int n, long label) 
 /* the label a "L<n>:" line [s, e) defines (e at its newline), else -1 */
 static long fe_line_def(size_t s, size_t e) {
     return e > s + 1 && g_tf_buf[e - 1] == ':' ? fe_line_label(g_tf_buf + s, e - s - 1) : -1;
+}
+
+/* Where the lines of the labels of a held body are, by number from BASE on. */
+static struct { unsigned *at; int base, cap; } g_fe_label_at;
+
+/* 1 when nothing reads r0 from the line at S of the held text on, up to the line that writes it: constants for the
+ * other registers, labels, and jumps to labels of the body may come before that. */
+static int fe_r0_dead(size_t from, size_t s) {
+    size_t end = g_tf_len;
+    for (int lines = 0; lines < 16 && s < end; lines++) {
+        const char *p = g_tf_buf + s, *nl = memchr(p, '\n', end - s);
+        if (!nl) return 0;
+        size_t n = (size_t)(nl - p);
+        if (fe_line_sets_r0(p, n)) return 1;
+        if (fe_line_is(p, n, "jump L")) {
+            long label = fe_line_label(p + 5, n - 5), k = label - g_fe_label_at.base;
+            if (k < 0 || k >= g_fe_label_at.cap) return 0;
+            size_t to = g_fe_label_at.at[k];
+            const char *q = to >= from && to < end ? memchr(g_tf_buf + to, '\n', end - to) : 0;
+            if (!q || fe_line_def(to, (size_t)(q - g_tf_buf)) != label) return 0; /* written for another body */
+            s = to;
+            continue;
+        }
+        if (fe_line_def(s, s + n) < 0 && !(fe_line_is(p, n, "imm r") && p[5] != '0')) return 0;
+        s += n + 1;
+    }
+    return 0;
 }
 
 /* a "jump" or "jumpz" line of a held body: where it is and the label it names */
@@ -13446,18 +13517,36 @@ static void fe_thread_merges(Fe *f, size_t from) {
                 jl[nj].s = s; jl[nj].e = le; jl[nj].t = t; jl[nj].jz0 = jz0;
                 nj++;
             }
+        } else if (g_tf_buf[s] == 'L') {
+            long k = fe_line_def(s, le) - g_fe_label_at.base;
+            if (k >= 0 && k < f->lbl_id - g_fe_label_at.base) {
+                if (k >= g_fe_label_at.cap) {
+                    int grown = g_fe_label_at.cap ? g_fe_label_at.cap : 256;
+                    while (grown <= k) grown *= 2;
+                    unsigned *g = realloc(g_fe_label_at.at, (size_t)grown * sizeof *g);
+                    if (!g) { free(jl); free(m); g_tf_oom = 1; return; }
+                    memset(g + g_fe_label_at.cap, 0, (size_t)(grown - g_fe_label_at.cap) * sizeof *g);
+                    g_fe_label_at.at = g;
+                    g_fe_label_at.cap = grown;
+                }
+                g_fe_label_at.at[k] = (unsigned)s;
+            }
         } else if (le == s + 8 && s > from && s + 10 < end && !memcmp(g_tf_buf + s, "imm r0 ", 7) &&
                    (g_tf_buf[s + 7] == '0' || g_tf_buf[s + 7] == '1') && g_tf_buf[s + 9] == 'L' && p1 > from) {
-            size_t i = s - 1, imm_s = s, t_s = p1, j_s = p2;
+            size_t i = s - 1, t_s = p1, j_s = p2;
             long t = fe_line_def(t_s, i);
             int jz0;
             long e = fe_line_target(g_tf_buf + j_s, t_s - 1 - j_s, &jz0);
             size_t e_s = i + 10, e_e = e_s, z_s = 0, z_e = 0;
             long lf = -1;
+            int inverted = 0;
             if (t >= 0 && e >= 0 && fe_line_is(g_tf_buf + j_s, t_s - 1 - j_s, "jump ")) {
                 while (e_e < end && g_tf_buf[e_e] != '\n') e_e++;
                 if (e_e < end && fe_line_def(e_s, e_e) == e) {
-                    z_s = e_e + 1; z_e = z_s;
+                    z_s = e_e + 1;
+                    inverted = end - z_s > sizeof FE_MERGE_NOT && !memcmp(g_tf_buf + z_s, FE_MERGE_NOT, sizeof FE_MERGE_NOT - 1);
+                    if (inverted) z_s += sizeof FE_MERGE_NOT - 1;
+                    z_e = z_s;
                     while (z_e < end && g_tf_buf[z_e] != '\n') z_e++;
                     if (z_e < end) lf = fe_line_target(g_tf_buf + z_s, z_e - z_s, &jz0);
                 }
@@ -13470,8 +13559,8 @@ static void fe_thread_merges(Fe *f, size_t from) {
                     m = g;
                 }
                 m[n].t = t; m[n].e = e; m[n].lf = lf; m[n].to = -1; m[n].last = -1;
-                m[n].del = j_s; m[n].del_end = imm_s + 9; m[n].test_end = z_e + 1;
-                m[n].imm1 = g_tf_buf[s + 7] == '1'; m[n].ok = 0; m[n].fresh = 0;
+                m[n].del = j_s; m[n].del_end = z_s; m[n].test_end = z_e + 1;
+                m[n].imm1 = (g_tf_buf[s + 7] == '1') != inverted; m[n].inverted = inverted; m[n].ok = 0; m[n].fresh = 0;
                 n++;
             }
         }
@@ -13507,7 +13596,7 @@ static void fe_thread_merges(Fe *f, size_t from) {
                 if (q == m[k].test_end) x = fe_line_def(q, q_e);
                 q = q_e + 1;
             }
-            if (q_e >= end || !fe_line_sets_r0(g_tf_buf + q, q_e - q)) continue;
+            if (q_e >= end || !fe_r0_dead(from, q)) continue;
             if (x >= 0) m[k].to = x;
             else { m[k].to = f->lbl_id++; m[k].fresh = 1; }
         } else m[k].to = m[k].lf;
@@ -13545,6 +13634,10 @@ static void fe_thread_merges(Fe *f, size_t from) {
         if (k < n && at_m <= at_j) {
             if (!stage) {
                 cur = m[k].del_end;
+                if (m[k].inverted && !fe_compared(out, on, 1)) {
+                    memcpy(out + on, FE_MERGE_NOT, sizeof FE_MERGE_NOT - 1);
+                    on += sizeof FE_MERGE_NOT - 1;
+                }
                 if (m[k].fresh) { stage = 1; continue; }
             } else {
                 int written = snprintf(out + on, out_cap - on, "L%ld:\n", m[k].to);
@@ -17616,6 +17709,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
             g_tf_hold++;
             g_fe_body_hold = 1;
             g_fe_body_pos = g_tf_len;
+            g_fe_label_at.base = f.lbl_id;
             fprintf(out, "__cb_%d:\n", f.fn_scope);
         }
         else if (f.hw_stack) fprintf(out, "%s:\njump __ca_%d\n__cb_%d:\n", fe_def_label(&f, fi, label), f.fn_scope, f.fn_scope);
