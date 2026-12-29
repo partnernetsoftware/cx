@@ -12,6 +12,8 @@
 
 #ifdef _WIN32
 extern unsigned GetLastError(void);
+extern void Sleep(unsigned);
+extern long long _get_osfhandle(int);
 extern int _setmode(int, int);
 extern int _set_fmode(int);
 extern int _open_osfhandle(long long, int);
@@ -92,6 +94,8 @@ static int windows(void) {
     int fmode = _set_fmode(0x8000), mode = _setmode(1, 0x8000);
     errno = 0;
     const char *av[] = {"cx_no_such_program", 0};
+    Sleep(0);
+    if (_get_osfhandle(1) == -1) return 0;
     return fmode == 0 && mode == 0x8000 && _open_osfhandle(-1, 0) == -1 && _spawnv(0, av[0], av) == -1 &&
            GetLastError() < 65536u;
 #else
