@@ -1,15 +1,22 @@
 /* Mechanical pre-push guard (0 #include, zero external interpreters).
  * Hard-refuses git push (rc=2) unless:
- *   (a) If previous cx-behav-gate.yml run has 0 failed jobs and >=1 unfinished (queued/in_progress) -> REFUSE.
+ *   (a) If previous cx-behav-gate.yml run has 0 failed jobs and >=1 unfinished job -> REFUSE.
  *       If previous run has >=1 failed job: require HEAD subject starting with "fix:"; if unfinished > 0,
  *       explicitly run `gh run cancel <run_id>` and print `previous run: N failed, M unfinished cancelled`.
- *   (b) Local prepush-gates --ci PASS receipt (in session temp dir, NOT in repo) MUST bind BOTH full HEAD
+ *       Without a previous run the branch must be new: git ls-remote has to answer that origin does not have it.
+ *   (b) Local prepush-gates --mode=ci receipt (in session temp dir, NOT in repo) MUST bind BOTH full HEAD
  *       commit SHA AND `git write-tree` hash (any uncommitted diff or SHA mismatch = REFUSE).
+ *       STATUS=LOCKED is no PASS: every work tree that it names must be a row of facts/workspace-locked.tsv for this
+ *       VERSION, and a patrol that runs here must fail for such rows only (or pass).
  *   (c) tools/check-wording.cx passes for the commits and lines that origin does not have yet.
+ *   (d) tools/check-no-test-shrink.cx passes against the previous release, the base that the reviews are written for.
  * Usage: prepush-guard [--self-test | --branch <br> [--receipt <path>]]
  */
+#pragma cx use test_base
+#pragma cx use workspace_locked
 
-static int run_cap(char **av, char *out, int cap) {
+/* Reads all that the child writes, also what OUT has no room for: a closed pipe would kill it. CUT says that OUT is not all. */
+static int run_all(char **av, char *out, int cap, int *cut) {
     int pfd[2];
     if (pipe(pfd) != 0) return -1;
     int pid = fork();
@@ -21,16 +28,55 @@ static int run_cap(char **av, char *out, int cap) {
     }
     close(pfd[1]);
     int n = 0;
-    while (n + 1 < cap) {
-        ssize_t r = read(pfd[0], out + n, (size_t)(cap - 1 - n));
+    *cut = 0;
+    for (;;) {
+        char rest[4096];
+        int room = cap - 1 - n;
+        ssize_t r = read(pfd[0], room ? out + n : rest, room ? (size_t)room : sizeof rest);
+        if (r < 0) *cut = 1;
         if (r <= 0) break;
-        n += (int)r;
+        if (room) n += (int)r;
+        else *cut = 1;
     }
     out[n] = 0;
     close(pfd[0]);
     int st = 0;
     if (waitpid(pid, &st, 0) < 0) return -1;
     return (st & 0x7f) == 0 ? ((st >> 8) & 0xff) : 128 + (st & 0x7f);
+}
+
+/* For an answer that is read: one that does not fit is a failure. */
+static int run_cap(char **av, char *out, int cap) {
+    int cut, rc = run_all(av, out, cap, &cut);
+    if (!cut) return rc;
+    fprintf(stderr, "PREPUSH_GUARD %s: more than %d bytes of output\n", av[0], cap - 1);
+    return -1;
+}
+
+/* The failed, the unfinished and all the jobs of a run. gh counts: a job has steps with the same keys. */
+static char jobs_filter[] =
+    "\"\\([.jobs[]|select(.conclusion==\"failure\" or .conclusion==\"timed_out\")]|length) "
+    "\\([.jobs[]|select(.status!=\"completed\")]|length) \\(.jobs|length)\"";
+
+/* exactly "FAILED UNFINISHED ALL\n", with at least one job */
+static int job_counts(const char *text, int *failed, int *unfinished) {
+    int value[3];
+    for (int i = 0; i < 3; i++) {
+        size_t n = strspn(text, "0123456789");
+        if (!n || n > 6 || text[n] != (i < 2 ? ' ' : '\n')) return 0;
+        value[i] = atoi(text);
+        text += n + 1;
+    }
+    *failed = value[0];
+    *unfinished = value[1];
+    return !*text && value[2] && value[0] + value[1] <= value[2];
+}
+
+/* ID is what gh answered: a number, or none. Only then REMOTE counts, the answer of git ls-remote and its status.
+ * 1: there is a previous run, 0: the branch is new on origin, -1: unknown. */
+static int previous_run(const char *id, int remote_rc, const char *remote) {
+    if (*id && !id[strspn(id, "0123456789")]) return 1;
+    return !strcmp(id, "none") && !remote_rc && !*remote ? 0 : -1;
 }
 
 static void trim_ws(char *s) {
@@ -56,11 +102,32 @@ static int receipt_matches_head_and_tree(const char *receipt_body, const char *h
     return 0;
 }
 
+/* The work trees that the LOCKED receipt of HEAD and TREE names; NAMES is empty for another receipt. */
+static void receipt_locked(const char *receipt_body, const char *head_sha, const char *tree_sha, char *names, size_t cap) {
+    char expect[192];
+    int n = snprintf(expect, sizeof expect, "HEAD=%s\tTREE=%s\tSTATUS=LOCKED\tWORKTREES=", head_sha, tree_sha);
+    size_t len = strcspn(receipt_body, "\n");
+    names[0] = 0;
+    if (n <= 0 || n >= (int)sizeof expect || strncmp(receipt_body, expect, n) || strcmp(receipt_body + len, "\n") || len - n >= cap) return;
+    memcpy(names, receipt_body + n, len - n);
+    names[len - n] = 0;
+}
+
+/* A LOCKED receipt counts on this machine, when it has the names of the table, and when the patrol PATROL that ran here
+ * now (its status in PATROL_RC) failed for the same names and for nothing else. */
+static int locked_receipt_counts(int hosted, const char *names, int patrol_rc, const char *patrol, const char *root,
+                                 const char *table, const char *version) {
+    char now_bad[1024];
+    return !hosted && *names && workspace_locked_names(names, table, version) &&
+        patrol_rc == 1 && workspace_locked(patrol, root, table, version, now_bad, sizeof now_bad);
+}
+
 /* Single production decision function shared by live guard and --self-test negative controls.
+ * LOCKED: a receipt for locked work trees was accepted by locked_receipt_counts.
  * Returns: 0 = ALLOW, 1 = ALLOW_AFTER_CANCEL (caller must run gh run cancel), 2 = REFUSE. */
 static int evaluate_push_guard(int failed_jobs, int unfinished_jobs,
                                const char *head_subject, const char *head_sha,
-                               const char *tree_sha, const char *receipt_body, int quiet) {
+                               const char *tree_sha, const char *receipt_body, int locked, int quiet) {
     if (failed_jobs == 0 && unfinished_jobs > 0) {
         if (!quiet) fprintf(stderr, "PREPUSH_GUARD REFUSE previous run has 0 failed and %d unfinished jobs\n", unfinished_jobs);
         return 2;
@@ -71,8 +138,8 @@ static int evaluate_push_guard(int failed_jobs, int unfinished_jobs,
             return 2;
         }
     }
-    if (!receipt_matches_head_and_tree(receipt_body, head_sha, tree_sha)) {
-        if (!quiet) fprintf(stderr, "PREPUSH_GUARD REFUSE missing/stale/mismatched local prepush-gates --ci PASS receipt (HEAD=%.12s TREE=%.12s)\n",
+    if (!locked && !receipt_matches_head_and_tree(receipt_body, head_sha, tree_sha)) {
+        if (!quiet) fprintf(stderr, "PREPUSH_GUARD REFUSE missing/stale/mismatched local prepush-gates --mode=ci PASS receipt (HEAD=%.12s TREE=%.12s)\n",
                             head_sha ? head_sha : "none", tree_sha ? tree_sha : "none");
         return 2;
     }
@@ -100,23 +167,79 @@ static int evaluate_version_tag_guard(const char *branch, const char *version,
     return 0;
 }
 
+/* The queries of a run: jq reads what gh would have read, and the answers that decide nothing are refused. */
+static int answers_self_test(int *cases) {
+    int n = 0, ok = 0, failed = 0, unfinished = 0, cut = 0;
+    char path[4096], out[64], big[8192];
+    const char *tmp = getenv("TMPDIR");
+#define CASE(name, cond) do { n++; if (cond) ok++; else fprintf(stderr, "PREPUSH_GUARD_SELFTEST FAIL %s\n", name); } while (0)
+    int k = snprintf(path, sizeof path, "%s/prepush-guard-jobs.XXXXXX", tmp && *tmp ? tmp : ".");
+    int fd = k > 0 && k < (int)sizeof path ? mkstemp(path) : -1;
+    if (fd < 0) return 0;
+    FILE *f = fdopen(fd, "w");
+    fputs("{\"jobs\":[", f);
+    for (int i = 0; i < 40; i++) {
+        fprintf(f, "%s{\"name\":\"job %d\",\"steps\":[", i ? "," : "", i);
+        for (int s = 0; s < 6; s++)
+            fprintf(f, "%s{\"name\":\"step %d\",\"conclusion\":\"%s\",\"status\":\"%s\"}", s ? "," : "", s,
+                    s == 1 ? "failure" : "success", s == 2 ? "queued" : "completed");
+        fprintf(f, "],\"conclusion\":\"%s\",\"status\":\"%s\"}", i == 38 ? "failure" : i == 39 ? "" : "success",
+                i == 39 ? "queued" : "completed");
+    }
+    fputs("]}\n", f);
+    long size = ftell(f);
+    fclose(f);
+    char *jq[] = {"jq", "-r", jobs_filter, path, 0}, *cat[] = {"cat", path, "/nonexistent/end", 0}, *whole[] = {"cat", path, 0};
+    CASE("jobs_last_failed_and_queued", size > 8192 && !run_cap(jq, out, sizeof out) && !strcmp(out, "1 1 40\n") &&
+         job_counts(out, &failed, &unfinished) && failed == 1 && unfinished == 1);
+    CASE("long_output_refused", run_cap(whole, big, sizeof big) == -1);
+    CASE("long_output_read_to_the_end", !run_all(whole, big, sizeof big, &cut) && cut && strlen(big) == sizeof big - 1);
+    CASE("status_after_long_output", run_all(cat, big, sizeof big, &cut) == 1 && cut);
+    f = fopen(path, "w");
+    fputs("{\"jobs\":[]}", f);
+    fclose(f);
+    CASE("no_jobs", !run_cap(jq, out, sizeof out) && !job_counts(out, &failed, &unfinished));
+    f = fopen(path, "w");
+    fputs("{\"jobs\":[{\"conclusion\":", f);
+    fclose(f);
+    CASE("cut_json", run_cap(jq, out, sizeof out) != 0);
+    unlink(path);
+    char *full[] = {"echo", "12345678901234567890", 0};
+    CASE("output_that_fits_exactly", !run_cap(full, out, 22) && !strcmp(out, "12345678901234567890\n") &&
+         run_cap(full, out, 21) == -1);
+    static const char *const bad[] = {"", "\n", "0 0\n", "0 0 10", "0 0 10\n0 0 10\n", "x 0 10\n", "0 -1 10\n", "0 0 null\n",
+                                      "0 0 0\n", "6 5 10\n", " 0 0 10\n", "0 0 10 \n", "0 0 9999999\n"};
+    for (int i = 0; i < (int)(sizeof bad / sizeof bad[0]); i++) CASE("job_counts", !job_counts(bad[i], &failed, &unfinished));
+    CASE("job_counts_good", job_counts("0 0 10\n", &failed, &unfinished) && !failed && !unfinished);
+    CASE("run_known", previous_run("52597220825", -1, "") == 1);
+    CASE("new_branch", previous_run("none", 0, "") == 0);
+    CASE("branch_without_run", previous_run("none", 0, "553720bb\trefs/heads/v0.5.160\n") == -1);
+    CASE("remote_not_asked", previous_run("none", 128, "") == -1);
+    CASE("remote_answer_cut", previous_run("none", -1, "") == -1);
+    CASE("no_run_answer", previous_run("", 0, "") == -1);
+    CASE("run_answer_no_number", previous_run("12x", 0, "") == -1);
+#undef CASE
+    *cases = n;
+    return ok;
+}
+
 static int run_self_test(void) {
     const char *sha = "cee1ebb639268e4c1986e2226c5308906c0d6aad";
     const char *tree = "111122223333444455556666777788889999aaaa";
     const char *bad_tree = "bbbb22223333444455556666777788889999aaaa";
     const char *good_rcpt = "HEAD=cee1ebb639268e4c1986e2226c5308906c0d6aad\tTREE=111122223333444455556666777788889999aaaa\tSTATUS=PASS\n";
     /* (a) Forged / stale / tree-mismatched receipt MUST refuse (rc=2) */
-    if (evaluate_push_guard(0, 0, "chore: w9b", sha, tree, "", 1) != 2) return 1;
-    if (evaluate_push_guard(0, 0, "chore: w9b", sha, bad_tree, good_rcpt, 1) != 2) return 1;
-    if (evaluate_push_guard(0, 0, "chore: w9b", sha, tree, "HEAD=deadbeef TREE=1111 PASS\n", 1) != 2) return 1;
+    if (evaluate_push_guard(0, 0, "chore: w9b", sha, tree, "", 0, 1) != 2) return 1;
+    if (evaluate_push_guard(0, 0, "chore: w9b", sha, bad_tree, good_rcpt, 0, 1) != 2) return 1;
+    if (evaluate_push_guard(0, 0, "chore: w9b", sha, tree, "HEAD=deadbeef TREE=1111 PASS\n", 0, 1) != 2) return 1;
     /* (b) Previous run queued/in_progress with 0 failures MUST refuse (rc=2) */
-    if (evaluate_push_guard(0, 2, "fix: x", sha, tree, good_rcpt, 1) != 2) return 1;
+    if (evaluate_push_guard(0, 2, "fix: x", sha, tree, good_rcpt, 0, 1) != 2) return 1;
     /* (c) Non-'fix:' subject on failed previous run MUST refuse (rc=2) */
-    if (evaluate_push_guard(1, 0, "chore: w9b", sha, tree, good_rcpt, 1) != 2) return 1;
-    if (evaluate_push_guard(2, 1, "feat: x", sha, tree, good_rcpt, 1) != 2) return 1;
+    if (evaluate_push_guard(1, 0, "chore: w9b", sha, tree, good_rcpt, 0, 1) != 2) return 1;
+    if (evaluate_push_guard(2, 1, "feat: x", sha, tree, good_rcpt, 0, 1) != 2) return 1;
     /* Positive controls: 0 failed + 0 unfinished -> ALLOW(0); >=1 failed + >=1 unfinished + fix: -> ALLOW_AFTER_CANCEL(1) */
-    if (evaluate_push_guard(0, 0, "chore: w9b", sha, tree, good_rcpt, 1) != 0) return 1;
-    if (evaluate_push_guard(2, 1, "fix: crlf", sha, tree, good_rcpt, 1) != 1) return 1;
+    if (evaluate_push_guard(0, 0, "chore: w9b", sha, tree, good_rcpt, 0, 1) != 0) return 1;
+    if (evaluate_push_guard(2, 1, "fix: crlf", sha, tree, good_rcpt, 0, 1) != 1) return 1;
     /* (d) Version branch whose VERSION already has an existing git tag v<VERSION> != HEAD MUST refuse (rc=2) */
     const char *other_sha = "5d08b314d32f44e5bb0904904ddfc63907cd6695";
     if (evaluate_version_tag_guard("v0.5.155", "0.5.154", sha, other_sha, 1) != 2) return 1;
@@ -125,16 +248,52 @@ static int run_self_test(void) {
     if (evaluate_version_tag_guard("v0.5.155", "0.5.155", sha, "", 1) != 0) return 1;
     if (evaluate_version_tag_guard("v0.5.154", "0.5.154", sha, sha, 1) != 0) return 1;
     if (evaluate_version_tag_guard("lane/foo", "0.5.154", sha, other_sha, 1) != 0) return 1;
-    printf("PREPUSH_GUARD_SELFTEST neg_receipt=PASS neg_queued=PASS neg_nonfix=PASS neg_vtag=PASS pos_allow=PASS pos_cancel=PASS pos_vtag=PASS PASS\n");
+    /* (e) A LOCKED receipt counts with the ten names of the table, and with a patrol that fails for these names only */
+    char table[1024], ten[256], nine[256], changed[256], twice[256], eleven[256];
+    int at = snprintf(table, sizeof table, "name\tuntil\n"), ten_n = 0;
+    for (int i = 0; i < 10; i++) {
+        at += snprintf(table + at, sizeof table - at, "bridge_%c\tv0.5.160\n", 'a' + i);
+        ten_n += snprintf(ten + ten_n, sizeof ten - ten_n, "%sbridge_%c", i ? "," : "", 'a' + i);
+    }
+    snprintf(nine, sizeof nine, "%.*s", (int)(strrchr(ten, ',') - ten), ten);
+    snprintf(changed, sizeof changed, "%s,bridge_x", nine);
+    snprintf(twice, sizeof twice, "%s,bridge_a", nine);
+    snprintf(eleven, sizeof eleven, "%s,bridge_x", ten);
+    static const char row[] = "BAD_WORKTREE /r/.cl" "aude/worktrees/";
+    const struct { const char *names, *bad; int rc, want; } locked[] = {
+        {ten, ten, 1, 1}, {nine, ten, 1, 0}, {ten, nine, 1, 0}, {nine, nine, 1, 0}, {changed, ten, 1, 0},
+        {ten, changed, 1, 0}, {changed, changed, 1, 0}, {twice, ten, 1, 0}, {ten, twice, 1, 0}, {eleven, ten, 1, 0},
+        {ten, eleven, 1, 0}, {"", ten, 1, 0}, {ten, ten, 124, 0}, {ten, "", 0, 0},
+    };
+    const int count = (int)(sizeof locked / sizeof locked[0]);
+    for (int i = 0; i < count; i++) {
+        char body[512], names[256], patrol[1024];
+        snprintf(body, sizeof body, "HEAD=%s\tTREE=%s\tSTATUS=LOCKED\tWORKTREES=%s\n", sha, tree, locked[i].names);
+        int n = 0, bad = 0;
+        for (const char *p = locked[i].bad; *p; bad++) {
+            size_t k = strcspn(p, ",");
+            n += snprintf(patrol + n, sizeof patrol - n, "%s%.*s\n", row, (int)k, p);
+            p += k + (p[k] != 0);
+        }
+        snprintf(patrol + n, sizeof patrol - n, "CHECK_WORKSPACE worktrees=30 bad_wt=%d tmp_cx_git=0 cache_cx_git=0 %s\n",
+                 bad, bad ? "FAIL" : "PASS");
+        receipt_locked(body, sha, tree, names, sizeof names);
+        if (locked_receipt_counts(0, names, locked[i].rc, patrol, "/r", table, "0.5.160\n") != locked[i].want ||
+            receipt_matches_head_and_tree(body, sha, tree)) {
+            fprintf(stderr, "PREPUSH_GUARD_SELFTEST FAIL locked case=%d\n", i);
+            return 1;
+        }
+        if (locked_receipt_counts(1, names, locked[i].rc, patrol, "/r", table, "0.5.160\n") ||
+            locked_receipt_counts(0, names, locked[i].rc, patrol, "/r", table, "0.5.161\n")) return 1;
+        receipt_locked(body, sha, bad_tree, names, sizeof names);
+        if (names[0]) return 1;
+    }
+    if (evaluate_push_guard(0, 0, "chore: w9b", sha, tree, "", 1, 1) != 0) return 1;
+    if (evaluate_push_guard(0, 1, "chore: w9b", sha, tree, "", 1, 1) != 2) return 1;
+    int cases = 0, ok = answers_self_test(&cases);
+    if (!cases || ok != cases) return 1;
+    printf("PREPUSH_GUARD_SELFTEST PASS cases=%d/%d\n", 15 + count + ok, 15 + count + cases);
     return 0;
-}
-
-static int count_substr(const char *hay, const char *needle) {
-    int c = 0;
-    size_t nl = strlen(needle);
-    const char *p = hay;
-    while ((p = strstr(p, needle)) != 0) { c++; p += nl; }
-    return c;
 }
 
 int main(int argc, char **argv) {
@@ -151,7 +310,9 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "--branch") == 0 && i + 1 < argc) { branch = argv[++i]; continue; }
         if (strcmp(argv[i], "--receipt") == 0 && i + 1 < argc) { rcpt_path = argv[++i]; continue; }
     }
-    char br_buf[128], sha_buf[128], tree_buf[128], subj_buf[256], id_buf[64], jobs_buf[8192];
+    char br_buf[128], sha_buf[128], tree_buf[128], subj_buf[256], id_buf[64];
+    const char *cx_bin = getenv("CX_BIN");
+    char *cx = cx_bin && cx_bin[0] ? (char *)cx_bin : "cx";
     if (!branch) {
         char *bav[5]; bav[0]="git"; bav[1]="rev-parse"; bav[2]="--abbrev-ref"; bav[3]="HEAD"; bav[4]=0;
         if (run_cap(bav, br_buf, sizeof br_buf) != 0) return 2;
@@ -184,13 +345,13 @@ int main(int argc, char **argv) {
     /* The wording of what this push adds: to the branch on origin, or to origin/main when the branch is new there. */
     {
         char base[256], out[512];
-        const char *cx_bin = getenv("CX_BIN");
+        int cut;
         int n = snprintf(base, sizeof base, "refs/remotes/origin/%s", branch);
         char *bv[] = {"git", "rev-parse", "--verify", "-q", base, 0};
         if (n < 0 || n >= (int)sizeof base) return 2;
         if (run_cap(bv, out, sizeof out) != 0) snprintf(base, sizeof base, "refs/remotes/origin/main");
-        char *wv[] = {cx_bin && cx_bin[0] ? (char *)cx_bin : "cx", "-run", "tools/check-wording.cx", "--", "--push", base, sha_buf, 0};
-        if (run_cap(wv, out, sizeof out) != 0) {
+        char *wv[] = {cx, "-run", "tools/check-wording.cx", "--", "--push", base, sha_buf, 0};
+        if (run_all(wv, out, sizeof out, &cut) != 0) {
             fprintf(stderr, "PREPUSH_GUARD REFUSE check-wording failed for %s..%.12s\n%s", base, sha_buf, out);
             return 2;
         }
@@ -204,22 +365,38 @@ int main(int argc, char **argv) {
     if (run_cap(mav, subj_buf, sizeof subj_buf) != 0) return 2;
     trim_ws(subj_buf);
 
-    char *gav[14];
-    gav[0]="gh"; gav[1]="run"; gav[2]="list"; gav[3]="--workflow"; gav[4]="cx-behav-gate.yml";
-    gav[5]="--branch"; gav[6]=(char *)branch; gav[7]="--limit"; gav[8]="1";
-    gav[9]="--json"; gav[10]="databaseId"; gav[11]="--jq"; gav[12]=".[0].databaseId"; gav[13]=0;
+    char *gav[] = {"gh", "run", "list", "--workflow", "cx-behav-gate.yml", "--branch", (char *)branch, "--limit", "1",
+                   "--json", "databaseId", "--jq", ".[0].databaseId // \"none\"", 0};
     if (run_cap(gav, id_buf, sizeof id_buf) != 0) { fprintf(stderr, "PREPUSH_GUARD REFUSE gh run list failed\n"); return 2; }
     trim_ws(id_buf);
-    if (!id_buf[0]) { fprintf(stderr, "PREPUSH_GUARD REFUSE no previous run found\n"); return 2; }
+    int remote_rc = -1, failed_jobs = 0, unfinished_jobs = 0;
+    char remote[512];
+    remote[0] = 0;
+    if (!strcmp(id_buf, "none")) {
+        char ref[256];
+        int n = snprintf(ref, sizeof ref, "refs/heads/%s", branch);
+        char *rv[] = {"git", "ls-remote", "origin", ref, 0};
+        if (n > 0 && n < (int)sizeof ref) remote_rc = run_cap(rv, remote, sizeof remote);
+    }
+    int previous = previous_run(id_buf, remote_rc, remote);
+    if (previous < 0) {
+        fprintf(stderr, "PREPUSH_GUARD REFUSE no previous run of %s, and origin did not say that the branch is new (git ls-remote rc=%d)\n%s",
+                branch, remote_rc, remote);
+        return 2;
+    }
+    if (!previous) printf("previous run: none, %s is new on origin\n", branch);
+    else {
+        char *jav[] = {"gh", "run", "view", id_buf, "--json", "jobs", "--jq", jobs_filter, 0};
+        char counts[64];
+        if (run_cap(jav, counts, sizeof counts) != 0) { fprintf(stderr, "PREPUSH_GUARD REFUSE gh run view failed\n"); return 2; }
+        if (!job_counts(counts, &failed_jobs, &unfinished_jobs)) {
+            fprintf(stderr, "PREPUSH_GUARD REFUSE run %s has no usable job counts: %s\n", id_buf, counts);
+            return 2;
+        }
+        printf("previous run: %s failed=%d unfinished=%d\n", id_buf, failed_jobs, unfinished_jobs);
+    }
 
-    char *jav[7];
-    jav[0]="gh"; jav[1]="run"; jav[2]="view"; jav[3]=id_buf; jav[4]="--json"; jav[5]="jobs"; jav[6]=0;
-    if (run_cap(jav, jobs_buf, sizeof jobs_buf) != 0) { fprintf(stderr, "PREPUSH_GUARD REFUSE gh run view failed\n"); return 2; }
-
-    int failed_jobs = count_substr(jobs_buf, "\"conclusion\":\"failure\"");
-    int unfinished_jobs = count_substr(jobs_buf, "\"status\":\"queued\"") + count_substr(jobs_buf, "\"status\":\"in_progress\"");
-
-    char rcpt_buf[1024];
+    char rcpt_buf[2048];
     rcpt_buf[0] = 0;
     void *rf = fopen(rcpt_path, "rb");
     if (rf) {
@@ -233,21 +410,35 @@ int main(int argc, char **argv) {
         fprintf(stderr, "PREPUSH_GUARD REFUSE uncommitted working-tree changes present\n");
         return 2;
     }
-    int rc = evaluate_push_guard(failed_jobs, unfinished_jobs, subj_buf, sha_buf, tree_buf, rcpt_buf, 0);
+    char locked[1024];
+    int locked_ok = 0;
+    receipt_locked(rcpt_buf, sha_buf, tree_buf, locked, sizeof locked);
+    if (locked[0]) {
+        char *wv[] = {cx, "-run", "tools/check-workspace.cx", 0}, *patrol = 0;
+        char root[4096], table[2048], version[64];
+        size_t n = 0;
+        int patrol_rc = cx_runv_timeout(wv, 60, &patrol, &n);
+        const char *gha = getenv("GITHUB_ACTIONS");
+        locked_ok = patrol && workspace_locked_facts(root, table, version) &&
+            locked_receipt_counts(gha && !strcmp(gha, "true"), locked, patrol_rc, patrol, root, table, version);
+        if (!locked_ok) fprintf(stderr, "PREPUSH_GUARD workspace patrol rc=%d is not excused:\n%s", patrol_rc, patrol ? patrol : "");
+        free(patrol);
+    }
+    int rc = evaluate_push_guard(failed_jobs, unfinished_jobs, subj_buf, sha_buf, tree_buf, rcpt_buf, locked_ok, 0);
     if (rc == 2) return 2;
-    /* Mechanical test-deletion guard against merge-base origin/main HEAD (hard-refuse if merge-base fails) */
+    /* Mechanical test-deletion guard against the release that VERSION follows, as the gate table has it */
     {
-        char mb_buf[128], nts_out[512];
-        char *mbv[5]; mbv[0]="git"; mbv[1]="merge-base"; mbv[2]="origin/main"; mbv[3]="HEAD"; mbv[4]=0;
-        if (run_cap(mbv, mb_buf, sizeof mb_buf) != 0) {
-            fprintf(stderr, "PREPUSH_GUARD REFUSE git merge-base origin/main HEAD failed\n");
+        char spec[160], version[64], base[128], out[512];
+        int cut;
+        snprintf(spec, sizeof spec, "%s:VERSION", sha_buf);
+        char *vv[] = {"git", "show", spec, 0};
+        if (run_cap(vv, version, sizeof version) != 0 || !test_base_of(version, base, sizeof base)) {
+            fprintf(stderr, "PREPUSH_GUARD REFUSE VERSION of %.12s has no previous release\n", sha_buf);
             return 2;
         }
-        trim_ws(mb_buf);
-        if (!mb_buf[0]) { fprintf(stderr, "PREPUSH_GUARD REFUSE empty merge-base\n"); return 2; }
-        char *ntv[6]; ntv[0]="cx"; ntv[1]="-run"; ntv[2]="tools/check-no-test-shrink.cx"; ntv[3]="--"; ntv[4]=mb_buf; ntv[5]=0;
-        if (run_cap(ntv, nts_out, sizeof nts_out) != 0) {
-            fprintf(stderr, "PREPUSH_GUARD REFUSE check-no-test-shrink failed against merge-base %s\n", mb_buf);
+        char *ntv[] = {cx, "-run", "tools/check-no-test-shrink.cx", "--", base, 0};
+        if (run_all(ntv, out, sizeof out, &cut) != 0) {
+            fprintf(stderr, "PREPUSH_GUARD REFUSE check-no-test-shrink failed against %s\n%s", base, out);
             return 2;
         }
     }
@@ -260,6 +451,7 @@ int main(int argc, char **argv) {
         }
         printf("previous run: %d failed, %d unfinished cancelled\n", failed_jobs, unfinished_jobs);
     }
+    if (locked_ok) printf("PREPUSH_GUARD LOCKED worktrees=%s; the workspace gate is open until CI passes it on %s\n", locked, sha_buf);
     printf("PREPUSH_GUARD ALLOW branch=%s head=%.12s tree=%.12s\n", branch, sha_buf, tree_buf);
     return 0;
 }
