@@ -321,9 +321,9 @@ const char *tape_opset_rows(void);
     !defined(CX_SEED_SKIP_cx_cli_host) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_codec src-sha256 2007c631b8afa05b -- generated, do not edit */
-#ifndef CXIF_cx_tape_codec_2007c631b8afa05b
-#define CXIF_cx_tape_codec_2007c631b8afa05b
+/* CXIF v0 module cx_tape_codec src-sha256 4d1fae0719ddc383 -- generated, do not edit */
+#ifndef CXIF_cx_tape_codec_4d1fae0719ddc383
+#define CXIF_cx_tape_codec_4d1fae0719ddc383
 enum { TAPE_THREAD_START = 1, TAPE_THREAD_GET, TAPE_THREAD_SET, TAPE_THREAD_TCB };
 enum { TAPE_LEAF_RESERVE = 512 };
 enum { CX_TCB_FLOOR = 8, CX_TCB_ERRNO = 16, CX_TCB_SIZE = 32 };
@@ -337,7 +337,7 @@ enum { TAPE_LOWER_NAME_CAP = 64, TAPE_LOWER_NAME_BITS = 16 };
 struct TapeLowerNames { char **blocks; unsigned count, used; };
 struct TapeLowerLabel { unsigned name; int offset; };
 struct TapeLowerLabels { struct TapeLowerNames names; struct TapeLowerLabel *slots; unsigned count, capacity, last_slot; };
-struct TapeLowerFix { unsigned name; int offset, kind, reg; };
+struct TapeLowerFix { unsigned name; int offset, kind : 5, reg : 27; };
 struct TapeLowerFixes { struct TapeLowerNames names; struct TapeLowerFix *entries; int count, capacity; };
 struct TapeUnwind { int off, len; unsigned char info[96]; };
 enum { TAPE_WIN_IMPORTS = 64 };
@@ -349,6 +349,7 @@ enum { PE64_HEAD = 120, PE64_SECTIONS = 7 };
 enum { PE64_UCRT_DLLS = 9, PE64_UCRT_NAMES = 47 };
 enum { PE64_IAT = 16, PE64_K32_NAMES = 4, PE64_FIXED_SLOTS = PE64_K32_NAMES + 1 + PE64_UCRT_NAMES + PE64_UCRT_DLLS };
 struct TapePeImports { uint32_t iat_size, directory, directory_size, end; };
+enum { PE64_DEBUG = 28, PE64_CODEVIEW = 31 };
 struct TapePeLayout { uint32_t text, rdata, pdata, data, bss, imports, reloc, rsrc, count, user[8], ro; };
 enum { TAPE_CXTB_VERSION = 2, TAPE_CXTB_X64 = 1, TAPE_CXTB_A64 = 2 };
 enum { TAPE_CXTB_LNX_X64 = 0x101, TAPE_CXTB_LNX_A64 = 0x102, TAPE_CXTB_OSX_X64 = 0x201, TAPE_CXTB_OSX_A64 = 0x202, TAPE_CXTB_WIN_X64 = 0x301, TAPE_CXTB_WIN_A64 = 0x302, TAPE_CXTB_HOSTED = 0x10000, TAPE_CXTB_THREADED = 0x20000, TAPE_CXTB_HOST_TARGET = 0x7f0001 };
@@ -449,9 +450,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 a264fd6201335547 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_a264fd6201335547
-#define CXIF_cx_tape_front_a264fd6201335547
+/* CXIF v0 module cx_tape_front src-sha256 4d8523309da61b96 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_4d8523309da61b96
+#define CXIF_cx_tape_front_4d8523309da61b96
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi, weak, no_stack_check, gnu_inline; int realigned; int text; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
@@ -524,7 +525,7 @@ enum { FD_ALIAS = 1, FD_EXT, FD_INO, FD_MODE, FD_MODEAT, FD_REALLOC };
 struct FeDarwinCall { const char *name; unsigned char min, max; short result; unsigned char action; };
 enum { FE_MAX_DIMP = 512 };
 struct FeLibraryValue { const char *name, *result, *params, *args, *body; };
-struct FeMerge { long t, e, lf, to; long last; size_t del, del_end; size_t test_end; int imm1, ok, fresh; };
+struct FeMerge { long t, e, lf, to; long last; size_t del, del_end; size_t test_end; int imm1, ok, fresh, inverted; };
 struct FeMergeRef { long label; int merge, is_t; int refs, refs0; };
 struct FeJumpLine { size_t s, e; long t; int jz0; };
 enum { FE_TRIM_CUTS = 4 };
@@ -589,9 +590,9 @@ int asm_x64_atomic(unsigned char *b, int *n, int cap, int op, int width);
     !defined(CX_SEED_SKIP_cx_tape_codec) && \
     !defined(CX_SEED_SKIP_cx_asm_x86_64) && \
     !defined(CX_SEED_SKIP_cx_lower_x64)
-/* CXIF v0 module cx_lower_x64 src-sha256 3e8d67911e9ca3ca -- generated, do not edit */
-#ifndef CXIF_cx_lower_x64_3e8d67911e9ca3ca
-#define CXIF_cx_lower_x64_3e8d67911e9ca3ca
+/* CXIF v0 module cx_lower_x64 src-sha256 8b44162eec05b5bd -- generated, do not edit */
+#ifndef CXIF_cx_lower_x64_8b44162eec05b5bd
+#define CXIF_cx_lower_x64_8b44162eec05b5bd
 struct X64FpSlot { int w, has_reg, reg, has_base, breg, has_zext32; int32_t off, bdisp; };
 enum { X64_IMAGE_ELF, X64_IMAGE_CXTB, X64_IMAGE_DARWIN, X64_IMAGE_PE, X64_IMAGE_HOSTED = 5 };
 struct X64LblKill { uint32_t off; uint32_t hash; uint8_t kill; };
