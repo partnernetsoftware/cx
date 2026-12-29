@@ -1,6 +1,7 @@
 /* A library function declared with () has the parameters of the library (C99 6.7.5.3p15, 7.1.4p2), also after its header,
    in a block and by address.  A function that the program defines itself later is its own.  Every result here is the one of
-   the library and every argument has the promoted type of its parameter; older forms are in tools/check-own-library-names.cx. */
+   the library and every argument has the type of its parameter, because without a list
+   none is converted (6.5.2.2p6); older forms are in tools/check-own-library-names.cx. */
 #include <stdio.h>
 #include <string.h>
 #if defined(__clang__)
@@ -39,17 +40,17 @@ static int order(const void *a, const void *b) { return *(const int *)a - *(cons
 int main(void) {
     char text[8], *end;
     int e = 0, v[4] = {3, 1, 2, 0};
-    printf("%g %g %g %g\n", sqrt(16.0), pow(2.0, 10.0), sin(0.0), atof("2.5"));
-    printf("%g %g %g %g\n", strtod("1.5x", &end), fabs(-3.5), floor(-1.5), ceil(1.5));
+    printf("%g %g %g %g\n", sqrt(16.0), pow(2.0, 10.0), sin(0.0), atof((const char *)"2.5"));
+    printf("%g %g %g %g\n", strtod((const char *)"1.5x", &end), fabs(-3.5), floor(-1.5), ceil(1.5));
     double part = frexp(8.0, &e);
     printf("%s %g %d\n", end, part, e);
     char *p = malloc((size_t)8), *q = calloc((size_t)2, (size_t)4);
     strcpy(p, "abc");
     printf("%s %d %d\n", p, q[7], (int)(strchr(p, 'c') - p));
-    free(p);
-    free(q);
-    printf("%d %d %ld %d\n", atoi("12"), abs(-4), atol("77"), getenv("CX_NO_SUCH_NAME") == 0);
-    qsort(v, (size_t)4, sizeof *v, order);
+    free((void *)p);
+    free((void *)q);
+    printf("%d %d %ld %d\n", atoi((const char *)"12"), abs(-4), atol((const char *)"77"), getenv((const char *)"CX_NO_SUCH_NAME") == 0);
+    qsort((void *)v, (size_t)4, sizeof *v, order);
     printf("%d%d%d%d\n", v[0], v[1], v[2], v[3]);
     printf("%g\n", atan2(0, 1)); /* a list was seen: the call converts */
     {
@@ -60,8 +61,8 @@ int main(void) {
     }
     char *(*copy)() = strcpy;
     int (*number)() = atoi;
-    copy(text, "42");
-    printf("%d %g\n", number(text), root(81.0));
+    copy(text, (const char *)"42");
+    printf("%d %g\n", number((const char *)text), root(81.0));
     printf("%d\n", own_late(5));
     return 0;
 }
