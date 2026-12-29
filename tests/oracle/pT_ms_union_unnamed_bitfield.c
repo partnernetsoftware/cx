@@ -1,6 +1,7 @@
-/* Microsoft layout as GCC gives it: an unnamed bit-field aligns a union to its type, one of width zero does not.
- * Clang aligns no union for its bit-fields there, so macOS keeps its own layout, as does Linux AArch64, which has no
- * ms_struct. */
+/* ms_struct in a union with an unnamed bit-field.  GCC aligns the union to the type of that field, and a field of width
+ * zero does not count.  The Microsoft compiler, the layout of Windows, does neither: no bit-field aligns a union, and one
+ * of width zero after another bit-field adds its unit to the size (cl run 52427308560).  Clang aligns no union for its
+ * bit-fields there, so macOS keeps its own layout, as does Linux AArch64, which has no ms_struct. */
 #ifdef __clang__
 #pragma clang diagnostic ignored "-Wbitfield-constant-conversion"
 #endif

@@ -1,4 +1,4 @@
-/* Negative regression test: 65 MiB static array must still be refused on default backends. */
+/* Negative regression test: 65 MiB static array is refused by the older back ends. */
 #include <stdio.h>
 
 static unsigned char buf[65 * 1024 * 1024];
