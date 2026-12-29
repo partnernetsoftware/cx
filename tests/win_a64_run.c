@@ -177,8 +177,13 @@ static int c_open(const wide *w, int f, int mode) {
     return open(path, (f & 3) | (f & 8 ? O_APPEND : 0) | (f & 0x80 ? O_CLOEXEC : 0) | (f & 0x100 ? O_CREAT : 0) |
                           (f & 0x200 ? O_TRUNC : 0) | (f & 0x400 ? O_EXCL : 0), 0666);
 }
-static int c_handle(long handle, int flags) { return (int)handle; }
+/* _O_APPEND: a write starts at the end of the file */
+static int c_handle(long handle, int flags) {
+    if (flags & 8) fcntl((int)handle, F_SETFL, fcntl((int)handle, F_GETFL) | O_APPEND);
+    return (int)handle;
+}
 static int c_close(int fd) { return close(fd); }
+static int c_dup2(int from, int to) { return dup2(from, to) < 0 ? -1 : 0; }
 static long c_seek(int fd, long at, int from) { return lseek(fd, at, from); }
 static int c_chsize(int fd, long size) { return ftruncate(fd, size) ? errno : 0; }
 static int c_commit(int fd) { return fsync(fd) && errno != EINVAL ? -1 : 0; }
@@ -377,7 +382,7 @@ static const struct { const char *name; void *function; char kind; } known[] = {
     P("GetProcAddress", k_address), I("FreeLibrary", k_unload), I("GetCurrentProcessId", k_pid), P("GetTickCount64", k_ticks),
     V("Sleep", k_sleep), I("QueryPerformanceCounter", k_counter), I("QueryPerformanceFrequency", k_frequency),
     V("GetSystemTimeAsFileTime", k_file_time),
-    I("_write", c_write), I("_read", c_read), I("_wopen", c_open), I("_open_osfhandle", c_handle), I("_close", c_close),
+    I("_write", c_write), I("_read", c_read), I("_wopen", c_open), I("_open_osfhandle", c_handle), I("_close", c_close), I("_dup2", c_dup2),
     P("_lseeki64", c_seek), I("_chsize_s", c_chsize), I("_commit", c_commit), I("_isatty", c_isatty), I("_unlink", c_unlink),
     I("_setmode", c_setmode), I("_set_fmode", c_set_fmode), I("puts", c_puts), I("putchar", c_putchar), I("fflush", c_fflush),
     P("malloc", malloc), P("calloc", calloc), P("realloc", realloc), V("free", free), V("exit", k_exit),
