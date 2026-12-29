@@ -321,9 +321,9 @@ const char *tape_opset_rows(void);
     !defined(CX_SEED_SKIP_cx_cli_host) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_codec src-sha256 4d1fae0719ddc383 -- generated, do not edit */
-#ifndef CXIF_cx_tape_codec_4d1fae0719ddc383
-#define CXIF_cx_tape_codec_4d1fae0719ddc383
+/* CXIF v0 module cx_tape_codec src-sha256 e4ad0656b6a9c95b -- generated, do not edit */
+#ifndef CXIF_cx_tape_codec_e4ad0656b6a9c95b
+#define CXIF_cx_tape_codec_e4ad0656b6a9c95b
 enum { TAPE_THREAD_START = 1, TAPE_THREAD_GET, TAPE_THREAD_SET, TAPE_THREAD_TCB };
 enum { TAPE_LEAF_RESERVE = 512 };
 enum { CX_TCB_FLOOR = 8, CX_TCB_ERRNO = 16, CX_TCB_SIZE = 32 };
@@ -406,6 +406,7 @@ int tape_pe64_import_slot(struct TapeWinImports *w, const char *name);
 int tape_pe64_import_load(struct TapeWinImports *w, const char *name, int at);
 uint32_t tape_pe64_load_slot(const struct TapeWinImports *w, int load);
 int tape_pe64_win32_import_kind(const char *name);
+void tape_pe_to_memory(unsigned char **pe, size_t *len);
 int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machine, const uint32_t *reloc_rvas, int reloc_count, struct TapePeLayout *layout);
 uint32_t tape_cxtb_target(const char *name);
 const char *tape_cxtb_refusal(int rc);
@@ -590,9 +591,9 @@ int asm_x64_atomic(unsigned char *b, int *n, int cap, int op, int width);
     !defined(CX_SEED_SKIP_cx_tape_codec) && \
     !defined(CX_SEED_SKIP_cx_asm_x86_64) && \
     !defined(CX_SEED_SKIP_cx_lower_x64)
-/* CXIF v0 module cx_lower_x64 src-sha256 8b44162eec05b5bd -- generated, do not edit */
-#ifndef CXIF_cx_lower_x64_8b44162eec05b5bd
-#define CXIF_cx_lower_x64_8b44162eec05b5bd
+/* CXIF v0 module cx_lower_x64 src-sha256 2383d2b039c70d4d -- generated, do not edit */
+#ifndef CXIF_cx_lower_x64_2383d2b039c70d4d
+#define CXIF_cx_lower_x64_2383d2b039c70d4d
 struct X64FpSlot { int w, has_reg, reg, has_base, breg, has_zext32; int32_t off, bdisp; };
 enum { X64_IMAGE_ELF, X64_IMAGE_CXTB, X64_IMAGE_DARWIN, X64_IMAGE_PE, X64_IMAGE_HOSTED = 5 };
 struct X64LblKill { uint32_t off; uint32_t hash; uint8_t kill; };
@@ -607,6 +608,7 @@ int tape_lower_x64_elf(const char *tape_path, const char *elf_path);
 int tape_lower_x64_cxtb(const char *tape_path, const char *cxtb_path, const unsigned char *key_digest, uint32_t target);
 int tape_x64_emit_chkstk(unsigned char *out, int cap, int frame_bytes);
 int tape_lower_x64_pe64(const char *tape_path, const char *pe_path);
+int tape_lower_x64_pe64_memory(const char *tape_path, unsigned char **pe, size_t *len);
 int tape_lower_x64_cxtb_win(const char *tape_path, const char *cxtb_path, const unsigned char *key_digest);
 void tape_cxtb_unload(struct CxtbLoaded *ld);
 int tape_cxtb_load(const char *path, const unsigned char *expect_key, int force_fallback, const char *idx_path, const struct CxtbHostOps *ops, struct CxtbLoaded *out);
