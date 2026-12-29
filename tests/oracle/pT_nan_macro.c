@@ -42,7 +42,12 @@ int main(void) {
     a = 2;
     a = NAN;
     show("assigned", a);
+#ifdef _WIN32 /* the reference of win/arm64 has either sign here, by the machine it runs on */
+    double quotient = zero / zero;
+    printf("quotient %d\n", quotient != quotient);
+#else
     show("quotient", zero / zero);
+#endif
 #ifdef __linux__
     show("quotient of constants", 0.0 / 0.0);
 #endif
