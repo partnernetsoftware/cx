@@ -428,13 +428,13 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 82d4f4f17ab35539 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_82d4f4f17ab35539
-#define CXIF_cx_tape_front_82d4f4f17ab35539
+/* CXIF v0 module cx_tape_front src-sha256 9a833f3338db04e4 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_9a833f3338db04e4
+#define CXIF_cx_tape_front_9a833f3338db04e4
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi, weak, no_stack_check, gnu_inline; int realigned; int text; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
-enum { FE_NAME_CAP = 128, FE_FIELD_CAP = 1024, FE_MAX_LOOPS = 16 };
+enum { FE_NAME_CAP = 128, FE_FIELD_CAP = 1024 };
 enum { FE_MAX_ARGS = CX_LIMIT_TAPE_CALL_ARGS, FE_HOST_ARGS = 31 };
 enum { FE_EXTENT_NONE = 0x7fffffff };
 enum { FE_INIT_EXTENT = -3, FE_INIT_UNEVALUATED = -2, FE_INIT_STRING = -1 };
@@ -476,7 +476,8 @@ enum FeContexts { FE_CTX_ONE, FE_CTX_THREAD, FE_CTX_TABLE, FE_CTX_HOST };
 typedef struct { int entry_off, start_off, fixed_bytes, used, needed; int quantum, requested; int ctx; int unchecked; int regions; int cursor; int vm, nvms, ngotos, nlabels; int vms_cap, gotos_cap, labels_cap, temps_cap, ntemps; int ntaken, taken_cap, computed; FeTemp *temps; FeVariablyModified *vms; FeJump *gotos, *labels, *taken; struct FeSwitch *active_switch; FeParamBound *param_bounds; int nparam_bounds; int stmt_tail; int local_addr; } FeArena;
 struct FeCaseRange { int64_t lo, hi; int label; };
 struct FeSwitch { int type, vm, ncases, cap, fallback, nranges, range_cap; int64_t *values; int *labels; struct FeCaseRange *ranges; };
-typedef struct { const char *p; const char *posix_limit; FILE *out; struct FeSymbols symbols; int audit_calls; const char *user_src; int next_off, peak; int last_uns; int pack, unit; int brk_lbl[FE_MAX_LOOPS]; int cont_lbl[FE_MAX_LOOPS]; int loop_vm[FE_MAX_LOOPS]; int nloops; int last_dbl; int lbl_id; int has_stdio, c_exit, thread_start, thread_referenced; uint64_t posix_pending, posix_emitted; int darwin; char *file_runtime; int time_decls; struct FeString *strings; int nstrs, str_cap; int last_u32; struct FeStore *stores; int in_const_init, nginit, store_cap; FeCallbacks callbacks; int last_type, place, place_sid, place_field; int cur_ret_type; int cur_ret_record, cur_result_off; int fn_scope; int cur_weak; FeArena arena; FeCall call; const char *cur_name; int err; int pending_record; unsigned numeric_need; const struct TapeRuntime *runtime; const struct TapeRuntime *win_rt; const char *(*sleep_source)(const char *); int (*static_cross_unit)(const char *, int, int); struct FeTrap *traps; int ntraps, trap_cap; const char *cur_fn_pos; int win_pe; int win_x64; int sysv_host; struct { int args; int maps_code; } sv; int (*abi_const)(const char *, int, int64_t *); int hw_stack; } Fe;
+struct FeLoop { int brk, cont, vm; };
+typedef struct { const char *p; const char *posix_limit; FILE *out; struct FeSymbols symbols; int audit_calls; const char *user_src; int next_off, peak; int last_uns; int pack, unit; struct FeLoop *loops; int nloops, loop_cap; int last_dbl; int lbl_id; int has_stdio, c_exit, thread_start, thread_referenced; uint64_t posix_pending, posix_emitted; int darwin; char *file_runtime; int time_decls; struct FeString *strings; int nstrs, str_cap; int last_u32; struct FeStore *stores; int in_const_init, nginit, store_cap; FeCallbacks callbacks; int last_type, place, place_sid, place_field; int cur_ret_type; int cur_ret_record, cur_result_off; int fn_scope; int cur_weak; FeArena arena; FeCall call; const char *cur_name; int err; int pending_record; unsigned numeric_need; const struct TapeRuntime *runtime; const struct TapeRuntime *win_rt; const char *(*sleep_source)(const char *); int (*static_cross_unit)(const char *, int, int); struct FeTrap *traps; int ntraps, trap_cap; const char *cur_fn_pos; int win_pe; int win_x64; int sysv_host; struct { int args; int maps_code; } sv; int (*abi_const)(const char *, int, int64_t *); int hw_stack; } Fe;
 struct FeAddress;
 enum { FE_WIDE_MATH = 32, FE_WIDE_FORMAT = 64 };
 enum { FB_NONE, FB_ADD, FB_SUB, FB_MUL, FB_DIV, FB_MOD, FB_SHL, FB_SHR, FB_AND, FB_XOR, FB_OR, FB_LT, FB_LE, FB_GT, FB_GE, FB_EQ, FB_NE, FB_LAND, FB_LOR };
@@ -509,9 +510,10 @@ struct FeJumpLine { size_t s, e; long t; int jz0; };
 enum { FE_TRIM_CUTS = 4 };
 struct FeTrim { int n, size, sum, bare, from[FE_TRIM_CUTS + 1], to[FE_TRIM_CUTS + 1]; };
 struct FeScope { int locals, frame_off, typedefs, enums, tags, structs, scope_structs, scope_tags, for_clause, vm; };
-struct FeInitUnion { int off, type, member, depth; };
-struct FeInit { int gid, start, high, stride, zero_extent, arena_pos, limit; struct FeInitUnion unions[128]; int nunions; };
 struct FeInitNode { int type, off, index, cb, end; };
+enum { FE_INIT_PATH = 512 };
+struct FeInitUnion { int off, type, member, depth; };
+struct FeInit { int gid, start, high, stride, zero_extent, arena_pos, limit; struct FeInitUnion unions[128]; int nunions; struct FeInitNode path[FE_INIT_PATH]; };
 struct FeBitLayout { int64_t end; int64_t pos; int run, run_bits, run_type, run_left; };
 enum { FE_INLINE_PLACE = 1 << 30 };
 enum { FE_USES_LOADER = 1, FE_USES_TEXT = 2, FE_USES_MAPS = 4, FE_USES_LINES = 8 };
