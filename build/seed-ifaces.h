@@ -596,9 +596,9 @@ int tape_cxtb_load(const char *path, const unsigned char *expect_key, int force_
     !defined(CX_SEED_SKIP_cx_tape_codec) && \
     !defined(CX_SEED_SKIP_cx_asm_arm64) && \
     !defined(CX_SEED_SKIP_cx_lower_a64)
-/* CXIF v0 module cx_lower_a64 src-sha256 0c66c013ca6d61e9 -- generated, do not edit */
-#ifndef CXIF_cx_lower_a64_0c66c013ca6d61e9
-#define CXIF_cx_lower_a64_0c66c013ca6d61e9
+/* CXIF v0 module cx_lower_a64 src-sha256 effd6e0c2416ff97 -- generated, do not edit */
+#ifndef CXIF_cx_lower_a64_effd6e0c2416ff97
+#define CXIF_cx_lower_a64_effd6e0c2416ff97
 enum { A64_MAX_WORDS = 1 << 22 };
 enum { A64_PART = 0x1fffe };
 struct A64SvItem { char kind; char fp; char unnamed; int n, size; };
