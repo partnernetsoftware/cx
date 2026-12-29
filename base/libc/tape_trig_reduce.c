@@ -1,4 +1,4 @@
-/* Integer argument reduction shared by the x86-64 and ARM64 kernels. */
+/* Integer argument reduction of the kernels of Tape, for x86-64 and ARM64. */
 enum { CX_TRIG_LIMBS = 48, CX_TRIG_RADIX = 16777216 };
 
 /* First 1152 fractional bits of 2/pi, most significant first. These
@@ -47,7 +47,7 @@ static int cx_trig_reduce(long bits, int exp, long *words) {
     int pos = point - 1;
     while (pos >= 0 && cx_trig_bit(product, pos) == up) pos--;
     words[0] = point - 1 - pos;
-    for (int k = 1; k < 3; k++) {
+    for (int k = 1; k < 4; k++) {
         long word = 0;
         for (int j = 0; j < 30; j++) {
             word <<= 1;
@@ -56,6 +56,6 @@ static int cx_trig_reduce(long bits, int exp, long *words) {
         }
         words[k] = word;
     }
-    words[3] = up;
+    words[4] = up;
     return (quadrant + up) & 3;
 }
