@@ -4,7 +4,7 @@
 #include <string.h>
 
 int main(void) {
-    /* Force selection of builtin cx_libc_src_a64_win_env getenv() on win/arm64. */
+    /* setenv brings in the runtime's own getenv. */
     if (setenv("GV_Z", "1", 1) != 0) {
         fprintf(stderr, "FAIL init GV_Z\n");
         return 1;

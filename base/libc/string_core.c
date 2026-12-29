@@ -53,8 +53,27 @@ void *memchr(const void *p, int c, unsigned long n) {
  }
  return 0;
 }
+void *memcpy(void *p, const void *q, unsigned long n);
+/* The destination starts below the source. Tape can use its forward copy
+ * kernel here; a host C memcpy would require disjoint ranges. */
+static void __cx_move_forward(unsigned char *d, const unsigned char *s, unsigned long n) {
+ for (unsigned long i = 0; i < n; i++) d[i] = s[i];
+}
 void *memmove(void *p, const void *q, unsigned long n) {
- unsigned char *d = p; const unsigned char *s = q;
- if ((unsigned long)d > (unsigned long)s && (unsigned long)d - (unsigned long)s < n) {
-  while (n) { --n; d[n] = s[n]; }
- } else for (unsigned long i = 0; i < n; i++) d[i] = s[i]; return p; }
+ unsigned char *d = p; const unsigned char *s = q; unsigned char t[256];
+ unsigned long k;
+ if ((unsigned long)d > (unsigned long)s) {
+  /* Copy backwards in disjoint pieces, staging only close upward moves. */
+  k = (unsigned long)d - (unsigned long)s;
+  if (k >= n) { memcpy(d, s, n); return p; }
+  if (k >= 256) {
+   while (n >= k) { n -= k; memcpy(d + n, s + n, k); }
+   memcpy(d, s, n);
+  } else {
+   while (n >= 256) { n -= 256; memcpy(t, s + n, 256); memcpy(d + n, t, 256); }
+   memcpy(t, s, n); memcpy(d, t, n);
+  }
+ } else if ((unsigned long)d < (unsigned long)s) {
+  __cx_move_forward(d, s, n);
+ }
+ return p; }

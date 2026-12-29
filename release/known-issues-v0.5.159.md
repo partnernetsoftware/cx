@@ -1,0 +1,184 @@
+# Known issues in v0.5.159
+
+This document records open known issues in v0.5.159 and accounts for all 168 known issues carried from `release/known-issues-v0.5.158.md`. Compile-time refusals, new limits, and removed or deprecated options are documented in `release/notes-v0.5.159.md`.
+
+## 1. Open known issues in v0.5.159
+
+| ID | Phenomenon | Target / Backend | Version Range | Workaround | Measurement Basis |
+| --- | --- | --- | --- | --- | --- |
+| KI-159-01 | On macOS ARM64, a program run with `--check` that is ended by a `SIGSEGV` or `SIGBUS` which another process sent can sometimes be reported as `invalid-access` or `null-dereference`. It then exits with status 120 instead of ending by the signal. In a test where a new child process sent the signal at once, this happened in about 3 of 100 runs. Programs that run without `--check` are not affected. The check that causes it was added in v0.5.159 | `osx/arm64` (`--check` only) | v0.5.159 | Run without `--check` when testing external `SIGSEGV`/`SIGBUS` delivery | Confirmed natively on M4 in Run `52545342103` (`ddd86907` 31/1000, `439f03ce` 26/1000; 0/500 with 0.1s delay) |
+
+## 2. Disposition of all 168 v0.5.158 known issues
+
+All 168 rows from `release/known-issues-v0.5.158.md` were re-checked for v0.5.159 (`167` fixed, `1` withdrawn (`KI-158-56`), `0` open):
+
+| ID | v0.5.159 Status | Verification Basis |
+| --- | --- | --- |
+| KI-153-01 | fixed | wrong with v0.5.158, right with candidate `845169fa` |
+| KI-153-02 | fixed | wrong with v0.5.158, right with candidate `845169fa` |
+| KI-153-03 | fixed | wrong with v0.5.158, right with candidate `845169fa` |
+| KI-153-06 | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-153-08 | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-153-09 | fixed | wrong with v0.5.158, right with candidate `845169fa` |
+| KI-153-10 | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-153-11 | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-153-15 | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-153-17 | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-153-19 | fixed | native Windows x86_64 and ARM64, cx run 52565991310, candidate `845169fa`: the unions with bit-fields have the layout of cl |
+| KI-154-01 | fixed | wrong with v0.5.158, right with candidate `845169fa` |
+| KI-154-02 | fixed | wrong with v0.5.158, right with candidate `845169fa` |
+| KI-154-03 | fixed (no silent overwrite) | A program that needs more than 16 MiB of local objects is refused, or stops with `arena limit exceeded`; checked on Linux x86_64 with candidate `845169fa` |
+| KI-154-04 | fixed | wrong with v0.5.158, right with candidate `845169fa` |
+| KI-154-05 | fixed | native Windows x86_64 and ARM64, cx run 52565991310, candidate `845169fa`: `pT_return_address_frames.c` equals gcc |
+| KI-154-AC1 | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-154-AC2a | fixed | wrong with v0.5.158, right with candidate `845169fa` |
+| KI-154-AC3 | fixed | wrong with v0.5.158, right with candidate `845169fa` |
+| KI-154-E1 | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-154-N3 | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-154-N4 | fixed | wrong with v0.5.158, right with candidate `845169fa` |
+| KI-154-N5 | fixed | wrong with v0.5.158, right with candidate `845169fa` |
+| KI-154-N6 | fixed | native Windows x86_64 and ARM64, cx run 52565991310, candidate `845169fa`: programs that define `_errno` and the other names, 2 of 2 |
+| KI-154-N7 | fixed | native Windows x86_64 and ARM64, cx run 52565991310, candidate `845169fa`: programs that define `_read`, `_write` and `_close`, 2 of 2 |
+| KI-154-OP2 | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-154-ST1 | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-01a | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-01b | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-01c | fixed | The example of this row: wrong or refused with v0.5.154, equal to gcc on Linux with candidate `845169fa` |
+| KI-155-01d | fixed (no wrong value) | Up to 10 records of 24, 32, 48 or 64 bytes, and up to 8 of 16 bytes, passed by value through a `dlsym` pointer equal gcc on Linux x86_64 and ARM64 (QEMU), candidate `845169fa`. A call with more arguments than the call helper supports (12 records of 24 or 64 bytes, for example) stops with exit status 125 and a message; the default of v0.5.158 refused it at compile time |
+| KI-155-02a | fixed | The example of this row: wrong or refused with v0.5.154, equal to gcc on Linux with candidate `845169fa` |
+| KI-155-02b | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-02c | fixed | The example of this row: wrong or refused with v0.5.154, equal to gcc on Linux with candidate `845169fa` |
+| KI-155-03a | fixed | The example of this row: wrong or refused with v0.5.154, equal to gcc on Linux with candidate `845169fa` |
+| KI-155-03c | fixed | The example of this row: wrong or refused with v0.5.154, equal to gcc on Linux with candidate `845169fa` |
+| KI-155-03d | fixed | The example of this row: wrong or refused with v0.5.154, equal to gcc on Linux with candidate `845169fa` |
+| KI-155-03e | fixed | The example of this row: wrong or refused with v0.5.154, equal to gcc on Linux with candidate `845169fa` |
+| KI-155-03f | fixed | The example of this row: wrong or refused with v0.5.154, equal to gcc on Linux with candidate `845169fa` |
+| KI-155-05 | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-07 | fixed | The example of this row: wrong or refused with v0.5.154, equal to gcc on Linux with candidate `845169fa` |
+| KI-155-08 | fixed | The example of this row: wrong or refused with v0.5.154, equal to gcc on Linux with candidate `845169fa` |
+| KI-155-09 | fixed | The example of this row: wrong or refused with v0.5.154, equal to gcc on Linux with candidate `845169fa` |
+| KI-155-10b | fixed | The example of this row: wrong or refused with v0.5.154, equal to gcc on Linux with candidate `845169fa` |
+| KI-155-10c | fixed | The example of this row: wrong or refused with v0.5.154, equal to gcc on Linux with candidate `845169fa` |
+| KI-155-10e | fixed | The example of this row: wrong or refused with v0.5.154, equal to gcc on Linux with candidate `845169fa` |
+| KI-155-10f | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-10g | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-10h | fixed | The example of this row: wrong or refused with v0.5.154, equal to gcc on Linux with candidate `845169fa` |
+| KI-155-10i | fixed | The example of this row: wrong or refused with v0.5.154, equal to gcc on Linux with candidate `845169fa` |
+| KI-155-10j | fixed | The example of this row: wrong or refused with v0.5.154, equal to gcc on Linux with candidate `845169fa` |
+| KI-155-10k1 | fixed | The example of this row: wrong or refused with v0.5.154, equal to gcc on Linux with candidate `845169fa` |
+| KI-155-10k2 | fixed | The example of this row: wrong or refused with v0.5.154, equal to gcc on Linux with candidate `845169fa` |
+| KI-155-10k3 | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-10k4 | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-10l | fixed | The example of this row: wrong or refused with v0.5.154, equal to gcc on Linux with candidate `845169fa` |
+| KI-155-10m | fixed | The example of this row: wrong or refused with v0.5.154, equal to gcc on Linux with candidate `845169fa` |
+| KI-155-10n | fixed | A record of 5000 bytes and one of 513 doubles, passed and returned by value: refused with v0.5.158, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-11c | fixed | The example of this row: wrong or refused with v0.5.154, equal to gcc on Linux with candidate `845169fa` |
+| KI-155-11d | fixed | The example of this row: wrong or refused with v0.5.154, equal to gcc on Linux with candidate `845169fa` |
+| KI-155-11e | fixed | The example of this row: wrong or refused with v0.5.154, equal to gcc on Linux with candidate `845169fa` |
+| KI-155-12a | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-12b | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-12c | fixed | self-referential macros as arguments (C99 6.10.3.4p2): equal gcc on Linux x86_64 and ARM64 (QEMU), candidate `845169fa`; v0.5.158 differs; repair `4c747a87` |
+| KI-155-15 | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-18 | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-19 | fixed | Linux x86_64 and ARM64 (QEMU), candidate `845169fa`: 35 `strftime` conversions and the `fgets` cases equal gcc; v0.5.158 differs. The repair is in the pinned `cx-pkgs` |
+| KI-155-20 | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-21a | fixed | `NAN` prints nan and its sign bit is clear, as with gcc, on Linux x86_64 and ARM64 (QEMU), candidate `845169fa` |
+| KI-155-21b | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-22 | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-24a | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-24c | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-24d | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-24e | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-26 | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-27 | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-29 | fixed (now refused in part) | `%ls`, `%lc` and `%l[` of the `scanf` family stored narrow characters without a message; a program that uses them is refused now. The other parts of the row give the right result on Linux x86_64 and ARM64 (QEMU), candidate `845169fa` |
+| KI-155-30 | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-31 | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-32b | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-32c | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-32e | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-32f | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-32g | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-32h | fixed | An undeclared `uint` is refused, as by gcc, on Linux x86_64 and ARM64 with candidate `845169fa`; an older release gave a wrong value. With `<sys/types.h>`, where glibc declares `uint`, cx still refuses the program |
+| KI-155-33 | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-35 | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-36 | fixed | native Windows x86_64 and ARM64, cx run 52570260531, candidate `845169fa` |
+| KI-155-N04 | fixed | native macOS x86_64 and ARM64, cx run 52565991310, candidate `845169fa`: same output as the compiler of the system |
+| KI-155-N08 | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-N10 | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-TL1 | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-TL2 | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-155-WS3 | fixed | native Windows x86_64 and ARM64, cx run 52570260531 (`popen` for reading and writing) and cx run 52565991310 (`pT_popen_two.c` equals gcc), candidate `845169fa` |
+| KI-155-WS4 | fixed | native Windows x86_64 and ARM64, cx run 52565991310, candidate `845169fa`: `pC_append_position.c` equals gcc |
+| KI-155-WS5 | fixed | native Windows x86_64 and ARM64, cx run 52565991310, candidate `845169fa`: `fputc`, `fputs` and `fwrite` on an input stream report the error with `EBADF` (`pC_write_input_stream.c`; the C library of Windows accepts the first character) |
+| KI-156-S1 | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-157-L1 | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-157-P1 | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-157-T1 | fixed | wrong with v0.5.158, right with candidate `845169fa` |
+| KI-158-01 | fixed | The example of this row: wrong or refused with v0.5.158, equal to gcc with candidate `845169fa` on the Linux target that the row names |
+| KI-158-02 | fixed | wrong with v0.5.158, right with candidate `845169fa` |
+| KI-158-03 | fixed | wrong with v0.5.158, right with candidate `845169fa` |
+| KI-158-04 | fixed | wrong with v0.5.158, right with candidate `845169fa` |
+| KI-158-05 | fixed | wrong with v0.5.158, right with candidate `845169fa` |
+| KI-158-06 | fixed | wrong with v0.5.158, right with candidate `845169fa` |
+| KI-158-07 | fixed | wrong with v0.5.158, right with candidate `845169fa` |
+| KI-158-08 | fixed | The example of this row: wrong or refused with v0.5.158, equal to gcc with candidate `845169fa` on the Linux target that the row names |
+| KI-158-09 | fixed | The example of this row: wrong or refused with v0.5.158, equal to gcc with candidate `845169fa` on the Linux target that the row names |
+| KI-158-10 | fixed | wrong with v0.5.158, right with candidate `845169fa` |
+| KI-158-11 | fixed | wrong with v0.5.158, right with candidate `845169fa` |
+| KI-158-12 | fixed | The example of this row: wrong with an older release, equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-158-13 | fixed | wrong with v0.5.158, right with candidate `845169fa` |
+| KI-158-14 | fixed | The example of this row: wrong or refused with v0.5.158, equal to gcc with candidate `845169fa` on the Linux target that the row names |
+| KI-158-15 | fixed | native Windows ARM64, cx run 52565991310, candidate `845169fa`: the check of the unwind records with `RtlVirtualUnwind` |
+| KI-158-16 | fixed | wrong with v0.5.158, right with candidate `845169fa` |
+| KI-158-17 | fixed | wrong with v0.5.158, right with candidate `845169fa` |
+| KI-158-18 | fixed | The example of this row: wrong or refused with v0.5.158, equal to gcc with candidate `845169fa` on the Linux target that the row names |
+| KI-158-19 | fixed | The example of this row: wrong or refused with v0.5.158, equal to gcc with candidate `845169fa` on the Linux target that the row names |
+| KI-158-20 | fixed | The example of this row: wrong or refused with v0.5.158, equal to gcc with candidate `845169fa` on the Linux target that the row names |
+| KI-158-21 | fixed | The example of this row: wrong or refused with v0.5.158, equal to gcc with candidate `845169fa` on the Linux target that the row names |
+| KI-158-22 | fixed | The example of this row: wrong or refused with v0.5.158, equal to gcc with candidate `845169fa` on the Linux target that the row names |
+| KI-158-23 | fixed | The example of this row: wrong or refused with v0.5.158, equal to gcc with candidate `845169fa` on the Linux target that the row names |
+| KI-158-24 | fixed | The example of this row: wrong or refused with v0.5.158, equal to gcc with candidate `845169fa` on the Linux target that the row names |
+| KI-158-25 | fixed | The example of this row: wrong or refused with v0.5.158, equal to gcc with candidate `845169fa` on the Linux target that the row names |
+| KI-158-26 | fixed | The example of this row: wrong or refused with v0.5.158, equal to gcc with candidate `845169fa` on the Linux target that the row names |
+| KI-158-27 | fixed | The example of this row: wrong or refused with v0.5.158, equal to gcc with candidate `845169fa` on the Linux target that the row names |
+| KI-158-28 | fixed | The example of this row: wrong or refused with v0.5.158, equal to gcc with candidate `845169fa` on the Linux target that the row names |
+| KI-158-29 | fixed | The example of this row: wrong or refused with v0.5.158, equal to gcc with candidate `845169fa` on the Linux target that the row names |
+| KI-158-30 | fixed | native Windows x86_64 and ARM64, cx run 52568044615, candidate `845169fa` |
+| KI-158-31 | fixed | candidate `845169fa`: TAPE_PE_IMPORT_GROWTH PASS functions=726 |
+| KI-158-32 | fixed | The example of this row: equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-158-33 | fixed | native Windows x86_64 and ARM64, cx run 52568044615, candidate `845169fa` |
+| KI-158-34 | fixed | The example of this row: equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-158-35 | fixed | The example of this row: equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-158-36 | fixed | The example of this row: wrong or refused with v0.5.158, equal to gcc with candidate `845169fa` on the Linux target that the row names |
+| KI-158-37 | fixed | native Windows x86_64 and ARM64, cx run 52568044615, candidate `845169fa` |
+| KI-158-38 | fixed | wrong with v0.5.158, right with candidate `845169fa` |
+| KI-158-39 | fixed | native macOS and Windows, x86_64 and ARM64, cx run 52565991310, candidate `845169fa`: the 230 constants of the POSIX ABI check, no difference |
+| KI-158-40 | fixed | The example of this row: equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-158-41 | fixed | native Windows x86_64 and ARM64, cx run 52568044615, candidate `845169fa` |
+| KI-158-42 | fixed | native Windows x86_64 and ARM64, cx run 52568044615, candidate `845169fa` |
+| KI-158-43 | fixed | The example of this row: equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-158-44 | fixed | The example of this row: equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-158-45 | fixed | The example of this row: equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-158-46 | fixed | The example of this row: equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-158-47 | fixed | native Windows x86_64 and ARM64, cx run 52568044615, candidate `845169fa` |
+| KI-158-48 | fixed | The example of this row: equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-158-49 | fixed | The example of this row: equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-158-50 | fixed | wrong with v0.5.158, right with candidate `845169fa` |
+| KI-158-51 | fixed | The example of this row: equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-158-52 | fixed | wrong with v0.5.158, right with candidate `845169fa` |
+| KI-158-53 | fixed | The example of this row: equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-158-54 | fixed | wrong with v0.5.158, right with candidate `845169fa` |
+| KI-158-55 | fixed | Linux x86_64 and ARM64 (QEMU) equal gcc, candidate `845169fa` |
+| KI-158-56 | withdrawn (not a cx bug) | the example lacked SA_RESTORER; the right form passes on both versions |
+| KI-158-57 | fixed | Linux x86_64 and ARM64 (QEMU) equal gcc, candidate `845169fa` |
+| KI-158-58 | fixed | native macOS x86_64 and ARM64, cx run 52565991310, candidate `845169fa`: `ftell` gives the end of the file after `fopen` and `fdopen` with `"a"` |
+| KI-158-59 | fixed | native macOS ARM64 and x86_64, cx run 52570260531, candidate `845169fa` |
+| KI-158-60 | fixed | native Windows x86_64 and ARM64, cx run 52568044615, candidate `845169fa` |
+| KI-158-61 | fixed | The example of this row: equal to gcc on Linux x86_64 and ARM64 (QEMU) with candidate `845169fa` |
+| KI-158-62 | fixed | native Windows x86_64 and ARM64, cx run 52570260531, candidate `845169fa` |
+| KI-158-63 | fixed | native macOS ARM64 (Apple M4), candidate `e2097fd9`: arrays of 33, 65 and 129 MiB, zeroed and with initial values, are right; with v0.5.158 the zeroed ones end by `SIGSEGV`. With candidate `845169fa` the same arrays are right on macOS ARM64 (native) and x86_64 (Rosetta), 12 of 12, and arrays of 80 MB and 36 MB on macOS ARM64 (cx run 52570866637) |
+| KI-158-64 | fixed | wrong with v0.5.158, right with candidate `845169fa` |
+| KI-158-ENV1 | fixed | wrong with v0.5.158, right with candidate `845169fa` |
+| KI-158-ENV2 | fixed | native Windows x86_64 and ARM64, cx run 52568708518, candidate `845169fa`: a program walks the global `environ` and finds a variable set before the start |
+| KI-158-ENV3 | fixed | wrong with v0.5.158, right with candidate `845169fa` |

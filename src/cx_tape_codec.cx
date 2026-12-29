@@ -1,6 +1,7 @@
 #pragma cx module cx_tape_codec
 #pragma cx use cx_tape_opset_gen
 #pragma cx use compiler.cx_embed
+#pragma cx use compiler.cx_pe64_rets_gen
 #pragma cx use compiler.cx_cli_host
 
 /* Shared text instructions and lowering support. */
@@ -162,11 +163,12 @@ int tape_parse_hex(const char *s, size_t expect_bytes, unsigned char *out) {
 }
 
 /* Native lowerer storage; these limits do not change the Tapebin codec. */
-enum { TAPE_LOWER_DATA_CAP = 16 << 20, TAPE_LOWER_SYM_CAP = 8192 };
+enum { TAPE_LOWER_DATA_CAP = 32 << 20, TAPE_LOWER_BSS_CAP = 256 << 20 };
 
 struct TapeLowerSym {
     char name[64];
     int offset;
+    int align; /* of an object in .text only */
 };
 
 struct TapeLowerData {
@@ -179,6 +181,7 @@ struct TapeLowerData {
     int line_capacity;
     int cursor, filled;
     char *input;
+    int refs; /* one plus the first data offset in the fixed-image pointer chain */
 };
 
 /* Native fgets can cost a syscall per byte. Keep read-ahead per lowering,
@@ -267,18 +270,21 @@ int tape_lower_read_line(struct TapeLowerData *d, FILE *f, char *scratch, int si
     return 1;
 }
 
+/* Each initialized record has a trailing zero and starts on an eight-byte boundary. */
+int tape_data_span(int bytes) { return (bytes + 8) & ~7; }
+
 int tape_lower_data_add(struct TapeLowerData *d, const char *name, const char *text, int bss) {
     char *end;
     long n = strtol(text, &end, 10);
-    if (d->count == TAPE_LOWER_SYM_CAP || n < 0 || end == text) return -1;
+    if (d->count >= INT_MAX / 4 || n < 0 || end == text) return -1;
     int offset;
     if (bss) {
-        if (*end || n >= (1 << 26) - d->bss) return -1;
+        if (*end || n >= TAPE_LOWER_BSS_CAP - d->bss) return -1;
         offset = -2 - d->bss;
     } else {
         if (*end != ':' || n >= TAPE_LOWER_DATA_CAP - d->length) return -1;
         offset = d->length;
-        int next = (offset + (int)n + 8) & ~7;
+        int next = offset + tape_data_span((int)n);
         if (next > d->capacity) {
             int cap = d->capacity ? d->capacity : 4096;
             while (cap < next) cap *= 2;
@@ -342,6 +348,30 @@ int tape_lower_data_find(const struct TapeLowerData *d, const char *name, int pr
     return found;
 }
 
+static uint32_t tape_data_word(const unsigned char *p) {
+    return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+/* A refs:HEAD suffix links pointer slots within this record in descending
+ * order. Both links and HEAD are byte offsets plus one (zero ends the list).
+ * Validate before following a link, and splice into the image-wide chain. */
+static int tape_data_refs(struct TapeLowerData *d, int start, const char *record, const char *head) {
+    char *end;
+    long link = strtol(head, &end, 10);
+    long limit = strtol(record, 0, 10);
+    if (*end || link < 1 || link > limit) return -1;
+    while (link) {
+        long at = link - 1;
+        if ((at & 7) || at + 8 > limit) return -1;
+        unsigned char *p = d->bytes + start + at;
+        link = tape_data_word(p + 4);
+        tape_put_u32(p + 4, (uint32_t)d->refs);
+        d->refs = start + (int)at + 1;
+        limit = at;
+    }
+    return 0;
+}
+
 void tape_lower_data_free(struct TapeLowerData *d) {
     free(d->input);
     free(d->ht);
@@ -354,23 +384,40 @@ void tape_lower_data_free(struct TapeLowerData *d) {
  * encoder units (x64 bytes, A64 words); file offsets are always bytes. */
 enum { TAPE_LOWER_LABEL_SLOTS = 1 << 19, TAPE_LOWER_FIX_CAP = 1 << 20 };
 
+/* Names of labels or fixes, each at most 63 bytes and a 0, one behind another in blocks that do not move: a text stays
+ * where it is while more are added.  A name is a number, the block and the place in it; 0 is the empty one. */
+enum { TAPE_LOWER_NAME_CAP = 64, TAPE_LOWER_NAME_BITS = 16 };
+
+struct TapeLowerNames {
+    char **blocks;
+    unsigned count, used; /* blocks, and bytes in the last one */
+};
+
+struct TapeLowerLabel {
+    unsigned name; /* 0: a free slot */
+    int offset;
+};
+
 struct TapeLowerLabels {
-    struct TapeLowerSym *slots;
+    struct TapeLowerNames names;
+    struct TapeLowerLabel *slots;
     unsigned count, capacity, last_slot;
 };
 
 struct TapeLowerFix {
-    char name[64];
-    int offset, kind, reg;
+    unsigned name;
+    int offset, kind : 5, reg : 27; /* one per branch, call and address: 12 bytes, not 16 */
 };
 
 struct TapeLowerFixes {
+    struct TapeLowerNames names;
     struct TapeLowerFix *entries;
     int count, capacity;
 };
 
-/* one x64 UNWIND_INFO for the .pdata entry that starts at code offset OFF */
-struct TapeUnwind { int off, len; unsigned char info[96]; };
+/* One x64 UNWIND_INFO or ARM64 .xdata record starting at byte offset OFF. */
+/* LEAD: bytes in front of OFF that are not code; the range before them ends there */
+struct TapeUnwind { int off, len, lead; unsigned char info[96]; };
 
 /* UNWIND_INFO shared by every win/x86_64 Tape body (and any producer using the same frame): the body
  * keeps rsp at r9-32 (r9-48 with an arena), with the return address at [rsp], the caller's r9 at
@@ -380,27 +427,87 @@ struct TapeUnwind { int off, len; unsigned char info[96]; };
 static const unsigned char tape_win64_body_unwind[12] = {
     0x01, 0x00, 0x03, 0x00, 0x00, 0x94, 0x01, 0x00, 0x00, 0x0a, 0x00, 0x00};
 
+/* The imports a program names, in the order they were met.  Copies: a fixup added later may move the names. */
+enum { TAPE_WIN_IMPORTS = 64 };
+struct TapeWinImports {
+    char names[TAPE_WIN_IMPORTS][64];
+    const char *list[TAPE_WIN_IMPORTS];
+    int n;
+    /* the code that loads a slot, and its import, or -1 - the offset of a slot of the fixed directory */
+    int at[TAPE_WIN_IMPORTS], of[TAPE_WIN_IMPORTS], loads;
+};
+
 struct TapeImage {
     unsigned char *code;
     int len, cap, overflow, entry_fix, has_linux_syscall;
     const char *entry;
     struct TapeLowerData data;
-    /* ".str NAME N:HEX text" records: constant objects the lowerers append to the code (read-only, executable)
-       and bind as code labels */
+    /* ".str NAME N:HEX text:ALIGN" records: constant objects the lowerers append to the code (read-only,
+       executable) and bind as code labels */
     struct TapeLowerData text;
+    struct TapeLowerData ro; /* read-only, never executable */
     struct TapeLowerLabels labels;
     struct TapeLowerFixes fixes;
-    /* win/x86_64 PE: kernel32.dll imports named by the program (__cxw4.<name> calls), in IAT order */
-    const char *const *win_imports;
-    int win_import_n;
-    /* win/x86_64 PE: UNWIND_INFO of the MS x64 stubs and thunks, by code offset (owned) */
+    /* PE: the imports named by the program */
+    struct TapeWinImports *win; /* owned; 0 for another system */
+    /* PE unwind records by code offset (owned); ARM64 emits them in address order. */
     struct TapeUnwind *unwinds;
     int unwind_n, unwind_cap;
     /* win/x86_64 PE: [start, end) code ranges of Tape bodies running on their own frame (r9 set,
      * return address at r9-64), as start/end pairs; their .pdata gets the shared r9 UNWIND_INFO (owned) */
     int *framed;
     int framed_n, framed_cap;
+    /* lnx: the loader functions the program calls or takes the address of, and where their shims name the GOT slot */
+    const char *loader[4];
+    int loader_at[4], loader_n;
 };
+
+const char *tape_lower_name(const struct TapeLowerNames *n, unsigned name) {
+    return n->blocks[name >> TAPE_LOWER_NAME_BITS] + (name & ((1u << TAPE_LOWER_NAME_BITS) - 1));
+}
+
+/* 0 without memory */
+unsigned tape_lower_name_add(struct TapeLowerNames *n, const char *name) {
+    const unsigned size = 1u << TAPE_LOWER_NAME_BITS;
+    if (!n->count || n->used > size - TAPE_LOWER_NAME_CAP) {
+        if (!(n->count & (n->count - 1))) { /* the list holds a power of two */
+            char **blocks = realloc(n->blocks, (n->count ? n->count * 2u : 1u) * sizeof(*blocks));
+            if (!blocks) return 0;
+            n->blocks = blocks;
+        }
+        char *block = malloc(size);
+        if (!block) return 0;
+        *block = 0;
+        n->blocks[n->count++] = block;
+        n->used = 1;
+    }
+    unsigned at = n->used, i = 0;
+    char *to = n->blocks[n->count - 1] + at;
+    while (i < TAPE_LOWER_NAME_CAP - 1 && name[i]) { to[i] = name[i]; i++; }
+    to[i] = 0;
+    n->used += i + 1;
+    return (n->count - 1) << TAPE_LOWER_NAME_BITS | at;
+}
+
+const char *tape_fix_name(const struct TapeImage *e, int i) { return tape_lower_name(&e->fixes.names, e->fixes.entries[i].name); }
+const char *tape_label_name(const struct TapeImage *e, unsigned slot) { return tape_lower_name(&e->labels.names, e->labels.slots[slot].name); }
+
+static void lower_names_free(struct TapeLowerNames *n) {
+    for (unsigned i = 0; i < n->count; i++) free(n->blocks[i]);
+    free(n->blocks);
+}
+
+/* a call (a fix of CALL's kind) of NAME, or its value: the host entry __cxsve.<shape>.NAME */
+int tape_lower_calls_or_takes(const struct TapeLowerFixes *fixes, int call, const char *name) {
+    size_t len = strlen(name);
+    for (int i = 0; i < fixes->count; i++) {
+        const char *at = tape_lower_name(&fixes->names, fixes->entries[i].name);
+        size_t n = strlen(at);
+        if (n == len ? fixes->entries[i].kind == call && !strcmp(at, name)
+                     : n > len + 8 && !strncmp(at, "__cxsve.", 8) && at[n - len - 1] == '.' && !strcmp(at + n - len, name)) return 1;
+    }
+    return 0;
+}
 
 /* The driver can observe the start of an AOT sink without timing cache paths. */
 static void (*tape_aot_link_hook)(void);
@@ -459,10 +566,10 @@ static void elf_dyn_thread_me(unsigned char *code, size_t n) {
 /* Fill the zeroed table area at CODE + AT, mapped at AREA_VA, and mark the next image dynamic; GOT slot i
  * of NAMES is at GOT_VA + 8 * i.  The program headers are written with the image, which knows the
  * segments (tape_elf_dyn_phdrs). */
-void tape_elf_dyn_write(unsigned char *code, size_t at, uint64_t area_va, int n, const char *const *names,
-                        uint64_t got_va) {
+static void elf_dyn_write(unsigned char *code, size_t at, uint64_t area_va, int n, const char *const *names,
+                          uint64_t got_va, int ro) {
     unsigned char *a = code + at;
-    size_t o = 56 * TAPE_ELF_DYN_PH;
+    size_t o = 56 * (TAPE_ELF_DYN_PH + ro);
     elf_dyn_thread_me(code, at);
     g_elf_dyn_at = (int64_t)at;
     g_elf_dyn_interp = o;
@@ -504,6 +611,11 @@ void tape_elf_dyn_write(unsigned char *code, size_t at, uint64_t area_va, int n,
     }
 }
 
+void tape_elf_dyn_write_image(struct TapeImage *e, size_t at, uint64_t area_va, int n,
+                              const char *const *names, uint64_t got_va) {
+    elf_dyn_write(e->code, at, area_va, n, names, got_va, e->ro.length != 0);
+}
+
 static void elf_put_ph(unsigned char *ph, uint32_t type, uint64_t off, uint64_t vaddr, uint64_t size,
                        uint64_t align) {
     tape_put_u32(ph, type);
@@ -516,7 +628,7 @@ static void elf_put_ph(unsigned char *ph, uint32_t type, uint64_t off, uint64_t 
     tape_put_u64(ph + 48, align);
 }
 
-/* After tape_elf_dyn_write: the code offset of the area (-1 for a static image), consumed by the next
+/* After tape_elf_dyn_write_image: the code offset of the area (-1 for a static image), consumed by the next
  * image.  With an area, write its program headers around the two PT_LOADs LOADS (2 x 56 bytes) into the
  * area at file offset AREA_OFF and vaddr AREA_VA, and point the ELF header at them. */
 int64_t tape_elf_dyn_take(void) {
@@ -527,17 +639,20 @@ int64_t tape_elf_dyn_take(void) {
 
 void tape_elf_dyn_phdrs(unsigned char *elf, uint64_t area_off, uint64_t area_va, const unsigned char *loads) {
     unsigned char *p = elf + area_off;
-    elf_put_ph(p, 6, area_off, area_va, 56 * TAPE_ELF_DYN_PH, 8);                          /* PT_PHDR */
+    elf_put_ph(p, 6, area_off, area_va, g_elf_dyn_interp, 8);                               /* PT_PHDR */
     elf_put_ph(p + 56, 3, area_off + g_elf_dyn_interp, area_va + g_elf_dyn_interp, strlen(elf_interp()) + 1, 1);
     memcpy(p + 112, loads, 112);                                                            /* PT_LOAD x2 */
     elf_put_ph(p + 224, 2, area_off + g_elf_dyn_dynamic, area_va + g_elf_dyn_dynamic, 16 * TAPE_ELF_DYN_DT, 8);
     elf_put_ph(p + 280, 7, area_off, area_va, 8, 8);                                        /* PT_TLS, no bytes in the file */
     tape_put_u64(p + 280 + 32, 0);
     tape_put_u64(elf + 32, area_off);                                                       /* e_phoff */
-    tape_put_u16(elf + 56, TAPE_ELF_DYN_PH);                                                /* e_phnum */
+    tape_put_u16(elf + 56, (uint16_t)(g_elf_dyn_interp / 56));                               /* e_phnum */
 }
 
-static int tape_write_file_atomic(const char *path, const unsigned char *buf, size_t len, int executable) {
+struct TapePart { const unsigned char *bytes; size_t size; }; /* no BYTES: zeroes */
+
+/* The file holds the N parts one behind another. */
+static int tape_write_parts_atomic(const char *path, const struct TapePart *parts, int n_parts, int executable) {
     char tmp[1024];
     int mode = 0, has_mode = 0;
     struct stat st;
@@ -550,6 +665,7 @@ static int tape_write_file_atomic(const char *path, const unsigned char *buf, si
     } else if (errno != ENOENT) {
         return -1;
     }
+    static const unsigned char zeroes[4096];
     int fd = -1;
     int pid = (int)getpid();
     int create_mode = executable ? 0777 : 0666;
@@ -564,17 +680,20 @@ static int tape_write_file_atomic(const char *path, const unsigned char *buf, si
         if (errno != EEXIST) return -1;
     }
     if (fd < 0) return -1;
-    size_t off = 0;
-    while (off < len) {
-        long w = write(fd, buf + off, len - off);
-        if (w <= 0) {
-            int err = w < 0 ? errno : EIO;
-            close(fd);
-            unlink(tmp);
-            errno = err;
-            return -1;
+    for (int i = 0; i < n_parts; i++) {
+        size_t off = 0;
+        while (off < parts[i].size) {
+            size_t left = parts[i].size - off;
+            long w = parts[i].bytes ? write(fd, parts[i].bytes + off, left) : write(fd, zeroes, left < sizeof zeroes ? left : sizeof zeroes);
+            if (w <= 0) {
+                int err = w < 0 ? errno : EIO;
+                close(fd);
+                unlink(tmp);
+                errno = err;
+                return -1;
+            }
+            off += (size_t)w;
         }
-        off += (size_t)w;
     }
     if (fsync(fd) != 0) {
         int err = errno;
@@ -604,11 +723,23 @@ static int tape_write_file_atomic(const char *path, const unsigned char *buf, si
     return 0;
 }
 
+static int tape_write_file_atomic(const char *path, const unsigned char *buf, size_t len, int executable) {
+    struct TapePart whole = {buf, len};
+    return tape_write_parts_atomic(path, &whole, 1, executable);
+}
+
 /* One r-x PT_LOAD for the headers and code, one rw- PT_LOAD for data and bss.
  * File data immediately follows code (16-byte aligned) with zero page-padding hole;
  * data_off is the virtual offset from base satisfying data_off % page == file_data_off % page
  * and virtual-page isolation (rw_page >= rx_end_page; lowerers use 4 KiB on x86_64, 64 KiB on arm64).
- * The program header table follows the data, or sits in the dynamic table area (tape_elf_dyn_write). */
+ * The program header table follows the data, or sits in the dynamic table area (tape_elf_dyn_write_image). */
+/* Both the file and virtual ranges start on fresh pages. No literal bytes
+ * may also be mapped through the final page of the RX or RW load. */
+size_t tape_elf_ro_off(const struct TapeImage *e, size_t data_off, size_t page) {
+    size_t end = data_off + (size_t)(e->data.length ? e->data.length : 16) + (size_t)e->data.bss;
+    return (end + page - 1) & ~(page - 1);
+}
+
 int tape_image_elf(const struct TapeImage *e, const char *path, int machine,
                    uint64_t base, size_t code_off, size_t code_size, size_t data_off) {
     if (tape_aot_link_hook) tape_aot_link_hook();
@@ -621,9 +752,13 @@ int tape_image_elf(const struct TapeImage *e, const char *path, int machine,
     if ((data_off & (page - 1u)) != (file_data_off & (page - 1u)) || rw_page < rx_end_page) return -1;
     size_t data_end = file_data_off + (size_t)(data->length ? data->length : 16);
     size_t phoff = (data_end + 7u) & ~(size_t)7u;
-    size_t total = phoff + 112u;
-    unsigned char *elf = calloc(1, total);
-    if (!elf) return -1;
+    int ro = e->ro.length != 0;
+    size_t ro_file = (phoff + 168u + page - 1) & ~(page - 1);
+    size_t phdrs = ro ? 168u : 112u, total = ro ? ro_file + (size_t)e->ro.length : phoff + phdrs;
+    /* The code, the data and the constants go to the file from where they are.  Only the pieces around them are made here. */
+    unsigned char head[256] = {0}, gap[16] = {0}, none[16] = {0}, tail[8 + 168] = {0}, *elf = head;
+    if (code_off > sizeof head) return -1;
+    size_t rows = phoff - data_end; /* zeroes before the program headers */
     memcpy(elf, "\177ELF\002\001\001", 7);
     tape_put_u16(elf + 16, 2);
     tape_put_u16(elf + 18, (uint16_t)machine);
@@ -632,8 +767,8 @@ int tape_image_elf(const struct TapeImage *e, const char *path, int machine,
     tape_put_u64(elf + 32, phoff);
     tape_put_u16(elf + 52, 64);
     tape_put_u16(elf + 54, 56);
-    tape_put_u16(elf + 56, 2);
-    unsigned char *ph = elf + phoff;
+    tape_put_u16(elf + 56, (uint16_t)(2 + ro));
+    unsigned char *ph = tail + rows;
     tape_put_u32(ph, 1);
     tape_put_u32(ph + 4, 5);
     tape_put_u64(ph + 16, base);
@@ -650,12 +785,37 @@ int tape_image_elf(const struct TapeImage *e, const char *path, int machine,
     tape_put_u64(ph + 32, data_end - file_data_off);
     tape_put_u64(ph + 40, phoff - file_data_off + (unsigned)data->bss);
     tape_put_u64(ph + 48, page);
-    memcpy(elf + code_off, e->code, code_size);
-    if (data->length) memcpy(elf + file_data_off, data->bytes, (size_t)data->length);
+    /* ET_EXEC has a fixed load address. Resolve pointers in the file, not
+     * on first use: the loader can leave the table's cold pages untouched.
+     * The image is written once, so the chain of them may go. */
+    if (data->refs) {
+        int pool = tape_lower_data_find(data, "__s0", 1);
+        if (pool < 0) return -1;
+        for (int link = data->refs; link;) {
+            unsigned char *p = data->bytes + link - 1;
+            uint32_t off = tape_data_word(p);
+            link = (int)tape_data_word(p + 4);
+            if (off > (uint32_t)(data->length - pool)) return -1;
+            tape_put_u64(p, base + data_off + pool + off);
+        }
+    }
     int64_t dyn_at = tape_elf_dyn_take();
+    if (ro && dyn_at < 0) elf_put_ph(ph + 56, 1, ro_file, base + tape_elf_ro_off(e, data_off, page), (size_t)e->ro.length, page);
+    struct TapePart parts[7] = {{head, code_off}, {e->code, code_size}, {gap, file_data_off - code_end},
+                                {data->length ? data->bytes : none, data_end - file_data_off}, {tail, rows + phdrs},
+                                {0, ro_file - phoff - phdrs}, {e->ro.bytes, (size_t)e->ro.length}};
+    int n_parts = ro ? 7 : 5;
+    if (dyn_at < 0 && !embed_elf_active()) {
+        g_elf_dyn_a64 = 0;
+        return tape_write_parts_atomic(path, parts, n_parts, 1);
+    }
+    elf = calloc(1, total);
+    if (!elf) { g_elf_dyn_a64 = 0; return -1; }
+    size_t at = 0;
+    for (int i = 0; i < n_parts; at += parts[i++].size) if (parts[i].bytes) memcpy(elf + at, parts[i].bytes, parts[i].size);
     if (dyn_at >= 0) {
         if (machine != (g_elf_dyn_a64 ? 183 : 62) || embed_elf_active() ||
-            (uint64_t)dyn_at + 56 * TAPE_ELF_DYN_PH > code_size) {
+            (uint64_t)dyn_at + 56 * (TAPE_ELF_DYN_PH + ro) > code_size) {
             g_elf_dyn_a64 = 0;
             free(elf);
             return -1;
@@ -663,8 +823,9 @@ int tape_image_elf(const struct TapeImage *e, const char *path, int machine,
         unsigned char loads[112];
         memcpy(loads, elf + phoff, sizeof loads);
         memset(elf + phoff, 0, sizeof loads);
-        total = phoff;
+        if (!ro) total = phoff;
         tape_elf_dyn_phdrs(elf, code_off + (uint64_t)dyn_at, base + code_off + (uint64_t)dyn_at, loads);
+        if (ro) elf_put_ph(elf + code_off + (size_t)dyn_at + 56 * TAPE_ELF_DYN_PH, 1, ro_file, base + tape_elf_ro_off(e, data_off, page), (size_t)e->ro.length, page);
     }
     g_elf_dyn_a64 = 0;
     if (embed_elf_active()) {
@@ -704,6 +865,7 @@ const char *tape_win_crt_bridge(const char *sym) {
     return 0;
 }
 
+enum { PE64_HEAD = 120, PE64_SECTIONS = 7 }; /* of "PE\0\0", behind the DOS stub */
 static size_t pe_align(size_t v, size_t a) { return (v + a - 1u) & ~(a - 1u); }
 
 /* The application manifest every cx-built PE carries (byte-identical to src/cx_pe64.cx; checked by
@@ -718,40 +880,61 @@ static const char g_pe64_manifest[] =
     "<application xmlns=\"urn:schemas-microsoft-com:asm.v3\"><windowsSettings>"
     "<activeCodePage xmlns=\"http://schemas.microsoft.com/SMI/2019/WindowsSettings\">UTF-8</activeCodePage>"
     "</windowsSettings></application></assembly>";
-enum { PE64_RSRC_MANIFEST = 160 };
+/* .rsrc as src/cx_pe64.cx lays it out: VERSIONINFO (16) and RT_MANIFEST (24), each with ID 1 and LANG 0x409, the
+ * manifest at +160 and the version behind it.  Without a version (a tool that has no driver) the manifest alone. */
+static uint32_t pe64_resources(unsigned char *r, uint32_t rva) {
+    size_t vlen = 0;
+    const unsigned char *version = image_version(&vlen);
+    uint32_t len = (uint32_t)sizeof g_pe64_manifest - 1u, ver = (160u + len + 3u) & ~3u, entry = 16;
+    if (!r) return vlen ? ver + (uint32_t)vlen : 160u + len;
+    tape_put_u16(r + 14, vlen ? 2 : 1);
+    for (uint32_t i = vlen ? 0 : 1; i < 2; i++, entry += 8) {
+        uint32_t dir = 32u + 48u * i, leaf = 128u + 16u * i;
+        tape_put_u32(r + entry, i ? 24u : 16u);
+        tape_put_u32(r + entry + 4, 0x80000000u + dir);
+        tape_put_u16(r + dir + 14, 1);                  /* name directory */
+        tape_put_u32(r + dir + 16, 1u);
+        tape_put_u32(r + dir + 20, 0x80000000u + dir + 24u);
+        tape_put_u16(r + dir + 38, 1);                  /* language directory */
+        tape_put_u32(r + dir + 40, 0x409u);
+        tape_put_u32(r + dir + 44, leaf);
+        tape_put_u32(r + leaf, rva + (i ? 160u : ver)); /* data entry */
+        tape_put_u32(r + leaf + 4, i ? len : (uint32_t)vlen);
+        tape_put_u32(r + leaf + 8, i ? 65001u : 1200u);
+    }
+    memcpy(r + 160, g_pe64_manifest, len);
+    if (!vlen) return 160u + len;
+    memcpy(r + ver, version, vlen);
+    return ver + (uint32_t)vlen;
+}
 
-/* .rsrc with one RT_MANIFEST (24) / ID 1 / LANG 0x409 leaf.  The directories sit where
- * src/cx_pe64.cx puts its manifest branch, so the data entry is at +144 and the text at +160. */
-static uint32_t pe64_rsrc_manifest(unsigned char *r, uint32_t rva) {
-    uint32_t len = (uint32_t)sizeof g_pe64_manifest - 1u;
-    tape_put_u16(r + 14, 1);                       /* root: one ID entry */
-    tape_put_u32(r + 16, 24u);                     /* RT_MANIFEST */
-    tape_put_u32(r + 20, 0x80000000u + 80u);
-    tape_put_u16(r + 80 + 14, 1);                  /* name directory */
-    tape_put_u32(r + 80 + 16, 1u);
-    tape_put_u32(r + 80 + 20, 0x80000000u + 104u);
-    tape_put_u16(r + 104 + 14, 1);                 /* language directory */
-    tape_put_u32(r + 104 + 16, 0x409u);
-    tape_put_u32(r + 104 + 20, 144u);
-    tape_put_u32(r + 144, rva + PE64_RSRC_MANIFEST); /* data entry */
-    tape_put_u32(r + 148, len);
-    tape_put_u32(r + 152, 65001u);
-    memcpy(r + PE64_RSRC_MANIFEST, g_pe64_manifest, len);
-    return PE64_RSRC_MANIFEST + len;
+/* The link time is a hash of the image, so that equal programs are equal files; the checksum covers it. */
+static void pe64_seal(unsigned char *p, size_t n) {
+    char hex[65];
+    uint32_t stamp = 0, sum = 0;
+    cx_sha256_hex(p, n, hex);
+    for (int i = 0; i < 8; i++)
+        stamp |= (uint32_t)(hex[i] <= '9' ? hex[i] - '0' : hex[i] - 'a' + 10) << ((i ^ 1) * 4);
+    tape_put_u32(p + PE64_HEAD + 8, !stamp || stamp == 0xffffffffu ? 1u : stamp);
+    for (size_t i = 0; i < n; i += 2) {
+        sum += p[i] | ((uint32_t)p[i + 1] << 8);
+        sum = (sum & 65535u) + (sum >> 16);
+    }
+    tape_put_u32(p + PE64_HEAD + 88, sum + (uint32_t)n);
 }
 
 /* UCRT API-set import table (same api-ms-win-crt-*-l1-1-0.dll family as src/cx_pe64.cx:245).
- * Routing on Windows --via-tape:
+ * Routing on Windows:
  *   - printf / fprintf(stdout/stderr) / snprintf / puts / putchar / .write:
  *       formatted in Tape IR -> __tape_write_fd(fd, buf, len) -> UCRT _write (unbuffered, unified).
  *   - malloc / calloc / realloc / free:
- *       direct UCRT api-ms-win-crt-heap-l1-1-0.dll (same allocator as default PE64 backend).
+ *       direct UCRT api-ms-win-crt-heap-l1-1-0.dll (one allocator for the program and the C library).
  *   - exit / strlen / strcmp / strncmp / memcpy / memmove / memset / memcmp:
  *       direct UCRT api-ms-win-crt-{runtime,string}-l1-1-0.dll.
  *   - _configure_narrow_argv / __p___argc / __p___argv: the entry stub's argc and argv.
- * All IAT offsets are derived programmatically from g_pe64_ucrt_grp_count (0x200 base,
- * 8B per entry + 8B null terminator per DLL group) -- no hand-filled offsets. */
-enum { PE64_UCRT_DLLS = 9, PE64_UCRT_NAMES = 46 };
+ * The address table starts with PE64_K32_NAMES and goes on with these groups, 8 bytes per entry and 8 for the null of
+ * each DLL, so the offsets do not depend on the program. */
+enum { PE64_UCRT_DLLS = 9, PE64_UCRT_NAMES = 47 };
 static const char *const g_pe64_ucrt_dlls[PE64_UCRT_DLLS] = {
     "api-ms-win-crt-stdio-l1-1-0.dll",
     "api-ms-win-crt-heap-l1-1-0.dll",
@@ -763,10 +946,10 @@ static const char *const g_pe64_ucrt_dlls[PE64_UCRT_DLLS] = {
     "api-ms-win-crt-filesystem-l1-1-0.dll",
     "KERNEL32.dll"
 };
-static const int g_pe64_ucrt_grp_start[PE64_UCRT_DLLS] = { 0, 13, 17, 23, 30, 31, 35, 36, 37 };
-static const int g_pe64_ucrt_grp_count[PE64_UCRT_DLLS] = { 13, 4, 6, 7, 1, 4, 1, 1, 9 };
+static const int g_pe64_ucrt_grp_start[PE64_UCRT_DLLS] = { 0, 14, 18, 24, 31, 32, 36, 37, 38 };
+static const int g_pe64_ucrt_grp_count[PE64_UCRT_DLLS] = { 14, 4, 6, 7, 1, 4, 1, 1, 9 };
 static const char *const g_pe64_ucrt_names[PE64_UCRT_NAMES] = {
-    "_write", "_setmode", "_set_fmode", "puts", "putchar", "fflush", "_wopen", "_open_osfhandle", "_read", "_close", "_lseeki64", "_chsize_s", "_commit",
+    "_write", "_setmode", "_set_fmode", "puts", "putchar", "fflush", "_wopen", "_open_osfhandle", "_read", "_close", "_lseeki64", "_chsize_s", "_commit", "_get_osfhandle",
     "malloc", "calloc", "realloc", "free",
     "exit", "_configure_narrow_argv", "__p___argc", "__p___argv", "_errno", "_set_invalid_parameter_handler",
     "strlen", "strcmp", "strncmp", "memcpy", "memmove", "memset", "memcmp",
@@ -777,8 +960,16 @@ static const char *const g_pe64_ucrt_names[PE64_UCRT_NAMES] = {
     "DeleteFileW", "MoveFileExW", "GetLastError", "LoadLibraryA", "GetProcAddress", "FreeLibrary", "GetCurrentProcessId", "Sleep", "GetTickCount64"
 };
 
+/* .rdata: the address of the entry (relocated), the address tables of all DLLs, the import directory, the name tables,
+ * the names, the unwind information. */
+enum { PE64_IAT = 16, PE64_K32_NAMES = 4, PE64_FIXED_SLOTS = PE64_K32_NAMES + 1 + PE64_UCRT_NAMES + PE64_UCRT_DLLS };
+static const char *const g_pe64_k32_names[PE64_K32_NAMES] = {
+    "ExitProcess", "GetStdHandle", "WriteFile", "SetThreadStackGuarantee"
+};
+uint32_t tape_pe64_k32_iat_off(int idx) { return PE64_IAT + (uint32_t)idx * 8u; }
+
 static uint32_t pe64_ucrt_iat_off_by_idx(int idx) {
-    uint32_t off = 0x200u;
+    uint32_t off = PE64_IAT + (PE64_K32_NAMES + 1) * 8;
     for (int g = 0; g < PE64_UCRT_DLLS; g++) {
         int s = g_pe64_ucrt_grp_start[g], c = g_pe64_ucrt_grp_count[g];
         if (idx >= s && idx < s + c) return off + (uint32_t)(idx - s) * 8u;
@@ -787,47 +978,135 @@ static uint32_t pe64_ucrt_iat_off_by_idx(int idx) {
     return 0u;
 }
 
-/* Program-named kernel32.dll imports (plans/win64-unannotated-fnptr-abi-design.md T1) live in a block at
- * .rdata + 0xa00 on win/x86_64: a copy of the fixed import directory plus one more kernel32.dll descriptor
- * and the null terminator, then that descriptor's IAT, ILT, DLL name and hint/name entries.  Programs
- * without such imports keep the fixed layout byte for byte. */
-enum { PE64_EXT_BASE = 0xa00, PE64_EXT_DIR = ((PE64_UCRT_DLLS + 3) * 20 + 7) / 8 * 8 };
-
-uint32_t tape_pe64_ext_iat_off(int idx) {
-    return (uint32_t)PE64_EXT_BASE + (uint32_t)PE64_EXT_DIR + (uint32_t)idx * 8u;
-}
-
-/* The block names kernel32.dll alone, whose functions start with a capital but for these; an image that takes
- * any other name from it does not load. */
+/* The imports the program names (plans/win64-unannotated-fnptr-abi-design.md T1) have descriptors of their own behind
+ * the fixed ones: one of kernel32.dll and one of ucrtbase.dll, each when it has a name.  An image that takes any other
+ * name from them does not load.  The functions of the first start with a capital but for these. */
 static int pe64_kernel_name(const char *name) {
     return (name[0] >= 'A' && name[0] <= 'Z') || !strncmp(name, "lstr", 4) || !strncmp(name, "_l", 2) ||
            !strcmp(name, "_hread") || !strcmp(name, "_hwrite");
 }
 
-/* bytes of the block for N imports NAMES; 0 if a name is no kernel32.dll function or longer than 255 bytes */
-static size_t pe64_ext_size(const char *const *names, int n) {
-    size_t sz = (size_t)PE64_EXT_DIR + (size_t)(n + 1) * 16u + 14u;
+/* the C runtime has NAME, by the import table of facts/libc-bridge.tsv */
+static int pe64_crt_name(const char *name) {
+    int args;
+    return !(name[0] >= 'A' && name[0] <= 'Z') && pe64_import_ret_gen(name, &args) != 0;
+}
+
+int tape_pe64_import_known(const char *name) { return pe64_crt_name(name) || pe64_kernel_name(name); }
+
+/* The name under which the C runtime exports a function that CX calls NAME. */
+const char *tape_pe64_export_name(const char *name) {
+    static const char *const other[][2] = {{"mktime", "_mktime64"}, {"time", "_time64"}, {"_ux_errno", "_errno"}, {"__rename", "rename"}};
+    for (unsigned i = 0; i < sizeof other / sizeof *other; i++) if (!strcmp(name, other[i][0])) return other[i][1];
+    return name;
+}
+
+static int pe64_ext_crt_count(const char *const *names, int n) {
+    int count = 0;
+    for (int i = 0; i < n; i++) count += pe64_crt_name(names[i]);
+    return count;
+}
+
+/* The slot of import IDX of the N at NAMES: those of kernel32.dll first, then those of ucrtbase.dll; a null slot ends
+ * each. */
+uint32_t tape_pe64_ext_iat_off(const char *const *names, int n, int idx) {
+    int kernel = n - pe64_ext_crt_count(names, n), before = pe64_ext_crt_count(names, idx);
+    int slot = pe64_crt_name(names[idx]) ? kernel + (kernel > 0) + before : idx - before;
+    return PE64_IAT + (PE64_FIXED_SLOTS + (uint32_t)slot) * 8u;
+}
+
+static int pe64_ext_ok(const char *const *names, int n) {
     for (int i = 0; i < n; i++) {
-        size_t l = strlen(names[i]);
-        if (!pe64_kernel_name(names[i])) {
+        if (!tape_pe64_import_known(names[i])) {
             fprintf(stderr, "cx: CXM-win-import-unknown: %s is declared, but neither the program nor kernel32.dll has it\n", names[i]);
             return 0;
         }
-        if (l > 255u) return 0;
-        sz += (2u + l + 1u + 1u) & ~(size_t)1u;
+        if (strlen(names[i]) > 255u) return 0;
     }
-    return sz;
+    return 1;
 }
+
+struct TapePeImports { uint32_t iat_size, directory, directory_size, end; };
+
+/* The imports of an image with N functions EXT that the program names; RD is .rdata, or null for the sizes only. */
+static struct TapePeImports pe64_imports(unsigned char *rd, uint32_t rva, const char *const *ext, int n) {
+    int crt = pe64_ext_crt_count(ext, n), groups = 1 + PE64_UCRT_DLLS + (n > crt) + (crt > 0);
+    struct TapePeImports m;
+    m.iat_size = (uint32_t)(PE64_FIXED_SLOTS + n + (n > crt) + (crt > 0)) * 8u;
+    m.directory = PE64_IAT + m.iat_size;
+    m.directory_size = (uint32_t)(groups + 1) * 20u;
+    uint32_t slot = PE64_IAT, names = (m.directory + m.directory_size + 7u) & ~7u, at = names + m.iat_size;
+    names -= PE64_IAT;
+    for (int g = 0; g < groups; g++) {
+        int fixed = g && g <= PE64_UCRT_DLLS, own = g > PE64_UCRT_DLLS + (n > crt);
+        const char *dll = fixed ? g_pe64_ucrt_dlls[g - 1] : own ? "ucrtbase.dll" : "kernel32.dll";
+        const char *const *list = !g ? g_pe64_k32_names : fixed ? g_pe64_ucrt_names + g_pe64_ucrt_grp_start[g - 1] : ext;
+        int count = !g ? PE64_K32_NAMES : fixed ? g_pe64_ucrt_grp_count[g - 1] : n;
+        uint32_t len = (uint32_t)strlen(dll) + 1u;
+        if (rd) {
+            unsigned char *d = rd + m.directory + (uint32_t)g * 20u;
+            tape_put_u32(d, rva + names + slot);
+            tape_put_u32(d + 12, rva + at);
+            tape_put_u32(d + 16, rva + slot);
+            memcpy(rd + at, dll, len);
+        }
+        at += (len + 1u) & ~1u;
+        for (int i = 0; i < count; i++) {
+            if (g > PE64_UCRT_DLLS && pe64_crt_name(list[i]) != own) continue;
+            len = (uint32_t)strlen(list[i]) + 1u;
+            if (rd) {
+                tape_put_u64(rd + slot, rva + at);
+                tape_put_u64(rd + names + slot, rva + at);
+                memcpy(rd + at + 2, list[i], len);
+            }
+            at += (len + 3u) & ~1u;
+            slot += 8u;
+        }
+        slot += 8u;
+    }
+    m.end = at;
+    return m;
+}
+
 
 int tape_pe64_crt_iat_off(const char *name) {
     if (!name || !name[0]) return -1;
     if (!strncmp(name, "__cxu.", 6)) name += 6;
-    if (strcmp(name, "mktime") == 0) name = "_mktime64";
-    else if (strcmp(name, "time") == 0) name = "_time64";
+    name = tape_pe64_export_name(name);
     for (int i = 0; i < PE64_UCRT_NAMES; i++) {
         if (strcmp(name, g_pe64_ucrt_names[i]) == 0) return (int)pe64_ucrt_iat_off_by_idx(i);
     }
     return -1;
+}
+
+/* The index of NAME among the imports of the program, entered when new; -1 when the table is full. */
+int tape_pe64_import_slot(struct TapeWinImports *w, const char *name) {
+    int k = 0;
+    name = tape_pe64_export_name(name);
+    while (k < w->n && strcmp(w->list[k], name)) k++;
+    if (k < w->n) return k;
+    if (k == TAPE_WIN_IMPORTS || strlen(name) >= sizeof w->names[0]) return -1;
+    strcpy(w->names[k], name);
+    w->list[k] = w->names[k];
+    w->n++;
+    return k;
+}
+
+/* AT in the code loads the slot of the import NAME. */
+int tape_pe64_import_load(struct TapeWinImports *w, const char *name, int at) {
+    int fixed = tape_pe64_crt_iat_off(name), k = fixed >= 0 ? -1 - fixed : tape_pe64_import_slot(w, name);
+    if (w->loads == TAPE_WIN_IMPORTS || (fixed < 0 && k < 0)) {
+        fprintf(stderr, "REFUSE tape-lower: more than %d Win32 imports\n", TAPE_WIN_IMPORTS);
+        return -1;
+    }
+    w->at[w->loads] = at;
+    w->of[w->loads++] = k;
+    return 0;
+}
+
+uint32_t tape_pe64_load_slot(const struct TapeWinImports *w, int load) {
+    int k = w->of[load];
+    return k < 0 ? (uint32_t)(-1 - k) : tape_pe64_ext_iat_off(w->list, w->n, k);
 }
 
 int tape_pe64_win32_import_kind(const char *name) {
@@ -853,8 +1132,34 @@ static int pe_pd_insert(uint32_t *pd, int n, uint32_t v) {
     return n + 1;
 }
 
+enum { PE64_DEBUG = 28, PE64_CODEVIEW = 31 };
+
+/* The debug directory at D (address RVA, file offset AT): one CodeView entry, whose record follows it: "RSDS", the
+ * first 16 bytes of the SHA-256 of .text as the identity, age 1, the name of the symbol file. */
+static void pe64_debug(unsigned char *d, uint32_t rva, uint32_t at, const unsigned char *text, size_t n) {
+    char hex[65];
+    cx_sha256_hex(text, n, hex);
+    tape_put_u32(d + 12, 2);
+    tape_put_u32(d + 16, PE64_CODEVIEW);
+    tape_put_u32(d + 20, rva + PE64_DEBUG);
+    tape_put_u32(d + 24, at + PE64_DEBUG);
+    d += PE64_DEBUG;
+    memcpy(d, "RSDS", 4);
+    for (int i = 0; i < 32; i++) {
+        int v = hex[i] <= '9' ? hex[i] - '0' : hex[i] - 'a' + 10;
+        d[4 + i / 2] = (unsigned char)(d[4 + i / 2] << 4 | v);
+    }
+    tape_put_u32(d + 20, 1);
+    memcpy(d + 24, "cx.pdb", 7);
+}
+
+/* Set for one image: where its bytes go instead of the file. The receiver frees them. */
+static unsigned char **tape_pe_memory;
+static size_t *tape_pe_memory_len;
+void tape_pe_to_memory(unsigned char **pe, size_t *len) { tape_pe_memory = pe; tape_pe_memory_len = len; }
+
 struct TapePeLayout {
-    uint32_t text, rdata, pdata, data, imports, reloc, rsrc, count, user[8];
+    uint32_t text, rdata, pdata, data, bss, imports, reloc, rsrc, count, user[8], ro;
 };
 
 int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machine,
@@ -866,20 +1171,12 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
     size_t text_vsz = pe_align(code_len, 0x1000u);
     uint32_t text_rva = 0x1000u;
     uint32_t rdata_rva = text_rva + (uint32_t)text_vsz;
-    size_t rdata_raw = 0xa00u, rdata_vsz = 0x1000u;
     /* Dynamic per-function .pdata intervals from 0 + entry jump target + sorted unique function/helper offsets + code_len. */
-    size_t n_str_lr = 0;
-    if (machine != 0x8664 && code_len >= 12u) {
-        for (size_t off = 0; off + 12u <= code_len; off += 4u) {
-            uint32_t wa = (uint32_t)e->code[off] | ((uint32_t)e->code[off + 1] << 8) |
-                          ((uint32_t)e->code[off + 2] << 16) | ((uint32_t)e->code[off + 3] << 24);
-            uint32_t wc = (uint32_t)e->code[off + 8] | ((uint32_t)e->code[off + 9] << 8) |
-                          ((uint32_t)e->code[off + 10] << 16) | ((uint32_t)e->code[off + 11] << 24);
-            if (wa == 0xf81f0ffeu && wc == 0xf84107feu) n_str_lr++;
-        }
-    }
-    uint32_t *pd_offs = (uint32_t *)malloc((size_t)(e->labels.count + 4u + n_str_lr * 2u + (unsigned)e->framed_n +
-                                                    (unsigned)e->unwind_n) * sizeof(uint32_t));
+    unsigned extra = machine == 0x8664 ? (unsigned)e->framed_n + (unsigned)e->unwind_n : 2u * (unsigned)e->unwind_n;
+    /* One extra boundary per full ARM64 xdata length suffices for all leaf gaps. */
+    const uint32_t leaf_span = 0x3ffffu * 4u;
+    size_t splits = machine == 0x8664 ? 0 : code_len / leaf_span;
+    uint32_t *pd_offs = malloc((e->labels.count + 4u + extra + splits) * sizeof *pd_offs);
     if (!pd_offs) return -1;
     int pd_n = 0;
     pd_offs[pd_n++] = 0u;
@@ -899,8 +1196,9 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
             if (tgt > 0 && (size_t)tgt < code_len) pd_offs[pd_n++] = (uint32_t)tgt;
         }
     }
+    uint32_t start_rva = text_rva + (pd_n > 1 ? pd_offs[1] : 0u); /* the target of that jump */
     for (unsigned li = 0; li < e->labels.capacity; li++) {
-        const char *ln = e->labels.slots[li].name;
+        const char *ln = tape_label_name(e, li);
         if (!ln[0]) continue;
         /* Skip internal block/branch labels; keep only function/helper entry labels. */
         if ((ln[0] == '.' && ln[1] == 'L') ||
@@ -913,22 +1211,27 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
             pd_n = pe_pd_insert(pd_offs, pd_n, v);
         }
     }
-    /* Split ARM64 local STR LR,[SP,#-16]! / BL / LDR LR,[SP],#16 call sites into exact 3-word intervals. */
-    if (machine != 0x8664 && n_str_lr > 0) {
-        for (size_t off = 0; off + 12u <= code_len; off += 4u) {
-            uint32_t wa = (uint32_t)e->code[off] | ((uint32_t)e->code[off + 1] << 8) |
-                          ((uint32_t)e->code[off + 2] << 16) | ((uint32_t)e->code[off + 3] << 24);
-            uint32_t wc = (uint32_t)e->code[off + 8] | ((uint32_t)e->code[off + 9] << 8) |
-                          ((uint32_t)e->code[off + 10] << 16) | ((uint32_t)e->code[off + 11] << 24);
-            if (wa != 0xf81f0ffeu || wc != 0xf84107feu) continue;
-            uint32_t pts[2] = {(uint32_t)off, (uint32_t)(off + 12u)};
-            for (int p = 0; p < 2; p++) {
-                uint32_t v = pts[p];
-                if (v > 0u && (size_t)v < code_len) {
-                    pd_n = pe_pd_insert(pd_offs, pd_n, v);
-                }
-            }
+    /* Merge the two ordered lists in place. A branch target inside a recorded
+     * ARM64 frame is not a new function. Only the gaps are leaf intervals. */
+    size_t a64_bytes = 0;
+    if (machine != 0x8664 && e->unwind_n) {
+        uint32_t *labels = pd_offs + extra;
+        int n = pd_n, li = 0;
+        memmove(labels, pd_offs, (size_t)n * sizeof *labels);
+        pd_n = 0;
+        for (int i = 0; i < e->unwind_n; i++) {
+            const struct TapeUnwind *u = &e->unwinds[i];
+            uint32_t start = (uint32_t)u->off;
+            uint32_t words = u->info[0] | ((uint32_t)u->info[1] << 8) | ((u->info[2] & 3u) << 16);
+            uint32_t end = start + 4u * words;
+            if ((pd_n && start < pd_offs[pd_n - 1]) || end > code_len) { free(pd_offs); return -1; }
+            while (li < n && labels[li] < start) pd_offs[pd_n++] = labels[li++];
+            while (li < n && labels[li] <= end) li++;
+            if (!pd_n || pd_offs[pd_n - 1] != start) pd_offs[pd_n++] = start;
+            pd_offs[pd_n++] = end;
+            a64_bytes += (size_t)u->len;
         }
+        while (li < n) pd_offs[pd_n++] = labels[li++];
     }
     /* framed Tape body ranges end at their epilogue, and every thunk with UNWIND_INFO starts a range,
      * labelled or not: both need a .pdata boundary of their own */
@@ -941,84 +1244,83 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
     uint32_t code_end = (uint32_t)code_len;
     if (machine != 0x8664) code_end = (code_end + 3u) & ~3u;
     if (pd_offs[pd_n - 1] < code_end) pd_offs[pd_n++] = code_end;
+    /* A large literal pool or initializer can span more than 18 bits of
+     * words. Recorded frames were already split by the lowerer. */
+    if (splits) {
+        for (int i = 1; i < pd_n; i++)
+            if (pd_offs[i] - pd_offs[i - 1] > leaf_span)
+                pd_n = pe_pd_insert(pd_offs, pd_n, pd_offs[i - 1] + leaf_span);
+    }
     int n_pd = pd_n > 1 ? pd_n - 1 : 1;
-    int n_a64_xd = 0;
     if (machine != 0x8664) {
-        for (int pi = 0; pi < n_pd; pi++) {
-            uint32_t b = pd_offs[pi], e_off = (pi + 1 < pd_n) ? pd_offs[pi + 1] : code_end;
-            int no_ret = 0;
-            if (b + 4u <= (uint32_t)code_len && e_off >= b + 4u && e_off <= (uint32_t)code_len) {
-                uint32_t w0 = (uint32_t)e->code[b] | ((uint32_t)e->code[b + 1] << 8) |
-                              ((uint32_t)e->code[b + 2] << 16) | ((uint32_t)e->code[b + 3] << 24);
-                uint32_t wl = (uint32_t)e->code[e_off - 4u] | ((uint32_t)e->code[e_off - 3u] << 8) |
-                              ((uint32_t)e->code[e_off - 2u] << 16) | ((uint32_t)e->code[e_off - 1u] << 24);
-                if (((w0 & 0xffc07fffu) == 0xa9807bfdu || w0 == 0xf81f0ffeu) && wl != 0xd65f03c0u) no_ret = 1;
+        for (int pi = 0, ui = 0; pi < n_pd; pi++) {
+            uint32_t words = (pd_offs[pi+1] - pd_offs[pi]) / 4u;
+            if (ui < e->unwind_n && (uint32_t)e->unwinds[ui].off == pd_offs[pi]) ui++;
+            else if (words > 2047u) {
+                if (words > 0x3ffffu) { free(pd_offs); return -1; }
+                a64_bytes += 8;
             }
-            if ((e_off - b) / 4u > 2047u || no_ret) n_a64_xd++;
         }
     }
-    size_t ext_sz = 0;
-    if (e->win_import_n > 0) {
-        ext_sz = pe64_ext_size(e->win_imports, e->win_import_n);
-        if (!ext_sz) { free(pd_offs); return -1; }
-        rdata_raw = pe_align((size_t)PE64_EXT_BASE + ext_sz, 0x200u);
-        rdata_vsz = pe_align(rdata_raw, 0x1000u);
+    const char *const *names = e->win ? e->win->list : 0;
+    int nimports = e->win ? e->win->n : 0;
+    if (!pe64_ext_ok(names, nimports)) { free(pd_offs); return -1; }
+    struct TapePeImports imp = pe64_imports(0, 0, names, nimports);
+    /* UNWIND_INFO: on x64 that of the entry (sub rsp, 40), that of a leaf, then the thunks and the Tape bodies */
+    uint32_t unwind = (imp.end + 7u) & ~7u;
+    size_t rdata_size = unwind + a64_bytes;
+    if (machine == 0x8664) {
+        rdata_size = unwind + 16u;
+        for (int i = 0; i < e->unwind_n; i++) rdata_size += ((size_t)e->unwinds[i].len + 3u) & ~(size_t)3u;
+        if (e->framed_n > 0) rdata_size += sizeof tape_win64_body_unwind;
     }
-    uint32_t a64_xd_off = (uint32_t)(((size_t)PE64_EXT_BASE + ext_sz + 7u) & ~(size_t)7u);
-    if (n_a64_xd > 0) {
-        rdata_raw = pe_align((size_t)a64_xd_off + (size_t)n_a64_xd * 8u, 0x200u);
-        rdata_vsz = pe_align(rdata_raw, 0x1000u);
+    /* the debug directory and its CodeView record, by which Windows Error Reporting and debuggers name the image */
+    uint32_t debug = (uint32_t)((rdata_size + 3u) & ~(size_t)3u);
+    rdata_size = debug + PE64_DEBUG + PE64_CODEVIEW;
+    size_t ro_start = rdata_size;
+    if (e->ro.length) {
+        ro_start = pe_align(rdata_size, 0x200u);
+        rdata_size = ro_start + (size_t)e->ro.length;
     }
-    /* thunk UNWIND_INFO follows the import block (4-byte aligned) */
-    size_t unw_base = ((size_t)PE64_EXT_BASE + ext_sz + 3u) & ~(size_t)3u, unw_sz = 0;
-    if (e->unwind_n > 0 || e->framed_n > 0) {
-        if (machine != 0x8664) { free(pd_offs); return -1; }
-        for (int i = 0; i < e->unwind_n; i++) unw_sz += ((size_t)e->unwinds[i].len + 3u) & ~(size_t)3u;
-        if (e->framed_n > 0) unw_sz += sizeof tape_win64_body_unwind;
-        rdata_raw = pe_align(unw_base + unw_sz, 0x200u);
-        rdata_vsz = pe_align(rdata_raw, 0x1000u);
-    }
+    size_t rdata_raw = pe_align(rdata_size, 0x200u);
     uint32_t pdata_sz = (uint32_t)n_pd * ((machine == 0x8664) ? 12u : 8u);
-    uint32_t pdata_rva = rdata_rva + (uint32_t)rdata_vsz;
-    size_t pdata_raw = pe_align(pdata_sz, 0x200u), pdata_vsz = pe_align(pdata_sz, 0x1000u);
-    uint32_t data_rva = pdata_rva + (uint32_t)pdata_vsz;
+    size_t pdata_raw = pe_align(pdata_sz, 0x200u);
+    uint32_t data_rva = rdata_rva + (uint32_t)pe_align(rdata_size, 0x1000u);
     size_t data_file = (size_t)(data->length > 0 ? data->length : 16);
     size_t data_raw = pe_align(data_file, 0x200u);
-    size_t data_virt = data_file + (size_t)(data->bss > 0 ? data->bss : 0);
-    size_t data_vsz = pe_align(data_virt, 0x1000u);
+    uint32_t bss_rva = data_rva + (uint32_t)pe_align(data_file, 0x1000u);
+    uint32_t bss_size = (uint32_t)pe_align((size_t)(data->bss > 0 ? data->bss : 1), 0x1000u);
+    uint32_t pdata_rva = bss_rva + bss_size;
     /* Compute multi-page DIR64 base relocation blocks (sorted by 4 KiB page; no 64-entry cap). */
-    if (reloc_count < 0 || (reloc_count > 0 && !reloc_rvas)) return -1;
-    uint32_t *sorted_rvas = 0;
+    if (reloc_count < 0 || (reloc_count > 0 && !reloc_rvas)) { free(pd_offs); return -1; }
+    uint32_t *sorted_rvas = malloc((size_t)(reloc_count + 1) * sizeof(uint32_t));
     uint32_t reloc_blk_sz = 0u;
-    if (reloc_count > 0) {
-        sorted_rvas = malloc((size_t)reloc_count * sizeof(uint32_t));
-        if (!sorted_rvas) return -1;
-        for (int i = 0; i < reloc_count; i++) {
-            uint32_t v = reloc_rvas[i];
-            int j = i;
-            while (j > 0 && sorted_rvas[j - 1] > v) { sorted_rvas[j] = sorted_rvas[j - 1]; j--; }
-            sorted_rvas[j] = v;
-        }
-        int i = 0;
-        while (i < reloc_count) {
-            uint32_t pg = sorted_rvas[i] & ~4095u;
-            int cnt = 0;
-            while (i + cnt < reloc_count && (sorted_rvas[i + cnt] & ~4095u) == pg) cnt++;
-            reloc_blk_sz += (uint32_t)(8 + ((cnt + 1) & ~1) * 2);
-            i += cnt;
-        }
+    if (!sorted_rvas) { free(pd_offs); return -1; }
+    for (int i = 0; i <= reloc_count; i++) {
+        uint32_t v = i < reloc_count ? reloc_rvas[i] : rdata_rva; /* the last: the address of the entry */
+        int j = i;
+        while (j > 0 && sorted_rvas[j - 1] > v) { sorted_rvas[j] = sorted_rvas[j - 1]; j--; }
+        sorted_rvas[j] = v;
     }
-    uint32_t reloc_rva = data_rva + (uint32_t)data_vsz;
-    size_t reloc_raw = pe_align(reloc_blk_sz ? reloc_blk_sz : 8u, 0x200u);
-    size_t reloc_vsz = pe_align(reloc_blk_sz ? reloc_blk_sz : 8u, 0x1000u);
+    reloc_count++;
+    int at = 0;
+    while (at < reloc_count) {
+        uint32_t pg = sorted_rvas[at] & ~4095u;
+        int cnt = 0;
+        while (at + cnt < reloc_count && (sorted_rvas[at + cnt] & ~4095u) == pg) cnt++;
+        reloc_blk_sz += (uint32_t)(8 + ((cnt + 1) & ~1) * 2);
+        at += cnt;
+    }
+    uint32_t reloc_rva = pdata_rva + (uint32_t)pe_align(pdata_sz, 0x1000u);
+    size_t reloc_raw = pe_align(reloc_blk_sz, 0x200u), reloc_vsz = pe_align(reloc_blk_sz, 0x1000u);
     uint32_t rsrc_rva = reloc_rva + (uint32_t)reloc_vsz;
-    uint32_t rsrc_sz = PE64_RSRC_MANIFEST + (uint32_t)sizeof g_pe64_manifest - 1u;
-    /* Program-supplied blocks (src/cx_embed.cx): the .res tree replaces the manifest-only page
-     * (the default manifest stays unless the .res has one); named sections follow .rsrc. */
+    /* Program-supplied blocks (src/cx_embed.cx): the .res tree replaces the page of the version
+     * and the manifest (each stays unless the .res has one); named sections follow .rsrc. */
     int emb_rsrc = embed_rsrc_active(), nus = embed_section_count();
-    if (emb_rsrc)
-        rsrc_sz = (uint32_t)embed_rsrc_layout(0, 0, (const unsigned char *)g_pe64_manifest,
-                                                 sizeof g_pe64_manifest - 1u, 0, 0);
+    size_t version_len = 0;
+    const unsigned char *version = image_version(&version_len);
+    uint32_t rsrc_sz = !emb_rsrc ? pe64_resources(0, 0) :
+        (uint32_t)embed_rsrc_layout(0, 0, (const unsigned char *)g_pe64_manifest, sizeof g_pe64_manifest - 1u, version, version_len);
     size_t rsrc_raw = pe_align(rsrc_sz, 0x200u), rsrc_vsz = pe_align(rsrc_sz, 0x1000u);
     uint32_t img_size = rsrc_rva + (uint32_t)rsrc_vsz;
     uint32_t us_rva[8];
@@ -1034,10 +1336,10 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
     /* A dry run returns the layout. A writer passing those RVAs has
        already encoded references and must not publish a different layout. */
     /* The import directory lives inside .rdata, not a separate .idata. */
-    uint32_t imports = rdata_rva + (ext_sz ? PE64_EXT_BASE : 0x40u);
+    uint32_t imports = rdata_rva + imp.directory;
     if (layout) {
-        struct TapePeLayout current = {text_rva, rdata_rva, pdata_rva, data_rva, imports,
-                                       reloc_rva, rsrc_rva, (uint32_t)nus, {0}};
+        struct TapePeLayout current = {text_rva, rdata_rva, pdata_rva, data_rva, bss_rva, imports,
+                                       reloc_rva, rsrc_rva, (uint32_t)nus, {0}, rdata_rva + (uint32_t)ro_start};
         for (int i = 0; i < nus; i++) current.user[i] = us_rva[i];
         if (!path) *layout = current;
         else if (memcmp(layout, &current, sizeof current)) {
@@ -1052,9 +1354,9 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
 
     size_t text_foff = 0x400u;
     size_t rdata_foff = text_foff + text_raw;
-    size_t pdata_foff = rdata_foff + rdata_raw;
-    size_t data_foff = pdata_foff + pdata_raw;
-    size_t reloc_foff = data_foff + data_raw;
+    size_t data_foff = rdata_foff + rdata_raw;
+    size_t pdata_foff = data_foff + data_raw;
+    size_t reloc_foff = pdata_foff + pdata_raw;
     size_t rsrc_foff = reloc_foff + reloc_raw;
     size_t total = rsrc_foff + rsrc_raw + us_raw;
 
@@ -1063,21 +1365,24 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
 
     /* DOS header + PE signature */
     pe[0] = 'M'; pe[1] = 'Z';
-    tape_put_u32(pe + 0x3c, 0x80u);
-    memcpy(pe + 0x80, "PE\0\0", 4);
+    tape_put_u32(pe + 0x3c, PE64_HEAD);
+    memcpy(pe + 64, "\x0e\x1f\xba\x0e\x00\xb4\x09\xcd\x21\xb8\x01\x4c\xcd\x21This program cannot be run in DOS mode.\r\r\n$", 56);
+    memcpy(pe + PE64_HEAD, "PE\0\0", 4);
 
-    /* COFF header (20 B at 0x84) */
-    unsigned char *coff = pe + 0x84;
+    unsigned char *coff = pe + PE64_HEAD + 4;
     tape_put_u16(coff + 0, machine);
-    tape_put_u16(coff + 2, (uint16_t)(6 + nus)); /* .text .rdata .pdata .data .reloc .rsrc + named sections */
+    tape_put_u16(coff + 2, (uint16_t)(PE64_SECTIONS + nus));
     tape_put_u16(coff + 16, 240);   /* SizeOfOptionalHeader */
     tape_put_u16(coff + 18, 0x0022);/* EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE */
 
-    /* PE32+ Optional header (240 B at 0x98) */
-    unsigned char *opt = pe + 0x98;
+    /* PE32+ Optional header (240 B) */
+    unsigned char *opt = coff + 20;
     tape_put_u16(opt + 0, 0x20b);
+    opt[2] = 14;                              /* MajorLinkerVersion */
     tape_put_u32(opt + 4, (uint32_t)text_raw);
-    tape_put_u32(opt + 16, text_rva);         /* AddressOfEntryPoint */
+    tape_put_u32(opt + 8, (uint32_t)(rdata_raw + data_raw + pdata_raw + reloc_raw + rsrc_raw + us_raw));
+    tape_put_u32(opt + 12, bss_size);
+    tape_put_u32(opt + 16, start_rva);        /* AddressOfEntryPoint */
     tape_put_u32(opt + 20, text_rva);         /* BaseOfCode */
     tape_put_u64(opt + 24, 0x140000000ULL);   /* ImageBase */
     tape_put_u32(opt + 32, 0x1000u);          /* SectionAlignment */
@@ -1088,8 +1393,8 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
     tape_put_u32(opt + 60, (uint32_t)text_foff); /* SizeOfHeaders */
     tape_put_u16(opt + 68, 3);                /* IMAGE_SUBSYSTEM_WINDOWS_CUI */
     tape_put_u16(opt + 70, 0x8160);           /* HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT | TS_AWARE */
-    tape_put_u64(opt + 72, 0x100000ULL);      /* SizeOfStackReserve */
-    tape_put_u64(opt + 80, 0x10000ULL);       /* SizeOfStackCommit */
+    tape_put_u64(opt + 72, 0x1000000ULL);     /* SizeOfStackReserve */
+    tape_put_u64(opt + 80, 0x1000ULL);        /* SizeOfStackCommit */
     tape_put_u64(opt + 88, 0x100000ULL);      /* SizeOfHeapReserve */
     tape_put_u64(opt + 96, 0x10000ULL);       /* SizeOfHeapCommit */
     if (image_subsystem()) tape_put_u16(opt + 68, (uint16_t)image_subsystem());
@@ -1099,34 +1404,38 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
     /* Data directories (at opt + 112) */
     /* Dynamic pdata_sz computed above from per-function intervals. */
     tape_put_u32(opt + 112 + 1 * 8, imports);
-    tape_put_u32(opt + 112 + 1 * 8 + 4, (uint32_t)(PE64_UCRT_DLLS + (ext_sz ? 3 : 2)) * 20u);
+    tape_put_u32(opt + 112 + 1 * 8 + 4, imp.directory_size);
     tape_put_u32(opt + 112 + 2 * 8, rsrc_rva);          tape_put_u32(opt + 112 + 2 * 8 + 4, rsrc_sz); /* Resource */
     tape_put_u32(opt + 112 + 3 * 8, pdata_rva);         tape_put_u32(opt + 112 + 3 * 8 + 4, pdata_sz); /* Exception */
-    tape_put_u32(opt + 112 + 5 * 8, reloc_blk_sz ? reloc_rva : 0u);
+    tape_put_u32(opt + 112 + 5 * 8, reloc_rva);
     tape_put_u32(opt + 112 + 5 * 8 + 4, reloc_blk_sz); /* BaseReloc */
-    tape_put_u32(opt + 112 + 12 * 8, rdata_rva);        tape_put_u32(opt + 112 + 12 * 8 + 4, 32u); /* IAT */
+    tape_put_u32(opt + 112 + 6 * 8, rdata_rva + debug); tape_put_u32(opt + 112 + 6 * 8 + 4, PE64_DEBUG);
+    tape_put_u32(opt + 112 + 12 * 8, rdata_rva + PE64_IAT); tape_put_u32(opt + 112 + 12 * 8 + 4, imp.iat_size); /* IAT */
 
-    /* Section headers (6 * 40 B at 0x188) */
-    const char *snames[6] = { ".text", ".rdata", ".pdata", ".data", ".reloc", ".rsrc" };
-    uint32_t svsz[6] = { (uint32_t)code_len, (uint32_t)rdata_raw, pdata_sz, (uint32_t)data_virt, reloc_blk_sz ? reloc_blk_sz : 8u, rsrc_sz };
-    uint32_t srva[6] = { text_rva, rdata_rva, pdata_rva, data_rva, reloc_rva, rsrc_rva };
-    uint32_t sraw[6] = { (uint32_t)text_raw, (uint32_t)rdata_raw, (uint32_t)pdata_raw, (uint32_t)data_raw, (uint32_t)reloc_raw, (uint32_t)rsrc_raw };
-    uint32_t sfoff[6] = { (uint32_t)text_foff, (uint32_t)rdata_foff, (uint32_t)pdata_foff, (uint32_t)data_foff, (uint32_t)reloc_foff, (uint32_t)rsrc_foff };
-    uint32_t schr[6] = { 0x60000020u, 0x40000040u, 0x40000040u, 0xc0000040u, 0x42000040u, 0x40000040u };
-    for (int i = 0; i < 6; i++) {
-        unsigned char *sh = pe + 0x188 + i * 40;
-        memcpy(sh, snames[i], strlen(snames[i]));
-        tape_put_u32(sh + 8, svsz[i]);
-        tape_put_u32(sh + 12, srva[i]);
-        tape_put_u32(sh + 16, sraw[i]);
-        tape_put_u32(sh + 20, sfoff[i]);
-        tape_put_u32(sh + 36, schr[i]);
+    /* Section headers; the order and the flags are those of tools/check-pe-hygiene.cx */
+    const struct { const char *name; uint32_t size, rva; size_t raw, at; uint32_t flags; } sections[PE64_SECTIONS] = {
+        {".text", (uint32_t)code_len, text_rva, text_raw, text_foff, 0x60000020u},
+        {".rdata", (uint32_t)rdata_size, rdata_rva, rdata_raw, rdata_foff, 0x40000040u},
+        {".data", (uint32_t)data_file, data_rva, data_raw, data_foff, 0xc0000040u},
+        {".bss", bss_size, bss_rva, 0, 0, 0xc0000080u},
+        {".pdata", pdata_sz, pdata_rva, pdata_raw, pdata_foff, 0x40000040u},
+        {".reloc", reloc_blk_sz, reloc_rva, reloc_raw, reloc_foff, 0x42000040u},
+        {".rsrc", rsrc_sz, rsrc_rva, rsrc_raw, rsrc_foff, 0x40000040u}};
+    unsigned char *headers = opt + 240;
+    for (int i = 0; i < PE64_SECTIONS; i++) {
+        unsigned char *sh = headers + i * 40;
+        memcpy(sh, sections[i].name, strlen(sections[i].name));
+        tape_put_u32(sh + 8, sections[i].size);
+        tape_put_u32(sh + 12, sections[i].rva);
+        tape_put_u32(sh + 16, (uint32_t)sections[i].raw);
+        tape_put_u32(sh + 20, (uint32_t)sections[i].at);
+        tape_put_u32(sh + 36, sections[i].flags);
     }
     size_t us_foff = rsrc_foff + rsrc_raw;
     for (int k = 0; k < nus; k++) {
         const unsigned char *bp; size_t bn;
         const char *nm = embed_section(k, &bp, &bn);
-        unsigned char *sh = pe + 0x188 + (6 + k) * 40;
+        unsigned char *sh = headers + (PE64_SECTIONS + k) * 40;
         memcpy(sh, nm, strlen(nm));
         tape_put_u32(sh + 8, (uint32_t)bn);
         tape_put_u32(sh + 12, us_rva[k]);
@@ -1142,100 +1451,22 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
     /* .rsrc */
     if (emb_rsrc) {
         if (embed_rsrc_layout(pe + rsrc_foff, rsrc_rva, (const unsigned char *)g_pe64_manifest,
-                                 sizeof g_pe64_manifest - 1u, 0, 0) != rsrc_sz) { free(pe); free(sorted_rvas); return -1; }
-    } else if (pe64_rsrc_manifest(pe + rsrc_foff, rsrc_rva) != rsrc_sz) { free(pe); free(sorted_rvas); return -1; }
+                                 sizeof g_pe64_manifest - 1u, version, version_len) != rsrc_sz) { free(pe); free(sorted_rvas); return -1; }
+    } else if (pe64_resources(pe + rsrc_foff, rsrc_rva) != rsrc_sz) { free(pe); free(sorted_rvas); return -1; }
 
-    /* .rdata: kernel32 IAT (0x00..0x27), Import Dir (0x40..0x11b), kernel32 ILT (0x120..0x147),
-     * kernel32 strings (0x148..0x19b), .xdata (0x1a0), UCRT IATs (0x200..),
-     * UCRT ILTs, UCRT DLL/HintNames. */
-    uint32_t imp_dir_end = 0x40u + (uint32_t)(PE64_UCRT_DLLS + 2) * 20u;
-    if (imp_dir_end > 0x120u) { free(pe); free(sorted_rvas); return -1; }
     unsigned char *rd = pe + rdata_foff;
-    uint32_t h_exit = rdata_rva + 0x156u, h_std = rdata_rva + 0x164u, h_write = rdata_rva + 0x174u, h_guar = rdata_rva + 0x180u;
-    uint32_t dll_rva = rdata_rva + 0x148u;
-    tape_put_u64(rd + 0x00, h_exit); tape_put_u64(rd + 0x08, h_std); tape_put_u64(rd + 0x10, h_write); tape_put_u64(rd + 0x18, h_guar);
-    tape_put_u64(rd + 0x120, h_exit); tape_put_u64(rd + 0x128, h_std); tape_put_u64(rd + 0x130, h_write); tape_put_u64(rd + 0x138, h_guar);
-    tape_put_u32(rd + 0x40, rdata_rva + 0x120u); /* OriginalFirstThunk (ILT) */
-    tape_put_u32(rd + 0x4c, dll_rva);            /* Name */
-    tape_put_u32(rd + 0x50, rdata_rva);          /* FirstThunk (IAT) */
-    memcpy(rd + 0x148, "kernel32.dll", 13);
-    memcpy(rd + 0x158, "ExitProcess", 12);
-    memcpy(rd + 0x166, "GetStdHandle", 13);
-    memcpy(rd + 0x176, "WriteFile", 10);
-    memcpy(rd + 0x182, "SetThreadStackGuarantee", 24);
-
-    uint32_t ucrt_tbl_sz = 0u;
-    for (int g = 0; g < PE64_UCRT_DLLS; g++) ucrt_tbl_sz += (uint32_t)(g_pe64_ucrt_grp_count[g] + 1) * 8u;
-    uint32_t iat_start = 0x200u;
-    uint32_t ilt_start = iat_start + ucrt_tbl_sz;
-    uint32_t str_start = ilt_start + ucrt_tbl_sz;
-    uint32_t str_off = str_start;
-    if (ucrt_tbl_sz == 0u || ilt_start <= iat_start || str_start <= ilt_start || str_start > rdata_raw) {
-        free(pe); free(sorted_rvas); return -1;
-    }
-    for (int g = 0; g < PE64_UCRT_DLLS; g++) {
-        uint32_t desc_off = 0x54u + (uint32_t)g * 20u;
-        uint32_t grp_sz = (uint32_t)(g_pe64_ucrt_grp_count[g] + 1) * 8u;
-        uint32_t iat_base = pe64_ucrt_iat_off_by_idx(g_pe64_ucrt_grp_start[g]);
-        uint32_t ilt_base = iat_base + ucrt_tbl_sz;
-        if (iat_base < iat_start || iat_base + grp_sz > ilt_start ||
-            ilt_base < ilt_start || ilt_base + grp_sz > str_start || str_off < str_start) {
-            free(pe); free(sorted_rvas); return -1;
-        }
-        uint32_t dname_rva = rdata_rva + str_off;
-        size_t dl = strlen(g_pe64_ucrt_dlls[g]) + 1u;
-        if (str_off + dl > rdata_raw) { free(pe); free(sorted_rvas); return -1; }
-        memcpy(rd + str_off, g_pe64_ucrt_dlls[g], dl);
-        str_off = (uint32_t)((str_off + dl + 1u) & ~1u);
-        tape_put_u32(rd + desc_off + 0, rdata_rva + ilt_base);
-        tape_put_u32(rd + desc_off + 12, dname_rva);
-        tape_put_u32(rd + desc_off + 16, rdata_rva + iat_base);
-        for (int k = 0; k < g_pe64_ucrt_grp_count[g]; k++) {
-            int idx = g_pe64_ucrt_grp_start[g] + k;
-            uint32_t ioff = pe64_ucrt_iat_off_by_idx(idx);
-            uint32_t hn_rva = rdata_rva + str_off;
-            tape_put_u64(rd + ioff, hn_rva);
-            tape_put_u64(rd + ioff + ucrt_tbl_sz, hn_rva);
-            size_t nl = strlen(g_pe64_ucrt_names[idx]) + 1u;
-            if (str_off + 2u + nl > rdata_raw) { free(pe); free(sorted_rvas); return -1; }
-            memcpy(rd + str_off + 2u, g_pe64_ucrt_names[idx], nl);
-            str_off = (uint32_t)((str_off + 2u + nl + 1u) & ~1u);
-        }
-    }
-    if (str_off > rdata_raw || str_off > PE64_EXT_BASE || memcmp(rd + iat_start, rd + ilt_start, ucrt_tbl_sz) != 0) {
-        free(pe); free(sorted_rvas); return -1;
-    }
-    if (ext_sz) {
-        int n = e->win_import_n;
-        uint32_t x = PE64_EXT_BASE, iat = tape_pe64_ext_iat_off(0), ilt = iat + (uint32_t)(n + 1) * 8u;
-        uint32_t s = ilt + (uint32_t)(n + 1) * 8u;
-        memcpy(rd + x, rd + 0x40, (size_t)(PE64_UCRT_DLLS + 1) * 20u);
-        unsigned char *d = rd + x + (PE64_UCRT_DLLS + 1) * 20;
-        tape_put_u32(d + 0, rdata_rva + ilt);
-        tape_put_u32(d + 12, rdata_rva + s);
-        tape_put_u32(d + 16, rdata_rva + iat);
-        memcpy(rd + s, "kernel32.dll", 13);
-        s += 14u;
-        for (int i = 0; i < n; i++) {
-            size_t l = strlen(e->win_imports[i]);
-            tape_put_u64(rd + iat + (uint32_t)i * 8u, rdata_rva + s);
-            tape_put_u64(rd + ilt + (uint32_t)i * 8u, rdata_rva + s);
-            memcpy(rd + s + 2u, e->win_imports[i], l + 1u);
-            s += (uint32_t)((2u + l + 1u + 1u) & ~(size_t)1u);
-        }
-        if (s != PE64_EXT_BASE + ext_sz) { free(pe); free(sorted_rvas); return -1; }
-    }
-    /* x64 UNWIND_INFO at rdata + 0x1a0 (entry: sub rsp, 40) and rdata + 0x1a8 (leaf/body). */
-    rd[0x1a0] = 0x01; rd[0x1a1] = 0x04; rd[0x1a2] = 0x01; rd[0x1a3] = 0x00;
-    rd[0x1a4] = 0x04; rd[0x1a5] = 0x42; /* code_off=4, op=2, info=4 */
-    rd[0x1a8] = 0x01; rd[0x1a9] = 0x00; rd[0x1aa] = 0x00; rd[0x1ab] = 0x00;
+    tape_put_u64(rd, 0x140000000ULL + start_rva);
+    pe64_debug(rd + debug, rdata_rva + debug, (uint32_t)rdata_foff + debug, pe + text_foff, code_len);
+    pe64_imports(rd, rdata_rva, names, nimports);
+    if (e->ro.length) memcpy(rd + ro_start, e->ro.bytes, (size_t)e->ro.length);
 
     /* Dynamic per-function .pdata covering entry stub + all lowered functions/helpers. */
     unsigned char *pd = pe + pdata_foff;
     if (machine == 0x8664) {
         uint32_t *unw_at = e->unwind_n ? malloc((size_t)e->unwind_n * sizeof *unw_at) : 0;
         if (e->unwind_n && !unw_at) { free(pe); free(sorted_rvas); return -1; }
-        int at = (int)unw_base;
+        memcpy(rd + unwind, "\x01\x04\x01\x00\x04\x42\x00\x00\x01\x00\x00\x00", 12); /* entry: code_off 4, op 2, info 4; leaf */
+        int at = (int)unwind + 16;
         for (int i = 0; i < e->unwind_n; i++) {
             memcpy(rd + at, e->unwinds[i].info, (size_t)e->unwinds[i].len);
             unw_at[i] = (uint32_t)at;
@@ -1249,11 +1480,16 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
             int has_sub40 = (b + 4u <= (uint32_t)code_len &&
                              e->code[b] == 0x48u && e->code[b + 1] == 0x83u &&
                              e->code[b + 2] == 0xecu && e->code[b + 3] == 0x28u);
-            uint32_t xd = has_sub40 ? 0x1a0u : 0x1a8u;
+            uint32_t xd = unwind + (has_sub40 ? 0u : 8u);
             while (fi + 1 < e->framed_n && (uint32_t)e->framed[fi + 1] <= b) fi += 2;
             if (fi + 1 < e->framed_n && (uint32_t)e->framed[fi] <= b) xd = body_xd;
             for (int i = 0; i < e->unwind_n; i++)
-                if ((uint32_t)e->unwinds[i].off == b) { xd = unw_at[i]; matched++; break; }
+                if ((uint32_t)e->unwinds[i].off == b) {
+                    xd = unw_at[i];
+                    if (pi && e->unwinds[i].lead) tape_put_u32(pd + (size_t)(pi - 1) * 12u + 4, text_rva + b - (uint32_t)e->unwinds[i].lead);
+                    matched++;
+                    break;
+                }
             tape_put_u32(pd + (size_t)pi * 12u + 0, text_rva + b);
             tape_put_u32(pd + (size_t)pi * 12u + 4, text_rva + e_off);
             tape_put_u32(pd + (size_t)pi * 12u + 8, rdata_rva + xd);
@@ -1262,53 +1498,25 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
         /* every thunk starts a .pdata entry of its own */
         if (matched != e->unwind_n) { free(pe); free(sorted_rvas); return -1; }
     } else {
-        uint32_t xd_cur = a64_xd_off;
+        uint32_t xd_cur = unwind;
+        int ui = 0;
         for (int pi = 0; pi < n_pd; pi++) {
-            uint32_t b = pd_offs[pi], e_off = (pi + 1 < pd_n) ? pd_offs[pi + 1] : code_end;
-            uint32_t words = (e_off - b) / 4u;
-            uint32_t cr = 0u, fs = 0u, nbytes = 0u;
-            if (b + 4u <= (uint32_t)code_len) {
-                uint32_t w0 = (uint32_t)e->code[b] | ((uint32_t)e->code[b + 1] << 8) |
-                              ((uint32_t)e->code[b + 2] << 16) | ((uint32_t)e->code[b + 3] << 24);
-                if ((w0 & 0xffc07fffu) == 0xa9807bfdu) {
-                    int32_t imm7 = (int32_t)((w0 >> 15) & 0x7fu);
-                    if (imm7 & 0x40) imm7 |= ~0x7f;
-                    if (imm7 < 0) {
-                        nbytes = (uint32_t)(-imm7) * 8u;
-                        if ((nbytes & 15u) == 0u && nbytes <= 512u) { cr = 3u; fs = nbytes / 16u; }
-                    }
-                } else if (w0 == 0xf81f0ffeu) {
-                    /* Exact 3-word str x30, [sp, #-16]!; bl; ldr x30, [sp], #16 interval (CR=1, FS=1). */
-                    cr = 1u; fs = 1u;
-                }
-            }
-            int no_ret = 0;
-            if ((cr == 3u || cr == 1u) && e_off >= b + 4u && e_off <= (uint32_t)code_len) {
-                uint32_t wl = (uint32_t)e->code[e_off - 4u] | ((uint32_t)e->code[e_off - 3u] << 8) |
-                              ((uint32_t)e->code[e_off - 2u] << 16) | ((uint32_t)e->code[e_off - 1u] << 24);
-                if (wl != 0xd65f03c0u) no_ret = 1;
-            }
-            tape_put_u32(pd + (size_t)pi * 8u + 0, text_rva + b);
-            if (words <= 2047u && !no_ret) {
-                tape_put_u32(pd + (size_t)pi * 8u + 4, 1u | (words << 2) | (cr << 21) | (fs << 23));
-            } else {
-                unsigned char *xd = rd + xd_cur;
-                uint32_t e_bit = no_ret ? 0u : (1u << 21); /* E=0, EpilogCount=0 for noreturn/fallthrough */
-                tape_put_u32(xd, (words & 0x3ffffu) | e_bit | (1u << 27));
-                if (cr == 3u && nbytes >= 8u && nbytes <= 512u) {
-                    xd[4] = 0xe1u;
-                    xd[5] = (unsigned char)(0x80u | ((nbytes / 8u) - 1u));
-                    xd[6] = 0xe4u; xd[7] = 0xe4u;
-                } else if (cr == 1u) {
-                    /* save_reg_x x30, [sp, #-16]!: 1101010x'xxxzzzzz (X=11, Z=1 -> 0xd5, 0x61), end, end */
-                    xd[4] = 0xd5u; xd[5] = 0x61u; xd[6] = 0xe4u; xd[7] = 0xe4u;
-                } else {
-                    xd[4] = 0xe4u; xd[5] = 0xe4u; xd[6] = 0xe4u; xd[7] = 0xe4u;
-                }
-                tape_put_u32(pd + (size_t)pi * 8u + 4, rdata_rva + xd_cur);
+            uint32_t b = pd_offs[pi], words = (pd_offs[pi + 1] - b) / 4u;
+            uint32_t info = rdata_rva + xd_cur;
+            if (ui < e->unwind_n && (uint32_t)e->unwinds[ui].off == b) {
+                const struct TapeUnwind *u = &e->unwinds[ui++];
+                memcpy(rd + xd_cur, u->info, (size_t)u->len);
+                xd_cur += (uint32_t)u->len;
+            } else if (words <= 2047u) info = 1u | (words << 2);
+            else {
+                tape_put_u32(rd + xd_cur, words | (1u << 27));
+                tape_put_u32(rd + xd_cur + 4, 0xe4e4e4e4u);
                 xd_cur += 8u;
             }
+            tape_put_u32(pd + (size_t)pi * 8u, text_rva + b);
+            tape_put_u32(pd + (size_t)pi * 8u + 4, info);
         }
+        if (ui != e->unwind_n || xd_cur - unwind != a64_bytes) { free(pe); free(pd_offs); return -1; }
     }
     free(pd_offs);
 
@@ -1316,26 +1524,30 @@ int tape_image_pe64(const struct TapeImage *e, const char *path, uint16_t machin
     if (data->length > 0) memcpy(pe + data_foff, data->bytes, (size_t)data->length);
 
     /* .reloc: multi-page DIR64 blocks for all actual absolute VA slots. */
-    if (reloc_count > 0 && sorted_rvas) {
-        unsigned char *rl = pe + reloc_foff;
-        size_t pos = 0;
-        int i = 0;
-        while (i < reloc_count) {
-            uint32_t pg = sorted_rvas[i] & ~4095u;
-            int cnt = 0;
-            while (i + cnt < reloc_count && (sorted_rvas[i + cnt] & ~4095u) == pg) cnt++;
-            uint32_t bsz = (uint32_t)(8 + ((cnt + 1) & ~1) * 2);
-            tape_put_u32(rl + pos + 0, pg);
-            tape_put_u32(rl + pos + 4, bsz);
-            for (int k = 0; k < cnt; k++) {
-                tape_put_u16(rl + pos + 8 + k * 2, (uint16_t)(0xa000u | (sorted_rvas[i + k] & 4095u)));
-            }
-            pos += bsz;
-            i += cnt;
+    unsigned char *rl = pe + reloc_foff;
+    size_t pos = 0;
+    int i = 0;
+    while (i < reloc_count) {
+        uint32_t pg = sorted_rvas[i] & ~4095u;
+        int cnt = 0;
+        while (i + cnt < reloc_count && (sorted_rvas[i + cnt] & ~4095u) == pg) cnt++;
+        uint32_t bsz = (uint32_t)(8 + ((cnt + 1) & ~1) * 2);
+        tape_put_u32(rl + pos + 0, pg);
+        tape_put_u32(rl + pos + 4, bsz);
+        for (int k = 0; k < cnt; k++) {
+            tape_put_u16(rl + pos + 8 + k * 2, (uint16_t)(0xa000u | (sorted_rvas[i + k] & 4095u)));
         }
+        pos += bsz;
+        i += cnt;
     }
     free(sorted_rvas);
+    pe64_seal(pe, total);
 
+    if (tape_pe_memory) {
+        *tape_pe_memory = pe;
+        *tape_pe_memory_len = total;
+        return 0;
+    }
     if (tape_write_file_atomic(path, pe, total, 0) != 0) {
         int err = errno;
         free(pe);
@@ -1437,7 +1649,9 @@ int tape_image_cxtb_win(const struct TapeImage *e, const char *out_path,
     size_t text_off = 0x4000u; /* 16 KiB file section alignment (0x3fff) */
     size_t ro_off = pe_align(text_off + text_len, 0x4000u);
     size_t data_len = (size_t)(e->data.length > 0 ? e->data.length : 16);
-    size_t data_off = ro_off + 0x4000u;
+    size_t ro_prefix = target == TAPE_CXTB_WIN_X64 ? 32u : 0u;
+    size_t ro_size = e->ro.length ? ro_prefix + (size_t)e->ro.length : 0x1000u;
+    size_t data_off = ro_off + pe_align(ro_size, 0x4000u);
     size_t total = pe_align(data_off + data_len, 0x1000u);
     unsigned char *buf = calloc(1, total);
     if (!buf) return -1;
@@ -1445,7 +1659,8 @@ int tape_image_cxtb_win(const struct TapeImage *e, const char *out_path,
     tape_put_u32(buf + 24, (uint32_t)text_off);
     tape_put_u32(buf + 28, (uint32_t)text_len);
     tape_put_u32(buf + 32, (uint32_t)ro_off);
-    tape_put_u32(buf + 36, 0x1000u);
+    tape_put_u32(buf + 36, (uint32_t)ro_size);
+    if (e->ro.length) memcpy(buf + ro_off + ro_prefix, e->ro.bytes, (size_t)e->ro.length);
     tape_put_u32(buf + 40, (uint32_t)data_off);
     tape_put_u32(buf + 44, (uint32_t)data_len);
     tape_put_u32(buf + 48, (uint32_t)(e->data.bss > 0 ? e->data.bss : 0));
@@ -1609,9 +1824,10 @@ static uint32_t lower_label_hash(const char *name) {
     return h;
 }
 
-static unsigned lower_label_slot(const struct TapeLowerSym *slots, unsigned cap, const char *name) {
+static unsigned lower_label_slot(const struct TapeLowerNames *names, const struct TapeLowerLabel *slots, unsigned cap,
+                                 const char *name) {
     unsigned i = lower_label_hash(name) & (cap - 1);
-    while (slots[i].name[0] && strncmp(slots[i].name, name, 63)) i = (i + 1) & (cap - 1);
+    while (slots[i].name && strncmp(tape_lower_name(names, slots[i].name), name, 63)) i = (i + 1) & (cap - 1);
     return i;
 }
 
@@ -1620,19 +1836,19 @@ static unsigned lower_label_slot(const struct TapeLowerSym *slots, unsigned cap,
  * starting after an empty old slot, so a probe crosses only slots that
  * already hold their final entry. A probe that wraps past the last slot
  * could cross an entry not yet moved: return 1 and the caller rebuilds. */
-static int lower_label_regrow(struct TapeLowerSym *slots, unsigned old, unsigned cap) {
+static int lower_label_regrow(const struct TapeLowerNames *names, struct TapeLowerLabel *slots, unsigned old, unsigned cap) {
     unsigned s0 = 0;
-    while (s0 < old && slots[s0].name[0]) s0++;
+    while (s0 < old && slots[s0].name) s0++;
     if (s0 == old) return old != 0;
     int wrapped = 0;
     for (unsigned k = 1; k <= old; k++) {
         unsigned p = (s0 + k) & (old - 1);
-        if (!slots[p].name[0]) continue;
-        struct TapeLowerSym e;
-        e = slots[p];
-        memset(&slots[p], 0, sizeof slots[p]);
-        unsigned home = lower_label_hash(e.name) & (cap - 1);
-        unsigned j = lower_label_slot(slots, cap, e.name);
+        if (!slots[p].name) continue;
+        struct TapeLowerLabel e = slots[p];
+        slots[p].name = 0;
+        const char *name = tape_lower_name(names, e.name);
+        unsigned home = lower_label_hash(name) & (cap - 1);
+        unsigned j = lower_label_slot(names, slots, cap, name);
         if (j < home) wrapped = 1;
         slots[j] = e;
     }
@@ -1640,31 +1856,33 @@ static int lower_label_regrow(struct TapeLowerSym *slots, unsigned old, unsigned
 }
 
 int tape_lower_label_add(struct TapeLowerLabels *l, const char *name, int offset) {
-    unsigned i = l->capacity ? lower_label_slot(l->slots, l->capacity, name) : 0;
-    if (l->capacity && l->slots[i].name[0]) return 0;
-    if (l->count * 2 == l->capacity) {
+    unsigned i = l->capacity ? lower_label_slot(&l->names, l->slots, l->capacity, name) : 0;
+    if (l->capacity && l->slots[i].name) return 0;
+    if (l->count * 4 == l->capacity * 3) { /* at most 3/4 full: a doubling touches as many pages as the table has */
         if (l->capacity == TAPE_LOWER_LABEL_SLOTS) return -1;
         unsigned old = l->capacity, cap = old ? old * 2 : 256;
         /* Grow in place: realloc keeps the old pages (mremap for a large
            table), so only the new half is touched before the rehash. */
-        struct TapeLowerSym *slots = realloc(l->slots, (size_t)cap * sizeof(*slots));
+        struct TapeLowerLabel *slots = realloc(l->slots, (size_t)cap * sizeof(*slots));
         if (!slots) return -1;
         memset(slots + old, 0, (size_t)(cap - old) * sizeof(*slots));
-        if (lower_label_regrow(slots, old, cap)) {
-            struct TapeLowerSym *fresh = calloc(cap, sizeof(*fresh));
+        if (lower_label_regrow(&l->names, slots, old, cap)) {
+            struct TapeLowerLabel *fresh = calloc(cap, sizeof(*fresh));
             if (!fresh) { l->slots = slots; l->capacity = cap; return -1; }
             for (unsigned j = 0; j < cap; j++) {
-                if (!slots[j].name[0]) continue;
-                fresh[lower_label_slot(fresh, cap, slots[j].name)] = slots[j];
+                if (!slots[j].name) continue;
+                fresh[lower_label_slot(&l->names, fresh, cap, tape_lower_name(&l->names, slots[j].name))] = slots[j];
             }
             free(slots);
             slots = fresh;
         }
         l->slots = slots;
         l->capacity = cap;
-        i = lower_label_slot(slots, cap, name);
+        i = lower_label_slot(&l->names, slots, cap, name);
     }
-    strncpy(l->slots[i].name, name, 63);
+    unsigned number = tape_lower_name_add(&l->names, name);
+    if (!number) return -1;
+    l->slots[i].name = number;
     l->slots[i].offset = offset;
     l->last_slot = i;
     l->count++;
@@ -1673,8 +1891,8 @@ int tape_lower_label_add(struct TapeLowerLabels *l, const char *name, int offset
 
 int tape_lower_label_find(const struct TapeLowerLabels *l, const char *name) {
     if (!l->capacity) return -1;
-    unsigned i = lower_label_slot(l->slots, l->capacity, name);
-    return l->slots[i].name[0] ? l->slots[i].offset : -1;
+    unsigned i = lower_label_slot(&l->names, l->slots, l->capacity, name);
+    return l->slots[i].name ? l->slots[i].offset : -1;
 }
 
 int tape_lower_fix_add(struct TapeLowerFixes *f, const char *name, int offset, int kind, int reg) {
@@ -1686,12 +1904,11 @@ int tape_lower_fix_add(struct TapeLowerFixes *f, const char *name, int offset, i
         f->entries = entries;
         f->capacity = cap;
     }
-    struct TapeLowerFix *p = &f->entries[f->count++];
-    strncpy(p->name, name, 63);
-    p->name[63] = 0;
-    p->offset = offset;
-    p->kind = kind;
-    p->reg = reg;
+    unsigned number = tape_lower_name_add(&f->names, name);
+    if (!number) return -1;
+    /* one store of the whole entry: setting a bit-field reads it first, and a new page read before it is written faults twice */
+    struct TapeLowerFix entry = {number, offset, kind, reg};
+    f->entries[f->count++] = entry;
     return 0;
 }
 
@@ -1978,6 +2195,18 @@ int tape_stack_scan(FILE *f, uint8_t **keep, size_t *n) {
     return 0;
 }
 
+/* The alignment of the record suffix "text:N", a power of two from 16 to 4096 in plain decimal; else 0. */
+static int tape_text_align(const char *suffix) {
+    if (strncmp(suffix, "text:", 5) || suffix[5] == '0') return 0;
+    int n = 0;
+    for (const char *p = suffix + 5; *p; p++) {
+        if (*p < '0' || *p > '9') return 0;
+        n = n * 10 + (*p - '0');
+        if (n > 4096) return 0;
+    }
+    return n >= 16 && !(n & (n - 1)) ? n : 0;
+}
+
 /* Internal r0..r7, not native argument registers (facts/tape-lower-abi.tsv). */
 int tape_lower_next(struct TapeLowerInput *in, struct TapeImage *e, FILE *f,
                     int a64, int *opcode) {
@@ -2000,14 +2229,15 @@ int tape_lower_next(struct TapeLowerInput *in, struct TapeImage *e, FILE *f,
         char *toks[16];
         int nt = 0, cap = a64 ? 8 : 16;
         char *t0_end = 0;
-        while (*p && nt < cap) {
-            while (*p == ' ' || *p == '\t' || *p == '\r') p++;
-            if (!*p || *p == '\n') break;
-            toks[nt] = p;
-            while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
-            if (nt == 0) t0_end = p;
-            if (*p) *p++ = 0;
-            nt++;
+        /* Every byte of the tape passes here: S and C are registers, unlike P, whose address was taken. */
+        for (char *s = p; *s && nt < cap; nt++) {
+            int c;
+            while ((c = *s) == ' ' || c == '\t' || c == '\r') s++;
+            if (!c || c == '\n') break;
+            toks[nt] = s;
+            while ((c = (unsigned char)*s) > ' ' || (c && c != ' ' && c != '\t' && c != '\n' && c != '\r')) s++;
+            if (nt == 0) t0_end = s;
+            if (c) *s++ = 0;
         }
         if (!nt) continue;
         in->item = p = toks[0];
@@ -2029,11 +2259,21 @@ int tape_lower_next(struct TapeLowerInput *in, struct TapeImage *e, FILE *f,
             if (strcmp(p, ".stdio") == 0) { in->is_stdio = 1; continue; }
             int bss = strcmp(p, ".bss") == 0;
             if (bss || strcmp(p, ".str") == 0) {
-                int text = !bss && nt == 4 && !strcmp(toks[3], "text");
-                if ((nt != 3 && !text) || tape_lower_data_add(text ? &e->text : &e->data, toks[1], toks[2], bss)) {
+                int text = !bss && nt == 4 ? tape_text_align(toks[3]) : 0;
+                int refs = !bss && nt == 4 && !strncmp(toks[3], "refs:", 5);
+                int ro = !bss && nt == 4 && !strcmp(toks[3], "ro");
+                int start = e->data.length;
+                struct TapeLowerData *dest = text ? &e->text : ro ? &e->ro : &e->data;
+                if (ro && (dest->length & 8)) {
+                    memset(dest->bytes + dest->length, 0, 8);
+                    dest->length += 8;
+                }
+                if ((nt != 3 && !text && !refs && !ro) || tape_lower_data_add(dest, toks[1], toks[2], bss) ||
+                    (refs && tape_data_refs(&e->data, start, toks[2], toks[3] + 5))) {
                     in->reason = "invalid data record or data limit";
                     return -1;
                 }
+                if (text) dest->symbols[dest->count - 1].align = text;
                 continue;
             }
         }
@@ -2121,7 +2361,7 @@ int tape_lower_thread_pointer(const char *sym) { return !strcmp(sym, "__cx_tp");
 int tape_lower_linux_refs(const struct TapeLowerFixes *f) {
     int refs = 0;
     for (int i = 0; i < f->count; i++) {
-        const char *name = f->entries[i].name;
+        const char *name = tape_lower_name(&f->names, f->entries[i].name);
         refs |= strcmp(name, "__tape_linux_call") == 0;
         refs |= (strcmp(name, "__tape_linux_envp") == 0) << 1;
         refs |= (strcmp(name, "__tape_linux_sigret") == 0) << 2;
@@ -2135,18 +2375,34 @@ int tape_lower_linux_refs(const struct TapeLowerFixes *f) {
  * when fix i references a stub that does not exist yet, else 0. */
 int tape_lower_centry_target(const struct TapeLowerFixes *f, const struct TapeLowerLabels *l,
                              int i, char out[64]) {
-    const char *name = f->entries[i].name;
+    const char *name = tape_lower_name(&f->names, f->entries[i].name);
     if (strncmp(name, "__cxe.", 6) || !name[6] || tape_lower_label_find(l, name) >= 0) return 0;
     strcpy(out, name + 6);
     return 1;
 }
 
+/* The platform entry ENTRY, a prefix and a shape before the name, belongs to a function that the program does not
+ * define: an import has the platform convention itself, so its value is a jump through its slot, of any shape and one
+ * for each name.  Its label goes to LABEL.  0: the program defines it, or no library has it. */
+int tape_pe64_import_value(const struct TapeLowerLabels *labels, const char *entry, const char **name, char label[80]) {
+    const char *dot = strrchr(entry, '.');
+    if (tape_lower_label_find(labels, entry) >= 0 || !dot || tape_lower_label_find(labels, dot + 1) >= 0) return 0;
+    *name = dot + 1;
+    if (tape_pe64_crt_iat_off(*name) < 0 && !tape_pe64_import_known(tape_pe64_export_name(*name))) return 0;
+    snprintf(label, 80, "__cxwa.%s", tape_pe64_export_name(*name));
+    return strlen(label) < 64;
+}
+
 void tape_image_free(struct TapeImage *e) {
     tape_lower_data_free(&e->data);
     tape_lower_data_free(&e->text);
+    tape_lower_data_free(&e->ro);
     free(e->unwinds);
     free(e->framed);
+    free(e->win);
+    lower_names_free(&e->labels.names);
     free(e->labels.slots);
+    lower_names_free(&e->fixes.names);
     free(e->fixes.entries);
     free(e->code);
     free(e);

@@ -41,6 +41,8 @@ cx -b win/arm64 -o hello.exe hello.c   # cross-compile (multi-file .cx/-b also a
 cx -E file.c                 # preprocess only
 ```
 
+Every target is compiled by one backend, Tape; `--via-tape` is accepted for old scripts and has no effect.
+
 Meaning-changing options (`-D -U -I -E -o`, and `-x c`) behave as in gcc; options cx does not implement are
 refused with exit code 2, never ignored. `-O0 -O1 -O2 -O3 -Os -Og`, `-g`, warning options `-W...`,
 `-std=c99`, `-pedantic` and `-pipe` are accepted and have no effect; `-Ofast`, `-Wl,...` and others are refused.

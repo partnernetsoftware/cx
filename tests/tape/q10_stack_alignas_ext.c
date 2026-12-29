@@ -1,6 +1,5 @@
-/* q10 default-backend extension test: stack alignments of 128 to 4096, frames past a page, arguments on the
- * stack, an aligned va_list and the return address of a function that realigns its frame.
- * Tape refuses >64 with CXM-tape-unsupported; the default backends take powers of two <= 4096. */
+/* q10: stack alignments of 128 to 4096, frames past a page, arguments on the
+ * stack, an aligned va_list and the return address of a function that realigns its frame. */
 #include <stdio.h>
 #include <stdint.h>
 #include <stdalign.h>

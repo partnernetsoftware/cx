@@ -43,8 +43,8 @@ tool that needs the word writes it in two parts. History, tags, `archive/` and p
 - Layered freeze alignment (`company-dev-hub/docs/products/cx-freeze-spec.md` v1.5): base
   sealing (F3/F4) requires the 8-capability complete basis to pass its 6-target probe suite
   (target `v0.5.140` for full F5/F6/F8/F9 freeze); during the pre-`v0.5.140` breaking window,
-  only `agy2` (`bbt-zgrid`) is protected; until the Tape front-end resolves Darwin `__syscall*`
-  refusal, `osx` targets retain the legacy backend as default.
+  only `agy2` (`bbt-zgrid`) is protected; for macOS cx refuses a raw
+  `__syscall*` that a program writes itself, by design: use `std` `sys.*`.
 
 ## 3. Tests are the product's quality; do not bend them
 
@@ -99,25 +99,29 @@ For every silent wrong value or crash, the same round also:
   append only lower geomean ceilings to `facts/tape-bench-ratchet.tsv`.
   With `release/notes-v<VERSION>.md` present, the ceiling must also meet the version target
   in `facts/tape-bench-targets.tsv`. Rehearse with `--mode=tape-bench --freeze-target vX.Y.Z "$BOOT"`.
-- Record two separate self-build ratios on the same host, source manifest and flags.
-  D2 self-compile measures a Tape-built compiler running the default backend divided by
-  default G3 running that same backend (v0.5.125: measured 1.43–1.52x, target <=3x).
-  Tape compilation cost measures G3 compiling cx with `--via-tape` divided by G3
-  compiling cx without it (initial ceiling 10.5x, lower only). Record both separately
-  from the five-program execution geomean; neither substitutes for the other.
-- Codegen / lowerer / Tape dual lane guard: any commit touching `src/cx_codegen_*.cx`,
+- Record the self-build ratios on one host: the candidate compiling cx divided by v0.5.158, the last release with the old
+  code generators, with its default options, compiling the same sources with the same flags. It is a fixed reference and
+  does not move with the bootstrap pin (`facts/old-release.tsv`). `tools/check-tape-d6.cx --selfhost` gives build time and
+  image size (time is only reported on x86_64; on native Linux ARM64 it is judged against the parent compiler),
+  `tools/check-tape-self-ir.cx --measure` gives Callgrind Ir. The accepted ceilings are the last rows of
+  `facts/tape-build-ratchet.tsv`, `facts/tape-build-ratchet-arm64.tsv` and `facts/tape-self-ir-ratchet.tsv`; a ceiling is
+  lowered, never raised, without a ruling. Record them separately from the five-program execution
+  geomean; neither substitutes for the other.
+- Lowerer / Tape Ir guard: any commit touching
   `src/cx_lower_*.cx`, or `src/cx_tape_*.cx` must first obtain green `compile-ir.yml`
   (`valgrind-3.22.0`) and `cx-ape-matrix.yml` runs on a `lane/*` branch and record both
   `Lane-Ir: <run_id>` and `Lane-APE: <run_id>` in the commit message before landing on `vX.Y.Z`
   (mechanically verified for `lane/*` branch, exact tree match, and green jobs by
   `tools/check-lowerer-ir-guard.cx`); commits touching `facts/size-baseline.tsv`,
   `tools/*size*`, `tools/ape-*`, or `src/cx_shared.cx` likewise require a green `Lane-APE: <run_id>` run on `lane/*` (which also runs `check-mini-boot`).
-  Before pushing a codegen/lowerer/Tape commit, run the local dual-absolute Callgrind Ir screen (`tools/check-lowerer-ir-guard.cx --check-local-rel`) comparing parent vs
-  candidate absolute instruction counts for both Tape and default backends across all 5 cases (printing `tape/default` ratios for reference); any case where either Tape or default regresses by `> 0.5%` is refused
+  Before pushing a lowerer or Tape commit, run the local absolute Callgrind Ir screen (`tools/check-lowerer-ir-guard.cx --check-local-rel`) on the parent and the
+  candidate compiler: it counts the instructions of the five benchmark programs built by each, with the same options;
+  any program that takes `> 0.5%` more than with the parent is refused
   (absolute ceilings remain authoritative on CI `valgrind-3.22.0`).
 - Release: freeze commit on the version branch; Tape self-host and native 6-cell CI green on that exact commit
   (blocking cells as listed in the workflow); independent verifier sign-off; English notes with a
-  fixed-in table and a generated platform section; tag only `vX.Y.Z`; promote; re-download and
+  fixed-in table and a generated platform section; tag only `vX.Y.Z` (the one exception is the archive tag of
+  section 6, `archive/legacy-codegen-last`); promote; re-download and
   verify the public asset; switch the local `cx`, keeping the previous version for rollback.
 
 ## 6. Code rules
@@ -135,11 +139,10 @@ For every silent wrong value or crash, the same round also:
 - Single command 90 s timeout ceiling. Checked by: `prepush-gates`.
 - Never write build/test artifacts into repo `out/`. Checked by: `cx-lint`.
 - Product, tools, and CI do not invoke external interpreters (python/perl/node/bun/ruby). Checked by: `no-interpreter`.
-- One main backend per platform (Rule Y): each platform has one main backend. A platform's default
-  switches to Tape only when it has zero default-only std modules in the full backend-split matrix
-  (`tools/check-backend-split.cx`: rows of `facts/backend-split.tsv` with `default_rc` 0 and `tape_rc`
-  non-zero for that target); until then the legacy backend stays the main backend there.
-- Legacy backend freeze: `src/cx_codegen_x86_64.cx` and `src/cx_codegen_arm64.cx` are frozen from the landing commit of `tools/check-legacy-freeze.cx`; any commit touching them must carry either `Legacy-Bugfix:` or `Legacy-Exempt: <id>` where `<id>` is an unexpired, in-scope row in `facts/legacy-exempt.tsv`. Checked by: `legacy-freeze` (`tools/check-legacy-freeze.cx` and `tools/prepush-guard.cx`).
+- One backend: every target is compiled by Tape (`src/cx_tape_front.cx`, `src/cx_lower_*.cx`); no second code generator is
+  added. The code generators of v0.5.158 and earlier were removed in v0.5.159; their last state is the tag
+  `archive/legacy-codegen-last`, on the parent of the commit that removes them. The integrator pushes that tag before the
+  removal lands. `--via-tape` is accepted and does nothing; `--legacy-codegen` is refused with a message.
 - Documentation describes current state only; version history lives in `release/` and `git log`, and CLI/example descriptions must match the live tree. Checked by: `doc-state`.
 
 ## 7. Roles

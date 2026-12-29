@@ -8,3 +8,4 @@ Cases:
 - `matmul.c`
 - `qsort.c`
 - `sieve.c`
+- `count-errors.cx`, `count-triggers.cx`: compile-time probes of `tools/compile-ir.cx`

@@ -140,5 +140,5 @@ Every new POSIX/Darwin operation needed by `cx-pkgs` (`std/sys`, `pkgs/sqlite`, 
   - Prototype compatibility across units is checked by ABI class only (arity, variadic flag, return width/FP class; typedef aliases such as `int` vs `pid_t` match); real ABI mismatches are hard-refused with `CXM-import-proto-mismatch` across all three front-ends.
   - On non-Darwin targets (`lnx/x86_64`, `lnx/arm64`, `win/*`), the pragma stays fully inert unless the symbol is otherwise unresolved.
 - **Permanent gate**: `darwin-declared-binds` (`tools/check-darwin-declared-binds.cx`, registered in `facts/prepush-gates.tsv`):
-  - Cross-compiles `tests/oracle/pT_darwin_import_family.c` across all 4 cells (`default`/`tape` x `x86_64`/`arm64`), parses `LC_DYLD_INFO_ONLY`, and asserts `DARWIN_DECLARED_BINDS n=33/33 backend=<..> arch=<..>` (and that unused declared symbols are not bound).
+  - Cross-compiles `tests/oracle/pT_darwin_import_family.c` for `osx/x86_64` and `osx/arm64`, parses `LC_DYLD_INFO_ONLY`, and asserts `DARWIN_DECLARED_BINDS n=33/33 arch=<..>` (and that unused declared symbols are not bound).
   - Negative control (`DARWIN_DECLARED_BINDS_NEG PASS shadowed_rejected=1`): verifies that a call without `#pragma cx import` is NOT bound and would be rejected if a declared import were shadowed by a built-in synthetic syscall.

@@ -34,22 +34,24 @@ static void *call_via_helper(int x) {
     return ra;
 }
 
+/* The value of a function's address may be an entry stub far from the code (Tape on macOS and Windows), and C
+   does not say how far it is from a return address.  So: two calls of one function return close to each other and
+   in the order of the calls, and every return address is in the image, which holds the functions, not in the stack. */
+static uintptr_t apart(uintptr_t a, uintptr_t b) { return a > b ? a - b : b - a; }
+
+static int in_image(uintptr_t ra) {
+    char here = 0;
+    return apart(ra, (uintptr_t)(void *)&call_via_helper) < (16u << 20) && apart(ra, (uintptr_t)(void *)&here) > (16u << 20);
+}
+
 int main(void) {
     void *a = get_ra_after_calls(1, "x");
     void *b = get_ra_with_vla(8, "yz");
     void *c = call_via_helper(3);
     void *d = call_via_helper(4);
-    uintptr_t u_main = (uintptr_t)(void *)&main;
-    uintptr_t u_helper = (uintptr_t)(void *)&call_via_helper;
-    uintptr_t ua = (uintptr_t)a;
-    uintptr_t ub = (uintptr_t)b;
-    uintptr_t uc = (uintptr_t)c;
-    uintptr_t ud = (uintptr_t)d;
-    uintptr_t da = ua > u_main ? ua - u_main : u_main - ua;
-    uintptr_t db = ub > u_main ? ub - u_main : u_main - ub;
-    uintptr_t dc = uc > u_helper ? uc - u_helper : u_helper - uc;
-    int in_main = (ua != 0 && ub != 0 && da < 4096 && db < 4096 && ub > ua) ? 1 : 0;
-    int in_helper = (uc != 0 && dc < 4096 && uc == ud) ? 1 : 0;
+    uintptr_t ua = (uintptr_t)a, ub = (uintptr_t)b, uc = (uintptr_t)c, ud = (uintptr_t)d;
+    int in_main = in_image(ua) && in_image(ub) && ub > ua && ub - ua < 4096;
+    int in_helper = in_image(uc) && uc == ud;
     printf("in_main=%d in_helper=%d diff_caller=%d sink=%d\n",
            in_main, in_helper, (ua != uc && ub != uc) ? 1 : 0, (int)g_sink);
     return 0;

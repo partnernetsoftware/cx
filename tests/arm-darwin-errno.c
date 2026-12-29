@@ -1,3 +1,5 @@
+#pragma cx import "libSystem" socketpair
+int socketpair(int, int, int, int *);
 #include <errno.h>
 
 int main(void) {
@@ -19,7 +21,7 @@ int main(void) {
     if (connect(-1, addr, sizeof addr) != -1 || errno != EBADF) return 7;
     int ends[2];
     /* Darwin socketpair(AF_UNIX, SOCK_STREAM, 0, ends); no remote peer. */
-    if (__syscall6(135, 1, 1, 0, (long)ends, 0, 0)) return 8;
+    if (socketpair(1, 1, 0, ends)) return 8;
     if (recv(ends[0], &ch, 1, 0x80) != -1 || errno != EAGAIN) return 9;
     ch = 'x';
     if (send(ends[1], &ch, 1, 0x80) != 1 || errno != EAGAIN) return 10;
@@ -27,7 +29,6 @@ int main(void) {
     if (recv(ends[0], &ch, 1, 0x80) != 1 || ch != 'x' || errno != EAGAIN) return 11;
     errno = 123;
     if (close(ends[0]) || close(ends[1]) || getpid() <= 0 || errno != 123) return 12;
-    if (__syscall6(3, -1, (long)&ch, 1, 0, 0, 0) != -EBADF || errno != 123) return 13;
     long huge = 1L << 62;
     if (malloc(huge) || errno == 123) return 14;
     char *p = malloc(1);

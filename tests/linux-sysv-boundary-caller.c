@@ -6,6 +6,7 @@
  * hc3-* are the three regressions found while bringing up S3 (a float argument to the host; a host
  * calling a CX double callback; a host calling a CX float callback).  A variadic CX callback is refused at
  * compile time (tests/linux-sysv-boundary-variadic.c). */
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -14,11 +15,48 @@
 #else
 extern void *dlopen(const char *, int);
 extern void *dlsym(void *, const char *);
+extern int dlclose(void *);
 enum { RTLD_NOW = 2 };
 #endif
 
 struct F2 { float a, b; };
 struct FI { float a; int b; };
+struct BitF { int a : 5; unsigned b : 9; int c; };
+struct BitD { int a : 5; double d; };
+struct IB { int a : 3; int b : 20; };
+struct BD { double d; int x : 5; };
+struct WideBits { unsigned a : 7; long long b : 40; int c : 9; };
+struct FloatBits { float f; int x : 9; int y; };
+struct __attribute__((packed)) PackedBits { char c; int x : 30; long long y : 33; };
+typedef double (*DIBBD)(struct IB, struct BD);
+typedef struct BD (*BDIB)(struct IB);
+typedef long long (*LWIDE)(int, struct WideBits, int);
+typedef double (*DFLOATB)(struct FloatBits);
+typedef long long (*LPACKED)(struct PackedBits);
+typedef double (*CIBBD)(DIBBD);
+typedef long long (*CPACKED)(LPACKED);
+struct Flex { int n; int f[]; };
+struct Page { char c[1500]; int z; };
+typedef int (*IBITS)(int, struct BitF, struct BitD);
+typedef struct BitF (*BITFI)(int);
+typedef struct BitD (*BITDI)(int);
+typedef int (*IFLEX)(int, struct Flex);
+typedef struct Flex (*FLEXI)(int);
+typedef int (*IPAGE)(int, struct Page);
+typedef struct Page (*PAGEI)(int);
+typedef int (*CBITS)(IBITS);
+typedef int (*CMKBITS)(BITFI, BITDI);
+typedef int (*CFLEX)(IFLEX, FLEXI);
+typedef int (*CPAGE)(IPAGE, PAGEI);
+#ifdef __x86_64__ /* a 16-byte aligned record has no arm64 host shape */
+struct Pad16 { __attribute__((aligned(16))) int a; };
+struct Mem16 { __attribute__((aligned(16))) int a; int b[5]; };
+typedef int (*IPAD16)(int, struct Pad16, int, int, int, int, int, struct Mem16);
+typedef int (*CPAD16)(IPAD16);
+static int k_pad16(int a, struct Pad16 x, int b, int c, int d, int e, int f, struct Mem16 m) {
+    return a + x.a * 2 + b * 3 + c * 4 + d * 5 + e * 6 + f * 7 + m.a * 100 + m.b[4] * 1000;
+}
+#endif
 
 typedef double (*DF)(float);
 typedef double (*DDD)(double, double);
@@ -43,6 +81,11 @@ typedef int (*CDIRTY)(IDIRTY);
 typedef int (*INARROW)(signed char, unsigned char, short, unsigned short);
 typedef int (*INARROWS)(int, int, int, int, int, int, short, unsigned char);
 struct Ops { int id; INARROW narrow; };
+typedef double (*CLIST)(double (*)(va_list), int, ...);
+typedef double (*CLISTP)(double (*)(va_list *), int, ...);
+typedef double (*CLISTR)(double (*)(va_list));
+/* seven general and nine floating arguments: one of each kind is past the registers */
+#define LIST 1, 1.5, -2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 7.5, 8.5, 9.5
 
 static double k_d(double a) { return a * 3; }
 static double k_f(float a) { return a * 3; }
@@ -53,6 +96,36 @@ static struct F2 k_mkf2(float a, float b) { struct F2 r = {a * 2, b * 2}; return
 static double k_fi(struct FI s) { return s.a * 10 + s.b; }
 static struct FI k_mkfi(float a, int b) { struct FI r = {a * 2, b * 2}; return r; }
 static int k_dirty(_Bool b, unsigned char c, short s, int i) { return b * 1000 + (7 == c) * 100 + (s == -2) * 10 + (5 == i); }
+
+static int k_bits(int k, struct BitF f, struct BitD d) { return k + f.a * 1000 + f.b + f.c * 10 + d.a * 100 + (int)(d.d * 4); }
+static struct BitF k_mkbitf(int k) { struct BitF r = {-k, k * 100, k * 7}; return r; }
+static struct BitD k_mkbitd(int k) { struct BitD r = {-k, k + 0.5}; return r; }
+static double k_ibbd(struct IB i, struct BD d) { return i.a * 1000 + i.b + d.d * 2 + d.x * 100; }
+static long long k_packedbits(struct PackedBits p) { return p.c + p.x + p.y; }
+static int k_flex(int k, struct Flex x) { return k * 10 + x.n; }
+static struct Flex k_mkflex(int k) { struct Flex r = {k * 3}; return r; }
+static int k_page(int k, struct Page p) { return k + p.c[0] * 10 + p.c[1499] * 100 + p.z * 1000; }
+static struct Page k_mkpage(int k) { struct Page r = {{0}, k * 2}; r.c[0] = k; r.c[1499] = k + 1; return r; }
+static void *(*const k_open)(const char *, int) = dlopen;
+static double k_list(va_list ap) {
+    double s = 0;
+    for (int i = 0; i < 7; i++) { s = s * 3 + va_arg(ap, int); s = s * 3 + va_arg(ap, double); }
+    s = s * 3 + va_arg(ap, double);
+    return s * 3 + va_arg(ap, double);
+}
+struct Mixed { double a; long b; };
+static double k_list_record(va_list ap) { struct Mixed s = va_arg(ap, struct Mixed); return s.a + s.b + va_arg(ap, int); }
+
+/* a copy starts where the list is; the list moves for the caller */
+static double k_list_pointer(va_list *ap) {
+    va_list copy;
+    va_copy(copy, *ap);
+    int first = va_arg(*ap, int);
+    double second = va_arg(*ap, double);
+    double all = k_list(copy);
+    va_end(copy);
+    return first == 1 && second == 1.5 && va_arg(*ap, int) == -2 ? all : 0;
+}
 
 static double k_va(int n, ...) {
     va_list ap;
@@ -101,6 +174,13 @@ int main(int argc, char **argv) {
         DMIX local = k_mix;
         ok = cmix(g_mix) == 139.0 && cd(g_triple) == 4.5 && g_mix == local && g_mix(1, 2.5f, 3.25, 4, 5.5f) == 139.0;
     }
+    if (is("to-cx-library-math")) { /* the names have different lengths, and sqrt is an instruction */
+        CDD cd = (CDD)sym("c_d");
+        double (*cdd)(double (*)(double, double)) = (double (*)(double (*)(double, double)))sym("c_dd");
+        volatile double x = 1.5, y = 2.0;
+        ok = cd(sin) == sin(x) && cd(exp) == exp(x) && cd(log10) == log10(x) && cd(floor) == 1.0 && cd(round) == 2.0 &&
+             cdd(pow) == pow(x, y) && cd(sqrt) == sqrt(x);
+    }
     if (is("to-cx-float-result")) { CFF crf = (CFF)sym("c_rf"); ok = crf(k_rf) == 3.0f; }
     if (is("to-cx-struct-f2")) { CF2 cf2 = (CF2)sym("c_f2"); ok = cf2(k_f2) == 17.5; }
     if (is("to-cx-struct-f2-result")) { CMF2 cmf2 = (CMF2)sym("c_mkf2"); ok = cmf2(k_mkf2) == 35.0; }
@@ -126,7 +206,53 @@ int main(int argc, char **argv) {
         INARROWS p = (INARROWS)sym("h_narrow_stack");
         ok = p(1, 2, 3, 4, 5, 6, wide, wide) == 9236 && p(1, 2, 3, 4, 5, 6, neg, neg) == -4032;
     }
+    if (is("to-host-bit-fields")) {
+        struct BitF bf = ((BITFI)sym("h_mkbitf"))(3);
+        struct BitD bd = ((BITDI)sym("h_mkbitd"))(2);
+        ok = bf.a == -3 && bf.b == 300 && bf.c == 21 && bd.a == -2 && bd.d == 2.5 &&
+             ((IBITS)sym("h_bits"))(5, bf, bd) == -2675;
+    }
+    if (is("to-cx-bit-fields")) {
+        ok = ((CBITS)sym("c_bits"))(k_bits) == -2675 && ((CMKBITS)sym("c_mkbits"))(k_mkbitf, k_mkbitd) == -2675;
+    }
+    struct IB ib = {-3, 77};
+    struct BD bd = {1.5, 9}, mbd;
+    if (is("to-host-struct-bits")) { ok = ((DIBBD)sym("h_ibbd"))(ib, bd) == -2020.0; }
+    if (is("to-host-struct-bits-result")) { mbd = ((BDIB)sym("h_mkibbd"))(ib); ok = mbd.d == 38.5 && mbd.x == -3; }
+    if (is("to-cx-struct-bits")) { ok = ((CIBBD)sym("c_ibbd"))(k_ibbd) == -2020.0; }
+    if (is("to-host-mixed-bits")) {
+        struct WideBits wb = {99, -123456789012LL, -200};
+        struct FloatBits fb = {1.5f, -200, 7};
+        ok = ((LWIDE)sym("h_widebits"))(1, wb, 2) == -123456789110LL && ((DFLOATB)sym("h_floatbits"))(fb) == -191.5;
+    }
+    if (is("to-host-packed-bits")) {
+        struct PackedBits pb = {3, -400000000, 3000000000LL};
+        ok = ((LPACKED)sym("h_packedbits"))(pb) == 2600000003LL;
+    }
+    if (is("to-cx-packed-bits")) { ok = ((CPACKED)sym("c_packedbits"))(k_packedbits) == 2600000003LL; }
+    if (is("to-host-flexible-array")) { ok = ((IFLEX)sym("h_flex"))(4, ((FLEXI)sym("h_mkflex"))(2)) == 46; }
+    if (is("to-cx-flexible-array")) { ok = ((CFLEX)sym("c_flex"))(k_flex, k_mkflex) == 4615; }
+    if (is("to-host-over-1024-bytes")) { ok = ((IPAGE)sym("h_page"))(7, ((PAGEI)sym("h_mkpage"))(3)) == 6437; }
+    if (is("to-cx-over-1024-bytes")) { ok = ((CPAGE)sym("c_page"))(k_page, k_mkpage) == 23519; }
+#ifdef __x86_64__
+    struct Pad16 pad = {2};
+    struct Mem16 mem = {8, {0, 0, 0, 0, 9}};
+    if (is("to-host-aligned-16")) { ok = ((IPAD16)sym("h_pad16"))(1, pad, 3, 4, 5, 6, 7, mem) == 9940; }
+    if (is("to-cx-aligned-16")) { ok = ((CPAD16)sym("c_pad16"))(k_pad16) == 9940; }
+#else
+    if (is("to-host-aligned-16") || is("to-cx-aligned-16")) ok = 1;
+#endif
     if (is("cx-variadic-pointer")) { DVA va = k_va; ok = va(6, 1, 2.0, 3, 4.0, 5, 6.0) == 123456.0; }
+    if (is("to-cx-list") || is("to-cx-list-pointer")) {
+        double r = want[10] ? ((CLISTP)sym("c_list_pointer"))(k_list_pointer, 1, LIST) : ((CLIST)sym("c_list"))(k_list, 1, LIST);
+        ok = r == 20526906.5;
+    }
+    if (is("to-cx-list-record")) { CLISTR p = (CLISTR)sym("c_list_record"); ok = p(k_list_record) == 45.5; }
+    if (is("loader-values")) { /* the loader itself, as values */
+        int (*shut)(void *) = dlclose;
+        void *(*find)(void *, const char *) = dlsym, *h = k_open(argv[1], RTLD_NOW);
+        ok = h && ((DF)find(h, "h_f"))(2.5f) == 5.0 && !find(h, "no_such_name") && k_open == dlopen && !shut(h);
+    }
     if (is("to-host-shadowing-name")) { double k_va = 1.5; ok = ((DDD)sym("h_dd"))(k_va, 0.25) == 6.25; }
     if (ok < 0) return 4;
     printf("%s %d\n", want, ok);

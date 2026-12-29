@@ -75,6 +75,11 @@ static long cx_wfmt_repeat(char *dst, unsigned long cap, long pos, char ch, long
     return end;
 }
 
+static long cx_f64_repeat(char *dst, unsigned long cap, long pos, char ch, long count) {
+    return cx_wfmt_repeat(dst, cap, pos, ch, count);
+}
+#include "fp_hex_digits.h"
+
 static int cx_wfmt_exp_len(int exp) {
     if (exp < 0) exp = -exp;
     if (exp >= 1000) return 4;
@@ -198,6 +203,20 @@ static long cx_wfmt_render(char *dst, unsigned long cap, char *d, long *form, lo
 long __tape_wide_fmt(char *dst, unsigned long cap, const unsigned long *bits,
                      long style, long prec, int mode) {
     int sp = (int)(style & 255L);
+    if (!mode && (sp == 'a' || sp == 'A')) {
+        int ef = (int)(bits[1] & 32767UL);
+        if (ef != 32767) {
+            long width = (int)(style >> 32);
+            int flags = (int)((style >> 8) & 255L);
+            if (width < 0) { width = -width; flags |= 1; }
+            long pos = cx_fp_write_hex(dst, cap, 0, sp, width, prec, flags, (bits[1] & 32768UL) != 0,
+                                       bits[0] >> 60, bits[0] << 4, 15, ef ? ef - 16386 : bits[0] ? -16385 : 0);
+            if (cap) dst[(unsigned long)pos < cap ? (unsigned long)pos : cap - 1] = 0;
+            return pos;
+        }
+        sp = sp == 'a' ? 'e' : 'E';
+        style = (style & ~255L) | sp;
+    }
     if ((mode != 0 && mode != 1) || prec > 2147483647L ||
         (sp != 'e' && sp != 'E' && sp != 'f' && sp != 'F' && sp != 'g' && sp != 'G')) {
         if (cap) dst[0] = 0;

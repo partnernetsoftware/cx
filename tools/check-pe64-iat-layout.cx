@@ -1,5 +1,6 @@
 /* Linux host: cx -run tools/check-pe64-iat-layout.cx -- CANDIDATE.
- * Decode the first startup import through its emitted thunk. Do not run PE files. */
+ * The startup code must reach each of its imports through the slot of that name, also when longer code moves the
+ * address table by whole pages. Do not run PE files. */
 
 #define PAGE 4096
 
@@ -15,95 +16,84 @@ static long signed_bits(unsigned int v, int bits) {
     return (long)v - ((v >> (bits - 1)) ? (1L << bits) : 0);
 }
 
+/* What the startup code of a Tape image calls, in this order: the last one does not return. */
+enum { STARTUP_CALLS = 10 };
+static const char *const startup[STARTUP_CALLS] = {
+    "SetThreadStackGuarantee", "_set_invalid_parameter_handler", "_setmode", "_setmode", "_setmode",
+    "_set_fmode", "_configure_narrow_argv", "__p___argc", "__p___argv", "ExitProcess"
+};
+
+typedef struct { unsigned int text, data, iat; long slot; } Image; /* sizes of .text and .data; the slot of the first call */
+
 /* Returns 1 for a wrong import target, 2 for a malformed fixture image. */
-static int inspect(FILE *f, int arm, unsigned int *size, unsigned int *iat, long *slot) {
-    unsigned char dos[64], hdr[384], code[48];
+static int inspect(FILE *f, int arm, Image *image) {
+    unsigned char dos[64], hdr[384], code[256];
     if (!read_at(f, 0, dos, sizeof dos) || memcmp(dos, "MZ", 2) ||
         !read_at(f, le32(dos + 60), hdr, sizeof hdr) || memcmp(hdr, "PE\0\0", 4) ||
         memcmp(hdr + 4, arm ? "\x64\xaa" : "\x64\x86", 2) ||
         hdr[6] < 3 || hdr[7] || hdr[20] != 240 || hdr[21] ||
         memcmp(hdr + 24, "\x0b\x02", 2) || le32(hdr + 56) != PAGE ||
-        memcmp(hdr + 264, ".text", 6) || memcmp(hdr + 304, ".rdata", 7)) return 2;
+        memcmp(hdr + 264, ".text", 6) || memcmp(hdr + 304, ".rdata", 7) || memcmp(hdr + 344, ".data", 6)) return 2;
     long entry = le32(hdr + 40), text = le32(hdr + 276), raw = le32(hdr + 284);
     long text_size = le32(hdr + 272);
     long rd_vsz = le32(hdr + 312), rd_rva = le32(hdr + 316), rd_raw = le32(hdr + 324);
-    *size = (unsigned int)rd_vsz;
-    *iat = le32(hdr + 232);
-    long iat_size = le32(hdr + 236);
-    long idata = *iat;
-    if (idata < rd_rva || idata + iat_size > rd_rva + rd_vsz) return 2;
-    long idata_size = rd_vsz - (idata - rd_rva);
-    long idata_raw = rd_raw + (idata - rd_rva);
-    if (entry < text || entry - text > text_size - 32 ||
-        iat_size < 8 || !read_at(f, raw + entry - text, code, 32)) return 2;
-    long thunks[2];
-    const char *symbols[2] = { "SetThreadStackGuarantee", "_configure_narrow_argv" };
-    if (arm) {
-        /* Entry: stp x29,x30,[sp,#-32]!; mov x29,sp; movz/str/add; bl SetThreadStackGuarantee; mov w0,#1; bl _configure_narrow_argv. */
-        unsigned int c0 = le32(code + 20), c1 = le32(code + 28);
-        if ((c0 & 0xfc000000u) != 0x94000000u || (c1 & 0xfc000000u) != 0x94000000u) return 2;
-        thunks[0] = entry + 20 + signed_bits(c0 & 0x03ffffffu, 26) * 4;
-        thunks[1] = entry + 28 + signed_bits(c1 & 0x03ffffffu, 26) * 4;
-    } else {
-        if (code[17] != 0xe8 || code[27] != 0xe8) return 2;
-        thunks[0] = entry + 22 + signed_bits(le32(code + 18), 32);
-        thunks[1] = entry + 32 + signed_bits(le32(code + 28), 32);
-    }
-    for (int ci = 0; ci < 2; ci++) {
-        long thunk = thunks[ci];
-        long avail = text_size - (thunk - text);
-        int span = arm ? (avail < 32 ? (int)avail : 32) : (avail < 48 ? (int)avail : 48);
-        if (thunk < text || span < (arm ? 12 : 11) ||
-            !read_at(f, raw + thunk - text, code, (size_t)span)) return 2;
+    long iat = le32(hdr + 232), iat_size = le32(hdr + 236);
+    image->text = (unsigned int)text_size;
+    image->data = le32(hdr + 352);
+    image->iat = (unsigned int)iat;
+    if (iat < rd_rva || iat_size < 8 || iat + iat_size > rd_rva + rd_vsz) return 2;
+    /* the text starts with a jump to the entry point, the startup code: jmp rel32 or b */
+    if (entry < text || entry - text > text_size - 5 || !read_at(f, raw, code, 5)) return 2;
+    unsigned int jump = le32(code);
+    if (arm ? (jump & 0xfc000000u) != 0x14000000u : code[0] != 0xe9) return 2;
+    long start = arm ? text + signed_bits(jump & 0x03ffffffu, 26) * 4 : text + 5 + signed_bits(le32(code + 1), 32);
+    if (start != entry) return 2;
+    long avail = text + text_size - start;
+    int span = avail < (long)sizeof code ? (int)avail : (int)sizeof code, at = 0;
+    if (!read_at(f, raw + start - text, code, (size_t)span)) return 2;
+    for (int ci = 0; ci < STARTUP_CALLS; ci++) {
+        /* call [rip+disp32]; or adrp x16; ldr x16, [x16, #offset]; blr x16, with the arguments before the last */
+        long slot = -1, page = -1;
         if (arm) {
-            /* Tail form: adrp x16; ldr x16; br x16.  An int or DWORD result: stp x29, x30;
-               mov x29, sp; adrp; ldr; blr x16; sxtw x0, w0 or mov w0, w0; ldp x29, x30; ret. */
-            int at = 0;
-            if (le32(code) == 0xa9bf7bfdu) {
-                if (span < 32 || le32(code + 4) != 0x910003fdu || le32(code + 16) != 0xd63f0200u ||
-                    (le32(code + 20) != 0x93407c00u && le32(code + 20) != 0x2a0003e0u) ||
-                    le32(code + 24) != 0xa8c17bfdu || le32(code + 28) != 0xd65f03c0u) return 2;
-                at = 8;
-            } else if (le32(code + 8) != 0xd61f0200u) return 2;
-            unsigned int adrp = le32(code + at), ldr = le32(code + at + 4);
-            if ((adrp & 0x9f00001fu) != 0x90000010u || (ldr & 0xffc003ffu) != 0xf9400210u) return 2;
-            unsigned int imm = (((adrp >> 5) & 0x7ffffu) << 2) | ((adrp >> 29) & 3u);
-            *slot = ((thunk + at) & -PAGE) + signed_bits(imm, 21) * PAGE + ((ldr >> 10) & 0xfffu) * 8;
-        } else {
-            /* call [rip+disp32], then movsxd rax, eax or mov eax, eax for an int or DWORD
-               result, then mov rsp, rbp; pop rbp; ret */
-            int at = 0, ext = 0;
-            while (at + 11 <= span) {
-                if (code[at] == 0xff && code[at + 1] == 0x15) {
-                    const unsigned char *t = code + at + 6;
-                    ext = at + 14 <= span && !memcmp(t, "\x48\x63\xc0", 3) ? 3 :
-                          at + 13 <= span && !memcmp(t, "\x89\xc0", 2) ? 2 : 0;
-                    if (at + 11 + ext <= span && !memcmp(t + ext, "\x48\x89\xec\x5d\xc3", 5)) break;
-                }
-                at++;
+            for (; at + 4 <= span; at += 4) {
+                unsigned int w = le32(code + at);
+                if (w == 0xd63f0200u) break;
+                if ((w & 0x9f00001fu) == 0x90000010u) {
+                    unsigned int imm = (((w >> 5) & 0x7ffffu) << 2) | ((w >> 29) & 3u);
+                    page = ((start + at) & -PAGE) + signed_bits(imm, 21) * PAGE;
+                    slot = -1;
+                } else if ((w & 0xffc003ffu) == 0xf9400210u && page >= 0) slot = page + ((w >> 10) & 0xfffu) * 8;
             }
-            if (at + 11 > span) return 2;
-            *slot = thunk + at + 6 + signed_bits(le32(code + at + 2), 32);
+            if (at + 4 > span || slot < 0) return 2;
+            at += 4;
+        } else {
+            while (at + 6 <= span && (code[at] != 0xff || code[at + 1] != 0x15)) at++;
+            if (at + 6 > span) return 2;
+            slot = start + at + 6 + signed_bits(le32(code + at + 2), 32);
+            at += 6;
         }
-        long off = *slot - idata;
-        if (off < 0 || off > iat_size - 8 || (off & 7)) return 1;
-        if (!read_at(f, idata_raw + off, code, 8)) return 2;
-        long name = (long)le32(code) - idata + 2;
-        size_t slen = strlen(symbols[ci]) + 1u;
-        if (le32(code + 4) || name < 2 || name > idata_size - (long)slen) return 1;
-        if (!read_at(f, idata_raw + name, code, slen)) return 2;
-        if (memcmp(code, symbols[ci], slen) != 0) return 1;
+        if (!ci) image->slot = slot;
+        unsigned char entry_of[8], name[32];
+        size_t len = strlen(startup[ci]) + 1u;
+        if (slot < iat || slot - iat > iat_size - 8 || ((slot - iat) & 7)) return 1;
+        if (!read_at(f, rd_raw + slot - rd_rva, entry_of, 8)) return 2;
+        long hint = le32(entry_of);
+        if (le32(entry_of + 4) || hint < rd_rva || hint + 2 + (long)len > rd_rva + rd_vsz) return 1;
+        if (!read_at(f, rd_raw + hint + 2 - rd_rva, name, len)) return 2;
+        if (memcmp(name, startup[ci], len) != 0) return 1;
     }
     return 0;
 }
 
+/* PAD more characters of data, and code for more than one page. */
 static int write_fixture(const char *path, unsigned int pad) {
     FILE *f = fopen(path, "wb");
     if (!f) return 0;
     fputs("#include <stdio.h>\n#include <stdlib.h>\n"
           "static void __attribute__((constructor(101))) start(void) { puts(\"start\"); }\n"
-          "int main(int argc, char **argv) { printf(\"value=%d\\n\", 42);"
-          " if (argc > 8) puts(\"", f);
+          "int main(int argc, char **argv) { volatile int n = argc; printf(\"value=%d\\n\", 42);\n", f);
+    for (unsigned int i = 0; i < pad / 8; i++) fprintf(f, "n = n * 3 + %u;\n", i);
+    fputs(" if (argc > 8) puts(\"", f);
     for (unsigned int i = 0; i < pad; i++) fputc('x', f);
     fputs("\"); if (argc > 9) exit(9); return 0; }\n", f);
     int bad = ferror(f);
@@ -112,7 +102,8 @@ static int write_fixture(const char *path, unsigned int pad) {
 
 static int check(char *cx, int arm, char *src, char *exe) {
     char *target = arm ? "win/arm64" : "win/x86_64";
-    unsigned int first_size = 0, first_iat = 0, pad = 0;
+    Image first = {0}, image;
+    unsigned int pad = 0;
     int result = 0;
     for (int attempt = 0; attempt < 2; attempt++) {
         if (!write_fixture(src, pad)) return 2;
@@ -125,19 +116,22 @@ static int check(char *cx, int arm, char *src, char *exe) {
         if (rc) return 2;
         FILE *f = fopen(exe, "rb");
         if (!f) return 2;
-        unsigned int size = 0, iat = 0;
-        long slot = -1;
-        rc = inspect(f, arm, &size, &iat, &slot);
+        image.slot = -1;
+        rc = inspect(f, arm, &image);
         if (fclose(f) || unlink(exe)) return 2;
         if (rc == 2) return 2;
         if (rc) result = 1;
         if (!attempt) {
-            first_size = size;
-            first_iat = iat;
+            first = image;
             pad = PAGE;
-        } else if (iat != first_iat + PAGE) return 2;
-        printf("PE64_IAT target=%s phase=%s status=%s data=%u iat=0x%x startup_slot=0x%lx\n",
-               target, attempt ? "cross-page" : "calibration", rc ? "FAIL" : "PASS", size, iat, slot);
+        } else {
+            /* the table moves with the pages of the code and with nothing else */
+            unsigned int moved = (image.text + PAGE - 1) / PAGE - (first.text + PAGE - 1) / PAGE;
+            if (moved < 1 || image.data < first.data + PAGE || image.iat != first.iat + moved * PAGE) return 2;
+        }
+        printf("PE64_IAT target=%s phase=%s status=%s text=%u data=%u iat=0x%x startup_slot=0x%lx calls=%d\n",
+               target, attempt ? "cross-page" : "calibration", rc ? "FAIL" : "PASS", image.text, image.data, image.iat,
+               image.slot, STARTUP_CALLS);
     }
     return result;
 }

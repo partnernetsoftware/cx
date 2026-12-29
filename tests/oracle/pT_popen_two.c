@@ -1,6 +1,6 @@
 // covers: C99-7.19
 /* popen: a mode other than "r" and "w" is refused and runs nothing, and a second stream does not keep the pipe
- * of the first one open: "cat" ends when its stream is closed. The program may have closed its standard input and output:
+ * of the first one open: "sort" ends when its stream is closed. The program may have closed its standard input and output:
  * the pipe then has their numbers (not on Windows, whose Tape has no dup). */
 #include <errno.h>
 #include <stdio.h>
@@ -16,7 +16,7 @@ int main(void) {
         if (p) pclose(p);
     }
     fflush(stdout);
-    FILE *a = popen("cat", "w"), *b = popen("cat", "w");
+    FILE *a = popen("sort", "w"), *b = popen("sort", "w");
     if (!a || !b) return 1;
     fputs("first\n", a);
     int first = pclose(a);

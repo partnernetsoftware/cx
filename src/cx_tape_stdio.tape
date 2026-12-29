@@ -17,6 +17,7 @@ store64 r7 280 r4
 imm r1 32
 or64 r4 r4 r1
 store64 r7 360 r4
+store64 r7 352 r2
 slt64 r6 r2 r5
 jumpz r6 __tsff_prec_check
 imm r2 6
@@ -67,6 +68,10 @@ imm r3 4503599627370495
 and64 r0 r0 r3
 ne r6 r2 r1
 jumpz r6 __tsff_special
+load64 r6 r7 360
+imm r3 97
+ne r6 r6 r3
+jumpz r6 __tsff_hex
 jumpz r2 __tsff_subnormal
 imm r3 4503599627370496
 or64 r0 r0 r3
@@ -742,20 +747,58 @@ store64 r6 16 r5
 __tem_done:
 ret
 __tape_strnlen:
-imm r2 0
+jumpz r1 __tsn_max
+add64 r1 r0 r1
+ult64 r5 r1 r0
+jumpz r5 __tsn_first
+imm r1 -1
+__tsn_first:
+imm r5 -8
+and64 r2 r0 r5
+sub64 r5 r0 r2
+imm r3 3
+shl64 r5 r5 r3
 imm r3 1
-__tsn_loop:
-eq r5 r2 r1
-jumpz r5 __tsn_byte
-jump __tsn_end
-__tsn_byte:
-add64 r5 r0 r2
-.ld r5 r5 0 1
+shl64 r5 r3 r5
+sub64 r5 r5 r3
+load64 r3 r2 0
+or64 r3 r3 r5
+__tsn_word:
+imm r6 72340172838076673
+sub64 r5 r3 r6
+imm r6 -9187201950435737472
+and64 r5 r5 r6
+jumpz r5 __tsn_next
+and64 r3 r3 r5
+xor64 r5 r5 r3
+jumpz r5 __tsn_next
+imm r3 1
+sub64 r3 r5 r3
+xor64 r5 r5 r3
+imm r3 72340172838076673
+and64 r5 r5 r3
+mul64 r5 r5 r3
+imm r3 56
+lshr64 r5 r5 r3
+add64 r2 r2 r5
+imm r3 1
+sub64 r2 r2 r3
+ult64 r5 r2 r1
 jumpz r5 __tsn_end
-add64 r2 r2 r3
-jump __tsn_loop
+sub64 r0 r2 r0
+ret
+__tsn_next:
+imm r5 8
+add64 r2 r2 r5
+ult64 r5 r2 r1
+jumpz r5 __tsn_end
+load64 r3 r2 0
+jump __tsn_word
 __tsn_end:
-mov r0 r2
+sub64 r0 r1 r0
+ret
+__tsn_max:
+imm r0 0
 ret
 __tape_strcmp:
 imm r4 1
@@ -837,6 +880,9 @@ imm r0 0
 jumpz r4 __tsf_prefix_len
 imm r0 1
 imm r6 255
+ult64 r6 r6 r4
+add64 r0 r0 r6
+imm r6 65535
 ult64 r6 r6 r4
 add64 r0 r0 r6
 __tsf_prefix_len:
@@ -1216,11 +1262,34 @@ jump __tv_error
 __tv_text:
 load64 r3 r7 448
 jumpz r3 __tv_text_arg
+imm r1 2
+ne r1 r3 r1
+jumpz r1 __tv_wtext
 jump __tv_error
 __tv_text_arg:
 call __tape_varg
 jumpz r2 __tv_error
 jump __tv_field
+__tv_wtext:
+call __tape_varg
+jumpz r2 __tv_error
+load64 r1 r7 416
+load64 r2 r7 408
+load64 r3 r7 424
+load64 r4 r7 440
+imm r5 115
+ne r5 r4 r5
+jumpz r5 __tv_wstr
+imm r5 99
+ne r5 r4 r5
+jumpz r5 __tv_wchar
+jump __tv_error
+__tv_wstr:
+call __tsf_wide
+jump __tv_loop
+__tv_wchar:
+call __tsf_wchar
+jump __tv_loop
 __tv_flt:
 load64 r3 r7 448
 imm r1 1
@@ -1241,6 +1310,12 @@ load64 r1 r7 432
 shl64 r0 r0 r1
 shr64 r0 r0 r1
 jump __tv_field
+__tv_cnt:
+call __tape_varg
+jumpz r2 __tv_error
+load64 r1 r7 432
+call __tsf_count
+jump __tv_loop
 __tv_uns:
 call __tape_varg
 jumpz r2 __tv_error
@@ -1519,10 +1594,11 @@ __tss_long_done:
 ret
 %part 10
 __tss_start:
+jumpz r0 __tss_mark_eof
 store64 r7 64 r0
 store64 r7 72 r0
-imm r0 0
-store64 r7 80 r0
+imm r1 0
+store64 r7 80 r1
 ret
 __tss_ws:
 load64 r0 r7 64

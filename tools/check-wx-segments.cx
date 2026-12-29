@@ -1,8 +1,8 @@
 /* tools/check-wx-segments.cx -- W^X gate for every image writer.
  *
  * Builds one probe (code, string literal, writable initialized global, bss,
- * function pointer, libc call) for each of the six targets with both the
- * default backend and --via-tape, then parses the written image:
+ * function pointer, libc call) for each of the six targets, then parses the
+ * written image:
  *   ELF    PT_LOAD p_flags            PF_W and PF_X together -> FAIL
  *   PE32+  section Characteristics    MEM_WRITE and MEM_EXECUTE together -> FAIL
  *   Mach-O LC_SEGMENT_64 maxprot/initprot  VM_PROT_WRITE and VM_PROT_EXECUTE together -> FAIL
@@ -12,7 +12,8 @@
  * A section(".text") object must be used at an executable address. Its bytes
  * alone do not show that on arm64 (a startup copy source is executable too), so
  * the address loads in the written image are decoded: three functions return
- * the object, and each needs an ADRP + ADD that ends in executable memory.
+ * the object, and each needs an ADRP + ADD that ends in executable memory, or on
+ * macOS a load of such an address from the address table, whose page is in x28.
  *
  * Known writable+executable cells live in facts/wx-segments-baseline.tsv. The
  * table only shrinks: a listed cell that is clean, or a row naming no cell,
@@ -21,7 +22,7 @@
  * Usage: check-wx-segments <cx> <scratch_dir>
  */
 
-enum { WX_MAX_IMAGE = 64 * 1024 * 1024, WX_CELLS = 12, WX_MAX_BASE = 16, WX_NAME = 32 };
+enum { WX_MAX_IMAGE = 64 * 1024 * 1024, WX_CELLS = 6, WX_MAX_BASE = 16, WX_NAME = 32 };
 
 static char g_base[WX_MAX_BASE][WX_NAME];
 static int g_base_used[WX_MAX_BASE];
@@ -355,7 +356,36 @@ static uint64_t image_va(const unsigned char *b, size_t n, uint64_t off, int *ex
     return 0;
 }
 
-/* Counts ADRP + ADD pairs in executable memory that load the address of an executable copy of MARK. */
+/* The address in an ADRP instruction HI at the address PC. */
+static uint64_t a64_page(uint32_t hi, uint64_t pc) {
+    int64_t pages = (int64_t)(((hi >> 5 & 0x7ffffu) << 2) | (hi >> 29 & 3));
+    if (pages & 0x100000) pages -= 0x200000;
+    return (pc & ~4095ull) + (uint64_t)(pages * 4096);
+}
+
+/* Counts ADD + LDR pairs in executable memory that load WANT from the address table of a Mach-O image. The entry code
+ * takes the page of the table with the first ADRP to x3; x28 keeps it. */
+static int a64_table_loads(const unsigned char *b, size_t n, uint64_t want) {
+    int found = 0, exec = 0;
+    uint64_t page = 0;
+    for (size_t at = 0; !page && at + 4 <= n; at += 4) {
+        if ((rd32(b + at) & 0x9f00001fu) != 0x90000003u) continue;
+        uint64_t pc = image_va(b, n, at, &exec);
+        if (pc && exec) page = a64_page(rd32(b + at), pc);
+    }
+    for (size_t s = 0; page && s + 8 <= n; s += 8) {
+        uint64_t slot = rd64(b + s) == want ? image_va(b, n, s, &exec) : 0;
+        for (size_t at = 0; slot && at + 8 <= n; at += 4) {
+            uint32_t hi = rd32(b + at), lo = rd32(b + at + 4), rd = hi & 31;
+            if ((hi & 0xff8003e0u) != 0x91000380u || (lo & 0xffc003ffu) != (0xf9400000u | rd << 5 | rd)) continue;
+            uint64_t to = page + ((uint64_t)(hi >> 10 & 4095) << (hi >> 22 & 1 ? 12 : 0)) + (lo >> 10 & 4095) * 8;
+            if (to == slot && image_va(b, n, at, &exec) && exec) found++;
+        }
+    }
+    return found;
+}
+
+/* Counts the instruction pairs in executable memory that load the address of an executable copy of MARK. */
 static int a64_exec_loads(const unsigned char *b, size_t n, const unsigned char *mark, size_t len) {
     int found = 0;
     for (size_t m = 0; m + len <= n; m += 4) {
@@ -363,14 +393,12 @@ static int a64_exec_loads(const unsigned char *b, size_t n, const unsigned char 
         if (memcmp(b + m, mark, len) != 0) continue;
         uint64_t want = image_va(b, n, m, &exec);
         if (!want || !exec) continue;
+        if (rd32(b) == 0xfeedfacfu) found += a64_table_loads(b, n, want);
         for (size_t at = 0; at + 8 <= n; at += 4) {
             uint32_t hi = rd32(b + at), lo = rd32(b + at + 4), rd = hi & 31;
             if ((hi & 0x9f000000u) != 0x90000000u || (lo & 0xffc003ffu) != (0x91000000u | rd << 5 | rd)) continue;
             uint64_t pc = image_va(b, n, at, &exec);
-            if (!pc || !exec) continue;
-            int64_t pages = (int64_t)(((hi >> 5 & 0x7ffffu) << 2) | (hi >> 29 & 3));
-            if (pages & 0x100000) pages -= 0x200000;
-            if ((pc & ~4095ull) + (uint64_t)(pages * 4096) + (lo >> 10 & 4095) == want) found++;
+            if (pc && exec && a64_page(hi, pc) + (lo >> 10 & 4095) == want) found++;
         }
     }
     return found;
@@ -395,7 +423,7 @@ static int check_a64_text_objects(const char *cx, const char *dir) {
                 "int main(void) { return r1() != r2() || r2() != r3(); }\n", decls[d]);
         if (fclose(f) != 0 || wrote < 0) return 1;
         for (int t = 0; t < 3; t++) {
-            char *av[8] = { (char *)cx, "-b", (char *)targets[t], src, "-o", out, 0, 0 };
+            char *av[7] = { (char *)cx, "-b", (char *)targets[t], src, "-o", out, 0 };
             char *log = 0; size_t loglen = 0;
             int rc = cx_runv_timeout(av, 60, &log, &loglen);
             if (rc != 0) fprintf(stderr, "WX_A64_TEXT FAIL %s form=%d compile rc=%d\n%s", targets[t], d, rc, log ? log : "");
@@ -440,34 +468,26 @@ int main(int argc, char **argv) {
     static const char *const targets[6] = { "lnx/x86_64", "lnx/arm64", "osx/x86_64", "osx/arm64", "win/x86_64", "win/arm64" };
     int cells = 0, segs = 0, fail = 0;
     for (int t = 0; t < 6; t++) {
-        for (int tape = 0; tape < 2; tape++) {
-            char out[512], tag[64];
-            if (cx_fmt(out, sizeof out, "%s/wx-%d-%d.bin", scratch, t, tape) ||
-                cx_fmt(tag, sizeof tag, "%s%s", targets[t], tape ? "+tape" : "")) return 1;
-            char *av[8];
-            int k = 0;
-            av[k++] = (char *)cx;
-            if (tape) av[k++] = "--via-tape";
-            av[k++] = "-b"; av[k++] = (char *)targets[t];
-            av[k++] = src; av[k++] = "-o"; av[k++] = out; av[k] = 0;
-            char *log = 0; size_t loglen = 0;
-            int rc = cx_runv_timeout(av, 60, &log, &loglen);
-            if (rc != 0) {
-                fprintf(stderr, "WX_SEGMENTS FAIL %s compile rc=%d\n%s", tag, rc, log ? log : "");
-                free(log);
-                fail = 1;
-                continue;
-            }
+        char out[512];
+        if (cx_fmt(out, sizeof out, "%s/wx-%d.bin", scratch, t)) return 1;
+        char *av[7] = { (char *)cx, "-b", (char *)targets[t], src, "-o", out, 0 };
+        char *log = 0; size_t loglen = 0;
+        int rc = cx_runv_timeout(av, 60, &log, &loglen);
+        if (rc != 0) {
+            fprintf(stderr, "WX_SEGMENTS FAIL %s compile rc=%d\n%s", targets[t], rc, log ? log : "");
             free(log);
-            size_t n = 0;
-            unsigned char *b = read_all(out, &n);
-            int r = b ? wx_image(b, n, tag, baseline_index(tag) >= 0) : -1;
-            free(b);
-            unlink(out);
-            if (judge(tag, r, &known) != 0) { fail = 1; continue; }
-            cells++;
-            if (r > 0) segs += r;
+            fail = 1;
+            continue;
         }
+        free(log);
+        size_t n = 0;
+        unsigned char *b = read_all(out, &n);
+        int r = b ? wx_image(b, n, targets[t], baseline_index(targets[t]) >= 0) : -1;
+        free(b);
+        unlink(out);
+        if (judge(targets[t], r, &known) != 0) { fail = 1; continue; }
+        cells++;
+        if (r > 0) segs += r;
     }
     size_t n = 0;
     unsigned char *b = read_all(cx, &n);

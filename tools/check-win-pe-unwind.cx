@@ -1,6 +1,5 @@
-/* Verify per-function Windows PE .pdata/.xdata unwind tables across all 4 paths
- * (default / --via-tape x win/x86_64 / win/arm64), including long functions (>8188B)
- * using full ARM64 .xdata (Flag=0, 18-bit FunctionLength) with zero truncation,
+/* Verify per-function Windows PE unwind tables for win/x86_64 and win/arm64, including long functions (>8188B)
+ * using full ARM64 unwind records (Flag=0, 18-bit FunctionLength) with zero truncation,
  * non-leaf frame verification, and negative controls.
  * Usage: check-win-pe-unwind CX_BIN SCRATCH_DIR */
 
@@ -9,12 +8,51 @@ static uint32_t u32le(const unsigned char *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-/* The frame of a win/x86_64 default function that realigns rsp: push rbp; push r15; mov r15, rsp, and its UNWIND_INFO:
- * SET_FPREG r15 at 6, PUSH_NONVOL r15 at 3 and rbp at 1.  Its epilogue: lea rsp, [r15 + 0]; pop r15; pop rbp; ret. */
-static const unsigned char realign_prolog[6] = {0x55, 0x41, 0x57, 0x49, 0x89, 0xe7};
-static const unsigned char realign_info[10] = {0x01, 0x06, 0x03, 0x0f, 0x06, 0x03, 0x03, 0xf0, 0x01, 0x50};
-static const unsigned char realign_epilog[8] = {0x49, 0x8d, 0x67, 0x00, 0x41, 0x5f, 0x5d, 0xc3};
-static int g_realigned; /* functions of that shape in the last image verified */
+static int model_frames, model_probes, model_pcs, model_callbacks, model_parts, model_variadic; /* parts: records of a body that goes on in the next one */
+static unsigned model_bytes;
+
+/* Simulate a stop before each instruction in a Tape fragment. The body starts
+ * with the chain already established (end_c). Neither the aligned local area
+ * nor a partially probed stack nor a call's transient LR slot is a frame. */
+static int model_chain(const unsigned char *code, uint32_t words, const unsigned char *u, uint32_t hdr) {
+    int entry = u[0] != 0xe5;
+    int part = !entry && (hdr & 0x07ffffffu) == words;
+    if (words < 3 || (hdr >> 27) != 1) return -30;
+    if (entry) {
+        if ((hdr & 0x07ffffffu) != words || u[0] != 0xe1 || u[1] != 0x81 || u[2] != 0xe4 ||
+            u32le(code) != 0xa9bf7bfdu || u32le(code + 4) != 0x910003fdu) return -31;
+        model_frames++;
+    } else if (part) {
+        if (u[1] != 0xe1 || u[2] != 0x81 || u[3] != 0xe4) return -32;
+        model_parts++;
+    } else {
+        if ((hdr & 0x07ffffffu) != (words | 0x600000u) || u[1] != 0xe1 || u[2] != 0x81 || u[3] != 0xe4 ||
+            u32le(code + 4 * (words - 3)) != 0x910003bfu || u32le(code + 4 * (words - 2)) != 0xa8c17bfdu ||
+            u32le(code + 4 * (words - 1)) != 0xd65f03c0u) return -32;
+        model_frames--;
+    }
+    for (uint32_t pc = 0; pc < words; pc++) {
+        /* Offsets from caller SP. A deliberately different page at each PC. */
+        int sp = -8192 - (int)(pc & 3) * 4096, fp = -16, lr = 0;
+        int k = entry ? 0 : 1;
+        if (entry && pc < 2) {
+            k = 2 - (int)pc;
+            sp = pc ? -16 : 0; fp = 64; lr = 1;
+        } else if (!entry && !part && words - pc <= 3) {
+            k = (int)((hdr >> 22) & 31) + 3 - (int)(words - pc);
+            if (words - pc == 2) sp = -16;
+            if (words - pc == 1) { sp = 0; fp = 64; lr = 1; }
+        }
+        if (u[k] == 0xe1) { sp = fp; k++; }
+        if (u[k] == 0x81) {
+            if (sp != -16) return -33;
+            sp += 16; fp = 64; lr = 1; k++;
+        }
+        if (u[k] != 0xe4 || sp || fp != 64 || lr != 1) return -34;
+        model_pcs++;
+    }
+    return 0;
+}
 
 static int verify_pe_pdata(const unsigned char *b, size_t n, uint16_t want_mach,
                            int *out_count, uint32_t *out_max_span, int *out_nonleaf) {
@@ -35,7 +73,8 @@ static int verify_pe_pdata(const unsigned char *b, size_t n, uint16_t want_mach,
     uint32_t count = exc_sz / ent_sz;
     if (count < 2u) return -7;
     const unsigned char *secs = opt + opt_sz;
-    uint32_t pd_foff = 0, pdata_rva = 0, pdata_foff = 0, pdata_rsz = 0, text_rva = 0, text_vsz = 0, text_foff = 0, text_rsz = 0, rdata_rva = 0, rdata_foff = 0, rdata_rsz = 0;
+    uint32_t pd_foff = 0;
+    uint32_t text_rva = 0, text_vsz = 0, text_foff = 0, text_rsz = 0, rdata_rva = 0, rdata_foff = 0, rdata_rsz = 0;
     for (uint16_t i = 0; i < nsec; i++) {
         const unsigned char *s = secs + (size_t)i * 40u;
         uint32_t vsz = u32le(s + 8), rva = u32le(s + 12), rsz = u32le(s + 16), foff = u32le(s + 20);
@@ -45,24 +84,19 @@ static int verify_pe_pdata(const unsigned char *b, size_t n, uint16_t want_mach,
         if (s[0] == '.' && s[1] == 'r' && s[2] == 'd' && s[3] == 'a' && s[4] == 't' && s[5] == 'a') {
             rdata_rva = rva; rdata_foff = foff; rdata_rsz = rsz;
         }
-        if (exc_rva >= rva && exc_rva < rva + rsz) {
-            pd_foff = foff + (exc_rva - rva);
-            pdata_rva = rva; pdata_foff = foff; pdata_rsz = rsz;
-        }
+        if (exc_rva >= rva && exc_rva < rva + rsz) pd_foff = foff + (exc_rva - rva);
     }
     if (!pd_foff || pd_foff + exc_sz > n || !text_rva || !text_vsz) return -8;
     const unsigned char *pd = b + pd_foff;
     uint32_t prev_end = 0, max_span = 0, a64_entry_tgt = 0;
     int nonleaf = 0, a64_tgt_seen = 0;
-    g_realigned = 0;
+    model_frames = model_probes = model_pcs = model_callbacks = model_parts = model_variadic = 0;
+    model_bytes = 0;
     if (mach == 0xaa64u && text_foff && text_rsz >= 4u) {
         uint32_t w0 = u32le(b + text_foff);
-        if ((w0 & 0xfc000000u) == 0x94000000u) return -20; /* BL at 0x1000 clobbers caller LR */
-        if ((w0 & 0xfc000000u) == 0x14000000u) {
-            int32_t imm26 = (int32_t)(w0 & 0x03ffffffu);
-            if (imm26 & 0x02000000) imm26 |= ~0x03ffffff;
-            if (imm26 > 0) a64_entry_tgt = text_rva + (uint32_t)imm26 * 4u;
-        }
+        /* the image starts with a B forward to the start code; a BL would clobber the LR of the caller */
+        if ((w0 & 0xfe000000u) != 0x14000000u || w0 == 0x14000000u) return -20;
+        a64_entry_tgt = text_rva + (w0 & 0x01ffffffu) * 4u;
     }
     for (uint32_t i = 0; i < count; i++) {
         uint32_t beg = u32le(pd + (size_t)i * ent_sz);
@@ -80,28 +114,18 @@ static int verify_pe_pdata(const unsigned char *b, size_t n, uint16_t want_mach,
                     if (ins[0] == 0xe9u && ncodes > 0) return -17;
                     /* A sub rsp, 40 prolog (48 83 ec 28) must have non-zero unwind codes. */
                     if (ins[0] == 0x48u && ins[1] == 0x83u && ins[2] == 0xecu && ins[3] == 0x28u && ncodes == 0) return -18;
-                    /* A realigned frame and the r15 record belong together, and its epilogue is the one an unwinder knows. */
-                    const unsigned char *info = b + rdata_foff + (uw - rdata_rva);
-                    int realigned = end > beg && end - text_rva <= text_rsz && end - beg > sizeof realign_prolog + sizeof realign_epilog &&
-                                    !memcmp(ins, realign_prolog, sizeof realign_prolog);
-                    if (realigned || (info[3] & 15u) == 15u) {
-                        if (!realigned || uw + sizeof realign_info > rdata_rva + rdata_rsz || memcmp(info, realign_info, sizeof realign_info)) return -28;
-                        uint32_t at = 0;
-                        while (at + sizeof realign_epilog <= end - beg && memcmp(ins + at, realign_epilog, sizeof realign_epilog)) at++;
-                        if (at + sizeof realign_epilog > end - beg) return -29;
-                        g_realigned++;
-                    }
                 }
             }
         } else {
             uint32_t uw = u32le(pd + (size_t)i * ent_sz + 4);
+            int probe = 0, callback = 0;
             uint32_t flag = uw & 3u;
             if (flag == 2u) return -10;
             if (flag == 1u) {
                 uint32_t words = (uw >> 2) & 0x7ffu;
                 if (!words) return -11;
                 end = beg + words * 4u;
-                if (a64_entry_tgt && beg == a64_entry_tgt) {
+                if (beg == a64_entry_tgt) {
                     /* Noreturn entry without trailing ret must not use packed Flag=1. */
                     if (text_foff && end >= text_rva + 4u && (end - text_rva) <= text_rsz &&
                         u32le(b + text_foff + (end - text_rva) - 4u) != 0xd65f03c0u) return -21;
@@ -125,13 +149,8 @@ static int verify_pe_pdata(const unsigned char *b, size_t n, uint16_t want_mach,
                 }
                 if ((cr_f == 3u || cr_f == 1u) && fs_f > 0u) nonleaf++;
             } else if (flag == 0u) {
-                uint32_t xd_sec_rva = 0, xd_sec_rsz = 0, xd_sec_foff = 0;
-                if (rdata_rva && uw >= rdata_rva && uw + 8u <= rdata_rva + rdata_rsz) {
-                    xd_sec_rva = rdata_rva; xd_sec_rsz = rdata_rsz; xd_sec_foff = rdata_foff;
-                } else if (pdata_rva && uw >= pdata_rva + exc_sz && uw + 8u <= pdata_rva + pdata_rsz) {
-                    xd_sec_rva = pdata_rva; xd_sec_rsz = pdata_rsz; xd_sec_foff = pdata_foff;
-                } else return -14;
-                const unsigned char *xd = b + xd_sec_foff + (uw - xd_sec_rva);
+                if (!rdata_rva || uw < rdata_rva || uw + 8u > rdata_rva + rdata_rsz) return -14;
+                const unsigned char *xd = b + rdata_foff + (uw - rdata_rva);
                 uint32_t w0 = u32le(xd);
                 uint32_t words = w0 & 0x3ffffu;
                 uint32_t e_bit = (w0 >> 21) & 1u;
@@ -145,13 +164,55 @@ static int verify_pe_pdata(const unsigned char *b, size_t n, uint16_t want_mach,
                     hdr_words = 2u;
                 }
                 if (!words || !cw) return -15;
-                if (uw + (hdr_words + ep_cnt + cw) * 4u > xd_sec_rva + xd_sec_rsz) return -14;
+                if (uw + (hdr_words + ep_cnt + cw) * 4u > rdata_rva + rdata_rsz) return -14;
                 for (uint32_t ei = 0; ei < ep_cnt; ei++) {
                     uint32_t es = u32le(xd + (hdr_words + ei) * 4u);
                     if ((es & 0x3ffffu) >= words || ((es >> 22) & 0x3ffu) >= cw * 4u) return -15;
                 }
                 const unsigned char *uc = xd + (hdr_words + ep_cnt) * 4u;
                 end = beg + words * 4u;
+                model_bytes += (hdr_words + ep_cnt + cw) * 4u;
+                if (beg >= text_rva && end - text_rva <= text_rsz) {
+                    const unsigned char *ins = b + text_foff + beg - text_rva;
+                    if (uc[0] == 0xe5u || (words > 2 && u32le(ins + 8) == 0x910003f9u && u32le(ins) == 0xa9bf7bfdu)) {
+                        int rc = model_chain(ins, words, uc, w0);
+                        if (rc) return rc;
+                        probe = 1;
+                    }
+                    /* the entry of a variadic function first makes room for x0..x7 below the arguments of its caller */
+                    const uint32_t own = words > 23 && u32le(ins) == 0xd10103ffu && u32le(ins + 4) == 0xa9b67bfdu;
+                    if (u32le(ins + 4 * own) == 0xa9b67bfdu) {
+                        /* save_fregp d14..d8, save_regp x27..x19, save_fplr_x */
+                        static const unsigned char saves[] = {
+                            0xe1,0xd9,0x92,0xd9,0x10,0xd8,0x8e,0xd8,0x0c,
+                            0xca,0x0a,0xc9,0x88,0xc9,0x06,0xc8,0x84,0xc8,0x02,0x93};
+                        if (words < 23 || cw != 6 || !e_bit || ((w0 >> 22) & 31u) ||
+                            memcmp(uc,saves,sizeof saves) || uc[20] != (own ? 4 : 0xe4) || uc[20 + own] != 0xe4 || u32le(ins+4*(10+own)) != 0x910003fdu ||
+                            u32le(ins+4*(words-12-own)) != 0x910003bfu || u32le(ins+4*(words-2-own)) != 0xa8ca7bfdu ||
+                            (own && u32le(ins+4*(words-2)) != 0x910103ffu) ||
+                            u32le(ins+4*(words-1)) != 0xd65f03c0u) return -36;
+                        for (int j = 0; j < 9; j++) {
+                            int r = j < 5 ? 19 + 2*j : 8 + 2*(j-5);
+                            uint32_t st = (j < 5 ? 0xa90003e0u : 0x6d0003e0u) | ((j+1)<<16) | ((r+1)<<10) | r;
+                            if (u32le(ins+4*(1+own+j)) != st || u32le(ins+4*(words-3-own-j)) != (st|0x400000u)) return -37;
+                        }
+                        callback = 1;
+                        model_callbacks++;
+                        model_variadic += (int)own;
+                    }
+                    if (u32le(ins) == 0xd10203ffu || u32le(ins) == 0xd100c3ffu) {
+                        int big = u32le(ins) == 0xd10203ffu;
+                        if (cw != 2 || !e_bit || ((w0 >> 22) & 31u) != 2 || words < 6 ||
+                            uc[0] != 0xe2 || uc[1] != (big ? 14 : 4) || uc[2] != 0x40 + uc[1] ||
+                            uc[3] != (big ? 8 : 3) || uc[4] != 0xe4 ||
+                            u32le(ins+4) != (big ? 0xa9077bfdu : 0xa9027bfdu) ||
+                            u32le(ins+8) != (big ? 0x9101c3fdu : 0x910083fdu) ||
+                            u32le(ins+4*(words-3)) != (big ? 0xa9477bfdu : 0xa9427bfdu) ||
+                            u32le(ins+4*(words-2)) != (big ? 0x910203ffu : 0x9100c3ffu) ||
+                            u32le(ins+4*(words-1)) != 0xd65f03c0u) return -40;
+                    }
+                }
+                /* every return has its epilogue scope */
                 if (ep_cnt > 0u && text_foff && beg >= text_rva && (end - text_rva) <= text_rsz) {
                     uint32_t seen = 0;
                     for (uint32_t off = beg - text_rva; off + 4u <= end - text_rva; off += 4u) {
@@ -173,16 +234,21 @@ static int verify_pe_pdata(const unsigned char *b, size_t n, uint16_t want_mach,
                     /* Verify full unwind code sequence against real stp x29,x30,[sp,#-N]! prolog (-26). */
                     if (text_foff && beg >= text_rva && (beg - text_rva) + 4u <= text_rsz) {
                         uint32_t i0 = u32le(b + text_foff + (beg - text_rva));
+                        if (callback && i0 == 0xd10103ffu) i0 = u32le(b + text_foff + (beg - text_rva) + 4u);
                         if ((i0 & 0xffc07fffu) != 0xa9807bfdu) return -26;
                         int32_t imm7 = (int32_t)((i0 >> 15) & 0x7fu);
                         if (imm7 & 0x40) imm7 |= ~0x7f;
                         if (imm7 >= 0) return -26;
                         uint32_t nb = (uint32_t)(-imm7) * 8u;
                         unsigned char exp_uc1 = (unsigned char)(0x80u | ((nb / 8u) - 1u));
+                        /* The callback places its nine save pairs between set_fp and save_fplr_x. */
+                        if (callback) {
+                            if (uc[19] != exp_uc1) return -26;
+                        } else
                         if (uc[1] != exp_uc1 || uc[2] != 0xe4u || uc[3] != 0xe4u) return -26;
                     }
                     nonleaf++;
-                    if (a64_entry_tgt && beg == a64_entry_tgt && e_bit == 0u) a64_tgt_seen = 1;
+                    if (beg == a64_entry_tgt && e_bit == 0u) a64_tgt_seen = 1;
                 } else if (uc[0] == 0xd5u && uc[1] == 0x61u) {
                     /* save_reg_x x30, [sp, #-16]! with E=0: must be exact 3-word STR LR; BL/BLR; LDR LR. */
                     if (uc[2] != 0xe4u || uc[3] != 0xe4u) return -26;
@@ -199,11 +265,21 @@ static int verify_pe_pdata(const unsigned char *b, size_t n, uint16_t want_mach,
             } else {
                 return -16;
             }
+            if (beg >= text_rva && end - text_rva <= text_rsz) {
+                for (uint32_t off = beg - text_rva; off < end - text_rva; off += 4) {
+                    uint32_t w = u32le(b + text_foff + off);
+                    if (w == 0x9100021fu || w == 0x9100033fu) {
+                        if (!probe) return -35;
+                        model_probes++;
+                    }
+                }
+            }
         }
         if (mach == 0xaa64u && text_foff && beg >= text_rva && end > beg && (end - text_rva) <= text_rsz) {
             /* A frame push stp x29, x30, [sp, #-N]! only starts a record: a function or import
                thunk merged into the previous record would leave its prolog without unwind (-27). */
-            for (uint32_t off = beg - text_rva + 4u; off + 4u <= end - text_rva; off += 4u)
+            uint32_t skip = u32le(b + text_foff + (beg - text_rva)) == 0xd10103ffu ? 8u : 4u; /* a variadic entry has it second */
+            for (uint32_t off = beg - text_rva + skip; off + 4u <= end - text_rva; off += 4u)
                 if ((u32le(b + text_foff + off) & 0xffc07fffu) == 0xa9807bfdu) return -27;
         }
         if (beg < text_rva || end <= beg || end > text_rva + ((text_vsz + 3u) & ~3u)) return -12;
@@ -212,20 +288,21 @@ static int verify_pe_pdata(const unsigned char *b, size_t n, uint16_t want_mach,
         prev_end = end;
     }
     if (a64_entry_tgt && !a64_tgt_seen) return -19;
+    if (model_frames) return -38;
     if (out_count) *out_count = (int)count;
     if (out_max_span) *out_max_span = max_span;
     if (out_nonleaf) *out_nonleaf = nonleaf;
     return 0;
 }
 
-int main(int argc, char **argv) {
-    if (argc < 3) { fprintf(stderr, "usage: check-win-pe-unwind CX_BIN SCRATCH_DIR\n"); return 2; }
-    const char *cx = argv[1], *scratch = argv[2];
-    char src[256];
-    snprintf(src, sizeof src, "%s/win_unwind_probe.c", scratch);
+static int write_probe(const char *src) {
     FILE *sf = fopen(src, "wb");
     if (!sf) return 2;
-    fputs("static int leaf(int x) { return x + 1; }\n"
+    fputs("int g;\nvoid f(void) { char room[100000]; room[0] = 1; g = room[0]; }\n"
+          "int huge(unsigned x) {\n", sf);
+    for (int k = 0; k < 40000; k++) fputs("x = x * 3 + 1;\n", sf);
+    fputs("return (int)(x & 1); }\n"
+          "static int leaf(int x) { return x + 1; }\n"
           "static int rec(int n) { if (n <= 0) return 1; if (n == 1) return 2; return rec(n - 1) + leaf(n); }\n"
           "static int big(int x) {\n", sf);
     for (int k = 0; k < 500; k++) fputs("    x += 1;\n", sf);
@@ -235,158 +312,105 @@ int main(int argc, char **argv) {
     fputs("    return -1;\n}\n"
           "static int wide(int x) { _Alignas(64) int v = x; return v + 1; }\n"
           "static int wide_args(int a, int b, int c, int d, int e, int f, int g, int h) { _Alignas(32) int v = g; return v * 2 + h + a; }\n"
-          "int main(void) { return (rec(5) == 17 && big(0) == 500 && many_ret(34) == 34 && wide(1) == 2 && wide_args(1, 2, 3, 4, 5, 6, 7, 8) == 23) ? 0 : 1; }\n", sf);
+          "int main(void) { f(); if (huge(g) != 1) return 1; return (rec(5) == 17 && big(0) == 500 && many_ret(34) == 34 && wide(1) == 2 && wide_args(1, 2, 3, 4, 5, 6, 7, 8) == 23) ? 0 : 1; }\n", sf);
+    return fclose(sf);
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--model")) {
+        size_t n = 0;
+        unsigned char *p = (unsigned char *)cx_read(argv[2], &n);
+        if (!p) return 2;
+        int count = 0;
+        int rc = verify_pe_pdata(p, n, 0xaa64, &count, 0, 0);
+        free(p);
+        printf("ARM64 simulation %s rc=%d probes=%d pcs=%d callbacks=%d variadic=%d pdata=%d xdata=%u\n",
+               argv[2], rc, model_probes, model_pcs, model_callbacks, model_variadic, 8*count, model_bytes);
+        return rc || !model_probes || !model_pcs;
+    }
+    if (argc < 3) { fprintf(stderr, "usage: check-win-pe-unwind CX_BIN SCRATCH_DIR\n"); return 2; }
+    const char *cx = argv[1], *scratch = argv[2];
+    char src[256];
+    snprintf(src, sizeof src, "%s/win_unwind_probe.c", scratch);
+
+    /* a function of more than 1 MiB: every part of its body has a record, also when its branches needed a second word;
+     * and the entries of variadic functions, which save x0..x7 next to the arguments of the caller */
+    char own[256];
+    snprintf(own, sizeof own, "%s/win_unwind_variadic.c", scratch);
+    FILE *sf = fopen(own, "wb");
+    if (!sf) return 2;
+    fputs("#include <stdarg.h>\n"
+          "static int second(int n, ...) { va_list ap; va_start(ap, n); int x = va_arg(ap, int); va_end(ap); return n + x; }\n"
+          "static void *held[] = {(void *)second};\n"
+          "int main(int c, char **v) { return !held[c - 1] + second(1, 2) - 3; }\n", sf);
     fclose(sf);
+    const struct { const char *what, *file; } programs[2] = {{"large function", "tests/tape/large_function.c"}, {"variadic entry", own}};
+    for (int i = 0; i < 2; i++) {
+        char outp[256];
+        snprintf(outp, sizeof outp, "%s/win_unwind_large.exe", scratch);
+        char *av[] = {(char *)cx, "-b", "win/arm64", "-o", outp, (char *)programs[i].file, 0};
+        if (cx_runv_timeout(av, 30, 0, 0)) { fprintf(stderr, "FAIL %s: it does not build\n", programs[i].what); return 1; }
+        size_t sz = 0;
+        unsigned char *buf = (unsigned char *)cx_read(outp, &sz);
+        if (!buf) { fprintf(stderr, "FAIL read %s\n", outp); return 1; }
+        uint32_t span = 0;
+        int rc = verify_pe_pdata(buf, sz, 0xaa64u, 0, &span, 0);
+        free(buf);
+        unlink(outp);
+        if (rc || (i ? !model_variadic : !model_parts || span <= 8188u)) {
+            fprintf(stderr, "FAIL %s: rc=%d parts=%d variadic=%d max_span=%u\n", programs[i].what, rc, model_parts, model_variadic, span);
+            return 1;
+        }
+    }
 
-    const char *targets[4] = { "win/x86_64", "win/arm64", "win/x86_64", "win/arm64" };
-    int via_tape[4] = { 0, 0, 1, 1 };
-    uint16_t machs[4] = { 0x8664u, 0xaa64u, 0x8664u, 0xaa64u };
-    int counts[4] = { 0, 0, 0, 0 }, nonleafs[4] = { 0, 0, 0, 0 };
-    uint32_t max_spans[4] = { 0, 0, 0, 0 };
+    const char *targets[2] = { "win/x86_64", "win/arm64" };
+    uint16_t machs[2] = { 0x8664u, 0xaa64u };
+    int counts[2] = { 0, 0 }, nonleafs[2] = { 0, 0 };
+    uint32_t max_spans[2] = { 0, 0 };
 
-    for (int i = 0; i < 4; i++) {
+    if (write_probe(src)) return 2;
+    for (int i = 0; i < 2; i++) {
         char outp[256];
         snprintf(outp, sizeof outp, "%s/win_unwind_%d.exe", scratch, i);
-        char *av[12];
-        int na = 0;
-        av[na++] = (char *)cx;
-        if (via_tape[i]) av[na++] = "--via-tape";
-        av[na++] = "-O2"; av[na++] = "-b"; av[na++] = (char *)targets[i];
-        av[na++] = "-o"; av[na++] = outp; av[na++] = src; av[na] = 0;
-        if (cx_runv_timeout(av, 30, 0, 0) != 0) { fprintf(stderr, "FAIL compile path=%d\n", i); return 1; }
+        char *av[] = {(char *)cx, "-O2", "-b", (char *)targets[i], "-o", outp, src, 0};
+        if (cx_runv_timeout(av, 30, 0, 0) != 0) { fprintf(stderr, "FAIL compile target=%s\n", targets[i]); return 1; }
         size_t sz = 0;
         unsigned char *buf = (unsigned char *)cx_read(outp, &sz);
         if (!buf) { fprintf(stderr, "FAIL read %s\n", outp); return 1; }
         int rc = verify_pe_pdata(buf, sz, machs[i], &counts[i], &max_spans[i], &nonleafs[i]);
+        if (!rc && i == 1 && (!model_probes || !model_pcs)) rc = -39;
         if (rc != 0) {
-            fprintf(stderr, "FAIL verify path=%d (%s tape=%d) rc=%d\n", i, targets[i], via_tape[i], rc);
+            fprintf(stderr, "FAIL verify target=%s rc=%d\n", targets[i], rc);
             free(buf); return 1;
         }
         /* big() with 500x x+=1 must exceed 8188B on ARM64 (proving full .xdata, no 2047-word truncation). */
         if (machs[i] == 0xaa64u && max_spans[i] <= 8188u) {
-            fprintf(stderr, "FAIL arm64 long_func truncated path=%d max_span=%u\n", i, max_spans[i]);
+            fprintf(stderr, "FAIL arm64 long_func truncated max_span=%u\n", max_spans[i]);
             free(buf); return 1;
         }
+        if (nonleafs[i] < 1) {
+            fprintf(stderr, "FAIL missing nonleaf frame info target=%s\n", targets[i]); free(buf); return 1;
+        }
+        /* win/x86_64: pointing a jmp-headed entry at 40B-frame UNWIND_INFO must be rejected (-17). */
         if (i == 0) {
-            /* Neg 10: a realigned function that names the record of a plain rbp frame must be rejected (-28).
-             * Neg 11: the same when its epilogue is not the one of the record (-29). */
-            uint32_t pe_off = u32le(buf + 60);
-            const unsigned char *opt = buf + pe_off + 24, *secs = opt + u16le(buf + pe_off + 20);
-            uint32_t exc_rva = u32le(opt + 112 + 3 * 8), exc_sz = u32le(opt + 112 + 3 * 8 + 4), pd_foff = 0, tx_rva = 0, tx_foff = 0;
-            for (uint16_t si = 0; si < u16le(buf + pe_off + 6); si++) {
-                const unsigned char *s = secs + (size_t)si * 40u;
-                uint32_t rva = u32le(s + 12), rsz = u32le(s + 16), foff = u32le(s + 20);
-                if (exc_rva >= rva && exc_rva < rva + rsz) pd_foff = foff + (exc_rva - rva);
-                if (!memcmp(s, ".text", 5)) { tx_rva = rva; tx_foff = foff; }
-            }
-            unsigned char *wide = 0, *plain = 0;
-            for (uint32_t pi = 0; pi + 12u <= exc_sz; pi += 12u) {
-                unsigned char *row = buf + pd_foff + pi, *code = buf + tx_foff + (u32le(row) - tx_rva);
-                if (!memcmp(code, realign_prolog, sizeof realign_prolog)) wide = row;
-                else if (code[0] == 0x55 && code[1] == 0x48) plain = row;
-            }
-            if (g_realigned != 2 || !wide || !plain) { fprintf(stderr, "FAIL def_x64 realigned=%d (want 2)\n", g_realigned); free(buf); return 1; }
-            unsigned char keep[4];
-            memcpy(keep, wide + 8, 4);
-            memcpy(wide + 8, plain + 8, 4);
-            if (verify_pe_pdata(buf, sz, machs[i], 0, 0, 0) != -28) { fprintf(stderr, "FAIL neg_control realigned_plain_record not rejected\n"); free(buf); return 1; }
-            memcpy(wide + 8, keep, 4);
-            unsigned char *epilog = buf + tx_foff + (u32le(wide) - tx_rva);
-            while (memcmp(epilog, realign_epilog, sizeof realign_epilog)) epilog++;
-            epilog[3] = 8;
-            if (verify_pe_pdata(buf, sz, machs[i], 0, 0, 0) != -29) { fprintf(stderr, "FAIL neg_control realigned_epilog not rejected\n"); free(buf); return 1; }
-        }
-        if (i == 1 && nonleafs[i] < 1) {
-            fprintf(stderr, "FAIL def_a64 missing nonleaf frame info\n"); free(buf); return 1;
-        }
-        if (i == 1) {
             uint32_t pe_off = u32le(buf + 60);
             uint16_t nsec = u16le(buf + pe_off + 6);
             uint16_t opt_sz = u16le(buf + pe_off + 20);
             const unsigned char *opt = buf + pe_off + 24;
             uint32_t exc_rva = u32le(opt + 112 + 3 * 8);
             const unsigned char *secs = opt + opt_sz;
-            uint32_t pd_foff = 0;
+            uint32_t pd_foff = 0, rd_rva = 0, rd_foff = 0, rd_size = 0, bad_uw = 0;
             for (uint16_t si = 0; si < nsec; si++) {
                 const unsigned char *s = secs + (size_t)si * 40u;
                 uint32_t rva = u32le(s + 12), rsz = u32le(s + 16), foff = u32le(s + 20);
                 if (exc_rva >= rva && exc_rva < rva + rsz) pd_foff = foff + (exc_rva - rva);
+                if (s[0] == '.' && s[1] == 'r' && s[2] == 'd' && s[3] == 'a') { rd_rva = rva; rd_foff = foff; rd_size = rsz; }
             }
-            unsigned char saved_b4 = buf[pd_foff + 4];
-            buf[pd_foff + 4] = (unsigned char)((saved_b4 & ~3u) | 2u);
-            if (verify_pe_pdata(buf, sz, machs[i], 0, 0, 0) != -10) {
-                fprintf(stderr, "FAIL neg_control flag2 not rejected\n"); free(buf); return 1;
-            }
-            buf[pd_foff + 4] = saved_b4;
-            {
-                /* an interior frame push in the first record (a merged thunk) must be refused */
-                uint32_t beg0 = u32le(buf + pd_foff), text_rva0 = 0, text_foff0 = 0;
-                for (uint16_t si = 0; si < nsec; si++) {
-                    const unsigned char *s = secs + (size_t)si * 40u;
-                    if (!memcmp(s, ".text", 5)) { text_rva0 = u32le(s + 12); text_foff0 = u32le(s + 20); }
-                }
-                if (!text_foff0 || beg0 < text_rva0) { fprintf(stderr, "FAIL neg_control a64_interior_frame no text\n"); free(buf); return 1; }
-                unsigned char *w = buf + text_foff0 + (beg0 - text_rva0) + 4u;
-                unsigned char saved_w[4];
-                memcpy(saved_w, w, 4);
-                w[0] = 0xfd; w[1] = 0x7b; w[2] = 0xbf; w[3] = 0xa9; /* stp x29, x30, [sp, #-16]! */
-                if (verify_pe_pdata(buf, sz, machs[i], 0, 0, 0) != -27) {
-                    fprintf(stderr, "FAIL neg_control a64_interior_frame not rejected\n"); free(buf); return 1;
-                }
-                memcpy(w, saved_w, 4);
-            }
-            /* Restore entry 0 and run Neg 7 (duplicate epilog scope) & Neg 8 (missing epilog scope) on extended .xdata -> -25. */
-            buf[pd_foff + 4] = saved_b4;
-            uint32_t rd_rva1 = 0, rd_foff1 = 0;
-            for (uint16_t si = 0; si < nsec; si++) {
-                const unsigned char *s = secs + (size_t)si * 40u;
-                if (!memcmp(s, ".rdata\0", 7)) { rd_rva1 = u32le(s + 12); rd_foff1 = u32le(s + 20); }
-            }
-            uint32_t exc_sz1 = u32le(opt + 112 + 3 * 8 + 4);
-            int ext_tested = 0;
-            for (uint32_t pi = 0; pi < exc_sz1 / 8u; pi++) {
-                uint32_t pu = u32le(buf + pd_foff + pi * 8u + 4u);
-                if ((pu & 3u) != 0u) continue;
-                uint32_t xoff = (pu >= exc_rva) ? (pd_foff + (pu - exc_rva)) : (rd_foff1 + (pu - rd_rva1));
-                uint32_t w0 = u32le(buf + xoff);
-                if (((w0 >> 21) & 0x7ffu) != 0u) continue;
-                uint32_t w1 = u32le(buf + xoff + 4u);
-                if ((w1 & 0xffffu) <= 31u) continue;
-                unsigned char s1_bak[4];
-                memcpy(s1_bak, buf + xoff + 12u, 4);
-                memcpy(buf + xoff + 12u, buf + xoff + 8u, 4);
-                if (verify_pe_pdata(buf, sz, machs[i], 0, 0, 0) != -25) {
-                    fprintf(stderr, "FAIL neg_control dup_epilog_scope not rejected\n"); free(buf); return 1;
-                }
-                memcpy(buf + xoff + 12u, s1_bak, 4);
-                uint32_t w1_bad = (w1 & ~0xffffu) | ((w1 & 0xffffu) - 1u);
-                buf[xoff + 4u] = (unsigned char)(w1_bad & 0xffu);
-                buf[xoff + 5u] = (unsigned char)((w1_bad >> 8) & 0xffu);
-                if (verify_pe_pdata(buf, sz, machs[i], 0, 0, 0) != -25) {
-                    fprintf(stderr, "FAIL neg_control missing_epilog_scope not rejected\n"); free(buf); return 1;
-                }
-                ext_tested = 1;
-                break;
-            }
-            if (!ext_tested) { fprintf(stderr, "FAIL neg_control extended_xdata not found\n"); free(buf); return 1; }
-        }
-        /* Neg 2 on path 2 (tape x64): pointing a jmp-headed entry at 40B-frame UNWIND_INFO must be rejected (-17). */
-        if (i == 2) {
-            uint32_t pe_off = u32le(buf + 60);
-            uint16_t nsec = u16le(buf + pe_off + 6);
-            uint16_t opt_sz = u16le(buf + pe_off + 20);
-            const unsigned char *opt = buf + pe_off + 24;
-            uint32_t exc_rva = u32le(opt + 112 + 3 * 8);
-            const unsigned char *secs = opt + opt_sz;
-            uint32_t pd_foff = 0, rd_rva = 0;
-            for (uint16_t si = 0; si < nsec; si++) {
-                const unsigned char *s = secs + (size_t)si * 40u;
-                uint32_t rva = u32le(s + 12), rsz = u32le(s + 16), foff = u32le(s + 20);
-                if (exc_rva >= rva && exc_rva < rva + rsz) pd_foff = foff + (exc_rva - rva);
-                if (s[0] == '.' && s[1] == 'r' && s[2] == 'd' && s[3] == 'a') rd_rva = rva;
-            }
-            if (pd_foff && rd_rva) {
-                uint32_t bad_uw = rd_rva + 0x180u;
+            /* the UNWIND_INFO of the entry: 4 bytes of prologue, one code, a frame of 40 */
+            for (uint32_t at = 0; rd_rva && at + 6u <= rd_size && !bad_uw; at += 4u)
+                if (!memcmp(buf + rd_foff + at, "\x01\x04\x01\x00\x04\x42", 6)) bad_uw = rd_rva + at;
+            if (!bad_uw) { fprintf(stderr, "FAIL neg_control 40B frame not found\n"); free(buf); return 1; }
+            if (pd_foff) {
                 buf[pd_foff + 8] = (unsigned char)(bad_uw & 0xffu);
                 buf[pd_foff + 9] = (unsigned char)((bad_uw >> 8) & 0xffu);
                 buf[pd_foff + 10] = (unsigned char)((bad_uw >> 16) & 0xffu);
@@ -396,10 +420,12 @@ int main(int argc, char **argv) {
                 }
             }
         }
-        /* Neg 3 & 4 on path 3 (tape arm64):
+        /* win/arm64:
+         *   - a record with the reserved Flag=2 -> rejected (-10)
+         *   - a frame push inside the first record (a merged thunk) -> rejected (-27)
          *   - BL at 0x1000 clobbering caller LR -> rejected (-20)
          *   - noreturn entry using packed Flag=1 -> rejected (-21) */
-        if (i == 3) {
+        if (i == 1) {
             uint32_t pe_off = u32le(buf + 60);
             uint16_t nsec = u16le(buf + pe_off + 6);
             uint16_t opt_sz = u16le(buf + pe_off + 20);
@@ -413,6 +439,20 @@ int main(int argc, char **argv) {
                 if (exc_rva >= rva && exc_rva < rva + rsz) pd_foff = foff + (exc_rva - rva);
                 if (s[0] == '.' && s[1] == 't' && s[2] == 'e' && s[3] == 'x' && s[4] == 't') txt_foff = foff;
             }
+            if (pd_foff && txt_foff) {
+                unsigned char flags = buf[pd_foff + 4], word[4];
+                buf[pd_foff + 4] = (unsigned char)((flags & ~3u) | 2u);
+                if (verify_pe_pdata(buf, sz, machs[i], 0, 0, 0) != -10) {
+                    fprintf(stderr, "FAIL neg_control flag2 not rejected\n"); free(buf); return 1;
+                }
+                buf[pd_foff + 4] = flags;
+                memcpy(word, buf + txt_foff + 4, 4);
+                memcpy(buf + txt_foff + 4, "\xfd\x7b\xbf\xa9", 4); /* stp x29, x30, [sp, #-16]! */
+                if (verify_pe_pdata(buf, sz, machs[i], 0, 0, 0) != -27) {
+                    fprintf(stderr, "FAIL neg_control a64_interior_frame not rejected\n"); free(buf); return 1;
+                }
+                memcpy(buf + txt_foff + 4, word, 4);
+            }
             if (txt_foff) {
                 buf[txt_foff + 3] |= 0x80u; /* B (0x14..) -> BL (0x94..) */
                 if (verify_pe_pdata(buf, sz, machs[i], 0, 0, 0) != -20) {
@@ -422,7 +462,7 @@ int main(int argc, char **argv) {
             }
             if (pd_foff && exc_sz >= 8u) {
                 uint32_t last_off = pd_foff + exc_sz - 8u;
-                /* Neg 4: noreturn entry using packed Flag=1 -> rejected (-21). */
+                /* noreturn entry using packed Flag=1 -> rejected (-21). */
                 uint32_t saved_uw = u32le(buf + last_off + 4);
                 uint32_t packed = 1u | (27u << 2) | (3u << 21) | (1u << 23);
                 buf[last_off + 4] = (unsigned char)(packed & 0xffu);
@@ -432,7 +472,7 @@ int main(int argc, char **argv) {
                 if (verify_pe_pdata(buf, sz, machs[i], 0, 0, 0) != -21) {
                     fprintf(stderr, "FAIL neg_control a64_noreturn_packed not rejected\n"); free(buf); return 1;
                 }
-                /* Neg 5: missing entry target .pdata (shrinking exc_sz by 8) -> rejected (-19). */
+                /* missing entry target .pdata (shrinking exc_sz by 8) -> rejected (-19). */
                 buf[last_off + 4] = (unsigned char)(saved_uw & 0xffu);
                 buf[last_off + 5] = (unsigned char)((saved_uw >> 8) & 0xffu);
                 buf[last_off + 6] = (unsigned char)((saved_uw >> 16) & 0xffu);
@@ -446,12 +486,35 @@ int main(int argc, char **argv) {
                 if (verify_pe_pdata(buf, sz, machs[i], 0, 0, 0) != -19) {
                     fprintf(stderr, "FAIL neg_control a64_entry_tgt_missing not rejected\n"); free(buf); return 1;
                 }
-                /* Neg 6: ARM64 multi-return interior RET inside packed Flag=1 interval -> rejected (-24). */
+                /* ARM64 multi-return interior RET inside packed Flag=1 interval -> rejected (-24). */
                 buf[esz_off + 0] = (unsigned char)(exc_sz & 0xffu);
                 buf[esz_off + 1] = (unsigned char)((exc_sz >> 8) & 0xffu);
                 buf[esz_off + 2] = (unsigned char)((exc_sz >> 16) & 0xffu);
                 buf[esz_off + 3] = (unsigned char)((exc_sz >> 24) & 0xffu);
-                /* Neg 9: tamper Tape ARM64 entry .xdata save_fplr_x (0x81) -> nop (0xe3) -> rejected (-26). */
+                /* Mutate a real separated body, not the process entry. A frame
+                 * that keeps the probed SP instead of restoring FP must fail. */
+                int killed = 0;
+                for (uint32_t si = 0; si < nsec && !killed; si++) {
+                    const unsigned char *s = secs + (size_t)si * 40u;
+                    if (!memcmp(s, ".rdata", 6)) {
+                        uint32_t rd = u32le(s+12), size = u32le(s+16), file = u32le(s+20);
+                        for (uint32_t pi = 0; pi < exc_sz / 8u && !killed; pi++) {
+                            uint32_t u = u32le(buf + pd_foff + pi * 8u + 4);
+                            if (!(u & 3) && u >= rd && u + 8 <= rd + size) {
+                                unsigned char *codes = buf + file + (u-rd) + 4;
+                                if (codes[0] == 0xe5 && codes[1] == 0xe1) {
+                                    codes[1] = 0xe3;
+                                    killed = verify_pe_pdata(buf, sz, machs[i], 0, 0, 0) == -32;
+                                    codes[1] = 0xe1;
+                                    if (!killed) break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!killed) { fprintf(stderr, "FAIL arm64 missing set_fp survived\n"); free(buf); return 1; }
+                printf("ARM64 simulation KILLED body-without-set-fp\n");
+                /* tamper the unwind codes of the start code: save_fplr_x (0x81) -> nop (0xe3) -> rejected (-26). */
                 {
                     uint32_t rd_rva3 = 0, rd_foff3 = 0;
                     for (uint16_t si = 0; si < nsec; si++) {
@@ -504,70 +567,64 @@ int main(int argc, char **argv) {
               "typedef unsigned int (*wait_fn)(void *, unsigned int);\n"
               "typedef int (*exit_code_fn)(void *, unsigned int *);\n"
               "#endif\n"
-              "/* A win/x86_64 function pointer names the MS entry, which carries its own .pdata entry; the\n"
-              "   8 bytes before it hold the magic CXMS and the offset of the body the stack frames run in. */\n"
-              "static unsigned long long body_of(void *p) {\n"
-              "    const unsigned char *b = (const unsigned char *)p;\n"
-              "#ifdef __x86_64__\n"
-              "    if (b[-8] == 'C' && b[-7] == 'X' && b[-6] == 'M' && b[-5] == 'S')\n"
-              "        return (unsigned long long)(b + *(const int *)(b - 4));\n"
-              "#endif\n"
-              "    return (unsigned long long)b;\n"
-              "}\n"
+              "/* A function pointer names an entry for the system, not the body that the stack frames run in, so each function\n"
+              "   notes a place of its body before its call: 0 leaf_check, 1 wide, 2 rec, 3 main or worker. */\n"
+              "static unsigned long long at[4];\n"
+              "static unsigned long long here(void) { return (unsigned long long)__builtin_return_address(0); }\n"
               "static int in_thread; /* the frames of the system that started the thread must follow the last one of ours */\n"
-              "static int leaf_check(void *fn_leaf, void *fn_rec, void *fn_wide, void *fn_main) {\n"
+              "static int leaf_check(void) {\n"
+              "    static const int order[10] = {0, 1, 1, 1, 1, 2, 2, 2, 2, 3};\n"
               "    void *nt = LoadLibraryA(\"ntdll.dll\");\n"
+              "    at[0] = here();\n"
               "    if (!nt) return 10;\n"
               "    rtl_lookup_fn lookup = (rtl_lookup_fn)GetProcAddress(nt, \"RtlLookupFunctionEntry\");\n"
               "    rtl_bt_fn backtrace = (rtl_bt_fn)GetProcAddress(nt, \"RtlCaptureStackBackTrace\");\n"
               "    if (!lookup || !backtrace) return 11;\n"
-              "    unsigned long long b0 = 0, b1 = 0, b2 = 0, b3 = 0;\n"
-              "    void *e_leaf = lookup(body_of(fn_leaf), &b0, 0);\n"
-              "    void *e_rec  = lookup(body_of(fn_rec),  &b1, 0);\n"
-              "    void *e_main = lookup(body_of(fn_main), &b2, 0);\n"
-              "    void *e_wide = lookup(body_of(fn_wide), &b3, 0);\n"
-              "    if (!e_leaf || !e_rec || !e_main || !e_wide) return 12;\n"
+              "    unsigned long long own = 0, other = 0;\n"
+              "    for (int k = 0; k < 4; k++)\n"
+              "        if (!lookup(at[k], k ? &other : &own, 0) || (k && other != own)) return 12;\n"
               "    void *frames[24];\n"
               "    unsigned short nf = backtrace(0u, 24u, frames, 0);\n"
               "    if (nf < 4) { printf(\"RTL_PROBE_FAIL nf=%u\\n\", (unsigned)nf); return 13; }\n"
-              "    int saw_leaf = 0, saw_rec = 0, saw_main = 0, saw_wide = 0, beyond = 0;\n"
+              "    int seen = 0, hole = 0, beyond = 0;\n"
               "    for (unsigned short i = 0; i < nf; i++) {\n"
-              "        unsigned long long bi = 0;\n"
-              "        void *ei = lookup((unsigned long long)frames[i], &bi, 0);\n"
-              "        if (ei == e_leaf) saw_leaf++;\n"
-              "        if (ei == e_rec) saw_rec++;\n"
-              "        if (saw_main) beyond++;\n"
-              "        if (ei == e_main) saw_main++;\n"
-              "        if (ei == e_wide) saw_wide++;\n"
+              "        unsigned long long bi = 0, pc = (unsigned long long)frames[i];\n"
+              "        void *ei = lookup(pc, &bi, 0);\n"
+              "        int who = -1;\n"
+              "        if (seen == 10) { beyond += bi != own; continue; }\n"
+              "        for (int k = 0; ei && bi == own && k < 4; k++)\n"
+              "            if (at[k] <= pc && (who < 0 || at[k] > at[who])) who = k;\n"
+              "        if (who == order[seen]) seen++;\n"
+              "        else if (seen > 1 || (seen && who)) hole++; /* a stub of the call out may be next to leaf_check */\n"
               "    }\n"
-              "    if (saw_leaf < 1 || saw_rec < 3 || saw_main < 1 || saw_wide != 4 || (in_thread && beyond < 1)) {\n"
-              "        printf(\"RTL_PROBE_FAIL thread=%d nf=%u leaf=%d rec=%d main=%d realigned=%d beyond=%d\\n\", in_thread, (unsigned)nf, saw_leaf, saw_rec, saw_main, saw_wide, beyond);\n"
-              "        return 14;\n"
-              "    }\n"
-              "    printf(\"RTL_PROBE thread=%d nf=%u leaf=%d rec=%d main=%d realigned=%d beyond=%d\\n\", in_thread, (unsigned)nf, saw_leaf, saw_rec, saw_main, saw_wide, beyond);\n"
-              "    return 0;\n"
+              "    printf(\"RTL_PROBE thread=%d nf=%u frames=%d/10 hole=%d beyond=%d\\n\", in_thread, (unsigned)nf, seen, hole, beyond);\n"
+              "    return seen != 10 || hole || (in_thread && beyond < 1) ? 14 : 0;\n"
               "}\n"
               "/* four realigned frames of different sizes between the plain ones and the backtrace */\n"
-              "static int wide(int n, void *fn_rec, void *fn_main) {\n"
+              "static int wide(int n) {\n"
               "    volatile char v[n * 1500 + 8];\n"
               "    _Alignas(64) int k = n;\n"
               "    v[0] = (char)n;\n"
-              "    int r = k ? wide(k - 1, fn_rec, fn_main) : leaf_check((void *)leaf_check, fn_rec, (void *)wide, fn_main);\n"
+              "    at[1] = here();\n"
+              "    int r = k ? wide(k - 1) : leaf_check();\n"
               "    return v[0] == n ? r : 15;\n"
               "}\n"
-              "static int rec(int n, void *fn_main) {\n"
-              "    if (n <= 0) return wide(3, (void *)rec, fn_main);\n"
-              "    return rec(n - 1, fn_main);\n"
+              "static int rec(int n) {\n"
+              "    at[2] = here();\n"
+              "    if (n <= 0) return wide(3);\n"
+              "    return rec(n - 1);\n"
               "}\n"
               "/* a thread whose first function realigns its frame: the system calls it, and unwinds through it */\n"
               "static unsigned int worker(void *arg) {\n"
               "    _Alignas(64) volatile int v = *(const int *)arg;\n"
               "    if ((unsigned long long)&v % 64) return 20;\n"
-              "    int r = rec(3, (void *)worker);\n"
+              "    at[3] = here();\n"
+              "    int r = rec(3);\n"
               "    return v == 7 ? (unsigned int)r : 21;\n"
               "}\n"
               "int main(void) {\n"
-              "    int r = rec(3, (void *)main), seven = 7;\n"
+              "    at[3] = here();\n"
+              "    int r = rec(3), seven = 7;\n"
               "    if (r) return r;\n"
               "    void *k = LoadLibraryA(\"kernel32.dll\");\n"
               "    create_fn create = (create_fn)GetProcAddress(k, \"CreateThread\");\n"
@@ -611,8 +668,7 @@ int main(int argc, char **argv) {
         }
         unlink(rsrc);
     }
-    printf("WIN_PE_UNWIND PASS def_x64=%d(max=%u) def_a64=%d(max=%u,nl=%d) tape_x64=%d(max=%u,nl=%d) tape_a64=%d(max=%u,nl=%d) realigned=2 neg_controls=12\n",
-           counts[0], max_spans[0], counts[1], max_spans[1], nonleafs[1],
-           counts[2], max_spans[2], nonleafs[2], counts[3], max_spans[3], nonleafs[3]);
+    printf("WIN_PE_UNWIND PASS x64=%d(max=%u,nl=%d) a64=%d(max=%u,nl=%d) neg_controls=8\n",
+           counts[0], max_spans[0], nonleafs[0], counts[1], max_spans[1], nonleafs[1]);
     return 0;
 }

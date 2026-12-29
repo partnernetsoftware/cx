@@ -1,11 +1,9 @@
-/* The spellings of callback parameters that Tape refuses with a message: a name in parentheses (that of a tag, one of any
+/* More spellings of callback parameters: a name in parentheses (that of a tag, one of any
  * length, one behind an attribute or a comment), an attribute after the name, the GNU forms of the qualifiers, and
- * register, a qualifier with it or an attribute before a record.  The default backends take
- * them all; the calls are those of pC_callback_param_spellings_family.c.  On Linux with Tape this file checks nothing
- * and prints the last line only, so its result there says nothing about Tape. */
+ * register, a qualifier with it or an attribute before a record.  The calls are those of
+ * pC_callback_param_spellings_family.c. */
 #include <stdio.h>
 
-#ifndef __CX_LINUX_TAPE__
 typedef float F;
 typedef unsigned char B;
 struct R { int a; float b; };
@@ -114,10 +112,8 @@ static double in_restrict_paren(double (*h)(double *__restrict__ (v), float)) { 
 static double in_text(double (*h)(__const char *v, float)) { return h("A", gf); }
 static double in_text_restrict(double (*h)(const char *__restrict v, float)) { return h("A", gf); }
 static double in_array_63(double (*h)(double (a_name_past_the_limit_a_name_past_the_limit_a_name_past_the_lim)[3], float)) { return h(array, gf); }
-#endif
 
 int main(void) {
-#ifndef __CX_LINUX_TAPE__
     reg_record_run(); type_reg_record_run(); const_reg_record_run(); attr_first_record_run(); attr_middle_record_run();
     RUN(attr_last); attr_last_record_run();
     RUN(paren); paren_record_run();
@@ -148,7 +144,6 @@ int main(void) {
     check("spelling", "T (name of 63 characters)[3]", in_array_63(take_array), 17.5);
     check("spelling", "strtol with __restrict", in_strtol(take_strtol), 5017);
     if (bad) { printf("bad=%d\n", bad); return 1; }
-#endif
     puts("callback parameters in parentheses end");
     return 0;
 }

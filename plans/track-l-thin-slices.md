@@ -62,7 +62,7 @@ SHA-256 and enter.
 | **L1** | `cx_tape_codec.cx`, `cx_tape_opset_gen.cx`, `cx_lower_x64.cx` or `cx_lower_a64.cx`, `cx_asm_x86_64.cx` or `cx_asm_arm64.cx` + `cx_asm_arm64_buf.cx` |
 | **L2a** | driver part of `cx_main.cx`, `cli/cx_cli.cx`, `cli/cx_commands.cx`, `cx_module_io.cx`, `cx_limits.cx` |
 | **L2b** | the rest of `cx_main.cx`, `cxmod.c`, `cx_tape_front.cx`, `cx_tape.cx`, `cx_frontend.cx`, `cx_fp_literal.cx`, `cx_string_literal.cx`, `cx_abi_return.cx`, `cx_abi_call.cx`, `cx_builtin_abi.cx`, `cx_syscalls_gen.cx`, `cx_posix_abi_gen.cx`, `cx_pe64_rets_gen.cx`, `cx_tape_stdio_gen.cx`, the host's image writer |
-| **L2 data** | `cx_libc_gen.cx`, `cx_tape_stdio.tape`, `cx_tape_runtime.src`, `cx_linux_resolver.src`, `cx_linux_time.src`, `cx_native_x64_preludes.src`, `cx_native_a64_preludes.src`, `cx_arm_math_runtime.cx`, `cx_arm_trig_runtime.cx` |
+| **L2 data** | `cx_libc_gen.cx`, `cx_tape_stdio.tape`, `cx_tape_runtime.src`, `cx_linux_resolver.src`, `cx_linux_time.src`, `cx_native_x64_preludes.src`, `cx_tape_heap.src`, `cx_arm_math_runtime.cx`, `cx_arm_trig_runtime.cx` |
 | **L3** | the non-host lowerer and encoders, the non-host writers among `cx_elf64.cx`, `cx_macho.cx`, `cx_pe64.cx`; `cx_lower_wasm32.cx`, `cx_embed.cx`, `cx_tape_wire.cx`, `cli/cx_pkg.cx`, `cli/cx_test.cx` |
 | **L3 until retired** | `cx_codegen_x86_64.cx`, `cx_codegen_arm64.cx` (about 41% of the compiler's Tape, *measured*, +/-5 points) |
 | **Not shipped** | `cx_tape_codec_main.cx`, `selfhost-sources.txt` |

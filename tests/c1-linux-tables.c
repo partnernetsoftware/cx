@@ -14,6 +14,8 @@ long __builtin_cx_thread_start(void *stack_top, void *tcb, unsigned *clear_tid,
                                void (*entry)(void *), void *arg);
 
 enum { N = 4, STACK = 262144, GUARD = 16384 };
+/* how a child ends that shows no fault of a table, and one whose handlers of atexit are not all there */
+enum { NO_THREAD = 11, HANDLERS_LOST = 2 };
 static unsigned long tcb[N][4];
 static unsigned tid[N], go;
 static int wrong, ran, stop, failed;
@@ -28,23 +30,10 @@ static void run(void (*entry)(void *)) {
         tcb[i][0] = (unsigned long)tcb[i];
         tcb[i][1] = (unsigned long)stack[i] + GUARD;
         tcb[i][2] = tcb[i][3] = 0;
-        if (__builtin_cx_thread_start(stack[i] + GUARD + STACK - 256, tcb[i], &tid[i], entry, (void *)i) <= 0) { bad(); tid[i] = 0; }
+        if (__builtin_cx_thread_start(stack[i] + GUARD + STACK - 256, tcb[i], &tid[i], entry, (void *)i) <= 0) _exit(NO_THREAD); /* ends the threads that wait too */
     }
     __atomic_store_n(&go, 1, __ATOMIC_RELEASE);
     for (int i = 0; i < N; i++) while (__atomic_load_n(&tid[i], __ATOMIC_ACQUIRE)) {}
-}
-
-static void handler(void) { ran++; }
-static void last(void) { _exit(wrong || ran != 31 ? 1 : 7); } /* the first one in is the last one out */
-static void registers(void *p) {
-    int n = (long)p == 3 ? 7 : 8;
-    wait_go();
-    for (int i = 0; i < n; i++) if (atexit(handler)) bad();
-}
-static void exits(void) {
-    atexit(last);
-    run(registers);
-    exit(0);
 }
 
 /* The first thread in exit ends the process, after the handlers. */
@@ -97,6 +86,23 @@ static void meet(unsigned step) {
         }
     }
 }
+/* The threads register in step: 8 times each, but the last one 7, because 32 are the limit and last is one of them. */
+enum { STEPS = 8, HANDLERS = N * STEPS - 1 };
+static void handler(void) { ran++; }
+static void last(void) { _exit(wrong ? 1 : ran != HANDLERS ? HANDLERS_LOST : 7); } /* the first one in is the last one out */
+static void registers(void *p) {
+    wait_go();
+    for (int i = 0; i < STEPS; i++) {
+        meet(i + 1);
+        if ((i < STEPS - 1 || (long)p < N - 1) && atexit(handler)) bad();
+    }
+}
+static void exits(void) {
+    atexit(last);
+    run(registers);
+    exit(0);
+}
+
 /* One thread stays away from the first wait, or comes to that and not to the second. */
 static void three_meet(void *p) {
     wait_go();
@@ -237,7 +243,7 @@ static void child(const char *what, int times, void (*part)(void)) {
         int swept = pid > 0 && (!kill(-pid, SIGKILL) || errno == ESRCH);
         if (pid > 0 && !got) { kill(pid, SIGKILL); waitpid(pid, &status, 0); }
         if (swept && got == pid && WIFEXITED(status) && WEXITSTATUS(status) == exit_code) continue;
-        printf("FAIL %s %d: status=%x\n", what, i, status);
+        printf("FAIL %s: status=%x at %d\n", what, status, i);
         fflush(stdout);
         failed = 1;
     }

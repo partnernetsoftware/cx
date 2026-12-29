@@ -1,7 +1,16 @@
 /* Verify ARM64 Tape branch relaxation on long functions (>1 MB / >262144 words):
  * forward conditional branch (taken & fallthrough) and backward loop branch.
- * Usage: check-tape-a64-relax CX_BIN SCRATCH_DIR [QEMU_AARCH64]
+ * Then values of functions: the word before the entry that such a value names is the distance to the function, and
+ * relaxation moves the function.  The osx/arm64 image runs on Linux too, by tests/macho-run.c.
+ * Usage: check-tape-a64-relax CX_BIN SCRATCH_DIR [QEMU_AARCH64] [--values]
  */
+
+#pragma cx use target_ref
+
+/* A branch on a condition reaches 1 MiB.  An image that is not longer tests nothing here. */
+enum { REACH = 1 << 20, LINES = 70000, FUNCTIONS = 150, FEW = 20 };
+static const char *cx_bin, *qemu;
+static char src[512], bin[512], load[512];
 
 static int run_cap(char **argv, int timeout_s, char **out, size_t *out_len) {
     *out = 0;
@@ -16,14 +25,14 @@ static int write_long_c(const char *path) {
           "int long_fwd(int flag, int base) {\n"
           "    int acc = base;\n"
           "    if (flag) {\n", f);
-    for (int i = 0; i < 20000; i++) fputs("        acc += 1;\n", f);
+    for (int i = 0; i < LINES; i++) fputs("        acc += 1;\n", f);
     fputs("    }\n"
           "    return acc;\n"
           "}\n"
           "int long_bwd(int n) {\n"
           "    int acc = 0;\n"
           "    while (n > 0) {\n", f);
-    for (int i = 0; i < 20000; i++) fputs("        acc += 1;\n", f);
+    for (int i = 0; i < LINES; i++) fputs("        acc += 1;\n", f);
     fputs("        n -= 1;\n"
           "    }\n"
           "    return acc;\n"
@@ -36,74 +45,135 @@ static int write_long_c(const char *path) {
     return 0;
 }
 
+/* Values taken before the bodies, so each names the function and not a later entry of it.  F is long enough together that the
+ * checks of the stack, which end in one place behind all code, need the longer branch. */
+static int write_values_c(const char *path, int functions) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    fputs("#include <stdio.h>\n"
+          "#include <stdarg.h>\n"
+          "#ifdef __APPLE__\n"
+          "#pragma cx import \"libSystem\" j0\n"
+          "extern double j0(double);\n"
+          "#else\n"
+          "#define j0(x) 1\n"
+          "#endif\n"
+          "int sum(int n, ...);\n"
+          "int (*volatile many)(int, ...) = sum;\n"
+          "int (*volatile print)(const char *, ...) = printf;\n"
+          "int sum(int n, ...) {\n"
+          "    va_list ap;\n"
+          "    int all = 0;\n"
+          "    va_start(ap, n);\n"
+          "    while (n--) all += va_arg(ap, int);\n"
+          "    va_end(ap);\n"
+          "    return all;\n"
+          "}\n", f);
+    for (int i = 0; i < functions; i++) {
+        fprintf(f, "int f%d(int a) { int s = 0;", i);
+        for (int k = 0; k < 200; k++) fprintf(f, " if (a == %d) s += %d;", k, k);
+        fputs(" return s; }\n", f);
+    }
+    fputs("int main(void) {\n    int all = 0;\n", f);
+    for (int i = 0; i < functions; i++) fprintf(f, "    all += f%d(7);\n", i);
+    fputs("    if (j0(0) != 1) return 1;\n"
+          "    print(\"%d %d\\n\", all, many(3, 1, 2, 3));\n"
+          "    return 0;\n"
+          "}\n", f);
+    return fclose(f);
+}
+
+static unsigned word_at(const unsigned char *p) { return p[0] | p[1] << 8 | p[2] << 16 | (unsigned)p[3] << 24; }
+
+/* How many entries the image has; -1 when the word before one does not lead where its own call goes. */
+static int entries(const unsigned char *p, size_t n) {
+    int found = 0;
+    for (size_t at = 4; at + 4 <= n; at += 4) {
+        unsigned distance = word_at(p + at - 4);
+        if (word_at(p + at) != 0xa9b67bfdu || distance < 0xf0000000u) continue; /* stp x29, x30, [sp, #-160]! */
+        size_t call = at;
+        while (call + 4 <= n && call < at + 512 && word_at(p + call) >> 26 != 0x25) call += 4; /* bl */
+        if (call + 4 > n || call == at + 512) continue;
+        long to = (long)call + ((long)(word_at(p + call) << 6 & 0xffffffffu) - (word_at(p + call) & 1u << 25 ? 1l << 32 : 0)) / 16;
+        found++;
+        if ((long)at + (long)distance - (1l << 32) != to) return -1;
+    }
+    return found;
+}
+
+/* Builds SRC for macOS or Linux, looks at the image and runs it: 1 when it writes EXPECT.  SMALL: no longer branches. */
+static int runs(const char *what, int mac, int small, int entered, const char *expect) {
+    const char *target = mac ? "osx/arm64" : "lnx/arm64";
+    char *out = 0, *image = 0;
+    size_t len = 0, size = 0;
+    int good = 0;
+    const char *build[] = { cx_bin, "build", "-b", target, "-o", bin, src, 0 };
+    const char *run[] = { qemu, mac ? load : bin, mac ? bin : 0, 0 };
+    unlink(bin);
+    if (run_cap((char **)build, 30, &out, &len)) {
+        fprintf(stderr, "TAPE_A64_RELAX FAIL: %s %s: build failed\n%.*s\n", target, what, (int)len, out ? out : "");
+        free(out);
+        return 0;
+    }
+    free(out);
+    out = 0;
+    FILE *f = fopen(bin, "rb");
+    if (f && !fseek(f, 0, SEEK_END)) {
+        size = (size_t)ftell(f);
+        rewind(f);
+        image = malloc(size + 1);
+        if (image && fread(image, 1, size, f) != size) size = 0;
+    }
+    if (f) fclose(f);
+    int found = image ? entries((unsigned char *)image, size) : 0;
+    free(image);
+    if (small ? size > REACH : size <= REACH + REACH / 4)
+        fprintf(stderr, "TAPE_A64_RELAX FAIL: %s %s: %zu bytes do not test the reach of a branch\n", target, what, size);
+    else if (found < 0) fprintf(stderr, "TAPE_A64_RELAX FAIL: %s %s: a distance does not lead to its function\n", target, what);
+    else if (entered && !found) fprintf(stderr, "TAPE_A64_RELAX FAIL: %s %s: no entry with a distance\n", target, what);
+    else {
+        int rc = run_cap((char **)run, 20, &out, &len);
+        good = !rc && len == strlen(expect) && !memcmp(out, expect, len);
+        if (!good) fprintf(stderr, "TAPE_A64_RELAX FAIL: %s %s: rc=%d out=[%.*s]\n", target, what, rc, (int)len, out ? out : "");
+        free(out);
+    }
+    return good;
+}
+
 int main(int argc, char **argv) {
+    int values = argc > 3 && !strcmp(argv[argc - 1], "--values");
+    argc -= values;
     if (argc < 3) {
-        fputs("usage: check-tape-a64-relax CX_BIN SCRATCH_DIR [QEMU_AARCH64]\n", stderr);
+        fputs("usage: check-tape-a64-relax CX_BIN SCRATCH_DIR [QEMU_AARCH64] [--values]\n", stderr);
         return 2;
     }
-    char *cx_bin = argv[1];
-    char *scratch = argv[2];
-    char *qemu = argc >= 4 && argv[3][0] ? argv[3] : getenv("QEMU_AARCH64");
+    cx_bin = argv[1];
+    qemu = argc >= 4 && argv[3][0] ? argv[3] : getenv("QEMU_AARCH64");
     if (!qemu || !qemu[0]) qemu = "qemu-aarch64-static";
-
-    int pid = (int)getpid();
-    char src[512], bin_def[512], bin_tape[512];
-    if (cx_fmt(src, sizeof src, "%s/tape_a64_relax_%d.c", scratch, pid) ||
-        cx_fmt(bin_def, sizeof bin_def, "%s/tape_a64_relax_def_%d.elf", scratch, pid) ||
-        cx_fmt(bin_tape, sizeof bin_tape, "%s/tape_a64_relax_tape_%d.elf", scratch, pid)) {
+    int pid = (int)getpid(), good = 0, cases = 0;
+    if (cx_fmt(src, sizeof src, "%s/tape_a64_relax_%d.c", argv[2], pid) ||
+        cx_fmt(bin, sizeof bin, "%s/tape_a64_relax_%d.bin", argv[2], pid) ||
+        cx_fmt(load, sizeof load, "%s/tape_a64_relax_%d.load", argv[2], pid)) return 2;
+    const char *cc = 0, *runner = qemu;
+    if (target_ref_select("lnx/arm64", &cc, &runner)) return 2;
+    const char *loader[] = { cc, "-w", "-O1", "-static", "tests/macho-run.c", "-o", load, "-lm", 0 };
+    if (cx_runv_timeout((char **)loader, 30, 0, 0)) {
+        fputs("TAPE_A64_RELAX ERROR the loader does not build\n", stderr);
         return 2;
     }
-    if (write_long_c(src) != 0) {
-        fprintf(stderr, "TAPE_A64_RELAX FAIL: write %s\n", src);
-        return 1;
+    if (!values) {
+        cases++;
+        good += !write_long_c(src) && runs("branches", 0, 0, 0, "7 70007 0 140000\n");
+        cases++;
+        good += !write_values_c(src, FEW) && runs("few values", 1, 1, 1, "140 6\n");
+        cases++;
+        good += !write_values_c(src, FUNCTIONS) && runs("values", 0, 0, 0, "1050 6\n");
     }
-
-    char *out_def = 0, *out_tape = 0, *err = 0;
-    size_t len_def = 0, len_tape = 0, err_len = 0;
-    int rc = 1;
-
-    char *cc_def[] = { cx_bin, "-b", "lnx/arm64", "-o", bin_def, src, 0 };
-    if (run_cap(cc_def, 30, &err, &err_len) != 0) {
-        fprintf(stderr, "TAPE_A64_RELAX FAIL: default build failed\n");
-        if (err_len) fwrite(err, 1, err_len, stderr);
-        goto cleanup;
-    }
-    free(err); err = 0; err_len = 0;
-
-    char *cc_tape[] = { cx_bin, "-b", "lnx/arm64", "--via-tape", "-o", bin_tape, src, 0 };
-    if (run_cap(cc_tape, 30, &err, &err_len) != 0) {
-        fprintf(stderr, "TAPE_A64_RELAX FAIL: --via-tape build failed\n");
-        if (err_len) fwrite(err, 1, err_len, stderr);
-        goto cleanup;
-    }
-    free(err); err = 0; err_len = 0;
-
-    char *run_def[] = { qemu, bin_def, 0 };
-    int rc_def = run_cap(run_def, 20, &out_def, &len_def);
-    char *run_tape[] = { qemu, bin_tape, 0 };
-    int rc_tape = run_cap(run_tape, 20, &out_tape, &len_tape);
-
-    const char *expect = "7 20007 0 40000\n";
-    size_t expect_len = strlen(expect);
-    if (rc_def != 0 || rc_tape != 0 ||
-        len_def != expect_len || len_tape != expect_len ||
-        memcmp(out_def, expect, expect_len) != 0 ||
-        memcmp(out_tape, out_def, len_def) != 0) {
-        fprintf(stderr, "TAPE_A64_RELAX FAIL: rc_def=%d rc_tape=%d def=[%.*s] tape=[%.*s]\n",
-                rc_def, rc_tape, (int)len_def, out_def ? out_def : "",
-                (int)len_tape, out_tape ? out_tape : "");
-        goto cleanup;
-    }
-
-    printf("TAPE_A64_RELAX PASS cases=2/2\n");
-    rc = 0;
-
-cleanup:
-    free(err);
-    free(out_def);
-    free(out_tape);
+    cases++;
+    good += !write_values_c(src, FUNCTIONS) && runs("values", 1, 0, 1, "1050 6\n");
     unlink(src);
-    unlink(bin_def);
-    unlink(bin_tape);
-    return rc;
+    unlink(bin);
+    unlink(load);
+    printf("TAPE_A64_RELAX %s cases=%d/%d\n", good == cases ? "PASS" : "FAIL", good, cases);
+    return good == cases ? 0 : 1;
 }

@@ -10,5 +10,8 @@ Its scope and inventory tables live under `facts/`:
   the gate.
 - `facts/base-surface.tsv`: generated inventory of all compiler-provided base-surface symbols,
   types, constants, and headers.
+  The macros `__CX_LINUX_TAPE__` and `__CX_CONTEXT_TABLE__` have the visibility `internal`: they are
+  names of the compiler's own runtime for `--via-tape` on Linux, may be renamed in any release, and
+  are not recommended for programs. `-E` defines them as the compile with the same options does.
 - `facts/base-escapes.tsv`: append-only ledger of consumer-driven base-surface changes
   (`kind=escape` vs `kind=mismatch-fix`).

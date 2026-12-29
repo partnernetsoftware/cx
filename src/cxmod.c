@@ -22,11 +22,19 @@
    The driver supplies cxm_rd (length, -1 ENOENT only, -2 too large, -3 other read/open/close error), cxm_wr (write a file) and cxm_say
    (bytes to fd 1 or 2).  Inspection: -cx-interface M.cx prints the CXIF, -cx-plan prints the units as TSV:
    index, compile path, forced includes. */
+/* Use the driver runtime when available. Standalone C drivers link the
+   planner without that runtime and need the portable implementation. */
+#ifdef __UNISA__
+#define cxm_sha256_hex cx_sha256_hex
+#else
 #include "../include/unisa_sha256.h"
+#define cxm_sha256_hex unisa_sha256_hex
+#endif
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 #if !defined(_WIN32)
 #include <unistd.h>
@@ -41,20 +49,23 @@ void cxm_dep(int kind, const char *path, const char *name, int len);
 #define CXM_MAXU 256
 #define CXM_MAXUSE 48
 #define CXM_MAXDECL 48
+#define CXM_MAXEXP_INIT 128
 #define CXM_MAXEXP 128
 #define CXM_PATHW 512
 #define CXM_NAMEW 128
-#define CXM_SRCMAX 1048576
+#define CXM_SRCMAX_INIT 1048576
+#define CXM_IFMAX_INIT 262144
 #define CXM_IFMAX 262144
-#define CXM_ITEMS 8192
-#define CXM_SYMS 4096
+#define CXM_ITEMS_INIT 8192
+#define CXM_SYMS_INIT 4096
 #define CXM_SYMW 64
-#define CXM_MACROS 1024
+typedef char cxm_s64[CXM_SYMW];
+#define CXM_MACROS_INIT 1024
 
 int cxm_wantplan; int cxm_wantif;
-char cxm_src[CXM_SRCMAX + 1]; int cxm_nsrc;
+char *cxm_src; int cxm_nsrc; int cxm_srccap;
 char cxm_cmp[CXM_IFMAX + 1];
-char cxm_out[CXM_IFMAX + 1]; int cxm_nout;
+char *cxm_out; int cxm_nout; int cxm_outcap;
 char cxm_msg[2048]; int cxm_nmsg;
 int cxm_n; int cxm_on;
 char *cxm_arg[CXM_MAXU];
@@ -68,7 +79,7 @@ char cxm_usym[CXM_MAXU][CXM_MAXDECL][CXM_SYMW]; char cxm_ualias[CXM_MAXU][CXM_MA
 int cxm_uline[CXM_MAXU][CXM_MAXDECL];
 char cxm_reach[CXM_MAXU][CXM_MAXU];
 int cxm_topo[CXM_MAXU]; int cxm_ntopo; int cxm_color[CXM_MAXU]; int cxm_stk[CXM_MAXU]; int cxm_nstk;
-char cxm_ift[CXM_IFMAX + 1]; int cxm_nift;
+char *cxm_ift; int cxm_nift; int cxm_iftcap;
 int cxm_tb[CXM_MAXU]; int cxm_te[CXM_MAXU]; int cxm_fb[CXM_MAXU]; int cxm_fe[CXM_MAXU];
 char cxm_sha[CXM_MAXU][17];
 char cxm_full[CXM_MAXU][CXM_PATHW]; char cxm_typ[CXM_MAXU][CXM_PATHW];
@@ -80,34 +91,35 @@ char cxm_renpool[CXM_MAXU * CXM_MAXDECL][CXM_PATHW]; int cxm_nren;
 char cxm_bodysrc[CXM_MAXU][CXM_PATHW];
 /* `#pragma unisa export NAME[,NAME...]` of the unit being scanned (reset by every cxm_scan): the public list
    of its own non-static functions.  cxm_modseen: the unit's `#pragma unisa module` line was already read. */
-char cxm_exp[CXM_MAXEXP][CXM_SYMW]; int cxm_nexp; int cxm_modseen;
+cxm_s64 *cxm_exp; int cxm_nexp; int cxm_expcap; int cxm_modseen;
 /* `#pragma unisa owns NAME [NAME...]` of the unit being scanned (mode 0, reset by every cxm_scan): functions that
    return an owned block (prd_cx.md 11.7); cxm_ownl is the pragma line.  A unit without owns never reads these. */
-char cxm_own[CXM_MAXEXP][CXM_SYMW]; int cxm_ownl[CXM_MAXEXP]; int cxm_nown;
+cxm_s64 *cxm_own; int *cxm_ownl; int cxm_nown; int cxm_owncap;
 /* `#pragma unisa safe` (cxm_safe: its line) and `#pragma unisa unsafe NAME...` of the scanned unit (plans/v0.0.77.md
    P5); cxf_rel: one-line `#define NAME(x) free(x)` releaser macros seen by the scan (blanked lines keep no text) */
-int cxm_safe; char cxm_uns[CXM_MAXEXP][CXM_SYMW]; int cxm_unsl[CXM_MAXEXP]; int cxm_nuns;
-char cxm_imp[CXM_MAXEXP][CXM_SYMW]; int cxm_nimp;
+int cxm_safe; cxm_s64 *cxm_uns; int *cxm_unsl; int cxm_nuns; int cxm_unscap;
+cxm_s64 *cxm_imp; int cxm_nimp; int cxm_impcap;
 #define CXF_R 32
 static char cxf_rel[CXF_R][CXM_SYMW]; static int cxf_nrel;
 /* exported and defined names: kind 0 a module's function, 1 a module's type name (typedef, "struct T", enum
    constant), 2 a non-static function defined by a unit that is not a module, 3 a module's non-static function
    that is not public (no prototype in the interface; only names the owner of a refused call) */
-char cxm_sym[CXM_SYMS][CXM_SYMW]; int cxm_symu[CXM_SYMS]; int cxm_syml[CXM_SYMS]; int cxm_symk[CXM_SYMS];
-int cxm_symb[CXM_SYMS]; int cxm_syme[CXM_SYMS]; int cxm_nsym;
-static int cxm_hd[512], cxm_hn[CXM_SYMS], cxm_cb[CXM_SYMS]; /* name hash chains: index + 1, zero is end */
+cxm_s64 *cxm_sym; int *cxm_symu; int *cxm_syml; int *cxm_symk;
+int *cxm_symb; int *cxm_syme; int cxm_nsym; int cxm_symcap;
+static int cxm_hd[512], *cxm_hn, *cxm_cb; /* name hash chains: index + 1, zero is end */
 /* the file being scanned: its items and macros */
-int cxm_ib[CXM_ITEMS]; int cxm_ie[CXM_ITEMS]; int cxm_ibody[CXM_ITEMS]; int cxm_iline[CXM_ITEMS]; int cxm_icond[CXM_ITEMS];
-int cxm_ikind[CXM_ITEMS]; int cxm_nitem;
-char cxm_mac[CXM_MACROS][CXM_SYMW]; int cxm_nmac;
+int *cxm_ib; int *cxm_ie; int *cxm_ibody; int *cxm_iline; int *cxm_icond;
+int *cxm_ikind; int cxm_nitem; int cxm_icap;
+static int *cxm_pk;
+cxm_s64 *cxm_mac; int cxm_nmac; int cxm_maccap;
 /* -funit: cxm_expand keeps only the command-line units. Their direct `use`
    still yields a CXIF declaration; the used modules' bodies stay out of the
    object, so their functions are undefined references for the link. */
 int cxm_funit; int cxm_rootn;
 /* function declarators this unit itself writes (a prototype or a definition). A call is visible when the
    name is here or exported by a module this unit directly uses. */
-#define CXM_LOCS 4096
-char cxm_locn[CXM_LOCS][CXM_SYMW]; int cxm_locu[CXM_LOCS]; int cxm_nloc;
+#define CXM_LOCS_INIT 4096
+cxm_s64 *cxm_locn; int *cxm_locu; int cxm_nloc; int cxm_loccap;
 int cxm_badcalls;
 int cxm_tokb; int cxm_tokl;
 
@@ -187,8 +199,112 @@ static void cxm_warn_line(int u, int line, const char *text) {
     cxm_say(2, cxm_msg, cxm_nmsg);
 }
 /* the out buffer: generated text */
-int cxm_o(char *s) { while (*s && cxm_nout < CXM_IFMAX) { cxm_out[cxm_nout] = *s; cxm_nout = cxm_nout + 1; s = s + 1; } return 0; }
-int cxm_on2(char *s, int n) { int k; k = 0; while (k < n && cxm_nout < CXM_IFMAX) { cxm_out[cxm_nout] = s[k]; cxm_nout = cxm_nout + 1; k = k + 1; } return 0; }
+static int cxm_grow_src(int need) {
+    int ncap = cxm_srccap ? cxm_srccap : CXM_SRCMAX_INIT;
+    while (ncap < need) { if (ncap > (1 << 29)) return 1; ncap *= 2; }
+    char *p = (char *)realloc(cxm_src, (size_t)ncap + 1);
+    if (!p) return 1;
+    cxm_src = p; cxm_srccap = ncap; return 0;
+}
+static char *cxm_cmp_dyn;
+static int cxm_cmp_cap;
+static int cxm_out_err;
+static int cxm_grow_cmp(int need) {
+    int ncap = cxm_cmp_cap ? cxm_cmp_cap : CXM_IFMAX_INIT;
+    while (ncap < need) { if (ncap > (1 << 29)) return 1; ncap *= 2; }
+    char *p = (char *)realloc(cxm_cmp_dyn, (size_t)ncap + 1);
+    if (!p) return 1;
+    cxm_cmp_dyn = p; cxm_cmp_cap = ncap; return 0;
+}
+static int cxm_rd_cmp(char *path) {
+    if (!cxm_cmp_cap && cxm_grow_cmp(CXM_IFMAX_INIT)) return 0 - 2;
+    for (;;) {
+        int n = cxm_rd(path, cxm_cmp_dyn, cxm_cmp_cap);
+        if (n != 0 - 2) return n;
+        if (cxm_cmp_cap > (1 << 29) || cxm_grow_cmp(cxm_cmp_cap * 2)) return 0 - 2;
+    }
+}
+static int cxm_rd_dyn(char *path) {
+    if (!cxm_srccap && cxm_grow_src(CXM_SRCMAX_INIT)) return 0 - 2;
+    for (;;) {
+        int n = cxm_rd(path, cxm_src, cxm_srccap);
+        if (n != 0 - 2) return n;
+        if (cxm_srccap > (1 << 29) || cxm_grow_src(cxm_srccap * 2)) return 0 - 2;
+    }
+}
+static int cxm_grow_out(int need) {
+    int ncap = cxm_outcap ? cxm_outcap : CXM_IFMAX_INIT;
+    while (ncap < need) { if (ncap > (1 << 29)) { cxm_out_err = 1; return 1; } ncap *= 2; }
+    char *p = (char *)realloc(cxm_out, (size_t)ncap + 1);
+    if (!p) { cxm_out_err = 1; return 1; }
+    cxm_out = p; cxm_outcap = ncap; return 0;
+}
+static int cxm_grow_ift(int need) {
+    int ncap = cxm_iftcap ? cxm_iftcap : CXM_IFMAX_INIT;
+    while (ncap < need) { if (ncap > (1 << 29)) return 1; ncap *= 2; }
+    char *p = (char *)realloc(cxm_ift, (size_t)ncap + 1);
+    if (!p) return 1;
+    cxm_ift = p; cxm_iftcap = ncap; return 0;
+}
+static int cxm_grow_exp(int u, int line) {
+    int ncap = cxm_expcap ? cxm_expcap * 2 : CXM_MAXEXP_INIT;
+    if (ncap <= cxm_expcap) { cxm_start(u, line); cxm_m("out of memory growing CXM_MAXEXP"); return cxm_fail(); }
+    cxm_s64 *p = (cxm_s64 *)realloc(cxm_exp, (size_t)ncap * CXM_SYMW);
+    if (!p) { cxm_start(u, line); cxm_m("out of memory growing CXM_MAXEXP"); return cxm_fail(); }
+    cxm_exp = p; cxm_expcap = ncap; return 0;
+}
+static int cxm_grow_own(int u, int line) {
+    int ncap = cxm_owncap ? cxm_owncap * 2 : CXM_MAXEXP_INIT;
+    cxm_s64 *p = (cxm_s64 *)realloc(cxm_own, (size_t)ncap * CXM_SYMW);
+    if (!p) { cxm_start(u, line); cxm_m("out of memory growing CXM_MAXEXP (owns)"); return cxm_fail(); } cxm_own = p;
+    int *pl = (int *)realloc(cxm_ownl, (size_t)ncap * sizeof(int));
+    if (!pl) { cxm_start(u, line); cxm_m("out of memory growing CXM_MAXEXP (owns)"); return cxm_fail(); } cxm_ownl = pl;
+    cxm_owncap = ncap; return 0;
+}
+static int cxm_grow_uns(int u, int line) {
+    int ncap = cxm_unscap ? cxm_unscap * 2 : CXM_MAXEXP_INIT;
+    cxm_s64 *p = (cxm_s64 *)realloc(cxm_uns, (size_t)ncap * CXM_SYMW);
+    if (!p) { cxm_start(u, line); cxm_m("out of memory growing CXM_MAXEXP (unsafe)"); return cxm_fail(); } cxm_uns = p;
+    int *pl = (int *)realloc(cxm_unsl, (size_t)ncap * sizeof(int));
+    if (!pl) { cxm_start(u, line); cxm_m("out of memory growing CXM_MAXEXP (unsafe)"); return cxm_fail(); } cxm_unsl = pl;
+    cxm_unscap = ncap; return 0;
+}
+static int cxm_grow_imp(int u, int line) {
+    int ncap = cxm_impcap ? cxm_impcap * 2 : CXM_MAXEXP_INIT;
+    cxm_s64 *p = (cxm_s64 *)realloc(cxm_imp, (size_t)ncap * CXM_SYMW);
+    if (!p) { cxm_start(u, line); cxm_m("out of memory growing CXM_MAXEXP (import)"); return cxm_fail(); }
+    cxm_imp = p; cxm_impcap = ncap; return 0;
+}
+static int cxm_grow_syms(int u, int line) {
+    int ncap = cxm_symcap ? cxm_symcap * 2 : CXM_SYMS_INIT;
+    cxm_s64 *ps = (cxm_s64 *)realloc(cxm_sym, (size_t)ncap * CXM_SYMW);
+    if (!ps) { cxm_start(u, line); cxm_m("out of memory growing CXM_SYMS"); return cxm_fail(); } cxm_sym = ps;
+    int *p;
+    p = (int *)realloc(cxm_symu, (size_t)ncap * sizeof(int)); if (!p) { cxm_start(u, line); cxm_m("out of memory growing CXM_SYMS"); return cxm_fail(); } cxm_symu = p;
+    p = (int *)realloc(cxm_syml, (size_t)ncap * sizeof(int)); if (!p) { cxm_start(u, line); cxm_m("out of memory growing CXM_SYMS"); return cxm_fail(); } cxm_syml = p;
+    p = (int *)realloc(cxm_symk, (size_t)ncap * sizeof(int)); if (!p) { cxm_start(u, line); cxm_m("out of memory growing CXM_SYMS"); return cxm_fail(); } cxm_symk = p;
+    p = (int *)realloc(cxm_symb, (size_t)ncap * sizeof(int)); if (!p) { cxm_start(u, line); cxm_m("out of memory growing CXM_SYMS"); return cxm_fail(); } cxm_symb = p;
+    p = (int *)realloc(cxm_syme, (size_t)ncap * sizeof(int)); if (!p) { cxm_start(u, line); cxm_m("out of memory growing CXM_SYMS"); return cxm_fail(); } cxm_syme = p;
+    p = (int *)realloc(cxm_hn, (size_t)ncap * sizeof(int)); if (!p) { cxm_start(u, line); cxm_m("out of memory growing CXM_SYMS"); return cxm_fail(); } cxm_hn = p;
+    p = (int *)realloc(cxm_cb, (size_t)ncap * sizeof(int)); if (!p) { cxm_start(u, line); cxm_m("out of memory growing CXM_SYMS"); return cxm_fail(); } cxm_cb = p;
+    cxm_symcap = ncap; return 0;
+}
+static int cxm_grow_macros(int u, int line) {
+    int ncap = cxm_maccap ? cxm_maccap * 2 : CXM_MACROS_INIT;
+    cxm_s64 *p = (cxm_s64 *)realloc(cxm_mac, (size_t)ncap * CXM_SYMW);
+    if (!p) { cxm_start(u, line); cxm_m("out of memory growing CXM_MACROS"); return cxm_fail(); }
+    cxm_mac = p; cxm_maccap = ncap; return 0;
+}
+static int cxm_grow_locs(int u) {
+    int ncap = cxm_loccap ? cxm_loccap * 2 : CXM_LOCS_INIT;
+    cxm_s64 *pn = (cxm_s64 *)realloc(cxm_locn, (size_t)ncap * CXM_SYMW);
+    if (!pn) { cxm_start(u, 1); cxm_m("out of memory growing CXM_LOCS"); return cxm_fail(); } cxm_locn = pn;
+    int *pu = (int *)realloc(cxm_locu, (size_t)ncap * sizeof(int));
+    if (!pu) { cxm_start(u, 1); cxm_m("out of memory growing CXM_LOCS"); return cxm_fail(); } cxm_locu = pu;
+    cxm_loccap = ncap; return 0;
+}
+int cxm_o(char *s) { if (cxm_out_err) return 1; while (*s) { if (cxm_nout >= cxm_outcap && cxm_grow_out(cxm_nout + 1)) { cxm_out_err = 1; return 1; } cxm_out[cxm_nout] = *s; cxm_nout = cxm_nout + 1; s = s + 1; } return 0; }
+int cxm_on2(char *s, int n) { int k = 0; if (cxm_out_err) return 1; if (cxm_nout + n > cxm_outcap && cxm_grow_out(cxm_nout + n)) { cxm_out_err = 1; return 1; } while (k < n) { cxm_out[cxm_nout] = s[k]; cxm_nout = cxm_nout + 1; k = k + 1; } return 0; }
 /* decimal v into the out buffer (cxm_md writes the message buffer, not generated text) */
 int cxm_od(int v) { char d[16]; int n; n = 0; if (v == 0) { d[0] = '0'; n = 1; } while (v > 0) { d[n] = '0' + v % 10; v = v / 10; n = n + 1; } while (n > 0) { n = n - 1; cxm_on2(d + n, 1); } return 0; }
 /* like cxm_on2 over s[b..e), but every identifier token equal to SYM is written as
@@ -249,7 +365,7 @@ static int cxu_iscxunit(char *p) {
     if (cxm_iscxpath(p)) return 1;
     n = cxm_len(p);
     if (n >= 2 && p[n - 2] == '.' && (p[n - 1] == 'c' || p[n - 1] == 'h' || p[n - 1] == 's' || p[n - 1] == 'S' || p[n - 1] == 'o' || p[n - 1] == 'a')) return 0;
-    n = cxm_rd(p, cxm_src, CXM_SRCMAX);
+    n = cxm_rd_dyn(p);
     if (n < 6) return 0;
     s = cxm_src; i = 0;
     if ((s[0] & 255) == 239 && (s[1] & 255) == 187 && (s[2] & 255) == 191) i = 3;
@@ -285,7 +401,7 @@ int cxm_flag(char *a) {
    (their newlines kept), a shebang line is blanked; strings and character constants are kept as they are */
 int cxm_load(char *path, int u) {
     int n; int i; int q; char *s;
-    n = cxm_rd(path, cxm_src, CXM_SRCMAX);
+    n = cxm_rd_dyn(path);
     if (n == 0 - 2) { cxm_start(u, 1); cxm_m("source too large for the module scan"); return cxm_fail(); }
     if (n < 0) return 0 - 1;
     cxm_nsrc = n; s = cxm_src; s[n] = 0;
@@ -842,7 +958,7 @@ int cxm_toml_root(int u, int line, char *w, int n, char *dir, int dl, int len, c
             char got_sha[65];
             if (fr == 0 - 1) return cxm_rootbad_line(u, line, lockfile, lock_fline, "missing locked module in offline cache; run cx pkg fetch");
             if (fr < 0) return cxm_rootbad_line(u, line, lockfile, lock_fline, "cannot read locked module");
-            unisa_sha256_hex(cxm_cmp, (size_t)fr, got_sha);
+            cxm_sha256_hex(cxm_cmp, (size_t)fr, got_sha);
             if (!cxm_eqn(got_sha, 64, lock_sha))
                 return cxm_rootbad_line(u, line, lockfile, lock_fline, "sha256 mismatch for locked module");
         }
@@ -1003,12 +1119,12 @@ int cxm_adduse(int u, char *w, int n, int line, char *sym, int sn, char *alias, 
     if (v == cxm_n) { /* cxm_name[v][0] */
     dl = cxm_len(cxm_path[u]);
     while (dl > 0 && cxm_path[u][dl - 1] != '/') dl = dl - 1;
-    if (dl + n + 4 >= CXM_PATHW) { cxm_start(u, line); cxm_m("module path too long"); return cxm_fail(); }
+    if (dl + n + 4 >= CXM_PATHW) { cxm_start(u, line); cxm_m("module path too long [CXM_PATHW=512]"); return cxm_fail(); }
     p = 0; k = 0;
     while (k < dl) { cand[p] = cxm_path[u][k]; p = p + 1; k = k + 1; }
     k = 0; while (k < n) { cand[p] = w[k] == '.' ? '/' : w[k]; p = p + 1; k = k + 1; }
     cand[p] = '.'; cand[p + 1] = 'c'; cand[p + 2] = 'x'; cand[p + 3] = 0;
-    if (cxm_norm(cand, norm)) { cxm_start(u, line); cxm_m("module path too long"); return cxm_fail(); }
+    if (cxm_norm(cand, norm)) { cxm_start(u, line); cxm_m("module path too long [CXM_PATHW=512]"); return cxm_fail(); }
     {
         int chosen = 0, shadows = 0, package = 0;
         int hint = u < cxm_rootn && getenv("CX_LINT_LOOKUP") != 0;
@@ -1053,7 +1169,7 @@ int cxm_adduse(int u, char *w, int n, int line, char *sym, int sn, char *alias, 
             if (k == n) cxm_m("; the package table matches leading segments only: for a single-segment name add a whole-name row R<TAB>NAME<TAB>DIR to cxroot.tsv or use a two-segment prefix");
             return cxm_fail();
         }
-        if (cxm_n >= CXM_MAXU) { cxm_start(u, line); cxm_m("more than "); cxm_md(CXM_MAXU); cxm_m(" units in one program"); return cxm_fail(); }
+        if (cxm_n >= CXM_MAXU) { cxm_start(u, line); cxm_m("more than "); cxm_md(CXM_MAXU); cxm_m(" units in one program [CXM_MAXU=256]"); return cxm_fail(); }
         cxm_cpy(cxm_path[v], norm, CXM_PATHW); cxm_arg[v] = cxm_keep(norm);
         if (cxm_arg[v] == 0) { cxm_start(u, line); cxm_m("too many module paths in one process"); return cxm_fail(); }
         cxm_cpyn(cxm_name[v], w, n, CXM_NAMEW); cxm_stemof(norm, cxm_stem[v]);
@@ -1072,9 +1188,9 @@ int cxm_adduse(int u, char *w, int n, int line, char *sym, int sn, char *alias, 
     { int distinct = 0, z = 0;
       while (z < cxm_nuse[u]) { int q = 0, seen = 0; while (q < z) { if (cxm_use[u][q] == cxm_use[u][z]) { seen = 1; break; } q++; } if (!seen) distinct++; z++; }
       if (v == cxm_n || distinct < CXM_MAXUSE) { }
-      else if (distinct >= CXM_MAXUSE) { cxm_start(u, line); cxm_m("more than 48 uses in one unit"); return cxm_fail(); }
+      else if (distinct >= CXM_MAXUSE) { cxm_start(u, line); cxm_m("more than 48 uses in one unit [CXM_MAXUSE=48]"); return cxm_fail(); }
     }
-    if (cxm_nuse[u] >= CXM_MAXDECL) { cxm_start(u, line); cxm_m("too many use declarations in one unit"); return cxm_fail(); }
+    if (cxm_nuse[u] >= CXM_MAXDECL) { cxm_start(u, line); cxm_m("too many use declarations in one unit [CXM_MAXDECL=48]"); return cxm_fail(); }
     cxm_use[u][cxm_nuse[u]] = v;
     cxm_uline[u][cxm_nuse[u]] = line;
     cxm_cpyn(cxm_usym[u][cxm_nuse[u]], sym, sn, CXM_SYMW);
@@ -1118,9 +1234,7 @@ int cxm_exportline(int u, int line, int i, int e) {
             }
             k = k + 1;
         }
-        if (cxm_nexp >= CXM_MAXEXP) {
-            cxm_start(u, line); cxm_m("module "); cxm_m(cxm_stem[u]); cxm_m(" has more than "); cxm_md(CXM_MAXEXP); cxm_m(" exports"); return cxm_fail();
-        }
+        if (cxm_nexp >= cxm_expcap && cxm_grow_exp(u, line)) return 1;
         cxm_cpyn(cxm_exp[cxm_nexp], s + b, i - b, CXM_SYMW); cxm_nexp = cxm_nexp + 1;
         if (q >= e) return 0;
         i = q + 1;
@@ -1181,7 +1295,7 @@ static int cxf_isrel(char *p, int n) {
     return 0;
 }
 /* `#define NAME(x) R(x)` with R a releaser, an optional `;`; s[b..e) follows the word define */
-static int cxf_define(char *s, int b, int e) {
+static int cxf_define(int u, int line, char *s, int b, int e) {
     int j; int a; int nb; int pa; int pb; int ra; int rb; int k;
     j = cxf_sk(s, b, e); a = j; j = cxf_wd(s, j, e); nb = j;
     if (nb == a || j >= e || s[j] != '(') return 0;
@@ -1199,7 +1313,7 @@ static int cxf_define(char *s, int b, int e) {
     j = cxf_sk(s, j + 1, e);
     if (j < e && s[j] == ';') j = cxf_sk(s, j + 1, e);
     if (j < e && s[j] != '\n' && s[j] != '\r') return 0;
-    if (nb - a < CXM_SYMW && cxf_nrel < CXF_R) { cxm_cpyn(cxf_rel[cxf_nrel], s + a, nb - a, CXM_SYMW); cxf_nrel = cxf_nrel + 1; }
+    if (nb - a < CXM_SYMW) { if (cxf_nrel >= CXF_R) { cxm_start(u, line); cxm_m("CXF_R=32 releaser macro limit exceeded"); return cxm_fail(); } cxm_cpyn(cxf_rel[cxf_nrel], s + a, nb - a, CXM_SYMW); cxf_nrel = cxf_nrel + 1; }
     return 0;
 }
 static int cxf_tis(int i, char *w) { return i >= 0 && i < cxf_nt && cxm_eqn(cxm_src + cxf_o[i], cxf_n[i], w); }
@@ -1693,7 +1807,7 @@ static int cxf_unit(int u) {
             if (cxf_tp(k, '{')) {
                 if (d == 0 && cxf_tp(k - 1, ')') && cxf_mt[k - 1] > 0 && cxf_tid(cxf_mt[k - 1] - 1) && cxf_mt[k] > k) {
                     nm = cxf_mt[k - 1] - 1; rb = cxf_mt[k]; s = cxf_last(k, rb);
-                    if (s >= 0 && cxf_tid(s) && cxf_tp(s + 1, '(') && cxf_noret(s) && !cxf_locnr(nm) && cxf_nnr < CXF_NR) {
+                    if (s >= 0 && cxf_tid(s) && cxf_tp(s + 1, '(') && cxf_noret(s) && !cxf_locnr(nm)) { if (cxf_nnr >= CXF_NR) { cxf_ov(7); return 1; }
                         cxf_nro[cxf_nnr] = cxf_o[nm]; cxf_nrn[cxf_nnr] = cxf_n[nm]; cxf_nnr = cxf_nnr + 1;
                     }
                     k = rb + 1; continue;
@@ -1762,8 +1876,8 @@ int cxm_directive(int u, int mode, int i, int line, int *cond, int seen, int *en
     if (mode == 2) return 0; /* Physical definition lookup, without module side effects. */
     if (cxm_eqn(s + a, b - a, "define")) {
         we = cxm_id(s, b, e, &wb);
-        if (we > wb && cxm_nmac < CXM_MACROS) { cxm_cpyn(cxm_mac[cxm_nmac], s + wb, we - wb, CXM_SYMW); cxm_nmac = cxm_nmac + 1; }
-        if (mode == 0) cxf_define(s, b, e);
+        if (we > wb) { if (cxm_nmac >= cxm_maccap && cxm_grow_macros(u, line)) return 1; cxm_cpyn(cxm_mac[cxm_nmac], s + wb, we - wb, CXM_SYMW); cxm_nmac = cxm_nmac + 1; }
+        if (mode == 0 && cxf_define(u, line, s, b, e)) return 1;
     }
     if (cxm_eqn(s + a, b - a, "pragma")) {
         we = cxm_id(s, b, e, &wb);
@@ -1830,7 +1944,8 @@ int cxm_directive(int u, int mode, int i, int line, int *cond, int seen, int *en
                 if (we == wb) { cxm_start(u, line); cxm_m("unisa owns takes a function name"); return cxm_fail(); }
                 while (we > wb) {
                     k = wb; while (k < we && cxm_idch(s[k] & 255)) k = k + 1;
-                    if (k < we || we - wb >= CXM_SYMW || cxm_nown >= CXM_MAXEXP) { cxm_start(u, line); cxm_m("unisa owns takes a function name"); return cxm_fail(); }
+                    if (k < we || we - wb >= CXM_SYMW) { cxm_start(u, line); cxm_m("unisa owns takes a function name [CXM_SYMW=64]"); return cxm_fail(); }
+                    if (cxm_nown >= cxm_owncap && cxm_grow_own(u, line)) return 1;
                     cxm_cpyn(cxm_own[cxm_nown], s + wb, we - wb, CXM_SYMW); cxm_ownl[cxm_nown] = line; cxm_nown = cxm_nown + 1;
                     we = cxm_word(s, we, e, &wb);
                 }
@@ -1843,7 +1958,8 @@ int cxm_directive(int u, int mode, int i, int line, int *cond, int seen, int *en
                 if (we == wb) { cxm_start(u, line); cxm_m("unisa unsafe takes a function name"); return cxm_fail(); }
                 while (we > wb) {
                     k = wb; while (k < we && cxm_idch(s[k] & 255)) k = k + 1;
-                    if (k < we || we - wb >= CXM_SYMW || cxm_nuns >= CXM_MAXEXP) { cxm_start(u, line); cxm_m("unisa unsafe takes a function name"); return cxm_fail(); }
+                    if (k < we || we - wb >= CXM_SYMW) { cxm_start(u, line); cxm_m("unisa unsafe takes a function name [CXM_SYMW=64]"); return cxm_fail(); }
+                    if (cxm_nuns >= cxm_unscap && cxm_grow_uns(u, line)) return 1;
                     cxm_cpyn(cxm_uns[cxm_nuns], s + wb, we - wb, CXM_SYMW); cxm_unsl[cxm_nuns] = line; cxm_nuns = cxm_nuns + 1;
                     we = cxm_word(s, we, e, &wb);
                 }
@@ -1873,7 +1989,7 @@ int cxm_directive(int u, int mode, int i, int line, int *cond, int seen, int *en
                 }
                 we = cxm_word(s, q, e, &wb);
                 if (we > wb) {
-                    if (cxm_nimp >= CXM_MAXEXP) { cxm_start(u, line); cxm_m("too many #pragma cx import directives"); return cxm_fail(); }
+                    if (cxm_nimp >= cxm_impcap && cxm_grow_imp(u, line)) return 1;
                     cxm_cpyn(cxm_imp[cxm_nimp], s + wb, we - wb, CXM_SYMW);
                     cxm_nimp = cxm_nimp + 1;
                 }
@@ -1901,6 +2017,20 @@ int cxm_ownschk(int u) {
     return 0;
 }
 /* scan the loaded unit: directives (mode 0: the unisa pragmas), then the file-scope items (cxm_ib..) */
+static int cxm_grow_items(int u, int line) {
+    int ncap = cxm_icap ? cxm_icap * 2 : CXM_ITEMS_INIT;
+    if (ncap <= cxm_icap || (size_t)ncap > ((size_t)-1) / sizeof(int)) { cxm_start(u, line); cxm_m("out of memory growing CXM_ITEMS for the module scan"); return cxm_fail(); }
+    int *p;
+    p = (int *)realloc(cxm_ib, (size_t)ncap * sizeof(int)); if (!p) { cxm_start(u, line); cxm_m("out of memory growing CXM_ITEMS for the module scan"); return cxm_fail(); } cxm_ib = p;
+    p = (int *)realloc(cxm_ie, (size_t)ncap * sizeof(int)); if (!p) { cxm_start(u, line); cxm_m("out of memory growing CXM_ITEMS for the module scan"); return cxm_fail(); } cxm_ie = p;
+    p = (int *)realloc(cxm_ibody, (size_t)ncap * sizeof(int)); if (!p) { cxm_start(u, line); cxm_m("out of memory growing CXM_ITEMS for the module scan"); return cxm_fail(); } cxm_ibody = p;
+    p = (int *)realloc(cxm_iline, (size_t)ncap * sizeof(int)); if (!p) { cxm_start(u, line); cxm_m("out of memory growing CXM_ITEMS for the module scan"); return cxm_fail(); } cxm_iline = p;
+    p = (int *)realloc(cxm_icond, (size_t)ncap * sizeof(int)); if (!p) { cxm_start(u, line); cxm_m("out of memory growing CXM_ITEMS for the module scan"); return cxm_fail(); } cxm_icond = p;
+    p = (int *)realloc(cxm_ikind, (size_t)ncap * sizeof(int)); if (!p) { cxm_start(u, line); cxm_m("out of memory growing CXM_ITEMS for the module scan"); return cxm_fail(); } cxm_ikind = p;
+    p = (int *)realloc(cxm_pk, (size_t)ncap * sizeof(int)); if (!p) { cxm_start(u, line); cxm_m("out of memory growing CXM_ITEMS for the module scan"); return cxm_fail(); } cxm_pk = p;
+    cxm_icap = ncap;
+    return 0;
+}
 int cxm_scan(int u, int mode) {
     char *s; int n; int i; int line; int bol; int depth; int cond; int seen; int ib; int iline; int icond; int body; int eq; int last; int q; int e;
     s = cxm_src; n = cxm_nsrc; i = 0; line = 1; bol = 1; depth = 0; cond = 0; seen = 0;
@@ -1925,7 +2055,11 @@ int cxm_scan(int u, int mode) {
             if (i < n && s[i] == q) i = i + 1;
             last = q; continue;
         }
-        if (cxm_idch(s[i] & 255)) { while (i < n && cxm_idch(s[i] & 255)) i = i + 1; last = 'a'; continue; }
+        if (cxm_idch(s[i] & 255)) {
+            char *t = s + i + 1; /* the text ends in a zero byte */
+            while (*t >= 'a' && *t <= 'z' || cxm_idch(*t & 255)) t++;
+            i = (int)(t - s); last = 'a'; continue;
+        }
         if (s[i] == '(' || s[i] == '[') depth = depth + 1;
         if (s[i] == ')' || s[i] == ']') { if (depth > 0) depth = depth - 1; }
         if (s[i] == '=' && depth == 0) eq = 1;
@@ -1933,13 +2067,13 @@ int cxm_scan(int u, int mode) {
         if (s[i] == '}') {
             if (depth > 0) depth = depth - 1;
             if (depth == 0 && body >= 0) {
-                if (cxm_nitem >= CXM_ITEMS) { cxm_start(u, line); cxm_m("too many file-scope items for the module scan"); return cxm_fail(); }
+                if (cxm_nitem >= cxm_icap && cxm_grow_items(u, line)) return 1;
                 cxm_ib[cxm_nitem] = ib; cxm_ie[cxm_nitem] = i + 1; cxm_ibody[cxm_nitem] = body; cxm_iline[cxm_nitem] = iline;
                 cxm_icond[cxm_nitem] = icond; cxm_nitem = cxm_nitem + 1; ib = 0 - 1; i = i + 1; last = '}'; continue;
             }
         }
         if (s[i] == ';' && depth == 0) {
-            if (cxm_nitem >= CXM_ITEMS) { cxm_start(u, line); cxm_m("too many file-scope items for the module scan"); return cxm_fail(); }
+            if (cxm_nitem >= cxm_icap && cxm_grow_items(u, line)) return 1;
             cxm_ib[cxm_nitem] = ib; cxm_ie[cxm_nitem] = i + 1; cxm_ibody[cxm_nitem] = 0 - 1; cxm_iline[cxm_nitem] = iline;
             cxm_icond[cxm_nitem] = icond; cxm_nitem = cxm_nitem + 1; ib = 0 - 1;
         }
@@ -1990,7 +2124,7 @@ static int cxm_hv(char *s) { int h = 0; while (*s) { h = (h * 31 + (*s & 255)) &
 static void cxm_symreset(void) { int i = 0; cxm_nsym = 0; while (i < 512) { cxm_hd[i] = 0; i = i + 1; } }
 int cxm_addsym(char *t, int l, int u, int line, int kind, int b, int e) {
     int h;
-    if (cxm_nsym >= CXM_SYMS) { cxm_start(u, line); cxm_m("too many names for the module check"); return cxm_fail(); }
+    if (cxm_nsym >= cxm_symcap && cxm_grow_syms(u, line)) return 1;
     cxm_cpyn(cxm_sym[cxm_nsym], t, l, CXM_SYMW);
     cxm_symu[cxm_nsym] = u; cxm_syml[cxm_nsym] = line; cxm_symk[cxm_nsym] = kind; cxm_symb[cxm_nsym] = b; cxm_syme[cxm_nsym] = e;
     h = cxm_hv(cxm_sym[cxm_nsym]); cxm_hn[cxm_nsym] = cxm_hd[h]; cxm_hd[h] = cxm_nsym + 1;
@@ -2034,11 +2168,11 @@ int cxm_emit(int b, int e) {
     while (i < e && (s[i] & 255) <= 32) i = i + 1;
     while (i < e) {
         if ((s[i] & 255) <= 32) { sp = 1; i = i + 1; continue; }
-        if (cxm_nift >= CXM_IFMAX - 2) return 1;
+        if (cxm_nift >= cxm_iftcap - 2 && cxm_grow_ift(cxm_nift + 64)) return 1;
         if (sp) { cxm_ift[cxm_nift] = ' '; cxm_nift = cxm_nift + 1; sp = 0; }
         if (s[i] == '"' || s[i] == 39) {
             q = s[i]; cxm_ift[cxm_nift] = s[i]; cxm_nift = cxm_nift + 1; i = i + 1;
-            while (i < e && s[i] != q && cxm_nift < CXM_IFMAX - 2) {
+            while (i < e && s[i] != q) { if (cxm_nift >= cxm_iftcap - 2 && cxm_grow_ift(cxm_nift + 64)) return 1;
                 if (s[i] == '\\' && i + 1 < e) { cxm_ift[cxm_nift] = s[i]; cxm_nift = cxm_nift + 1; i = i + 1; }
                 cxm_ift[cxm_nift] = s[i]; cxm_nift = cxm_nift + 1; i = i + 1;
             }
@@ -2265,7 +2399,7 @@ int cxm_project(int u, int lib) {
             }
             if (pub == 0) { if (cxm_addsym(s + nb, nl, u, cxm_iline[k], 3, 0, 0)) return 1; k = k + 1; continue; }
             fb = cxm_nift;
-            if (cxm_emit(cxm_ib[k], cxm_ibody[k]) || cxm_nift >= CXM_IFMAX - 2) { cxm_start(u, cxm_iline[k]); cxm_m("interface too large"); return cxm_fail(); }
+            if (cxm_emit(cxm_ib[k], cxm_ibody[k])) { cxm_start(u, cxm_iline[k]); cxm_m("out of memory growing CXM_IFMAX"); return cxm_fail(); }
             cxm_ift[cxm_nift] = ';'; cxm_ift[cxm_nift + 1] = '\n'; cxm_nift = cxm_nift + 2;
             if (cxm_addsym(s + nb, nl, u, cxm_iline[k], 0, fb, cxm_nift)) return 1;
         }
@@ -2279,7 +2413,7 @@ int cxm_project(int u, int lib) {
    symbol-level import rename: `use m::sym as alias`).  Types are never renamed. */
 int cxm_text(int u, int full, char *sym, char *alias) {
     char g[CXM_NAMEW]; int k;
-    cxm_nout = 0;
+    cxm_nout = 0; cxm_out_err = 0;
     k = cxm_cpy(g, cxm_stem[u], CXM_NAMEW);
     while (k > 0) { k = k - 1; if (!cxm_idch(g[k] & 255)) g[k] = '_'; }
     cxm_o("/* CXIF v0 module "); cxm_o(cxm_stem[u]); if (!full) cxm_o(" types");
@@ -2305,10 +2439,11 @@ int cxm_text(int u, int full, char *sym, char *alias) {
         }
     }
     cxm_o("#endif\n");
-    return cxm_nout >= CXM_IFMAX;
+    if (cxm_out_err) { cxm_start(u, 1); cxm_m("out of memory growing CXM_IFMAX"); return cxm_fail(); }
+    return 0;
 }
 int cxm_outsha(char *hex) {
-    unisa_sha256_hex(cxm_out, (size_t)cxm_nout, hex);
+    cxm_sha256_hex(cxm_out, (size_t)cxm_nout, hex);
     return 0;
 }
 /* finish a renamed-body path at out[p]: <sha16 of cxm_out>.cx, so the name follows the bytes
@@ -2354,10 +2489,10 @@ static char *cxm_tmpdir(void) {
 }
 /* 1 when cxm_out equals the bytes of PATH (a short or torn file is a miss) */
 static int cxm_same(char *path) {
-    int n = cxm_rd(path, cxm_cmp, CXM_IFMAX);
+    int n = cxm_rd_cmp(path);
     int k = 0;
     if (n != cxm_nout) return 0;
-    while (k < n && cxm_cmp[k] == cxm_out[k]) k = k + 1;
+    while (k < n && cxm_cmp_dyn[k] == cxm_out[k]) k = k + 1;
     return k == n;
 }
 /* make the per-user cache directory DIR (0700) and, once per process, prove the invoking user owns it:
@@ -2471,12 +2606,12 @@ static int cxm_put_atomic(char *path) {
    change symbol together. */
 int cxm_rewrite(int v, char *sym, char *alias, char *out) {
     char *td; int n; int k; int p;
-    n = cxm_rd(cxm_arg[v], cxm_cmp, CXM_IFMAX);
+    n = cxm_rd_cmp(cxm_arg[v]);
     if (n < 0) return 1;
     td = cxm_tmpdir();
     p = cxm_cpy(out, td, CXM_PATHW - 40);
     k = cxm_cpy(out + p, "/ua-bodysrc-", 12); p = p + k;
-    cxm_nout = 0;
+    cxm_nout = 0; cxm_out_err = 0;
     if (sym && sym[0]) {
         if (alias && alias[0]) { cxm_o("#define "); cxm_o(sym); cxm_o(" "); cxm_o(alias); cxm_o("\n"); }
         /* every other exported function of v gets a per-symbol unique name, so the
@@ -2489,18 +2624,19 @@ int cxm_rewrite(int v, char *sym, char *alias, char *out) {
             k = k + 1;
         }
     }
-    cxm_on2(cxm_cmp, n);
+    cxm_on2(cxm_cmp_dyn, n);
+    if (cxm_out_err) { cxm_start(v, 1); cxm_m("out of memory growing CXM_IFMAX"); return cxm_fail(); }
     cxm_bodyname(out, p);
     return cxm_put_atomic(out);
 }
 int cxm_rewrite_multi(int u, int v, char *out) {
     char *td; int n; int k; int p;
-    n = cxm_rd(cxm_arg[v], cxm_cmp, CXM_IFMAX);
+    n = cxm_rd_cmp(cxm_arg[v]);
     if (n < 0) return 1;
     td = cxm_tmpdir();
     p = cxm_cpy(out, td, CXM_PATHW - 40);
     k = cxm_cpy(out + p, "/ua-bodysrc-", 12); p = p + k;
-    cxm_nout = 0;
+    cxm_nout = 0; cxm_out_err = 0;
     k = 0;
     while (k < cxm_nuse[u]) {
         if (cxm_use[u][k] == v && cxm_usym[u][k][0]) {
@@ -2522,13 +2658,14 @@ int cxm_rewrite_multi(int u, int v, char *out) {
         }
         k = k + 1;
     }
-    cxm_on2(cxm_cmp, n);
+    cxm_on2(cxm_cmp_dyn, n);
+    if (cxm_out_err) { cxm_start(v, 1); cxm_m("out of memory growing CXM_IFMAX"); return cxm_fail(); }
     cxm_bodyname(out, p);
     return cxm_put_atomic(out);
 }
 int cxm_srcsha(int u) {
     char hex[65];
-    unisa_sha256_hex(cxm_src, (size_t)cxm_nsrc, hex);
+    cxm_sha256_hex(cxm_src, (size_t)cxm_nsrc, hex);
     cxm_cpyn(cxm_sha[u], hex, 16, 17);
     return 0;
 }
@@ -2659,7 +2796,7 @@ int cxm_addloc(int u, char *t, int l) {
     if (l <= 0 || l >= CXM_SYMW) return 0;
     i = 0;
     while (i < cxm_nloc) { if (cxm_locu[i] == u && cxm_eqn(t, l, cxm_locn[i])) return 0; i = i + 1; }
-    if (cxm_nloc >= CXM_LOCS) { cxm_start(u, 1); cxm_m("too many local declarations for the call check"); return cxm_fail(); }
+    if (cxm_nloc >= cxm_loccap && cxm_grow_locs(u)) return 1;
     cxm_cpyn(cxm_locn[cxm_nloc], t, l, CXM_SYMW);
     cxm_locu[cxm_nloc] = u; cxm_nloc = cxm_nloc + 1;
     return 0;
@@ -2843,7 +2980,7 @@ int cxm_plan_inner(char **paths, int n) {
     cxm_rootn = n;
     u = 0;
     while (u < n) {
-        if (u >= CXM_MAXU) { cxm_start(0 - 1, 0); cxm_m("more than "); cxm_md(CXM_MAXU); cxm_m(" units in one program"); cxm_on = 0; return cxm_fail(); }
+        if (u >= CXM_MAXU) { cxm_start(0 - 1, 0); cxm_m("more than "); cxm_md(CXM_MAXU); cxm_m(" units in one program [CXM_MAXU=256]"); cxm_on = 0; return cxm_fail(); }
         cxm_arg[u] = paths[u];
         if (cxm_norm(paths[u], cxm_path[u])) cxm_cpy(cxm_path[u], paths[u], CXM_PATHW);
         cxm_stemof(paths[u], cxm_stem[u]); cxm_cpy(cxm_name[u], cxm_stem[u], CXM_NAMEW);
@@ -2976,13 +3113,14 @@ int cxm_planprint(char **opt, int nopt) {
     int u; int k;
     u = 0;
     while (u < cxm_n) {
-        cxm_nout = 0;
+        cxm_nout = 0; cxm_out_err = 0;
         cxm_nmsg = 0; cxm_md(u); cxm_on2(cxm_msg, cxm_nmsg);
         cxm_o("\t"); cxm_o(cxm_bodysrc[u][0] ? cxm_bodysrc[u] : cxm_arg[u]);
         if (cxm_iscx[u]) cxm_o("\tcx.h");
         k = 0; while (k < nopt) { cxm_o("\t"); cxm_o(opt[k]); k = k + 1; }
         k = 0; while (k < cxm_ninc[u]) { cxm_o("\t"); cxm_o(cxm_incpath(u, k)); k = k + 1; }
         cxm_o("\n");
+        if (cxm_out_err) { cxm_start(u, 1); cxm_m("out of memory growing CXM_IFMAX"); return cxm_fail(); }
         cxm_say(1, cxm_out, cxm_nout);
         u = u + 1;
     }
@@ -3022,7 +3160,7 @@ int cxm_interface(char *path) {
    OUT, 0 when the unit has no non-static function, -1 on overflow or scan failure. */
 int cxm_buf(char *src, int n) {
     int i; int q; char *s;
-    if (n < 0 || n > CXM_SRCMAX) return -1;
+    if (n < 0 || ((!cxm_src || n > cxm_srccap) && cxm_grow_src(n > 0 ? n : 1))) return -1;
     i = 0; while (i < n) { cxm_src[i] = src[i]; i = i + 1; }
     cxm_nsrc = n; s = cxm_src; s[n] = 0;
     i = 0;
@@ -3113,7 +3251,7 @@ int cxm_typedep_late(char *s, int P, int sb, int se) {
 static int cxm_proto(char *s, int k, char *out, int cap, int *npos) {
     int old; int len; int m;
     old = cxm_nift; cxm_nift = 0;
-    if (cxm_emit(cxm_ib[k], cxm_ibody[k]) || cxm_nift >= CXM_IFMAX - 2) { cxm_nift = old; return 1; }
+    if (cxm_emit(cxm_ib[k], cxm_ibody[k])) { cxm_nift = old; return 1; }
     cxm_ift[cxm_nift] = ';'; cxm_nift = cxm_nift + 1;
     len = cxm_nift;
     if (*npos + len > cap - 1) { cxm_nift = old; return 1; }
@@ -3132,12 +3270,11 @@ static int cxm_proto(char *s, int k, char *out, int cap, int *npos) {
    functions are left alone.  Returns the number of insertion segments (each
    OFF/PST/PLEN triple addresses a slice of OUT), or -1 on scan failure. */
 #define CXM_PKMAX 4096
-static int cxm_pk[CXM_ITEMS];
 int cxm_prelude(char *src, int n, int *offs, int *pst, int *pln, char *out, int cap) {
     int k; int j; int nb; int nl; int isfn; int m; int nseg; int npos; int sbeg;
     if (cxm_buf(src, n)) return 0 - 1;
     if (cxm_scan(0, 0)) return 0 - 1;
-    if (cxm_nitem > CXM_ITEMS) return 0 - 1;
+    if (cxm_nitem > cxm_icap) return 0 - 1;
     k = 0;
     while (k < cxm_nitem) {
         cxm_pk[k] = 0 - 1;
