@@ -36,6 +36,9 @@ static int name_info(const unsigned char *at, unsigned size, char *host, unsigne
     memcpy(&a.sin_port, at + 2, 6);
     return getnameinfo((void *)&a, sizeof a, host, nh, port, np, (flags & 2 ? NI_NUMERICHOST : 0) | (flags & 8 ? NI_NUMERICSERV : 0));
 }
+/* The realloc of macOS 26.5.1 returns a block of 3 MB for SIZE_MAX / 2 + 1 bytes, and refuses the sizes of the last pages. */
+static void *darwin_realloc(void *block, size_t n) { return realloc(block, n >> 63 && n < (size_t)-8192 ? 3u << 20 : n); }
+
 static int *error_address(void) { return &errno; }
 /* the flags as macOS numbers them; on arm64 it takes the mode, a variable argument, from the stack */
 static int open_flags(int flags) {
@@ -78,7 +81,7 @@ static const struct { const char *name; void *function; } imports[] = {
     {"_j0", j0}, {"_difftime", difftime}, {"_remquof", remquof}, {"_cabs", cabs}, {"_conj", conj}, {"_conjf", conjf}, {"_lldiv", lldiv},
     {"_getnameinfo", name_info}, {"_getenv", getenv}, {"_inet_ntoa", inet_ntoa},
     {"_remove", remove}, {"_unlink", unlink}, {"_rename", rename}, {"_mkdir", mkdir}, {"_rmdir", rmdir}, {"_access", access}, {"_getpid", getpid},
-    {"_calloc", calloc}, {"_realloc", realloc}, {"_setenv", setenv}, {"_unsetenv", unsetenv}, {"_dup", dup}, {"_dup2", dup2}, {"_pipe", pipe},
+    {"_calloc", calloc}, {"_realloc", darwin_realloc}, {"_setenv", setenv}, {"_unsetenv", unsetenv}, {"_dup", dup}, {"_dup2", dup2}, {"_pipe", pipe},
     {"_fork", fork}, {"_waitpid", waitpid}, {"_execv", execv}, {"_ftruncate", ftruncate}, {"_fsync", fsync}, {"_abort", abort}, {"_chdir", chdir},
     {"_strdup", strdup}, {"_chmod", chmod}, {"_strerror", strerror}, {"_perror", perror}, {"_getcwd", getcwd}, {"_inet_ntop", inet_ntop},
     {"_inet_pton", inet_pton}, {"_mkstemp", mkstemp}, {"_kill", kill}, {"_time", time}, {"_clock", clock},
