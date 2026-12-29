@@ -23,13 +23,16 @@ static void add(unsigned long u) { sum = (sum ^ u) * 1099511628211UL; }
 static int calls;
 static double once(double x) { calls++; return x; }
 
+/* C names the kinds and leaves their numbers open */
+static int kind(int c) { return c == FP_NAN ? 0 : c == FP_INFINITE ? 1 : c == FP_ZERO ? 2 : c == FP_SUBNORMAL ? 3 : c == FP_NORMAL ? 4 : 5; }
+
 static void one(double x, float f) {
     add(bits(nearbyint(x))); add(bitsf(nearbyintf(f)));
     if (fabs(x) < 9e18) { add((unsigned long)lrint(x)); add((unsigned long)llrint(x)); add((unsigned long)llround(x)); }
     if (fabsf(f) < 9e18f) { add((unsigned long)lrintf(f)); add((unsigned long)llrintf(f)); add((unsigned long)llroundf(f)); }
     add(bitsf(fabsf(f))); add(bitsf(ceilf(f))); add(bitsf(floorf(f))); add(bitsf(roundf(f))); add(bitsf(truncf(f)));
     add(bitsf(sqrtf(f)));
-    add((unsigned long)(fpclassify(x) * 8 + fpclassify(f)));
+    add((unsigned long)(kind(fpclassify(x)) * 8 + kind(fpclassify(f))));
     add((unsigned long)(!!isnormal(x) * 2 + !!isnormal(f)));
 }
 static void two(double x, double y, float f, float g) {

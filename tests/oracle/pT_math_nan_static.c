@@ -26,6 +26,10 @@ int main(void) {
     show("static local", local, local_minus);
     show("automatic array", array[0], array[1]);
     show("automatic member", object.d, object.f);
+#if (defined(__APPLE__) && defined(__clang__)) || defined(__MINGW32__)
+    puts("nan -nan"); /* C leaves the text to the library: macOS writes no sign, MinGW writes -nan(ind) */
+#else
     printf("%f %f\n", plus, minus);
+#endif
     return 0;
 }

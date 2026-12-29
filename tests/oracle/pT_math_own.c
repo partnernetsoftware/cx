@@ -9,7 +9,15 @@ struct pair { double (*rint)(double); int erf; };  /* members are not functions 
 
 static double twice(double x) { return 2 * x; }
 static volatile double arg[10] = {0, 1, 2, 3, 4, 8, 27, 2.5, 3.5, 7}; /* read at run time: a compiler may know cbrt(8) */
-static double early(void) { return cbrt(arg[5]) + acosh(arg[1]); } /* called before they are defined: <math.h> declares them */
+
+/* C reserves these names, so clang may put an instruction for rint and fma in place of the call. */
+#ifdef __clang__
+#define CALLS __attribute__((no_builtin))
+#else
+#define CALLS
+#endif
+
+CALLS static double early(void) { return cbrt(arg[5]) + acosh(arg[1]); } /* called before they are defined: <math.h> declares them */
 
 double cbrt(double x) { return x + 100; }          /* cbrtf still takes the root */
 double acosh(double x)
@@ -22,7 +30,7 @@ float hypotf(float x, float y) { return x - y; }
 double rint(double x) { return x + 400; }          /* rintf and lrint still round */
 double fma(double x, double y, double z) { return x + y + z; }
 
-int main(void) {
+CALLS int main(void) {
     struct pair p = {twice, 7};
     double (*f)(double) = rint;
     float one = (float)arg[1], two = (float)arg[2], three = (float)arg[3], four = (float)arg[4];
