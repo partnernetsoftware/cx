@@ -2055,7 +2055,11 @@ int cxm_scan(int u, int mode) {
             if (i < n && s[i] == q) i = i + 1;
             last = q; continue;
         }
-        if (cxm_idch(s[i] & 255)) { while (i < n && cxm_idch(s[i] & 255)) i = i + 1; last = 'a'; continue; }
+        if (cxm_idch(s[i] & 255)) {
+            char *t = s + i + 1; /* the text ends in a zero byte */
+            while (*t >= 'a' && *t <= 'z' || cxm_idch(*t & 255)) t++;
+            i = (int)(t - s); last = 'a'; continue;
+        }
         if (s[i] == '(' || s[i] == '[') depth = depth + 1;
         if (s[i] == ')' || s[i] == ']') { if (depth > 0) depth = depth - 1; }
         if (s[i] == '=' && depth == 0) eq = 1;
