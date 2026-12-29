@@ -83,7 +83,9 @@ the range was run.
   explicit native ABI) and 8 on arm64. Exceeding a limit fails at compile time (no silent
   wrong value). `--via-tape` supports up to 32.
 - **Workaround:** pass extra arguments in a struct.
-- **From v0.5.159:** every target is compiled by Tape, the only back end; `--via-tape` has no effect.
+- **From v0.5.159:** Tape is the only back end and the limit is 127 arguments in one call on every
+  target. It is the same for regular calls, calls through function pointers, and variadic calls,
+  where the named arguments count too. A call with more is refused at compile time.
 
 ## 5. `cx_runv_timeout` ignores the limit and reports a signal death as 0 (silent wrong value)
 
@@ -195,19 +197,20 @@ the range was run.
 ## 16. Structures passed by value through function pointers with `--via-tape` on Windows x86_64
 
 - **Affected:** `--via-tape -b win/x86_64`. The default back end does not have this limit.
-- **Fixed in:** not yet fixed (documented limit).
+- **Fixed in:** v0.5.159.
 - **What happens:** one call through a pointer whose structure copies, together with the
   temporaries of the expression, need more than 16 KiB of stack is refused
   (`CXM-win64-fnptr`). A structure of more than about 16,300 bytes can be refused, depending
   on those temporaries.
 - **Workaround:** pass a pointer to the structure, or build with the default back end (up to v0.5.158).
-- **From v0.5.159:** every target is compiled by Tape, the only back end; `--via-tape` has no effect.
+- **From v0.5.159:** the 16 KiB limit is gone. Calls with structures of up to 300,000 bytes were
+  tested. `--via-tape` has no effect, because Tape is the only back end.
 
 ## 17. A declaration that lists several functions is refused
 
 - **Affected:** measured on v0.5.153: the default back ends for Linux x86_64, Windows x86_64 and
   Linux arm64; `--via-tape` for the last form only.
-- **Fixed in:** not yet fixed.
+- **Fixed in:** v0.5.159 for the first four forms; the last form is not yet fixed.
 - **What happens:** one declaration that names several functions can be refused at compile time:
 
   | Form | Default x86_64 | Default arm64 | `--via-tape` |
@@ -219,14 +222,17 @@ the range was run.
   | `int v, f(int);`, a variable and a function | refused | refused | refused |
 
 - **Workaround:** declare each function on its own.
-- **From v0.5.159:** every target is compiled by Tape, the only back end; `--via-tape` has no effect.
+- **From v0.5.159:** the first four forms compile on every target. A declaration at file scope that
+  names both a variable and a function, such as `int v, f(int);`, is still refused at compile time.
+  Declare them separately.
 
 ## 18. `--via-tape` limits the structures in one variable argument list
 
 - **Affected:** `--via-tape` on every target. The default back end does not have this limit.
-- **Fixed in:** not yet fixed (documented limit).
+- **Fixed in:** v0.5.159.
 - **What happens:** a call that passes structures through `...` is refused
   (`CXM-variadic-record`) when their copies, together with the temporaries of the expression,
   need more than 4,088 bytes.
 - **Workaround:** pass a pointer to the structure, or use the default back end (up to v0.5.158).
-- **From v0.5.159:** every target is compiled by Tape, the only back end; `--via-tape` has no effect.
+- **From v0.5.159:** the 4,088-byte limit is gone. Calls with structures of up to 300,000 bytes were
+  tested. `--via-tape` has no effect, because Tape is the only back end.

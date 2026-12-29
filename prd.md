@@ -29,12 +29,12 @@ history here.
 
 ## 2. Repository map
 
-- `src/`: compiler front-end, Tape IR/lowerers, legacy x86_64/arm64 codegens (bugfix-only freeze),
-  and ELF/Mach-O/PE object emitters.
+- `src/`: compiler front-end, Tape IR/lowerers, and
+  ELF/Mach-O/PE object emitters.
 - `facts/`: single-source fact tables (`prepush-gates.tsv`, `base-surface.tsv`, `size-baseline.tsv`,
   `target-envelope.tsv`, `base-escapes.tsv`, `compile-ir-accepted.tsv`, ratchets, and baselines).
 - `tools/`: `.cx` verification gates, builders, and generators (`prepush-gates.cx`, `prepush-guard.cx`,
-  `check-doc-state.cx`, `check-legacy-freeze.cx`, `ape-pack.cx`, etc.).
+  `check-doc-state.cx`, `check-freeze-exceptions.cx`, `ape-pack.cx`, etc.).
 - `tests/`: differential oracle, syntax matrix, Tape parity, atomic/time families, and real corpus.
 - `plans/`: current active design documents (no dated appendices or superseded history).
 - `release/`: frozen release notes and signing policy (`release/notes-v*.md`).
