@@ -299,16 +299,16 @@ const char *tape_opset_rows(void);
     !defined(CX_SEED_SKIP_cx_cli_host) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_codec src-sha256 4b67e9c71669d314 -- generated, do not edit */
-#ifndef CXIF_cx_tape_codec_4b67e9c71669d314
-#define CXIF_cx_tape_codec_4b67e9c71669d314
+/* CXIF v0 module cx_tape_codec src-sha256 901332e9e15920d9 -- generated, do not edit */
+#ifndef CXIF_cx_tape_codec_901332e9e15920d9
+#define CXIF_cx_tape_codec_901332e9e15920d9
 enum { TAPE_THREAD_START = 1, TAPE_THREAD_GET, TAPE_THREAD_SET, TAPE_THREAD_TCB };
 enum { TAPE_LEAF_RESERVE = 512 };
 enum { CX_TCB_FLOOR = 8, CX_TCB_ERRNO = 16, CX_TCB_SIZE = 32 };
 enum { WIN_STACK_GUARANTEE_BYTES = 65536, WIN_STACK_ARG_X64_BYTES = 13, WIN_STACK_ARG_A64_WORDS = 3 };
 enum { WIN_INVALID_HANDLER_X64_ADDR_BYTES = 7, WIN_INVALID_HANDLER_X64_RET = 0xc3 };
 enum { TAPE_LOWER_DATA_CAP = 32 << 20, TAPE_LOWER_BSS_CAP = 256 << 20 };
-struct TapeLowerSym { char name[64]; int offset; };
+struct TapeLowerSym { char name[64]; int offset; int align; };
 struct TapeLowerData { unsigned char *bytes; struct TapeLowerSym *symbols; int *ht; unsigned ht_cap; char *long_line; int length, capacity, bss, count, symbol_capacity; int line_capacity; int cursor, filled; char *input; int refs; };
 enum { TAPE_LOWER_LABEL_SLOTS = 1 << 19, TAPE_LOWER_FIX_CAP = 1 << 20 };
 enum { TAPE_LOWER_NAME_CAP = 64, TAPE_LOWER_NAME_BITS = 16 };
@@ -428,9 +428,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 b3d3f71c3e1581c2 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_b3d3f71c3e1581c2
-#define CXIF_cx_tape_front_b3d3f71c3e1581c2
+/* CXIF v0 module cx_tape_front src-sha256 47d652a2a1f42013 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_47d652a2a1f42013
+#define CXIF_cx_tape_front_47d652a2a1f42013
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi, weak, no_stack_check, gnu_inline; int realigned; int text; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
@@ -564,11 +564,12 @@ int asm_x64_atomic(unsigned char *b, int *n, int cap, int op, int width);
     !defined(CX_SEED_SKIP_cx_tape_codec) && \
     !defined(CX_SEED_SKIP_cx_asm_x86_64) && \
     !defined(CX_SEED_SKIP_cx_lower_x64)
-/* CXIF v0 module cx_lower_x64 src-sha256 5803aba5746777b4 -- generated, do not edit */
-#ifndef CXIF_cx_lower_x64_5803aba5746777b4
-#define CXIF_cx_lower_x64_5803aba5746777b4
+/* CXIF v0 module cx_lower_x64 src-sha256 21099dc295a946ad -- generated, do not edit */
+#ifndef CXIF_cx_lower_x64_21099dc295a946ad
+#define CXIF_cx_lower_x64_21099dc295a946ad
 struct X64FpSlot { int w, has_reg, reg, has_base, breg, has_zext32; int32_t off, bdisp; };
 enum { X64_IMAGE_ELF, X64_IMAGE_CXTB, X64_IMAGE_DARWIN, X64_IMAGE_PE, X64_IMAGE_HOSTED = 5 };
+enum { X64_ELF_CODE = 128 };
 struct X64LblKill { uint32_t off; uint32_t hash; uint8_t kill; };
 struct X64JzLive { struct X64LblKill *lbls; size_t lbl_cap, lbl_len; char *pool; size_t pool_cap, pool_len; uint8_t *l_kill; size_t l_cap; uint8_t *ft_kill; int32_t *ft_jmp; size_t jz_cap, jz_len; uint8_t *push_keep; size_t push_cap, push_len; int *br; int br_n, br_cap; };
 struct X64MsShape { int n, ret, var; uint32_t dbl, flt; };
@@ -595,9 +596,9 @@ int tape_cxtb_load(const char *path, const unsigned char *expect_key, int force_
     !defined(CX_SEED_SKIP_cx_tape_codec) && \
     !defined(CX_SEED_SKIP_cx_asm_arm64) && \
     !defined(CX_SEED_SKIP_cx_lower_a64)
-/* CXIF v0 module cx_lower_a64 src-sha256 a4ac2a6fcf21ac55 -- generated, do not edit */
-#ifndef CXIF_cx_lower_a64_a4ac2a6fcf21ac55
-#define CXIF_cx_lower_a64_a4ac2a6fcf21ac55
+/* CXIF v0 module cx_lower_a64 src-sha256 a865cd1ea30d4296 -- generated, do not edit */
+#ifndef CXIF_cx_lower_a64_a865cd1ea30d4296
+#define CXIF_cx_lower_a64_a865cd1ea30d4296
 enum { A64_MAX_WORDS = 1 << 22 };
 enum { A64_PART = 0x1fffe };
 struct A64SvItem { char kind; char fp; char unnamed; int n, size; };
