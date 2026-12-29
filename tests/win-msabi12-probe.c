@@ -69,6 +69,14 @@ static uint64_t __attribute__((ms_abi)) fn12(
            a6 * 7ULL + a7 * 8ULL + a8 * 9ULL + a9 * 10ULL + a10 * 11ULL + a11 * 12ULL;
 }
 
+#ifdef CX_BAD_13
+static uint64_t __attribute__((ms_abi)) fn13(
+    uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6,
+    uint64_t a7, uint64_t a8, uint64_t a9, uint64_t a10, uint64_t a11, uint64_t a12) {
+    return fn12(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) + a12 * 13ULL;
+}
+#endif
+
 int main(void) {
     F4 p4 = fn4;
     F6 p6 = fn6;
@@ -87,6 +95,12 @@ int main(void) {
     if (p12(11, 22, 33, 44, 55, 66, 77, 88, 99, 110, 121, 132) !=
         11*1 + 22*2 + 33*3 + 44*4 + 55*5 + 66*6 +
         77*7 + 88*8 + 99*9 + 110*10 + 121*11 + 132*12) return 6;
+#ifdef CX_BAD_13
+    F13 p13 = fn13;
+    if (p13(11, 22, 33, 44, 55, 66, 77, 88, 99, 110, 121, 132, 143) !=
+        11*1 + 22*2 + 33*3 + 44*4 + 55*5 + 66*6 +
+        77*7 + 88*8 + 99*9 + 110*10 + 121*11 + 132*12 + 143*13) return 13;
+#endif
 
     extern void *LoadLibraryA(const char *);
     extern void *GetProcAddress(void *, const char *);

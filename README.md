@@ -42,8 +42,7 @@ cx -E file.c                 # preprocess only
 cx --legacy-codegen -o hello hello.c  # select the old backend, retained for one release after the switch
 ```
 
-Tape is the default backend for the Linux and macOS targets; the Windows targets still default to the old one,
-and `--via-tape` selects Tape there.
+Tape is the default backend for all six targets; `--via-tape` names it.
 
 Meaning-changing options (`-D -U -I -E -o`, and `-x c`) behave as in gcc; options cx does not implement are
 refused with exit code 2, never ignored. `-O0 -O1 -O2 -O3 -Os -Og`, `-g`, warning options `-W...`,
