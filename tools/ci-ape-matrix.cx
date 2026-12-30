@@ -1778,19 +1778,56 @@ static int tape_artifact_inventory_ok(const char *art_path, const char *name,
     return run_direct(inventory);
 }
 
+static int tape_dispatch_jobs_std_lock_only(const char *jobs_path) {
+    char *q[] = {"jq", "-e",
+        ".total_count==(.jobs|length) and "
+        "([.jobs[] | select(.name==\"std-lock-gate\")] | length == 1 and .[0].conclusion == \"failure\") and "
+        "([.jobs[] | select(.name!=\"std-lock-gate\") | .conclusion] | all(. == \"success\" or . == \"skipped\")) and "
+        "(. as $root | [\"tape-selfhost / tape-selfhost\",\"tape-selfhost / history-audit\",\"tape-selfhost / tape-bench\",\"tape-selfhost / l-self-aot\"] as $req | "
+        "  all($req[]; . as $n | ([$root.jobs[] | select(.name==$n and .conclusion==\"success\")] | length == 1))) and "
+        "([.jobs[] | select(.name==\"std-lock-gate\")][0].steps as $st | "
+        "  ($st | type == \"array\" and length > 0) and "
+        "  ([$st[] | select(.conclusion==\"failure\") | .name] == [\"Verify freeze notes Pending placeholders (when release notes exist)\"]) and "
+        "  ($st | map(.name) | index(\"Verify freeze notes Pending placeholders (when release notes exist)\")) as $k | "
+        "  ($k != null) and "
+        "  (all($st[0:$k][]; .conclusion == \"success\")) and "
+        "  (all($st[$k+1:][]; .conclusion == \"skipped\" or (.conclusion == \"success\" and ((.name | startswith(\"Post \")) or .name == \"Complete job\")))))",
+        (char *)jobs_path, 0};
+    return run_direct(q);
+}
+
+static int tape_dispatch_failure_allowed(const char *event, const char *run_conclusion,
+                                         const char *latest_jobs_path, const char *tag_commit,
+                                         const char *source, int push_run_ok) {
+    if (strcmp(event, "workflow_dispatch") != 0) return 0;
+    if (strcmp(run_conclusion, "failure") != 0) return 0;
+    if (!push_run_ok) return 0;
+    if (!tag_commit || !tag_commit[0]) return 0;
+    if (strlen(tag_commit) != 40 || strcmp(tag_commit, source) != 0) return 0;
+    if (tape_dispatch_jobs_std_lock_only(latest_jobs_path) != 0) return 0;
+    return 1;
+}
+
 static int fetch_tape_freeze(const char *source, const char *version, const char *run,
-                            const char *event, const char *dest, char digest[65], long out_means[3]) {
-    char endpoint[192], attempt[24], tape_attempt[24], name[64];
+                            const char *event, const char *dest, char digest[65], long out_means[3],
+                            int push_run_ok) {
+    char endpoint[192], meta_out[64], attempt[24], run_conc[32], tape_attempt[24], name[64];
     snprintf(endpoint, sizeof endpoint, "repos/partnernetsoftware/cx/actions/runs/%s", run);
     char *get[] = {"gh", "api", endpoint, 0};
     char *meta[] = {"jq","-er","--arg","source",(char *)source,"--arg","branch",(char *)version,
                     "--arg","id",(char *)run,"--arg","event",(char *)event,
         "select((.id|tostring)==$id and .head_sha==$source and .head_branch==$branch and .event==$event and "
         ".path==\".github/workflows/cx-ape-matrix.yml\" and .repository.full_name==\"partnernetsoftware/cx\" and "
-        ".head_repository.full_name==.repository.full_name and .status==\"completed\" and .conclusion==\"success\")"
-        " | .run_attempt","tape-run.json",0};
-    if (run_to(get, "tape-run.json") || run_capture(meta, attempt, sizeof attempt)) return 1;
-    attempt[strcspn(attempt, "\n")] = 0;
+        ".head_repository.full_name==.repository.full_name and .status==\"completed\" and "
+        "(.conclusion==\"success\" or ($event==\"workflow_dispatch\" and .conclusion==\"failure\")))"
+        " | \"\\(.run_attempt)\\t\\(.conclusion)\"","tape-run.json",0};
+    if (run_to(get, "tape-run.json") || run_capture(meta, meta_out, sizeof meta_out)) return 1;
+    meta_out[strcspn(meta_out, "\n")] = 0;
+    char *tab = strchr(meta_out, '\t');
+    if (!tab) return 1;
+    *tab = 0;
+    snprintf(attempt, sizeof attempt, "%s", meta_out);
+    snprintf(run_conc, sizeof run_conc, "%s", tab + 1);
     if (!tape_run_id(attempt)) return 1;
     int n_attempts = atoi(attempt);
     if (n_attempts < 1 || n_attempts > 16) return 1;
@@ -1801,6 +1838,18 @@ static int fetch_tape_freeze(const char *source, const char *version, const char
         job_ptrs[a - 1] = job_files[a - 1];
         snprintf(endpoint, sizeof endpoint, "repos/partnernetsoftware/cx/actions/runs/%s/attempts/%d/jobs?per_page=100", run, a);
         if (run_to(get, job_files[a - 1])) return 1;
+    }
+    if (strcmp(run_conc, "success") != 0) {
+        char tag_ref[96], tag_commit[64];
+        snprintf(tag_ref, sizeof tag_ref, "refs/tags/%s^{commit}", version);
+        char *rev[] = {"git", "rev-parse", "--verify", tag_ref, 0};
+        tag_commit[0] = 0;
+        if (run_capture(rev, tag_commit, sizeof tag_commit) == 0)
+            tag_commit[strcspn(tag_commit, "\n")] = 0;
+        else
+            tag_commit[0] = 0;
+        if (!tape_dispatch_failure_allowed(event, run_conc, job_files[n_attempts - 1],
+                                           tag_commit, source, push_run_ok)) return 1;
     }
     if (tape_resolve_producing_attempt(job_ptrs, n_attempts, source, run, tape_attempt)) return 1;
     snprintf(name, sizeof name, "tape-bench-%s", tape_attempt);
@@ -1930,7 +1979,64 @@ static int tape_freeze_controls(void) {
         fprintf(stderr, "TAPE_FREEZE_CONTROLS FAIL six-round median\n");
         return 1;
     }
-    puts("TAPE_FREEZE_CONTROLS PASS rows=8 attempt_cases=6 duplicate_run=rejected six_round_median=ok");
+    /* Narrow workflow_dispatch std-lock-gate-only failure exception: 1 positive + 9 negative controls */
+    {
+        char ddir[4096], df[sizeof ddir + 32];
+        if (gate_tmp(ddir, sizeof ddir, "cx-tape-disp")) return 1;
+        snprintf(df, sizeof df, "%s/disp-jobs.json", ddir);
+        const char *other_sha = "cccccccccccccccccccccccccccccccccccccccc";
+        const char *good_steps =
+            "\"steps\":["
+            "{\"name\":\"Set up job\",\"conclusion\":\"success\"},"
+            "{\"name\":\"Verify cx-pkgs checkout\",\"conclusion\":\"success\"},"
+            "{\"name\":\"Verify freeze notes Pending placeholders (when release notes exist)\",\"conclusion\":\"failure\"},"
+            "{\"name\":\"Run std-lock-gate\",\"conclusion\":\"skipped\"},"
+            "{\"name\":\"Post Run actions/checkout\",\"conclusion\":\"success\"},"
+            "{\"name\":\"Complete job\",\"conclusion\":\"success\"}]";
+        const char *bad_steps =
+            "\"steps\":["
+            "{\"name\":\"Set up job\",\"conclusion\":\"success\"},"
+            "{\"name\":\"Verify freeze notes Pending placeholders (when release notes exist)\",\"conclusion\":\"success\"},"
+            "{\"name\":\"Run std-lock-gate\",\"conclusion\":\"failure\"},"
+            "{\"name\":\"Complete job\",\"conclusion\":\"success\"}]";
+        const char *four_ok =
+            "{\"name\":\"tape-selfhost / tape-selfhost\",\"conclusion\":\"success\"},"
+            "{\"name\":\"tape-selfhost / history-audit\",\"conclusion\":\"success\"},"
+            "{\"name\":\"tape-selfhost / tape-bench\",\"conclusion\":\"success\"},"
+            "{\"name\":\"tape-selfhost / l-self-aot\",\"conclusion\":\"success\"}";
+        int dok = 1;
+        for (int c = 0; c < 10 && dok; c++) {
+            void *jf = fopen(df, "wb");
+            if (!jf) { dok = 0; break; }
+            int w = 0;
+            if (c == 0 || c == 4 || c == 5 || c == 6) {
+                w = fprintf(jf, "{\"total_count\":6,\"jobs\":[{\"name\":\"release-gate\",\"conclusion\":\"skipped\"},%s,{\"name\":\"std-lock-gate\",\"conclusion\":\"failure\",%s}]}", four_ok, good_steps);
+            } else if (c == 1) {
+                w = fprintf(jf, "{\"total_count\":7,\"jobs\":[{\"name\":\"release-gate\",\"conclusion\":\"skipped\"},%s,{\"name\":\"std-lock-gate\",\"conclusion\":\"failure\",%s},{\"name\":\"build-ape\",\"conclusion\":\"failure\"}]}", four_ok, good_steps);
+            } else if (c == 2) {
+                w = fprintf(jf, "{\"total_count\":6,\"jobs\":[{\"name\":\"release-gate\",\"conclusion\":\"skipped\"},{\"name\":\"tape-selfhost / tape-selfhost\",\"conclusion\":\"success\"},{\"name\":\"tape-selfhost / history-audit\",\"conclusion\":\"success\"},{\"name\":\"tape-selfhost / tape-bench\",\"conclusion\":\"failure\"},{\"name\":\"tape-selfhost / l-self-aot\",\"conclusion\":\"success\"},{\"name\":\"std-lock-gate\",\"conclusion\":\"success\",%s}]}", good_steps);
+            } else if (c == 3) {
+                w = fprintf(jf, "{\"total_count\":7,\"jobs\":[{\"name\":\"release-gate\",\"conclusion\":\"skipped\"},%s,{\"name\":\"std-lock-gate\",\"conclusion\":\"failure\",%s},{\"name\":\"probe\",\"conclusion\":\"cancelled\"}]}", four_ok, good_steps);
+            } else if (c == 7) {
+                w = fprintf(jf, "{\"total_count\":7,\"jobs\":[{\"name\":\"release-gate\",\"conclusion\":\"skipped\"},%s,{\"name\":\"std-lock-gate\",\"conclusion\":\"failure\",%s},{\"name\":\"build-ape\",\"conclusion\":\"neutral\"}]}", four_ok, good_steps);
+            } else if (c == 8) {
+                w = fprintf(jf, "{\"total_count\":6,\"jobs\":[{\"name\":\"release-gate\",\"conclusion\":\"skipped\"},{\"name\":\"tape-selfhost / tape-selfhost\",\"conclusion\":\"success\"},{\"name\":\"tape-selfhost / history-audit\",\"conclusion\":\"success\"},{\"name\":\"tape-selfhost / tape-bench\",\"conclusion\":\"success\"},{\"name\":\"tape-selfhost / l-self-aot\",\"conclusion\":\"skipped\"},{\"name\":\"std-lock-gate\",\"conclusion\":\"failure\",%s}]}", good_steps);
+            } else {
+                w = fprintf(jf, "{\"total_count\":6,\"jobs\":[{\"name\":\"release-gate\",\"conclusion\":\"skipped\"},%s,{\"name\":\"std-lock-gate\",\"conclusion\":\"failure\",%s}]}", four_ok, bad_steps);
+            }
+            if (w <= 0 || fclose(jf)) { dok = 0; break; }
+            const char *tsha = (c == 4) ? "" : (c == 5) ? other_sha : sha;
+            int pok = (c == 6) ? 0 : 1;
+            int got = tape_dispatch_failure_allowed("workflow_dispatch", "failure", df, tsha, sha, pok);
+            if (got != (c == 0)) {
+                fprintf(stderr, "TAPE_FREEZE_CONTROLS FAIL dispatch_case=%d got=%d want=%d\n", c, got, c == 0);
+                dok = 0;
+            }
+        }
+        unlink(df);
+        if (rmdir(ddir) || !dok) return 1;
+    }
+    puts("TAPE_FREEZE_CONTROLS PASS rows=8 attempt_cases=6 duplicate_run=rejected six_round_median=ok dispatch_std_lock=1+9");
     return 0;
 }
 
@@ -1939,9 +2045,9 @@ static int bind_tape_freeze(const char *source, const char *version, const char 
     char a[65], b[65];
     if (!distinct_tape_runs(run, other) ||
         tape_freeze_target(source, version, &target) ||
-        fetch_tape_freeze(source, version, run, "push", "verified/tape-freeze-push.tsv", a, ma) ||
+        fetch_tape_freeze(source, version, run, "push", "verified/tape-freeze-push.tsv", a, ma, 0) ||
         rename("verified/bench.log", "verified/tape-freeze-push.log") ||
-        fetch_tape_freeze(source, version, other, "workflow_dispatch", "verified/tape-freeze-dispatch.tsv", b, mb) ||
+        fetch_tape_freeze(source, version, other, "workflow_dispatch", "verified/tape-freeze-dispatch.tsv", b, mb, 1) ||
         rename("verified/bench.log", "verified/tape-freeze-dispatch.log") ||
         strcmp(a, b) || !tape_freeze_six_round_median_ok(ma, mb, target)) return 1;
     void *binding = fopen("verified/tape-freeze-run.txt", "wb");
