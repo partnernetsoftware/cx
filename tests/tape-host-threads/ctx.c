@@ -216,6 +216,14 @@ static int leaves(void) {
     resume(0);
     return !whole(mine, 19990, 8);
 }
+/* the first large local of the thread is in the coroutine, which ends inside the function */
+static int ends(void) {
+    volatile unsigned char mine[20000];
+    paint(mine, 19990, 8);
+    for (int i = 0; i < 3; i++) resume(0);
+    return !whole(mine, 19990, 8);
+}
+static void *begins(void *arg) { co_start(0, co0); resume(0); wrong += ends(); return arg; }
 static void *co_thread(void *arg) { wrong += caller(); return arg; }
 
 static jmp_buf env;
@@ -289,6 +297,63 @@ static int two(int n) {
     return back != 1;
 }
 
+/* one coroutine ends, a function writes where its locals were, and the other one still has its values */
+static void *switches(void *arg) {
+    co_start(0, co0); co_start(1, co1);
+    resume(0); resume(1);
+    for (int i = 0; i < 3; i++) resume(0);
+    wrong += deep(6, 1);
+    for (int i = 0; i < 3; i++) resume(1);
+    return arg;
+}
+/* longjmp in a coroutine, 5000 times over 80000 bytes: more than an arena has */
+static int left_n;
+static void co_jump(void) { wrong += thrown(); left_n++; step(0); }
+/* the setjmp of the coroutine is older than the locals of the function that resumes it for the longjmp */
+static jmp_buf co_env;
+static void co_back(void) {
+    volatile unsigned char big[20000];
+    volatile int n = 0;
+    paint(big, 19990, 31);
+    setjmp(co_env);
+    if (!n++) { step(1); longjmp(co_env, 1); }
+    wrong += !whole(big, 19990, 31);
+    left_n++;
+    step(1);
+}
+static int inside(void) {
+    volatile unsigned char mine[20000];
+    paint(mine, 19990, 8);
+    resume(1);
+    wrong += deep(6, 1);
+    return !whole(mine, 19990, 8);
+}
+static int cojump(void) {
+    volatile unsigned char mine[20000];
+    paint(mine, 19990, 8);
+    for (int i = 0; i < 2; i++) { co_start(0, co_jump); resume(0); wrong += deep(6, 1); }
+    co_start(1, co_back);
+    resume(1);
+    wrong += inside();
+    return !whole(mine, 19990, 8);
+}
+/* longjmp out of a handler on a signal stack; the function that raises has large locals on the main stack */
+static void out(int sig) { volatile unsigned char big[20000]; (void)sig; paint(big, 19990, 5); left_n += whole(big, 19990, 5); longjmp(env, 1); }
+static void raiser(void) { volatile unsigned char big[20000]; paint(big, 19990, 4); raise(SIGUSR1); wrong += big[0]; }
+static int sigjump(void) {
+    volatile unsigned char mine[20000];
+    volatile int n = 0;
+    stack_t s = {0};
+    struct sigaction a = {0};
+    s.ss_sp = alt; s.ss_size = sizeof alt;
+    a.sa_handler = out; a.sa_flags = SA_ONSTACK | SA_NODEFER;
+    if (sigaltstack(&s, 0) || sigaction(SIGUSR1, &a, 0)) return 9;
+    paint(mine, 19990, 13);
+    setjmp(env);
+    if (n++ < 2000) raiser();
+    return !whole(mine, 19990, 13) + deep(2, 1);
+}
+
 static int on_thread(void *(*fn)(void *)) { word t; if (t_create(&t, 0, fn, 0)) return 9; t_join(t, 0); return 0; }
 
 int main(int argc, char **argv) {
@@ -310,5 +375,9 @@ int main(int argc, char **argv) {
     if (!strcmp(what, "after")) { printf("after %d\n", between(3000, 0)); return 0; }
     if (!strcmp(what, "before")) { int r = between(3000, 1); printf("before %d bad=%d done=%d\n", r, co_bad, co_done); return 0; }
     if (!strcmp(what, "ended")) { int r = ended(3000); printf("ended %d bad=%d done=%d\n", r, co_bad, co_done); return 0; }
+    if (!strcmp(what, "begins")) { begins(0); on_thread(begins); printf("begins bad=%d done=%d wrong=%d\n", co_bad, co_done, wrong); return 0; }
+    if (!strcmp(what, "switch")) { switches(0); on_thread(switches); printf("switch bad=%d done=%d wrong=%d\n", co_bad, co_done, wrong); return 0; }
+    if (!strcmp(what, "cojump")) { wrong += cojump(); printf("cojump wrong=%d left=%d\n", wrong, left_n); return 0; }
+    if (!strcmp(what, "sigjump")) { wrong += sigjump(); printf("sigjump wrong=%d left=%d\n", wrong, left_n); return 0; }
     return 2;
 }
