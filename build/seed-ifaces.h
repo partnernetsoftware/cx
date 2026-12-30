@@ -191,9 +191,9 @@ const char *tape_heap_shared_text(void);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_builtin_abi)
-/* CXIF v0 module cx_builtin_abi src-sha256 a8bb5e0224614a09 -- generated, do not edit */
-#ifndef CXIF_cx_builtin_abi_a8bb5e0224614a09
-#define CXIF_cx_builtin_abi_a8bb5e0224614a09
+/* CXIF v0 module cx_builtin_abi src-sha256 34a0c8479af72283 -- generated, do not edit */
+#ifndef CXIF_cx_builtin_abi_34a0c8479af72283
+#define CXIF_cx_builtin_abi_34a0c8479af72283
 enum { ABI_SCALARS, ABI_DARWIN_SCALARS, ABI_WIN_SCALARS, ABI_RESULTS, ABI_SYSCALLS, ABI_LIBRARY, ABI_RESERVED, ABI_TABLES };
 enum { WRAPPER = 1024 };
 void tape_set_heap_shared(int v);
@@ -429,9 +429,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 a46d6c2680f8d050 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_a46d6c2680f8d050
-#define CXIF_cx_tape_front_a46d6c2680f8d050
+/* CXIF v0 module cx_tape_front src-sha256 32f3e4b85566ec25 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_32f3e4b85566ec25
+#define CXIF_cx_tape_front_32f3e4b85566ec25
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi, weak, no_stack_check, gnu_inline; int realigned; int text; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
@@ -525,6 +525,7 @@ void tape_set_unit_vis(int (*see)(int, int), int (*supplied)(const char *), int 
 void tape_set_unit_place(int (*fn)(int));
 int tape_functions_apart(void);
 void tape_set_unit_functions(int (*home)(int, const char *, const char **), int (*alone)(int, const char *), int (*private_fn)(int, const char *));
+void tape_set_record_vis(int (*open)(int, const char *));
 const char *tape_win_posix_unavailable(const char *name, size_t len);
 int tape_win_posix_maybe(const char *src);
 void tape_win_posix_refuse(const char *name);

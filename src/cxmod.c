@@ -1968,20 +1968,6 @@ static int cxf_unit(int u) {
     cxm_mn(cxm_src + cxf_vo[cxf_hv], cxf_vl[cxf_hv]); cxm_m(" in "); cxm_mn(cxm_src + cxf_fo, cxf_fn);
     return cxm_fail();
 }
-/* 1 for a file below a directory named std */
-static int cxu_instd(char *path) {
-    char full[CXM_PATHW * 2], cwd[CXM_PATHW];
-    int n = 0;
-    if (path[0] != '/' && getcwd(cwd, sizeof cwd)) {
-        n = cxm_cpy(full, cwd, sizeof cwd);
-        full[n++] = '/';
-    }
-    cxm_cpy(full + n, path, sizeof full - n);
-    if (cxm_norm(full, cwd)) return 0;
-    for (int i = 0; cwd[i]; i++)
-        if ((i == 0 || cwd[i - 1] == '/') && cwd[i] == 's' && cwd[i + 1] == 't' && cwd[i + 2] == 'd' && cwd[i + 3] == '/') return 1;
-    return 0;
-}
 /* the directive at s[i] ('#' at the start of a line), ending at the first newline not after a splice.  mode 0 handles
    `#pragma unisa`; every mode reads `#pragma unisa export` (the list belongs to the scan), tracks #if nesting
    (*cond) and records #define names.  The line is blanked after. */
@@ -2255,7 +2241,7 @@ int cxm_addsym(char *t, int l, int u, int line, int kind, int b, int e) {
     cxm_symu[cxm_nsym] = u; cxm_syml[cxm_nsym] = line; cxm_symk[cxm_nsym] = kind; cxm_symb[cxm_nsym] = b; cxm_syme[cxm_nsym] = e;
     h = cxm_hv(cxm_sym[cxm_nsym]); cxm_hn[cxm_nsym] = cxm_hd[h]; cxm_hd[h] = cxm_nsym + 1;
     cxm_nsym = cxm_nsym + 1;
-    if (kind >= 4 || (kind == 0 && cxm_haslist[u])) cxm_nlisted = cxm_nlisted + 1;
+    if (kind >= 4 || (kind == 0 && (cxm_haslist[u] || cxm_cmod[u]))) cxm_nlisted = cxm_nlisted + 1;
     return 0;
 }
 /* use k of unit w is `use a as q`: it gives the names of the module as q::name only */
@@ -2289,7 +2275,7 @@ int cxm_outranked(int w, int d, const char *name) {
         i = i - 1;
         int v = cxm_symu[i];
         if (v != d && cxm_eq(cxm_sym[i], (char *)name) &&
-            (cxm_symk[i] >= 4 ? cxm_reach[w][v] && !cxm_hidden(w, v, name) : cxm_haslist[d] && cxm_symk[i] == 0 && cxm_haslist[v] && cxm_usesfn(w, v, (char *)name))) return 1;
+            (cxm_symk[i] >= 4 ? cxm_reach[w][v] && !cxm_hidden(w, v, name) : cxm_haslist[d] && cxm_symk[i] == 0 && (cxm_haslist[v] || cxm_cmod[v]) && cxm_usesfn(w, v, (char *)name))) return 1;
         i = cxm_hn[i];
     }
     return 0;
@@ -2745,9 +2731,9 @@ static int cxu_cproject(int u) {
     }
     cxm_haslist[u] = 0; /* a private name is not in the table at all */
     for (int k = 0; k < cxm_nexp; k++) {
-        int type = 0;
-        while (cxm_exp[k][type] && cxm_exp[k][type] != ' ') type++;
-        if (cxm_addsym(cxm_exp[k], cxm_len(cxm_exp[k]), u, cxm_expl[k], cxm_exp[k][type] ? 1 : 0, 0, 0)) return 1;
+        char *name = cxm_exp[k], *tag = name;
+        while (*tag && *tag != ' ') tag++;
+        if (cxm_addsym(name, cxm_len(name), u, cxm_expl[k], *tag ? 1 : 0, 0, 0)) return 1;
     }
     cxm_tb[u] = cxm_te[u] = cxm_fb[u] = cxm_fe[u] = cxm_nift;
     return 0;
@@ -3628,32 +3614,76 @@ int cxm_checkcalls(void) {
     }
     return cxm_badcalls;
 }
-/* ---- CX-M-8: a .cx file has no #include ---- */
-#define CXU_INCLUDE "CXM-include-in-cx: "
-#define CXU_NOINCLUDE "#include is not allowed in a .cx file; use \"#pragma cx use\", or a C module for C code"
-static int cxu_cxtext(const char *path) { int n = cxm_len((char *)path); return n > 3 && cxm_eq((char *)path + n - 3, ".cx") && !cxu_instd((char *)path); }
-static void cxu_includemsg(const char *path, int line, const char *kind) {
+/* ---- CX-M-6: a .cx file has no #include ---- */
+/* The library files that still have an #include, and the one header that each may have.  v0.5.160 compiles them too and
+   cannot do without, so their rows go in v0.5.162; that of sys/time.cx goes in v0.5.161 with the pin of a cx-pkgs that
+   has none.  Each is a file of the library; a file of a program with an equal path is not one. */
+static const struct { char *file, *header; } cxu_bound[] = {
+    {"std/sys/time.cx", "<time.h>"}, {"std/sys/guard.cx", "<setjmp.h>"}, {"std/sys/sig.cx", "<signal.h>"},
+    {"pkgs/cpu/feat.cx", "\"feat_x86_64.c\""}, {"pkgs/crypto/aes.cx", "\"aes_x86_64.c\""},
+    {"pkgs/crypto/crc32.cx", "\"crc32_x86_64.c\""}, {"pkgs/crypto/gcm.cx", "\"gcm_x86_64.c\""},
+    {"pkgs/crypto/sha256.cx", "\"sha256_x86_64.c\""}, {"pkgs/scan/bytes.cx", "\"bytes_x86_64.c\""},
+};
+/* PATH is the file FILE of the library: that of CX_PKGS, else of $HOME/repos/cx-pkgs, where "use" finds it too, or that of
+   another checkout of the library, a directory with cxroot.tsv and std/manifest.tsv */
+static int cxu_library(char *path, char *file) {
+    char at[CXM_PATHW], *root = getenv("CX_PKGS"), *sub = "/";
+    int top = cxm_len(path) - cxm_len(file);
+    struct stat st;
+    if (top >= 0 && top + 20 < CXM_PATHW && (!top || path[top - 1] == '/') && cxm_eq(path + top, file)) {
+        cxm_cpyn(at, path, top, CXM_PATHW); cxm_cpy(at + top, "cxroot.tsv", CXM_PATHW - top);
+        int map = !stat(at, &st);
+        cxm_cpy(at + top, "std/manifest.tsv", CXM_PATHW - top);
+        if (map && !stat(at, &st)) return 1;
+    }
+    if (!root || !*root) {
+        root = getenv("HOME"); sub = "/repos/cx-pkgs/";
+        if (!root || !*root) root = getenv("USERPROFILE");
+    }
+    if (!root || !*root) return 0;
+    int n = snprintf(at, sizeof at, "%s%s%s", root, sub, file);
+    if (n < 0 || n >= (int)sizeof at) return 0;
+    for (int i = 0; i < n; i++) if (at[i] == '\\') at[i] = '/';
+    return cxm_samefile(path, at);
+}
+/* An #include, #include_next or #import with the operand ARG stands at LINE of PATH, which is unit u or a file that it
+   includes.  1 after a message when PATH is cx code: a .cx file, or a script without a suffix. */
+int cxm_include_refused(int u, const char *path, const char *arg, int line) {
+    char *p = (char *)path;
+    int n = cxm_len(p);
+    if (!(n > 3 && cxm_eq(p + n - 3, ".cx")) && !(u >= 0 && u < cxm_n && cxm_iscx[u] && !cxm_cmod[u] && cxm_eq(p, cxm_arg[u]))) return 0;
+    for (int i = 0; i < (int)(sizeof cxu_bound / sizeof *cxu_bound); i++)
+        if (!strncmp(arg, cxu_bound[i].header, (size_t)cxm_len(cxu_bound[i].header)) && cxu_library(p, cxu_bound[i].file)) return 0;
     cxm_start(-1, 0);
-    cxm_m((char *)kind); cxm_m(CXU_INCLUDE); cxm_m((char *)path); cxm_m(":"); cxm_md(line); cxm_m(": " CXU_NOINCLUDE "\n");
+    cxm_m("CXM-include-in-cx: "); cxm_m(p); cxm_m(":"); cxm_md(line);
+    cxm_m(": #include is not allowed in a .cx file; use \"#pragma cx use\", or a C module for C code\n");
     cxm_say(2, cxm_msg, cxm_nmsg);
+    return 1;
 }
-/* the preprocessor reads an #include at LINE of PATH while it compiles unit u: a warning in this version */
-void cxm_include_seen(int u, const char *path, int line) {
-    if (u >= 0 && u < cxm_n && cxm_iscx[u] && !cxm_cmod[u] && cxu_cxtext(path)) cxu_includemsg(path, line, "warning: ");
+static int cxu_unspliced(int i) { while (cxm_src[i] == 1 && cxm_src[i + 1] == '\n') i += 2; return i; }
+static int cxu_unblank(int i) {
+    for (i = cxu_unspliced(i); cxm_src[i] == ' ' || cxm_src[i] == '\t'; i = cxu_unspliced(i + 1)) {}
+    return i;
 }
-/* `cx check` refuses each one in the loaded unit, also in a group that #if skips here */
+/* `cx check` names each one in the loaded unit, also in a group that #if skips here */
 static int cxu_includes(int u) {
     int bad = 0, line = 1;
-    if (cxm_cmod[u] || !cxu_cxtext(cxm_arg[u])) return 0;
-    for (int i = 0; i < cxm_nsrc; i++, line++) {
-        int j = i;
-        while (cxm_src[j] == ' ' || cxm_src[j] == '\t') j++;
-        if (cxm_src[j] == '#') {
-            j++;
-            while (cxm_src[j] == ' ' || cxm_src[j] == '\t') j++;
-            if (j + 7 <= cxm_nsrc && cxm_eqn(cxm_src + j, 7, "include")) { cxu_includemsg(cxm_arg[u], line, ""); bad = 1; }
+    if (cxm_cmod[u]) return 0;
+    for (int i = 0; i < cxm_nsrc; i++) {
+        int first = line, j = cxu_unblank(i), hash = cxm_src[j] == '#' ? j + 1 : 0;
+        if (cxm_src[j] == '%' && cxm_src[cxu_unspliced(j + 1)] == ':') hash = cxu_unspliced(j + 1) + 1;
+        if (hash) {
+            char word[16];
+            int n = 0;
+            for (j = cxu_unblank(hash); n < 15 && cxm_idch(cxm_src[j] & 255); j = cxu_unspliced(j + 1)) word[n++] = cxm_src[j];
+            word[n] = 0;
+            if (cxm_eq(word, "include") || cxm_eq(word, "include_next") || cxm_eq(word, "import"))
+                bad |= cxm_include_refused(u, cxm_arg[u], cxm_src + cxu_unblank(j), first);
         }
-        for (i = j; i < cxm_nsrc && cxm_src[i] != '\n'; i++) {}
+        /* a splice is \001 here, and still a backslash in a string */
+        for (; i < cxm_nsrc && (cxm_src[i] != '\n' || (i && (cxm_src[i - 1] == 1 || cxm_src[i - 1] == '\\'))); i++)
+            line += cxm_src[i] == '\n';
+        line++;
     }
     return bad;
 }
@@ -3862,12 +3892,13 @@ typedef struct { int at, mate; unsigned short len; unsigned char kind, how; } Cm
 typedef struct { int tok, unit, next, spec, decl, body, text; unsigned char kind, flags; } CmName; /* text: of the new spelling, or -1 */
 typedef struct { int at, len, text; } CmEdit;
 typedef struct { int flags, tag, body, type, end; } CmSpec; /* tag: the struct, union or enum word; type: a typedef name */
-typedef struct { int n, name; char op[16]; int open[16]; } CmChain; /* derivations from the name outwards: p, a, f */
+typedef struct { int n, name, over; char op[16]; int open[16]; } CmChain; /* derivations from the name outwards: p, a, f; over: it has more */
 static CmTok *cm_t; static int cm_nt, cm_ct;
 static CmName *cm_n; static int cm_nn, cm_cn;
 static CmEdit *cm_e; static int cm_ne, cm_ce;
 static char *cm_pool; static int cm_np, cm_cp;
 static int *cm_o; static int cm_nopen, cm_co;             /* tags that only an exported typedef makes usable */
+static int *cm_pub; static int cm_npub, cm_cpub;          /* exported tags; one that a file uses by an alias has a new name */
 static int cm_first[CXM_MAXU + 1];                     /* the tokens of the unit at this place of the text */
 static int cm_hash[4096];
 static char *cm_s;
@@ -3905,7 +3936,7 @@ static unsigned cm_h(const char *s, int n) {
 }
 
 /* The tokens of text[b..e); directive lines and comments are none.  The macros of a C module have done their work: their
-   lines are blanked, because a back end reads the values of plain ones for the whole program. */
+   lines are blanked, so that nothing which reads the text of the whole program takes one for a name of the program. */
 static int cm_lex(int b, int e, int module) {
     static int open[4096];
     int depth = 0, line = 1;
@@ -4043,9 +4074,10 @@ static int cm_decl(int i, int e, CmChain *c) {
         if (j != i) { i = j; continue; }
         if (!cm_ch(i, e, '(') && !cm_ch(i, e, '[')) break;
         if (c->n < 16) { c->op[c->n] = cm_ch(i, e, '(') ? 'f' : 'a'; c->open[c->n++] = i; }
+        else c->over = 1;
         i = cm_t[i].mate + 1;
     }
-    while (stars-- > 0) if (c->n < 16) c->op[c->n++] = 'p';
+    while (stars-- > 0) if (c->n < 16) c->op[c->n++] = 'p'; else c->over = 1;
     return i;
 }
 /* the file-scope declarations of a unit's tokens [i,e) */
@@ -4183,7 +4215,7 @@ static int cm_base(CmSpec sp, int value, int name, int depth) {
             if (value && cm_in(sp.type, records)) return cm_no(sp.type, member ? " has a member of type " : " takes or returns by value ", ", which comes from a system header");
             return 0;
         }
-        if (depth > 64) return 0;
+        if (depth > 64) return cm_no(sp.type, " uses ", " through more than 64 typedefs");
         CmSpec under = cm_spec(cm_n[d].spec, cm_nt);
         if (cm_n[d].flags & CM_PUBLIC && under.body >= 0) return 0;
         CmChain c = {0, -1};
@@ -4208,6 +4240,7 @@ static int cm_base(CmSpec sp, int value, int name, int depth) {
     return 0;
 }
 static int cm_type(CmSpec sp, CmChain *c, int param, int depth) {
+    if (c->over) return cm_no(-1, " has a type of more than 16 pointers, arrays and functions", "");
     for (int k = 0; k < c->n; k++) if (c->op[k] == 'f' && cm_params(c->open[k], depth)) return 1;
     int value = !c->n ? param ? 2 : 1 : c->op[c->n - 1] != 'p' && !(param && c->n == 1 && c->op[0] == 'a');
     return cm_base(sp, value, -1, depth);
@@ -4220,7 +4253,8 @@ static int cm_members(int body, int depth) {
         CmSpec sp = cm_spec(i, e);
         int j = sp.end, tag = sp.tag >= 0 ? cm_note(sp.tag + 1, e) : -1;
         int own = sp.body >= 0 && !cm_is(sp.tag, "enum") && tag == sp.body;
-        if (own && depth < 64 && cm_members(sp.body, depth + 1)) return 1;
+        if (own && depth >= 64) return cm_no(-1, " has more than 64 records inside each other", "");
+        if (own && cm_members(sp.body, depth + 1)) return 1;
         while (j < e && !cm_ch(j, e, ';')) {
             CmChain c = {0, -1};
             j = cm_decl(j, e, &c);
@@ -4247,13 +4281,13 @@ static void cm_consts(int unit, int body) {
 /* the export lines of module u: each names a function or a type that the module defines */
 static int cm_exports(int u) {
     for (int k = 0; k < cxm_nsym; k++) {
-        if (cxm_symu[k] != u) continue;
+        if (cxm_symu[k] != u || cxm_symk[k] == 6) continue;
         char *s = cxm_sym[k], *why = 0;
         int sp = 0;
         while (s[sp] && s[sp] != ' ') sp++;
         int tag = s[sp] == ' ', d = cm_find(u, tag ? s + sp + 1 : s, cxm_len(tag ? s + sp + 1 : s), tag);
         if (d < 0 || cm_n[d].flags & CM_SYSTEM || !(cm_n[d].flags & CM_DEFINED)) why = " but does not define it";
-        else if (tag && !cxm_eqn(s, sp, "enum") != !cm_is(cm_n[d].spec, "enum")) why = " but defines it as another kind of type";
+        else if (tag && !(cm_t[cm_n[d].spec].len == sp && !memcmp(cm_s + cm_t[cm_n[d].spec].at, s, (size_t)sp))) why = " but defines it as another kind of type";
         else if (cm_n[d].kind == CM_VAR) why = ", a variable; make it static and export a function";
         else if (cm_n[d].kind == CM_CONST) why = ", an enum constant; export its enum";
         else if (cm_n[d].kind == CM_FN) {
@@ -4266,7 +4300,11 @@ static int cm_exports(int u) {
             return cxm_fail();
         }
         cm_flag(d, CM_PUBLIC);
-        if (tag && cm_is(cm_n[d].spec, "enum")) cm_consts(u, cm_n[d].body);
+        if (tag) {
+            if (cm_is(cm_n[d].spec, "enum")) cm_consts(u, cm_n[d].body);
+            if (!cm_grow((void **)&cm_pub, &cm_cpub, cm_npub + 1, sizeof *cm_pub)) return 1;
+            cm_pub[cm_npub++] = d;
+        }
         if (cm_n[d].kind != CM_TYPE) continue;
         CmSpec ty = cm_spec(cm_n[d].spec, cm_nt);
         CmChain c = {0, -1};
@@ -4354,23 +4392,74 @@ static int cm_extern(CmName *n) {
 static int cm_uses(int w, int d, int *k) {
     CmTok *t = &cm_t[cm_n[d].tok];
     for (*k = 0; *k < cxm_nuse[w]; ++*k) {
-        if (cxm_use[w][*k] != cm_n[d].unit) continue;
+        if (cxm_use[w][*k] != cm_n[d].unit || cxm_isqual(w, *k)) continue;
         if (!cxm_usym[w][*k][0]) return 1;
         if (cxm_eqn(cm_s + t->at, t->len, cxm_usym[w][*k])) return cxm_ualias[w][*k][0] ? 2 : 1;
     }
     return 0;
 }
+/* The public name of a C module that token T of unit w means by an alias, of its own or of the module; -1: none, or no alias
+   of a C module; -2 after a message: the module does not export the name */
+static int cm_alias(int w, int t) {
+    char word[2 * CXM_SYMW + 8];
+    const char *rest;
+    int tag = cm_t[t].how == CM_TAGPOS, l = cm_t[t].len;
+    for (int k = 0; k < cxm_nuse[w]; k++)
+        if (cxm_usym[w][k][0] && cxm_ualias[w][k][0] && cxm_cmod[cxm_use[w][k]] && cxm_eqn(cm_s + cm_t[t].at, l, cxm_ualias[w][k]))
+            return cm_find(cxm_use[w][k], cxm_usym[w][k], cxm_len(cxm_usym[w][k]), tag);
+    if (l >= (int)sizeof word || !memchr(cm_s + cm_t[t].at, CXM_COLONS[0] & 255, (size_t)l)) return -1;
+    memcpy(word, cm_s + cm_t[t].at, (size_t)l); word[l] = 0;
+    int v = cxm_qualified(w, word, &rest);
+    if (v < 0 || !cxm_cmod[v]) return -1;
+    int d = cm_find(v, rest, cxm_len((char *)rest), tag);
+    if (d >= 0 && cm_n[d].flags & CM_PUBLIC) return d;
+    cm_at(cm_t[t].at, "CXM-module-name: ");
+    cxm_m((char *)rest); cxm_m(" is not exported by "); cxm_m(cxm_name[v]);
+    cxm_fail();
+    return -2;
+}
+/* The public name d of a C module and what .cx modules have by that name.  A file that sees both means the public one, which
+   takes a new name; two public ones are refused where a file writes the name, also when they are declared alike. */
+static int cm_apart(int d, int units, const int *orig) {
+    CmName *n = &cm_n[d];
+    int v = n->unit, tag = n->kind == CM_TAG;
+    char name[CXM_SYMW];
+    for (int i = cm_hash[cm_h(cm_s + cm_t[n->tok].at, cm_t[n->tok].len) & 4095]; i; i = cm_n[i - 1].next) {
+        CmName *o = &cm_n[i - 1];
+        int x = o->unit, both = 0;
+        if (x == v || !cxm_iscx[x] || cxm_cmod[x] || !(o->flags & CM_DEFINED) || (o->kind == CM_TAG) != tag || !cm_same(o->tok, n->tok) ||
+            (n->kind == CM_FN && (o->kind == CM_FN || o->kind == CM_VAR))) continue;
+        cxm_cpyn(name, cm_s + cm_t[n->tok].at, cm_t[n->tok].len, CXM_SYMW);
+        int shown = cxm_shows(x, name, 0) && cm_n[i - 1].kind != CM_VAR;
+        for (int p = 0; p < units; p++) {
+            int w = orig[p];
+            if (w == x || w == v || !cxm_reach[w][x] || !cxm_reach[w][v] || cxm_hidden(w, v, name)) continue;
+            both = 1;
+            for (int t = cm_first[p]; shown && !cxm_hidden(w, x, name) && t < cm_first[p + 1]; t++) {
+                if (cm_t[t].kind != CM_ID || cm_t[t].how == CM_MEMBER || (cm_t[t].how == CM_TAGPOS) != tag || !cm_same(t, n->tok)) continue;
+                int own = cm_look(w, t, tag);
+                if (own >= 0 && cm_n[own].flags & CM_DEFINED) break;
+                cm_at(cm_t[t].at, ""); cxm_m(name); cxm_m(" is exported by both "); cxm_m(cxm_name[v]); cxm_m(" and "); cxm_m(cxm_name[x]);
+                return cxm_fail();
+            }
+        }
+        if (both) cm_flag(d, CM_RENAME);
+    }
+    return 0;
+}
 /* Which definitions of other files need a new name: a C module writes the same name and means another thing by it, or
-   a file uses the function under an alias. */
+   a file uses the name under an alias. */
 static int cm_clashes(int units, const int *orig) {
     int k;
+    for (int d = 0; d < cm_nn; d++)
+        if (cxm_cmod[cm_n[d].unit] && (cm_n[d].flags & (CM_PUBLIC | CM_DEFINED | CM_RENAME)) == (CM_PUBLIC | CM_DEFINED) && cm_apart(d, units, orig)) return 1;
     for (int p = 0; p < units; p++) {
         int b = orig[p];
-        for (k = 0; k < cxm_nuse[b]; k++) {
-            int v = cxm_use[b][k];
-            if (!cxm_cmod[v] || !cxm_ualias[b][k][0]) continue;
-            int d = cm_find(v, cxm_usym[b][k], cxm_len(cxm_usym[b][k]), 0);
-            if (d >= 0 && cm_n[d].kind != CM_FN) { cxm_start(b, cxm_uline[b][k]); cxm_m(cxm_usym[b][k]); cxm_m(" is a type; only a function of a C module can have an alias"); return cxm_fail(); }
+        int aliases = 0;
+        for (k = 0; k < cxm_nuse[b]; k++) aliases = aliases || (cxm_cmod[cxm_use[b][k]] && cxm_ualias[b][k][0]);
+        for (int t = cm_first[p]; aliases && t < cm_first[p + 1]; t++) {
+            int d = cm_t[t].kind == CM_ID && cm_t[t].how != CM_MEMBER ? cm_alias(b, t) : -1;
+            if (d == -2) return 1;
             if (d >= 0) cm_flag(d, CM_RENAME);
         }
         if (!cxm_cmod[b]) continue;
@@ -4387,9 +4476,25 @@ static int cm_clashes(int units, const int *orig) {
     }
     return 0;
 }
+/* the type, tag or constant with a new name that token t means in unit w, which reaches its C module, also through other
+   modules; D: the entry of w itself.  -1: none */
+static int cm_renamed(int w, int t, int d) {
+    char name[CXM_SYMW];
+    if (d >= 0 && cm_n[d].flags & CM_DEFINED) return -1;
+    for (int i = cm_hash[cm_h(cm_s + cm_t[t].at, cm_t[t].len) & 4095]; i; i = cm_n[i - 1].next) {
+        CmName *n = &cm_n[i - 1];
+        if ((n->flags & (CM_RENAME | CM_PUBLIC | CM_DEFINED)) != (CM_RENAME | CM_PUBLIC | CM_DEFINED) || !cxm_cmod[n->unit] || n->kind == CM_FN ||
+            (n->kind == CM_TAG) != (cm_t[t].how == CM_TAGPOS) || !cm_same(n->tok, t)) continue;
+        cxm_cpyn(name, cm_s + cm_t[t].at, cm_t[t].len, CXM_SYMW);
+        if (cxm_reach[w][n->unit] && !cxm_hidden(w, n->unit, name)) return i - 1;
+    }
+    return -1;
+}
 /* the entry whose new name token t of unit w takes, -1 for none, -2 after a refusal */
 static int cm_target(int w, int t) {
-    int k, d = cm_look(w, t, cm_t[t].how == CM_TAGPOS);
+    int k, d = cm_alias(w, t);
+    if (d != -1) return d;
+    d = cm_look(w, t, cm_t[t].how == CM_TAGPOS);
     if (cm_t[t].how == CM_TAGPOS) {
         int shown = -1;
         for (k = 0; k < cxm_nuse[w]; k++) {
@@ -4408,28 +4513,60 @@ static int cm_target(int w, int t) {
             }
             shown = o;
         }
-        if (cxm_cmod[w] && d >= 0) return cm_n[d].flags & (CM_PUBLIC | CM_SYSTEM) ? -1 : d;
-        return shown;
+        if (cxm_cmod[w] && d >= 0) return cm_n[d].flags & CM_SYSTEM || (cm_n[d].flags & CM_PUBLIC && !(cm_n[d].flags & CM_RENAME)) ? -1 : d;
+        return shown >= 0 ? shown : cm_renamed(w, t, d);
     }
     if (cxm_cmod[w] && d >= 0) {
         if (cm_n[d].flags & CM_SYSTEM) return -1;
         if (cm_n[d].flags & CM_DEFINED) return !(cm_n[d].flags & CM_PUBLIC) || cm_n[d].flags & CM_RENAME ? d : -1;
     }
-    for (k = 0; k < cxm_nuse[w]; k++)                  /* an alias is spelled only here */
-        if (cxm_ualias[w][k][0] && cxm_cmod[cxm_use[w][k]] && cxm_eqn(cm_s + cm_t[t].at, cm_t[t].len, cxm_ualias[w][k]))
-            return cm_find(cxm_use[w][k], cxm_usym[w][k], cxm_len(cxm_usym[w][k]), 0);
     for (int i = cm_hash[cm_h(cm_s + cm_t[t].at, cm_t[t].len) & 4095]; i; i = cm_n[i - 1].next) {
         CmName *n = &cm_n[i - 1];
         if (!(n->flags & CM_RENAME) || !cm_extern(n) || !cm_same(n->tok, t)) continue;
         if (n->unit == w || cm_uses(w, i - 1, &k) == 1 || (!cxm_cmod[w] && !cxm_cmod[n->unit])) return i - 1;
     }
-    return -1;
+    return cm_renamed(w, t, d);
 }
 /* Read and check the C modules in text, whose p-th unit (orig[p] in the plan) ends at end[p].  0 when there is nothing
    to do or all is well; cxm_edits then gives the changes in order.  1 after a refusal. */
+static int cm_none(int at) { return 0; }
+static int cm_nowhere(int at, char *out, int cap) { return 0; }
+/* The C module u is preprocessed: text[b..e).  Which types, tags and constants it gives is known now, before the files that
+   use it are read, and a macro that a .cx module keeps to itself does not stand in front of them. */
+int cxm_learn(int u, char *text, size_t b, size_t e) {
+    char name[CXM_SYMW];
+    if (e > 0x7fffffff) return 0;                      /* cxm_isolate refuses it */
+    cm_nt = cm_nn = 0;
+    cm_s = text; cm_supplied = cm_none; cm_where = cm_nowhere;
+    for (int i = 0; i < 4096; i++) cm_hash[i] = 0;
+    if (!cm_lex((int)b, (int)e, 0) || !cm_items(u, 0, cm_nt) || !cm_records(u, 0, cm_nt, 0)) return 1;
+    for (int k = 0, had = cxm_nsym; k < had; k++) {
+        if (cxm_symu[k] != u) continue;
+        char *s = cxm_bare(cxm_sym[k]);
+        int d = cm_find(u, s, cxm_len(s), s != cxm_sym[k]);
+        if (d < 0 || (cm_n[d].kind != CM_TYPE && cm_n[d].kind != CM_TAG)) continue;
+        cm_flag(d, CM_PUBLIC);
+        int body = cm_n[d].kind == CM_TAG ? cm_n[d].body : cm_spec(cm_n[d].spec, cm_nt).body;
+        if (body >= 0) cm_consts(u, body);
+    }
+    for (int i = 0; i < cm_nn; i++) {
+        if (!(cm_n[i].flags & CM_PUBLIC)) continue;
+        cxm_cpyn(name, cm_s + cm_t[cm_n[i].tok].at, cm_t[cm_n[i].tok].len, CXM_SYMW);
+        for (int k = 0; k < cxm_nsym; k++) {
+            int x = cxm_symu[k];
+            if (cxm_symk[k] != 4 || x == u || !cxm_eq(cxm_sym[k], name)) continue;
+            for (int w = 0; w < cxm_n; w++) if (cxm_reach[w][u] && cxm_reach[w][x] && !cxm_hidden(w, u, name) && !cxm_hidden(w, x, name)) {
+                cxm_start(x, cxm_syml[k]); cxm_m(name); cxm_m(" is exported by both "); cxm_m(cxm_name[u]); cxm_m(" and "); cxm_m(cxm_name[x]);
+                return cxm_fail();
+            }
+        }
+        if (cxm_addsym(name, cxm_len(name), u, 0, 6, 0, 0)) return 1;
+    }
+    return 0;
+}
 int cxm_isolate(char *text, const size_t *end, const int *orig, int units, int (*supplied)(int), int (*where)(int, char *, int)) {
     int any = 0;
-    cm_nt = cm_nn = cm_ne = cm_np = cm_nopen = 0;
+    cm_nt = cm_nn = cm_ne = cm_np = cm_nopen = cm_npub = 0;
     for (int p = 0; p < units; p++) any |= cxm_cmod[orig[p]];
     if (!any) return 0;
     if (end[units - 1] > 0x7fffffff) { cxm_start(-1, 0); cxm_m("program too large for a C module"); return cxm_fail(); }
@@ -4476,6 +4613,7 @@ int cxm_isolate(char *text, const size_t *end, const int *orig, int units, int (
 }
 /* whether the tag with this new spelling is that of a type that its module exports by a typedef name */
 int cxm_tag_open(const char *name) {
+    for (int i = 0; i < cm_npub; i++) if (cm_n[cm_pub[i]].text >= 0 && cxm_eq(cm_pool + cm_n[cm_pub[i]].text, (char *)name)) return 1;
     for (int i = 0; i < cm_nopen; i++) if (cm_n[cm_o[i]].text >= 0 && cxm_eq(cm_pool + cm_n[cm_o[i]].text, (char *)name)) return 1;
     return 0;
 }
