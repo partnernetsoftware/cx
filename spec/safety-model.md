@@ -470,6 +470,20 @@ sound loop fixed point including the entry path. A read may proceed only
 with a static proof or a successful runtime check for every byte read.
 Refuse a provably uninitialized read; a failed guard traps before loading.
 
+Compiler rule (v0.5.162, only in files with `#pragma cx safe`): a read of a
+local is refused with `CXM-E293` when a path that the compiler follows reaches
+it without a write, such as `if (c) x = 1; return x;`. Some writes are not
+followed exactly, for example array elements that a loop writes, an element
+with a run-time subscript, an out-parameter that the called function writes on
+some of its paths, and a write by code that the compiler does not see, such as
+`memset`. A read whose only doubt is such a write gives
+the warning `CXM-W293`, and the whole local is filled with zero at its
+declaration, so the read never sees old stack contents. When that fill cannot
+be placed for every path to the read, for example because a `goto` enters the
+scope behind the declaration, the read is refused with `CXM-E293`. The zero
+makes the read defined, not right: treat the warning as a fault to look at.
+Without the pragma nothing is diagnosed or filled.
+
 Preserved invariant: A byte in the definite set has been initialized on
 every represented path. For other bytes, a successful shadow check
 establishes the same fact for the executing path and current incarnation.

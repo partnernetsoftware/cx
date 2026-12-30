@@ -140,7 +140,7 @@ For every silent wrong value or crash, the same round also:
 - No raw `__syscallN` outside L0 `std/`. Checked by: `cx-lint`.
 - Platform differences only in L0 emitter/`std` tables. Checked by: `cx-lint`.
 - Compiler behavioral differences in fact tables -> generators, not ad-hoc special cases. Checked by: `cx-lint`.
-- Single command 90 s timeout ceiling. Checked by: `prepush-gates`.
+- Single command 90 s timeout ceiling; a download step of a hosted workflow is bounded by its own `timeout-minutes` instead. Checked by: `prepush-gates`.
 - Never write build/test artifacts into repo `out/`. Checked by: `cx-lint`.
 - Product, tools, and CI do not invoke external interpreters (python/perl/node/bun/ruby). Checked by: `no-interpreter`.
 - One backend: every target is compiled by Tape (`src/cx_tape_front.cx`, `src/cx_lower_*.cx`); no second code generator is
