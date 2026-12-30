@@ -127,6 +127,8 @@ For every silent wrong value or crash, the same round also:
   verify the public asset; switch the local `cx`, keeping the previous version for rollback.
 
 ## 6. Code rules
+- Lint is `cx check` (the language) plus `cx-lint` (the rules of this repository). A rule for every cx program goes
+  into `cx check`. Definition: `docs/CLI-AND-PKG-SPEC.md`, "Lint: one job, two parts".
 
 - Scripts and tools are `.cx` under `tools/`, each with a `check-*.cx` and a row in the gate
   table. No new shell, Python or JS tools. Gate scripts never live only in `~/.cache`.

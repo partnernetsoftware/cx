@@ -135,3 +135,15 @@ Historical releases through `v0.5.155` are archived in `release/notes-v*.md` and
 | v0.5.160 | Released: Three silent faults of v0.5.159 fixed; modules export types, constants and macros | Signed public assets verified |
 | v0.5.161 | Active: Complete module isolation and import aliases; `.cx` code uses `.c` modules; `#include` in a `.cx` file is refused | Module and C module tests and the full gates on the six targets; no `#include` left in a `.cx` file of our repositories |
 | v0.5.162 | Planned: Memory safety, first step: the checker stops refusing correct programs, `--check` on all six targets, small `unsafe` blocks. Warnings by default follow in v0.5.163, refusal later | No false refusal in `std/` and `pkgs/`; safety tests and the full gates on the six targets |
+
+### Later, without a version yet
+
+Work that is wanted but waits for free hands. An item moves into the table above when a version takes it.
+
+- **Lint (`cx check`) in an instant.** A check that takes no time is run before every commit, so its speed is part of the
+  quality of the software. Measured on 2026-12-30 with v0.5.160 on a 16-core x86_64 Linux machine: 595 files take
+  25 s with 6 processes (131 s of processor time). A file without modules takes 11 ms. A file that uses `sys.proc`
+  takes about 190 ms, however short it is: each run reads the same standard modules again. Two steps are missing:
+  `cx check` takes several files as one program, so a repository needs one process for each file; and nothing keeps
+  the checked interface of a module for the next file. Goal: the same 595 files in less than 1 s, with the same
+  messages and exit codes as one run for each file.

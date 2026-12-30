@@ -25,10 +25,22 @@ cx <子命令> [编译选项] <目标文件或目录> [业务参数...]
 |---|---|---|
 | **`cx run`** | `cx run [选项] <file> [file...] [--] [args...]` | 编译并运行多个源文件。首文件后的连续 `.c`、`.cx`、`.o` 路径作为编译输入；`--` 结束输入列表且不转发，否则从首个非输入参数开始原样转发给 `main`，不计入编译缓存键。旧式 `cx -run` 不带 `--` 时，不存在的源码形路径也会开始程序参数列表。 |
 | **`cx build`** | `cx build <file.cx> -o <bin> [--target <os/arch>]` | 免外部链接器，直出 `{lnx, osx, win} × {x86_64, arm64}` 六目标零依赖原生可执行文件（ELF / Mach-O / PE）。 |
-| **`cx check`** | `cx check [file.cx \| dir]` | 快速校验 `#pragma cx` 无环模块图、符号可见性、`dock` 层向门禁与 `CXIF` 接口契约，不生成机器码。 |
+| **`cx check`** | `cx check FILE...` | cx 的 lint。对文件及其用到的全部模块做预处理、语法和类型检查，报告模块、可见性与安全错误，不生成可执行文件。多个文件按一个程序检查；不接受目录。文件被接受时退出码为 0。 |
 | **`cx test`** | `cx test [PATH]` | 自动发现并运行 `*_test.cx` 与 `*_test.c` 测试文件，默认带 88 秒有界超时与结构化回执输出。 |
 | **`cx pkg`** | `cx pkg <init\|add\|remove\|lock\|verify\|vendor>` | 对接 `partnernetsoftware/cx-pkgs`（及可选私有 L2 源），管理 `cx.toml` 与确定性锁文件 `cx.lock`。 |
 | **`cx self-update`** | `cx self-update [--version vX.Y.Z]` | 从 `partnernetsoftware/cx` 官方 Release 拉取 `cx.com` 与 `SHA256SUMS.txt`，完成哈希核验后原子替换升级。 |
+
+### Lint：一件事，两部分
+
+在 cx 里 lint 只有一个意思：源文件提交前必须满足的要求。它分两部分。
+
+| 名字 | 管什么 | 在哪里跑 |
+|---|---|---|
+| `cx check` | 语言本身：编译器对文件及其模块的检查 | 任何地方，所有 cx 用户都能用 |
+| `cx-lint` | 编译器不知道的仓库规矩，例如 L0 之外不许直接写系统调用 | 仓库的检查门或提交钩子 |
+
+对所有 cx 程序都成立的规则放进 `cx check`；各仓的 `cx-lint` 只留自己的规矩。
+用 `--check` 构建的程序输出里的 `cx-check:` 是运行时错误报告，不是 lint。
 
 ### 构建计时
 
