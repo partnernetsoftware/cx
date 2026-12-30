@@ -79,7 +79,24 @@ is improved there once is improved on every target. A correct result comes befor
   speed (D4-D6), memory-safety checks (D7), single-APE portability and byte-identical
   reproducibility (D8-D9), developer/agent ergonomics (D10-D11), and small compiler binary (D12).
 - Design rules: small, fast, modular, memory-safe; no user-facing inline assembly, `.s` assembler,
-  `-S`, or `-c`; no `#include` in `.cx` outside L0 `std/`.
+  `-S`, or `-c`.
+- **C stays behind a module.** C99 is hard to maintain because its pointers, headers and macros have no clear border. In cx, C99 code lives in `.c` modules (`#pragma cx module`, `#pragma cx export`), and `.cx` code reaches it only with `#pragma cx use`. Only exported names cross; macros and header names never do. A `.cx` file must not contain `#include`; from v0.5.161 the compiler and `cx check` refuse it. (The listed L0 and package files are exempt only until they are `.c` modules.)
+
+### Hard rules and who guards them
+
+| Hard rule | Guarded by |
+|---|---|
+| No `#include` in `.cx` files (outside the shrinking L0/package transition list) | `tools/check-no-include.cx` (`no-include`), in our own repositories only; the compiler and `cx check` from `v0.5.161` (`plans/c-modules.md`) |
+| No `-include` CLI option | Compiler CLI (`unknown option or excess input: -include`) |
+| C99 code behind `.c` modules (`#pragma cx module`, `#pragma cx export`), reached only via `#pragma cx use` | Nobody yet; the compiler from `v0.5.161` (`plans/c-modules.md`), with `tools/check-c-modules.cx` |
+| `.cx` code is safe by default | Nobody yet; `v0.5.162` repairs the checker, `v0.5.163` warns, a later release refuses (`plans/p7-safety-design.md`) |
+| No user-facing inline assembly, `.s` assembler, `-S`, or `-c` | Compiler front end / CLI |
+| Tape is the only back end on all six targets | Compiler build + `tools/check-backend-split.cx` |
+| No silent wrong values (D3) across six targets | `tools/check-diff-oracle.cx`, `tools/check-syntax-matrix.cx`, `tools/check-tcc-oracle.cx`, native 6-target CI |
+| Byte-identical self-host reproducibility (`g2 == g3`) | `tools/prepush-gates.cx` (`selfhost`, `tape-selfhost`) |
+| `std/` and `pkgs/` pinned via `std.lock.tsv` (no hand-maintained copies in `cx`) | `tools/check-std-lock.cx` (`std-lock-gate`) |
+| No external interpreters in product, tools, or CI | `tools/check-no-interpreter.cx` (`no-interpreter`) |
+| Documentation matches live tree | `tools/check-doc-state.cx` (`doc-state`) |
 
 ## 2. Repository map
 
@@ -103,7 +120,7 @@ This index registers maintained design documents; the roadmap below tracks the r
   `plans/runtime-single-source.md`, `plans/tape-bench-metric.md`, `plans/threads-design.md`, `plans/win-invalid-parameter.md`,
   `plans/track-l-thin-slices.md`, `plans/wasm32-design.md`.
 - Interfaces and platforms: `plans/darwin-declared-libsystem-imports.md`, `plans/p2-cli-design.md`, `plans/p3-workspace-design.md`,
-  `plans/p4-spec-design.md`, `plans/pragma-use-in-if.md`, `plans/p7-borrow-design.md`, `plans/p7-safedel-under.md`, `plans/p7-safety-design.md`,
+  `plans/p4-spec-design.md`, `plans/c-modules.md`, `plans/pragma-use-in-if.md`, `plans/p7-borrow-design.md`, `plans/p7-safedel-under.md`, `plans/p7-safety-design.md`,
   `plans/p8-cxc-container.md`, `plans/win-pe-unwind.md`, `plans/win-utf8-argv.md`.
 - Quality and tooling: `plans/devsvc-eval.md`, `plans/nightly-audit-artifacts.md`, `plans/north-star.md`, `plans/quality-next.md`,
   `plans/reuse-design.md`, `plans/test-strategy.md`, `plans/unisacc-tools-triage.md`.
@@ -115,5 +132,5 @@ Historical releases through `v0.5.155` are archived in `release/notes-v*.md` and
 | Version | Scope | Exit gate |
 |---|---|---|
 | v0.5.160 | Released: Three silent faults of v0.5.159 fixed; modules export types, constants and macros | Signed public assets verified |
-| v0.5.161 | Active: Complete module isolation and import aliases | Module tests and the full gates on the six targets |
-| v0.5.162 | Planned: Memory safety: code is safe by default, with small `unsafe` blocks | Safety tests and the full gates on the six targets |
+| v0.5.161 | Active: Complete module isolation and import aliases; `.cx` code uses `.c` modules; `#include` in a `.cx` file is refused | Module and C module tests and the full gates on the six targets; no `#include` left in a `.cx` file of our repositories |
+| v0.5.162 | Planned: Memory safety, first step: the checker stops refusing correct programs, `--check` on all six targets, small `unsafe` blocks. Warnings by default follow in v0.5.163, refusal later | No false refusal in `std/` and `pkgs/`; safety tests and the full gates on the six targets |

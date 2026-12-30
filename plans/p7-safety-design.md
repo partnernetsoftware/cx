@@ -121,15 +121,16 @@ C99's reputation suffers because nothing has a boundary:
 - any line can call libc directly.
 
 As a result, ownership, lifetime and bounds facts cannot be stated anywhere, let alone checked.
-cx now has the boundary: there is no `#include` outside std L0, and modules are reached only through
-`#pragma cx use`. This turns safety into a property of module interfaces:
+The boundary of cx is the file suffix (`plans/c-modules.md`): C99 with its headers, macros and raw calls stays in `.c`
+modules, and `.cx` code reaches modules only through `#pragma cx use`. The compiler enforces it from v0.5.161. This turns safety into a property of module interfaces:
 
-1. **Unsafe surface = std L0 only.**
-   - The only code that touches raw C headers, raw pointers from the OS and libc is the L0 binding
-     list (`std/include-l0.tsv`, 14 files today).
+1. **Unsafe surface = `.c` modules.**
+   - The code that touches raw C headers, raw pointers from the OS and libc belongs in `.c` modules. The author answers
+     for it, and the checks stand at the border between `.c` and `.cx`.
+   - A `.cx` module is safe. In the end no pragma says so: the suffix does.
    - Rust spreads `unsafe` blocks wherever authors choose. cx confines them to one audited list by
      construction.
-   - Metric: unsafe surface = lines in L0 units. It must only shrink or be justified, and is reported
+   - Metric: unsafe surface = lines in `.c` modules and in `unsafe` blocks. It must only shrink or be justified, and is reported
      every release.
 2. **Every module export carries its contract.**
    - The contract states the ownership transfer (owned, borrowed or moved), slice bounds,
@@ -147,3 +148,17 @@ cx now has the boundary: there is no `#include` outside std L0, and modules are 
    - a `use` of a non-exported symbol fails;
    - a raw pointer crossing a module boundary without a contract fails;
    - L0 growth without a reason row fails.
+
+## 10. Safe by default: the steps
+
+`.cx` code is safe by default, as in Rust. Today it is the other way round: a file must ask with `#pragma cx safe`.
+
+| Version | Step | Done when |
+|---|---|---|
+| v0.5.162 | The checker stops refusing correct programs (first `CXM-E293`); `--check` works on Windows too; checks stay on inside `unsafe { }`, which only allows the few operations it names | no false refusal in `std/` and `pkgs/`; each class of fault has a native case on each target |
+| v0.5.163 | `.cx` code is checked by default and warns; the listed low-level `.cx` files become `.c` modules | our repositories give no warning |
+| later | `.cx` code is refused by default when it is proved wrong; the `safe` and `unsafe` pragmas have no effect | one full release passed with warnings only |
+
+- `unsafe { }` is a way out during these steps. It covers a small block, never a file, and carries a reason.
+- `.c` files are not affected by any step.
+- A rule that refuses a correct program stays a warning until it is repaired.
