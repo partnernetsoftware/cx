@@ -1,0 +1,559 @@
+/* check-emulated-targets.cx -- Pre-push emulated foreign-target screening tool.
+ *
+ * Compiles test suites (tests/oracle, tests/oracle-x64, tests/c99-conform, and custom
+ * --dir suites) for osx/x86_64, osx/arm64, and win/x86_64, runs them via cx-darwin and
+ * cx-win32 at low priority with split stdout/stderr, compares exit code and exact stdout
+ * bytes against lnx/x86_64 (and tests/oracle-win-expected/<stem>.out for win/x86_64),
+ * and summarizes exit-125 missing emulator symbols from stderr for cx-pkgs backfill.
+ *
+ * IMPORTANT: All output is explicitly tagged EMULATED_SCREEN (NOT_NATIVE).
+ * Emulation is a fast pre-push screen and NEVER substitutes for native CI.
+ *
+ * Zero #include; pure cx.
+ */
+
+#pragma cx use sys.proc
+#pragma cx use gate_tmp
+
+enum {
+    MAX_CASES = 4096,
+    MAX_MISSING = 512,
+    PATH_CAP = 512,
+    OUT_CAP = 65536,
+    ERR_CAP = 8192,
+    SYM_CAP = 256
+};
+
+static char g_cases[MAX_CASES][PATH_CAP];
+static int g_ncases;
+
+typedef struct {
+    char emu[32];
+    char target[32];
+    char detail[SYM_CAP];
+    char sample[PATH_CAP];
+    int count;
+} MissingRow;
+
+static MissingRow g_missing[MAX_MISSING];
+static int g_nmissing;
+
+static int ends_with(const char *s, const char *sfx) {
+    size_t ls = strlen(s), lf = strlen(sfx);
+    return ls >= lf && strcmp(s + ls - lf, sfx) == 0;
+}
+
+static void trim_line(char *s) {
+    size_t l = strlen(s);
+    while (l > 0 && (s[l - 1] == '\n' || s[l - 1] == '\r' || s[l - 1] == ' ')) s[--l] = 0;
+}
+
+static int run_split(char **argv, char *out, int out_cap, int *out_len, int *out_cut,
+                     char *err, int err_cap, int *err_len, int *err_cut) {
+    int ofd = -1, efd = -1;
+    *out_len = 0; *out_cut = 0;
+    *err_len = 0; *err_cut = 0;
+    if (out && out_cap > 0) out[0] = 0;
+    if (err && err_cap > 0) err[0] = 0;
+    int pid = sy_spawn_pipe(argv, 0, SY_SPAWN_STDERR_SPLIT, &ofd, &efd);
+    if (pid < 0) return 127;
+    struct pollfd pfds[2];
+    pfds[0].fd = ofd; pfds[0].events = POLLIN;
+    pfds[1].fd = efd; pfds[1].events = POLLIN;
+    int open_cnt = 2;
+    char tmp[4096];
+    while (open_cnt > 0) {
+        int pr = poll(pfds, 2, -1);
+        if (pr < 0) { if (errno == EINTR) continue; break; }
+        for (int k = 0; k < 2; k++) {
+            if (pfds[k].fd < 0) continue;
+            if (pfds[k].revents & (POLLIN | POLLHUP | POLLERR)) {
+                ssize_t r = read(pfds[k].fd, tmp, sizeof tmp);
+                if (r <= 0) {
+                    close(pfds[k].fd);
+                    pfds[k].fd = -1;
+                    open_cnt--;
+                } else {
+                    char *dst = (k == 0) ? out : err;
+                    int cap = (k == 0) ? out_cap : err_cap;
+                    int *len = (k == 0) ? out_len : err_len;
+                    int *cut = (k == 0) ? out_cut : err_cut;
+                    if (dst && cap > 1) {
+                        int avail = (cap - 1) - *len;
+                        if (r > avail) {
+                            if (avail > 0) { memcpy(dst + *len, tmp, (size_t)avail); *len += avail; }
+                            *cut = 1;
+                        } else {
+                            memcpy(dst + *len, tmp, (size_t)r);
+                            *len += (int)r;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (pfds[0].fd >= 0) close(pfds[0].fd);
+    if (pfds[1].fd >= 0) close(pfds[1].fd);
+    if (out && out_cap > 0) out[*out_len] = 0;
+    if (err && err_cap > 0) err[*err_len] = 0;
+    int st = 0;
+    if (waitpid(pid, &st, 0) < 0) return 127;
+    if (WIFEXITED(st)) return WEXITSTATUS(st);
+    if (WIFSIGNALED(st)) return 128 + WTERMSIG(st);
+    return 1;
+}
+
+static int add_case(const char *p) {
+    if (g_ncases >= MAX_CASES) {
+        fprintf(stderr, "EMULATED_SCREEN REFUSE cases exceed MAX_CASES (%d)\n", MAX_CASES);
+        return 1;
+    }
+    if (snprintf(g_cases[g_ncases], PATH_CAP, "%s", p) >= PATH_CAP) {
+        fprintf(stderr, "EMULATED_SCREEN REFUSE path exceeds PATH_CAP (%d): %s\n", PATH_CAP, p);
+        return 1;
+    }
+    g_ncases++;
+    return 0;
+}
+
+static int collect_dir(const char *dir) {
+    char *av[] = {"find", (char *)dir, "-maxdepth", "2", "-type", "f", 0};
+    static char buf[1 << 20];
+    int cut = 0;
+    int rc = sy_run(av, buf, (int)sizeof buf, &cut);
+    if (rc != 0 || cut) {
+        fprintf(stderr, "EMULATED_SCREEN ERROR cannot scan dir: %s\n", dir);
+        return 1;
+    }
+    char *p = buf;
+    while (*p) {
+        char *eol = strchr(p, '\n');
+        if (eol) *eol = 0;
+        if (ends_with(p, ".c") || ends_with(p, ".cx")) {
+            if (add_case(p) != 0) return 1;
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+    return 0;
+}
+
+static int parse_suites_csv(const char *csv, int *s_ora, int *s_x64, int *s_c99) {
+    *s_ora = 0; *s_x64 = 0; *s_c99 = 0;
+    if (!csv || !csv[0]) return 1;
+    const char *p = csv;
+    while (*p) {
+        const char *c = strchr(p, ',');
+        size_t n = c ? (size_t)(c - p) : strlen(p);
+        if (n == 6 && !memcmp(p, "oracle", 6)) *s_ora = 1;
+        else if (n == 10 && !memcmp(p, "oracle-x64", 10)) *s_x64 = 1;
+        else if (n == 11 && !memcmp(p, "c99-conform", 11)) *s_c99 = 1;
+        else {
+            fprintf(stderr, "EMULATED_SCREEN ERROR unknown suite token: %.*s\n", (int)n, p);
+            return 1;
+        }
+        if (!c) break;
+        p = c + 1;
+    }
+    return (*s_ora || *s_x64 || *s_c99) ? 0 : 1;
+}
+
+static int parse_targets_csv(const char *csv, int enabled[3]) {
+    enabled[0] = 0; enabled[1] = 0; enabled[2] = 0;
+    if (!csv || !csv[0]) return 1;
+    const char *p = csv;
+    while (*p) {
+        const char *c = strchr(p, ',');
+        size_t n = c ? (size_t)(c - p) : strlen(p);
+        if (n == 10 && !memcmp(p, "osx/x86_64", 10)) enabled[0] = 1;
+        else if (n == 9 && !memcmp(p, "osx/arm64", 9)) enabled[1] = 1;
+        else if (n == 10 && !memcmp(p, "win/x86_64", 10)) enabled[2] = 1;
+        else {
+            fprintf(stderr, "EMULATED_SCREEN ERROR unknown target token: %.*s\n", (int)n, p);
+            return 1;
+        }
+        if (!c) break;
+        p = c + 1;
+    }
+    return (enabled[0] || enabled[1] || enabled[2]) ? 0 : 1;
+}
+
+static void win_expected_path(const char *case_path, char out[PATH_CAP]) {
+    const char *base = strrchr(case_path, '/');
+    base = base ? base + 1 : case_path;
+    size_t n = strlen(base);
+    if (n > 2 && base[n - 2] == '.' && base[n - 1] == 'c') n -= 2;
+    else if (n > 3 && base[n - 3] == '.' && base[n - 2] == 'c' && base[n - 1] == 'x') n -= 3;
+    snprintf(out, PATH_CAP, "tests/oracle-win-expected/%.*s.out", (int)n, base);
+}
+
+static int record_missing(const char *emu, const char *target, const char *sample, const char *err_text) {
+    char det[SYM_CAP];
+    const char *nl = strchr(err_text, '\n');
+    size_t len = nl ? (size_t)(nl - err_text) : strlen(err_text);
+    if (len >= sizeof det) len = sizeof det - 1;
+    memcpy(det, err_text, len);
+    det[len] = 0;
+    trim_line(det);
+    if (!det[0]) return 1;
+    for (int i = 0; i < g_nmissing; i++) {
+        if (strcmp(g_missing[i].emu, emu) == 0 &&
+            strcmp(g_missing[i].target, target) == 0 &&
+            strcmp(g_missing[i].detail, det) == 0) {
+            g_missing[i].count++;
+            return 0;
+        }
+    }
+    if (g_nmissing >= MAX_MISSING) {
+        fprintf(stderr, "EMULATED_SCREEN REFUSE missing symbols exceed MAX_MISSING (%d)\n", MAX_MISSING);
+        return 1;
+    }
+    snprintf(g_missing[g_nmissing].emu, sizeof g_missing[g_nmissing].emu, "%s", emu);
+    snprintf(g_missing[g_nmissing].target, sizeof g_missing[g_nmissing].target, "%s", target);
+    snprintf(g_missing[g_nmissing].detail, sizeof g_missing[g_nmissing].detail, "%s", det);
+    snprintf(g_missing[g_nmissing].sample, sizeof g_missing[g_nmissing].sample, "%s", sample);
+    g_missing[g_nmissing].count = 1;
+    g_nmissing++;
+    return 0;
+}
+
+static int read_file_bytes(const char *path, char *buf, int cap, int *out_cut) {
+    *out_cut = 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    size_t n = fread(buf, 1, (size_t)cap, f);
+    int more = fgetc(f);
+    fclose(f);
+    if (more != EOF) *out_cut = 1;
+    return (int)n;
+}
+
+static int extract_missing_emu_diag(const char *emu, const char *err, int err_len, char out_line[SYM_CAP]) {
+    if (out_line) out_line[0] = 0;
+    if (!emu || !err || err_len <= 0) return 0;
+    const char *p = err, *end = err + err_len;
+    while (p < end) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        size_t len = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        while (len > 0 && p[len - 1] == '\r') len--;
+        int matched = 0;
+        if (strcmp(emu, "cx-win32") == 0) {
+            const char *pfx = "cx-win32: unimplemented ";
+            size_t pl = strlen(pfx);
+            if (len > pl && memcmp(p, pfx, pl) == 0 && p[pl] != ' ' && p[pl] != '\t') matched = 1;
+        } else if (strcmp(emu, "cx-darwin") == 0) {
+            const char *exact = "cx-darwin: the program called a libSystem function this runner does not provide";
+            const char *pfx = "cx-darwin: unimplemented ";
+            size_t el = strlen(exact), pl = strlen(pfx);
+            if ((len == el && memcmp(p, exact, el) == 0) ||
+                (len > pl && memcmp(p, pfx, pl) == 0 && p[pl] != ' ' && p[pl] != '\t')) matched = 1;
+        }
+        if (matched) {
+            if (out_line) {
+                size_t cl = len < SYM_CAP - 1 ? len : SYM_CAP - 1;
+                memcpy(out_line, p, cl);
+                out_line[cl] = 0;
+            }
+            return 1;
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return 0;
+}
+
+static int file_nonempty(const char *path, int need_exec) {
+    struct stat st;
+    if (stat(path, &st) != 0 || st.st_size <= 0) return 0;
+    if (need_exec && access(path, X_OK) != 0) return 0;
+    return 1;
+}
+
+static int classify_result(const char *emu, int lnx_rc, const char *lnx_out, int lnx_len, int lnx_cut, int lnx_ecut,
+                           int tgt_rc, const char *tgt_out, int tgt_len, int tgt_cut,
+                           const char *tgt_err, int tgt_err_len, int tgt_ecut, const char *win_exp_path,
+                           char out_missing[SYM_CAP]) {
+    /* Return: 0=same, 1=expected_match, 2=missing_emu(125+exact-emu-line), 3=diff */
+    if (out_missing) out_missing[0] = 0;
+    if (lnx_cut || tgt_cut || lnx_ecut || tgt_ecut) return 3;
+    if (lnx_rc == 124 || tgt_rc == 124) return 3;
+    if (tgt_rc == 125) return extract_missing_emu_diag(emu, tgt_err, tgt_err_len, out_missing) ? 2 : 3;
+    if (win_exp_path && win_exp_path[0]) {
+        static char exp_buf[OUT_CAP];
+        int ecut = 0;
+        int elen = read_file_bytes(win_exp_path, exp_buf, (int)sizeof exp_buf, &ecut);
+        if (elen >= 0) {
+            if (ecut) return 3;
+            return (tgt_rc == 0 && tgt_len == elen && memcmp(tgt_out, exp_buf, (size_t)elen) == 0) ? 1 : 3;
+        }
+    }
+    if (tgt_rc == lnx_rc && tgt_len == lnx_len && memcmp(tgt_out, lnx_out, (size_t)lnx_len) == 0) return 0;
+    return 3;
+}
+
+static int write_missing_tsv(const char *path) {
+    FILE *mf = fopen(path, "wb");
+    if (!mf) {
+        fprintf(stderr, "EMULATED_SCREEN ERROR cannot open --missing-out: %s\n", path);
+        return 1;
+    }
+    int ok = fputs("emulator\ttarget\tcount\tsample\tdetail\n", mf) >= 0;
+    for (int m = 0; m < g_nmissing && ok; m++) {
+        if (fprintf(mf, "%s\t%s\t%d\t%s\t%s\n",
+                    g_missing[m].emu, g_missing[m].target, g_missing[m].count,
+                    g_missing[m].sample, g_missing[m].detail) < 0) ok = 0;
+    }
+    if (fclose(mf) != 0 || !ok) {
+        fprintf(stderr, "EMULATED_SCREEN ERROR failed writing --missing-out: %s\n", path);
+        return 1;
+    }
+    return 0;
+}
+
+static int ensure_emulator(const char *compiler, const char *cx_pkgs, const char *tmpdir,
+                           const char *name, const char *rel_src, const char *override_path,
+                           char out_bin[PATH_CAP]) {
+    if (override_path && override_path[0]) {
+        if (access(override_path, X_OK) != 0) {
+            fprintf(stderr, "EMULATED_SCREEN ERROR emulator not executable: %s\n", override_path);
+            return 1;
+        }
+        if (snprintf(out_bin, PATH_CAP, "%s", override_path) >= PATH_CAP) return 1;
+        return 0;
+    }
+    char src[PATH_CAP];
+    if (snprintf(src, sizeof src, "%s/%s", cx_pkgs, rel_src) >= (int)sizeof src) return 1;
+    if (snprintf(out_bin, PATH_CAP, "%s/%s", tmpdir, name) >= PATH_CAP) return 1;
+    unlink(out_bin);
+    char *av[] = {"nice", "-n", "15", (char *)compiler, "-o", out_bin, src, 0};
+    static char msg[8192];
+    int cut = 0;
+    int rc = sy_run(av, msg, (int)sizeof msg, &cut);
+    if (rc != 0 || access(out_bin, X_OK) != 0) {
+        fprintf(stderr, "EMULATED_SCREEN ERROR cannot build %s from %s (rc=%d): %.200s\n", name, src, rc, msg);
+        return 1;
+    }
+    return 0;
+}
+
+static int self_test(void) {
+    char dir[4096], expf[4096];
+    if (gate_tmp(dir, sizeof dir, "cx-emu-st")) return 1;
+    snprintf(expf, sizeof expf, "%s/exp.out", dir);
+    FILE *f = fopen(expf, "wb");
+    if (!f || fputs("win-only\n", f) < 0 || fclose(f)) { rmdir(dir); return 1; }
+    int fail = 0;
+    /* 1-2. Exact CSV parsing */
+    int s1 = 0, s2 = 0, s3 = 0, tg[3] = {0, 0, 0};
+    if (parse_suites_csv("oracle-x64", &s1, &s2, &s3) != 0 || s1 != 0 || s2 != 1 || s3 != 0) fail = 1;
+    if (parse_suites_csv("typo", &s1, &s2, &s3) == 0) fail = 1;
+    if (parse_targets_csv("win/x86_64", tg) != 0 || tg[0] != 0 || tg[1] != 0 || tg[2] != 1) fail = 1;
+    if (parse_targets_csv("typo", tg) == 0) fail = 1;
+    /* 3. win_exp stem stripping */
+    char we[PATH_CAP];
+    win_expected_path("tests/oracle/foo.c", we);
+    if (strcmp(we, "tests/oracle-win-expected/foo.out") != 0) fail = 1;
+    /* 4-13. classify_result: same, win_exp priority, NUL diff, cut, ecut, double timeout, exact emu 125 line extraction */
+    char mline[SYM_CAP];
+    if (classify_result("cx-win32", 0, "ok\n", 3, 0, 0, 0, "ok\n", 3, 0, "", 0, 0, 0, mline) != 0) fail = 1;
+    if (classify_result("cx-win32", 0, "lnx\n", 4, 0, 0, 0, "win-only\n", 9, 0, "", 0, 0, expf, mline) != 1) fail = 1;
+    if (classify_result("cx-win32", 0, "lnx\n", 4, 0, 0, 0, "lnx\n", 4, 0, "", 0, 0, expf, mline) != 3) fail = 1;
+    if (classify_result("cx-win32", 0, "a\0b", 3, 0, 0, 0, "a\0c", 3, 0, "", 0, 0, 0, mline) != 3) fail = 1;
+    if (classify_result("cx-win32", 0, "ok\n", 3, 1, 0, 0, "ok\n", 3, 0, "", 0, 0, 0, mline) != 3) fail = 1;
+    if (classify_result("cx-win32", 0, "ok\n", 3, 0, 1, 0, "ok\n", 3, 0, "", 0, 0, 0, mline) != 3) fail = 1;
+    if (classify_result("cx-win32", 124, "", 0, 0, 0, 124, "", 0, 0, "", 0, 0, 0, mline) != 3) fail = 1;
+    /* Ordinary program stderr ("missing input file") + rc=125 MUST be diff (3), NOT missing_emu */
+    if (classify_result("cx-win32", 0, "ok\n", 3, 0, 0, 125, "ok\n", 3, 0, "missing input file\n", 19, 0, 0, mline) != 3) fail = 1;
+    /* Load failure ("cx-darwin: cannot run ...") + rc=125 MUST be diff (3), NOT missing_emu */
+    if (classify_result("cx-darwin", 0, "ok\n", 3, 0, 0, 125, "", 0, 0, "cx-darwin: cannot run foo\n", 26, 0, 0, mline) != 3) fail = 1;
+    /* Leading ordinary line + real cx-win32 unimplemented line -> missing_emu (2) with exact matched line */
+    {
+        const char *m2 = "ordinary program line\ncx-win32: unimplemented kernel32!lstrlenA\n";
+        if (classify_result("cx-win32", 0, "ok\n", 3, 0, 0, 125, "", 0, 0, m2, (int)strlen(m2), 0, 0, mline) != 2 ||
+            strcmp(mline, "cx-win32: unimplemented kernel32!lstrlenA") != 0) fail = 1;
+    }
+    /* Real cx-darwin libSystem line -> missing_emu (2) with exact matched line */
+    {
+        const char *md = "warn\ncx-darwin: the program called a libSystem function this runner does not provide\n";
+        if (classify_result("cx-darwin", 0, "ok\n", 3, 0, 0, 125, "", 0, 0, md, (int)strlen(md), 0, 0, mline) != 2 ||
+            strcmp(mline, "cx-darwin: the program called a libSystem function this runner does not provide") != 0) fail = 1;
+    }
+    /* 14. Split stdout/stderr via run_split */
+    {
+        char *av[] = {"sh", "-c", "printf out_only; printf err_only >&2", 0};
+        char ob[64], eb[64]; int ol = 0, oc = 0, el = 0, ec = 0;
+        int rc = run_split(av, ob, (int)sizeof ob, &ol, &oc, eb, (int)sizeof eb, &el, &ec);
+        if (rc != 0 || ol != 8 || memcmp(ob, "out_only", 8) != 0 || el != 8 || memcmp(eb, "err_only", 8) != 0) fail = 1;
+    }
+    /* 15. Unwritable missing_out fails */
+    if (write_missing_tsv("/nonexistent-dir-cx-emu/missing.tsv") == 0) fail = 1;
+    /* 16. Missing aggregation */
+    g_nmissing = 0;
+    if (record_missing("cx-win32", "win/x86_64", "tests/oracle/a.c", "cx-win32: unimplemented kernel32!lstrlenA") != 0) fail = 1;
+    if (record_missing("cx-win32", "win/x86_64", "tests/oracle/b.c", "cx-win32: unimplemented kernel32!lstrlenA") != 0) fail = 1;
+    if (g_nmissing != 1 || g_missing[0].count != 2) fail = 1;
+    g_nmissing = 0;
+    unlink(expf);
+    rmdir(dir);
+    printf("EMULATED_SCREEN_SELFTEST %s controls=16/16 (NOT_NATIVE)\n", fail ? "FAIL" : "PASS");
+    return fail != 0;
+}
+
+int main(int argc, char **argv) {
+    const char *compiler = "cx";
+    const char *cx_darwin_opt = 0;
+    const char *cx_win32_opt = 0;
+    const char *missing_out = 0;
+    const char *suites = "oracle,oracle-x64,c99-conform";
+    const char *targets = "osx/x86_64,osx/arm64,win/x86_64";
+    int custom_dir = 0, limit = 0, report_only = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--self-test") == 0) return self_test();
+        if (strcmp(argv[i], "--report-only") == 0) report_only = 1;
+        else if (strcmp(argv[i], "--compiler") == 0 && i + 1 < argc) compiler = argv[++i];
+        else if (strcmp(argv[i], "--cx-darwin") == 0 && i + 1 < argc) cx_darwin_opt = argv[++i];
+        else if (strcmp(argv[i], "--cx-win32") == 0 && i + 1 < argc) cx_win32_opt = argv[++i];
+        else if (strcmp(argv[i], "--suites") == 0 && i + 1 < argc) suites = argv[++i];
+        else if (strcmp(argv[i], "--targets") == 0 && i + 1 < argc) targets = argv[++i];
+        else if (strcmp(argv[i], "--missing-out") == 0 && i + 1 < argc) missing_out = argv[++i];
+        else if (strcmp(argv[i], "--limit") == 0 && i + 1 < argc) limit = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
+            custom_dir = 1;
+            if (collect_dir(argv[++i]) != 0) return 2;
+        } else {
+            fprintf(stderr, "usage: check-emulated-targets [--self-test] [--compiler CX] [--suites LIST] [--targets LIST] [--dir DIR] [--limit N] [--missing-out TSV]\n");
+            return 2;
+        }
+    }
+    int enabled[3] = {0, 0, 0};
+    if (parse_targets_csv(targets, enabled) != 0) return 2;
+    if (!custom_dir) {
+        int s_ora = 0, s_x64 = 0, s_c99 = 0;
+        if (parse_suites_csv(suites, &s_ora, &s_x64, &s_c99) != 0) return 2;
+        if (s_ora && collect_dir("tests/oracle") != 0) return 2;
+        if (s_x64 && collect_dir("tests/oracle-x64") != 0) return 2;
+        if (s_c99 && collect_dir("tests/c99-conform") != 0) return 2;
+    }
+    if (limit > 0 && limit < g_ncases) g_ncases = limit;
+    if (g_ncases == 0) {
+        fprintf(stderr, "EMULATED_SCREEN ERROR no test cases found\n");
+        return 2;
+    }
+    /* Verify compiler is usable before screening */
+    {
+        char *ver[] = {(char *)compiler, "--version", 0};
+        static char vbuf[512];
+        int vcut = 0;
+        if (sy_run(ver, vbuf, (int)sizeof vbuf, &vcut) != 0) {
+            fprintf(stderr, "EMULATED_SCREEN ERROR compiler failed --version: %s\n", compiler);
+            return 2;
+        }
+    }
+    char tmpdir[4096];
+    if (gate_tmp(tmpdir, sizeof tmpdir, "cx-emu-screen")) return 2;
+    char default_pkgs[PATH_CAP];
+    const char *cx_pkgs = getenv("CX_PKGS");
+    if (!cx_pkgs || !cx_pkgs[0]) {
+        const char *home = getenv("HOME");
+        if (!home || !home[0] || snprintf(default_pkgs, sizeof default_pkgs, "%s/repos/cx-pkgs", home) >= (int)sizeof default_pkgs) {
+            fprintf(stderr, "EMULATED_SCREEN ERROR CX_PKGS and HOME unset\n");
+            rmdir(tmpdir);
+            return 2;
+        }
+        cx_pkgs = default_pkgs;
+    }
+    char darwin_bin[PATH_CAP], win32_bin[PATH_CAP];
+    if ((enabled[0] || enabled[1]) &&
+        ensure_emulator(compiler, cx_pkgs, tmpdir, "cx-darwin", "apps/cx-darwin/cx-darwin.cx", cx_darwin_opt, darwin_bin) != 0) {
+        rmdir(tmpdir);
+        return 2;
+    }
+    if (enabled[2] &&
+        ensure_emulator(compiler, cx_pkgs, tmpdir, "cx-win32", "apps/cx-win32/cx-win32.cx", cx_win32_opt, win32_bin) != 0) {
+        if (!cx_darwin_opt && (enabled[0] || enabled[1])) unlink(darwin_bin);
+        rmdir(tmpdir);
+        return 2;
+    }
+    const char *tgts[3] = {"osx/x86_64", "osx/arm64", "win/x86_64"};
+    int st_same[3] = {0, 0, 0}, st_exp[3] = {0, 0, 0}, st_diff[3] = {0, 0, 0}, st_miss[3] = {0, 0, 0}, st_bFail[3] = {0, 0, 0};
+    int lnx_bFail = 0;
+
+    static char lnx_out[OUT_CAP], lnx_err[ERR_CAP], tgt_out[OUT_CAP], tgt_err[ERR_CAP], bmsg[4096];
+    char lnx_bin[PATH_CAP], tgt_bin[PATH_CAP], win_exp[PATH_CAP];
+    snprintf(lnx_bin, sizeof lnx_bin, "%s/lnx.bin", tmpdir);
+
+    for (int i = 0; i < g_ncases; i++) {
+        int cut = 0, lnx_len = 0, lnx_cut = 0, lnx_elen = 0, lnx_ecut = 0;
+        unlink(lnx_bin);
+        char *b_lnx[] = {"nice", "-n", "15", (char *)compiler, "-b", "lnx/x86_64", "-o", lnx_bin, g_cases[i], 0};
+        if (sy_run(b_lnx, bmsg, (int)sizeof bmsg, &cut) != 0 || !file_nonempty(lnx_bin, 1)) {
+            unlink(lnx_bin);
+            lnx_bFail++;
+            continue;
+        }
+        char *r_lnx[] = {"timeout", "10s", "nice", "-n", "15", lnx_bin, 0};
+        int lnx_rc = run_split(r_lnx, lnx_out, (int)sizeof lnx_out, &lnx_len, &lnx_cut,
+                               lnx_err, (int)sizeof lnx_err, &lnx_elen, &lnx_ecut);
+        unlink(lnx_bin);
+        win_expected_path(g_cases[i], win_exp);
+
+        for (int t = 0; t < 3; t++) {
+            if (!enabled[t]) continue;
+            snprintf(tgt_bin, sizeof tgt_bin, "%s/t%d.%s", tmpdir, t, t == 2 ? "exe" : "bin");
+            unlink(tgt_bin);
+            char *b_t[] = {"nice", "-n", "15", (char *)compiler, "-b", (char *)tgts[t], "-o", tgt_bin, g_cases[i], 0};
+            if (sy_run(b_t, bmsg, (int)sizeof bmsg, &cut) != 0 || !file_nonempty(tgt_bin, 0)) {
+                unlink(tgt_bin);
+                st_bFail[t]++;
+                continue;
+            }
+            char *emu_bin = (t == 2) ? win32_bin : darwin_bin;
+            const char *emu_name = (t == 2) ? "cx-win32" : "cx-darwin";
+            int tgt_len = 0, tgt_cut = 0, tgt_elen = 0, tgt_ecut = 0;
+            char *r_t[] = {"timeout", "10s", "nice", "-n", "15", emu_bin, tgt_bin, 0};
+            int tgt_rc = run_split(r_t, tgt_out, (int)sizeof tgt_out, &tgt_len, &tgt_cut,
+                                   tgt_err, (int)sizeof tgt_err, &tgt_elen, &tgt_ecut);
+            unlink(tgt_bin);
+            char mline[SYM_CAP];
+            int cls = classify_result(emu_name, lnx_rc, lnx_out, lnx_len, lnx_cut, lnx_ecut,
+                                      tgt_rc, tgt_out, tgt_len, tgt_cut,
+                                      tgt_err, tgt_elen, tgt_ecut, t == 2 ? win_exp : 0, mline);
+            if (cls == 0) st_same[t]++;
+            else if (cls == 1) st_exp[t]++;
+            else if (cls == 2) {
+                st_miss[t]++;
+                if (record_missing(emu_name, tgts[t], g_cases[i], mline) != 0) return 2;
+            } else st_diff[t]++;
+        }
+    }
+
+    int exit_rc = 0;
+    if (lnx_bFail == g_ncases) {
+        fprintf(stderr, "EMULATED_SCREEN ERROR all %d cases failed lnx/x86_64 build\n", g_ncases);
+        exit_rc = 2;
+    }
+    for (int t = 0; t < 3; t++) {
+        if (!enabled[t]) continue;
+        int sum = st_same[t] + st_exp[t] + st_diff[t] + st_miss[t] + st_bFail[t] + lnx_bFail;
+        printf("EMULATED_SCREEN target=%s total=%d same=%d expected_match=%d diff=%d missing_emu=%d build_fail=%d lnx_build_fail=%d (NOT_NATIVE)\n",
+               tgts[t], g_ncases, st_same[t], st_exp[t], st_diff[t], st_miss[t], st_bFail[t], lnx_bFail);
+        if (sum != g_ncases) {
+            fprintf(stderr, "EMULATED_SCREEN ERROR conservation failed for %s: sum=%d total=%d\n", tgts[t], sum, g_ncases);
+            exit_rc = 2;
+        }
+        if (st_bFail[t] + lnx_bFail == g_ncases) {
+            fprintf(stderr, "EMULATED_SCREEN ERROR zero runnable cases for %s\n", tgts[t]);
+            exit_rc = 2;
+        }
+        if (!report_only && st_diff[t] > 0 && exit_rc == 0) exit_rc = 1;
+    }
+    for (int m = 0; m < g_nmissing; m++) {
+        printf("EMULATED_SCREEN_MISSING emu=%s target=%s count=%d sample=%s detail=%s\n",
+               g_missing[m].emu, g_missing[m].target, g_missing[m].count, g_missing[m].sample, g_missing[m].detail);
+    }
+    if (missing_out && write_missing_tsv(missing_out) != 0) exit_rc = 2;
+    if (!cx_darwin_opt && (enabled[0] || enabled[1])) unlink(darwin_bin);
+    if (!cx_win32_opt && enabled[2]) unlink(win32_bin);
+    rmdir(tmpdir);
+    return exit_rc;
+}
