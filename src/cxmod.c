@@ -2325,6 +2325,68 @@ int cxm_typenames(int u, int k, int b, int e, int istypedef, int tb, int te) {
     }
     return 0;
 }
+/* the ',' that ends the declarator at I, or E */
+static int cxm_declend(char *s, int i, int e) {
+    while (i < e) {
+        i = cxm_tok(s, i, e); if (cxm_tokl == 0) break;
+        if (cxm_tokl != 1) continue;
+        if (s[cxm_tokb] == '(' || s[cxm_tokb] == '[' || s[cxm_tokb] == '{') i = cxm_skipgrp(s, i, e);
+        else if (s[cxm_tokb] == ',') return cxm_tokb;
+    }
+    return e;
+}
+/* 1 when unit u has the type name KEY already; with INNER only when cxm_innernames gave it */
+static int cxm_hasinner(int u, char *key, int inner) {
+    int i = cxm_hd[cxm_hv(key)];
+    while (i) {
+        i = i - 1;
+        if (cxm_symu[i] == u && cxm_symk[i] == 1 && (!inner || cxm_symb[i] < 0) && cxm_eq(cxm_sym[i], key)) return 1;
+        i = cxm_hn[i];
+    }
+    return 0;
+}
+static int cxm_addinner(int u, int k, char *key) {
+    return !cxm_hasinner(u, key, 0) && cxm_addsym(key, cxm_len(key), u, cxm_iline[k], 1, 0 - 1, 0 - 1);
+}
+/* the type names of item k that cxm_typenames does not give: tags and constants inside another type, or in one
+   declaration with an object or a function, and the names after the first of a typedef */
+static int cxm_innernames(int u, int k) {
+    char *s = cxm_src, key[CXM_SYMW]; int e = cxm_ibody[k] >= 0 ? cxm_ibody[k] : cxm_ie[k], i = cxm_ib[k];
+    while (i < e) {
+        i = cxm_tok(s, i, e); if (cxm_tokl == 0) break;
+        int en = cxm_is(s, "enum"), kl;
+        if (!en && !cxm_is(s, "struct") && !cxm_is(s, "union")) continue;
+        kl = cxm_cpyn(key, s + cxm_tokb, cxm_tokl, CXM_SYMW - 2);
+        int j = cxm_tok(s, i, e), d = 1, first = 1;
+        if (cxm_tokl > 0 && cxm_idch(s[cxm_tokb] & 255)) {
+            key[kl] = ' '; cxm_cpyn(key + kl + 1, s + cxm_tokb, cxm_tokl, CXM_SYMW - kl - 1);
+            j = cxm_tok(s, j, e);
+        } else kl = 0;
+        if (cxm_tokl != 1 || s[cxm_tokb] != '{') continue;
+        if (kl && cxm_addinner(u, k, key)) return 1;
+        while (en && j < e && d > 0) {
+            j = cxm_tok(s, j, e); if (cxm_tokl == 0) break;
+            char c = cxm_tokl == 1 ? s[cxm_tokb] : 0;
+            if (c == '{' || c == '(' || c == '[') d = d + 1;
+            if (c == '}' || c == ')' || c == ']') d = d - 1;
+            if (d == 1 && first && cxm_idch(s[cxm_tokb] & 255)) {
+                cxm_cpyn(key, s + cxm_tokb, cxm_tokl, CXM_SYMW);
+                if (cxm_addinner(u, k, key)) return 1;
+            }
+            first = d == 1 && c == ',';
+        }
+    }
+    if (!cxm_haskw(s, cxm_ib[k], e, "typedef")) return 0;
+    for (i = cxm_ib[k]; i < e; ) {
+        int next = cxm_declend(s, i, e), nb, nl, isfn;
+        if (cxm_dname(s, i, next, &nb, &nl, &isfn)) {
+            cxm_cpyn(key, s + nb, nl, CXM_SYMW);
+            if (cxm_addinner(u, k, key)) return 1;
+        }
+        i = next + 1;
+    }
+    return 0;
+}
 /* item k declares the type NAME: a typedef name, a tag with a body, or an enum constant, also of a type inside it */
 static int cxm_itemtype(int k, char *name) {
     char *s = cxm_src; int b = cxm_ib[k], e = cxm_ie[k], i = b, nb, nl, isfn;
@@ -2349,14 +2411,7 @@ static int cxm_itemtype(int k, char *name) {
     }
     if (!cxm_haskw(s, b, e, "typedef")) return 0;
     while (b < e) {                                  /* each declarator */
-        int next = e;
-        i = b;
-        while (i < e) {
-            i = cxm_tok(s, i, e); if (cxm_tokl == 0) break;
-            if (cxm_tokl != 1) continue;
-            if (s[cxm_tokb] == '(' || s[cxm_tokb] == '[' || s[cxm_tokb] == '{') i = cxm_skipgrp(s, i, e);
-            else if (s[cxm_tokb] == ',') { next = cxm_tokb; break; }
-        }
+        int next = cxm_declend(s, b, e);
         if (cxm_dname(s, b, next, &nb, &nl, &isfn) && cxm_eqn(s + nb, nl, name)) return 1;
         b = next + 1;
     }
@@ -2577,6 +2632,8 @@ int cxm_project(int u, int lib) {
         }
         k = k + 1;
     }
+    k = 0;
+    while (k < cxm_nitem) { if (cxm_innernames(u, k)) return 1; k = k + 1; }
     cxm_te[u] = cxm_nift; cxm_fb[u] = cxm_nift;
     k = 0;
     while (k < cxm_nitem) {
@@ -2887,6 +2944,7 @@ int cxm_dfs(int u) {
 }
 int cxm_samebytes(int a, int b) {
     int n; int k;
+    if (cxm_symb[a] < 0 || cxm_symb[b] < 0) return 0; /* cxm_innernames has no text to compare */
     n = cxm_syme[a] - cxm_symb[a];
     if (n != cxm_syme[b] - cxm_symb[b]) return 0;
     k = 0; while (k < n && cxm_ift[cxm_symb[a] + k] == cxm_ift[cxm_symb[b] + k]) k = k + 1;
@@ -3179,7 +3237,7 @@ int cxm_usechk(void) {
 /* module v, which declares the type KEY (a tag with its keyword), shows it to other files: it lists the name or has no list */
 static int cxm_typepub(int v, char *key) {
     int i;
-    if (!cxm_haslist[v]) return 1;
+    if (!cxm_haslist[v]) return !cxm_hasinner(v, key, 1); /* else a file is told only when it uses the name */
     key = cxm_bare(key);
     i = cxm_hd[cxm_hv(key)];
     while (i) {
