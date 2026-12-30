@@ -136,7 +136,7 @@ For every silent wrong value or crash, the same round also:
   platform differences go into emitter tables.
 - Data model is LP64 on all six targets, Windows included.
 - Fixed caps in tools have an over-cap refusal and at least 2x headroom (`tools/check-tool-caps.cx`).
-- No `#include` in `.cx` outside L0 `std/` (`std/include-l0.tsv`, by design; 3rd-party C wrappers only in `pkgs/include-exempt.tsv`), only `#pragma cx use`. Module boundaries are core to cx design; `#include` bypasses module visibility, ownership, and cross-target encapsulation. Never pass `-include` to `cx` or paste C headers/externs into callers. Checked by: `no-include`.
+- No `#include` in `.cx` (`CXM-include-in-cx`, refused directly by the compiler; see `plans/c-modules.md`): other cx code comes in via `#pragma cx use`, and C code comes in through a `.c` module (`#pragma cx module NAME`). In `v0.5.161`, only the 9 listed library files remain on the transition list; the list is cleared to zero in `v0.5.162`. Never pass `-include` to `cx` or paste C headers/externs into callers. Checked by: the compiler and `no-include`.
 - No raw `__syscallN` outside L0 `std/`. Checked by: `cx-lint`.
 - Platform differences only in L0 emitter/`std` tables. Checked by: `cx-lint`.
 - Compiler behavioral differences in fact tables -> generators, not ad-hoc special cases. Checked by: `cx-lint`.
