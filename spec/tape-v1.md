@@ -1,7 +1,7 @@
 # Tape IR v1 Specification (Minor 2, Opsets 1 and 2)
 
 Tape is the target-neutral linear IR contract between front ends and back ends in `cx`
-(see `plans/p5-tape-ir-design.md`). It has a deterministic canonical text form and a
+(see `archive/plans/p5-tape-ir-design.md`). It has a deterministic canonical text form and a
 binary encapsulation (`tapebin` v1, minor 2) that round-trip byte for byte.
 
 Status: current for cx v0.5.150. This file describes what the code does today. Where the code
@@ -14,7 +14,7 @@ check ties each clause to a test (section 8, gap G13).
 
 ## 0. Provenance and scope
 
-- Tape began in the unisacc nn arm as a target-neutral linear IR; `plans/p5-tape-ir-design.md`
+- Tape began in the unisacc nn arm as a target-neutral linear IR; `archive/plans/p5-tape-ir-design.md`
   records the decision (12-11) to make it the contract between front ends and back ends for both
   arms. The origin of the name is not documented in this repository.
 - Shape in one paragraph: a program is a flat sequence of records (labels, data, instructions) over

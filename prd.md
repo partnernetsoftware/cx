@@ -112,18 +112,19 @@ is improved there once is improved on every target. A correct result comes befor
 
 ### Design index
 
-This index registers maintained design documents; the roadmap below tracks the release schedule.
+This index registers maintained design documents; the roadmap below tracks the release schedule. A finished or
+replaced plan moves to `archive/plans/` with a row in `archive/README.md`.
 
-- Compiler and runtime: `plans/asm-and-builtins.md`, `plans/bootstrap-pin-v0.5.139-eval.md`, `plans/check-native-entry.md`, `plans/cxrt-private-names.md`, `plans/indirect-call-abi.md`,
-  `plans/g6-embed-blob.md`, `plans/p5-aot-block-cache.md`, `plans/p5-tape-ir-design.md`,
-  `plans/linux-strict-host-interop.md`, `plans/o1-abi-matrix.md`, `plans/p9-libc-bridge.md`, `plans/q09-sigaction.md`, `plans/win64-unannotated-fnptr-abi-design.md`,
-  `plans/runtime-single-source.md`, `plans/tape-bench-metric.md`, `plans/threads-design.md`, `plans/win-invalid-parameter.md`,
-  `plans/track-l-thin-slices.md`, `plans/wasm32-design.md`.
-- Interfaces and platforms: `plans/darwin-declared-libsystem-imports.md`, `plans/p2-cli-design.md`, `plans/p3-workspace-design.md`,
-  `plans/p4-spec-design.md`, `plans/c-modules.md`, `plans/pragma-use-in-if.md`, `plans/p7-borrow-design.md`, `plans/p7-safedel-under.md`, `plans/p7-safety-design.md`,
-  `plans/p8-cxc-container.md`, `plans/win-pe-unwind.md`, `plans/win-utf8-argv.md`.
-- Quality and tooling: `plans/devsvc-eval.md`, `plans/nightly-audit-artifacts.md`, `plans/north-star.md`, `plans/quality-next.md`,
-  `plans/reuse-design.md`, `plans/test-strategy.md`, `plans/unisacc-tools-triage.md`.
+- Direction: `plans/north-star.md`, `plans/quality-next.md`, `plans/test-strategy.md`; the layers of the test suite are in `tests/README.md`.
+- v0.5.161, modules: `plans/c-modules.md`, `plans/pragma-use-in-if.md` (not implemented: `#pragma cx use` inside `#if` is still refused).
+- v0.5.162 and later, memory safety: `plans/p7-safety-design.md`, `plans/p7-borrow-design.md`, `plans/check-native-entry.md`.
+- Library and threads: `plans/p9-libc-bridge.md`, `plans/threads-design.md`, `plans/cxrt-private-names.md`, `plans/p7-safedel-under.md`.
+- Calls, images and systems: `plans/indirect-call-abi.md`, `plans/o1-abi-matrix.md`, `plans/win64-unannotated-fnptr-abi-design.md`,
+  `plans/linux-strict-host-interop.md`, `plans/darwin-declared-libsystem-imports.md`, `plans/win-pe-unwind.md`, `plans/win-utf8-argv.md`,
+  `plans/g6-embed-blob.md`, `plans/asm-and-builtins.md`.
+- Compiler structure: `plans/track-l-thin-slices.md`, `plans/p5-aot-block-cache.md`.
+- Interfaces: `plans/p2-cli-design.md`, `plans/p3-workspace-design.md`, `plans/p4-spec-design.md`.
+- Not scheduled: `plans/p8-cxc-container.md`, `plans/wasm32-design.md`, `plans/nightly-audit-artifacts.md`.
 
 ## 3. Roadmap
 

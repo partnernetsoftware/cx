@@ -16,3 +16,9 @@ Active authoritative documents are listed in `prd.md` Section 1.
 | `archive/docs/BLUEPRINT_zh.md` | 2026-12-01 | `docs/BLUEPRINT.md` (English authoritative) |
 | `archive/docs/prd-v0.5.116.md` | 2026-12-13 | `prd.md` (status and roadmap rewritten for v0.5.118 to v0.5.121) |
 | `archive/plans/roadmap-v0.5.116-v0.5.120.md` | 2026-12-13 | `prd.md` section 6 (merged; unscheduled items in 6.3) |
+| `archive/plans/bootstrap-pin-v0.5.139-eval.md` | 2026-12-30 | a decision for v0.5.139 only; the pin is in `build/bootstrap-pin.tsv` |
+| `archive/plans/devsvc-eval.md`, `archive/plans/unisacc-tools-triage.md` | 2026-12-30 | the migration from unisacc is over |
+| `archive/plans/p5-tape-ir-design.md` | 2026-12-30 | done: Tape is the only back end; the format is `spec/tape-v1.md` |
+| `archive/plans/reuse-design.md`, `archive/plans/runtime-single-source.md` | 2026-12-30 | they shared code between back ends that v0.5.159 removed |
+| `archive/plans/tape-bench-metric.md` | 2026-12-30 | it compared Tape with the removed default back end; the gates are `tape-bench*` |
+| `archive/plans/q09-sigaction.md`, `archive/plans/win-invalid-parameter.md` | 2026-12-30 | done; the gates are `real-signal` and `win-bad-fd` |
