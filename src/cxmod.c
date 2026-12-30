@@ -3453,17 +3453,23 @@ static int cxm_typepub(int v, char *key) {
     }
     return 0;
 }
-/* module v keeps the enumeration constant NAME to itself: 1, and 2 when unit w has a function of that name from a module that it uses */
-int cxm_constant_private(int w, int v, char *name) {
-    int k;
-    if (!cxm_haslist[v] || cxm_typepub(v, name)) return 0;
-    k = 0;
+/* What the enumeration constant NAME of module v is in unit w, which reaches v: 1 v keeps it to itself, 3 public.  When a module OTHER
+   gives w a function of that name: 2 instead of 1, and instead of 3 it is 4 if w uses v with the name too, else 5.  0 when w is not concerned. */
+int cxm_constant_standing(int w, int v, char *name, const char **other) {
+    int k = 0, given = 0, both = 0;
+    if (!cxm_reach[w][v] || cxm_hidden(w, v, name)) return 0;
     while (k < cxm_nuse[w]) {
-        if (cxm_usym[w][k][0] && cxm_ualias[w][k][0] ? cxm_eq(cxm_ualias[w][k], name) && cxm_hasfn(cxm_use[w][k], cxm_usym[w][k])
-                                                     : cxm_usesfn(w, cxm_use[w][k], name) && cxm_hasfn(cxm_use[w][k], name)) return 2;
+        int d = cxm_use[w][k];
+        if (cxm_usym[w][k][0] && cxm_ualias[w][k][0]) {
+            if (d != v && cxm_eq(cxm_ualias[w][k], name) && cxm_hasfn(d, cxm_usym[w][k])) { both = 1; *other = cxm_name[d]; }
+        } else if (cxm_usesfn(w, d, name)) {
+            if (d == v) given = 1;
+            else if (cxm_hasfn(d, name)) { both = 1; *other = cxm_name[d]; }
+        }
         k = k + 1;
     }
-    return 1;
+    if (cxm_haslist[v] && !cxm_typepub(v, name)) return 1 + both;
+    return !both ? 3 : given ? 4 : 5;
 }
 /* the type KEY of units a and b: 1 only a shows it, 2 only b does, 3 neither, 4 both do, 0 one of them does not declare it */
 int cxm_type_rank(int a, int b, const char *key) {
@@ -4537,7 +4543,7 @@ static int cm_apart(int d, int units, const int *orig) {
         CmName *o = &cm_n[i - 1];
         int x = o->unit, both = 0;
         if (x == v || !cxm_iscx[x] || cxm_cmod[x] || !(o->flags & CM_DEFINED) || (o->kind == CM_TAG) != tag || !cm_same(o->tok, n->tok) ||
-            (n->kind == CM_FN && (o->kind == CM_FN || o->kind == CM_VAR))) continue;
+            (n->kind == CM_FN && (o->kind == CM_FN || o->kind == CM_VAR)) || (n->kind == CM_CONST && o->kind == CM_FN)) continue; /* cxm_constant_standing */
         cxm_cpyn(name, cm_s + cm_t[n->tok].at, cm_t[n->tok].len, CXM_SYMW);
         int shown = cxm_shows(x, name, 0) && cm_n[i - 1].kind != CM_VAR;
         for (int p = 0; p < units; p++) {
@@ -4578,7 +4584,7 @@ static int cm_clashes(int units, const int *orig) {
             for (int i = cm_hash[cm_h(cm_s + cm_t[t].at, cm_t[t].len) & 4095]; i; i = cm_n[i - 1].next) {
                 CmName *n = &cm_n[i - 1];
                 if (n->unit == b || n->flags & CM_RENAME || !cm_extern(n) || !cm_same(n->tok, t) || cm_is(t, "main")) continue;
-                if (!own) { int d = cm_look(b, t, 0); own = d >= 0 && cm_n[d].flags & CM_DEFINED && !(cm_n[d].flags & CM_PUBLIC) ? 1 : 2; }
+                if (!own) { int d = cm_look(b, t, 0); own = d >= 0 && cm_n[d].flags & CM_DEFINED && (!(cm_n[d].flags & CM_PUBLIC) || (cm_n[d].kind == CM_CONST && n->kind == CM_FN)) ? 1 : 2; }
                 if (own == 2 && cm_uses(b, i - 1, &k) != 1) cm_flag(i - 1, CM_RENAME);
             }
         }
