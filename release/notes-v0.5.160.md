@@ -2,10 +2,10 @@
 
 - **Version**: `v0.5.160`
 - **Pinned `cx-pkgs` commit**: `418220c9e9ff36ab5103cff44400d020cec7c282` (`std.lock.tsv`), the same as in `v0.5.159`
-- Release tag: Pending
-- Release assets (six targets): Pending
-- Windows Authenticode signing: Pending
-- Final SHA-256 checksums: Pending
+- Release tag: `v0.5.160` -> `aed814bad045e5e5d1160644ceea62a6a81b00a1`
+- Release assets (six targets): `cx.com` (6592512 bytes), `SHA256SUMS.txt`, `cx.com.prov.tsv`
+- Windows Authenticode signing: Valid, O=PARTNERNET SOFTWARE PTY LTD; Microsoft RFC3161 2026-12-30T04:16:15.4590000Z; run 52677311671, attempt 1
+- Final SHA-256 checksums: `cx.com` `da3b6e3a8cc0361eb7a6cb1db3a76af97a3e4d3891b792013f1da35fceb2a10c`; `SHA256SUMS.txt` `db8a1af7979522204d07a6cac633a9cbf05cd590f55016afbfe4c806d53ad50a`; `cx.com.prov.tsv` `9f57ec9778f888b5427f753dca161cf73023c7474881257e7c8a062bcf3c0b73`
 
 `v0.5.160` fixes three faults of `v0.5.159` that could lose data or give wrong values without a message (KI-159-02, KI-159-03 and KI-159-04), and extends the export lists of modules. The module changes do not affect programs that do not use modules.
 
