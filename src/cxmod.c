@@ -3757,45 +3757,12 @@ int cxm_checkcalls(void) {
     return cxm_badcalls;
 }
 /* ---- CX-M-6: a .cx file has no #include ---- */
-/* The library files that still have an #include, and the one header that each may have.  v0.5.160 compiles them too and
-   cannot do without, so their rows go in v0.5.162; that of sys/time.cx goes in v0.5.161 with the pin of a cx-pkgs that
-   has none.  Each is a file of the library; a file of a program with an equal path is not one. */
-static const struct { char *file, *header; } cxu_bound[] = {
-    {"std/sys/time.cx", "<time.h>"}, {"std/sys/guard.cx", "<setjmp.h>"}, {"std/sys/sig.cx", "<signal.h>"},
-    {"pkgs/cpu/feat.cx", "\"feat_x86_64.c\""}, {"pkgs/crypto/aes.cx", "\"aes_x86_64.c\""},
-    {"pkgs/crypto/crc32.cx", "\"crc32_x86_64.c\""}, {"pkgs/crypto/gcm.cx", "\"gcm_x86_64.c\""},
-    {"pkgs/crypto/sha256.cx", "\"sha256_x86_64.c\""}, {"pkgs/scan/bytes.cx", "\"bytes_x86_64.c\""},
-};
-/* PATH is the file FILE of the library: that of CX_PKGS, else of $HOME/repos/cx-pkgs, where "use" finds it too, or that of
-   another checkout of the library, a directory with cxroot.tsv and std/manifest.tsv */
-static int cxu_library(char *path, char *file) {
-    char at[CXM_PATHW], *root = getenv("CX_PKGS"), *sub = "/";
-    int top = cxm_len(path) - cxm_len(file);
-    struct stat st;
-    if (top >= 0 && top + 20 < CXM_PATHW && (!top || path[top - 1] == '/') && cxm_eq(path + top, file)) {
-        cxm_cpyn(at, path, top, CXM_PATHW); cxm_cpy(at + top, "cxroot.tsv", CXM_PATHW - top);
-        int map = !stat(at, &st);
-        cxm_cpy(at + top, "std/manifest.tsv", CXM_PATHW - top);
-        if (map && !stat(at, &st)) return 1;
-    }
-    if (!root || !*root) {
-        root = getenv("HOME"); sub = "/repos/cx-pkgs/";
-        if (!root || !*root) root = getenv("USERPROFILE");
-    }
-    if (!root || !*root) return 0;
-    int n = snprintf(at, sizeof at, "%s%s%s", root, sub, file);
-    if (n < 0 || n >= (int)sizeof at) return 0;
-    for (int i = 0; i < n; i++) if (at[i] == '\\') at[i] = '/';
-    return cxm_samefile(path, at);
-}
 /* An #include, #include_next or #import with the operand ARG stands at LINE of PATH, which is unit u or a file that it
    includes.  1 after a message when PATH is cx code: a .cx file, or a script without a suffix. */
 int cxm_include_refused(int u, const char *path, const char *arg, int line) {
     char *p = (char *)path;
     int n = cxm_len(p);
     if (!(n > 3 && cxm_eq(p + n - 3, ".cx")) && !(u >= 0 && u < cxm_n && cxm_iscx[u] && !cxm_cmod[u] && cxm_eq(p, cxm_arg[u]))) return 0;
-    for (int i = 0; i < (int)(sizeof cxu_bound / sizeof *cxu_bound); i++)
-        if (!strncmp(arg, cxu_bound[i].header, (size_t)cxm_len(cxu_bound[i].header)) && cxu_library(p, cxu_bound[i].file)) return 0;
     cxm_start(-1, 0);
     cxm_m("CXM-include-in-cx: "); cxm_m(p); cxm_m(":"); cxm_md(line);
     cxm_m(": #include is not allowed in a .cx file; use \"#pragma cx use\", or a C module for C code\n");
