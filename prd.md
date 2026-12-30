@@ -4,11 +4,11 @@
 
 | Field | Value |
 |---|---|
-| Active | `v0.5.160` (in development) |
-| Latest released | `v0.5.159` ([release notes](release/notes-v0.5.159.md)) |
+| Active | `v0.5.161` (in development) |
+| Latest released | `v0.5.160` ([release notes](release/notes-v0.5.160.md)) |
 | Logic arm (`cx.com`) | Active default (`~/.local/share/cx-lgc/<tag>/cx.com`) |
 | NN arm (`cx-nn.com`) | Paused (no active release target) |
-| Spec version | Current (`v0.5.160`; history lives in `release/` and `git log`) |
+| Spec version | Current (`v0.5.161`; history lives in `release/` and `git log`) |
 
 Single source for what cx is, where things are, what is done and what is next. Rules for agents
 are in `AGENTS.md`. Product vision and positioning: `docs/BLUEPRINT.md` (this file wins on
@@ -79,7 +79,24 @@ is improved there once is improved on every target. A correct result comes befor
   speed (D4-D6), memory-safety checks (D7), single-APE portability and byte-identical
   reproducibility (D8-D9), developer/agent ergonomics (D10-D11), and small compiler binary (D12).
 - Design rules: small, fast, modular, memory-safe; no user-facing inline assembly, `.s` assembler,
-  `-S`, or `-c`; no `#include` in `.cx` outside L0 `std/`.
+  `-S`, or `-c`.
+- **C stays behind a module.** C99 is hard to maintain because its pointers, headers and macros have no clear border. In cx, C99 code lives in `.c` modules (`#pragma cx module`, `#pragma cx export`), and `.cx` code reaches it only with `#pragma cx use`. Only exported names cross; macros and header names never do. The C library is no exception: what the implicit prelude does not have comes from a module that exports it, and the prelude does not grow to replace headers; the one exception is `jmp_buf`, `setjmp` and `longjmp` (rule A3b in `plans/c-modules.md`), which no module can hold. A `.cx` file must not contain `#include`; from v0.5.161 the compiler and `cx check` refuse it. (The nine listed library files are exempt only until their includes are removed in v0.5.162.)
+
+### Hard rules and who guards them
+
+| Hard rule | Guarded by |
+|---|---|
+| No `#include` in `.cx` files (outside the shrinking L0/package transition list) | `tools/check-no-include.cx` (`no-include`), in our own repositories only; the compiler and `cx check` from `v0.5.161` (`plans/c-modules.md`) |
+| No `-include` CLI option | Compiler CLI (`unknown option or excess input: -include`) |
+| C99 code behind `.c` modules (`#pragma cx module`, `#pragma cx export`), reached only via `#pragma cx use` | Nobody yet; the compiler from `v0.5.161` (`plans/c-modules.md`), with `tools/check-c-modules.cx` |
+| `.cx` code is safe by default | Nobody yet; `v0.5.162` repairs the checker, `v0.5.163` warns, a later release refuses (`plans/p7-safety-design.md`) |
+| No user-facing inline assembly, `.s` assembler, `-S`, or `-c` | Compiler front end / CLI |
+| Tape is the only back end on all six targets | Compiler build + `tools/check-backend-split.cx` |
+| No silent wrong values (D3) across six targets | `tools/check-diff-oracle.cx`, `tools/check-syntax-matrix.cx`, `tools/check-tcc-oracle.cx`, native 6-target CI |
+| Byte-identical self-host reproducibility (`g2 == g3`) | `tools/prepush-gates.cx` (`selfhost`, `tape-selfhost`) |
+| `std/` and `pkgs/` pinned via `std.lock.tsv` (no hand-maintained copies in `cx`) | `tools/check-std-lock.cx` (`std-lock-gate`) |
+| No external interpreters in product, tools, or CI | `tools/check-no-interpreter.cx` (`no-interpreter`) |
+| Documentation matches live tree | `tools/check-doc-state.cx` (`doc-state`) |
 
 ## 2. Repository map
 
@@ -95,18 +112,19 @@ is improved there once is improved on every target. A correct result comes befor
 
 ### Design index
 
-This index registers maintained design documents; the roadmap below tracks the release schedule.
+This index registers maintained design documents; the roadmap below tracks the release schedule. A finished or
+replaced plan moves to `archive/plans/` with a row in `archive/README.md`.
 
-- Compiler and runtime: `plans/asm-and-builtins.md`, `plans/bootstrap-pin-v0.5.139-eval.md`, `plans/check-native-entry.md`, `plans/cxrt-private-names.md`, `plans/indirect-call-abi.md`,
-  `plans/g6-embed-blob.md`, `plans/p5-aot-block-cache.md`, `plans/p5-tape-ir-design.md`,
-  `plans/linux-strict-host-interop.md`, `plans/o1-abi-matrix.md`, `plans/p9-libc-bridge.md`, `plans/q09-sigaction.md`, `plans/win64-unannotated-fnptr-abi-design.md`,
-  `plans/runtime-single-source.md`, `plans/tape-bench-metric.md`, `plans/threads-design.md`, `plans/win-invalid-parameter.md`,
-  `plans/track-l-thin-slices.md`, `plans/wasm32-design.md`.
-- Interfaces and platforms: `plans/darwin-declared-libsystem-imports.md`, `plans/p2-cli-design.md`, `plans/p3-workspace-design.md`,
-  `plans/p4-spec-design.md`, `plans/pragma-use-in-if.md`, `plans/p7-borrow-design.md`, `plans/p7-safedel-under.md`, `plans/p7-safety-design.md`,
-  `plans/p8-cxc-container.md`, `plans/win-pe-unwind.md`, `plans/win-utf8-argv.md`.
-- Quality and tooling: `plans/devsvc-eval.md`, `plans/nightly-audit-artifacts.md`, `plans/north-star.md`, `plans/quality-next.md`,
-  `plans/reuse-design.md`, `plans/test-strategy.md`, `plans/unisacc-tools-triage.md`.
+- Direction: `plans/north-star.md`, `plans/quality-next.md`, `plans/test-strategy.md`; the layers of the test suite are in `tests/README.md`.
+- v0.5.161, modules: `plans/c-modules.md`, `plans/pragma-use-in-if.md` (not implemented: `#pragma cx use` inside `#if` is still refused).
+- v0.5.162 and later, memory safety: `plans/p7-safety-design.md`, `plans/p7-borrow-design.md`, `plans/check-native-entry.md`.
+- Library and threads: `plans/p9-libc-bridge.md`, `plans/threads-design.md`, `plans/cxrt-private-names.md`, `plans/p7-safedel-under.md`.
+- Calls, images and systems: `plans/indirect-call-abi.md`, `plans/o1-abi-matrix.md`, `plans/win64-unannotated-fnptr-abi-design.md`,
+  `plans/linux-strict-host-interop.md`, `plans/darwin-declared-libsystem-imports.md`, `plans/win-pe-unwind.md`, `plans/win-utf8-argv.md`,
+  `plans/g6-embed-blob.md`, `plans/asm-and-builtins.md`.
+- Compiler structure: `plans/track-l-thin-slices.md`, `plans/p5-aot-block-cache.md`.
+- Interfaces: `plans/p2-cli-design.md`, `plans/p3-workspace-design.md`, `plans/p4-spec-design.md`.
+- Not scheduled: `plans/p8-cxc-container.md`, `plans/wasm32-design.md`, `plans/nightly-audit-artifacts.md`.
 
 ## 3. Roadmap
 
@@ -114,5 +132,18 @@ Historical releases through `v0.5.155` are archived in `release/notes-v*.md` and
 
 | Version | Scope | Exit gate |
 |---|---|---|
-| v0.5.159 | Released: Public known issues fixed; Tape is the only back end on all six targets | Signed public assets verified |
-| v0.5.160 | Active: Put the module structure (layers, libraries, packages) in order | Module tests and the full gates on the six targets |
+| v0.5.160 | Released: Three silent faults of v0.5.159 fixed; modules export types, constants and macros | Signed public assets verified |
+| v0.5.161 | Active: Complete module isolation and import aliases; `.cx` code uses `.c` modules; `#include` in a `.cx` file is refused | Module and C module tests and the full gates on the six targets; no `#include` in a `.cx` file outside the nine library files on the list (`plans/c-modules.md`, D) |
+| v0.5.162 | Planned: Memory safety, first step: the checker stops refusing correct programs, `--check` on all six targets, small `unsafe` blocks; the nine library files lose their `#include`. Warnings by default follow in v0.5.163, refusal later | No false refusal in `std/` and `pkgs/`; no `#include` left in a `.cx` file and no list in the compiler; safety tests and the full gates on the six targets |
+
+### Later, without a version yet
+
+Work that is wanted but waits for free hands. An item moves into the table above when a version takes it.
+
+- **Lint (`cx check`) in an instant.** A check that takes no time is run before every commit, so its speed is part of the
+  quality of the software. Measured on 2026-12-30 with v0.5.160 on a 16-core x86_64 Linux machine: 595 files take
+  25 s with 6 processes (131 s of processor time). A file without modules takes 11 ms. A file that uses `sys.proc`
+  takes about 190 ms, however short it is: each run reads the same standard modules again. Two steps are missing:
+  `cx check` takes several files as one program, so a repository needs one process for each file; and nothing keeps
+  the checked interface of a module for the next file. Goal: the same 595 files in less than 1 s, with the same
+  messages and exit codes as one run for each file.

@@ -1,0 +1,148 @@
+# C modules, and no `#include` in `.cx` (`plans/c-modules.md`)
+
+C99 is hard to maintain because its pointers, headers and macros have no clear border. cx keeps C99 in `.c`
+modules. A `.cx` file reaches them with `#pragma cx use` and sees only what they export. "Refused" below means:
+the compile stops before code generation, exit code 1, with the file and line.
+
+## Status
+
+- Neither rule is in a released compiler: v0.5.160 accepts `#include` in a `.cx` file and does not find a `.c` module.
+- A first version exists: tag `keep/cmod160-c17d6d8f`, based on v0.5.158. It is moved to v0.5.161.
+- Order in v0.5.161: C modules; then the listed `.cx` files give up their `#include`; then the refusal.
+- v0.5.161 is released only when no `.cx` file of cx, cx-pkgs and moltbaby has an `#include`.
+
+## A. CX-M-6 `#include` in a `.cx` file
+
+- **A1.** A `.cx` file does not contain `#include`. Other cx code comes in with `#pragma cx use`;
+  C code comes in through a C module (CX-M-7).
+- **A1a.** A script counts as a `.cx` file: its first line starts with `#!` and has `-run`, and its suffix is not
+  that of C. Other text without a suffix, such as `/dev/stdin`, is C.
+- **A2.** The rule looks at directives that the preprocessor reads. `#include` in a comment, in a string,
+  or in a group that `#if` skips on this target is not an error for the compiler. `cx check` reports
+  skipped groups too, because another target may read them.
+- **A3.** The implicit prelude is not an `#include` and stays as it is. It does not grow to replace headers: a name
+  of the C library that the prelude does not have, such as `signal`, `gmtime`, `isnan` or `EXIT_FAILURE`, comes in
+  through a module that exports it, or not at all. That these names go with the `#include` is the purpose of the rule.
+- **A3a.** A message about such a name in a `.cx` file names a module, never a header.
+- **A3b.** `jmp_buf`, `setjmp` and `longjmp` are the one exception, because no module can hold them: the frame that called
+  `setjmp` would be gone when `longjmp` runs. A name that was only ever reachable by a header, such as `sig_atomic_t` or
+  `SIG_ERR`, is no exception.
+- **A4.** A `.c` or `.h` file may contain `#include` as in C, also of a `.cx` file; that `.cx` file itself
+  still may not contain `#include`.
+- **A5.** Message: `cx: CXM-include-in-cx: FILE:LINE: #include is not allowed in a .cx file; use "#pragma cx use", or a C module for C code`
+
+## B. CX-M-7 C modules
+
+### Mark and lookup
+
+- **B1.** A C module is a `.c` file that has the line `#pragma cx module NAME` before its first token of C code.
+  Only comments and empty lines may stand before it; an `#include`, a `#define` or any other line there is refused.
+  `NAME` is the file name without `.c`.
+- **B2.** `#pragma cx use PKG.NAME` looks at each level of CX-M-2 for `NAME.cx` and `NAME.c`.
+  Both at the same level: refused, with both paths. A `.c` file without that line is not a
+  candidate; if it is the only file with that name, the "no file" message says so.
+- **B3.** `dock` is not needed: the suffix `.c` and the `module` line say enough. Any package may have a C module.
+- **B4.** A C module does not define `main`. It may have `#pragma cx use` lines, after the `module` line and
+  before the first C code (a later one is refused, as in `.cx` modules today), and then sees the public names of those modules. The graph stays acyclic.
+
+### What is visible outside
+
+- **B5.** Only names in a `#pragma cx export NAME` line are visible. A C module with no export line is refused
+  (this differs from a `.cx` module, where functions that are not `static` are public by default).
+- **B6.** `NAME` is one of: a function defined in the file and not `static` (a `static` one is refused, as in `.cx` modules today); a `struct`, `union` or `enum` tag, written
+  `export struct NAME`; a typedef name. Exporting an `enum` exports its constants.
+  A name that is not defined is refused, as for `.cx` modules today.
+- **B6a.** `use PKG.NAME as q` and `use PKG.NAME::f as g` work as with a `.cx` module, for functions, types, tags and enum
+  constants. Behind `q::` a name that the module does not export is refused with its file and line: `CXM-module-name`.
+- **B6b.** A type, tag, constant, macro or function that a `.cx` module keeps to itself never stands in front of a public name
+  of a C module, in either order of the uses and also when it comes through another module. When both are public,
+  the file that writes the name is refused, also when they are declared alike: `NAME is exported by both A and B`; a public macro beside a public constant, type or
+  tag is refused at once.
+- **B7.** Objects (variables) are not exported in this version. Use a function.
+- **B8.** Macros never cross, in either direction. The user's macros do not change the C module, and the
+  C module's macros do not reach the user.
+  A `-D` option of the command line is not such a macro: it reaches every unit of the program, C modules included,
+  as it reaches `.cx` modules today. Settings that belong to one library stand as `#define` in its C module, before its includes.
+- **B9.** The interface is read from the C code (CX-M-5). There is no second, hand-written declaration.
+- **B10.** Every type in the signature of an exported function must be usable outside:
+  - a base type, a pointer to one, or an exported type: yes;
+  - a pointer to a `struct` or `union` that is not exported: yes, as an opaque type, whose members and size are unknown outside;
+  - such a `struct` or `union` by value: refused, with the function and the type;
+  - a typedef name that is not exported: replaced by the type it names, under the same rules;
+  - a pointer to a function: the same rules for each of its parameters and its result, at any depth;
+  - an exported `struct` or `union` with a member, by value, of a `struct` or `union` that is not exported: refused,
+    with both names. A pointer member is allowed and opaque. An unnamed `struct` or `union` member is part of the
+    exported type, not a type of its own;
+  - an `enum` that is not exported: replaced by the integer type that the compiler gives it, by value and behind a pointer;
+  - a type from a system header, such as `struct stat`, is not defined in the file. It cannot be exported and
+    cannot be passed by value, nor be a member by value of an exported type; a pointer to it is opaque. The message
+    names the type and says that it comes from a system header.
+  `union` is treated as `struct` in every line of B10.
+  A type of more than 16 pointers, arrays and functions, a chain of more than 64 typedefs, or more than 64 unnamed
+  records inside each other is refused.
+- **B10a.** The tag of an opaque type is visible to the user as an incomplete type, so that a handle can be stored:
+  `struct foo *h;`. A `struct` without a tag (`typedef struct { ... } T;`) that is not exported cannot stand in the
+  signature of an exported function: refused, with the hint to give it a tag or to export `T`.
+- **B11.** `static inline` functions in included headers are private. To offer one, write a function and export it.
+- **B12.** A function with `...` may be exported. `va_list` in a signature is refused in this version.
+
+### Names and linking
+
+- **B13.** A name with external linkage that is not exported belongs to the module. The same name in another
+  module or in the program is a different object. This is needed for large C libraries. The same holds for
+  everything that C limits to one file: `static` names, tags, typedef names and enum constants of a C module that are
+  not exported never meet those of another file, neither with an error nor by being merged.
+- **B13a.** A name that the module uses and does not define comes from its imports, or from libc and the system
+  libraries it names, and from nowhere else. A function or variable of the same name in the program or in another module is never taken.
+  A module that defines a name of libc keeps it to itself: the program and libc go on using libc's.
+- **B13b.** An exported name follows the rules of `.cx` modules: if a file that uses the module defines the same name, or
+  uses another module that exports it, the compile is refused with both places. An opaque tag that two modules have in
+  common is refused only where a file writes that tag; using both modules is allowed. A file that defines its own
+  `struct foo` and uses a module whose signature shows an opaque `struct foo` is refused, with both places: the signature
+  shows that name to the user, so it counts as an exported one. A private tag that no signature shows never meets the user's.
+- **B13c.** So two C modules share nothing but exported functions. A library of several `.c` files becomes one C module
+  whose file includes the others (A4), or stays on the command line.
+- **B14.** A C module may call libc functions through the headers it includes. A function that is declared and called but
+  neither defined, imported nor known is refused by name. So is an `extern` variable.
+- **B15.** The file must stay valid for a plain C compiler, which ignores the pragmas. Nothing else in it is cx syntax.
+
+### Checking
+
+- **B16.** The compiler checks B1 to B14 when it loads the module. `cx check FILE.c` checks the same with the same
+  code, also for a file nobody uses. A2 and B1 to B14 are the whole list.
+- **B17.** `--check` and the run-time bounds checks apply to the code of a C module as to any C file.
+
+## C. Test cases the implementation needs
+
+Accept: opaque handle; exported struct by value; exported enum constants; two C modules with the same private global;
+a private macro with the same name as the user's variable; the same source built with gcc;
+C module that uses a `.cx` module; use by symbol and by alias; all six targets, with `-run` and as a file.
+
+Also accept: a private global and a private function with the same name as one of the program, and of a second C module; a private
+`struct` tag that another module defines differently; a program that defines a function with the name of a libc
+function the module calls; two modules with the same opaque tag; a private enum in a signature. Each runs on every target and
+prints values that show which object was used.
+
+Refuse, each with its own text: `NAME.cx` beside `NAME.c`; no `module` line; name unlike the file name; no export;
+export of an unknown name; export of a variable; private struct by value; private struct without a tag in a signature; system struct as a member of an exported struct;
+an exported name that the user defines too; the user defines a tag that a used module shows as opaque; export of a `static` function; `use` after the first C code; `#include` before the `module` line; an undefined `extern` variable; user reads a private macro, a private type
+or a member of an opaque struct; `main` in the module; a cycle; `#include` in `.cx`, also with a line splice, with comments inside, by a macro name, and in a script without a suffix.
+
+Must not change: programs that name a `.c` file on the command line; plain C programs.
+
+## D. The nine files that still have an `#include`
+
+| File | Way out |
+|---|---|
+| `pkgs/cpu/feat.cx`, `pkgs/crypto/aes.cx`, `pkgs/crypto/crc32.cx`, `pkgs/crypto/gcm.cx`, `pkgs/crypto/sha256.cx`, `pkgs/scan/bytes.cx` | the `.c` file beside each becomes a C module |
+| `std/sys/time.cx` | a C module holds the code that needs `<time.h>` and exports its own struct and functions; the compiler does not learn `struct tm` or `gmtime_r` |
+| `std/sys/sig.cx` | no header is needed: a plain `int` flag and the value -1 take the place of `sig_atomic_t` and `SIG_ERR`, which the compiler does not learn |
+| `std/sys/guard.cx` | the compiler knows `jmp_buf`, `setjmp` and `longjmp` without a header. It cannot become a C module: the frame that called `setjmp` would be gone when `longjmp` runs |
+
+Order: a compiler before v0.5.161 cannot use a C module, so the seven files that become one wait until v0.5.161 is public and is
+the oldest compiler that `cx-pkgs` supports. Then the files change, `cx` pins that `cx-pkgs`, and the list in the compiler goes, in v0.5.162.
+
+A name that the compiler provides without a header never overrides a name of the program.
+If the bootstrap compiler makes a file wait, that file alone stays on a list by its path in the library and the one header it
+may include. The library is the one that `CX_PKGS` names, else `$HOME/repos/cx-pkgs`, or a checkout of it: the directory with
+`cxroot.tsv` and `std/manifest.tsv`. A file of a program with an equal path is refused. The list only shrinks.

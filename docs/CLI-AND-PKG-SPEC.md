@@ -26,14 +26,26 @@ cx <subcommand> [options] [target] [args...]
 | Subcommand | Invocation | Behavior |
 |---|---|---|
 | **`cx run`** | `cx run [run-flags] <file> [file...] [--] [script-args...]` | Compiles and runs the source files. After the first file, consecutive `.c`, `.cx`, and `.o` paths are inputs. `--` ends the input list and is not forwarded. Otherwise the first non-input token starts the arguments to `main`; only compiler inputs affect the cache key. Legacy `cx -run` without `--` also starts the program arguments at the first nonexistent source-shaped path. |
-| **`cx build`** | `cx build <file.cx> -o <bin> [--target <os/arch>] [--cx-safe]` | Emits a standalone, zero-dependency native executable (ELF, Mach-O, or PE) for any of `{lnx, osx, win} × {x86_64, arm64}`. |
+| **`cx build`** | `cx build <file.cx> -o <bin> [--target <os/arch>]` | Emits a standalone, zero-dependency native executable (ELF, Mach-O, or PE) for any of `{lnx, osx, win} × {x86_64, arm64}`. |
 | Module link restriction | All targets | Until modules have separate private namespaces, `CXM-static-collision` names both source locations of a same-named file-scope `static` definition. Two functions are allowed with a warning and may bind incorrectly; collisions involving an object are rejected. The module scan checks source declarations before conditional preprocessing. |
 | Reserved `__cx_` prefix | All targets | Identifiers starting with `__cx_` belong to the compiler runtime. Any such identifier spelled in a source file or a header read from disk (a declaration, a use, `#define`, `#ifdef`, `#if`) is refused with `CXM-reserved-prefix <name> at <file>:<line>`; text the compiler supplies (prelude, its headers, the embedded runtime, macro expansions of them) is never checked, and names merely containing `__cx_` (`__UN__cx_slurp`) are not reserved. `--cx-internal` lifts the check for one compile (tests of runtime internals) and says so on stderr; it is not passed to child processes, and neither a comment nor an environment variable grants it. |
 | Library function defined by the program | Six targets | A function the program defines under a library name (`strlen`, `sin`, `read`, ...) is the one every call and address in the program reaches, whether the definition comes before or after the use and in whichever unit; the backend's own version is not linked. A definition with external linkage prints `warning: program defines reserved library function <name>`; a `static` one serves its own unit without a warning, and sources under `CX_PKGS` are not warned about. A unit that imports the name with `#pragma cx import` keeps the import. Compiler messages show such a function as `__cx_own_NAME`. |
-| **`cx check`** | `cx check [file.cx \| dir]` | Validates `#pragma cx` module DAG, symbol visibility, layer/dock rules, and interface contracts (`CXIF`) without emitting binaries. |
+| **`cx check`** | `cx check FILE...` | The linter of cx. Preprocesses, parses and type-checks the files and every module they use, and reports module, visibility and safety errors, without writing an executable. Several files are checked as one program; a directory is not accepted. Exit 0 when the files are accepted. |
 | **`cx test`** | `cx test [PATH]` | Discovers and runs `*_test.cx` and `*_test.c` test files with bounded per-test timeouts (default 88 s) and structured pass/fail receipts. |
 | **`cx pkg`** | `cx pkg <init\|add\|remove\|lock\|verify\|vendor>` | Declarative package and lockfile management backed by `partnernetsoftware/cx-pkgs` (and optional private L2 registries). |
 | **`cx self-update`** | `cx self-update [--version vX.Y.Z]` | Downloads `cx.com` + `SHA256SUMS.txt` from `partnernetsoftware/cx`, verifies cryptographic integrity, and atomically updates the local binary. |
+
+### Lint: one job, two parts
+
+Lint in cx has one meaning: what a source file must satisfy before it is committed. It has two parts.
+
+| Name | Part | Where it runs |
+|---|---|---|
+| `cx check` | The language: the compiler's own check of a file and its modules | Anywhere, for every user of cx |
+| `cx-lint` | The rules of a repository that the compiler does not know, such as no raw system calls outside L0 | A gate of the repository, or its commit hook |
+
+A rule that holds for every cx program belongs in `cx check`. A repository's `cx-lint` keeps only its own rules.
+The prefix `cx-check:` in the output of a program built with `--check` is a run-time error report, not lint.
 
 ### Build timing
 
