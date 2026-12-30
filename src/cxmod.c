@@ -127,6 +127,7 @@ cxm_s64 *cxm_mac; int cxm_nmac; int cxm_maccap;
 static int *cxm_macb, *cxm_macln; static char *cxm_macbad; /* 1: defined or undefined under #if, 2: undefined after it */
 static char *cxm_mact; static int cxm_nmact, cxm_mactcap;
 static int cxm_nlisted; /* symbols that an export list names */
+int cxm_nsplit; /* pairs of types with one name in two modules that a file reaches, not both public */
 static char cxm_haslist[CXM_MAXU];
 /* -funit: cxm_expand keeps only the command-line units. Their direct `use`
    still yields a CXIF declaration; the used modules' bodies stay out of the
@@ -2163,7 +2164,7 @@ int cxm_static_definition_line(char *path, const char *name) {
 }
 
 static int cxm_hv(char *s) { int h = 0; while (*s) { h = (h * 31 + (*s & 255)) & 65535; s = s + 1; } return h & 511; }
-static void cxm_symreset(void) { int i = 0; cxm_nsym = 0; cxm_nlisted = 0; while (i < 512) { cxm_hd[i] = 0; i = i + 1; } }
+static void cxm_symreset(void) { int i = 0; cxm_nsym = 0; cxm_nlisted = 0; cxm_nsplit = 0; while (i < 512) { cxm_hd[i] = 0; i = i + 1; } }
 int cxm_addsym(char *t, int l, int u, int line, int kind, int b, int e) {
     int h;
     if (cxm_nsym >= cxm_symcap && cxm_grow_syms(u, line)) return 1;
@@ -3045,6 +3046,35 @@ int cxm_usechk(void) {
     }
     return 0;
 }
+/* module v, which declares the type KEY (a tag with its keyword), shows it to other files: it lists the name or has no list */
+static int cxm_typepub(int v, char *key) {
+    int i, k = 0;
+    if (!cxm_haslist[v]) return 1;
+    while (key[k] && key[k] != ' ') k = k + 1;
+    if (key[k]) key = key + k + 1;
+    i = cxm_hd[cxm_hv(key)];
+    while (i) {
+        i = i - 1;
+        if (cxm_symk[i] >= 4 && cxm_symu[i] == v && cxm_eq(cxm_sym[i], key)) return 1;
+        i = cxm_hn[i];
+    }
+    return 0;
+}
+/* the type KEY of modules a and b: 1 only a shows it, 2 only b does, 3 neither, 0 both do or one of them does not declare it */
+int cxm_type_rank(int a, int b, const char *key) {
+    int i, has = 0; char k[CXM_SYMW];
+    cxm_cpyn(k, (char *)key, cxm_len((char *)key), CXM_SYMW);
+    i = cxm_hd[cxm_hv(k)];
+    while (i) {
+        i = i - 1;
+        if (cxm_symk[i] == 1 && cxm_eq(cxm_sym[i], k)) has = has | (cxm_symu[i] == a ? 1 : 0) | (cxm_symu[i] == b ? 2 : 0);
+        i = cxm_hn[i];
+    }
+    if (has != 3) return 0;
+    a = cxm_typepub(a, k); b = cxm_typepub(b, k);
+    return a ? (b ? 0 : 1) : b ? 2 : 3;
+}
+const char *cxm_unit_module(int u) { return cxm_name[u]; }
 int cxm_collisions(void) {
     int a; int b; int w; int seen; int nb; int i;
     a = 0;
@@ -3094,7 +3124,9 @@ int cxm_collisions(void) {
                         if ((w == cxm_symu[a] || cxm_reach[w][cxm_symu[a]]) && (w == cxm_symu[b] || cxm_reach[w][cxm_symu[b]])) seen = 1;
                         w = w + 1;
                     }
-                    if (seen) {
+                    /* a type that one of them keeps to itself is told apart where a file uses the name */
+                    if (seen && !(cxm_typepub(cxm_symu[a], cxm_sym[a]) && cxm_typepub(cxm_symu[b], cxm_sym[b]))) cxm_nsplit = cxm_nsplit + 1;
+                    else if (seen) {
                         cxm_start(0 - 1, 0); cxm_m("type "); cxm_m(cxm_sym[a]); cxm_m(" from "); cxm_m(cxm_name[cxm_symu[a]]); cxm_m(" and ");
                         cxm_m(cxm_name[cxm_symu[b]]); cxm_m(cxm_samebytes(a, b) ? " is defined twice" : " differ");
                         return cxm_fail();

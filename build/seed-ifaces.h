@@ -428,9 +428,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 197b994b1f2c8740 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_197b994b1f2c8740
-#define CXIF_cx_tape_front_197b994b1f2c8740
+/* CXIF v0 module cx_tape_front src-sha256 daa8669364ff6574 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_daa8669364ff6574
+#define CXIF_cx_tape_front_daa8669364ff6574
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi, weak, no_stack_check, gnu_inline; int realigned; int text; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
@@ -519,6 +519,7 @@ enum { FE_INLINE_PLACE = 1 << 30 };
 enum { FE_USES_LOADER = 1, FE_USES_TEXT = 2, FE_USES_MAPS = 4, FE_USES_LINES = 8 };
 enum { FE_THREADS = 1, FE_ALIGN_GREW = 2, FE_DARWIN_VOID_LIST = 4, FE_KERNEL_CALLS = 8, FE_LIBRARY_ERRNO = 16 };
 void fe_set_no_bounds(int v);
+void tape_set_unit_types(int (*rank)(int, int, const char *), const char *(*module)(int));
 void tape_set_unit_vis(int (*see)(int, int), int (*supplied)(const char *), int (*header)(const char *), int (*includes)(int, int), int (*declares)(const char *, const char *), int (*named_type)(const char *, int));
 void tape_set_unit_place(int (*fn)(int));
 void tape_set_unit_functions(int (*home)(int, const char *, const char **), int (*alone)(int, const char *));
