@@ -191,9 +191,9 @@ const char *tape_heap_shared_text(void);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_builtin_abi)
-/* CXIF v0 module cx_builtin_abi src-sha256 d87e6c9fed8a7bfe -- generated, do not edit */
-#ifndef CXIF_cx_builtin_abi_d87e6c9fed8a7bfe
-#define CXIF_cx_builtin_abi_d87e6c9fed8a7bfe
+/* CXIF v0 module cx_builtin_abi src-sha256 a8bb5e0224614a09 -- generated, do not edit */
+#ifndef CXIF_cx_builtin_abi_a8bb5e0224614a09
+#define CXIF_cx_builtin_abi_a8bb5e0224614a09
 enum { ABI_SCALARS, ABI_DARWIN_SCALARS, ABI_WIN_SCALARS, ABI_RESULTS, ABI_SYSCALLS, ABI_LIBRARY, ABI_RESERVED, ABI_TABLES };
 enum { WRAPPER = 1024 };
 void tape_set_heap_shared(int v);
@@ -214,6 +214,7 @@ int builtin_abi_syscall_result(const char *name);
 int builtin_abi_type(const char *name);
 int builtin_strtoll_kind(const char *name);
 int builtin_abi_implicit_decl(const char *name, int compatible);
+const char *builtin_abi_spelled(const char *text);
 int builtin_abi_undeclared(const char *name);
 const char *builtin_abi_library(const char *name, const char **header);
 const char *builtin_abi_prelude(const char *name, int os_kind);
@@ -428,9 +429,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 93959cebf7de1ae0 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_93959cebf7de1ae0
-#define CXIF_cx_tape_front_93959cebf7de1ae0
+/* CXIF v0 module cx_tape_front src-sha256 a46d6c2680f8d050 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_a46d6c2680f8d050
+#define CXIF_cx_tape_front_a46d6c2680f8d050
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi, weak, no_stack_check, gnu_inline; int realigned; int text; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
