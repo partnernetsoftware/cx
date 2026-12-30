@@ -3183,7 +3183,21 @@ int cxm_owner(char *nm, int *ou) {
     if (p >= 0) { *ou = cxm_symu[p]; return 2; }   /* kind 3: a module's function that is not public */
     return 0;
 }
+/* NAME is a function of module u that is not public: 1, and 2 when another file of the plan has a function of that name */
+int cxm_private_fn(int u, char *nm) {
+    int i = cxm_hd[cxm_hv(nm)], own = 0, other = 0;
+    while (i) {
+        i = i - 1;
+        if ((cxm_symk[i] == 0 || cxm_symk[i] == 2 || cxm_symk[i] == 3) && cxm_eq(cxm_sym[i], nm)) {
+            if (cxm_symu[i] != u) other = 1;
+            else if (cxm_symk[i] == 3) own = 1;
+        }
+        i = cxm_hn[i];
+    }
+    return own ? 1 + other : 0;
+}
 int cxm_base(char *p, char *out) {
+
     int n; int b;
     n = cxm_len(p); b = n;
     while (b > 0 && p[b - 1] != '/') b = b - 1;
@@ -3194,7 +3208,12 @@ int cxm_callerr(int u, int line, char *nm, int owner) {
     cxm_start(u, line);
     i = 0; pub = 0;
     while (i < cxm_nsym) { if (cxm_symu[i] == owner && (cxm_symk[i] == 0 || cxm_symk[i] == 2) && cxm_eq(cxm_sym[i], nm)) pub = 1; i = i + 1; }
-    if (!pub) { cxm_m("call to undeclared function "); cxm_m(nm); cxm_m(" (private to "); cxm_m(cxm_name[owner]); cxm_m(")"); return cxm_fail(); }
+    if (!pub) {
+        cxm_m("call to undeclared function "); cxm_m(nm); cxm_m(" (private to "); cxm_m(cxm_name[owner]);
+        i = owner + 1;
+        while (i < cxm_n) { if (cxm_private_fn(i, nm)) { cxm_m(" and "); cxm_m(cxm_name[i]); } i = i + 1; }
+        cxm_m(")"); return cxm_fail();
+    }
     cxm_m("call to undeclared function "); cxm_m(nm); cxm_m(" (declared in ");
     if (cxm_lib[owner] && cxm_name[owner][0]) cxm_m(cxm_name[owner]);
     else { cxm_base(cxm_arg[owner], who); cxm_m(who); }
