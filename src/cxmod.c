@@ -2551,6 +2551,17 @@ static int cxm_innernames(int u, int k) {
     }
     return 0;
 }
+/* the static functions and objects of item k: only the body of a macro of the module may name them elsewhere */
+static int cxm_staticnames(int u, int k) {
+    char *s = cxm_src; int i = cxm_ib[k], e = cxm_ibody[k] >= 0 ? cxm_ibody[k] : cxm_ie[k];
+    if (!cxm_haskw(s, i, e, "static")) return 0;
+    while (i < e) {
+        int next = cxm_ibody[k] >= 0 ? e : cxm_declend(s, i, e), nb, nl, isfn;
+        if (cxm_dname(s, i, next, &nb, &nl, &isfn) && cxm_addsym(s + nb, nl, u, cxm_iline[k], 0 - 1, 0, 0)) return 1;
+        i = next + 1;
+    }
+    return 0;
+}
 /* item k declares the type NAME: a typedef name, a tag with a body, or an enum constant, also of a type inside it */
 static int cxm_itemtype(int k, char *name) {
     char *s = cxm_src; int b = cxm_ib[k], e = cxm_ie[k], i = b, nb, nl, isfn;
@@ -2798,6 +2809,8 @@ int cxm_project(int u, int lib) {
     }
     k = 0;
     while (k < cxm_nitem) { if (cxm_innernames(u, k)) return 1; k = k + 1; }
+    k = 0;
+    while (k < cxm_nitem) { if (cxm_staticnames(u, k)) return 1; k = k + 1; }
     cxm_te[u] = cxm_nift; cxm_fb[u] = cxm_nift;
     k = 0;
     while (k < cxm_nitem) {
@@ -3220,6 +3233,15 @@ int cxm_qualified(int w, const char *name, const char **rest) {
     *rest = *rest + 3;
     return v;
 }
+/* 1 when module v keeps the function NAME to itself, or has a static function or object of that name */
+int cxm_private_fn(int u, char *nm);
+static int cxm_keeps(int v, char *name) {
+    int i = cxm_hd[cxm_hv(name)];
+    while (i) { i = i - 1; if (cxm_symu[i] == v && cxm_symk[i] < 0 && cxm_eq(cxm_sym[i], name)) return 1; i = cxm_hn[i]; }
+    return cxm_private_fn(v, name) != 0;
+}
+/* 1 for the word that the body of a macro of a module has for a name of that module, _::NUMBER::NAME, which no source can write */
+static int cxm_inbody(char *name) { return name[0] == '_' && cxm_eqn(name + 1, 3, CXM_COLONS) && name[4] >= '0' && name[4] <= '9'; }
 /* The module of the function that NAME means in unit w, with its name there in *REAL, or -1 when it is no alias and no
    function of one module alone. */
 int cxm_fn_home(int w, char *name, char **real) {
@@ -3227,7 +3249,7 @@ int cxm_fn_home(int w, char *name, char **real) {
     const char *rest;
     if (!cxm_named || w < 0 || w >= cxm_n) return -1;
     v = cxm_qualified(w, name, &rest);
-    if (v >= 0) { *real = (char *)rest; return cxm_hasfn(v, *real) ? v : -1; }
+    if (v >= 0) { *real = (char *)rest; return cxm_hasfn(v, *real) || (cxm_inbody(name) && cxm_keeps(v, *real)) ? v : -1; }
     k = 0;
     while (k < cxm_nuse[w]) {
         if (cxm_usym[w][k][0] && cxm_ualias[w][k][0] && cxm_eq(cxm_ualias[w][k], name)) { *real = cxm_usym[w][k]; return cxm_use[w][k]; }
@@ -3295,8 +3317,12 @@ int cxm_private_fn(int u, char *name);
 int cxm_public(int v, const char *name) {
     return cxm_hasfn(v, (char *)name) || cxm_shows(v, (char *)name, 0) || (!cxm_haslist[v] && !cxm_private_fn(v, (char *)name));
 }
-/* the same of a name that is known here */
-int cxm_gives(int v, const char *name) { return cxm_hasfn(v, (char *)name) || cxm_shows(v, (char *)name, 0); }
+static int cxm_declares(int v, char *name, int j);
+/* 1 when module v has NAME at file scope, listed or not: a function, type, constant, static object, or a macro that it lists */
+int cxm_names(int v, const char *name) {
+    char *s = (char *)name;
+    return cxm_hasfn(v, s) || cxm_shows(v, s, 0) || cxm_keeps(v, s) || cxm_declares(v, s, 0);
+}
 /* The text of module v itself declares NAME, which is no function that it keeps to itself; with J 1 it is a tag. */
 static int cxm_declares(int v, char *name, int j) {
     static char *const word[] = {"", "struct ", "union ", "enum "};
@@ -3305,7 +3331,7 @@ static int cxm_declares(int v, char *name, int j) {
         i = cxm_cpy(key, word[j], 8);
         cxm_cpy(key + i, name, CXM_SYMW);
         i = cxm_hd[cxm_hv(key)];
-        while (i) { i = i - 1; if (cxm_symu[i] == v && cxm_symk[i] != 3 && cxm_eq(cxm_sym[i], key)) return 1; i = cxm_hn[i]; }
+        while (i) { i = i - 1; if (cxm_symu[i] == v && cxm_symk[i] >= 0 && cxm_symk[i] != 3 && cxm_eq(cxm_sym[i], key)) return 1; i = cxm_hn[i]; }
         j = j + 1;
     }
     return 0;
@@ -3367,7 +3393,7 @@ int cxm_type_home(int w, char *name, char **real) {
     int k = 0;
     const char *rest;
     int v = cxm_qualified(w, name, &rest);
-    if (v >= 0) { *real = (char *)rest; return cxm_hastype(v, *real) && cxm_public(v, rest) ? v : -1; }
+    if (v >= 0) { *real = (char *)rest; return cxm_hastype(v, *real) && (cxm_inbody(name) ? cxm_declares(v, *real, 0) : cxm_public(v, rest)) ? v : -1; }
     while (k < cxm_nuse[w]) {
         if (cxm_usym[w][k][0] && cxm_ualias[w][k][0] && cxm_eq(cxm_ualias[w][k], name) && cxm_hastype(cxm_use[w][k], cxm_usym[w][k])) {
             *real = cxm_usym[w][k]; return cxm_use[w][k];
