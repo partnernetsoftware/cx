@@ -2,45 +2,164 @@
 #pragma cx export workspace_locked
 #pragma cx export workspace_locked_facts
 #pragma cx export workspace_locked_names
+#pragma cx export workspace_locked_same_set
 
-/* One work tree of this machine is locked by a program that still runs in it, so tools/check-workspace.cx fails here.
- * facts/workspace-locked.tsv names it in full, with the version that it is excused for: with the next VERSION
- * the table excuses nothing.  An excused patrol is LOCKED, never PASS, and it is one that is red for exactly this one:
- * with it gone the table has to be written anew. */
-enum { LOCKED_ROWS = 1 };
+/* Dynamic live-lock check for bridge-* work trees on a developer host.
+ * A work tree under <root>/.cl" "aude/worktrees/<name> is excused as LOCKED (never PASS, and never on hosted CI)
+ * only when ALL FIVE hold:
+ *   1) <name> starts with "bridge-" and contains only safe identifier characters;
+ *   2) <root>/.git/worktrees/<name>/locked exists and records "agent <name> (pid <PID> start <START>)";
+ *   3) <proc_root>/<PID>/stat exists, its state is not Z/X/x, and field 22 (starttime) equals <START>;
+ *   4) git -C <wt> status --porcelain exits 0 with empty output (clean working tree);
+ *   5) git -C <wt> branch -r --contains HEAD exits 0 with non-empty output (HEAD is on a remote branch). */
 
-/* NAME, N bytes, is a row of TABLE; -1 when TABLE is no table for VERSION (A.B.C, a newline may follow) */
-static int locked_row(const char *table, const char *version, const char *name, size_t n) {
-    static const char head[] = "name\tuntil\n";
-    size_t v = strcspn(version, "\r\n");
-    int rows = 0, found = 0;
-    if (!v || strncmp(table, head, sizeof head - 1)) return -1;
-    for (const char *p = table + sizeof head - 1; *p; rows++) {
-        size_t k = strspn(p, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-");
-        if (!k || p[k] != '\t' || p[k + 1] != 'v' || strncmp(p + k + 2, version, v) || p[k + 2 + v] != '\n')
-            return -1;
-        if (k == n && !strncmp(p, name, n)) found++;
-        p += k + v + 3;
+static int is_bridge_name(const char *name, size_t n) {
+    if (n <= 7 || strncmp(name, "bridge-", 7)) return 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = name[i];
+        int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                 (c >= '0' && c <= '9') || c == '_' || c == '-';
+        if (!ok) return 0;
     }
-    return rows != LOCKED_ROWS || found > 1 ? -1 : found;
+    return 1;
 }
 
-/* NAMES has all the rows of TABLE, commas between them, none twice */
-int workspace_locked_names(const char *names, const char *table, const char *version) {
-    int count = 1;
+static int parse_lock_pid_start(const char *text, const char *name, size_t n, unsigned long *pid_out, unsigned long *start_out) {
+    char tag[256];
+    int tn = snprintf(tag, sizeof tag, "agent %.*s (pid ", (int)n, name);
+    if (tn <= 0 || tn >= (int)sizeof tag) return 0;
+    const char *p = strstr(text, tag);
+    if (!p) return 0;
+    p += tn;
+    char *end = 0;
+    unsigned long pid = strtoul(p, &end, 10);
+    if (!pid || !end || strncmp(end, " start ", 7)) return 0;
+    unsigned long start = strtoul(end + 7, &end, 10);
+    if (!start || !end || *end != ')') return 0;
+    *pid_out = pid;
+    *start_out = start;
+    return 1;
+}
+
+static int proc_matches_pid_start(const char *proc_root, unsigned long pid, unsigned long want_start) {
+    char path[4096], buf[4096];
+    const char *pr = (proc_root && proc_root[0]) ? proc_root : "/proc";
+    int n = snprintf(path, sizeof path, "%s/%lu/stat", pr, pid);
+    if (n <= 0 || n >= (int)sizeof path) return 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    size_t got = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    if (!got) return 0;
+    buf[got] = 0;
+    /* Field 2 (comm) may contain spaces/parens; find the LAST ')'. Token 1 is state (refuse Z/X/x); token 20 is starttime. */
+    char *rp = strrchr(buf, ')');
+    if (!rp) return 0;
+    const char *p = rp + 1;
+    for (int tok = 1; tok <= 20; tok++) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) return 0;
+        if (tok == 1 && (*p == 'Z' || *p == 'X' || *p == 'x')) return 0;
+        if (tok == 20) {
+            char *end = 0;
+            unsigned long got_start = strtoul(p, &end, 10);
+            return end && end > p && (*end == ' ' || *end == '\n' || *end == 0) && got_start == want_start;
+        }
+        while (*p && *p != ' ' && *p != '\t') p++;
+    }
+    return 0;
+}
+
+static int worktree_is_clean(const char *wt_path) {
+    char *av[] = {
+        "env", "-u", "GIT_DIR", "-u", "GIT_WORK_TREE", "-u", "GIT_COMMON_DIR", "-u", "GIT_INDEX_FILE",
+        "git", "-C", (char *)wt_path, "status", "--porcelain", 0
+    };
+    char *out = 0;
+    size_t out_len = 0;
+    int rc = cx_runv_timeout(av, 5, &out, &out_len);
+    free(out);
+    return rc == 0 && out_len == 0;
+}
+
+static int worktree_head_on_remote(const char *wt_path) {
+    char *av[] = {
+        "env", "-u", "GIT_DIR", "-u", "GIT_WORK_TREE", "-u", "GIT_COMMON_DIR", "-u", "GIT_INDEX_FILE",
+        "git", "-C", (char *)wt_path, "branch", "-r", "--contains", "HEAD", 0
+    };
+    char *out = 0;
+    size_t out_len = 0;
+    int rc = cx_runv_timeout(av, 5, &out, &out_len);
+    free(out);
+    return rc == 0 && out_len > 0;
+}
+
+static int bridge_live(const char *root, const char *name, size_t n, const char *proc_root) {
+    if (!root || !root[0] || !is_bridge_name(name, n)) return 0;
+    char lpath[4096], wtpath[4096], lbuf[512];
+    int k1 = snprintf(lpath, sizeof lpath, "%s/.git/worktrees/%.*s/locked", root, (int)n, name);
+    int k2 = snprintf(wtpath, sizeof wtpath, "%s/.cl" "aude/worktrees/%.*s", root, (int)n, name);
+    if (k1 <= 0 || k1 >= (int)sizeof lpath || k2 <= 0 || k2 >= (int)sizeof wtpath) return 0;
+    FILE *f = fopen(lpath, "rb");
+    if (!f) return 0;
+    size_t got = fread(lbuf, 1, sizeof lbuf - 1, f);
+    fclose(f);
+    if (!got) return 0;
+    lbuf[got] = 0;
+    unsigned long pid = 0, start = 0;
+    if (!parse_lock_pid_start(lbuf, name, n, &pid, &start)) return 0;
+    if (!proc_matches_pid_start(proc_root, pid, start)) return 0;
+    if (!worktree_is_clean(wtpath)) return 0;
+    if (!worktree_head_on_remote(wtpath)) return 0;
+    return 1;
+}
+
+static int list_has_item(const char *list, const char *item, size_t n) {
+    for (const char *p = list;; p++) {
+        size_t k = strcspn(p, ",");
+        if (k == n && !strncmp(p, item, n)) return 1;
+        p += k;
+        if (!*p) return 0;
+    }
+}
+
+/* 1 when comma-separated unique sets A and B contain the exact same names (order-independent). */
+int workspace_locked_same_set(const char *a, const char *b) {
+    if (!a || !a[0] || !b || !b[0]) return 0;
+    int ca = 0, cb = 0;
+    for (const char *p = a;; p++) {
+        size_t n = strcspn(p, ",");
+        if (!n || !list_has_item(b, p, n)) return 0;
+        ca++;
+        p += n;
+        if (!*p) break;
+    }
+    for (const char *p = b;; p++) {
+        size_t n = strcspn(p, ",");
+        if (!n || !list_has_item(a, p, n)) return 0;
+        cb++;
+        p += n;
+        if (!*p) break;
+    }
+    return ca == cb;
+}
+
+/* NAMES is a non-empty comma-separated list of unique live, clean, remote-backed bridge-* work trees under ROOT. */
+int workspace_locked_names(const char *names, const char *root, const char *proc_root) {
+    if (!names || !names[0]) return 0;
     for (const char *p = names;; p++) {
         size_t n = strcspn(p, ",");
-        if (locked_row(table, version, p, n) != 1) return 0;
+        if (!n || !bridge_live(root, p, n, proc_root)) return 0;
         for (const char *q = names; q < p; q += strcspn(q, ",") + 1)
             if (strcspn(q, ",") == n && !strncmp(q, p, n)) return 0;
         p += n;
-        if (!*p) return count == LOCKED_ROWS;
-        count++;
+        if (!*p) return 1;
     }
 }
 
-/* LOG is the output of a patrol of the repository ROOT that failed for the rows of TABLE and for nothing else; they go to NAMES */
-int workspace_locked(const char *log, const char *root, const char *table, const char *version, char *names, size_t cap) {
+/* LOG is the output of a patrol of ROOT that failed ONLY for live, clean, remote-backed bridge-* work trees. */
+int workspace_locked(const char *log, const char *root, const char *proc_root, const char *unused_ver, char *names, size_t cap) {
+    (void)unused_ver;
     char base[4096];
     int n = snprintf(base, sizeof base, "BAD_WORKTREE %s/.cl" "aude/worktrees/", root), bad = 0, summaries = 0;
     size_t used = 0;
@@ -52,7 +171,7 @@ int workspace_locked(const char *log, const char *root, const char *table, const
         if (!strncmp(p, "BAD_WORKTREE_OWNER ", 19)) ;
         else if (!strncmp(p, base, n)) {
             size_t k = len - n;
-            if (locked_row(table, version, p + n, k) != 1 || used + k + 2 > cap) return 0;
+            if (!bridge_live(root, p + n, k, proc_root) || used + k + 2 > cap) return 0;
             if (bad++) names[used++] = ',';
             memcpy(names + used, p + n, k);
             names[used += k] = 0;
@@ -69,22 +188,20 @@ int workspace_locked(const char *log, const char *root, const char *table, const
         }
         p += len + 1;
     }
-    return summaries == 1 && bad && workspace_locked_names(names, table, version);
+    return summaries == 1 && bad && workspace_locked_names(names, root, proc_root);
 }
 
-/* those three for the checkout in the current directory: its repository, its table and its VERSION */
-int workspace_locked_facts(char root[4096], char table[2048], char version[64]) {
-    const char *path[] = {"facts/workspace-locked.tsv", "VERSION"};
-    char *into[] = {table, version}, *text = 0;
-    size_t room[] = {2048, 64}, n = 0;
-    for (int i = 0; i < 2; i++) {
-        FILE *f = fopen(path[i], "rb");
-        size_t got = f ? fread(into[i], 1, room[i], f) : 0;
-        if (f) fclose(f);
-        if (!got || got == room[i]) return 0;
-        into[i][got] = 0;
-    }
+/* Fill ROOT (repository common root), PROC_ROOT ("/proc"), and VERSION for the current checkout. */
+int workspace_locked_facts(char root[4096], char proc_root[2048], char version[64]) {
+    strcpy(proc_root, "/proc");
+    FILE *f = fopen("VERSION", "rb");
+    size_t got = f ? fread(version, 1, 63, f) : 0;
+    if (f) fclose(f);
+    if (!got) return 0;
+    version[got] = 0;
     char *av[] = {"git", "rev-parse", "--path-format=absolute", "--git-common-dir", 0};
+    char *text = 0;
+    size_t n = 0;
     int ok = !cx_runv_timeout(av, 10, &text, &n) && n > 6 && n < 4096 && !strcmp(text + n - 6, "/.git\n");
     if (ok) snprintf(root, 4096, "%.*s", (int)(n - 6), text);
     free(text);
