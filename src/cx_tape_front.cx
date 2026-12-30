@@ -612,7 +612,7 @@ struct FeFunction {
     char asm_name[FE_NAME_CAP];
     int has_record, priority[2], definition, cb, unit;
     int header; /* a static function in the text of a standard header: every file that includes it has it */
-    int header_body; /* 1 + the static function of a header that is its definition: the program only declares it */
+    int header_body; /* 1 + the static function of a header, or the function of an alias, that is its definition: the program only declares it */
     /* External definitions: weak_bodies have labels of their own; the name is bound after the last unit to the strong
        one (strong_body, 0: it has the name itself), else to the first weak one.  An open body turns weak if a later
        declaration of its unit says so.  The units are counted from 1 here. */
@@ -1191,6 +1191,16 @@ void tape_set_unit_vis(int (*see)(int, int), int (*supplied)(const char *), int 
 /* The place of a unit in the order given by the user: the units are compiled in another one. */
 static int (*g_fe_unit_place)(int) = 0;
 void tape_set_unit_place(int (*fn)(int)) { g_fe_unit_place = fn; }
+/* The unit of the module whose function NAME means in a unit, by an alias or as one that is that module's alone, with
+ * its name there; 0 for every other name.  In unit 0 NAME is an alias of any unit, and -1 says that it is one of two
+ * functions, which is an error then; unit -1 asks the same without the error.  And: is NAME a function of the module UNIT
+ * alone? */
+static int (*g_fe_fn_home)(int unit, const char *name, const char **real);
+static int (*g_fe_fn_alone)(int unit, const char *name);
+void tape_set_unit_functions(int (*home)(int, const char *, const char **), int (*alone)(int, const char *)) {
+    g_fe_fn_home = home;
+    g_fe_fn_alone = alone;
+}
 static int fe_find_fn(Fe *f, const char *name);
 
 static int fe_find_enum_typed(Fe *f, const char *name, int64_t *out, int *type) {
@@ -1483,10 +1493,25 @@ static int fe_ws_base(const Fe *f) {
     return f->call.ws.below ? -FE_WS_BELOW : FE_FRAME_SZ;
 }
 
-/* sp = r7 - BYTES, a multiple of 16. The entry checked the stack down to the lowest one (ws.need). Uses r6. */
+/* Whether a call on a stack other than the main one keeps its large locals on that stack (fe_frame_finish). With
+ * FE_CTX_THREAD every stack that is not known is one of a thread that has an arena of its own. */
+static int fe_own_stack(const Fe *f) {
+    return f->hw_stack && f->runtime && f->arena.ctx != FE_CTX_THREAD;
+}
+
+static int fe_vm_end(Fe *f, int vm);
+
+/* sp = r7 - BYTES, a multiple of 16. The entry checked the stack down to the lowest one (ws.need). Uses r6.
+ * While a variable-length array is on the stack itself, sp is below it and so below every workspace: it stays. */
 static void fe_ws_sp(Fe *f, int bytes) {
     if (bytes > f->call.ws.need) f->call.ws.need = bytes;
+    int slot = fe_own_stack(f) ? fe_vm_end(f, f->arena.vm) : f->arena.start_off, n = 0;
+    if (slot != f->arena.start_off) {
+        n = f->lbl_id++;
+        fprintf(f->out, "load64 r6 r7 %d\njumpz r6 __cwm_%d\njump __cwe_%d\n__cwm_%d:\n", slot + 8, n, n, n);
+    }
     fprintf(f->out, "imm r6 %d\nsub64 r6 r7 r6\ncall %s\n", bytes, f->win_x64 ? "__tape_move_sp" : "__tape_set_sp");
+    if (slot != f->arena.start_off) fprintf(f->out, "__cwe_%d:\n", n);
 }
 
 /* Around everything that writes the workspace or calls a helper which uses it. Groups nest; the outermost one moves
@@ -2660,7 +2685,7 @@ static int fe_simple_type(Fe *f, int *cb) {
     return type;
 }
 
-static int fe_find_fn(Fe *f, const char *name) {
+static int fe_find_unit_fn(Fe *f, const char *name) {
     if (f->symbols.fn_ht_n != f->symbols.nfuncs) {
         if (f->symbols.fn_ht_n < 0 || f->symbols.fn_ht_n > f->symbols.nfuncs || (unsigned)f->symbols.nfuncs * 2u >= f->symbols.fn_ht_cap) {
             unsigned ncap = f->symbols.fn_ht_cap ? f->symbols.fn_ht_cap : 512u;
@@ -2697,6 +2722,25 @@ static int fe_find_fn(Fe *f, const char *name) {
         sl = (sl + 1u) & (f->symbols.fn_ht_cap - 1u);
     }
     return external < 0 ? shared : external;
+}
+
+/* The function of a module that NAME means in this unit (g_fe_fn_home), or -1. */
+static int fe_module_fn(Fe *f, const char *name) {
+    const char *real = 0;
+    int unit = f->unit, home = g_fe_fn_home && unit && !f->symbols.in_runtime ? g_fe_fn_home(unit, name, &real) : 0;
+    if (!home) return -1;
+    f->unit = home;
+    int fi = fe_find_unit_fn(f, real);
+    f->unit = unit;
+    return fi;
+}
+
+/* A static function of the unit comes first, one of any other unit after what the uses of modules say. */
+static int fe_find_fn(Fe *f, const char *name) {
+    int fi = fe_find_unit_fn(f, name);
+    if (fi >= 0 && f->unit && f->symbols.functions[fi].unit == f->unit) return fi;
+    int home = fe_module_fn(f, name);
+    return home >= 0 ? home : fi;
 }
 
 /* A platform constant the program did not define; the result is its type, 0 for none. */
@@ -2772,8 +2816,14 @@ static void fe_name_failure(Fe *f, const char *start) {
     fe_name_undeclared(f, start, p, end);
 }
 
+/* Is NAME a function of this module alone?  No other body can take its place, so weak says nothing about it. */
+static int fe_fn_alone(Fe *f, const char *name) {
+    return g_fe_fn_alone && f->unit && !f->symbols.in_runtime && g_fe_fn_alone(f->unit, name);
+}
+
 enum { FE_FN_CALL = 2 };
 static int fe_declare_fn(Fe *f, const char *name, int scope) {
+    if (!scope && fe_fn_alone(f, name)) scope = 1;
     int unit = scope ? f->unit : 0;
     int fi;
     if (scope == FE_FN_CALL) {
@@ -2783,7 +2833,8 @@ static int fe_declare_fn(Fe *f, const char *name, int scope) {
         }
     } else {
         fi = fe_find_fn(f, name);
-        if (fi >= 0 && (f->symbols.functions[fi].unit == unit || !unit && f->symbols.functions[fi].unit == f->unit)) return fi;
+        if (fi >= 0 && (f->symbols.functions[fi].unit == unit ||
+                        !unit && (f->symbols.functions[fi].unit == f->unit || fi == fe_module_fn(f, name)))) return fi;
     }
     fi = f->symbols.nfuncs;
     struct FeFunction *items = fe_reserve(f, f->symbols.functions, &f->symbols.fn_cap, fi, sizeof(*items));
@@ -6354,8 +6405,9 @@ static void fe_global_addr(Fe *f, const char *reg, int gid) {
  *   FE_CTX_TABLE  the host library may run its functions on threads that cx did not start: the record is found by
  *                 the stack pointer, the main thread inline and any other stack in __cx_ctx_at.
  *   FE_CTX_HOST   the same in a dynamic image: a thread without a record gets one at its first large local, and is
- *                 known by its thread pointer. A coroutine or a signal stack borrows the record of its thread.
- * Outside FE_CTX_ONE a function with an arena keeps the record in its frame. */
+ *                 known by its thread pointer. A coroutine or a signal stack of the thread is not in the record.
+ * Outside FE_CTX_ONE a function with an arena keeps the record in its frame. Except with FE_CTX_THREAD a stack that is
+ * not known here has no arena: large locals are on the stack itself (fe_own_entry). */
 enum { FE_CTX_SLOT = -48, FE_CTX_CURSOR = 24, FE_CTX_LIMIT = 32, FE_CTX_GUARD = 40, FE_CTX_NEWEST = 40, FE_CTX_NEXT = 48,
        FE_CTX_SELF = 56, FE_REGION = 64 };
 /* Every second word of a jmp_buf from here on is free: beyond what .setjmp stores on arm64, and on x86_64 the upper half
@@ -6371,11 +6423,14 @@ static void fe_arena_addr(Fe *f, const char *dst, const char *tmp) {
             dst, tmp, f->arena.quantum - 1, dst, dst, tmp, tmp, -f->arena.quantum, dst, dst, tmp);
 }
 
-/* The cursor of the arena goes back to the one in frame slot SLOT; r0 is kept. A record may be in use on several stacks
- * (FE_CTX_HOST): the cursor must be where this function left it, in slot HAVE, and the thread the same. */
+/* The cursor of the arena goes back to the one in frame slot SLOT; r0 is kept. With FE_CTX_HOST the cursor must be where
+ * this function left it, in slot HAVE, and the thread the same: a record may name a range with several stacks. */
 static void fe_arena_reset(Fe *f, int slot, int have) {
+    /* large locals on the stack itself: the cursor of the arena is not theirs */
+    int n = f->lbl_id++, own = fe_own_stack(f);
+    if (own) fprintf(f->out, "load64 r1 r7 %d\nimm r3 63\nshr64 r3 r1 r3\njumpz r3 __cam_%d\njump __cae_%d\n__cam_%d:\n",
+                     f->arena.start_off, n, n, n);
     if (f->arena.ctx == FE_CTX_HOST) {
-        int n = f->lbl_id++;
         fprintf(f->out, "load64 r2 r7 %d\nload64 r3 r2 %d\nload64 r1 r7 %d\nsub64 r3 r3 r1\njumpz r3 __cu_%d\njump __c_ctx_mixed\n"
                         "__cu_%d:\nload64 r1 r2 %d\njumpz r1 __cv_%d\n.lea r3 __cx_tp\nsub64 r3 r3 r1\njumpz r3 __cv_%d\n"
                         "jump __c_ctx_mixed\n__cv_%d:\nload64 r1 r7 %d\n",
@@ -6383,10 +6438,9 @@ static void fe_arena_reset(Fe *f, int slot, int have) {
         /* the oldest region that ends starts at the restored cursor */
         if (f->arena.regions) fprintf(f->out, "load64 r3 r2 16\nadd64 r3 r3 r1\nload64 r3 r3 8\nstore64 r2 %d r3\n", FE_CTX_NEWEST);
         fprintf(f->out, "store64 r2 %d r1\n", FE_CTX_CURSOR);
-        return;
-    }
-    if (f->arena.ctx) fprintf(f->out, "load64 r2 r7 %d\nload64 r1 r7 %d\nstore64 r2 %d r1\n", FE_CTX_SLOT, slot, FE_CTX_CURSOR);
+    } else if (f->arena.ctx) fprintf(f->out, "load64 r2 r7 %d\nload64 r1 r7 %d\nstore64 r2 %d r1\n", FE_CTX_SLOT, slot, FE_CTX_CURSOR);
     else fprintf(f->out, ".lea r2 __c_arena_cur\nload64 r1 r7 %d\nstore64 r2 0 r1\n", slot);
+    if (own) fprintf(f->out, "__cae_%d:\n", n);
 }
 
 static void fe_fixed_addr(Fe *f, const char *dst, const char *tmp, int off) {
@@ -9183,7 +9237,6 @@ static int fe_setjmp_operands(Fe *f, int pos) {
     return pos;
 }
 
-static int fe_vm_end(Fe *f, int vm);
 static int fe_memory_builtin(Fe *f, const char *name) {
     if (!strcmp(name, "setjmp")) {
         const char *refusal = fe_setjmp_refusal(g_fe_body, f->p);
@@ -9206,10 +9259,13 @@ static int fe_memory_builtin(Fe *f, const char *name) {
             if (f->arena.unchecked) fprintf(f->out, "imm r1 0\nstore64 r0 %d r1\n", FE_JUMP_WORDS);
             else {
                 f->arena.used = f->arena.needed = 1;
+                /* large locals on the stack itself take nothing from the arena: the jump to them gives nothing back */
+                fprintf(f->out, "load64 r1 r7 %d\nimm r2 63\nshr64 r1 r1 r2\njumpz r1 __csm_%d\nimm r1 0\nstore64 r0 %d r1\njump __cso_%d\n__csm_%d:\n",
+                        f->arena.start_off, n, FE_JUMP_WORDS, n, n);
                 fprintf(f->out, "load64 r2 r7 %d\nload64 r1 r2 %d\nstore64 r0 %d r1\nload64 r1 r2 %d\njumpz r1 __csh_%d\n"
-                                "load64 r1 r1 16\n__csh_%d:\nstore64 r0 %d r1\nload64 r1 r2 %d\nstore64 r0 %d r1\nstore64 r0 %d r7\n",
+                                "load64 r1 r1 16\n__csh_%d:\nstore64 r0 %d r1\nload64 r1 r2 %d\nstore64 r0 %d r1\nstore64 r0 %d r7\n__cso_%d:\n",
                         FE_CTX_SLOT, FE_CTX_NEXT, FE_JUMP_WORDS, FE_CTX_NEWEST, n, n, FE_JUMP_WORDS + 16, FE_CTX_CURSOR,
-                        FE_JUMP_WORDS + 32, FE_JUMP_WORDS + 48);
+                        FE_JUMP_WORDS + 32, FE_JUMP_WORDS + 48, n);
             }
             fprintf(f->out, "imm r0 0\n__csk_%d:\n", n);
         }
@@ -10499,6 +10555,42 @@ static void fe_bind_header_functions(Fe *f) {
     }
 }
 
+static int fe_win_lacks(const char *name);
+
+/* Has the target a library function NAME that a file can call without a header? */
+static int fe_library_has(Fe *f, const char *name) {
+    if (f->win_pe && fe_win_lacks(name)) return 0;
+    return fe_library_value(name) || fe_posix_row(name) || fe_linux_row(name) || fe_numeric_row(name) || fe_sqrt_width(name) ||
+           fe_calendar_group(name) || (f->darwin && fe_darwin_find_rt(f->runtime, name)) || (f->win_pe && tape_pe64_import_known(name)) ||
+           builtin_abi_prelude(name, f->darwin ? 1 : f->win_pe ? 2 : 0);
+}
+
+/* A C file calls the function of a module by the alias that another file gives it, if that is the name of nothing else.
+ * Its declaration is not compared with the function, as that of a function called by its name is not. */
+static void fe_bind_aliases(Fe *f) {
+    for (int i = f->time_decls; g_fe_fn_home && i < f->symbols.nfuncs; i++) { /* those before are of the library */
+        struct FeFunction *fn = &f->symbols.functions[i];
+        const char *real = 0;
+        if (fn->unit || fn->definition || !fn->cb || fn->library || fn->asm_name[0]) continue;
+        int home = g_fe_fn_home(-1, fn->name, &real);
+        if (!home || fe_library_has(f, fn->name)) continue;
+        if (home < 0) {
+            if (!fn->referenced && !fn->addr_taken) continue;
+            g_fe_fn_home(0, fn->name, &real);
+            f->err = 1;
+            return;
+        }
+        int unit = f->unit;
+        f->unit = home;
+        int k = fe_find_unit_fn(f, real);
+        f->unit = unit;
+        if (k < 0 || f->symbols.functions[k].definition <= 0) continue;
+        fn->definition = 1;
+        fn->header_body = k + 1;
+        if (fn->addr_taken) f->symbols.functions[k].addr_taken = 1;
+    }
+}
+
 /* A library function that the program only declares with (), or in a block, has the parameters of the library. That is
  * known when all files are read, as each may still define the name itself. */
 static void fe_complete_library_functions(Fe *f) {
@@ -10803,16 +10895,31 @@ static void fe_kernel_handler(Fe *f, const char *arg) {
     f->err = 1;
 }
 
-/* The Windows runtime part with the call P: 1 when there is one, now marked as needed. */
-static int fe_win_linux_need(Fe *f, const struct FeLinuxCall *p) {
+/* The Windows runtime part with the call P, or 0. */
+static uint64_t fe_win_linux_part(const struct FeLinuxCall *p) {
     int timed = p->x64 == 228 || p->x64 == 35; /* clock_gettime, nanosleep */
     if (!timed && !(p->x64 == 257 && p->min == 2) && !(p->x64 == 264 && p->min == 2) && !(p->x64 == 258 && p->min == 2)) switch (p->x64) {
     case 0: case 1: case 3: case 5: case 8: case 16: case 39: case 74: case 77: case 79: case 80: case 263: case 268: break;
     default: return 0;
     }
+    return timed ? FPX_LINUX_TIME : FPX_FILE;
+}
+
+/* 1 when there is one, now marked as needed. */
+static int fe_win_linux_need(Fe *f, const struct FeLinuxCall *p) {
+    uint64_t part = fe_win_linux_part(p);
+    if (!part) return 0;
     f->has_stdio = 1;
-    f->posix_pending |= timed ? FPX_LINUX_TIME : FPX_FILE;
+    f->posix_pending |= part;
     return 1;
+}
+
+/* Is NAME a POSIX function that Windows programs are refused (fe_win_extern_bind)?  A call of _exit is expanded in place. */
+static int fe_win_lacks(const char *name) {
+    const struct FeLinuxCall *p = fe_linux_row(name);
+    if (tape_win_posix_unavailable(name, strlen(name))) return 1;
+    if (fe_posix_row(name)) return fe_win_absent_row(name) != 0;
+    return p && p->raw <= 1 && !fe_win_linux_part(p) && !fe_win_absent_row(name) && strcmp(name, "_exit");
 }
 
 /* The program declares FN itself, without the header. When the runtime has a function of that name, that one is
@@ -12698,7 +12805,8 @@ named_call: ;
         const struct FeDarwinImport *import = f->darwin ? fe_dimp_find_unit(name, f->unit) : 0;
         fi = import && !import->inert ? fe_import_declare(f, name) : fe_library_declare(f, name);
     }
-    int private_fn = fi >= 0 && f->symbols.functions[fi].unit;
+    /* An alias is no function of the library, whatever it is called. */
+    int private_fn = fi >= 0 && (f->symbols.functions[fi].unit || strcmp(name, f->symbols.functions[fi].name));
     uint64_t calendar = 0;
     if (fi >= 0 && !private_fn) {
         if (fi < f->time_decls) f->symbols.functions[fi].referenced = 1;
@@ -13478,13 +13586,26 @@ static void fe_region_begin(Fe *f, const char *at, const char *a, const char *b)
 }
 
 static void fe_arena_alloc(Fe *f, int type, int addr_off) {
-    int off = fe_slot(f, 8);
+    int own = fe_own_stack(f), n = f->lbl_id++;
+    int off = fe_slot(f, own ? 16 : 8); /* the end of the array, and whether it is on the stack itself */
     if (f->err) return;
     f->arena.used = f->arena.needed = 1;
     fe_emit_size(f, type, "r0", "r1", "r2");
     int quantum = f->arena.quantum;
     int header = fe_aligned(FE_REGION, quantum);
     if (f->arena.regions) fprintf(f->out, "imm r1 %d\nadd64 r0 r0 r1\n", header);
+    if (own) {
+        /* On the stack itself the array goes below the ones before it. The slot of an array has minus its address. */
+        fprintf(f->out, "load64 r1 r7 %d\nimm r3 63\nshr64 r3 r1 r3\nstore64 r7 %d r3\njumpz r3 __cvm_%d\n"
+                        "imm r2 %d\nadd64 r0 r0 r2\nimm r2 %d\nand64 r0 r0 r2\nadd64 r1 r1 r0\nstore64 r7 %d r1\n"
+                        "imm r2 0\nsub64 r0 r2 r1\nstore64 r7 %d r0\n",
+                fe_vm_end(f, f->arena.vm), off + 8, n, quantum - 1, -quantum, off, addr_off);
+        if (!f->win_pe)
+            fprintf(f->out, "imm r2 64\nsub64 r6 r0 r2\ncall __c_own\njumpz r5 __c_trap%d\nload64 r0 r7 %d\n",
+                    fe_trap(f, FE_TRAP_STACK, f->p), addr_off);
+        fprintf(f->out, "imm r2 48\nsub64 r6 r0 r2\ncall %s\njump __cve_%d\n__cvm_%d:\n",
+                f->win_x64 ? "__tape_move_sp" : "__tape_set_sp", n, n);
+    }
     if (f->arena.ctx)
         fprintf(f->out, "imm r1 %d\nadd64 r0 r0 r1\nimm r1 %d\nand64 r0 r0 r1\n"
                         "load64 r2 r7 %d\nload64 r1 r2 %d\nload64 r3 r2 %d\nsub64 r3 r3 r1\n"
@@ -13504,6 +13625,7 @@ static void fe_arena_alloc(Fe *f, int type, int addr_off) {
         fprintf(f->out, "imm r1 %d\nadd64 r0 r0 r1\n", header);
     }
     fprintf(f->out, "store64 r7 %d r0\n", addr_off);
+    if (own) fprintf(f->out, "__cve_%d:\n", n);
     fe_push_vm(f, off);
 }
 
@@ -14084,6 +14206,60 @@ static int fe_trim_calls(Fe *f, int fi, size_t from) {
     return trim ? t.sum : -1;
 }
 
+/* The frame at r7: sp goes below it, and the link words are written (r2: the entry sp, r3: the r7 of the caller). */
+static void fe_frame_links(Fe *f, const char *entry_sp, int mf, int links, int bare) {
+    FILE *out = f->out;
+    /* win/x86_64 puts the machine frame the shared UNWIND_INFO of Tape bodies reads at rsp, which stays
+     * at r7-mf for the whole body: [rsp] the return address, [rsp+8] the caller's r7, [rsp+16] the entry
+     * rsp, [rsp+24] the caller's rsp (entry rsp + 8).  The UNWIND_INFO is rsp-based and never reads r9:
+     * a call bumps r7 by the caller's frame stride before entering a callee or an MS stub, which then
+     * saves that bumped value.  A small frame still takes 64 bytes per call. */
+    if (f->win_x64)
+        fprintf(out, "%simm r6 %d\nsub64 r6 r7 r6\ncall __tape_set_sp\n"
+                     "store64 r7 %d r2\nstore64 r7 %d r3\nload64 r6 r2 0\nstore64 r7 %d r6\n"
+                     "imm r6 8\nadd64 r6 r2 r6\nstore64 r7 %d r6\n",
+                entry_sp, mf, 16 - mf, 8 - mf, -mf, 24 - mf);
+    else if (bare) fputs("mov r6 r7\ncall __tape_set_sp\n", out);
+    else if (links >= 0)
+        fprintf(out, "%smov r6 r7\ncall __tape_set_sp\nstore64 r7 %d r2\nstore64 r7 %d r3\n", entry_sp, links, links + 8);
+    else
+        fprintf(out, "%simm r6 %d\nsub64 r6 r7 r6\ncall __tape_set_sp\n"
+                     "store64 r7 -16 r2\nstore64 r7 -8 r3\n",
+                entry_sp, f->arena.used ? f->arena.ctx ? 48 : 32 : 16);
+}
+
+/* The entry of a function with large locals on a stack that is not the main one: a signal stack, a coroutine, or a thread
+ * that the program made without Tape. The thread register does not tell such a thread from the main one, so only sp
+ * decides. As in a compiler without an arena the fixed part goes on that stack, between the entry sp (r6) and the
+ * frame. entry_off is what fe_fixed_addr adds to the address of the arena; start_off has minus the address below which
+ * arrays of variable length go, so its sign says where the large locals are. On Windows an unwind has no data between
+ * the move of sp and the body: everything that can be done before it is. */
+static void fe_own_entry(Fe *f, int mf, int links, int bare) {
+    FeArena *a = &f->arena;
+    FILE *out = f->out;
+    int need = fe_aligned(f->call.ws.need, f->call.ws.align);
+    char at[128];
+    snprintf(at, sizeof at, "imm r2 %d\nsub64 r5 r6 r2\nimm r2 %d\nand64 r5 r5 r2\n",
+             (int)fe_aligned(a->fixed_bytes, a->quantum), -a->quantum);
+    fprintf(out, "__c_os%d:\n%simm r2 %d\nsub64 r7 r5 r2\nimm r2 %d\nand64 r7 r7 r2\n",
+            f->fn_scope, at, f->peak + need, -f->call.ws.align);
+    /* Windows touches each page where sp moves (__tape_set_sp) */
+    if (!f->win_pe)
+        fprintf(out, "imm r2 64\nsub64 r6 r7 r2\ncall __c_own\njumpz r5 __c_trap%d\ncall __tape_get_sp\n%s",
+                fe_trap(f, FE_TRAP_STACK, f->cur_fn_pos), at);
+    if (need) fprintf(out, "imm r2 %d\nadd64 r7 r7 r2\n", need);
+    if (a->fixed_bytes) {
+        if (a->ctx) fputs(".lea r2 __cx_ctx_main\nload64 r2 r2 16\n", out);
+        else fe_arena_addr(f, "r2", "r6");
+        fputs("sub64 r5 r5 r2\ncall __tape_get_sp\n", out);
+    }
+    fe_frame_links(f, "mov r2 r6\n", mf, links, bare);
+    if (a->ctx) fprintf(out, ".lea r2 __cx_ctx_main\nstore64 r7 %d r2\n", FE_CTX_SLOT);
+    if (a->fixed_bytes) fprintf(out, "store64 r7 %d r5\n", a->entry_off);
+    fprintf(out, "imm r2 %d\nsub64 r5 r7 r2\nimm r2 %d\nand64 r5 r5 r2\nimm r2 0\nsub64 r5 r2 r5\nstore64 r7 %d r5\njump __c_oj%d\n",
+            need > 48 ? need : 48, -a->quantum, a->start_off, f->fn_scope);
+}
+
 static void fe_frame_finish(Fe *f, int fi) {
     FeArena *a = &f->arena;
     FILE *out = f->out;
@@ -14100,6 +14276,7 @@ static void fe_frame_finish(Fe *f, int fi) {
     /* win/x86_64 machine frame base: r7-48 with the arena cursors at r7-16 and r7-8 above it, or where __tape_move_sp
      * reads it; else r7-32 */
     int mf = a->used || f->call.ws.need ? 48 : 32;
+    int own = a->used && fe_own_stack(f);
     if (f->hw_stack && f->win_x64)
         fprintf(out, "load64 r6 r7 %d\nload64 r7 r7 %d\ncall __tape_set_sp\n", 16 - mf, 8 - mf);
     else if (f->hw_stack) fputs("load64 r6 r7 -16\nload64 r7 r7 -8\ncall __tape_set_sp\n", out);
@@ -14123,8 +14300,19 @@ static void fe_frame_finish(Fe *f, int fi) {
         int ws = checks ? fe_aligned(f->call.ws.need, f->call.ws.align) : 0;
         if (f->runtime && !f->win_pe) fprintf(out, "%s:\n", fe_def_label(f, fi, label));
         else fprintf(out, "__ca_%d:\n", f->fn_scope);
-        fprintf(out, "call __tape_get_sp\nmov r3 r7\nimm r2 %d\nsub64 r7 r6 r2\n"
-                     "imm r2 %d\nand64 r7 r7 r2\n",
+        fputs("call __tape_get_sp\nmov r3 r7\n", out);
+        /* one compare for both ends of the main stack */
+        if (own && !a->ctx) {
+            fputs(".lea r5 __stk_main\nload64 r2 r5 0\nsub64 r2 r6 r2\nload64 r5 r5 8\n", out);
+            if (!f->win_pe) fprintf(out, "ult64 r5 r2 r5\njumpz r5 __c_os%d\n", f->fn_scope);
+            else {
+                /* The unwind data of an entry on Windows arm64 ends at its jump to the body: the other entry comes before. */
+                fprintf(out, "ule64 r5 r5 r2\njumpz r5 __c_om%d\n", f->fn_scope);
+                fe_own_entry(f, mf, links, bare);
+                fprintf(out, "__c_om%d:\n", f->fn_scope);
+            }
+        }
+        fprintf(out, "imm r2 %d\nsub64 r7 r6 r2\nimm r2 %d\nand64 r7 r7 r2\n",
                 bare ? links : links >= 0 ? links + 16 : f->peak + ws, -f->call.ws.align);
         if (leaf) {
             /* a leaf: its caller's check kept FE_LEAF_RESERVE bytes for it (fe_leaf_body) */
@@ -14146,23 +14334,7 @@ static void fe_frame_finish(Fe *f, int fi) {
             if (ws) fprintf(out, "imm r6 %d\nadd64 r7 r7 r6\n", ws);
         }
         const char *entry_sp = checks ? "" : "mov r2 r6\n";
-        /* win/x86_64 puts the machine frame the shared UNWIND_INFO of Tape bodies reads at rsp, which stays
-         * at r7-mf for the whole body: [rsp] the return address, [rsp+8] the caller's r7, [rsp+16] the entry
-         * rsp, [rsp+24] the caller's rsp (entry rsp + 8).  The UNWIND_INFO is rsp-based and never reads r9:
-         * a call bumps r7 by the caller's frame stride before entering a callee or an MS stub, which then
-         * saves that bumped value.  A small frame still takes 64 bytes per call. */
-        if (f->win_x64)
-            fprintf(out, "%simm r6 %d\nsub64 r6 r7 r6\ncall __tape_set_sp\n"
-                         "store64 r7 %d r2\nstore64 r7 %d r3\nload64 r6 r2 0\nstore64 r7 %d r6\n"
-                         "imm r6 8\nadd64 r6 r2 r6\nstore64 r7 %d r6\n",
-                    entry_sp, mf, 16 - mf, 8 - mf, -mf, 24 - mf);
-        else if (bare) fputs("mov r6 r7\ncall __tape_set_sp\n", out);
-        else if (links >= 0)
-            fprintf(out, "%smov r6 r7\ncall __tape_set_sp\nstore64 r7 %d r2\nstore64 r7 %d r3\n", entry_sp, links, links + 8);
-        else
-            fprintf(out, "%simm r6 %d\nsub64 r6 r7 r6\ncall __tape_set_sp\n"
-                         "store64 r7 -16 r2\nstore64 r7 -8 r3\n",
-                    entry_sp, a->used ? f->arena.ctx ? 48 : 32 : 16);
+        fe_frame_links(f, entry_sp, mf, links, bare);
     } else fprintf(out, "__ca_%d:\n", f->fn_scope);
     if (a->used) {
         if (f->arena.ctx) fprintf(out, "store64 r7 %d r5\nmov r2 r5\nload64 r5 r2 %d\nstore64 r7 %d r5\n", FE_CTX_SLOT, FE_CTX_CURSOR, a->entry_off);
@@ -14181,6 +14353,7 @@ static void fe_frame_finish(Fe *f, int fi) {
             fprintf(out, "load64 r6 r7 %d\nload64 r5 r2 16\nadd64 r6 r6 r5\n", a->entry_off);
             fe_region_begin(f, "r6", "r2", "r5");
         }
+        if (own) fprintf(out, "__c_oj%d:\n", f->fn_scope);
     }
     if (g_fe_body_hold) {
         /* move the entry in front of the held body, which it falls through into */
@@ -14188,12 +14361,17 @@ static void fe_frame_finish(Fe *f, int fi) {
         if (!fe_tf_rotate(g_fe_body_pos, entry_pos, g_tf_len)) f->err = 1;
         g_tf_hold--;
     } else fprintf(out, "jump __cb_%d\n", f->fn_scope);
+    if (own && !f->win_pe) fe_own_entry(f, mf, links, bare);
     if (f->hw_stack && f->runtime && !f->win_pe && !leaf && !f->symbols.functions[fi].no_stack_check) {
         /* r2 (the entry sp the resumed prologue expects) is written first, so the hot compare and branch
            stay fused on x86_64.  The test is the shared __c_sko: r5 = 0 on an own stack (trap), else 1.
            Four Tape instructions per function instead of ten (Linux arm64 image ratio, 2:cc). */
-        fprintf(out, "__c_sk%d:\nmov r2 r6\ncall %s\njumpz r5 __c_trap%d\njump __c_sr%d\n", f->fn_scope,
-                f->arena.ctx == FE_CTX_HOST && !a->used ? "__c_skn" : "__c_sko", fe_trap(f, FE_TRAP_STACK, f->cur_fn_pos), f->fn_scope);
+        fprintf(out, "__c_sk%d:\nmov r2 r6\ncall %s\njumpz r5 __c_trap%d\n", f->fn_scope,
+                f->arena.ctx == FE_CTX_HOST && !a->used ? "__c_skn" : "__c_sko", fe_trap(f, FE_TRAP_STACK, f->cur_fn_pos));
+        if (own && a->ctx) /* no record has this stack */
+            fprintf(out, "imm r6 1\nsub64 r6 r5 r6\njumpz r6 __c_on%d\njump __c_sr%d\n__c_on%d:\nmov r6 r2\njump __c_os%d\n",
+                    f->fn_scope, f->fn_scope, f->fn_scope, f->fn_scope);
+        else fprintf(out, "jump __c_sr%d\n", f->fn_scope);
     }
     for (int i = 0; i < a->ngotos; i++) {
         FeJump *g = &a->gotos[i];
@@ -17520,6 +17698,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
                 fe_doubts_settle(&f);
                 if (f.err) break;
                 fe_bind_header_functions(&f);
+                fe_bind_aliases(&f);
                 fe_complete_library_functions(&f);
                 if (f.err) break;
                 if ((find_errno = fe_errno_undefined(&f))) { f.err = 1; break; } /* ends the pass, as fe_kernel_handler does */
@@ -17789,6 +17968,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
         }
         struct FeFunction *fn = &f.symbols.functions[fi];
         if (attrs.no_stack_check) fn->no_stack_check = 1; /* on a prototype too */
+        if (attrs.weak && !storage_static && fe_fn_alone(&f, fname)) attrs.weak = 0;
         if (attrs.weak) fe_declared_weak(&f, fn);
         fe_declared_external(&f, fn, fn_specs, attrs.gnu_inline);
         if (f.err) break;
@@ -17830,7 +18010,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
                 if (f.err || ccb >= 0) { f.err = 1; break; }
                 int ci = fe_note_alias_fn(&f, cname, -ccb, storage_static, 0);
                 if (ci < 0) { f.err = 1; break; }
-                if (own.weak) fe_declared_weak(&f, &f.symbols.functions[ci]);
+                if (own.weak && (storage_static || !fe_fn_alone(&f, cname))) fe_declared_weak(&f, &f.symbols.functions[ci]);
                 fe_declared_external(&f, &f.symbols.functions[ci], fn_specs, own.gnu_inline);
                 own.gnu_inline = lead.gnu_inline;
                 if (own.no_stack_check) f.symbols.functions[ci].no_stack_check = 1;
@@ -18149,6 +18329,18 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
     }
     /* read back: r0 and r1 no longer hold the guard after the calls above */
     if (f.call.alt_stack) fputs(".lea r3 __stk_guard\nload64 r1 r3 0\n.lea r3 __stk_alt\nstore64 r3 24 r1\n", out);
+    if (fe_own_stack(&f) && !f.arena.ctx && (f.arena.needed || f.arena.cursor)) {
+        /* __stk_main: the lowest address of the main stack and the bytes from there up to the sp of this code. An address of
+           another stack must not be in it, or a thread shares the arena; a part of the main stack may be missing. The
+           guard is 16 KiB above the end. Without a limit 8 MiB count. Windows reserves 16 MiB (SizeOfStackReserve,
+           also of cx.com, where -run comes here deeper in the stack). */
+        fputs("call __tape_get_sp\nimm r2 64\nadd64 r6 r6 r2\n", out);
+        if (is_win) fprintf(out, "imm r2 %d\nsub64 r1 r6 r2\n", 15 << 20);
+        else fprintf(out, ".lea r3 __stk_guard\nload64 r1 r3 0\nimm r2 16384\nsub64 r1 r1 r2\n"
+                          "load64 r2 r3 0\njumpz r2 __c_main_open\njump __c_main_set\n"
+                          "__c_main_open:\nimm r2 %d\nsub64 r1 r6 r2\n__c_main_set:\n", 8 << 20);
+        fputs(".lea r3 __stk_main\nstore64 r3 0 r1\nsub64 r1 r6 r1\nstore64 r3 8 r1\n", out);
+    }
     if (f.darwin && f.call.environ_used)
         fputs(".bss __cx_darwin_env_slot 8\ncall .d._NSGetEnviron\n.lea r1 __cx_darwin_env_slot\nstore64 r1 0 r0\n", out);
     fe_emit_global_init(&f);
@@ -18247,7 +18439,20 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
         fputs("ret\n", out);
         if (f.arena.ctx == FE_CTX_HOST) fprintf(out, "__cx_ctx_self:\n.lea r0 __cx_tp\nret\n__cx_ctx_word:\n.lea r0 __cx_tp\nimm r1 %d\nadd64 r0 r0 r1\nret\n",
                                              tape_elf_dyn_word(runtime->arm64));
-    } else if (f.arena.needed || f.arena.cursor) fputs(".bss __c_arena_cur 8\n", out);
+    } else if (f.arena.needed || f.arena.cursor) fputs(".bss __c_arena_cur 8\n.bss __stk_main 16\n", out);
+    if (fe_own_stack(&f) && !is_win && (f.arena.needed || f.arena.cursor)) {
+        /* Touches each page from sp down to r6, so that a stack which is too small ends at its guard page. r5 = 0: r6 is
+           below the limit of the signal stack that __builtin_cx_altstack named; else 1. r6 can be above sp, when an array
+           of a scope that ended was lower: then nothing is written. Uses r2 and r6. */
+        fputs("__c_own:\nmov r5 r6\ncall __tape_get_sp\n", out);
+        if (f.call.alt_stack)
+            fputs(".lea r2 __stk_alt\nload64 r2 r2 8\nult64 r2 r2 r6\njumpz r2 __c_owa\njump __c_owp\n"
+                  "__c_owa:\n.lea r2 __stk_alt\nload64 r2 r2 0\nult64 r2 r2 r6\njumpz r2 __c_owp\n"
+                  ".lea r2 __stk_alt\nload64 r2 r2 16\nule64 r2 r2 r5\njumpz r2 __c_owf\njump __c_owp\n"
+                  "__c_owf:\nimm r5 0\nret\n", out);
+        fputs("__c_owp:\nimm r2 4096\nsub64 r6 r6 r2\nult64 r2 r5 r6\njumpz r2 __c_owl\nstore64 r6 0 r5\njump __c_owp\n"
+              "__c_owl:\nimm r5 1\nret\n", out);
+    }
     if (f.arena.needed) fprintf(out, ".bss __c_arena_mem %d\n", FE_ARENA_CAP + *quantum - 1);
     /* The checked entry __ck<n> of a leaf whose function value was taken after its body, the one address
        every value of it names (static initializers included: they run above).  The entry sp (r6) must lie
@@ -18288,10 +18493,10 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
               ".lea r1 __cx_tp\n.lea r3 __cx_ctx_root\nload64 r0 r3 56\nsub64 r0 r0 r1\njumpz r0 __c_ske\n"
               "load64 r3 r1 %d\njumpz r3 __c_ski\n"
               "__c_ske:\nload64 r0 r3 40\njumpz r0 __c_skg\njump __c_skm\n"
-              /* its own stack has a limit, any other one of the thread has none that is known */
-              "__c_skg:\nload64 r5 r3 48\nload64 r0 r3 16\nule64 r0 r0 r2\njumpz r0 __c_skr\nload64 r0 r3 24\nult64 r0 r2 r0\n"
-              "jumpz r0 __c_skr\nload64 r0 r3 72\nult64 r0 r0 r7\njumpz r0 __c_skz\njump __c_skr\n__c_skz:\nimm r5 0\njump __c_skr\n"
-              "__c_ski:\nload64 r0 r6 48\nimm r5 1\njumpz r0 __c_skr\n"
+              /* its own stack has a limit and the arena; any other one of the thread is not known: r5 = 1 */
+              "__c_skg:\nload64 r5 r3 48\nload64 r0 r3 16\nule64 r0 r0 r2\njumpz r0 __c_sku\nload64 r0 r3 24\nult64 r0 r2 r0\n"
+              "jumpz r0 __c_sku\nload64 r0 r3 72\nult64 r0 r0 r7\njumpz r0 __c_skz\njump __c_skr\n__c_skz:\nimm r5 0\njump __c_skr\n"
+              "__c_sku:\nimm r5 1\njump __c_skr\n__c_ski:\nload64 r0 r6 48\nimm r5 1\njumpz r0 __c_skr\n"
               "__c_skm:\nmov r0 r2\nmov r1 r6\ncall __cx_ctx_host_at\ncall __tape_get_sp\nmov r5 r0\n__c_skr:\n"
               "load64 r0 r6 0\nload64 r1 r6 8\nload64 r2 r6 16\nload64 r3 r6 24\nload64 r7 r6 40\n"
               "imm r4 64\nadd64 r6 r6 r4\nload64 r4 r6 -32\ncall __tape_set_sp\nret\n"
@@ -18299,7 +18504,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
               ".str __c_ctx_mix 65:63783a206c61726765206c6f63616c73206f6620616e6f7468657220737461636b2061726520696e207573653b207365652073795f666f726569676e5f72756e0a\n", tape_elf_dyn_word(runtime->arm64));
     else if (f.arena.ctx == FE_CTX_TABLE)
         /* r5: the context, or 0 when the frame (r7) is below the limit of its stack. r0 to r4 and r7 are kept. No
-           context has the stack: the program stops, whichever thread it is. */
+           context has the stack: r5 = 1, no limit is known and large locals go on that stack (fe_own_entry). */
         fputs("__c_sko:\ncall __tape_get_sp\nimm r5 64\nsub64 r6 r6 r5\ncall __tape_set_sp\n"
               "store64 r6 0 r0\nstore64 r6 8 r1\nstore64 r6 16 r2\nstore64 r6 24 r3\nstore64 r6 32 r4\nstore64 r6 40 r7\n"
               /* the entry that sys.foreignrun found last for this part of the address space */
@@ -18314,11 +18519,9 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
               "load64 r0 r3 16\nule64 r0 r0 r2\njumpz r0 __c_skm\nload64 r0 r3 24\nult64 r0 r2 r0\njumpz r0 __c_skm\n"
               "load64 r0 r3 72\nult64 r0 r0 r7\njumpz r0 __c_skm\nload64 r5 r3 48\njumpz r5 __c_skm\n"
               "mov r0 r3\nimm r1 2\ncall .atom1u8\nsub64 r0 r0 r4\njumpz r0 __c_skr\n"
-              "__c_skm:\nmov r0 r2\nmov r1 r7\ncall __cx_ctx_at\nimm r1 1\nsub64 r1 r0 r1\njumpz r1 __c_no_ctx\ncall __tape_get_sp\nmov r5 r0\n__c_skr:\n"
+              "__c_skm:\nmov r0 r2\nmov r1 r7\ncall __cx_ctx_at\ncall __tape_get_sp\nmov r5 r0\n__c_skr:\n"
               "load64 r0 r6 0\nload64 r1 r6 8\nload64 r2 r6 16\nload64 r3 r6 24\nload64 r7 r6 40\n"
-              "imm r4 64\nadd64 r6 r6 r4\nload64 r4 r6 -32\ncall __tape_set_sp\nret\n"
-              "__c_no_ctx:\n.lea r0 __c_ctx_msg\nimm r1 30\nimm r2 2\ncall __tape_write_fd\nimm r0 125\ncall __tape_exit\n"
-              ".str __c_ctx_msg 30:63783a206d697373696e6720657865637574696f6e20636f6e746578740a\n", out);
+              "imm r4 64\nadd64 r6 r6 r4\nload64 r4 r6 -32\ncall __tape_set_sp\nret\n", out);
     else if (runtime && !is_win && f.hw_stack) {
         /* An entry sp on the alternate stack that __builtin_cx_altstack named, lo < r2 <= hi, is judged by that
            range instead: the frame (r7) must keep the reserve above lo. A leaf has no frame yet, but r7 is then its

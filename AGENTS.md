@@ -92,7 +92,9 @@ For every silent wrong value or crash, the same round also:
   tool caps. One command window is 90 s; split or parallelise, never raise the limit.
 - Also required before every push, outside the shared CI/full window:
   `timeout 90s sh "$BOOT" -run tools/prepush-gates.cx -- --mode=tape-selfhost "$BOOT"`
-  with the absolute pinned bootstrap and locked `CX_PKGS`. Require the 75 s Tape gate,
+  with the absolute pinned bootstrap, locked `CX_PKGS` and `CX_OLD_RELEASE`, the absolute path of the `cx.com` named in
+  `facts/old-release.tsv` (the reference of the Tape gates, full and CI modes included; the bootstrap never stands in
+  for it). Require the 75 s Tape gate,
   `t1==t2==t3`, per-generation times and matching output on the same tree.
 - In a separate window run `timeout 90s sh "$BOOT" -run tools/prepush-gates.cx -- --mode=tape-bench "$BOOT"`.
   The 25 s smoke check does not replace the five timed comparisons. Keep all raw samples;

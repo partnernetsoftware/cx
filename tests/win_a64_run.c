@@ -16,7 +16,7 @@
  *     GetTickCount GetTickCount64 Sleep QueryPerformanceCounter QueryPerformanceFrequency GetSystemTimeAsFileTime SystemFunction036
  *   C runtime: _write _read _wopen _open_osfhandle _get_osfhandle _close _lseeki64 _chsize_s _commit _isatty _unlink _setmode
  *     _set_fmode puts putchar fflush malloc calloc realloc free exit _configure_narrow_argv __p___argc __p___argv _errno
- *     _set_invalid_parameter_handler strlen strcmp strncmp memcpy memmove memset memcmp getenv qsort _time64 _localtime64
+ *     _set_invalid_parameter_handler _set_app_type strlen strcmp strncmp memcpy memmove memset memcmp getenv qsort _time64 _localtime64
  *     _gmtime64 _mktime64 _wstat64 _waccess _wmkdir _wrmdir _wchmod _wchdir _spawnve _spawnvpe _putenv_s _initterm
  *     _initialize_narrow_environment
  * A call of any other import, or of one of these with a value it does not handle, ends the run with a message.
@@ -190,6 +190,7 @@ static int c_commit(int fd) { return fsync(fd) && errno != EINVAL ? -1 : 0; }
 static int c_unlink(const char *path) { return unlink(path); }
 static int c_isatty(int fd) { return isatty(fd) ? 64 : 0; }
 static int c_setmode(int fd, int mode) { if (mode != 0x8000) unsupported("mode of _setmode"); return 0x8000; }
+static int c_set_app_type(int type) { if (type != 1) unsupported("type of _set_app_type"); return 0; }
 static int c_set_fmode(int mode) { if (mode != 0x8000) unsupported("mode of _set_fmode"); return 0; }
 static int c_puts(const char *s) { return write(1, s, strlen(s)) < 0 || write(1, "\n", 1) < 0 ? -1 : 0; }
 static int c_putchar(int c) { char b = (char)c; return write(1, &b, 1) == 1 ? (unsigned char)c : -1; }
@@ -387,7 +388,7 @@ static const struct { const char *name; void *function; char kind; } known[] = {
     I("_setmode", c_setmode), I("_set_fmode", c_set_fmode), I("puts", c_puts), I("putchar", c_putchar), I("fflush", c_fflush),
     P("malloc", malloc), P("calloc", calloc), P("realloc", realloc), V("free", free), V("exit", k_exit),
     I("_configure_narrow_argv", c_narrow_argv), P("__p___argc", c_argc), P("__p___argv", c_argv), P("_errno", c_errno),
-    P("_set_invalid_parameter_handler", c_handler), P("strlen", strlen), I("strcmp", strcmp), I("strncmp", strncmp), P("memcpy", memcpy),
+    P("_set_invalid_parameter_handler", c_handler), I("_set_app_type", c_set_app_type), P("strlen", strlen), I("strcmp", strcmp), I("strncmp", strncmp), P("memcpy", memcpy),
     P("memmove", memmove), P("memset", memset), I("memcmp", memcmp), P("getenv", getenv), V("qsort", qsort), P("_time64", time),
     P("CreateThread", k_thread), I("GetExitCodeThread", k_thread_code), I("WaitForSingleObject", k_wait), {"CreateProcessA", k_process, 0},
     V("_initterm", c_initterm), I("_initialize_narrow_environment", c_narrow_env),
