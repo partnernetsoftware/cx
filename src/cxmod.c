@@ -77,6 +77,9 @@ char cxm_path[CXM_MAXU][CXM_PATHW];
 char cxm_name[CXM_MAXU][CXM_NAMEW];
 char cxm_stem[CXM_MAXU][CXM_NAMEW];
 int cxm_iscx[CXM_MAXU]; int cxm_lib[CXM_MAXU];
+/* A C module (CX-M-7): a used .c file with a module line.  Its text is C, so the scan of this file reads its
+   directives only; what it defines is read after the preprocessor.  cxm_seen: the uses of a unit were read. */
+static int cxm_cmod[CXM_MAXU], cxm_seen[CXM_MAXU];
 int cxm_use[CXM_MAXU][CXM_MAXDECL]; int cxm_nuse[CXM_MAXU];
 /* per use, the imported symbol and its alias (both empty = import the whole module) */
 char cxm_usym[CXM_MAXU][CXM_MAXDECL][CXM_SYMW]; char cxm_ualias[CXM_MAXU][CXM_MAXDECL][CXM_SYMW];
@@ -410,9 +413,9 @@ static int cxu_iscxunit(char *p) {
     if (cxm_iscxpath(p)) return 1;
     n = cxm_len(p);
     if (n >= 2 && p[n - 2] == '.' && (p[n - 1] == 'c' || p[n - 1] == 'h' || p[n - 1] == 's' || p[n - 1] == 'S' || p[n - 1] == 'o' || p[n - 1] == 'a')) return 0;
-    n = cxm_rd_dyn(p);
+    n = cxm_rd(p, cxm_cmp, CXM_IFMAX);
     if (n < 6) return 0;
-    s = cxm_src; i = 0;
+    s = cxm_cmp; i = 0;
     if ((s[0] & 255) == 239 && (s[1] & 255) == 187 && (s[2] & 255) == 191) i = 3;
     if (s[i] != '#' || s[i + 1] != '!') return 0;
     i = i + 2;
@@ -441,6 +444,9 @@ int cxm_flag(char *a) {
     if (cxm_eq(a, "-cx-interface")) { cxm_wantif = 1; return 1; }
     return 0;
 }
+
+/* The path of a .c file, for the lookup of `use` */
+static int cxu_iscpath(const char *p) { int n = cxm_len((char *)p); return n >= 2 && p[n - 2] == '.' && p[n - 1] == 'c'; }
 
 /* read unit u into cxm_src and clean it in place: each splice becomes \001 + its newline, comments become blanks
    (their newlines kept), a shebang line is blanked; strings and character constants are kept as they are */
@@ -496,6 +502,35 @@ int cxm_tok(char *s, int i, int e) {
     cxm_tokl = 1; return i + 1;
 }
 int cxm_is(char *s, char *w) { return cxm_eqn(s + cxm_tokb, cxm_tokl, w); }
+/* 1 when the .c file PATH starts with `#pragma cx module NAME`; only blanks and comments may stand before it.
+   NAME is checked by the scan of the unit. */
+static int cxu_marked(char *path) {
+    int n = cxm_rd(path, cxm_cmp, CXM_IFMAX), i = 0;
+    char *s = cxm_cmp;
+    if (n < 0) return 0;
+    if (n >= 3 && (s[0] & 255) == 239 && (s[1] & 255) == 187 && (s[2] & 255) == 191) i = 3;
+    for (;;) {
+        while (i < n && (s[i] & 255) <= 32) i++;
+        if (i + 1 < n && s[i] == '/' && s[i + 1] == '/') {
+            while (i < n && s[i] != '\n') i++;
+            continue;
+        }
+        if (i + 1 < n && s[i] == '/' && s[i + 1] == '*') {
+            for (i += 2; i + 1 < n && (s[i] != '*' || s[i + 1] != '/'); i++) {}
+            i += 2;
+            continue;
+        }
+        if (i >= n || s[i] != '#') return 0;
+        int e = i;
+        while (e < n && s[e] != '\n') e++;
+        i = cxm_tok(s, i + 1, e);
+        if (!cxm_is(s, "pragma")) return 0;
+        i = cxm_tok(s, i, e);
+        if (!cxm_is(s, "cx")) return 0;
+        cxm_tok(s, i, e);
+        return cxm_is(s, "module");
+    }
+}
 /* Storage classes and type specifiers; sizeof is not a declaration opener. */
 int cxm_declword(char *t, int l) {
     if (l < 3) return 0;
@@ -1096,6 +1131,8 @@ static int cxm_rootfind(int u, int line, char *w, int n, char *out, int tier) {
     }
     return 1;
 }
+/* Files at one level that PATH (NAME.cx) may mean: NAME.cx and the C module NAME.c, with '-' and '_' alike. */
+static char cxm_unmarked[CXM_PATHW]; /* a NAME.c without the module line, for the message */
 static int cxm_candidates(int u, int line, char *w, int n, char *path, char *pick, int hint, int found) {
     int len = cxm_len(path), slash = len;
     while (slash && path[slash - 1] != '/') slash--;
@@ -1103,6 +1140,7 @@ static int cxm_candidates(int u, int line, char *w, int n, char *path, char *pic
     if (slash) cxm_cpyn(dir, path, slash, CXM_PATHW);
     else cxm_cpy(dir, ".", CXM_PATHW);
     cxm_dep('C', dir, path + slash, len - slash);
+    cxm_dep('C', dir, path + slash, len - slash - 1);
     DIR *dp = opendir(dir);
     if (!dp) {
         if (hint || errno == ENOENT) return found;
@@ -1113,8 +1151,8 @@ static int cxm_candidates(int u, int line, char *w, int n, char *path, char *pic
     cxm_cpyn(full, path, slash, CXM_PATHW);
     while ((errno = 0, de = readdir(dp))) {
         char *name = de->d_name;
-        if (cxm_len(name) != len - slash) continue;
-        int i = 0;
+        int i = 0, l = cxm_len(name);
+        if (l != len - slash && l != len - slash - 1) continue;
         while (name[i] && (name[i] == path[slash + i] ||
                ((name[i] == '-' || name[i] == '_') && (path[slash + i] == '-' || path[slash + i] == '_')))) i++;
         if (name[i]) continue;
@@ -1124,6 +1162,10 @@ static int cxm_candidates(int u, int line, char *w, int n, char *path, char *pic
             if (hint || CXM_STAT_ERRNO == ENOENT) continue;
             closedir(dp);
             return cxm_rootbad(u, line, full, "cannot stat module candidate");
+        }
+        if (l != len - slash && !cxu_marked(full)) {
+            if (!cxm_unmarked[0]) cxm_cpy(cxm_unmarked, full, CXM_PATHW);
+            continue;
         }
         if (hint || found) {
             /* Candidate aliases can have unrelated basenames (e.g. cx.lock). */
@@ -1135,7 +1177,8 @@ static int cxm_candidates(int u, int line, char *w, int n, char *path, char *pic
         else {
             if (found == (hint ? 0 : 1)) {
                 cxm_start(u, line); cxm_m("module "); cxm_mn(w, n);
-                cxm_m(hint ? " selected " : " is ambiguous (hyphen/underscore collision): ");
+                cxm_m(hint ? " selected " : cxu_iscpath(pick) != cxu_iscpath(full) ?
+                      " is ambiguous (a .cx file beside a C module): " : " is ambiguous (hyphen/underscore collision): ");
                 cxm_m(pick);
                 cxm_m(hint ? "; shadows: " : ", ");
                 cxm_say(2, cxm_msg, cxm_nmsg);
@@ -1175,6 +1218,7 @@ int cxm_adduse(int u, char *w, int n, int line, char *sym, int sn, char *alias, 
         int hint = u < cxm_rootn && getenv("CX_LINT_LOOKUP") != 0;
         char path[CXM_PATHW], pick[CXM_PATHW];
         cxm_cpy(path, norm, CXM_PATHW);
+        cxm_unmarked[0] = 0;
         for (int t = -1; t < 3; t++) {
             if (chosen && !hint) break;
             if (t >= 0) {
@@ -1209,6 +1253,11 @@ int cxm_adduse(int u, char *w, int n, int line, char *sym, int sn, char *alias, 
         if (cxm_rd(norm, cxm_cmp, 1) == 0 - 1) {
             cxm_start(u, line); cxm_m("module "); cxm_mn(w, n); cxm_m(": no file "); cxm_m(norm);
             cxm_m("; searched "); cxm_m(norm);
+            if (cxm_unmarked[0]) {
+                cxm_m("; "); cxm_m(cxm_unmarked);
+                cxm_m(" is not a C module: only comments and empty lines may stand before its line "
+                      "\"#pragma cx module NAME\"");
+            }
             if (rr != 0) cxm_m("; no cxroot.tsv in any ancestor directory resolving this module");
             k = 0; while (k < n && w[k] != '.') k = k + 1;
             if (k == n) cxm_m("; the package table matches leading segments only: for a single-segment name add a whole-name row R<TAB>NAME<TAB>DIR to cxroot.tsv or use a two-segment prefix");
@@ -1218,8 +1267,12 @@ int cxm_adduse(int u, char *w, int n, int line, char *sym, int sn, char *alias, 
         cxm_cpy(cxm_path[v], norm, CXM_PATHW); cxm_arg[v] = cxm_keep(norm);
         if (cxm_arg[v] == 0) { cxm_start(u, line); cxm_m("too many module paths in one process"); return cxm_fail(); }
         cxm_cpyn(cxm_name[v], w, n, CXM_NAMEW); cxm_stemof(norm, cxm_stem[v]);
-        cxm_iscx[v] = 1; cxm_lib[v] = 0; cxm_nuse[v] = 0;
+        cxm_iscx[v] = 1; cxm_lib[v] = 0; cxm_nuse[v] = 0; cxm_cmod[v] = 0; cxm_seen[v] = 0;
         cxm_n = cxm_n + 1;
+    }
+    if (cxu_iscpath(cxm_path[v]) && !cxm_cmod[v]) {  /* also a .c file of the command line that is used here */
+        cxm_iscx[v] = cxm_cmod[v] = 1; cxm_seen[v] = 0;
+        cxm_stem[v][cxm_len(cxm_stem[v]) - 2] = 0;
     }
     } /* cxm_name[v][0] reuse */
     if (!cxm_lib[v]) cxm_cpyn(cxm_name[v], w, n, CXM_NAMEW);   /* a command-line unit used by name takes that name */
@@ -1257,9 +1310,10 @@ int cxm_id(char *s, int i, int e, int *wb) {
     while (i < e && cxm_idch(s[i] & 255)) i = i + 1;
     return i;
 }
-/* the operand of `#pragma unisa export` at s[i..e): NAME[,NAME...], identifiers only, into cxm_exp */
+/* the operand of `#pragma unisa export` at s[i..e): NAME[,NAME...], identifiers only, into cxm_exp.  In a C module
+   NAME may be `struct TAG`, `union TAG` or `enum TAG`, which is kept with one blank. */
 int cxm_exportline(int u, int line, int i, int e) {
-    char *s; int b; int k; int q;
+    char *s; int b; int k; int q; char name[CXM_SYMW * 2];
     s = cxm_src;
     while (i < e && (s[i] & 255) <= 32) i = i + 1;
     if (i >= e) { cxm_start(u, line); cxm_m("unisa export takes a name"); return cxm_fail(); }
@@ -1268,20 +1322,26 @@ int cxm_exportline(int u, int line, int i, int e) {
         while (i < e && (s[i] & 255) <= 32) i = i + 1;
         b = i; while (i < e && cxm_idch(s[i] & 255)) i = i + 1;
         q = i; while (q < e && (s[q] & 255) <= 32) q = q + 1;
-        if (i == b || i - b >= CXM_SYMW || (q < e && s[q] != ',')) {
+        int tag = 0;
+        if (cxm_cmod[u] && q < e && (cxm_eqn(s + b, i - b, "struct") || cxm_eqn(s + b, i - b, "union") || cxm_eqn(s + b, i - b, "enum"))) {
+            tag = cxm_cpyn(name, s + b, i - b, CXM_SYMW); name[tag++] = ' ';
+            b = i = q; while (i < e && cxm_idch(s[i] & 255)) i = i + 1;
+            q = i; while (q < e && (s[q] & 255) <= 32) q = q + 1;
+        }
+        if (i == b || i - b >= CXM_SYMW - tag || (q < e && s[q] != ',')) {
             if (i > b && i - b < CXM_SYMW) b = q;    /* a good name followed by something else: name that */
             q = b; while (q < e && (s[q] & 255) > 32) q = q + 1;
             cxm_start(u, line); cxm_m("bad export name \""); cxm_mn(s + b, q - b); cxm_m("\""); return cxm_fail();
         }
-        k = 0;
+        k = 0; cxm_cpyn(name + tag, s + b, i - b, CXM_SYMW);
         while (k < cxm_nexp) {
-            if (cxm_eqn(s + b, i - b, cxm_exp[k])) {
+            if (cxm_eq(name, cxm_exp[k])) {
                 cxm_start(u, line); cxm_m("module "); cxm_m(cxm_stem[u]); cxm_m(" exports "); cxm_mn(s + b, i - b); cxm_m(" twice"); return cxm_fail();
             }
             k = k + 1;
         }
         if (cxm_nexp >= cxm_expcap && cxm_grow_exp(u, line)) return 1;
-        cxm_cpyn(cxm_exp[cxm_nexp], s + b, i - b, CXM_SYMW); cxm_expl[cxm_nexp] = line; cxm_nexp = cxm_nexp + 1;
+        cxm_cpy(cxm_exp[cxm_nexp], name, CXM_SYMW); cxm_expl[cxm_nexp] = line; cxm_nexp = cxm_nexp + 1;
         if (q >= e) return 0;
         i = q + 1;
     }
@@ -1908,6 +1968,20 @@ static int cxf_unit(int u) {
     cxm_mn(cxm_src + cxf_vo[cxf_hv], cxf_vl[cxf_hv]); cxm_m(" in "); cxm_mn(cxm_src + cxf_fo, cxf_fn);
     return cxm_fail();
 }
+/* 1 for a file below a directory named std */
+static int cxu_instd(char *path) {
+    char full[CXM_PATHW * 2], cwd[CXM_PATHW];
+    int n = 0;
+    if (path[0] != '/' && getcwd(cwd, sizeof cwd)) {
+        n = cxm_cpy(full, cwd, sizeof cwd);
+        full[n++] = '/';
+    }
+    cxm_cpy(full + n, path, sizeof full - n);
+    if (cxm_norm(full, cwd)) return 0;
+    for (int i = 0; cwd[i]; i++)
+        if ((i == 0 || cwd[i - 1] == '/') && cwd[i] == 's' && cwd[i + 1] == 't' && cwd[i + 2] == 'd' && cwd[i + 3] == '/') return 1;
+    return 0;
+}
 /* the directive at s[i] ('#' at the start of a line), ending at the first newline not after a splice.  mode 0 handles
    `#pragma unisa`; every mode reads `#pragma unisa export` (the list belongs to the scan), tracks #if nesting
    (*cond) and records #define names.  The line is blanked after. */
@@ -2123,12 +2197,14 @@ int cxm_scan(int u, int mode) {
         if (s[i] == '}') {
             if (depth > 0) depth = depth - 1;
             if (depth == 0 && body >= 0) {
+                if (u >= 0 && cxm_cmod[u]) { ib = 0 - 1; i = i + 1; last = '}'; continue; }  /* read after the preprocessor */
                 if (cxm_nitem >= cxm_icap && cxm_grow_items(u, line)) return 1;
                 cxm_ib[cxm_nitem] = ib; cxm_ie[cxm_nitem] = i + 1; cxm_ibody[cxm_nitem] = body; cxm_iline[cxm_nitem] = iline;
                 cxm_icond[cxm_nitem] = icond; cxm_nitem = cxm_nitem + 1; ib = 0 - 1; i = i + 1; last = '}'; continue;
             }
         }
-        if (s[i] == ';' && depth == 0) {
+        if (s[i] == ';' && depth == 0 && u >= 0 && cxm_cmod[u]) ib = 0 - 1;
+        else if (s[i] == ';' && depth == 0) {
             if (cxm_nitem >= cxm_icap && cxm_grow_items(u, line)) return 1;
             cxm_ib[cxm_nitem] = ib; cxm_ie[cxm_nitem] = i + 1; cxm_ibody[cxm_nitem] = 0 - 1; cxm_iline[cxm_nitem] = iline;
             cxm_icond[cxm_nitem] = icond; cxm_nitem = cxm_nitem + 1; ib = 0 - 1;
@@ -2658,6 +2734,22 @@ int cxm_project(int u, int lib) {
         k = k + 1;
     }
     cxm_fe[u] = cxm_nift;
+    return 0;
+}
+/* What the plan has to know of the loaded C module u: its public names.  Whether each is a function or a type, and
+   whether it is defined, is seen after the preprocessor. */
+static int cxu_cproject(int u) {
+    if (!cxm_nexp) {
+        cxm_start(u, 1); cxm_m("C module "); cxm_m(cxm_name[u]);
+        cxm_m(" exports nothing; write \"#pragma cx export NAME\""); return cxm_fail();
+    }
+    cxm_haslist[u] = 0; /* a private name is not in the table at all */
+    for (int k = 0; k < cxm_nexp; k++) {
+        int type = 0;
+        while (cxm_exp[k][type] && cxm_exp[k][type] != ' ') type++;
+        if (cxm_addsym(cxm_exp[k], cxm_len(cxm_exp[k]), u, cxm_expl[k], cxm_exp[k][type] ? 1 : 0, 0, 0)) return 1;
+    }
+    cxm_tb[u] = cxm_te[u] = cxm_fb[u] = cxm_fe[u] = cxm_nift;
     return 0;
 }
 /* the CXIF text of module u into cxm_out: full (types, then prototypes) or the type part only.
@@ -3306,7 +3398,7 @@ int cxm_collisions(void) {
                     int d; int x; d = cxm_symk[a] == 2 ? a : b; x = cxm_symk[a] == 2 ? b : a;
                     if (cxm_symk[x] == 0 && cxm_beside(cxm_symu[x], cxm_sym[x])) continue;
                     if (cxm_symk[x] == 4 && cxm_hidden(cxm_symu[d], cxm_symu[x], cxm_sym[x])) continue;
-                    cxm_start(cxm_symu[d], cxm_syml[d]); cxm_m(cxm_sym[d]); cxm_m(" is exported by "); cxm_m(cxm_name[cxm_symu[x]]);
+                    cxm_start(cxm_symu[d], cxm_syml[d]); cxm_m(cxm_sym[d]); cxm_m(" is exported by "); cxm_m(cxm_name[cxm_symu[x]]); cxm_m(" ("); cxm_m(cxm_arg[cxm_symu[x]]); cxm_m(":"); cxm_md(cxm_syml[x]); cxm_m(")");
                     return cxm_fail();
                 }
                 if (cxm_symk[a] == 1 && cxm_symk[b] == 1) {
@@ -3521,7 +3613,7 @@ int cxm_checkcalls(void) {
     u = 0;
     while (u < cxm_n) {
         int r; int k;
-        if (!cxm_iscx[u]) { u = u + 1; continue; }
+        if (!cxm_iscx[u] || cxm_cmod[u]) { u = u + 1; continue; }
         r = cxm_load(cxm_arg[u], u);
         if (r > 0) return 1;
         if (r < 0) { u = u + 1; continue; }
@@ -3536,6 +3628,46 @@ int cxm_checkcalls(void) {
     }
     return cxm_badcalls;
 }
+/* ---- CX-M-8: a .cx file has no #include ---- */
+#define CXU_INCLUDE "CXM-include-in-cx: "
+#define CXU_NOINCLUDE "#include is not allowed in a .cx file; use \"#pragma cx use\", or a C module for C code"
+static int cxu_cxtext(const char *path) { int n = cxm_len((char *)path); return n > 3 && cxm_eq((char *)path + n - 3, ".cx") && !cxu_instd((char *)path); }
+static void cxu_includemsg(const char *path, int line, const char *kind) {
+    cxm_start(-1, 0);
+    cxm_m((char *)kind); cxm_m(CXU_INCLUDE); cxm_m((char *)path); cxm_m(":"); cxm_md(line); cxm_m(": " CXU_NOINCLUDE "\n");
+    cxm_say(2, cxm_msg, cxm_nmsg);
+}
+/* the preprocessor reads an #include at LINE of PATH while it compiles unit u: a warning in this version */
+void cxm_include_seen(int u, const char *path, int line) {
+    if (u >= 0 && u < cxm_n && cxm_iscx[u] && !cxm_cmod[u] && cxu_cxtext(path)) cxu_includemsg(path, line, "warning: ");
+}
+/* `cx check` refuses each one in the loaded unit, also in a group that #if skips here */
+static int cxu_includes(int u) {
+    int bad = 0, line = 1;
+    if (cxm_cmod[u] || !cxu_cxtext(cxm_arg[u])) return 0;
+    for (int i = 0; i < cxm_nsrc; i++, line++) {
+        int j = i;
+        while (cxm_src[j] == ' ' || cxm_src[j] == '\t') j++;
+        if (cxm_src[j] == '#') {
+            j++;
+            while (cxm_src[j] == ' ' || cxm_src[j] == '\t') j++;
+            if (j + 7 <= cxm_nsrc && cxm_eqn(cxm_src + j, 7, "include")) { cxu_includemsg(cxm_arg[u], line, ""); bad = 1; }
+        }
+        for (i = j; i < cxm_nsrc && cxm_src[i] != '\n'; i++) {}
+    }
+    return bad;
+}
+/* read the uses of unit u; the list of units may grow */
+static int cxu_visit(int u) {
+    if (cxm_iscx[u]) {
+        int r = cxm_load(cxm_arg[u], u);
+        if (r > 0) return 1;
+        if (r == 0 && cxm_memory_plan && cxu_includes(u)) return 1;
+        if (r == 0 && cxm_scan(u, 0)) return 1;
+    }
+    cxm_seen[u] = 1;
+    return 0;
+}
 /* the program's units: paths[0..n) as given (the command line), then every module their `use` closure reaches.
    0 with cxm_n units (cxm_arg[u] is the path to compile, the given string for a command-line unit), 1 refused. */
 int cxm_plan_inner(char **paths, int n) {
@@ -3548,7 +3680,10 @@ int cxm_plan_inner(char **paths, int n) {
         cxm_arg[u] = paths[u];
         if (cxm_norm(paths[u], cxm_path[u])) cxm_cpy(cxm_path[u], paths[u], CXM_PATHW);
         cxm_stemof(paths[u], cxm_stem[u]); cxm_cpy(cxm_name[u], cxm_stem[u], CXM_NAMEW);
-        cxm_iscx[u] = cxu_iscxunit(paths[u]); cxm_lib[u] = 0; cxm_nuse[u] = 0;
+        cxm_iscx[u] = cxu_iscxunit(paths[u]); cxm_lib[u] = 0; cxm_nuse[u] = 0; cxm_cmod[u] = 0; cxm_seen[u] = 0;
+        if (cxm_memory_plan && cxu_iscpath(paths[u]) && cxu_marked(paths[u])) {   /* `cx check` of a C module that nobody uses */
+            cxm_iscx[u] = cxm_cmod[u] = cxm_lib[u] = 1; cxm_stem[u][cxm_len(cxm_stem[u]) - 2] = 0;
+        }
         u = u + 1;
     }
     cxm_n = n;
@@ -3556,11 +3691,9 @@ int cxm_plan_inner(char **paths, int n) {
     while (u < cxm_n) {                              /* breadth-first: the list grows while it is walked */
         cxm_full[u][0] = 0; cxm_typ[u][0] = 0; cxm_ninc[u] = 0; cxm_color[u] = 0; cxm_bodysrc[u][0] = 0; cxm_namer[u] = 0;
         k = 0; while (k < CXM_MAXU) { cxm_reach[u][k] = 0; k = k + 1; }
-        if (cxm_iscx[u]) {
-            r = cxm_load(cxm_arg[u], u);
-            if (r > 0) { cxm_on = 0; return 1; }
-            if (r == 0 && cxm_scan(u, 0)) { cxm_on = 0; return 1; }
-        }
+        if (cxu_visit(u)) { cxm_on = 0; return 1; }
+        for (k = 0; k < u; k = k + 1)                /* a .c file of the command line that turned out to be a C module */
+            if (!cxm_seen[k] && cxu_visit(k)) { cxm_on = 0; return 1; }
         u = u + 1;
     }
     u = 0;
@@ -3588,7 +3721,7 @@ int cxm_plan_inner(char **paths, int n) {
             if (r > 0) { cxm_on = 0; return 1; }
             if (r < 0) { u = u + 1; continue; }      /* a missing command-line source: the driver names it */
             cxm_srcsha(u);
-            if (cxm_scan(u, 1) || cxm_project(u, cxm_lib[u])) { cxm_on = 0; return 1; }
+            if (cxm_scan(u, 1) || (cxm_cmod[u] ? cxu_cproject(u) : cxm_project(u, cxm_lib[u]))) { cxm_on = 0; return 1; }
         }
         u = u + 1;
     }
@@ -3632,7 +3765,7 @@ int cxm_plan_inner(char **paths, int n) {
                                 }
                                 k = k + 1;
                             }
-                            if (!cxm_bodysrc[v][0]) {
+                            if (!cxm_bodysrc[v][0] && !cxm_cmod[v]) {
                                 if (cxm_rewrite_multi(u, v, cxm_bodysrc[v])) { cxm_on = 0; return 1; }
                             }
                         }
@@ -3673,6 +3806,7 @@ int cxm_reaches(int u, int v) {
     if (u < 0 || u >= cxm_n || v < 0 || v >= cxm_n) return 0;
     return cxm_reach[u][v] != 0;
 }
+int cxm_is_c(int u) { return cxm_cmod[u]; }
 /* -cx-plan: index, path, forced includes (cx.h for a .cx unit, the -include list, the interfaces), one unit a line */
 int cxm_planprint(char **opt, int nopt) {
     int u; int k;
@@ -3681,7 +3815,7 @@ int cxm_planprint(char **opt, int nopt) {
         cxm_nout = 0; cxm_out_err = 0;
         cxm_nmsg = 0; cxm_md(u); cxm_on2(cxm_msg, cxm_nmsg);
         cxm_o("\t"); cxm_o(cxm_bodysrc[u][0] ? cxm_bodysrc[u] : cxm_arg[u]);
-        if (cxm_iscx[u]) cxm_o("\tcx.h");
+        if (cxm_iscx[u] && !cxm_cmod[u]) cxm_o("\tcx.h");
         k = 0; while (k < nopt) { cxm_o("\t"); cxm_o(opt[k]); k = k + 1; }
         k = 0; while (k < cxm_ninc[u]) { cxm_o("\t"); cxm_o(cxm_incpath(u, k)); k = k + 1; }
         cxm_o("\n");
@@ -3713,6 +3847,644 @@ int cxm_interface(char *path) {
     return rc;
 }
 
+/* ---- C modules after the preprocessor (CX-M-7, B4-B14) ----
+   The driver hands over the merged text of all units with every macro expanded.  A C module's text is read here as C:
+   which names it defines at file scope, whether each export is a function or a type that users can work with, and which
+   names have to be told apart from those of the other units.  A name is told apart by a new spelling, so no back end
+   has to know of modules: NAME of unit N becomes __cxmN_NAME.  The result is a list of edits of the text.  A program
+   without a C module never comes here. */
+enum { CM_ID = 1, CM_NUM, CM_STR, CM_PUN };
+enum { CM_MEMBER = 1, CM_TAGPOS, CM_QUOTED };          /* how a token is not an ordinary name; QUOTED: __func__ */
+enum { CM_FN = 1, CM_VAR, CM_TYPE, CM_TAG, CM_CONST };
+enum { CM_STATIC = 1, CM_DEFINED = 2, CM_PUBLIC = 4, CM_SHOWN = 8, CM_SYSTEM = 16, CM_RENAME = 32, CM_OPEN = 64 };
+typedef struct { int at, mate; unsigned short len; unsigned char kind, how; } CmTok;
+/* spec: the first token of the declaration; decl: of the declarator; body: the '{' of a function or a record, or -1 */
+typedef struct { int tok, unit, next, spec, decl, body, text; unsigned char kind, flags; } CmName; /* text: of the new spelling, or -1 */
+typedef struct { int at, len, text; } CmEdit;
+typedef struct { int flags, tag, body, type, end; } CmSpec; /* tag: the struct, union or enum word; type: a typedef name */
+typedef struct { int n, name; char op[16]; int open[16]; } CmChain; /* derivations from the name outwards: p, a, f */
+static CmTok *cm_t; static int cm_nt, cm_ct;
+static CmName *cm_n; static int cm_nn, cm_cn;
+static CmEdit *cm_e; static int cm_ne, cm_ce;
+static char *cm_pool; static int cm_np, cm_cp;
+static int *cm_o; static int cm_nopen, cm_co;             /* tags that only an exported typedef makes usable */
+static int cm_first[CXM_MAXU + 1];                     /* the tokens of the unit at this place of the text */
+static int cm_hash[4096];
+static char *cm_s;
+static int (*cm_supplied)(int);
+static int (*cm_where)(int, char *, int);
+
+static int cm_grow(void **p, int *cap, int need, size_t size) {
+    if (need <= *cap) return 1;
+    int cap2 = *cap ? *cap * 2 : 1024;
+    while (cap2 < need) cap2 *= 2;
+    void *grown = realloc(*p, (size_t)cap2 * size);
+    if (!grown) { cxm_start(-1, 0); cxm_m("out of memory reading a C module"); cxm_fail(); return 0; }
+    *p = grown; *cap = cap2;
+    return 1;
+}
+static int cm_at(int at, const char *text) {           /* start a message at a place of the text */
+    char where[CXM_PATHW + 16];
+    cxm_start(-1, 0);
+    if (cm_where(at, where, sizeof where)) { cxm_m(where); cxm_m(": "); }
+    cxm_m((char *)text);
+    return 1;
+}
+static int cm_mt(int t) { return cxm_mn(cm_s + cm_t[t].at, cm_t[t].len); }
+static int cm_is(int t, const char *w) { return cm_t[t].kind == CM_ID && cxm_eqn(cm_s + cm_t[t].at, cm_t[t].len, (char *)w); }
+static int cm_ch(int t, int e, int c) { return t < e && cm_t[t].kind == CM_PUN && cm_s[cm_t[t].at] == c; }
+static int cm_same(int a, int b) { return cm_t[a].len == cm_t[b].len && !memcmp(cm_s + cm_t[a].at, cm_s + cm_t[b].at, cm_t[a].len); }
+static int cm_in(int t, const char *const *words) {
+    for (; *words; words++) if (cm_is(t, *words)) return 1;
+    return 0;
+}
+static unsigned cm_h(const char *s, int n) {
+    unsigned h = 2166136261u;
+    for (int i = 0; i < n; i++) h = (h ^ (unsigned char)s[i]) * 16777619u;
+    return h;
+}
+
+/* The tokens of text[b..e); directive lines and comments are none.  The macros of a C module have done their work: their
+   lines are blanked, because a back end reads the values of plain ones for the whole program. */
+static int cm_lex(int b, int e, int module) {
+    static int open[4096];
+    int depth = 0, line = 1;
+    for (int i = b; i < e;) {
+        int c = cm_s[i] & 255;
+        if (c == '\n') { line = 1; i++; continue; }
+        if (c <= 32) { i++; continue; }
+        if (c == '/' && i + 1 < e && cm_s[i + 1] == '*') {
+            for (i += 2; i + 1 < e && (cm_s[i] != '*' || cm_s[i + 1] != '/'); i++) {}
+            i += 2; continue;
+        }
+        if (c == '/' && i + 1 < e && cm_s[i + 1] == '/') { while (i < e && cm_s[i] != '\n') i++; continue; }
+        if (c == '#' && line) {
+            int j = i + 1, from = i;
+            while (j < e && (cm_s[j] == ' ' || cm_s[j] == '\t')) j++;
+            while (i < e && (cm_s[i] != '\n' || cm_s[i - 1] == '\\')) i++;
+            if (module && j + 6 < e && cxm_eqn(cm_s + j, 6, "define") && !cm_supplied(from))
+                for (; from < i; from++) if (cm_s[from] != '\n') cm_s[from] = ' ';
+            continue;
+        }
+        line = 0;
+        if (!cm_grow((void **)&cm_t, &cm_ct, cm_nt + 1, sizeof *cm_t)) return 0;
+        int j = i + 1, kind = CM_PUN;
+        if (c == '"' || c == '\'') {
+            while (j < e && cm_s[j] != c && cm_s[j] != '\n') j += cm_s[j] == '\\' ? 2 : 1;
+            j++; kind = CM_STR;
+        } else if (cxm_idch(c) || c == '$' || c >= 128) {
+            kind = c >= '0' && c <= '9' ? CM_NUM : CM_ID;
+            while (j < e && (cxm_idch(cm_s[j] & 255) || cm_s[j] == '$' || (cm_s[j] & 128) || (kind == CM_NUM && (cm_s[j] == '.' ||
+                   ((cm_s[j] == '+' || cm_s[j] == '-') && (cm_s[j - 1] == 'e' || cm_s[j - 1] == 'E' || cm_s[j - 1] == 'p' || cm_s[j - 1] == 'P')))))) j++;
+        } else if (c == '.' && j < e && cm_s[j] >= '0' && cm_s[j] <= '9') {
+            kind = CM_NUM;
+            while (j < e && (cxm_idch(cm_s[j] & 255) || cm_s[j] == '.')) j++;
+        }
+        CmTok *t = &cm_t[cm_nt];
+        t->at = i; t->len = (unsigned short)(j - i > 65535 ? 65535 : j - i); t->kind = (unsigned char)kind; t->how = 0; t->mate = -1;
+        if (kind == CM_PUN && (c == '(' || c == '[' || c == '{')) {
+            if (depth == 4096) { cm_at(i, "brackets nested too deep in a C module"); cxm_fail(); return 0; }
+            open[depth++] = cm_nt;
+        } else if (kind == CM_PUN && (c == ')' || c == ']' || c == '}')) {
+            int o = depth ? cm_s[cm_t[open[depth - 1]].at] : 0;
+            if (o != (c == ')' ? '(' : c == ']' ? '[' : '{')) { cm_at(i, "unmatched bracket"); cxm_fail(); return 0; }
+            t->mate = open[--depth]; cm_t[t->mate].mate = cm_nt;
+        }
+        cm_nt++; i = j;
+    }
+    if (depth) { cm_at(cm_t[open[depth - 1]].at, "unmatched bracket"); cxm_fail(); return 0; }
+    return 1;
+}
+
+static int cm_add(int tok, int unit, int kind, int flags, int spec, int decl, int body) {
+    if (!cm_grow((void **)&cm_n, &cm_cn, cm_nn + 1, sizeof *cm_n)) return 0;
+    CmName *n = &cm_n[cm_nn];
+    n->tok = tok; n->unit = unit; n->kind = (unsigned char)kind; n->spec = spec; n->decl = decl; n->body = body; n->text = -1;
+    n->flags = (unsigned char)(flags | (cm_supplied(cm_t[tok].at) ? CM_SYSTEM : 0));
+    unsigned h = cm_h(cm_s + cm_t[tok].at, cm_t[tok].len) & 4095;
+    n->next = cm_hash[h]; cm_hash[h] = ++cm_nn;
+    return 1;
+}
+/* the best entry of unit's file scope for the spelling of tok (a definition before a declaration), or -1 */
+static int cm_find(int unit, const char *s, int l, int tag) {
+    int best = -1;
+    for (int i = cm_hash[cm_h(s, l) & 4095]; i; i = cm_n[i - 1].next) {
+        CmName *n = &cm_n[i - 1];
+        if (n->unit != unit || (n->kind == CM_TAG) != tag || cm_t[n->tok].len != l || memcmp(cm_s + cm_t[n->tok].at, s, (size_t)l)) continue;
+        if (best < 0 || (n->flags & CM_DEFINED && !(cm_n[best].flags & CM_DEFINED))) best = i - 1;
+    }
+    return best;
+}
+static int cm_look(int unit, int tok, int tag) { return cm_find(unit, cm_s + cm_t[tok].at, cm_t[tok].len, tag); }
+
+/* past __attribute__((...)) and the like at i, or i */
+static int cm_note(int i, int e) {
+    static const char *const notes[] = {"__attribute__", "__attribute", "__asm__", "__asm", "asm", "__declspec", "_Alignas", "__extension__", 0};
+    while (i < e && cm_in(i, notes)) {
+        i++;
+        while (i < e && (cm_is(i, "volatile") || cm_is(i, "__volatile__"))) i++;
+        if (cm_ch(i, e, '(')) i = cm_t[i].mate + 1;
+    }
+    return i;
+}
+static CmSpec cm_spec(int i, int e) {
+    static const char *const plain[] = {"const", "volatile", "restrict", "inline", "__inline", "__inline__", "_Noreturn", "register",
+        "auto", "_Thread_local", "__thread", "__const", "__const__", "__volatile__", "__volatile", "__restrict", "__restrict__", 0};
+    static const char *const types[] = {"void", "char", "short", "int", "long", "float", "double", "signed", "unsigned", "_Bool",
+        "_Complex", "__signed__", "__signed", "__int128", "__int128_t", "__uint128_t", 0};
+    CmSpec r = {0, -1, -1, -1, 0};
+    int base = 0;
+    while (i < e) {
+        int j = cm_note(i, e);
+        if (j != i) { i = j; continue; }
+        if (cm_t[i].kind != CM_ID) break;
+        if (cm_is(i, "typedef")) r.flags |= 1;
+        else if (cm_is(i, "extern")) r.flags |= 2;
+        else if (cm_is(i, "static")) r.flags |= 4;
+        else if (cm_in(i, plain)) {}
+        else if (cm_is(i, "struct") || cm_is(i, "union") || cm_is(i, "enum")) {
+            base = 1; r.tag = i;
+            j = cm_note(i + 1, e);
+            if (j < e && cm_t[j].kind == CM_ID) j = cm_note(j + 1, e);
+            if (cm_ch(j, e, '{')) { r.body = j; j = cm_t[j].mate + 1; }
+            i = j; continue;
+        } else if (cm_in(i, types)) base = 1;
+        else if (cm_is(i, "_Atomic") && !cm_ch(i + 1, e, '(')) {}
+        else if (cm_is(i, "_Atomic") || cm_is(i, "typeof") || cm_is(i, "__typeof__") || cm_is(i, "__typeof")) {
+            base = 1; i++;
+            if (cm_ch(i, e, '(')) i = cm_t[i].mate + 1;
+            continue;
+        } else if (!base) { base = 1; r.type = i; }
+        else break;
+        i++;
+    }
+    r.end = i;
+    return r;
+}
+/* the declarator at i: its name (-1 when it has none) and derivations; the index after it */
+static int cm_decl(int i, int e, CmChain *c) {
+    static const char *const quals[] = {"const", "volatile", "restrict", "__restrict", "__restrict__", "_Atomic", "__const", 0};
+    int stars = 0;
+    for (;;) {
+        int j = cm_note(i, e);
+        if (j != i) { i = j; continue; }
+        if (cm_ch(i, e, '*')) { stars++; i++; continue; }
+        if (i < e && cm_in(i, quals)) { i++; continue; }
+        break;
+    }
+    if (i < e && cm_t[i].kind == CM_ID) c->name = i++;
+    else if (cm_ch(i, e, '(') && c->name < 0) {
+        int j = cm_note(i + 1, e);
+        if (cm_ch(j, e, '*') || cm_ch(j, e, '(') || (j < e && cm_t[j].kind == CM_ID && cm_spec(j, cm_t[i].mate).end == j + 1 &&
+            cm_spec(j, cm_t[i].mate).type == j)) { cm_decl(i + 1, cm_t[i].mate, c); i = cm_t[i].mate + 1; }
+    }
+    for (;;) {
+        int j = cm_note(i, e);
+        if (j != i) { i = j; continue; }
+        if (!cm_ch(i, e, '(') && !cm_ch(i, e, '[')) break;
+        if (c->n < 16) { c->op[c->n] = cm_ch(i, e, '(') ? 'f' : 'a'; c->open[c->n++] = i; }
+        i = cm_t[i].mate + 1;
+    }
+    while (stars-- > 0) if (c->n < 16) c->op[c->n++] = 'p';
+    return i;
+}
+/* the file-scope declarations of a unit's tokens [i,e) */
+static int cm_items(int unit, int i, int e) {
+    while (i < e) {
+        int start = i, more = 1;
+        if (cm_ch(i, e, ';')) { i++; continue; }
+        if (cm_is(i, "extern") && i + 1 < e && cm_t[i + 1].kind == CM_STR && cm_ch(i + 2, e, '{')) { i += 3; continue; }
+        if (cm_ch(i, e, '}')) { i++; continue; }
+        CmSpec sp = cm_spec(i, e);
+        i = sp.end;
+        while (more && i < e && !cm_ch(i, e, ';')) {
+            CmChain c = {0, -1};
+            int decl = i;
+            i = cm_decl(i, e, &c);
+            int fn = c.n && c.op[0] == 'f' && !(sp.flags & 1), body = -1;
+            if (c.name < 0) break;
+            if (fn && !cm_ch(i, e, ';') && !cm_ch(i, e, ',')) {      /* a definition; old-style parameters may come first */
+                while (i < e && !cm_ch(i, e, '{')) i++;
+                if (i < e) body = i;
+            }
+            int init = cm_ch(i, e, '=');
+            int kind = sp.flags & 1 ? CM_TYPE : fn ? CM_FN : CM_VAR;
+            int flags = (sp.flags & 4 ? CM_STATIC : 0) | (kind == CM_TYPE || body >= 0 || (kind == CM_VAR && (init || !(sp.flags & 2))) ? CM_DEFINED : 0);
+            if (!cm_add(c.name, unit, kind, flags, start, decl, body)) return 0;
+            if (body >= 0) { i = cm_t[body].mate + 1; more = 2; break; }
+            while (i < e && !cm_ch(i, e, ',') && !cm_ch(i, e, ';')) i = cm_t[i].mate > i ? cm_t[i].mate + 1 : i + 1;
+            more = cm_ch(i, e, ',');
+            i += more;
+        }
+        if (more != 2) while (i < e && !cm_ch(i, e, ';')) i = cm_t[i].mate > i ? cm_t[i].mate + 1 : i + 1;
+        if (i == start) i++;
+    }
+    return 1;
+}
+/* member names, tags and enum constants of tokens [b,e); what stands outside of function bodies has file scope */
+static int cm_records(int unit, int b, int e, int names) {
+    int fn = names, out = 0;
+    for (int i = b; i < e; i++) {
+        if (i >= out) {
+            while (fn < cm_nn && (cm_n[fn].body < 0 || cm_t[cm_n[fn].body].mate < i || cm_n[fn].kind != CM_FN)) fn++;
+            int in = fn < cm_nn && i > cm_n[fn].body;
+            out = in ? cm_t[cm_n[fn].body].mate : 0;
+        }
+        int file = i >= out;
+        if (cm_t[i].kind != CM_ID) continue;
+        if (i > b && (cm_ch(i - 1, e, '.') || (cm_ch(i - 1, e, '>') && cm_ch(i - 2, e, '-') && cm_t[i - 1].at == cm_t[i - 2].at + 1))) {
+            if (cm_t[i].how != CM_MEMBER) cm_t[i].how = CM_MEMBER;
+            continue;
+        }
+        if (cm_is(i, "__attribute__") || cm_is(i, "__attribute")) {
+            int end = cm_note(i, i + 2 < e ? e : i + 1);
+            if (cm_ch(i + 1, e, '(')) end = cm_t[i + 1].mate;
+            for (int j = i + 1; j < end; j++) if (cm_t[j].kind == CM_ID && !(j > i + 2 && cm_is(j - 2, "cleanup"))) cm_t[j].how = CM_MEMBER;
+            continue;
+        }
+        if ((cm_is(i, "asm") || cm_is(i, "__asm__") || cm_is(i, "__asm"))) {   /* [name] names an operand */
+            int j = i + 1;
+            while (j < e && cm_t[j].kind == CM_ID) j++;
+            if (cm_ch(j, e, '(')) for (int k = j; k < cm_t[j].mate; k++)
+                if (cm_ch(k, e, '[') && cm_t[k].mate == k + 2 && cm_t[k + 3].kind == CM_STR) cm_t[k + 1].how = CM_MEMBER;
+            continue;
+        }
+        if ((cm_is(i, "offsetof") || cm_is(i, "__builtin_offsetof")) && cm_ch(i + 1, e, '(')) {
+            int j = i + 2, end = cm_t[i + 1].mate;
+            while (j < end && !cm_ch(j, e, ',')) j = cm_t[j].mate > j ? cm_t[j].mate + 1 : j + 1;
+            for (; j < end; j = cm_t[j].mate > j ? cm_t[j].mate + 1 : j + 1) if (cm_t[j].kind == CM_ID) cm_t[j].how = CM_MEMBER;
+            continue;
+        }
+        int en = cm_is(i, "enum");
+        if (cm_t[i].how || (!en && !cm_is(i, "struct") && !cm_is(i, "union"))) continue;
+        int j = cm_note(i + 1, e), tag = -1;
+        if (j < e && cm_t[j].kind == CM_ID) { tag = j; cm_t[j].how = CM_TAGPOS; j = cm_note(j + 1, e); }
+        int body = cm_ch(j, e, '{') ? j : -1;
+        if (file && tag >= 0 && (body >= 0 || cm_ch(j, e, ';')) &&
+            !cm_add(tag, unit, CM_TAG, body >= 0 ? CM_DEFINED : 0, i, i, body)) return 0;
+        if (body < 0) continue;
+        int end = cm_t[body].mate;
+        j = body + 1;
+        if (en) {
+            for (int first = 1; j < end; first = cm_ch(j, e, ','), j = cm_t[j].mate > j ? cm_t[j].mate + 1 : j + 1)
+                if (first && cm_t[j].kind == CM_ID && file && !cm_add(j, unit, CM_CONST, CM_DEFINED, i, i, body)) return 0;
+            continue;
+        }
+        while (j < end) {
+            if (cm_ch(j, e, ';')) { j++; continue; }
+            CmSpec sp = cm_spec(j, end);
+            int at = sp.end;
+            while (at < end && !cm_ch(at, e, ';')) {
+                CmChain c = {0, -1};
+                at = cm_decl(at, end, &c);
+                if (c.name >= 0) cm_t[c.name].how = CM_MEMBER;
+                while (at < end && !cm_ch(at, e, ',') && !cm_ch(at, e, ';')) at = cm_t[at].mate > at ? cm_t[at].mate + 1 : at + 1;
+                if (cm_ch(at, e, ',')) at++;
+            }
+            j = at + 1;
+        }
+    }
+    return 1;
+}
+
+/* ---- B10: can a user of the module work with the types of an exported name? ---- */
+static int cm_unit, cm_owner;                          /* the module and the exported name (a CmName) being checked */
+static int cm_no(int tok, const char *mid, const char *end) {
+    int at = cm_n[cm_owner].tok;
+    cm_at(cm_t[at].at, "exported "); cm_mt(at); cxm_m((char *)mid); if (tok >= 0) cm_mt(tok); cxm_m((char *)end);
+    return cxm_fail();
+}
+static int cm_type(CmSpec sp, CmChain *c, int param, int depth);
+static int cm_params(int open, int depth) {
+    int i = open + 1, e = cm_t[open].mate;
+    while (i < e) {
+        int end = i;
+        while (end < e && !cm_ch(end, e, ',')) end = cm_t[end].mate > end ? cm_t[end].mate + 1 : end + 1;
+        if (!cm_ch(i, e, '.')) {
+            CmSpec sp = cm_spec(i, end);
+            CmChain c = {0, -1};
+            cm_decl(sp.end, end, &c);
+            if (cm_type(sp, &c, 1, depth)) return 1;
+        }
+        i = end + 1;
+    }
+    return 0;
+}
+/* the base type sp, used by value or behind a pointer; name: the typedef it was reached by, or -1 */
+static int cm_base(CmSpec sp, int value, int name, int depth) {
+    static const char *const lists[] = {"va_list", "__builtin_va_list", "__gnuc_va_list", 0};
+    static const char *const records[] = {"div_t", "ldiv_t", "lldiv_t", "imaxdiv_t", "fpos_t", "mbstate_t", "sigset_t", "fd_set", "FILE",
+        "DIR", "jmp_buf", "sigjmp_buf", "pthread_mutex_t", "pthread_cond_t", "pthread_attr_t", "siginfo_t", "stack_t", "glob_t", 0};
+    int member = cm_n[cm_owner].kind != CM_FN;
+    if (sp.type >= 0) {
+        if (cm_in(sp.type, lists)) return cm_no(sp.type, member ? " has a member of type " : " takes or returns ", ", which cannot leave a C module");
+        int d = cm_look(cm_unit, sp.type, 0);
+        if (d < 0 || cm_n[d].kind != CM_TYPE || cm_n[d].flags & CM_SYSTEM) {
+            if (value && cm_in(sp.type, records)) return cm_no(sp.type, member ? " has a member of type " : " takes or returns by value ", ", which comes from a system header");
+            return 0;
+        }
+        if (depth > 64) return 0;
+        CmSpec under = cm_spec(cm_n[d].spec, cm_nt);
+        if (cm_n[d].flags & CM_PUBLIC && under.body >= 0) return 0;
+        CmChain c = {0, -1};
+        cm_decl(cm_n[d].decl, cm_nt, &c);
+        if (!c.n) return cm_base(under, value, sp.type, depth + 1);
+        return cm_type(under, &c, value == 2, depth + 1);
+    }
+    if (sp.tag < 0 || cm_is(sp.tag, "enum")) return 0;
+    int tag = cm_note(sp.tag + 1, cm_nt);
+    if (cm_t[tag].kind != CM_ID) {                     /* no tag: part of an exported record, or only a typedef name */
+        if (name < 0) return 0;
+        return cm_no(name, member ? " needs " : " uses ", ", a struct or union without a tag that is not exported; give it a tag or export it");
+    }
+    int r = cm_look(cm_unit, tag, 1);
+    if (r < 0 || cm_n[r].flags & CM_SYSTEM || (value && !(cm_n[r].flags & CM_DEFINED))) {
+        if (!value) return 0;
+        return cm_no(tag, member ? " has a member of type struct or union " : " takes or returns by value the struct or union ", ", which is not defined in this module; a type from a system header cannot be used by value");
+    }
+    if (cm_n[r].flags & (CM_PUBLIC | CM_OPEN)) return 0;
+    if (value) return cm_no(tag, member ? " has a member of type struct or union " : " takes or returns by value the struct or union ", ", which is not exported");
+    for (int i = 0; i < cm_nn; i++) if (cm_n[i].unit == cm_unit && cm_n[i].kind == CM_TAG && cm_same(cm_n[i].tok, tag)) cm_n[i].flags |= CM_SHOWN;
+    return 0;
+}
+static int cm_type(CmSpec sp, CmChain *c, int param, int depth) {
+    for (int k = 0; k < c->n; k++) if (c->op[k] == 'f' && cm_params(c->open[k], depth)) return 1;
+    int value = !c->n ? param ? 2 : 1 : c->op[c->n - 1] != 'p' && !(param && c->n == 1 && c->op[0] == 'a');
+    return cm_base(sp, value, -1, depth);
+}
+/* the members of an exported record whose '{' is body */
+static int cm_members(int body, int depth) {
+    int i = body + 1, e = cm_t[body].mate;
+    while (i < e) {
+        if (cm_ch(i, e, ';')) { i++; continue; }
+        CmSpec sp = cm_spec(i, e);
+        int j = sp.end, tag = sp.tag >= 0 ? cm_note(sp.tag + 1, e) : -1;
+        int own = sp.body >= 0 && !cm_is(sp.tag, "enum") && tag == sp.body;
+        if (own && depth < 64 && cm_members(sp.body, depth + 1)) return 1;
+        while (j < e && !cm_ch(j, e, ';')) {
+            CmChain c = {0, -1};
+            j = cm_decl(j, e, &c);
+            if (!own && cm_type(sp, &c, 0, 0)) return 1;
+            while (j < e && !cm_ch(j, e, ',') && !cm_ch(j, e, ';')) j = cm_t[j].mate > j ? cm_t[j].mate + 1 : j + 1;
+            if (cm_ch(j, e, ',')) j++;
+        }
+        i = j + 1;
+    }
+    return 0;
+}
+
+/* set flags on every entry of the unit with the spelling and space of entry d */
+static void cm_flag(int d, int flags) {
+    CmTok *t = &cm_t[cm_n[d].tok];
+    for (int i = cm_hash[cm_h(cm_s + t->at, t->len) & 4095]; i; i = cm_n[i - 1].next) {
+        CmName *n = &cm_n[i - 1];
+        if (n->unit == cm_n[d].unit && (n->kind == CM_TAG) == (cm_n[d].kind == CM_TAG) && cm_same(n->tok, cm_n[d].tok)) n->flags |= flags;
+    }
+}
+static void cm_consts(int unit, int body) {
+    for (int i = 0; i < cm_nn; i++) if (cm_n[i].unit == unit && cm_n[i].kind == CM_CONST && cm_n[i].body == body) cm_flag(i, CM_PUBLIC);
+}
+/* the export lines of module u: each names a function or a type that the module defines */
+static int cm_exports(int u) {
+    for (int k = 0; k < cxm_nsym; k++) {
+        if (cxm_symu[k] != u) continue;
+        char *s = cxm_sym[k], *why = 0;
+        int sp = 0;
+        while (s[sp] && s[sp] != ' ') sp++;
+        int tag = s[sp] == ' ', d = cm_find(u, tag ? s + sp + 1 : s, cxm_len(tag ? s + sp + 1 : s), tag);
+        if (d < 0 || cm_n[d].flags & CM_SYSTEM || !(cm_n[d].flags & CM_DEFINED)) why = " but does not define it";
+        else if (tag && !cxm_eqn(s, sp, "enum") != !cm_is(cm_n[d].spec, "enum")) why = " but defines it as another kind of type";
+        else if (cm_n[d].kind == CM_VAR) why = ", a variable; make it static and export a function";
+        else if (cm_n[d].kind == CM_CONST) why = ", an enum constant; export its enum";
+        else if (cm_n[d].kind == CM_FN) {
+            cm_flag(d, CM_PUBLIC);
+            for (int i = 0; i < cm_nn && !why; i++)
+                if (cm_n[i].unit == u && cm_n[i].kind == CM_FN && cm_n[i].flags & CM_STATIC && cm_same(cm_n[i].tok, cm_n[d].tok)) why = "; it is static";
+        }
+        if (why) {
+            cxm_start(u, cxm_syml[k]); cxm_m("module "); cxm_m(cxm_name[u]); cxm_m(" exports "); cxm_m(s); cxm_m(why);
+            return cxm_fail();
+        }
+        cm_flag(d, CM_PUBLIC);
+        if (tag && cm_is(cm_n[d].spec, "enum")) cm_consts(u, cm_n[d].body);
+        if (cm_n[d].kind != CM_TYPE) continue;
+        CmSpec ty = cm_spec(cm_n[d].spec, cm_nt);
+        CmChain c = {0, -1};
+        cm_decl(cm_n[d].decl, cm_nt, &c);
+        if (c.n || ty.body < 0) continue;              /* `typedef struct S T;` alone names a type that stays closed */
+        if (cm_is(ty.tag, "enum") && ty.body >= 0) cm_consts(u, ty.body);
+        int name = cm_note(ty.tag + 1, cm_nt), r = cm_t[name].kind == CM_ID ? cm_look(u, name, 1) : -1;
+        if (r < 0 || cm_n[r].flags & CM_OPEN) continue;
+        cm_flag(r, CM_OPEN);
+        if (!cm_grow((void **)&cm_o, &cm_co, cm_nopen + 1, sizeof *cm_o)) return 1;
+        cm_o[cm_nopen++] = r;
+    }
+    return 0;
+}
+/* B10 for each of them, once all are known */
+static int cm_signatures(int u) {
+    cm_unit = u;
+    for (int i = 0; i < cm_nn; i++) {
+        CmName *n = &cm_n[i];
+        if (n->unit != u) continue;
+        if (n->kind == CM_FN && n->flags & CM_DEFINED && cxm_eqn(cm_s + cm_t[n->tok].at, cm_t[n->tok].len, "main")) {
+            cm_at(cm_t[n->tok].at, "C module "); cxm_m(cxm_name[u]); cxm_m(" defines main (a used module is a library)");
+            return cxm_fail();
+        }
+        if (!(n->flags & CM_DEFINED) || !(n->flags & (CM_PUBLIC | CM_OPEN)) || n->kind == CM_CONST) continue;
+        cm_owner = i;
+        if (n->kind == CM_TAG) {
+            if (n->body >= 0 && !cm_is(n->spec, "enum") && cm_members(n->body, 0)) return 1;
+            continue;
+        }
+        CmSpec sp = cm_spec(n->spec, cm_nt);
+        CmChain c = {0, -1};
+        cm_decl(n->decl, cm_nt, &c);
+        if (n->kind == CM_TYPE && !c.n && sp.tag >= 0 && sp.body < 0) {
+            if (cm_base(sp, 0, -1, 0)) return 1;
+            continue;
+        }
+        if (n->kind == CM_TYPE && !c.n && sp.tag >= 0) {
+            if (sp.body >= 0 && !cm_is(sp.tag, "enum") && cm_t[cm_note(sp.tag + 1, cm_nt)].kind != CM_ID && cm_members(sp.body, 0)) return 1;
+            continue;
+        }
+        if (cm_type(sp, &c, 0, 0)) return 1;
+    }
+    return 0;
+}
+
+/* ---- names ---- */
+#define CM_PREFIX "__cxm"
+/* The new spelling of entry d.  The name tables of the back ends hold 63 characters: a longer one keeps its start and
+   ends with a hash of the whole, so that two long names never become one. */
+static int cm_new(int d) {
+    CmName *n = &cm_n[d];
+    if (n->text >= 0) return n->text;
+    char out[80], *s = cm_s + cm_t[n->tok].at;
+    int l = cm_t[n->tok].len, k = 0;
+    if (!cm_grow((void **)&cm_pool, &cm_cp, cm_np + 80, 1)) return -1;
+    for (const char *p = CM_PREFIX; *p; p++) out[k++] = *p;
+    if (n->unit >= 100) out[k++] = (char)('0' + n->unit / 100);
+    if (n->unit >= 10) out[k++] = (char)('0' + n->unit / 10 % 10);
+    out[k++] = (char)('0' + n->unit % 10); out[k++] = '_';
+    int room = 62 - k, keep = l <= room ? l : room - 17;
+    for (int i = 0; i < keep; i++) out[k++] = s[i];
+    if (keep < l) {
+        unsigned long long h = 14695981039346656037ull;
+        for (int i = 0; i < l; i++) h = (h ^ (unsigned char)s[i]) * 1099511628211ull;
+        out[k++] = '_';
+        for (int i = 60; i >= 0; i -= 4) out[k++] = "0123456789abcdef"[h >> i & 15];
+    }
+    out[k++] = 0;
+    n->text = cm_np;
+    memcpy(cm_pool + cm_np, out, (size_t)k); cm_np += k;
+    return n->text;
+}
+static int cm_edit(int t, int text) {
+    if (text < 0 || !cm_grow((void **)&cm_e, &cm_ce, cm_ne + 1, sizeof *cm_e)) return 0;
+    cm_e[cm_ne].at = cm_t[t].at; cm_e[cm_ne].len = cm_t[t].len; cm_e[cm_ne++].text = text;
+    return 1;
+}
+/* a function or variable that other files could take for theirs by its name */
+static int cm_extern(CmName *n) {
+    if (n->flags & CM_SYSTEM || !(n->flags & CM_DEFINED) || (n->kind != CM_FN && n->kind != CM_VAR)) return 0;
+    return cxm_cmod[n->unit] ? n->flags & CM_PUBLIC : !(n->flags & CM_STATIC);
+}
+/* how unit w writes entry d of a module it uses: 1 by its own name, 2 by an alias of w's k-th use */
+static int cm_uses(int w, int d, int *k) {
+    CmTok *t = &cm_t[cm_n[d].tok];
+    for (*k = 0; *k < cxm_nuse[w]; ++*k) {
+        if (cxm_use[w][*k] != cm_n[d].unit) continue;
+        if (!cxm_usym[w][*k][0]) return 1;
+        if (cxm_eqn(cm_s + t->at, t->len, cxm_usym[w][*k])) return cxm_ualias[w][*k][0] ? 2 : 1;
+    }
+    return 0;
+}
+/* Which definitions of other files need a new name: a C module writes the same name and means another thing by it, or
+   a file uses the function under an alias. */
+static int cm_clashes(int units, const int *orig) {
+    int k;
+    for (int p = 0; p < units; p++) {
+        int b = orig[p];
+        for (k = 0; k < cxm_nuse[b]; k++) {
+            int v = cxm_use[b][k];
+            if (!cxm_cmod[v] || !cxm_ualias[b][k][0]) continue;
+            int d = cm_find(v, cxm_usym[b][k], cxm_len(cxm_usym[b][k]), 0);
+            if (d >= 0 && cm_n[d].kind != CM_FN) { cxm_start(b, cxm_uline[b][k]); cxm_m(cxm_usym[b][k]); cxm_m(" is a type; only a function of a C module can have an alias"); return cxm_fail(); }
+            if (d >= 0) cm_flag(d, CM_RENAME);
+        }
+        if (!cxm_cmod[b]) continue;
+        for (int t = cm_first[p]; t < cm_first[p + 1]; t++) {
+            if (cm_t[t].kind != CM_ID || cm_t[t].how) continue;
+            int own = 0;
+            for (int i = cm_hash[cm_h(cm_s + cm_t[t].at, cm_t[t].len) & 4095]; i; i = cm_n[i - 1].next) {
+                CmName *n = &cm_n[i - 1];
+                if (n->unit == b || n->flags & CM_RENAME || !cm_extern(n) || !cm_same(n->tok, t) || cm_is(t, "main")) continue;
+                if (!own) { int d = cm_look(b, t, 0); own = d >= 0 && cm_n[d].flags & CM_DEFINED && !(cm_n[d].flags & CM_PUBLIC) ? 1 : 2; }
+                if (own == 2 && cm_uses(b, i - 1, &k) != 1) cm_flag(i - 1, CM_RENAME);
+            }
+        }
+    }
+    return 0;
+}
+/* the entry whose new name token t of unit w takes, -1 for none, -2 after a refusal */
+static int cm_target(int w, int t) {
+    int k, d = cm_look(w, t, cm_t[t].how == CM_TAGPOS);
+    if (cm_t[t].how == CM_TAGPOS) {
+        int shown = -1;
+        for (k = 0; k < cxm_nuse[w]; k++) {
+            int v = cxm_use[w][k], o = cxm_cmod[v] ? cm_look(v, t, 1) : -1;
+            if (o < 0 || o == shown || !(cm_n[o].flags & CM_SHOWN) || cm_n[o].flags & CM_PUBLIC) continue;
+            if (d >= 0 && cm_n[d].flags & CM_DEFINED) shown = d;
+            if (shown >= 0) {
+                cm_at(cm_t[t].at, "struct or union "); cm_mt(t); cxm_m(" is ");
+                char where[CXM_PATHW + 16];
+                if (shown == d) {
+                    cxm_m("defined here and is also a type that the used module "); cxm_m(cxm_name[v]); cxm_m(" shows");
+                } else { cxm_m("shown by the two used modules "); cxm_m(cxm_name[cm_n[shown].unit]); cxm_m(" and "); cxm_m(cxm_name[v]); }
+                if (cm_where(cm_t[cm_n[o].tok].at, where, sizeof where)) { cxm_m(" ("); cxm_m(where); cxm_m(")"); }
+                cxm_fail();
+                return -2;
+            }
+            shown = o;
+        }
+        if (cxm_cmod[w] && d >= 0) return cm_n[d].flags & (CM_PUBLIC | CM_SYSTEM) ? -1 : d;
+        return shown;
+    }
+    if (cxm_cmod[w] && d >= 0) {
+        if (cm_n[d].flags & CM_SYSTEM) return -1;
+        if (cm_n[d].flags & CM_DEFINED) return !(cm_n[d].flags & CM_PUBLIC) || cm_n[d].flags & CM_RENAME ? d : -1;
+    }
+    for (k = 0; k < cxm_nuse[w]; k++)                  /* an alias is spelled only here */
+        if (cxm_ualias[w][k][0] && cxm_cmod[cxm_use[w][k]] && cxm_eqn(cm_s + cm_t[t].at, cm_t[t].len, cxm_ualias[w][k]))
+            return cm_find(cxm_use[w][k], cxm_usym[w][k], cxm_len(cxm_usym[w][k]), 0);
+    for (int i = cm_hash[cm_h(cm_s + cm_t[t].at, cm_t[t].len) & 4095]; i; i = cm_n[i - 1].next) {
+        CmName *n = &cm_n[i - 1];
+        if (!(n->flags & CM_RENAME) || !cm_extern(n) || !cm_same(n->tok, t)) continue;
+        if (n->unit == w || cm_uses(w, i - 1, &k) == 1 || (!cxm_cmod[w] && !cxm_cmod[n->unit])) return i - 1;
+    }
+    return -1;
+}
+/* Read and check the C modules in text, whose p-th unit (orig[p] in the plan) ends at end[p].  0 when there is nothing
+   to do or all is well; cxm_edits then gives the changes in order.  1 after a refusal. */
+int cxm_isolate(char *text, const size_t *end, const int *orig, int units, int (*supplied)(int), int (*where)(int, char *, int)) {
+    int any = 0;
+    cm_nt = cm_nn = cm_ne = cm_np = cm_nopen = 0;
+    for (int p = 0; p < units; p++) any |= cxm_cmod[orig[p]];
+    if (!any) return 0;
+    if (end[units - 1] > 0x7fffffff) { cxm_start(-1, 0); cxm_m("program too large for a C module"); return cxm_fail(); }
+    cm_s = text; cm_supplied = supplied; cm_where = where;
+    for (int i = 0; i < 4096; i++) cm_hash[i] = 0;
+    for (int p = 0; p < units; p++) {
+        int names = cm_nn;
+        cm_first[p] = cm_nt;
+        if (!cm_lex(p ? (int)end[p - 1] : 0, (int)end[p], cxm_cmod[orig[p]])) return 1;
+        for (int t = cm_first[p]; t < cm_nt; t++)
+            if (cm_t[t].kind == CM_ID && cm_t[t].len > 6 && !memcmp(cm_s + cm_t[t].at, CM_PREFIX, 5) && cm_s[cm_t[t].at + 5] >= '0' && cm_s[cm_t[t].at + 5] <= '9') {
+                cm_at(cm_t[t].at, "names that start with " CM_PREFIX " and a digit belong to the compiler: "); cm_mt(t);
+                return cxm_fail();
+            }
+        if (!cm_items(orig[p], cm_first[p], cm_nt) || !cm_records(orig[p], cm_first[p], cm_nt, names)) return 1;
+    }
+    cm_first[units] = cm_nt;
+    for (int p = 0; p < units; p++) if (cxm_cmod[orig[p]] && (cm_exports(orig[p]) || cm_signatures(orig[p]))) return 1;
+    if (cm_clashes(units, orig)) return 1;
+    for (int p = 0; p < units; p++) {
+        int w = orig[p], fn = 0;
+        for (int t = cm_first[p]; t < cm_first[p + 1]; t++) {
+            if (cm_t[t].kind != CM_ID || cm_t[t].how == CM_MEMBER) continue;
+            int func = cm_is(t, "__func__") || cm_is(t, "__FUNCTION__") || cm_is(t, "__PRETTY_FUNCTION__");
+            if (func) {                                /* the name as it was written */
+                while (fn < cm_nn && (cm_n[fn].body < 0 || cm_n[fn].kind != CM_FN || cm_t[cm_n[fn].body].mate < t)) fn++;
+                if (fn == cm_nn || t < cm_n[fn].body) continue;
+                int d = cm_target(w, cm_n[fn].tok);
+                if (d < 0) continue;
+                CmTok *n = &cm_t[cm_n[fn].tok];
+                if (!cm_grow((void **)&cm_pool, &cm_cp, cm_np + n->len + 3, 1)) return 1;
+                int at = cm_np;
+                cm_pool[cm_np++] = '"'; memcpy(cm_pool + cm_np, cm_s + n->at, n->len); cm_np += n->len;
+                cm_pool[cm_np++] = '"'; cm_pool[cm_np++] = 0;
+                if (!cm_edit(t, at)) return 1;
+                continue;
+            }
+            int d = cm_target(w, t);
+            if (d == -2) return 1;
+            if (d >= 0 && !supplied(cm_t[t].at) && !cm_edit(t, cm_new(d))) return 1;
+        }
+    }
+    return 0;
+}
+/* whether the tag with this new spelling is that of a type that its module exports by a typedef name */
+int cxm_tag_open(const char *name) {
+    for (int i = 0; i < cm_nopen; i++) if (cm_n[cm_o[i]].text >= 0 && cxm_eq(cm_pool + cm_n[cm_o[i]].text, (char *)name)) return 1;
+    return 0;
+}
+/* the k-th change: *len characters at *at become the result; 0 after the last one */
+const char *cxm_edits(int k, int *at, int *len) {
+    if (k >= cm_ne) return 0;
+    *at = cm_e[k].at; *len = cm_e[k].len;
+    return cm_pool + cm_e[k].text;
+}
 /* ---- host-driver prelude: non-static function prototypes for one unit ----
    The installed compiler resolves a call to a function defined later in the same
    unit; the host compiler needs a declaration first.  cxm_prelude scans the unit
