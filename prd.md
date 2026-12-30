@@ -80,7 +80,7 @@ is improved there once is improved on every target. A correct result comes befor
   reproducibility (D8-D9), developer/agent ergonomics (D10-D11), and small compiler binary (D12).
 - Design rules: small, fast, modular, memory-safe; no user-facing inline assembly, `.s` assembler,
   `-S`, or `-c`.
-- **C stays behind a module.** C99 is hard to maintain because its pointers, headers and macros have no clear border. In cx, C99 code lives in `.c` modules (`#pragma cx module`, `#pragma cx export`), and `.cx` code reaches it only with `#pragma cx use`. Only exported names cross; macros and header names never do. A `.cx` file must not contain `#include`; from v0.5.161 the compiler and `cx check` refuse it. (The listed L0 and package files are exempt only until they are `.c` modules.)
+- **C stays behind a module.** C99 is hard to maintain because its pointers, headers and macros have no clear border. In cx, C99 code lives in `.c` modules (`#pragma cx module`, `#pragma cx export`), and `.cx` code reaches it only with `#pragma cx use`. Only exported names cross; macros and header names never do. The C library is no exception: what the implicit prelude does not have comes from a module that exports it, and the prelude does not grow to replace headers; the one exception is `jmp_buf`, `setjmp` and `longjmp` (rule A3b in `plans/c-modules.md`), which no module can hold. A `.cx` file must not contain `#include`; from v0.5.161 the compiler and `cx check` refuse it. (The nine listed library files are exempt only until their includes are removed in v0.5.162.)
 
 ### Hard rules and who guards them
 
@@ -133,8 +133,8 @@ Historical releases through `v0.5.155` are archived in `release/notes-v*.md` and
 | Version | Scope | Exit gate |
 |---|---|---|
 | v0.5.160 | Released: Three silent faults of v0.5.159 fixed; modules export types, constants and macros | Signed public assets verified |
-| v0.5.161 | Active: Complete module isolation and import aliases; `.cx` code uses `.c` modules; `#include` in a `.cx` file is refused | Module and C module tests and the full gates on the six targets; no `#include` left in a `.cx` file of our repositories |
-| v0.5.162 | Planned: Memory safety, first step: the checker stops refusing correct programs, `--check` on all six targets, small `unsafe` blocks. Warnings by default follow in v0.5.163, refusal later | No false refusal in `std/` and `pkgs/`; safety tests and the full gates on the six targets |
+| v0.5.161 | Active: Complete module isolation and import aliases; `.cx` code uses `.c` modules; `#include` in a `.cx` file is refused | Module and C module tests and the full gates on the six targets; no `#include` in a `.cx` file outside the nine library files on the list (`plans/c-modules.md`, D) |
+| v0.5.162 | Planned: Memory safety, first step: the checker stops refusing correct programs, `--check` on all six targets, small `unsafe` blocks; the nine library files lose their `#include`. Warnings by default follow in v0.5.163, refusal later | No false refusal in `std/` and `pkgs/`; no `#include` left in a `.cx` file and no list in the compiler; safety tests and the full gates on the six targets |
 
 ### Later, without a version yet
 

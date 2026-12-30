@@ -20,7 +20,13 @@ the compile stops before code generation, exit code 1, with the file and line.
 - **A2.** The rule looks at directives that the preprocessor reads. `#include` in a comment, in a string,
   or in a group that `#if` skips on this target is not an error for the compiler. `cx check` reports
   skipped groups too, because another target may read them.
-- **A3.** The implicit prelude is not an `#include` and stays as it is.
+- **A3.** The implicit prelude is not an `#include` and stays as it is. It does not grow to replace headers: a name
+  of the C library that the prelude does not have, such as `signal`, `gmtime`, `isnan` or `EXIT_FAILURE`, comes in
+  through a module that exports it, or not at all. That these names go with the `#include` is the purpose of the rule.
+- **A3a.** A message about such a name in a `.cx` file names a module, never a header.
+- **A3b.** `jmp_buf`, `setjmp` and `longjmp` are the one exception, because no module can hold them: the frame that called
+  `setjmp` would be gone when `longjmp` runs. A name that was only ever reachable by a header, such as `sig_atomic_t` or
+  `SIG_ERR`, is no exception.
 - **A4.** A `.c` or `.h` file may contain `#include` as in C, also of a `.cx` file; that `.cx` file itself
   still may not contain `#include`.
 - **A5.** Message: `cx: CXM-include-in-cx: FILE:LINE: #include is not allowed in a .cx file; use "#pragma cx use", or a C module for C code`
@@ -129,9 +135,12 @@ Must not change: programs that name a `.c` file on the command line; plain C pro
 | File | Way out |
 |---|---|
 | `pkgs/cpu/feat.cx`, `pkgs/crypto/aes.cx`, `pkgs/crypto/crc32.cx`, `pkgs/crypto/gcm.cx`, `pkgs/crypto/sha256.cx`, `pkgs/scan/bytes.cx` | the `.c` file beside each becomes a C module |
-| `std/sys/time.cx` | the file declares what it takes from the C library |
-| `std/sys/sig.cx` | the part that needs `<signal.h>` becomes a C module; `sig_atomic_t` and `SIG_ERR` stay names of that header |
+| `std/sys/time.cx` | a C module holds the code that needs `<time.h>` and exports its own struct and functions; the compiler does not learn `struct tm` or `gmtime_r` |
+| `std/sys/sig.cx` | no header is needed: a plain `int` flag and the value -1 take the place of `sig_atomic_t` and `SIG_ERR`, which the compiler does not learn |
 | `std/sys/guard.cx` | the compiler knows `jmp_buf`, `setjmp` and `longjmp` without a header. It cannot become a C module: the frame that called `setjmp` would be gone when `longjmp` runs |
+
+Order: a compiler before v0.5.161 cannot use a C module, so the seven files that become one wait until v0.5.161 is public and is
+the oldest compiler that `cx-pkgs` supports. Then the files change, `cx` pins that `cx-pkgs`, and the list in the compiler goes, in v0.5.162.
 
 A name that the compiler provides without a header never overrides a name of the program.
 If the bootstrap compiler makes a file wait, that file alone stays on a list by its path in the library and the one header it
