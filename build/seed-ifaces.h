@@ -428,9 +428,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 17809e4d2845eece -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_17809e4d2845eece
-#define CXIF_cx_tape_front_17809e4d2845eece
+/* CXIF v0 module cx_tape_front src-sha256 93959cebf7de1ae0 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_93959cebf7de1ae0
+#define CXIF_cx_tape_front_93959cebf7de1ae0
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi, weak, no_stack_check, gnu_inline; int realigned; int text; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
@@ -453,7 +453,7 @@ typedef struct { char name[FE_NAME_CAP]; FeField *fields; int field_cap; int ali
 enum { FE_F64 = 1, FE_F32 = 2, FE_FWIDE = 3 };
 typedef struct { uint32_t pdbl, pflt; int nargs, variadic, ret_type, ret_dbl, ret_cb, ms_abi; int params[2 * FE_MAX_ARGS]; } FeCallback;
 typedef struct { int type_cb, last_cb; FeCallback *cb; int ncbs, cap; } FeCallbacks;
-struct FeFunction { int no_stack_check; char name[FE_NAME_CAP]; char asm_name[FE_NAME_CAP]; int has_record, priority[2], definition, cb, unit; int header; int header_body; int strong, strong_body, weak_bodies, first_weak, weak_place, open_body, weak_unit, def_unit; int inline_body, inline_unit, inline_gnu, external_unit; int returns_pointer; uint64_t return_calls; const char *def_pos; const char *last_pos; int prototype; int open_sig; int identifier_sig; int referenced, ref_unit, implicit_arity, asm_used; int addr_taken; int leaf_entry; const char *leaf_pos; int recursive; int sv_alias; int late_value; int adapter; int by_name; int fixed_record_call; int va_body; const struct FeLibraryValue *library; };
+struct FeFunction { int no_stack_check; char name[FE_NAME_CAP]; char asm_name[FE_NAME_CAP]; int has_record, priority[2], definition, cb, unit; int header; int own_unit; int header_body; int strong, strong_body, weak_bodies, first_weak, weak_place, open_body, weak_unit, def_unit; int inline_body, inline_unit, inline_gnu, external_unit; int returns_pointer; uint64_t return_calls; const char *def_pos; const char *last_pos; int prototype; int open_sig; int identifier_sig; int referenced, ref_unit, implicit_arity, asm_used; int addr_taken; int leaf_entry; const char *leaf_pos; int recursive; int sv_alias; int late_value; int adapter; int by_name; int fixed_record_call; int va_body; const struct FeLibraryValue *library; };
 struct FeGlobal { const char *section; char name[FE_NAME_CAP]; char asm_name[FE_NAME_CAP]; int type, align, defined, initialized, cb, unit, ref_unit, weak, asm_used; int view_unit, seen_type; int hidden_unit; int materialized; int table; int table_size; int placed; int next; int tail; };
 struct FeLocal { char name[FE_NAME_CAP]; int type, align, order, cb, off, storage; };
 enum { FE_LISTS = 1024 };
@@ -484,7 +484,7 @@ enum { FB_NONE, FB_ADD, FB_SUB, FB_MUL, FB_DIV, FB_MOD, FB_SHL, FB_SHR, FB_AND, 
 struct FeAddress;
 enum { FE_DECL_OPTIONAL = 1, FE_DECL_PARAM = 2, FE_DECL_PROTO = 4, FE_DECL_FIELD = 8, FE_DECL_FILE = 16 };
 enum { FE_SC_STATIC = 1, FE_SC_EXTERN = 2, FE_SC_TYPEDEF = 4, FE_SC_NORETURN = 8, FE_SC_AUTO = 16, FE_SC_REGISTER = 32, FE_SC_INLINE = 64, FE_SC_CLASS = FE_SC_STATIC | FE_SC_EXTERN | FE_SC_TYPEDEF | FE_SC_AUTO | FE_SC_REGISTER };
-enum { FE_FN_CALL = 2 };
+enum { FE_FN_CALL = 2, FE_FN_OWN = 4 };
 struct FeDarwinImport { char cname[130]; char msym[130]; int inert; int unit; int bound; };
 struct FeAddress { int align, off, packed, place; };
 struct FeDoubt { int owner, dep; const char *at; char *text; };
@@ -519,7 +519,7 @@ enum { FE_INLINE_PLACE = 1 << 30 };
 enum { FE_USES_LOADER = 1, FE_USES_TEXT = 2, FE_USES_MAPS = 4, FE_USES_LINES = 8 };
 enum { FE_THREADS = 1, FE_ALIGN_GREW = 2, FE_DARWIN_VOID_LIST = 4, FE_KERNEL_CALLS = 8, FE_LIBRARY_ERRNO = 16, FE_APART = 32 };
 void fe_set_no_bounds(int v);
-void tape_set_unit_types(int (*rank)(int, int, const char *), const char *(*module)(int));
+void tape_set_unit_types(int (*rank)(int, int, const char *), const char *(*module)(int), int (*home)(int, const char *, const char **), int (*renamed)(int, int, const char *));
 void tape_set_unit_vis(int (*see)(int, int), int (*supplied)(const char *), int (*header)(const char *), int (*includes)(int, int), int (*declares)(const char *, const char *), int (*named_type)(const char *, int));
 void tape_set_unit_place(int (*fn)(int));
 int tape_functions_apart(void);
