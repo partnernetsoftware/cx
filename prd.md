@@ -4,11 +4,11 @@
 
 | Field | Value |
 |---|---|
-| Active | `v0.5.161` (in development) |
-| Latest released | `v0.5.160` ([release notes](release/notes-v0.5.160.md)) |
+| Active | `v0.5.162` (in development) |
+| Latest released | `v0.5.161` ([release notes](release/notes-v0.5.161.md)) |
 | Logic arm (`cx.com`) | Active default (`~/.local/share/cx-lgc/<tag>/cx.com`) |
 | NN arm (`cx-nn.com`) | Paused (no active release target) |
-| Spec version | Current (`v0.5.161`; history lives in `release/` and `git log`) |
+| Spec version | Current (`v0.5.162`; history lives in `release/` and `git log`) |
 
 Single source for what cx is, where things are, what is done and what is next. Rules for agents
 are in `AGENTS.md`. Product vision and positioning: `docs/BLUEPRINT.md` (this file wins on
@@ -132,9 +132,8 @@ Historical releases through `v0.5.155` are archived in `release/notes-v*.md` and
 
 | Version | Scope | Exit gate |
 |---|---|---|
-| v0.5.160 | Released: Three silent faults of v0.5.159 fixed; modules export types, constants and macros | Signed public assets verified |
-| v0.5.161 | Active: Complete module isolation and import aliases; `.cx` code uses `.c` modules; `#include` in a `.cx` file is refused | Module and C module tests and the full gates on the six targets; no `#include` in a `.cx` file outside the nine library files on the list (`plans/c-modules.md`, D) |
-| v0.5.162 | Planned: Memory safety, first step: the checker stops refusing correct programs, `--check` on all six targets, small `unsafe` blocks; the nine library files lose their `#include`. Warnings by default follow in v0.5.163, refusal later | No false refusal in `std/` and `pkgs/`; no `#include` left in a `.cx` file and no list in the compiler; safety tests and the full gates on the six targets |
+| v0.5.161 | Released: Module isolation, import aliases and C modules; `.cx` files reject `#include` outside the nine listed library files | Signed public assets verified |
+| v0.5.162 | Active: Memory safety, first step: the checker stops refusing correct programs, `--check` on all six targets, small `unsafe` blocks; the nine library files lose their `#include`. Warnings by default follow in v0.5.163, refusal later | No false refusal in `std/` and `pkgs/`; no `#include` left in a `.cx` file and no list in the compiler; safety tests and the full gates on the six targets |
 
 ### Later, without a version yet
 
