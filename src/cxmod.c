@@ -2199,6 +2199,18 @@ int cxm_outranked(int w, int d, const char *name) {
     }
     return 0;
 }
+/* 1 when module d has an export list and the macro NAME of it is not on the list */
+int cxm_macro_private(int d, const char *name) {
+    int i;
+    if (!cxm_haslist[d]) return 0;
+    i = cxm_hd[cxm_hv((char *)name)];
+    while (i) {
+        i = i - 1;
+        if (cxm_symk[i] == 4 && cxm_symu[i] == d && cxm_eq(cxm_sym[i], (char *)name)) return 0;
+        i = cxm_hn[i];
+    }
+    return 1;
+}
 int cxm_ismac(char *t, int l) { int k; k = 0; while (k < cxm_nmac) { if (cxm_eqn(t, l, cxm_mac[k])) return 1; k = k + 1; } return 0; }
 int cxm_reserved(char *t, int l) {
     if (l >= 3 && t[0] == 'c' && t[1] == 'x' && t[2] == '_') return 3;
