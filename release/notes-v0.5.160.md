@@ -56,7 +56,8 @@ The following behavior applies **only to modules that have an export list** (mod
 
 ## Open known issues
 
-- **KI-159-01**: On macOS ARM64, a program run with `--check` that is ended by a `SIGSEGV` or `SIGBUS` which another process sent can sometimes be reported as `invalid-access` or `null-dereference`. It then exits with status 120 instead of ending by the signal. Programs that run without `--check` are not affected.
+- **KI-159-01**: On macOS, a program run with `--check` that is ended by a `SIGSEGV` or `SIGBUS` which another process sent can be reported as `invalid-access`, `null-dereference` or `bus-error`, although it made no invalid access. On ARM64 it can then exit with status 120 instead of ending by the signal. Programs that run without `--check` are not affected.
+- **KI-159-05**: When a module and the file that uses it, or two modules, include the same header of the program (not one of the C library), a structure or union from that header cannot be passed, returned or copied by value between them: the compiler refuses the program. Pass a pointer instead.
 - Programs that include `<math.h>` still take longer to compile than with `v0.5.158`, and can be larger. The notes of `v0.5.159` planned an improvement for `v0.5.160`; it is not in this release.
 
 C features that cx v0.5.160 refuses at compile time, as v0.5.159 did:
