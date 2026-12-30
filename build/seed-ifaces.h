@@ -429,9 +429,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 ee67fb497a3f4223 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_ee67fb497a3f4223
-#define CXIF_cx_tape_front_ee67fb497a3f4223
+/* CXIF v0 module cx_tape_front src-sha256 e4d3bc29d80a3ead -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_e4d3bc29d80a3ead
+#define CXIF_cx_tape_front_e4d3bc29d80a3ead
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi, weak, no_stack_check, gnu_inline; int realigned; int text; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
@@ -515,6 +515,7 @@ struct FeInitNode { int type, off, index, cb, end; };
 enum { FE_INIT_PATH = 512 };
 struct FeInitUnion { int off, type, member, depth; };
 struct FeInit { int gid, start, high, stride, zero_extent, arena_pos, limit; struct FeInitUnion unions[128]; int nunions; struct FeInitNode path[FE_INIT_PATH]; };
+struct FeFileSpecs { int base, cb, align, ext, storage, is_static, named; const char *section; struct FeAttrs attrs; };
 struct FeBitLayout { int64_t end; int64_t pos; int run, run_bits, run_type, run_left; };
 enum { FE_INLINE_PLACE = 1 << 30 };
 enum { FE_USES_LOADER = 1, FE_USES_TEXT = 2, FE_USES_MAPS = 4, FE_USES_LINES = 8 };
