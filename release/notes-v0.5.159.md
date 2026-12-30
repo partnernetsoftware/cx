@@ -113,6 +113,7 @@ Some of the faults that could give a wrong result without a message:
 - When a program imports single functions of modules, some uses can be wrong without any message (KI-159-04). This also affects v0.5.158; the second case also affects earlier releases. **Fixed in v0.5.160: upgrade `cx` and compile the program again.** Two cases:
   - Two modules define functions with the same names, and the program takes one from each (`#pragma cx use a::add` and `#pragma cx use b::sub`): a call can reach the function of the other module. Workaround: give the functions different names in the modules.
   - A function is imported under another name (`#pragma cx use a::add as g`): other uses of the word `add` in the program, such as a local variable or a structure field, are also read as `g`. Workaround: import it without `as`.
+- **KI-159-05**: When a module and the file that uses it, or two modules, include the same header of the program (not one of the C library), a structure or union from that header cannot be passed, returned or copied by value between them: the compiler refuses the program. Pass a pointer instead.
 
 C features that cx v0.5.159 refuses at compile time, as v0.5.158 did:
 
