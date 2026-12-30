@@ -1968,6 +1968,104 @@ static int cxf_unit(int u) {
     cxm_mn(cxm_src + cxf_vo[cxf_hv], cxf_vl[cxf_hv]); cxm_m(" in "); cxm_mn(cxm_src + cxf_fo, cxf_fn);
     return cxm_fail();
 }
+/* The #if levels around the line that a mode 0 scan reads (plans/pragma-use-in-if.md).  `#pragma cx use` under them counts where
+   they hold for the target of the build, so they may only ask what the scan and the preprocessor answer alike. */
+enum { CXM_CONDS = 64 };
+static struct { int on, taken, line; char why[CXM_SYMW]; } cxm_conds[CXM_CONDS]; /* why: the token that has no place in it */
+static char *cxm_cwhy;
+static int cxm_cmoved; /* the unit defines or undefines a macro of the target */
+int (*cxm_target_macro)(const char *name, int n); /* the driver: 1 or 0, -1 for a name that is no macro of the target */
+static int cxm_cskip(char *s, int i, int e) { while (i < e && (s[i] & 255) <= 32) i = i + 1; return i; }
+/* no value: the token at *i stands where it may not; the rest of the line is not read */
+static int cxm_cbad(char *s, int *i, int e) {
+    int b = cxm_cskip(s, *i, e), k = b;
+    while (k < e && cxm_idch(s[k] & 255)) k = k + 1;
+    if (!cxm_cwhy[0]) { if (b == e) cxm_cpy(cxm_cwhy, "no value", CXM_SYMW); else cxm_cpyn(cxm_cwhy, s + b, k > b ? k - b : 1, CXM_SYMW); }
+    *i = e;
+    return 0;
+}
+static int cxm_cname(char *s, int *i, int e) {
+    int b, k = cxm_id(s, *i, e, &b), v = -1;
+    if (k > b && cxm_target_macro && !cxm_cmoved) v = cxm_target_macro(s + b, k - b);
+    if (v < 0) return cxm_cbad(s, i, e);
+    *i = k;
+    return v;
+}
+static int cxm_cexpr(char *s, int *i, int e, int deep);
+static int cxm_cunary(char *s, int *i, int e, int deep) {
+    int no = 0, v, b, k, group;
+    while ((*i = cxm_cskip(s, *i, e)) < e && s[*i] == '!') { no = !no; *i = *i + 1; }
+    k = cxm_word(s, *i, e, &b);
+    group = *i < e && s[*i] == '(' && deep < 64;
+    if (group) { *i = *i + 1; v = cxm_cexpr(s, i, e, deep + 1); }
+    else {
+        b = k = *i; while (k < e && cxm_idch(s[k] & 255)) k = k + 1;
+        if (cxm_eqn(s + b, k - b, "0") || cxm_eqn(s + b, k - b, "1")) { *i = k; v = s[b] == '1'; }
+        else if (cxm_eqn(s + b, k - b, "defined")) {
+            *i = cxm_cskip(s, k, e);
+            group = *i < e && s[*i] == '(';
+            *i = *i + group;
+            v = cxm_cname(s, i, e);
+        } else return cxm_cbad(s, i, e);
+    }
+    if (group && !cxm_cwhy[0]) {
+        *i = cxm_cskip(s, *i, e);
+        if (*i == e || s[*i] != ')') return cxm_cbad(s, i, e);
+        *i = *i + 1;
+    }
+    return v ^ no;
+}
+/* A || B && C ... of unary parts: every part is read, also where the value is known without it */
+static int cxm_cexpr(char *s, int *i, int e, int deep) {
+    int any = 0, all = 1;
+    while (1) {
+        all = cxm_cunary(s, i, e, deep) & all;
+        *i = cxm_cskip(s, *i, e);
+        if (*i + 1 < e && s[*i] == '&' && s[*i + 1] == '&') { *i = *i + 2; continue; }
+        any = any | all; all = 1;
+        if (!(*i + 1 < e && s[*i] == '|' && s[*i + 1] == '|')) return any;
+        *i = *i + 2;
+    }
+}
+/* the directive s[a, b) of line LINE under COND levels; its operands end at E */
+static void cxm_cond(char *s, int a, int b, int e, int line, int cond) {
+    int name = cxm_eqn(s + a, b - a, "ifdef") ? 1 : cxm_eqn(s + a, b - a, "ifndef") ? 2 : 0, i = b, v, k;
+    if (cxm_eqn(s + a, b - a, "define") || cxm_eqn(s + a, b - a, "undef")) {
+        k = cxm_id(s, b, e, &i);
+        if (k > i && cxm_target_macro && cxm_target_macro(s + i, k - i) >= 0) cxm_cmoved = 1;
+        return;
+    }
+    if (name || cxm_eqn(s + a, b - a, "if")) {
+        if (cond >= CXM_CONDS) return;
+        cxm_conds[cond].taken = 0; cxm_conds[cond].why[0] = 0;
+        cond = cond + 1;
+    } else if (cond < 1 || cond > CXM_CONDS) return;
+    k = cond - 1;
+    if (cxm_eqn(s + a, b - a, "else")) { cxm_conds[k].on = !cxm_conds[k].taken; cxm_conds[k].taken = 1; return; }
+    if ((!name && !cxm_eqn(s + a, b - a, "if") && !cxm_eqn(s + a, b - a, "elif")) || cxm_conds[k].why[0]) return;
+    cxm_cwhy = cxm_conds[k].why; cxm_conds[k].line = line;
+    v = name ? cxm_cname(s, &i, e) ^ (name == 2) : cxm_cexpr(s, &i, e, 0);
+    if (!cxm_cwhy[0] && cxm_cskip(s, i, e) < e) cxm_cbad(s, &i, e);
+    cxm_conds[k].on = v && !cxm_conds[k].taken;
+    cxm_conds[k].taken = cxm_conds[k].taken | v;
+}
+/* `#pragma cx use` under COND levels: 1 it counts, 0 the target leaves it out, -1 refused (the same for every target) */
+static int cxm_cond_use(int u, int line, int cond) {
+    int k = 0, on = 1;
+    if (cond > CXM_CONDS) { cxm_start(u, line); cxm_m("#pragma cx use under more than 64 levels of #if"); cxm_fail(); return -1; }
+    while (k < cond) {
+        if (cxm_conds[k].why[0]) {
+            cxm_start(u, line); cxm_m("CXM-use-cond-non-target: #pragma cx use stands under the condition of line "); cxm_md(cxm_conds[k].line);
+            cxm_m(", which has "); cxm_m(cxm_conds[k].why);
+            cxm_m("; there it takes only 0, 1, !, &&, ||, ( ) and defined(M), where M is __linux__, __APPLE__, _WIN32, __x86_64__, __aarch64__ or __cx__ and neither the program nor -D or -U changes it");
+            cxm_fail();
+            return -1;
+        }
+        on = on & cxm_conds[k].on;
+        k = k + 1;
+    }
+    return on;
+}
 /* the directive at s[i] ('#' at the start of a line), ending at the first newline not after a splice.  mode 0 handles
    `#pragma unisa`; every mode reads `#pragma unisa export` (the list belongs to the scan), tracks #if nesting
    (*cond) and records #define names.  The line is blanked after. */
@@ -1977,6 +2075,7 @@ int cxm_directive(int u, int mode, int i, int line, int *cond, int seen, int *en
     while (e < cxm_nsrc && !(s[e] == '\n' && (e == 0 || s[e - 1] != 1))) e = e + 1;
     *endp = e;
     b = cxm_id(s, i + 1, e, &a);
+    if (mode == 0) cxm_cond(s, a, b, e, line, *cond);
     if (cxm_eqn(s + a, b - a, "if") || cxm_eqn(s + a, b - a, "ifdef") || cxm_eqn(s + a, b - a, "ifndef")) *cond = *cond + 1;
     if (cxm_eqn(s + a, b - a, "endif") && *cond > 0) *cond = *cond - 1;
     if (mode == 2) return 0; /* Physical definition lookup, without module side effects. */
@@ -2009,8 +2108,10 @@ int cxm_directive(int u, int mode, int i, int line, int *cond, int seen, int *en
         }
         if (vendor && mode == 0) {
             if (seen) { cxm_start(u, line); cxm_m("unisa pragma after first declaration"); return cxm_fail(); }
-            if (*cond > 0) { cxm_start(u, line); cxm_m("unisa pragma inside conditional"); return cxm_fail(); }
             b = cxm_word(s, we, e, &a);
+            int taken = 1;
+            if (*cond > 0 && cxm_eqn(s + a, b - a, "use")) { taken = cxm_cond_use(u, line, *cond); if (taken < 0) return 1; }
+            else if (*cond > 0) { cxm_start(u, line); cxm_m("unisa pragma inside conditional"); return cxm_fail(); }
             if (cxm_eqn(s + a, b - a, "use") || cxm_eqn(s + a, b - a, "module")) {
                 we = cxm_word(s, b, e, &wb);
                 if (we == wb) { cxm_start(u, line); cxm_m("unisa "); cxm_mn(s + a, b - a); cxm_m(" takes a module name"); return cxm_fail(); }
@@ -2045,7 +2146,7 @@ int cxm_directive(int u, int mode, int i, int line, int *cond, int seen, int *en
                     } else if (q > i) {
                         cxm_start(u, line); cxm_m("CXM-pragma-use-trailing: #pragma cx use has unexpected trailing tokens"); return cxm_fail();
                     }
-                    if (cxm_adduse(u, w, nl, line, w + sb, sl, (al ? s + ab : 0), al)) return 1;
+                    if (taken && cxm_adduse(u, w, nl, line, w + sb, sl, (al ? s + ab : 0), al)) return 1;
                 }
                 else {
                     if (!cxm_eqn(s + wb, we - wb, cxm_stem[u])) {
@@ -2151,6 +2252,7 @@ int cxm_scan(int u, int mode) {
     char *s; int n; int i; int line; int bol; int depth; int cond; int seen; int ib; int iline; int icond; int body; int eq; int last; int q; int e;
     s = cxm_src; n = cxm_nsrc; i = 0; line = 1; bol = 1; depth = 0; cond = 0; seen = 0;
     ib = 0 - 1; iline = 0; icond = 0; body = 0 - 1; eq = 0; last = 0;
+    cxm_cmoved = 0;
     cxm_nitem = 0; cxm_nmac = 0; cxm_nmact = 0; cxm_nexp = 0; cxm_modseen = 0; cxm_nown = 0; cxm_safe = 0; cxm_nuns = 0; cxm_nimp = 0; cxf_nrel = 0;
     while (i < n) {
         if (s[i] == '\n') { line = line + 1; bol = 1; i = i + 1; continue; }

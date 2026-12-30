@@ -116,7 +116,7 @@ This index registers maintained design documents; the roadmap below tracks the r
 replaced plan moves to `archive/plans/` with a row in `archive/README.md`.
 
 - Direction: `plans/north-star.md`, `plans/quality-next.md`, `plans/test-strategy.md`; the layers of the test suite are in `tests/README.md`.
-- v0.5.161, modules: `plans/c-modules.md`, `plans/pragma-use-in-if.md` (not implemented: `#pragma cx use` inside `#if` is still refused).
+- v0.5.161, modules: `plans/c-modules.md`, `plans/pragma-use-in-if.md` (in v0.5.162).
 - v0.5.162 and later, memory safety: `plans/p7-safety-design.md`, `plans/p7-borrow-design.md`, `plans/check-native-entry.md`.
 - Library and threads: `plans/p9-libc-bridge.md`, `plans/threads-design.md`, `plans/cxrt-private-names.md`, `plans/p7-safedel-under.md`.
 - Calls, images and systems: `plans/indirect-call-abi.md`, `plans/o1-abi-matrix.md`, `plans/win64-unannotated-fnptr-abi-design.md`,
