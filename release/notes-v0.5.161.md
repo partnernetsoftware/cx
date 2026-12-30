@@ -2,10 +2,10 @@
 
 - **Version**: `v0.5.161`
 - **Pinned `cx-pkgs` commit**: `418220c9e9ff36ab5103cff44400d020cec7c282` (`std.lock.tsv`), unchanged from `v0.5.160`
-- Release tag: Pending
-- Release assets (six targets): Pending
-- Windows Authenticode signing: Pending
-- Final SHA-256 checksums: Pending
+- Release tag: `v0.5.161` -> `16093b882c84e4c42f9231fb1d8b7d3cd1c2b54e`
+- Release assets (six targets): `cx.com` (6938064 bytes), `SHA256SUMS.txt`, `cx.com.prov.tsv`
+- Windows Authenticode signing: Valid, O=PARTNERNET SOFTWARE PTY LTD; Microsoft RFC3161 2026-12-30T14:51:55.0690000Z; run 52772621419, attempt 1
+- Final SHA-256 checksums: `cx.com` `590de5876491d165436306d00b780a0dd48abfa370c20fe291d07dc6e3356d6c`; `SHA256SUMS.txt` `1ce084fbb4404458c6e75ea46f9f10d00e0a4f6c49cc1efeaacd42cb24dcb424`; `cx.com.prov.tsv` `6b23f29ab0d066276fb8bd3f938bc8e89625881930eb157af75f7b503a6644b8`
 
 `v0.5.161` completes **module isolation, module aliases, C modules, and `.cx` `#include` refusal**, and fixes three known issues from `v0.5.160` (`KI-159-01`, `KI-160-01`, and `KI-160-02`). The `cx-pkgs` pin is intentionally unchanged in `v0.5.161`; the 9-file transition list for existing `std`/`pkgs` `#include` bindings is scheduled to be cleared in `v0.5.162`.
 
