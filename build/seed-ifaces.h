@@ -428,9 +428,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 51717285d766baed -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_51717285d766baed
-#define CXIF_cx_tape_front_51717285d766baed
+/* CXIF v0 module cx_tape_front src-sha256 1677ba7a6f312c0f -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_1677ba7a6f312c0f
+#define CXIF_cx_tape_front_1677ba7a6f312c0f
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi, weak, no_stack_check, gnu_inline; int realigned; int text; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
@@ -521,6 +521,7 @@ enum { FE_THREADS = 1, FE_ALIGN_GREW = 2, FE_DARWIN_VOID_LIST = 4, FE_KERNEL_CAL
 void fe_set_no_bounds(int v);
 void tape_set_unit_vis(int (*see)(int, int), int (*supplied)(const char *), int (*header)(const char *), int (*includes)(int, int), int (*declares)(const char *, const char *), int (*named_type)(const char *, int));
 void tape_set_unit_place(int (*fn)(int));
+void tape_set_unit_functions(int (*home)(int, const char *, const char **), int (*alone)(int, const char *));
 const char *tape_win_posix_unavailable(const char *name, size_t len);
 int tape_win_posix_maybe(const char *src);
 void tape_win_posix_refuse(const char *name);

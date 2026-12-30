@@ -91,8 +91,13 @@ int cxm_inc[CXM_MAXU][CXM_MAXU]; int cxm_ninc[CXM_MAXU];
 /* renamed-CXIF path pool; cxm_inc[u][k] < 0 means cxm_renpool[-(x)-1] */
 char cxm_renpool[CXM_MAXU * CXM_MAXDECL][CXM_PATHW]; int cxm_nren;
 /* body-symbol rename: cxm_bodysrc[v] is a rewritten source of module v ("#define sym alias" head),
-   empty = compile the original source.  One rename per module (the common case). */
+   empty = compile the original source.  One rename per module (the common case).
+   Only for a compiler that takes every file on its own (cxm_separate, set by tools/cxcc.cx): cx reads all files as one
+   text, where such a macro would reach the names of the files that use the module, and asks cxm_fn_home instead. */
 char cxm_bodysrc[CXM_MAXU][CXM_PATHW];
+int cxm_separate;
+/* 1 + the first unit that names the functions of module v one by one, 0 for none (cxm_alone); cxm_named: a use names one */
+static int cxm_namer[CXM_MAXU]; static int cxm_named;
 /* `#pragma unisa export NAME[,NAME...]` of the unit being scanned (reset by every cxm_scan): the public names,
    and the line of each (cxm_expl).  cxm_modseen: the unit's `#pragma unisa module` line was already read. */
 cxm_s64 *cxm_exp; static int *cxm_expl; int cxm_nexp; int cxm_expcap; int cxm_modseen;
@@ -1233,6 +1238,7 @@ int cxm_adduse(int u, char *w, int n, int line, char *sym, int sn, char *alias, 
     cxm_cpyn(cxm_usym[u][cxm_nuse[u]], sym, sn, CXM_SYMW);
     cxm_cpyn(cxm_ualias[u][cxm_nuse[u]], alias, an, CXM_SYMW);
     cxm_nuse[u] = cxm_nuse[u] + 1;
+    if (sn > 0) cxm_named = 1;
     return 0;
 }
 /* a word on a directive line: the next run of non-blank bytes */
@@ -2126,12 +2132,6 @@ int cxm_scan(int u, int mode) {
     return 0;
 }
 
-const char *cxm_original_path(char *path) {
-    for (int i = 0; i < cxm_n; i++)
-        if (cxm_bodysrc[i][0] && cxm_eq(cxm_bodysrc[i], path)) return cxm_arg[i];
-    return path;
-}
-
 /* Slow error path: accept only an unambiguous physical declaration in its unit. */
 int cxm_static_definition_line(char *path, const char *name) {
     if (cxm_load(path, -1) != 0 || cxm_scan(-1, 2)) return 0;
@@ -2875,18 +2875,124 @@ int cxm_aliased(int w, int v, char *sym) {
    v (full import, or a symbol-level import that names SYM), or w reaches v
    transitively (a transitive symbol-level filter is not tracked). */
 int cxm_imports(int w, int v, char *sym) {
-    int k;
+    int k, direct = 0;
     if (w == v) return 1;
     k = 0;
     while (k < cxm_nuse[w]) {
         if (cxm_use[w][k] == v) {
             if (!cxm_usym[w][k][0]) return 1;
             if (cxm_eq(cxm_usym[w][k], sym)) return 1;
-            return 0;
+            direct = 1;
         }
         k = k + 1;
     }
-    return cxm_reach[w][v];
+    return !direct && cxm_reach[w][v];
+}
+/* 1 when module v has the public function NAME */
+static int cxm_hasfn(int v, char *name) {
+    int i = cxm_hd[cxm_hv(name)];
+    while (i) {
+        i = i - 1;
+        if (cxm_symu[i] == v && cxm_symk[i] == 0 && cxm_eq(cxm_sym[i], name)) return 1;
+        i = cxm_hn[i];
+    }
+    return 0;
+}
+/* 1 when unit w uses module v itself; whole: with every public name */
+static int cxm_direct(int w, int v, int whole) {
+    int k = 0;
+    while (k < cxm_nuse[w]) { if (cxm_use[w][k] == v && (!whole || !cxm_usym[w][k][0])) return 1; k = k + 1; }
+    return 0;
+}
+/* 1 when the function NAME of module v belongs to that module alone and other units reach it only by cxm_fn_home: a unit
+   names the functions of v one by one, and has no use of this one without an alias.  The program may then have another
+   function of that name. */
+int cxm_alone(int v, char *name) {
+    int w;
+    if (!cxm_named || v < 0 || v >= cxm_n) return 0;
+    w = cxm_namer[v] - 1;
+    return w >= 0 && cxm_hasfn(v, name) && !cxm_usesfn(w, v, name);
+}
+/* The module of the function that NAME means in unit w, with its name there in *REAL, or -1 when it is no alias and no
+   function of one module alone. */
+int cxm_fn_home(int w, char *name, char **real) {
+    int k, v;
+    if (!cxm_named || w < 0 || w >= cxm_n) return -1;
+    k = 0;
+    while (k < cxm_nuse[w]) {
+        if (cxm_ualias[w][k][0] && cxm_eq(cxm_ualias[w][k], name)) { *real = cxm_usym[w][k]; return cxm_use[w][k]; }
+        k = k + 1;
+    }
+    *real = name;
+    k = 0;
+    while (k < cxm_nuse[w]) {
+        v = cxm_use[w][k];
+        if ((!cxm_usym[w][k][0] || cxm_eq(cxm_usym[w][k], name)) && cxm_alone(v, name)) return v;
+        k = k + 1;
+    }
+    v = 0;
+    while (v < cxm_n) { if (cxm_reach[w][v] && !cxm_direct(w, v, 0) && cxm_alone(v, name)) return v; v = v + 1; }
+    return -1;
+}
+/* The same for a name that a C file only declares, in which no use can stand: the function that NAME means by the uses of
+   any unit.  -2 when it means two functions, which is said here if SAY. */
+int cxm_alias_home(char *name, char **real, int say) {
+    int u = 0, k, v, home = -1, at = 0, line = 0;
+    char *a, *s;
+    if (!cxm_named) return -1;
+    while (u < cxm_n) {
+        k = 0;
+        while (k < cxm_nuse[u]) {
+            v = cxm_use[u][k]; a = cxm_ualias[u][k]; s = cxm_usym[u][k];
+            if (!a[0] && !s[0]) s = name;
+            if (!cxm_eq(a[0] ? a : s, name) || (!a[0] && !cxm_alone(v, name))) { k = k + 1; continue; }
+            if (home >= 0 && (v != home || !cxm_eq(s, *real))) {
+                if (!say) return -2;
+                cxm_start(u, cxm_uline[u][k]); cxm_m("a C file calls "); cxm_m(name); cxm_m(", which is "); cxm_m(cxm_name[v]);
+                cxm_m("::"); cxm_m(s); cxm_m(" here and "); cxm_m(cxm_name[home]); cxm_m("::"); cxm_m(*real);
+                cxm_m(" at "); cxm_m(cxm_arg[at]); cxm_m(":"); cxm_md(line); cxm_fail();
+                return -2;
+            }
+            home = v; *real = s; at = u; line = cxm_uline[u][k];
+            k = k + 1;
+        }
+        u = u + 1;
+    }
+    return home;
+}
+/* An alias is an identifier that means one thing in its unit. */
+static int cxm_aliaschk(int u, int k) {
+    static char *const keyword[] = {"break", "case", "continue", "default", "do", "else", "for", "goto", "if", "return", "switch",
+        "while", "_Alignas", "_Alignof", "_Atomic", "_Generic", "_Static_assert", "__asm", "__asm__", "__typeof", "__typeof__",
+        "__alignof", "__alignof__", "__attribute", "__attribute__", "__signed"}; /* those that cxm_kw does not know */
+    char *a = cxm_ualias[u][k]; int i, bad = (a[0] >= '0' && a[0] <= '9') || cxm_kw(a, cxm_len(a));
+    i = 0; while (a[i]) { if (!cxm_idch(a[i] & 255)) bad = 1; i = i + 1; }
+    i = 0; while (i < (int)(sizeof keyword / sizeof keyword[0])) { if (cxm_eq(a, keyword[i])) bad = 1; i = i + 1; }
+    if (bad) { cxm_start(u, cxm_uline[u][k]); cxm_m("bad alias \""); cxm_m(a); cxm_m("\""); return cxm_fail(); }
+    i = 0;
+    while (i < cxm_nuse[u]) {
+        int v = cxm_use[u][i], same = v == cxm_use[u][k];
+        char *s = cxm_usym[u][i], *b = cxm_ualias[u][i];
+        if (i < k && cxm_eq(b, a) && !(same && cxm_eq(s, cxm_usym[u][k]))) {
+            cxm_start(u, cxm_uline[u][k]); cxm_m("alias "); cxm_m(a); cxm_m(" is that of "); cxm_m(cxm_name[v]); cxm_m("::"); cxm_m(s);
+            cxm_m(" at line "); cxm_md(cxm_uline[u][i]); return cxm_fail();
+        }
+        if (!b[0] && (!s[0] || cxm_eq(s, a)) && cxm_hasfn(v, a) && !(same && cxm_eq(a, cxm_usym[u][k]))) {
+            cxm_start(u, cxm_uline[u][k]); cxm_m("alias "); cxm_m(a); cxm_m(" is a function of "); cxm_m(cxm_name[v]);
+            cxm_m(", used at line "); cxm_md(cxm_uline[u][i]); return cxm_fail();
+        }
+        i = i + 1;
+    }
+    i = cxm_hd[cxm_hv(a)];
+    while (i) {
+        i = i - 1;
+        if (cxm_symu[i] == u && cxm_symk[i] != 1 && cxm_symk[i] < 4 && cxm_eq(cxm_sym[i], a)) {
+            cxm_start(u, cxm_syml[i]); cxm_m(a); cxm_m(" is the alias of "); cxm_m(cxm_name[cxm_use[u][k]]); cxm_m("::"); cxm_m(cxm_usym[u][k]);
+            cxm_m(" at line "); cxm_md(cxm_uline[u][k]); return cxm_fail();
+        }
+        i = cxm_hn[i];
+    }
+    return 0;
 }
 /* module v shows the type or macro NAME to a use of that name: it lists it, or has no list and declares the type */
 static int cxm_shows(int v, char *name) {
@@ -2919,6 +3025,7 @@ int cxm_usechk(void) {
                     cxm_start(u, cxm_uline[u][k]); cxm_m("module "); cxm_m(cxm_name[v]); cxm_m(" does not export "); cxm_m(cxm_usym[u][k]);
                     cxm_m(" (used by "); cxm_m(cxm_arg[u]); cxm_m(")"); return cxm_fail();
                 }
+                if (cxm_ualias[u][k][0] && cxm_aliaschk(u, k)) return 1;
             }
             k = k + 1;
         }
@@ -3172,7 +3279,7 @@ int cxm_checkcalls(void) {
    0 with cxm_n units (cxm_arg[u] is the path to compile, the given string for a command-line unit), 1 refused. */
 int cxm_plan_inner(char **paths, int n) {
     int u; int k; int t; int v; int r; int direct;
-    cxm_n = 0; cxm_on = 1; cxm_symreset(); cxm_nift = 0; cxm_ntopo = 0; cxm_nstk = 0; cxm_nren = 0;
+    cxm_n = 0; cxm_on = 1; cxm_symreset(); cxm_nift = 0; cxm_ntopo = 0; cxm_nstk = 0; cxm_nren = 0; cxm_named = 0;
     cxm_rootn = n;
     u = 0;
     while (u < n) {
@@ -3186,7 +3293,7 @@ int cxm_plan_inner(char **paths, int n) {
     cxm_n = n;
     u = 0;
     while (u < cxm_n) {                              /* breadth-first: the list grows while it is walked */
-        cxm_full[u][0] = 0; cxm_typ[u][0] = 0; cxm_ninc[u] = 0; cxm_color[u] = 0; cxm_bodysrc[u][0] = 0;
+        cxm_full[u][0] = 0; cxm_typ[u][0] = 0; cxm_ninc[u] = 0; cxm_color[u] = 0; cxm_bodysrc[u][0] = 0; cxm_namer[u] = 0;
         k = 0; while (k < CXM_MAXU) { cxm_reach[u][k] = 0; k = k + 1; }
         if (cxm_iscx[u]) {
             r = cxm_load(cxm_arg[u], u);
@@ -3252,7 +3359,8 @@ int cxm_plan_inner(char **paths, int n) {
                         k = k + 1;
                     }
                     if (direct) {
-                        if (full) {
+                        if (!full && !cxm_namer[v]) cxm_namer[v] = u + 1;
+                        if (full || !cxm_separate) {
                             cxm_inc[u][cxm_ninc[u]] = 2 * v + 1; cxm_ninc[u] = cxm_ninc[u] + 1;
                         } else if (anysym) {
                             k = 0;
