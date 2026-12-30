@@ -3325,6 +3325,18 @@ static int cxm_typepub(int v, char *key) {
     }
     return 0;
 }
+/* module v keeps the enumeration constant NAME to itself: 1, and 2 when unit w has a function of that name from a module that it uses */
+int cxm_constant_private(int w, int v, char *name) {
+    int k;
+    if (!cxm_haslist[v] || cxm_typepub(v, name)) return 0;
+    k = 0;
+    while (k < cxm_nuse[w]) {
+        if (cxm_usym[w][k][0] && cxm_ualias[w][k][0] ? cxm_eq(cxm_ualias[w][k], name) && cxm_hasfn(cxm_use[w][k], cxm_usym[w][k])
+                                                     : cxm_usesfn(w, cxm_use[w][k], name) && cxm_hasfn(cxm_use[w][k], name)) return 2;
+        k = k + 1;
+    }
+    return 1;
+}
 /* the type KEY of units a and b: 1 only a shows it, 2 only b does, 3 neither, 4 both do, 0 one of them does not declare it */
 int cxm_type_rank(int a, int b, const char *key) {
     int i, has = 0; char k[CXM_SYMW];
@@ -3341,6 +3353,8 @@ int cxm_type_rank(int a, int b, const char *key) {
     return a ? (b ? 0 : 1) : b ? 2 : 3;
 }
 const char *cxm_unit_module(int u) { return cxm_name[u]; }
+/* unit u is a file of the command and lists no exports: such files have the functions of each other without a declaration */
+int cxm_open(int u) { return !cxm_lib[u] && !cxm_haslist[u]; }
 int cxm_collisions(void) {
     int a; int b; int w; int seen; int nb; int i;
     a = 0;
