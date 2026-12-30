@@ -4,11 +4,11 @@
 
 | Field | Value |
 |---|---|
-| Active | `v0.5.160` (in development) |
-| Latest released | `v0.5.159` ([release notes](release/notes-v0.5.159.md)) |
+| Active | `v0.5.161` (in development) |
+| Latest released | `v0.5.160` ([release notes](release/notes-v0.5.160.md)) |
 | Logic arm (`cx.com`) | Active default (`~/.local/share/cx-lgc/<tag>/cx.com`) |
 | NN arm (`cx-nn.com`) | Paused (no active release target) |
-| Spec version | Current (`v0.5.160`; history lives in `release/` and `git log`) |
+| Spec version | Current (`v0.5.161`; history lives in `release/` and `git log`) |
 
 Single source for what cx is, where things are, what is done and what is next. Rules for agents
 are in `AGENTS.md`. Product vision and positioning: `docs/BLUEPRINT.md` (this file wins on
@@ -114,5 +114,6 @@ Historical releases through `v0.5.155` are archived in `release/notes-v*.md` and
 
 | Version | Scope | Exit gate |
 |---|---|---|
-| v0.5.159 | Released: Public known issues fixed; Tape is the only back end on all six targets | Signed public assets verified |
-| v0.5.160 | Active: Put the module structure (layers, libraries, packages) in order | Module tests and the full gates on the six targets |
+| v0.5.160 | Released: Three silent faults of v0.5.159 fixed; modules export types, constants and macros | Signed public assets verified |
+| v0.5.161 | Active: Complete module isolation and import aliases | Module tests and the full gates on the six targets |
+| v0.5.162 | Planned: Memory safety: code is safe by default, with small `unsafe` blocks | Safety tests and the full gates on the six targets |
