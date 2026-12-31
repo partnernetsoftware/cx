@@ -103,6 +103,7 @@ fall into any of the following groups:
 - Calling a `void` function in certain expression contexts is refused on `default x86_64` (planned fix `v0.5.159`).
 - `const`-qualified pointer typedefs (`const Text`) in certain declarations are refused on `default arm64` (planned fix `v0.5.159`).
 - See `release/known-issues-v0.5.158.md` for the complete list of remaining open known issues and workarounds.
+- KI-162-01: under `#pragma cx safe`, a `case` or `default` label inside a loop of its `switch` can hide a read of a local variable that was not written: there is no `CXM-E293`. Give the variable a value at its declaration. Details: `release/known-issues-v0.5.158.md`.
 
 ## Platform status (auto-generated from run 52070511633)
 
