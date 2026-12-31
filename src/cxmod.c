@@ -143,6 +143,9 @@ int cxm_funit; int cxm_rootn;
 #define CXM_LOCS_INIT 4096
 cxm_s64 *cxm_locn; int *cxm_locu; int cxm_nloc; int cxm_loccap;
 int cxm_badcalls;
+enum { CXM_MISS_ALIAS, CXM_MISS_CALL, CXM_MISS_USE }; /* q::name; a call of the plain name; #pragma cx use module::name */
+int cxm_missing(int owner, const char *path, int line, const char *said, const char *name, int way);
+int cxm_missed(void);
 int cxm_tokb; int cxm_tokl;
 
 int cxm_len(char *s) { int n; n = 0; while (s[n]) n = n + 1; return n; }
@@ -3437,8 +3440,8 @@ int cxm_usechk(void) {
                         cxm_ntalias = cxm_ntalias + 1;
                     }
                 } else if (i) {
-                    cxm_start(u, cxm_uline[u][k]); cxm_m("module "); cxm_m(cxm_name[v]); cxm_m(" does not export "); cxm_m(cxm_usym[u][k]);
-                    cxm_m(" (used by "); cxm_m(cxm_arg[u]); cxm_m(")"); return cxm_fail();
+                    if (cxm_missing(v, cxm_arg[u], cxm_uline[u][k], "", cxm_usym[u][k], CXM_MISS_USE)) return 1;
+                    k = k + 1; continue;
                 }
                 if (cxm_ualias[u][k][0] && cxm_aliaschk(u, k)) return 1;
             } else if (cxm_isqual(u, k)) {
@@ -3450,7 +3453,7 @@ int cxm_usechk(void) {
         }
         u = u + 1;
     }
-    return 0;
+    return cxm_missed();
 }
 /* module v, which declares the type KEY (a tag with its keyword), shows it to other files: it lists the name or has no list */
 static int cxm_typepub(int v, char *key) {
@@ -3637,6 +3640,84 @@ int cxm_private_fn(int u, char *nm) {
     }
     return own ? 1 + other : 0;
 }
+/* ---- names that a module does not export ---- */
+/* One use of the program in PATH:LINE for each name; said: how the program writes it, empty in the message
+   for a C module; way: CXM_MISS_*.  They are reported together, one message for each module. */
+typedef struct { int owner, line, way, done; char *path, *said, *name; } CxmMiss;
+static CxmMiss *cxm_miss;
+static int cxm_nmiss, cxm_misscap;
+/* the names A and B, called without a declaration, belong to the same modules */
+static int cxm_same_owners(char *a, char *b) {
+    int i = 0;
+    while (i < cxm_n) { if (!cxm_private_fn(i, a) != !cxm_private_fn(i, b)) return 0; i = i + 1; }
+    return 1;
+}
+/* Keep a use for cxm_missed; a name that is there already stays at its first place. */
+int cxm_missing(int owner, const char *path, int line, const char *said, const char *name, int way) {
+    for (int i = 0; i < cxm_nmiss; i++)
+        if (cxm_miss[i].owner == owner && cxm_eq(cxm_miss[i].name, (char *)name)) return 0;
+    if (cxm_nmiss == cxm_misscap) {
+        int cap = cxm_misscap ? cxm_misscap * 2 : 16;
+        CxmMiss *grown = (CxmMiss *)realloc(cxm_miss, (size_t)cap * sizeof *grown);
+        if (!grown) { cxm_start(-1, 0); cxm_m("out of memory"); return cxm_fail(); }
+        cxm_miss = grown; cxm_misscap = cap;
+    }
+    int np = cxm_len((char *)path) + 1, ns = cxm_len((char *)said) + 1, nn = cxm_len((char *)name) + 1;
+    char *text = (char *)malloc((size_t)(np + ns + nn));
+    if (!text) { cxm_start(-1, 0); cxm_m("out of memory"); return cxm_fail(); }
+    CxmMiss *m = &cxm_miss[cxm_nmiss++];
+    m->owner = owner; m->line = line; m->way = way; m->done = 0;
+    m->path = text; m->said = text + np; m->name = text + np + ns;
+    memcpy(m->path, path, (size_t)np); memcpy(m->said, said, (size_t)ns); memcpy(m->name, name, (size_t)nn);
+    return 0;
+}
+/* Report what cxm_missing kept and forget it: 1 when there was something. */
+int cxm_missed(void) {
+    int any = cxm_nmiss > 0;
+    for (int i = 0; i < cxm_nmiss; i++) {
+        CxmMiss *m = &cxm_miss[i];
+        int more = 0, left = 0;
+        if (m->done) continue;
+        for (int j = i + 1; j < cxm_nmiss; j++) {
+            CxmMiss *o = &cxm_miss[j];
+            if (!o->done && o->owner == m->owner && (m->way != CXM_MISS_CALL || cxm_same_owners(m->name, o->name))) { o->done = 2; more = more + 1; }
+        }
+        cxm_start(-1, 0); cxm_m(m->path); cxm_m(":"); cxm_md(m->line);
+        if (m->way == CXM_MISS_CALL) cxm_m(more ? ": call to undeclared functions " : ": call to undeclared function ");
+        else if (m->way == CXM_MISS_USE) { cxm_m(": module "); cxm_m(cxm_name[m->owner]); cxm_m(" does not export "); }
+        else {
+            cxm_m(": CXM-module-name");
+            if (more) { cxm_m(": "); cxm_m(cxm_name[m->owner]); cxm_m(" does not export "); }
+            else {
+                cxm_m(m->said[0] ? " " : ": ");
+                if (m->said[0] && !cxm_eq(m->said, m->name)) { cxm_m(m->said); cxm_m(": "); }
+            }
+        }
+        cxm_m(m->name);
+        for (int j = i + 1; j < cxm_nmiss; j++) {
+            CxmMiss *o = &cxm_miss[j];
+            int near = cxm_eq(o->path, m->path);
+            if (o->done != 2) continue;
+            o->done = 1;
+            /* the end of the message needs room for the names of the modules */
+            if (left || cxm_nmsg + cxm_len(o->name) + (near ? 0 : cxm_len(o->path)) > 1500) { left = left + 1; continue; }
+            cxm_m(", "); cxm_m(o->name);
+            if (near && o->line == m->line) continue;
+            cxm_m(near ? " (line " : " ("); if (!near) { cxm_m(o->path); cxm_m(":"); }
+            cxm_md(o->line); cxm_m(")");
+        }
+        if (left) { cxm_m(" and "); cxm_md(left); cxm_m(" more"); }
+        if (m->way == CXM_MISS_USE) { cxm_m(" (used by "); cxm_m(m->path); cxm_m(")"); }
+        else if (m->way == CXM_MISS_CALL) {
+            cxm_m(" (private to "); cxm_m(cxm_name[m->owner]);
+            for (int k = m->owner + 1; k < cxm_n; k++) if (cxm_private_fn(k, m->name)) { cxm_m(" and "); cxm_m(cxm_name[k]); }
+            cxm_m(")");
+        } else if (!more) { cxm_m(" is not exported by "); cxm_m(cxm_name[m->owner]); }
+        cxm_fail();
+    }
+    while (cxm_nmiss) free(cxm_miss[--cxm_nmiss].path);
+    return any;
+}
 int cxm_base(char *p, char *out) {
 
     int n; int b;
@@ -3646,15 +3727,10 @@ int cxm_base(char *p, char *out) {
 }
 int cxm_callerr(int u, int line, char *nm, int owner) {
     char base[CXM_NAMEW]; char who[CXM_NAMEW]; int i; int pub;
-    cxm_start(u, line);
     i = 0; pub = 0;
     while (i < cxm_nsym) { if (cxm_symu[i] == owner && (cxm_symk[i] == 0 || cxm_symk[i] == 2) && cxm_eq(cxm_sym[i], nm)) pub = 1; i = i + 1; }
-    if (!pub) {
-        cxm_m("call to undeclared function "); cxm_m(nm); cxm_m(" (private to "); cxm_m(cxm_name[owner]);
-        i = owner + 1;
-        while (i < cxm_n) { if (cxm_private_fn(i, nm)) { cxm_m(" and "); cxm_m(cxm_name[i]); } i = i + 1; }
-        cxm_m(")"); return cxm_fail();
-    }
+    if (!pub) return cxm_missing(owner, cxm_arg[u], line, "", nm, CXM_MISS_CALL);
+    cxm_start(u, line);
     cxm_m("call to undeclared function "); cxm_m(nm); cxm_m(" (declared in ");
     if (cxm_lib[owner] && cxm_name[owner][0]) cxm_m(cxm_name[owner]);
     else { cxm_base(cxm_arg[owner], who); cxm_m(who); }
@@ -3778,7 +3854,7 @@ int cxm_checkcalls(void) {
         }
         u = u + 1;
     }
-    return cxm_badcalls;
+    return cxm_missed() || cxm_badcalls;
 }
 /* ---- CX-M-6: a .cx file has no #include ---- */
 /* An #include, #include_next or #import with the operand ARG stands at LINE of PATH, which is unit u or a file that it
@@ -4488,18 +4564,15 @@ static int cm_signatures(int u) {
 
 /* ---- names ---- */
 #define CM_PREFIX "__cxm"
-/* The new spelling of entry d.  The name tables of the back ends hold 63 characters: a longer one keeps its start and
-   ends with a hash of the whole, so that two long names never become one. */
-static int cm_new(int d) {
-    CmName *n = &cm_n[d];
-    if (n->text >= 0) return n->text;
-    char out[80], *s = cm_s + cm_t[n->tok].at;
-    int l = cm_t[n->tok].len, k = 0;
-    if (!cm_grow((void **)&cm_pool, &cm_cp, cm_np + 80, 1)) return -1;
+/* The new spelling, at OUT with room for 80, of the name of L characters at S in unit u; its size with the 0.  The name
+   tables of the back ends hold 63 characters: a longer one keeps its start and ends with a hash of the whole, so that two
+   long names never become one. */
+static int cm_spell(char *out, int u, const char *s, int l) {
+    int k = 0;
     for (const char *p = CM_PREFIX; *p; p++) out[k++] = *p;
-    if (n->unit >= 100) out[k++] = (char)('0' + n->unit / 100);
-    if (n->unit >= 10) out[k++] = (char)('0' + n->unit / 10 % 10);
-    out[k++] = (char)('0' + n->unit % 10); out[k++] = '_';
+    if (u >= 100) out[k++] = (char)('0' + u / 100);
+    if (u >= 10) out[k++] = (char)('0' + u / 10 % 10);
+    out[k++] = (char)('0' + u % 10); out[k++] = '_';
     int room = 62 - k, keep = l <= room ? l : room - 17;
     for (int i = 0; i < keep; i++) out[k++] = s[i];
     if (keep < l) {
@@ -4509,9 +4582,22 @@ static int cm_new(int d) {
         for (int i = 60; i >= 0; i -= 4) out[k++] = "0123456789abcdef"[h >> i & 15];
     }
     out[k++] = 0;
+    return k;
+}
+/* the new spelling of entry d */
+static int cm_new(int d) {
+    CmName *n = &cm_n[d];
+    if (n->text >= 0) return n->text;
+    if (!cm_grow((void **)&cm_pool, &cm_cp, cm_np + 80, 1)) return -1;
     n->text = cm_np;
-    memcpy(cm_pool + cm_np, out, (size_t)k); cm_np += k;
+    cm_np += cm_spell(cm_pool + cm_np, n->unit, cm_s + cm_t[n->tok].at, cm_t[n->tok].len);
     return n->text;
+}
+/* 1 when v is a C module that does not list NAME: if v has the name, its text has it as OUT, with room for 80 */
+int cxm_c_private(int v, const char *name, char *out) {
+    if (!cxm_cmod[v] || cxm_hasfn(v, (char *)name) || cxm_shows(v, (char *)name, 0)) return 0;
+    cm_spell(out, v, name, cxm_len((char *)name));
+    return 1;
 }
 static int cm_edit(int t, int text) {
     if (text < 0 || !cm_grow((void **)&cm_e, &cm_ce, cm_ne + 1, sizeof *cm_e)) return 0;
@@ -4534,7 +4620,7 @@ static int cm_uses(int w, int d, int *k) {
     return 0;
 }
 /* The public name of a C module that token T of unit w means by an alias, of its own or of the module; -1: none, or no alias
-   of a C module; -2 after a message: the module does not export the name */
+   of a C module; -2: the module does not export the name, which cxm_missing keeps */
 static int cm_alias(int w, int t) {
     char word[2 * CXM_SYMW + 8];
     const char *rest;
@@ -4548,9 +4634,12 @@ static int cm_alias(int w, int t) {
     if (v < 0 || !cxm_cmod[v]) return -1;
     int d = cm_find(v, rest, cxm_len((char *)rest), tag);
     if (d >= 0 && cm_n[d].flags & CM_PUBLIC) return d;
-    cm_at(cm_t[t].at, "CXM-module-name: ");
-    cxm_m((char *)rest); cxm_m(" is not exported by "); cxm_m(cxm_name[v]);
-    cxm_fail();
+    char where[CXM_PATHW + 16];
+    int n = cm_where(cm_t[t].at, where, sizeof where) ? cxm_len(where) : 0, line = 0;
+    while (n > 0 && where[n - 1] != ':') n--;
+    for (int i = n; n && where[i]; i++) line = line * 10 + where[i] - '0';
+    where[n ? n - 1 : 0] = 0;
+    cxm_missing(v, where, line, "", rest, CXM_MISS_ALIAS);
     return -2;
 }
 /* The public name d of a C module and what .cx modules have by that name.  A file that sees both means the public one, which
@@ -4594,7 +4683,6 @@ static int cm_clashes(int units, const int *orig) {
         for (k = 0; k < cxm_nuse[b]; k++) aliases = aliases || (cxm_cmod[cxm_use[b][k]] && cxm_ualias[b][k][0]);
         for (int t = cm_first[p]; aliases && t < cm_first[p + 1]; t++) {
             int d = cm_t[t].kind == CM_ID && cm_t[t].how != CM_MEMBER ? cm_alias(b, t) : -1;
-            if (d == -2) return 1;
             if (d >= 0) cm_flag(d, CM_RENAME);
         }
         if (!cxm_cmod[b]) continue;

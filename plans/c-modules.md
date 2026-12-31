@@ -74,7 +74,8 @@ the compile stops before code generation, exit code 1, with the file and line.
   `export struct NAME`; a typedef name. Exporting an `enum` exports its constants.
   A name that is not defined is refused, as for `.cx` modules today.
 - **B6a.** `use PKG.NAME as q` and `use PKG.NAME::f as g` work as with a `.cx` module, for functions, types, tags and enum
-  constants. Behind `q::` a name that the module does not export is refused with its file and line: `CXM-module-name`.
+  constants. Behind `q::` a name that the module does not export is refused with its file and line: `CXM-module-name`. Several names
+  of one module make one message with the line of each, as do plain calls of functions that a module keeps to itself.
 - **B6b.** A type, tag, constant, macro or function that a `.cx` module keeps to itself never stands in front of a public name
   of a C module, in either order of the uses and also when it comes through another module. When both are public,
   the file that writes the name is refused, also when they are declared alike: `NAME is exported by both A and B`; a public macro beside a public constant, type or
