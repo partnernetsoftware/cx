@@ -2,10 +2,10 @@
 
 - **Version**: `v0.5.162`
 - **Pinned `cx-pkgs` commit**: `f43b042224c74e708c61d62167b16f1a53722725` (`std.lock.tsv`); it was `418220c9` in `v0.5.161`
-- Release tag: Pending
-- Release assets (six targets): Pending
-- Windows Authenticode signing: Pending
-- Final SHA-256 checksums: Pending
+- Release tag: `v0.5.162` -> `dc2e19e5ee3693555e102ecc0f1c8c3c394f849b`
+- Release assets (six targets): `cx.com` (7101536 bytes), `SHA256SUMS.txt`, `cx.com.prov.tsv`
+- Windows Authenticode signing: Valid, O=PARTNERNET SOFTWARE PTY LTD; Microsoft RFC3161 2026-12-31T02:37:19.3710000Z; run 52887483086, attempt 1
+- Final SHA-256 checksums: `cx.com` `97b9f4e87dbcd73e731949c83c62bf1514575418db9cac7e731867de6f0e2693`; `SHA256SUMS.txt` `8366ca451da7817fab245ee0756f717c1caa4fdbcf2e9c9aa81cb660e6be0966`; `cx.com.prov.tsv` `83e8d850955e4f43182839d67cbb8f58bd2e0c173f32cc819bffbb70a762fbb4`
 
 `v0.5.162` starts the memory safety work: fewer correct programs refused, `--check` on Windows, and bounds checks that stay on inside `unsafe { }`. It also repairs wrong results and false refusals of `v0.5.161`.
 
