@@ -1,7 +1,13 @@
 # No gcc, no clang
 
-Owner, 2026-12-31, said twice: cx does not use gcc or clang any more; it grows by its own means. This page says what that covers, what takes the place of each use, and
-when. It is about our own work: building, testing and measuring `cx`. That users can compile C with cx is not affected.
+Owner, 2026-12-31, said twice: cx does not use gcc or clang any more; it grows by its own means. On 2027-01-01 the owner added: nothing but `cx-gcc.com` and
+`cx-clang.com` may still use them. This page says what that covers, what takes the place of each use, and when. It is about our own work: building, testing and
+measuring `cx`. That users can compile C with cx is not affected.
+
+**The one exception** is the product itself: `cx-gcc.com` and `cx-clang.com` hand `.cx` sources to the gcc or clang of the user (`docs/HOST-DRIVERS.md`). Their
+sources (`tools/cxcc.cx`, `tools/gcc_cx.cx`, `tools/clang_cx.cx`, `tools/build-cxcc-host.cx`, `tools/build-cxcc-ape.cx`), their tests
+(`tests/conform/check-host-drivers.cx`, `tests/conform/check-host-arm64.cx`) and the rows of `tools/check-run-cache.cx` that run them may start gcc and clang. They run in jobs of
+their own. No other gate waits for them or takes a result from them.
 
 ## Where they are used today
 
@@ -10,8 +16,8 @@ Counted at `be9a4d65` (the first v0.5.164 train), by name in the files:
 | Use | Size | What takes its place | Version |
 |---|---|---|---|
 | A. The host compiler builds our own checks (`@host` in `facts/prepush-gates.tsv`) | 20 gates; 39 files contain `__cx__` | cx builds them. A file has one form, for cx; rule A6d of `plans/c-modules.md` ends | v0.5.165 |
-| B. A first compiler is built from the sources by gcc and by clang (`seed-build`, `ddc`, `modsys-p0-bootstrap.yml`) | 2 gates, 1 workflow | The signed release before this one is the seed, as it is in `build/bootstrap-pin.tsv` already. Instead of gcc against clang: two older releases of our own that are far apart each build the same sources, and the third generation has to be the same bytes | v0.5.165 |
-| C. gcc says what the right result of a test is (`tape-e2e`, `check-diff-oracle`, `check-c99-conform`, `check-gen-cprog` and others) | among the 37 tools and 78 files of `tests/` that name one of them | The result is written down in the repository. For the cases of today it is recorded once, with the versions of both compilers and only where they agree. A new case states its result and the paragraph of C99 it comes from, or checks itself | v0.5.166 |
+| B. A first compiler is built from the sources by gcc and by clang (`c-bootstrap`, `ddc`, `seed-build`, `seed-ifaces`, `modsys-p0-bootstrap.yml`; `tools/build-win-host.cx` with zig) | 4 gates, 1 workflow, 1 tool | The signed release before this one is the seed, as it is in `build/bootstrap-pin.tsv` already. Instead of gcc against clang: two older releases of our own that are far apart each build the same sources, and the third generation has to be the same bytes | v0.5.165 |
+| C. gcc says what the right result of a test is (`tape-e2e`, `check-diff-oracle`, `check-c99-conform`, `check-gen-cprog` and others) | 28 tools and tests | The result is written down in the repository, see "Use C" below. A new case states its result and the paragraph of C99 it comes from, or checks itself | v0.5.165 |
 | D. Speed is given against `gcc -O2` (`prd.md`, sections 1 and 3) | a few numbers | The published numbers stay as history. From now on speed is compared with our own last release and with the reference release | v0.5.165 |
 
 ### Use B: two old releases instead of two foreign compilers
@@ -30,16 +36,32 @@ built by one another, so a change that hides in a compiler and copies itself cou
 3. **The gate can go red.** One changed byte in the first generation of either side, and one changed source line on one side only,
    each make it fail.
 
+### Use C: the results are recorded without another run of gcc
+
+A gate of use C is green only when cx and gcc gave the same result for every case. So on a commit where these gates are green, the output of cx **is** the output that gcc
+gave, and cx can write it down. No new run of gcc is needed.
+
+1. **Record.** On one commit with all lanes green, cx writes the exit code and the output of each case, for each target on its own machine. The file names the commit and
+   the numbers of the runs that compared it with gcc or clang. Such a result is as good as the comparison was.
+2. **What gcc did not confirm is not recorded as confirmed.** Cases that are skipped, refused or listed as a known difference keep their mark. Cases of a tool that no gate runs, or
+   that runs its self-test only, have no comparison behind them: such a case gets its result from the text of C99, or it is left out by name with a reason.
+3. **Values that change are not frozen.** Addresses, times, process numbers and values of the system's headers are checked by a rule of the test, not by recorded text.
+4. **Generated programs.** The seeds of today are recorded. A new seed is compared between v0.5.158, which has other back ends, and the compiler under test, and on the
+   emulated targets.
+5. **The gate can go red.** One changed byte in a recorded result makes the gate fail.
+
+The records of macOS and Windows are the same ones the emulated screen compares with.
+
 ## Rules
 
 1. From v0.5.164 on, no new use. A table names every file that starts gcc, clang or `cc`, with the use (A to D) and the version in which it ends. It only gets shorter; a gate
    compares it with the tree.
 2. A use ends only when its replacement has run beside it once and found the same: the same verdict for every case, the same red for every mutant. No case is dropped because
    gcc was needed for it.
-3. At the end of v0.5.166 the table is empty and the gate refuses any start of a foreign compiler, on hosted machines too: the jobs run with a `PATH` without one.
+3. At the end of v0.5.165 the table holds the exception and nothing else, and the gate refuses any other start of a foreign compiler, on hosted machines too: all other jobs run with a `PATH` without one.
 4. The release criterion does not change.
 5. It holds from today for work by hand, too: spot checks, trials, reviews and measurements are made with cx, its earlier releases, Tape and the emulators of `cx-pkgs`. The only
-   runs of gcc or clang that are left are those of the table, until each one ends, and the one run that records the results of use C.
+   runs of gcc or clang that are left are those of the table, until each one ends.
 
 ## What we lose, and what stands in for it
 

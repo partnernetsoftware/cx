@@ -40,9 +40,19 @@ the compile stops before code generation, exit code 1, with the file and line.
   file, `double add(double, double);` in a `.cx` file is compiled without a word and gives 0 (measured with v0.5.162).
   A declaration of a function that the same file defines further down stays allowed. The rule looks at the meaning, not at
   the word: declared here, not defined here, and not from a module.
-- **A6a.** Steps: v0.5.164 makes the exact list for `cx`, `cx-pkgs` and `moltbaby`, and `cx check` warns; the library moves
-  its declarations into C modules; when the three repositories have none left, the next version refuses. The compiler's own
-  sources, which are several `.cx` files compiled together, become modules or stand in the list
+- **A6a.** Steps. v0.5.164 makes the exact list for `cx`, `cx-pkgs` and `moltbaby`, and `cx check` warns. Then the refusal
+  comes in two parts, so that it does not wait for the last of our own files:
+  1. *v0.5.166: the function is defined in a module of the same program*, a `.cx` or a C one, and the file does not `use` that
+     module. The compiler and `cx check` refuse it. The way out is one line, `#pragma cx use`, and nothing has to be written
+     first. The notes of v0.5.165 announce it.
+  2. *Every other function defined somewhere else*: in a file that is no module, or in the C library. `cx check` goes on
+     warning. The first release after `cx`, `cx-pkgs` and `moltbaby` have none left refuses it, and the notes of the version
+     before announce it.
+
+  A file that has the `use` and repeats the declaration is not refused: the function comes from the module, and the
+  compiler compares the two types (`CXM-declared-otherwise`).
+  When a source file becomes a module, the declarations of its functions in other files go in the same change.
+  The compiler's own sources, which are several `.cx` files compiled together, become modules or stand in the list
   `facts/declared-by-hand.tsv` with a version in which each entry ends. The gate `declared-by-hand` reads every arm of an
   `#if`, keeps that list equal to what the tree has, and refuses an entry whose version is reached. `extern` variables
   are counted apart. A `.c` file is not touched by A6; what it cannot reach is in B13.
