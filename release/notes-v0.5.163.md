@@ -2,30 +2,30 @@
 
 - **Version**: `v0.5.163`
 - **Pinned `cx-pkgs` commit**: `f43b042224c74e708c61d62167b16f1a53722725` (`std.lock.tsv`), the same as in `v0.5.162`
-- Release tag: Pending
-- Release assets (six targets): Pending
-- Windows Authenticode signing: Pending
-- Final SHA-256 checksums: Pending
+- Release tag: `v0.5.163` -> `719b27604e10291d6bc0b17ef28c4673d9018489`
+- Release assets (six targets): `cx.com` (7303632 bytes), `SHA256SUMS.txt`, `cx.com.prov.tsv`
+- Windows Authenticode signing: Valid, O=PARTNERNET SOFTWARE PTY LTD; Microsoft RFC3161 2026-12-31T13:15:23.5699999Z; run 52971009059, attempt 1
+- Final SHA-256 checksums: `cx.com` `5c7e2ae366a478e4984ee7d880d9a463faae9c1cb3c7e82107db5f6dd137a98a`; `SHA256SUMS.txt` `0188faa22809695ce3001365c1a5cee6c4a99acfee3f80aa58b84f0eaac87e6d`; `cx.com.prov.tsv` `c8a188adf958f6a1085532d8fc102519018b94279fe717f229ed17ddad7e33fb`
 
 `v0.5.163` closes two holes: a read that `#pragma cx safe` missed, and a way round the export list of a module. `cx check` now looks for memory faults in every `.cx` file. The checks of `#pragma cx safe` are much faster. The option `--via-tape` is gone.
 
 ## Who needs to recompile
 
 - A program with `#pragma cx safe` that has a `case` or `default` label inside a loop of its `switch` (`KI-162-01`). Compile it again to see whether it has a fault that older versions did not report. A program without such a fault does not change.
-- A `.cx` program that declares by hand a function of a module (`KI-162-02`). If the declaration goes round the export list or has another type, the program is refused now, see below.
+- A `.cx` program or a C module that declares by hand a function of a module (`KI-162-02`). If the declaration goes round the export list or has another type, the program is refused now, see below.
 
 ## What may stop building
 
 - **`--via-tape`**: refused with exit status 2 and `cx: --via-tape: the old back end was removed; Tape is the only one, and needs no option`. How to update: leave the option out. It has had no effect since `v0.5.159`. A script that must also run with `v0.5.158` has to pass it only there.
-- **A function of a module that the module does not export, declared by hand in a `.cx` file**: refused with `CXM-private-function`, also when the type in the declaration is right. Before, a declaration of the wrong type gave a wrong value without a message.
+- **A function of a module that the module does not export, declared by hand in a `.cx` file or in a C module**: refused with `CXM-private-function`, also when the type in the declaration is right. Before, a declaration of the wrong type gave a wrong value without a message.
 
   ```c
   #pragma cx use m
   extern int secret(int);              /* refused when the file uses secret */
   ```
 
-  How to update: export the function in the module (`#pragma cx export secret`), take the declaration out, and call it through `#pragma cx use m`. A declaration that nothing uses, and a module without an export list, are not refused. A plain C file still reaches such a function by a declaration.
-- **A function that a module exports, declared by hand with another type**: refused with `CXM-declared-otherwise`, the line and the module. Before, `extern double pub(double);` for `int pub(int)` gave 0 without a message. This also refuses declarations that happened to work, such as `int len(char *s);` for `int len(const char *s)`, `long long` for `long`, or a result declared `void`. How to update: take the declaration out; `#pragma cx use` brings the right one. The same type, also written as `size_t` for `unsigned long`, and an empty list `int f();` still build.
+  How to update: export the function in the module (`#pragma cx export secret`), take the declaration out, and call it through `#pragma cx use m`. A declaration that nothing uses, and a module without an export list, are not refused. A plain C file, one without `#pragma cx module`, still reaches such a function by a declaration.
+- **A function that a module exports, declared by hand with another type in a `.cx` file or in a C module**: refused with `CXM-declared-otherwise`, the line and the module. Before, `extern double pub(double);` for `int pub(int)` gave 0 without a message. This also refuses declarations that happened to work, such as `int len(char *s);` for `int len(const char *s)`, `long long` for `long`, or a result declared `void`. How to update: take the declaration out; `#pragma cx use` brings the right one. The same type, also written as `size_t` for `unsigned long`, and an empty list `int f();` still build.
 - **A program with `#pragma cx safe` whose fault was not seen before** (`KI-162-01`): refused with `CXM-E293`, `CXM-E294` or `CXM-E296`. How to update: write the variable on every path, or do not use the value after it was moved or freed.
 
 ## Added
