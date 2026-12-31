@@ -4,11 +4,11 @@
 
 | Field | Value |
 |---|---|
-| Active | `v0.5.162` (in development) |
-| Latest released | `v0.5.161` ([release notes](release/notes-v0.5.161.md)) |
+| Active | `v0.5.163` (in development) |
+| Latest released | `v0.5.162` ([release notes](release/notes-v0.5.162.md)) |
 | Logic arm (`cx.com`) | Active default (`~/.local/share/cx-lgc/<tag>/cx.com`) |
 | NN arm (`cx-nn.com`) | Paused (no active release target) |
-| Spec version | Current (`v0.5.162`; history lives in `release/` and `git log`) |
+| Spec version | Current (`v0.5.163`; history lives in `release/` and `git log`) |
 
 Single source for what cx is, where things are, what is done and what is next. Rules for agents
 are in `AGENTS.md`. Product vision and positioning: `docs/BLUEPRINT.md` (this file wins on
@@ -80,16 +80,17 @@ is improved there once is improved on every target. A correct result comes befor
   reproducibility (D8-D9), developer/agent ergonomics (D10-D11), and small compiler binary (D12).
 - Design rules: small, fast, modular, memory-safe; no user-facing inline assembly, `.s` assembler,
   `-S`, or `-c`.
-- **C stays behind a module.** C99 is hard to maintain because its pointers, headers and macros have no clear border. In cx, C99 code lives in `.c` modules (`#pragma cx module`, `#pragma cx export`), and `.cx` code reaches it only with `#pragma cx use`. Only exported names cross; macros and header names never do. The C library is no exception: what the implicit prelude does not have comes from a module that exports it, and the prelude does not grow to replace headers; the one exception is `jmp_buf`, `setjmp` and `longjmp` (rule A3b in `plans/c-modules.md`), which no module can hold. A `.cx` file must not contain `#include`; from v0.5.161 the compiler and `cx check` refuse it. From v0.5.162 there is no exception, also not for the library.
+- **C stays behind a module.** C99 is hard to maintain because its pointers, headers and macros have no clear border. In cx, C99 code lives in `.c` modules (`#pragma cx module`, `#pragma cx export`), and `.cx` code reaches it only with `#pragma cx use`. Only exported names cross; macros and header names never do. The C library is no exception: what the implicit prelude does not have comes from a module that exports it, and the prelude does not grow to replace headers; the one exception is `jmp_buf`, `setjmp` and `longjmp` (rule A3b in `plans/c-modules.md`), which no module can hold. A `.cx` file must not contain `#include`; from v0.5.161 the compiler and `cx check` refuse it. From v0.5.162 there is no exception, also not for the library. A `.cx` file also does not declare by hand a function that is defined somewhere else, with or without `extern`: it comes from a module (rule A6 in `plans/c-modules.md`; a warning from v0.5.164, then a refusal).
 
 ### Hard rules and who guards them
 
 | Hard rule | Guarded by |
 |---|---|
 | No `#include` in `.cx` files | The compiler and `cx check` in every `.cx` file, without a list of exceptions from `v0.5.162`; `tools/check-no-include.cx` (`no-include`) in our own repositories (`plans/c-modules.md`) |
+| No function declared by hand in `.cx` files (rule A6 in `plans/c-modules.md`) | Nobody yet. Planned: `cx check` warns from `v0.5.164`; the compiler refuses when `cx`, `cx-pkgs` and `moltbaby` have none left |
 | No `-include` CLI option | Compiler CLI (`unknown option or excess input: -include`) |
 | C99 code behind `.c` modules (`#pragma cx module`, `#pragma cx export`), reached only via `#pragma cx use` | The compiler from `v0.5.161`, with `tools/check-c-modules.cx` (`plans/c-modules.md`) |
-| `.cx` code is safe by default | Nobody yet: only a file with `#pragma cx safe` is checked. `v0.5.162` repairs the checker, `v0.5.163` warns, a later release refuses (`plans/p7-safety-design.md`) |
+| `.cx` code is safe by default | Nobody yet: only a file with `#pragma cx safe` is checked. `v0.5.162` repairs the checker, in `v0.5.163` `cx check` warns about what it proves wrong and counts what it cannot prove, `v0.5.165` brings the warning to ordinary builds, a later release refuses (`plans/p7-safety-design.md`) |
 | No user-facing inline assembly, `.s` assembler, `-S`, or `-c` | Compiler front end / CLI |
 | Tape is the only back end on all six targets | Compiler build + `tools/check-backend-split.cx` |
 | No silent wrong values (D3) across six targets | `tools/check-diff-oracle.cx`, `tools/check-syntax-matrix.cx`, `tools/check-tcc-oracle.cx`, native 6-target CI |
@@ -122,19 +123,32 @@ replaced plan moves to `archive/plans/` with a row in `archive/README.md`.
 - Calls, images and systems: `plans/indirect-call-abi.md`, `plans/o1-abi-matrix.md`, `plans/win64-unannotated-fnptr-abi-design.md`,
   `plans/linux-strict-host-interop.md`, `plans/darwin-declared-libsystem-imports.md`, `plans/win-pe-unwind.md`, `plans/win-utf8-argv.md`,
   `plans/g6-embed-blob.md`, `plans/asm-and-builtins.md`.
-- Compiler structure: `plans/track-l-thin-slices.md`, `plans/p5-aot-block-cache.md`.
+- Compiler structure: `plans/track-l-thin-slices.md`, `plans/fe-cache-design.md`, `plans/p5-aot-block-cache.md`.
+- Scope of a version, item by item: `plans/scope/`.
 - Interfaces: `plans/p2-cli-design.md`, `plans/p3-workspace-design.md`, `plans/p4-spec-design.md`.
 - Not scheduled: `plans/p8-cxc-container.md`, `plans/wasm32-design.md`, `plans/nightly-audit-artifacts.md`.
 
 ## 3. Roadmap
 
+A plan holds when it stands here or in `plans/` on the version branch. A message or a draft elsewhere is not a plan.
+
 Historical releases through `v0.5.155` are archived in `release/notes-v*.md` and `git log`.
 
 | Version | Scope | Exit gate |
 |---|---|---|
-| v0.5.161 | Released: Module isolation, import aliases and C modules; `.cx` files reject `#include` outside the nine listed library files | Signed public assets verified |
-| v0.5.162 | Active: Memory safety, first step: the checker stops refusing correct programs with `CXM-E293`, `--check` on all six targets, small `unsafe` blocks; no `.cx` file has an `#include` and the compiler has no list of exceptions | No library module of `std/` and `pkgs/` is refused with `CXM-E293` under `#pragma cx safe`; no program that v0.5.161 builds and runs right is refused, except the cases that the release notes name; safety tests and the full gates on the six targets |
-| v0.5.163 | Next: `.cx` code is checked by default and warns. Moved here from v0.5.162: the false refusals that are left in `std/` and `pkgs/` (`plans/p7-safety-design.md`, section 10), the private function of a `.cx` module that a file reaches by declaring it by hand (`extern int name(void);`; a C module is not affected), one list of the low-level `.c` files with a scan of their pointer contracts, the refusal of `--via-tape`, the ARM64 performance gate for each processor model, one summary line for each module with unexported references, line numbers in `CXM-E293`, the small module cases that are left | Our repositories give no warning; no false refusal in `std/` and `pkgs/`; the full gates on the six targets |
+| v0.5.162 | Released: Memory safety, first step: fewer correct programs refused under `#pragma cx safe`, `--check` on all six targets, bounds checks inside `unsafe` blocks; no `.cx` file has an `#include` | Signed public assets verified |
+| v0.5.163 | Active: `cx check` checks all `.cx` code by default and warns; an ordinary build does not yet (it would cost 60 %). Moved here from v0.5.162: the false refusals that are left in `std/` and `pkgs/` (`plans/p7-safety-design.md`, section 10), the private function of a `.cx` module that a file reaches by declaring it by hand (`extern int name(void);`; a C module is not affected), one list of the low-level `.c` files with a scan of their pointer contracts, the refusal of `--via-tape`, the ARM64 performance gate for each processor model, one summary line for each module with unexported references, line numbers in `CXM-E293`, the small module cases that are left | Our repositories give no warning for a read, a pointer or a block that the checker proves wrong; the number of reads that it cannot prove is recorded and does not rise; no false refusal in `std/` and `pkgs/`; `cx check` takes at most 1.5 times as long as without the check; the full gates on the six targets |
+| v0.5.164 | Planned: the default check of v0.5.163 has to stay quiet for one full release over `cx`, `cx-pkgs` and `moltbaby`; the two C modules that share a struct of a program header by value (KI-159-05); the list of functions that `.cx` files declare by hand, with a warning in `cx check` (rule A6 in `plans/c-modules.md`) | No false warning in the three repositories; the KI-159-05 examples build and give the right values on all six targets; the list for the three repositories is recorded and does not grow |
+| v0.5.165 | Planned, theme "do each thing once": every file is read and scanned once in a run; the checker reuses the tokens and names of the compiler, so that ordinary builds can warn too (`plans/p7-safety-design.md`, section 10). After that the time is measured again and decides which parts of the cache for library modules are built (section "Later", first item). Side work without a change of the source: the counts for the shared compiler | The same program bytes, messages and exit codes as before over `std/`, `pkgs/` and the self build on all six targets; for each cache that is built, the same with and without it, a stale and a damaged entry are both ignored, and a run without entries takes at most 1.05 times as long as before |
+| v0.5.166 | Planned, theme "the compiler as one shared Tape", first step: every call of the system goes through one interface with a version; the two Linux slices come from one Tape, as a side file that is not shipped (section "Later", One compiler). With it, as the tool to look at that Tape: `cx` prints the canonical Tape text of a file or of one function | The shared part has no branch on the system it runs on; both slices build the compiler with the same bytes as the shipped one. The printed text of every file of `std/` and of the self build is read back and gives the same machine code; a dense `switch`, a long string and a `section(".text")` object are cases |
+| v0.5.167 | Planned, theme "Tape as a checked contract": a checker for Tape text and `tapebin` (gap G3 of `spec/tape-v1.md`): labels, registers, balance of the expression stack, shape of calls; the calling convention in writing (G1, G2); one defined result for division by zero and conversion of NaN (G4, G5) | Everything that the front end writes for `std/`, `pkgs/` and the self build passes; each class of fault has a case that is refused with its line; the same results on both processors |
+| v0.5.168 | Planned: the shared compiler on macOS and Windows, and faster code from Tape, measured on the compiler itself | The rules of `plans/track-l-thin-slices.md`, section 1, on all five slices |
+| v0.6 | Aim: `cx.com` ships with one shared compiler and runs a delivered `.tape` file; start parts in machine code follow routine by routine | The checker, the contract and the shared compiler above are done |
+
+A version has one theme. The refusal of functions declared by hand (rule A6) has no fixed version: it comes with the first
+release after `cx`, `cx-pkgs` and `moltbaby` have none left, together with modules for the six names that `.cx` files reach on
+macOS without one (`gettimeofday`, `statfs`, `sysctl`, `sysctlbyname`, `sysctlnametomib`, `malloc_zone_from_ptr`). A repair of a
+wrong value goes into the next version, whatever its theme.
 
 ### Later, without a version yet
 
@@ -147,3 +161,36 @@ Work that is wanted but waits for free hands. An item moves into the table above
   `cx check` takes several files as one program, so a repository needs one process for each file; and nothing keeps
   the checked interface of a module for the next file. Goal: the same 595 files in less than 1 s, with the same
   messages and exit codes as one run for each file.
+  The same cache serves `cx build` and is planned for v0.5.165. Measured on 2026-12-31 with v0.5.162 on the same
+  machine, median after a one-line edit: hello 16 ms, `cxgrep` 361 ms, `cxsh` 906 ms, `cxemu` 1770 ms, `cx` itself
+  2225 ms. Nine library modules with an empty `main` take 440 ms, 315 ms of them for reading and parsing, so the cache
+  is expected to bring `cxsh` to about 630 ms. An edit of `cxsh` in less than 100 ms needs reuse of single functions
+  and has no version; it is decided after the cache is measured.
+- **Faster compiler through better code.** The same compiler source built by gcc -O2 compiles `cxsh` in about 450 ms,
+  built by itself in about 950 ms (2026-12-31, one run). The time is spread over many functions, no single one is the
+  cause. Better code from Tape makes every build faster, without a cache.
+- **Tape opset 3** (`spec/tape-v1.md` has opsets 1 and 2): not scheduled. A prototype has to show a measured gain
+  first, and the memory safety releases come before it. Work on GPU programs need not wait for it: `gpu.kern` in
+  `cx-pkgs` already has types, loops and branches.
+- **One compiler in `cx.com` instead of five** (`plans/track-l-thin-slices.md`, direction approved by the owner on
+  2026-12-21). `cx.com` of v0.5.162 has 7.1 MB: each of its five slices holds a complete compiler, and 0.11 MB are shared. The
+  common logic moves into one shared Tape, and each slice keeps a small start part, first in C, then routine by routine in
+  machine code from our own encoders. It waited for the old back ends to go, which v0.5.159 did; that also removes two
+  obstacles of the plan, about 41 % of the code to move and the comparison with a faster old back end. Steps: v0.5.165 measures
+  size, start and speed again with the compiler of today; v0.5.166 builds the two Linux slices from one Tape as a side file
+  that is not shipped; macOS and Windows follow, then the machine code. The first start after an install gets slower, because the
+  Tape is lowered then (estimate of the plan: 1.2 to 1.6 s); that is decided with the measured value before it ships.
+  The purpose is one place for each thing, not a smaller file; the size only follows. It is judged by these: the shared part
+  has no branch on the system it runs on; every call of the system goes through one interface with a version; a correction or a
+  faster code pattern is made once and reaches every slice; a new platform needs a start part and a code generator, not a
+  change in the shared part. Each step reports these counts first and the bytes last, and a step that only saves bytes is not
+  taken.
+- **Tape as an interface** (proposed on 2026-12-31): export in v0.5.166, a checker in v0.5.167, and then Tape as input
+  (a delivered `.tape` file is run or built), which is the aim for v0.6. Input waits for the checker, for a written calling
+  convention (gaps G1 and G2 of `spec/tape-v1.md`), and for one defined result where the targets differ today (division by
+  zero, conversion of NaN: G4 and G5). Tape has no types (G12), so none of the safety checks of `.cx` hold for it: a program
+  reaches Tape input through a module, as it does with C.
+  A file made today belongs to one target. One file for all six is possible only in the hosted profile of
+  `plans/track-l-thin-slices.md`, the two Linux processors first. A newer `cx` promises to read old files from the first
+  opset made for delivery, not from opsets 1 and 2: the file then names its opset, its profile, the versions of the runtime
+  contract and of the host table, and what it imports. A delivered file is trusted like an executable.

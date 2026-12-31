@@ -104,7 +104,7 @@ long getsockname(int);
 static int down(const void *a, const void *b) { return *(const int *)b - *(const int *)a; }
 
 static int files(void) {
-    char dir[64] = "extern_proto_XXXXXX", home[512], buf[512], tmp[] = "tXXXXXX";
+    char dir[64] = "/tmp/extern_proto_XXXXXX", home[512], buf[512], tmp[] = "tXXXXXX";
     int fd, copy;
     CHECK(getcwd(home, sizeof home) == home && mkdtemp(dir) == dir && !chdir(dir));
     fd = open("a", 0102, 0640);
@@ -124,7 +124,11 @@ static int files(void) {
     CHECK(realpath("l", buf) == buf && !strcmp(strchr(buf, 0) - 4, "/d/b"));
     FAILS(rmdir("d"), 39);
     FAILS(unlink("none"), 2);
-    CHECK(!mkfifo("p", 0600) && !unlinkat(-100, "p", 0) && !unlink("l") && !remove("d/b") && !rmdir("d"));
+    CHECK(!mkfifo("p", 0600));
+    CHECK(!unlinkat(-100, "p", 0));
+    CHECK(!unlink("l"));
+    CHECK(!remove("d/b"));
+    CHECK(!rmdir("d"));
     CHECK((fd = mkstemp(tmp)) >= 0 && !close(fd) && !unlink(tmp));
     CHECK(fstatat(-1, "x", buf, 0) == -1 && errno == 9);
     CHECK(!chdir(home) && !rmdir(dir));

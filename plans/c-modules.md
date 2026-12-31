@@ -10,6 +10,7 @@ the compile stops before code generation, exit code 1, with the file and line.
 - v0.5.162 removed the last exception, a list of nine library files (section D).
 - Open, planned for v0.5.163: a file that declares a private function of a `.cx` module by hand (`extern int name(void);`)
   reaches it. A C module keeps such a function to itself (B13), but the message does not say why yet.
+- Settled on 2026-12-31, planned from v0.5.164 on: no function declared by hand in a `.cx` file (A6).
 
 ## A. CX-M-6 `#include` in a `.cx` file
 
@@ -30,6 +31,26 @@ the compile stops before code generation, exit code 1, with the file and line.
 - **A4.** A `.c` or `.h` file may contain `#include` as in C, also of a `.cx` file; that `.cx` file itself
   still may not contain `#include`.
 - **A5.** Message: `cx: CXM-include-in-cx: FILE:LINE: #include is not allowed in a .cx file; use "#pragma cx use", or a C module for C code`
+- **A6.** A `.cx` file does not declare a function by hand that is defined somewhere else, with the word `extern` or
+  without it. It takes the function from a module with `#pragma cx use`; what is still missing gets a module. The reason
+  is the same as for A1: nobody compares such a declaration with the real function. With `int add(int a, int b)` in a C
+  file, `double add(double, double);` in a `.cx` file is compiled without a word and gives 0 (measured with v0.5.162).
+  A declaration of a function that the same file defines further down stays allowed. The rule looks at the meaning, not at
+  the word: declared here, not defined here, and not from a module.
+- **A6a.** Steps: v0.5.164 makes the exact list for `cx`, `cx-pkgs` and `moltbaby`, and `cx check` warns; the library moves
+  its declarations into C modules; when the three repositories have none left, the next version refuses. The compiler's own
+  sources, which are several `.cx` files compiled together, become modules or stand in a list with a version in which each
+  entry ends. `extern` variables are counted apart. A `.c` file is not touched by A6; what it cannot reach is in B13.
+- **A6b.** Message: `cx: CXM-declared-by-hand: FILE:LINE: NAME is defined somewhere else; take it from a module with "#pragma cx use"`
+- **A6c.** A function of a system library that has no C source to include:
+  - *Found when the program runs* (`dlopen`, `LoadLibrary`): use the library module for it, as `pkgs/sqlite/db.cx` does with
+    `sys.ffi`. Nothing is declared, so A6 does not concern it. A program that turns the address into a function pointer
+    writes the type by hand all the same, and the compiler cannot compare it; such code belongs in a C module too.
+  - *Bound when the program is linked* (`#pragma cx import "libSystem" NAME`, macOS): the pragma and the declaration stand
+    in a C module, which exports a function of its own; the `.cx` file uses that module. Where the system header is
+    available to cx, the C module includes it instead of writing the declaration.
+  - The type in the C module is still written by a person. It is copied from the header of the vendor, and a test on that
+    system calls the function and compares a result.
 
 ## B. CX-M-7 C modules
 
@@ -53,7 +74,8 @@ the compile stops before code generation, exit code 1, with the file and line.
   `export struct NAME`; a typedef name. Exporting an `enum` exports its constants.
   A name that is not defined is refused, as for `.cx` modules today.
 - **B6a.** `use PKG.NAME as q` and `use PKG.NAME::f as g` work as with a `.cx` module, for functions, types, tags and enum
-  constants. Behind `q::` a name that the module does not export is refused with its file and line: `CXM-module-name`.
+  constants. Behind `q::` a name that the module does not export is refused with its file and line: `CXM-module-name`. Several names
+  of one module make one message with the line of each, as do plain calls of functions that a module keeps to itself.
 - **B6b.** A type, tag, constant, macro or function that a `.cx` module keeps to itself never stands in front of a public name
   of a C module, in either order of the uses and also when it comes through another module. When both are public,
   the file that writes the name is refused, also when they are declared alike: `NAME is exported by both A and B`; a public macro beside a public constant, type or

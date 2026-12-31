@@ -156,7 +156,7 @@ int main(int argc, char **argv) {
     for (int how = 0; !rc && how < 5; how++)
         for (int by = 0; !rc && by < 6; by++, ran++)
             if ((rc = check_socket(how, by))) rc += how * 100 + by * 1000;
-    snprintf(path, sizeof path, "%s.fifo", argv[0]);
+    snprintf(path, sizeof path, "%s.%d.fifo", argv[0], (int)getpid());
     if (!rc) rc = check_open_peer();
     if (!rc) rc = check_fifo(path);
     if (!rc) rc = check_file(path);

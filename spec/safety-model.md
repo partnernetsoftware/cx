@@ -470,20 +470,34 @@ sound loop fixed point including the entry path. A read may proceed only
 with a static proof or a successful runtime check for every byte read.
 Refuse a provably uninitialized read; a failed guard traps before loading.
 
-Compiler rule (v0.5.162, only in files with `#pragma cx safe`): a read of a
+Compiler rule in a file with `#pragma cx safe`: a read of a
 local is refused with `CXM-E293` when a path that the compiler follows reaches
 it without a write, such as `if (c) x = 1; return x;`. Some writes are not
-followed exactly, for example array elements that a loop writes, an element
+followed exactly, for example an element
 with a run-time subscript, an out-parameter that the called function writes on
 some of its paths, and a write by code that the compiler does not see, such as
-`memset`. A read whose only doubt is such a write gives
+`sscanf`. A `memset` or a copy over the whole object, a loop with a constant bound
+over all elements of an array, and what a called function writes on every path
+count as writes. A read whose only doubt is such a write gives
 the warning `CXM-W293`, and the whole local is filled with zero at its
 declaration, so the read never sees old stack contents. When that fill does not
 cover every path to the read, because a `goto` or a `case` enters the scope
 behind the declaration on one of them, the read is refused with `CXM-E293`. A
 `goto` or a `case` behind which the local is not read any more changes nothing.
 The zero makes the read defined, not right: treat the warning as a fault to look at.
-Without the pragma nothing is diagnosed or filled.
+
+A `.cx` file without the pragma is looked at by `cx check` alone; a compile and a
+run do not check it and say nothing. Nothing is refused or filled in it. `cx check`
+warns, with file and line, only of what it can prove: `CXM-E293` where no path to the read writes the local, or where
+a path without the write needs no other choice than whether the write runs;
+`CXM-E292`; and a use after free or a double free under the same rule. Everything else is not
+proven either way and silent: no warning does not mean no fault. `cx check` ends
+with the number of such places in the files it was given, and
+`cx check --unproven FILE` lists each with file and line. It also names each function
+that returns an owned block without `#pragma cx owns`: that is no fault, so it is not
+counted, and `cx check` alone does not say it. Modules below `CX_PKGS`,
+or below `repos/cx-pkgs` in the home directory, are silent when a program uses them,
+also through a link; they warn when `cx check` is given the file itself.
 
 Preserved invariant: A byte in the definite set has been initialized on
 every represented path. For other bytes, a successful shadow check

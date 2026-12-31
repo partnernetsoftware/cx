@@ -41,7 +41,7 @@ cx -b win/arm64 -o hello.exe hello.c   # cross-compile (multi-file .cx/-b also a
 cx -E file.c                 # preprocess only
 ```
 
-Every target is compiled by one backend, Tape; `--via-tape` is accepted for old scripts and has no effect.
+Every target is compiled by one backend, Tape. `--via-tape`, which older versions accept, is refused: leave it out.
 
 Meaning-changing options (`-D -U -I -E -o`, and `-x c`) behave as in gcc; options cx does not implement are
 refused with exit code 2, never ignored. `-O0 -O1 -O2 -O3 -Os -Og`, `-g`, warning options `-W...`,
@@ -50,8 +50,9 @@ Subcommands are also available: `cx run`, `cx build`, `cx check`, `cx test`, `cx
 `cx --help` lists everything.
 
 The run cache (`~/.cache/cx/runcache`, `%LOCALAPPDATA%\cx\runcache`, or `CX_RUN_CACHE_DIR`) is trimmed at most once
-a day, after a compile: programs unused for 30 days go, then the least recently used ones until the rest fits
-`CX_RUN_CACHE_MAX_MB` (default 1024). Running programs and those used in the last 20 minutes stay.
+every 15 minutes, after a compile: programs unused for 30 days go, then the least recently used ones until the rest is
+not more than `CX_RUN_CACHE_MAX_MB` (default 1024) and `CX_RUN_CACHE_MAX_ENTRIES` programs (default 4096).
+`CX_RUN_CACHE_GC_INTERVAL` sets the interval in seconds. Running programs and those used in the last 20 minutes stay.
 `cx cache clean` empties it at once, except for running programs.
 
 Windows: every executable cx writes, and `cx.com` itself, declares the UTF-8 active code page in
