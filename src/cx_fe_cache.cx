@@ -1,0 +1,182 @@
+#pragma cx module cx_fe_cache
+#pragma cx use compiler.cx_cli_host
+#pragma cx export fe_cache_open
+#pragma cx export fe_cache_common
+#pragma cx export fe_cache_field
+#pragma cx export fe_cache_key
+#pragma cx export fe_cache_get
+#pragma cx export fe_cache_put
+#pragma cx export fe_cache_refuse
+#pragma cx export fe_cache_stored
+#pragma cx export fe_cache_report
+
+/* The front-end cache (plans/fe-cache-design.md): one file for each thing kept, <dir>/<kind>-<key>.fe, named by the digest of all that
+ * it depends on, so nothing in it is ever out of date.
+ *
+ *   "CXFE", format, kind, size of the whole file (8 bytes), key (64 hex digits), data, digest of all before it (64 hex digits)
+ *
+ * Numbers have their low byte first.  A file is written under another name and renamed, so a reader sees all of it or nothing, and no
+ * process waits for another.  Whatever goes wrong is a miss without a message. */
+enum { FE_FORMAT = 1, FE_HEAD = 84, FE_TAIL = 64, FE_PATH = 1200, FE_TOUCH = 86400 };
+static const long long fe_max = 64LL << 20;
+
+struct FeText { char *at; size_t n, cap; int bad; };
+static struct FeText fe_common, fe_fields;
+static char fe_dir[FE_PATH - 128];
+static struct FeCount { int kind, hits, misses, refused, stored; } fe_count[] = {{'M'}, {'U'}};
+static struct FeCount *fe_of(int kind) { return &fe_count[kind == 'U']; }
+
+static void fe_add(struct FeText *t, const char *p, size_t n) {
+    if (t->bad) return;
+    if (n > t->cap - t->n) {
+        size_t cap = t->cap ? t->cap : 1024;
+        while (cap - t->n < n) cap *= 2;
+        char *at = (char *)realloc(t->at, cap);
+        if (!at) { t->bad = 1; return; }
+        t->at = at;
+        t->cap = cap;
+    }
+    memcpy(t->at + t->n, p, n);
+    t->n += n;
+}
+
+/* one part of a key, its size in front; P 0 is not the same as an empty one */
+static void fe_part(struct FeText *t, const char *p, size_t n) {
+    char size[32];
+    int k = snprintf(size, sizeof size, "%d%zu:", p != 0, n);
+    fe_add(t, size, (size_t)k);
+    if (p) fe_add(t, p, n);
+}
+
+/* DIR exists and belongs to the user. */
+void fe_cache_open(const char *dir) {
+    snprintf(fe_dir, sizeof fe_dir, "%s", dir);
+    fe_common.n = fe_fields.n = 0;
+    fe_common.bad = fe_fields.bad = 0;
+}
+
+/* a part of every key */
+void fe_cache_common(const char *p, size_t n) { fe_part(&fe_common, p, n); }
+
+/* a part of the next key */
+void fe_cache_field(const char *p, size_t n) { fe_part(&fe_fields, p, n); }
+
+/* The key of KIND from the fields since the last one; KEY is empty when it cannot be made. */
+void fe_cache_key(int kind, char key[65]) {
+    char head[48];
+    int k = snprintf(head, sizeof head, "cxfe:%d:%c:", FE_FORMAT, kind);
+    key[0] = 0;
+    fe_part(&fe_fields, head, (size_t)k);
+    fe_part(&fe_fields, fe_common.at, fe_common.n);
+    if (!fe_common.bad && !fe_fields.bad) cx_sha256_hex(fe_fields.at, fe_fields.n, key);
+    fe_fields.n = 0;
+    fe_fields.bad = 0;
+}
+
+static int fe_name(char *out, int kind, const char *key) {
+    int n = snprintf(out, FE_PATH, "%s/%c-%s.fe", fe_dir, kind, key);
+    return n > 0 && n < FE_PATH;
+}
+
+static void fe_number(char *p, int bytes, long long v) { for (int k = 0; k < bytes; k++) p[k] = (char)(v >> 8 * k & 255); }
+
+static void fe_head(char head[FE_HEAD], int kind, const char *key, long long size) {
+    memcpy(head, "CXFE", 4);
+    fe_number(head + 4, 4, FE_FORMAT);
+    fe_number(head + 8, 4, kind);
+    fe_number(head + 12, 8, size);
+    memcpy(head + 20, key, 64);
+}
+
+/* the whole file at PATH, a plain one of the user, or 0 */
+static char *fe_read(const char *path, long long *size) {
+    struct stat st, home;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    char *text = 0;
+    if (!fstat(fd, &st) && !stat(fe_dir, &home) && st.st_uid == home.st_uid && (long long)st.st_size >= FE_HEAD + FE_TAIL && (long long)st.st_size <= fe_max &&
+        (text = (char *)malloc((size_t)st.st_size))) {
+        long long n = 0, got;
+        while (n < (long long)st.st_size && (got = (long long)read(fd, text + n, (size_t)((long long)st.st_size - n))) > 0) n += got;
+        if (n != (long long)st.st_size) { free(text); text = 0; }
+        *size = n;
+    }
+    close(fd);
+    /* the age of a file counts from its last use */
+    long long now = (long long)time(0);
+    if (text && (now - (long long)st.st_mtime > FE_TOUCH || (long long)st.st_mtime > now) && (fd = open(path, O_WRONLY)) >= 0) {
+        (void)write(fd, "C", 1);    /* the byte that is there: every host then sets the time */
+        close(fd);
+    }
+    return text;
+}
+
+/* The size of what is kept under KEY, and *DATA, which the caller frees; 0 for a miss. */
+int fe_cache_get(int kind, const char *key, char **data) {
+    char path[FE_PATH], head[FE_HEAD], digest[65];
+    long long size = 0;
+    *data = 0;
+    if (!fe_name(path, kind, key)) return 0;
+    int is = cli_host_kind(path);
+    struct FeCount *count = fe_of(kind);
+    if (is < 0) { count->misses++; return 0; }
+    char *text = is == 1 ? fe_read(path, &size) : 0;
+    if (text) {
+        fe_head(head, kind, key, size);
+        cx_sha256_hex(text, (size_t)(size - FE_TAIL), digest);
+    }
+    if (!text || memcmp(text, head, FE_HEAD) || memcmp(text + size - FE_TAIL, digest, 64)) {
+        free(text);
+        unlink(path);
+        count->misses++;
+        count->refused++;
+        return 0;
+    }
+    int n = (int)(size - FE_HEAD - FE_TAIL);
+    memmove(text, text + FE_HEAD, (size_t)n);
+    *data = text;
+    count->hits++;
+    return n;
+}
+
+/* What fe_cache_get gave last under KEY is whole but not well formed. */
+void fe_cache_refuse(int kind, const char *key) {
+    char path[FE_PATH];
+    if (fe_name(path, kind, key)) unlink(path);
+    fe_of(kind)->hits--;
+    fe_of(kind)->misses++;
+    fe_of(kind)->refused++;
+}
+
+void fe_cache_put(int kind, const char *key, const char *data, int n) {
+    static int count;
+    char path[FE_PATH], temp[FE_PATH];
+    long long size = (long long)n + FE_HEAD + FE_TAIL;
+    if (n < 1 || size > fe_max || !fe_name(path, kind, key)) return;
+    int k = snprintf(temp, sizeof temp, "%s/.%ld.%d.tmp", fe_dir, (long)getpid(), count++);
+    if (k < 1 || k >= (int)sizeof temp) return;
+    char *text = (char *)malloc((size_t)size + 1);
+    if (!text) return;
+    fe_head(text, kind, key, size);
+    memcpy(text + FE_HEAD, data, (size_t)n);
+    cx_sha256_hex(text, (size_t)(size - FE_TAIL), text + size - FE_TAIL);
+    unlink(temp);                   /* of an ended process with this number */
+    int fd = open(temp, O_WRONLY | O_CREAT | O_EXCL, 0600), ok = fd >= 0;
+    if (ok) {
+        long long at = 0, put;
+        while (at < size && (put = (long long)write(fd, text + at, (size_t)(size - at))) > 0) at += put;
+        ok = close(fd) == 0 && at == size && rename(temp, path) == 0;
+        if (!ok) unlink(temp);      /* Windows does not rename onto a file: another cx has written the same */
+    }
+    free(text);
+    fe_of(kind)->stored += ok;
+}
+
+int fe_cache_stored(void) { return fe_count[0].stored + fe_count[1].stored; }
+
+/* one line for each kind, for the tests */
+void fe_cache_report(void) {
+    for (int i = 0; i < 2; i++)
+        fprintf(stderr, "CX_TIMING fe-cache kind=%c hits=%d misses=%d refused=%d stored=%d\n", fe_count[i].kind, fe_count[i].hits, fe_count[i].misses,
+                fe_count[i].refused, fe_count[i].stored);
+}
