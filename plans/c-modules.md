@@ -44,7 +44,11 @@ the compile stops before code generation, exit code 1, with the file and line.
   its declarations into C modules; when the three repositories have none left, the next version refuses. The compiler's own
   sources, which are several `.cx` files compiled together, become modules or stand in a list with a version in which each
   entry ends. `extern` variables are counted apart. A `.c` file is not touched by A6; what it cannot reach is in B13.
-- **A6b.** Message: `cx: CXM-declared-by-hand: FILE:LINE: NAME is defined somewhere else; take it from a module with "#pragma cx use"`
+- **A6b.** Message: `cx: CXM-declared-by-hand: FILE:LINE: NAME is defined somewhere else; take it from a module with "#pragma cx use"`.
+  As a warning of `cx check` it starts with `cx: warning: ` and does not change the exit status. There is one for each
+  declaration, also of a function that nothing calls. `cx check` reads what the preprocessor leaves on its own system, so a
+  declaration in a group that `#if` skips there is named only on a system that reads it. A file below `CX_PKGS` is
+  warned about when it is given to `cx check` itself, not when a program uses it.
 - **A6c.** A function of a system library that has no C source to include:
   - *Found when the program runs* (`dlopen`, `LoadLibrary`): use the library module for it, as `pkgs/sqlite/db.cx` does with
     `sys.ffi`. Nothing is declared, so A6 does not concern it. A program that turns the address into a function pointer
