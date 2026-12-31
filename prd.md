@@ -4,11 +4,11 @@
 
 | Field | Value |
 |---|---|
-| Active | `v0.5.162` (in development) |
-| Latest released | `v0.5.161` ([release notes](release/notes-v0.5.161.md)) |
+| Active | `v0.5.163` (in development) |
+| Latest released | `v0.5.162` ([release notes](release/notes-v0.5.162.md)) |
 | Logic arm (`cx.com`) | Active default (`~/.local/share/cx-lgc/<tag>/cx.com`) |
 | NN arm (`cx-nn.com`) | Paused (no active release target) |
-| Spec version | Current (`v0.5.162`; history lives in `release/` and `git log`) |
+| Spec version | Current (`v0.5.163`; history lives in `release/` and `git log`) |
 
 Single source for what cx is, where things are, what is done and what is next. Rules for agents
 are in `AGENTS.md`. Product vision and positioning: `docs/BLUEPRINT.md` (this file wins on
@@ -132,9 +132,8 @@ Historical releases through `v0.5.155` are archived in `release/notes-v*.md` and
 
 | Version | Scope | Exit gate |
 |---|---|---|
-| v0.5.161 | Released: Module isolation, import aliases and C modules; `.cx` files reject `#include` outside the nine listed library files | Signed public assets verified |
-| v0.5.162 | Active: Memory safety, first step: the checker stops refusing correct programs with `CXM-E293`, `--check` on all six targets, small `unsafe` blocks; no `.cx` file has an `#include` and the compiler has no list of exceptions | No library module of `std/` and `pkgs/` is refused with `CXM-E293` under `#pragma cx safe`; no program that v0.5.161 builds and runs right is refused, except the cases that the release notes name; safety tests and the full gates on the six targets |
-| v0.5.163 | Next: `.cx` code is checked by default and warns. Moved here from v0.5.162: the false refusals that are left in `std/` and `pkgs/` (`plans/p7-safety-design.md`, section 10), the private function of a `.cx` module that a file reaches by declaring it by hand (`extern int name(void);`; a C module is not affected), one list of the low-level `.c` files with a scan of their pointer contracts, the refusal of `--via-tape`, the ARM64 performance gate for each processor model, one summary line for each module with unexported references, line numbers in `CXM-E293`, the small module cases that are left | Our repositories give no warning; no false refusal in `std/` and `pkgs/`; the full gates on the six targets |
+| v0.5.162 | Released: Memory safety, first step: fewer correct programs refused under `#pragma cx safe`, `--check` on all six targets, bounds checks inside `unsafe` blocks; no `.cx` file has an `#include` | Signed public assets verified |
+| v0.5.163 | Active: `.cx` code is checked by default and warns. Moved here from v0.5.162: the false refusals that are left in `std/` and `pkgs/` (`plans/p7-safety-design.md`, section 10), the private function of a `.cx` module that a file reaches by declaring it by hand (`extern int name(void);`; a C module is not affected), one list of the low-level `.c` files with a scan of their pointer contracts, the refusal of `--via-tape`, the ARM64 performance gate for each processor model, one summary line for each module with unexported references, line numbers in `CXM-E293`, the small module cases that are left | Our repositories give no warning; no false refusal in `std/` and `pkgs/`; the full gates on the six targets |
 
 ### Later, without a version yet
 
