@@ -42,8 +42,10 @@ the compile stops before code generation, exit code 1, with the file and line.
   the word: declared here, not defined here, and not from a module.
 - **A6a.** Steps: v0.5.164 makes the exact list for `cx`, `cx-pkgs` and `moltbaby`, and `cx check` warns; the library moves
   its declarations into C modules; when the three repositories have none left, the next version refuses. The compiler's own
-  sources, which are several `.cx` files compiled together, become modules or stand in a list with a version in which each
-  entry ends. `extern` variables are counted apart. A `.c` file is not touched by A6; what it cannot reach is in B13.
+  sources, which are several `.cx` files compiled together, become modules or stand in the list
+  `facts/declared-by-hand.tsv` with a version in which each entry ends. The gate `declared-by-hand` reads every arm of an
+  `#if`, keeps that list equal to what the tree has, and refuses an entry whose version is reached. `extern` variables
+  are counted apart. A `.c` file is not touched by A6; what it cannot reach is in B13.
 - **A6b.** Message: `cx: CXM-declared-by-hand: FILE:LINE: NAME is defined somewhere else; take it from a module with "#pragma cx use"`.
   As a warning of `cx check` it starts with `cx: warning: ` and does not change the exit status. There is one for each
   declaration, also of a function that nothing calls. `cx check` reads what the preprocessor leaves on its own system, so a
