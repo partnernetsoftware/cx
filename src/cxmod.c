@@ -77,6 +77,7 @@ char cxm_path[CXM_MAXU][CXM_PATHW];
 char cxm_name[CXM_MAXU][CXM_NAMEW];
 char cxm_stem[CXM_MAXU][CXM_NAMEW];
 int cxm_iscx[CXM_MAXU]; int cxm_lib[CXM_MAXU];
+static char cxm_lists[CXM_MAXU]; /* the file has an export list, used as a module or not */
 /* A C module (CX-M-7): a used .c file with a module line.  Its text is C, so the scan of this file reads its
    directives only; what it defines is read after the preprocessor.  cxm_seen: the uses of a unit were read. */
 static int cxm_cmod[CXM_MAXU], cxm_seen[CXM_MAXU];
@@ -3108,11 +3109,11 @@ int cxm_project(int u, int lib) {
         else cxm_ikind[k] = 3;                       /* a declaration: checked below */
         k = k + 1;
     }
-    if (!lib) {
+    if (!lib) {                                      /* a module that no file uses keeps what it does not list, too */
         k = 0;
         while (k < cxm_nitem) {
             if (cxm_ikind[k] == 2 && cxm_dname(s, cxm_ib[k], cxm_ibody[k], &nb, &nl, &isfn))
-                if (cxm_addsym(s + nb, nl, u, cxm_iline[k], 2, 0, 0)) return 1;
+                if (cxm_addsym(s + nb, nl, u, cxm_iline[k], !cxm_nexp || cxm_exported(s + nb, nl) || cxm_eqn(s + nb, nl, "main") ? 2 : 3, 0, 0)) return 1;
             k = k + 1;
         }
         return 0;
@@ -4030,18 +4031,15 @@ int cxm_c_keeps(int u, const char *name) {
     while (i) { i = i - 1; if (cxm_symu[i] == u && cxm_symk[i] == -2 && cxm_eq(cxm_sym[i], (char *)name)) return 1; i = cxm_hn[i]; }
     return 0;
 }
-/* NAME is a function of module u that is not public: 1, and 2 when another file of the plan has a function of that name */
+/* 1 when NAME is a function of module u that is not public */
 int cxm_private_fn(int u, char *nm) {
-    int i = cxm_hd[cxm_hv(nm)], own = 0, other = 0;
+    int i = cxm_hd[cxm_hv(nm)];
     while (i) {
         i = i - 1;
-        if ((cxm_symk[i] == 0 || cxm_symk[i] == 2 || cxm_symk[i] == 3) && cxm_eq(cxm_sym[i], nm)) {
-            if (cxm_symu[i] != u) other = 1;
-            else if (cxm_symk[i] == 3) own = 1;
-        }
+        if (cxm_symk[i] == 3 && cxm_symu[i] == u && cxm_eq(cxm_sym[i], nm)) return 1;
         i = cxm_hn[i];
     }
-    return own ? 1 + other : 0;
+    return 0;
 }
 /* ---- names that a module does not export ---- */
 /* One use of the program in PATH:LINE for each name; said: how the program writes it, empty in the message
@@ -4306,6 +4304,7 @@ static int cxu_visit(int u) {
         if (r > 0) return 1;
         if (r == 0 && cxm_memory_plan && cxu_includes(u)) return 1;
         if (r == 0 && cxm_scan(u, 0)) return 1;
+        cxm_lists[u] = r == 0 && cxm_nexp > 0;
     }
     cxm_seen[u] = 1;
     return 0;
@@ -4322,7 +4321,7 @@ int cxm_plan_inner(char **paths, int n) {
         cxm_arg[u] = paths[u];
         if (cxm_norm(paths[u], cxm_path[u])) cxm_cpy(cxm_path[u], paths[u], CXM_PATHW);
         cxm_stemof(paths[u], cxm_stem[u]); cxm_cpy(cxm_name[u], cxm_stem[u], CXM_NAMEW);
-        cxm_iscx[u] = cxu_iscxunit(paths[u]); cxm_lib[u] = 0; cxm_nuse[u] = 0; cxm_cmod[u] = 0; cxm_seen[u] = 0;
+        cxm_iscx[u] = cxu_iscxunit(paths[u]); cxm_lib[u] = 0; cxm_nuse[u] = 0; cxm_cmod[u] = 0; cxm_seen[u] = 0; cxm_lists[u] = 0;
         if (cxm_memory_plan && cxu_iscpath(paths[u]) && cxu_marked(paths[u])) {   /* `cx check` of a C module that nobody uses */
             cxm_iscx[u] = cxm_cmod[u] = cxm_lib[u] = 1; cxm_stem[u][cxm_len(cxm_stem[u]) - 2] = 0;
         }
@@ -4354,7 +4353,7 @@ int cxm_plan_inner(char **paths, int n) {
             u = u + 1;
         }
     }
-    r = 0; u = 0; while (u < cxm_n) { if (cxm_lib[u]) r = 1; u = u + 1; }
+    r = 0; u = 0; while (u < cxm_n) { if (cxm_lib[u] || (cxm_n > 1 && cxm_lists[u])) r = 1; u = u + 1; }
     if (r == 0) return 0;                            /* no module: every list stays as it was */
     u = 0;
     while (u < cxm_n) {

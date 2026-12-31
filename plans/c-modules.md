@@ -110,6 +110,9 @@ the compile stops before code generation, exit code 1, with the file and line.
 - **B6c.** (v0.5.162, `KI-160-03`) A module exports an enum constant and the file has a function of the same name: the
   name means the function of the file, everywhere in that file. A use as a number is refused with `CXM-not-a-number`; the
   constant is reached with `#pragma cx use PKG::NAME as OTHER`. It never becomes the address of the function without a word.
+- **B6d.** A function that a module does not export belongs to that module, also when it is `weak` or `inline`: the calls in the
+  module reach it, whatever other modules and `.c` files define under the name, and it takes the place of none of theirs.
+  A `weak` function that the module exports gives way to a strong one of a `.c` file, as in C.
 - **B7.** Objects (variables) are not exported in this version. Use a function.
 - **B8.** Macros never cross, in either direction. The user's macros do not change the C module, and the
   C module's macros do not reach the user.
