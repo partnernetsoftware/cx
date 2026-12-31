@@ -22,17 +22,20 @@ Do not start the next phase on an incomplete receipt. One integrator controls th
 
 Agreed by the owner, cc and agy-pm on 2026-12-31. Hosted machines give the last proof; they are not the place to look for faults. On that day 127 hosted runs
 had six red ones with four causes: two would have been found by running the matching gate on the local machine, one by running a changed tool once,
-and one (an arm64 build about 3 % slower) only by counting arm64 instructions. No release criterion changes by this section.
+and one (an arm64 build about 3 % slower) only by a measurement on arm64. No release criterion changes by this section.
 
 1. **One screen before a push.** One command takes the list of changed files and runs, on the local machine, the gates that only hosted jobs run
    and that a change of these files can turn red. The list of those gates is read from the workflow files, never copied by hand. The same command runs the
    macOS and Windows programs in emulation ([`tools/check-emulated-targets.cx`](../../tools/check-emulated-targets.cx)) and the arm64 programs. A gate that cannot
    run here is printed as `NOT RUN`, not left out.
 2. **arm64 instructions, parent against candidate.** `cx-darwin` (cx-pkgs) runs the osx/arm64 compiler on a software arm64 CPU, on an x86_64 host, and prints the
-   number of instructions. The self build for osx/arm64 runs with the parent and with the candidate, and the ratio is held against the limit of the hosted job. Two
-   runs of one self build were 183 of 19,244 million instructions apart, in about 21 seconds (measured by the cx project, v0.5.162). Parent and candidate use the same mode, the
-   translator, because the interpreter counts up to 0.23 % less. Before this is used, the slower build of 2026-12-31 (v0.5.163, third train, first head) must show as slower.
-   It counts instructions, not time, and it is not lnx/arm64: the lowerer is the same, the start-up code is not.
+   number of instructions (`XNU_A64S=1`, the translator, for both). Both compilers build the same sources for osx/arm64. One run takes about 25 seconds, and two runs differ by less than
+   0.00001 %. It is a **hint, not a limit**: more than 1 % over the parent is printed and somebody looks at the reason; the push is not refused.
+
+   Measured on 2026-12-31 with the sources of `0be9010b`, each against the one before: `0cf73538` +14.91 %, `994e3fbf` 0.00 %, `70282b93` +0.17 %, `456eff45` +0.02 %. Two things follow.
+   It does **not** find the slower arm64 build of that day: the hosted job saw about 2.5 % in time at `0cf73538` and 0.3 % after the repair in `994e3fbf`, and the count is the same
+   for both. And the step of 14.91 % is not explained: the hosted time does not show it, and the same work on x86_64 takes 0.4 % more instructions in v0.5.163 than in v0.5.162.
+   The count becomes a limit only when that step is explained and a fault that the hosted job found is found here, too. It is not time, and it is not lnx/arm64.
 3. **The same tree is not waited for twice.** When a lane head is green and the version branch moves to a commit with the same tree, the runs on the
    version branch still start, but the next lane may be pushed while they run. A red one stops everything, as today. This does not hold for the freeze commit, a
    tag or `main`: there every blocking cell is green on that exact commit first.
