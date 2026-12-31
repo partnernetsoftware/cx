@@ -3860,9 +3860,27 @@ int cxm_type_rank(int a, int b, const char *key) {
 const char *cxm_unit_module(int u) { return cxm_name[u]; }
 /* unit u is a file of the command and lists no exports: such files have the functions of each other without a declaration */
 int cxm_open(int u) { return !cxm_lib[u] && !cxm_haslist[u]; }
+/* Exports of two C modules with one name: whether they are one type is seen after the preprocessor (cm_twins). */
+static int *cxm_twin; static int cxm_ntwin, cxm_twincap;
+static int cxm_twins(int a, int b) {
+    if (cxm_ntwin + 2 > cxm_twincap) {
+        int cap = cxm_twincap ? cxm_twincap * 2 : 64;
+        int *grown = realloc(cxm_twin, (size_t)cap * sizeof *grown);
+        if (!grown) { cxm_start(-1, 0); cxm_m("out of memory comparing exports"); return cxm_fail(); }
+        cxm_twin = grown; cxm_twincap = cap;
+    }
+    cxm_twin[cxm_ntwin++] = a; cxm_twin[cxm_ntwin++] = b;
+    return 0;
+}
+static int cxm_both(int a, int b) {
+    cxm_start(0 - 1, 0); cxm_m(cxm_sym[a]); cxm_m(" exported by both ");
+    cxm_m(cxm_name[cxm_symu[a]]); cxm_m(" ("); cxm_m(cxm_arg[cxm_symu[a]]); cxm_m(":"); cxm_md(cxm_syml[a]); cxm_m(") and ");
+    cxm_m(cxm_name[cxm_symu[b]]); cxm_m(" ("); cxm_m(cxm_arg[cxm_symu[b]]); cxm_m(":"); cxm_md(cxm_syml[b]); cxm_m(")");
+    return cxm_fail();
+}
 int cxm_collisions(void) {
     int a; int b; int w; int seen; int nb; int i;
-    a = 0;
+    a = 0; cxm_ntwin = 0;
     while (a < cxm_nsym) {
         nb = 0; i = cxm_hd[cxm_hv(cxm_sym[a])];      /* the b > a with a's name, from the chain (highest index first), taken lowest first */
         while (i && i - 1 != a) { if (cxm_eq(cxm_sym[i - 1], cxm_sym[a])) { cxm_cb[nb] = i - 1; nb = nb + 1; } i = cxm_hn[i - 1]; }
@@ -3878,10 +3896,8 @@ int cxm_collisions(void) {
                         w = w + 1;
                     }
                     if (!seen) continue;
-                    cxm_start(0 - 1, 0); cxm_m(cxm_sym[a]); cxm_m(" exported by both ");
-                    cxm_m(cxm_name[cxm_symu[a]]); cxm_m(" ("); cxm_m(cxm_arg[cxm_symu[a]]); cxm_m(":"); cxm_md(cxm_syml[a]); cxm_m(") and ");
-                    cxm_m(cxm_name[cxm_symu[b]]); cxm_m(" ("); cxm_m(cxm_arg[cxm_symu[b]]); cxm_m(":"); cxm_md(cxm_syml[b]); cxm_m(")");
-                    return cxm_fail();
+                    if (cxm_cmod[cxm_symu[a]] && cxm_cmod[cxm_symu[b]]) { if (cxm_twins(a, b)) return 1; continue; }
+                    return cxm_both(a, b);
                 }
                 if ((cxm_symk[a] == 4 && cxm_symk[b] != 1 && cxm_symk[b] != 3) || (cxm_symk[b] == 4 && cxm_symk[a] != 1 && cxm_symk[a] != 3)) {
                     /* a macro replaces the name of everything else, so another module may not list it for the same file */
@@ -3893,10 +3909,7 @@ int cxm_collisions(void) {
                     }
                     if (!seen) continue;
                     if (cxm_symk[a] != 2 && cxm_symk[b] != 2) {
-                        cxm_start(0 - 1, 0); cxm_m(cxm_sym[a]); cxm_m(" exported by both ");
-                        cxm_m(cxm_name[cxm_symu[a]]); cxm_m(" ("); cxm_m(cxm_arg[cxm_symu[a]]); cxm_m(":"); cxm_md(cxm_syml[a]); cxm_m(") and ");
-                        cxm_m(cxm_name[cxm_symu[b]]); cxm_m(" ("); cxm_m(cxm_arg[cxm_symu[b]]); cxm_m(":"); cxm_md(cxm_syml[b]); cxm_m(")");
-                        return cxm_fail();
+                        return cxm_both(a, b);
                     }
                 }
                 if ((cxm_symk[a] == 4 && cxm_symk[b] == 2) || (cxm_symk[a] == 2 && cxm_symk[b] == 4) || (cxm_symk[a] == 0 && cxm_symk[b] == 2) || (cxm_symk[a] == 2 && cxm_symk[b] == 0)) {
@@ -3919,7 +3932,9 @@ int cxm_collisions(void) {
                     if (apart && !seen) cxm_nsplit = cxm_nsplit + 1;
                     /* a type that one of them keeps to itself is told apart where a file uses the name */
                     if (seen && !(cxm_typepub(cxm_symu[a], cxm_sym[a]) && cxm_typepub(cxm_symu[b], cxm_sym[b]))) cxm_nsplit = cxm_nsplit + 1;
-                    else if (seen) {
+                    else if (seen && cxm_cmod[cxm_symu[a]] && cxm_cmod[cxm_symu[b]] && !cxm_eqn(cxm_sym[a], 5, "enum ")) {
+                        if (cxm_twins(a, b)) return 1;
+                    } else if (seen) {
                         cxm_start(0 - 1, 0); cxm_m("type "); cxm_m(cxm_sym[a]); cxm_m(" from "); cxm_m(cxm_name[cxm_symu[a]]); cxm_m(" and ");
                         cxm_m(cxm_name[cxm_symu[b]]); cxm_m(cxm_samebytes(a, b) ? " is defined twice" : " differ");
                         return cxm_fail();
@@ -4466,6 +4481,7 @@ static CmEdit *cm_e; static int cm_ne, cm_ce;
 static char *cm_pool; static int cm_np, cm_cp;
 static int *cm_o; static int cm_nopen, cm_co;             /* tags that only an exported typedef makes usable */
 static int *cm_pub; static int cm_npub, cm_cpub;          /* exported tags; one that a file uses by an alias has a new name */
+static int *cm_eq; static int cm_neq, cm_ceq;             /* pairs of entries that have to be one type (cxm_equal) */
 static int cm_first[CXM_MAXU + 1];                     /* the tokens of the unit at this place of the text */
 static int cm_hash[4096];
 static char *cm_s;
@@ -4769,6 +4785,26 @@ static int cm_params(int open, int depth) {
     }
     return 0;
 }
+/* The records or typedefs A and B of two C modules have to be one type: the program is refused unless the front end, which
+   knows the members, finds each of them at the same place in both. */
+static int cm_equal(int a, int b) {
+    for (int i = 0; i < cm_neq; i += 2) if (cm_eq[i] == a && cm_eq[i + 1] == b) return 1;
+    if (!cm_grow((void **)&cm_eq, &cm_ceq, cm_neq + 2, sizeof *cm_eq)) return 0;
+    cm_eq[cm_neq++] = a; cm_eq[cm_neq++] = b;
+    return 1;
+}
+/* both are definitions with the same keyword, struct or union */
+static int cm_alike(int a, int b) { return cm_n[a].flags & cm_n[b].flags & CM_DEFINED && cm_same(cm_n[a].spec, cm_n[b].spec); }
+/* the exported type of a C module that the checked one uses, with the name of its entry d; or -1 */
+static int cm_lender(int d) {
+    for (int v = 0; v < cxm_n; v++) {
+        if (v == cm_unit || !cxm_cmod[v] || !cxm_reach[cm_unit][v]) continue;
+        int o = cm_look(v, cm_n[d].tok, cm_n[d].kind == CM_TAG);
+        if (o < 0 || cm_n[o].flags & CM_SYSTEM || cm_n[o].kind != cm_n[d].kind || !(cm_n[o].flags & (CM_PUBLIC | CM_OPEN))) continue;
+        if (cm_n[d].kind == CM_TAG ? cm_alike(d, o) : cm_spec(cm_n[o].spec, cm_nt).body >= 0) return o;
+    }
+    return -1;
+}
 /* the base type sp, used by value or behind a pointer; name: the typedef it was reached by, or -1 */
 static int cm_base(CmSpec sp, int value, int name, int depth) {
     static const char *const lists[] = {"va_list", "__builtin_va_list", "__gnuc_va_list", 0};
@@ -4794,6 +4830,8 @@ static int cm_base(CmSpec sp, int value, int name, int depth) {
     int tag = cm_note(sp.tag + 1, cm_nt);
     if (cm_t[tag].kind != CM_ID) {                     /* no tag: part of an exported record, or only a typedef name */
         if (name < 0) return 0;
+        int own = cm_look(cm_unit, name, 0), lent = own < 0 ? -1 : cm_lender(own);
+        if (lent >= 0) return !cm_equal(own, lent);
         return cm_no(name, member ? " needs " : " uses ", ", a struct or union without a tag that is not exported; give it a tag or export it");
     }
     int r = cm_look(cm_unit, tag, 1);
@@ -4802,6 +4840,8 @@ static int cm_base(CmSpec sp, int value, int name, int depth) {
         return cm_no(tag, member ? " has a member of type struct or union " : " takes or returns by value the struct or union ", ", which is not defined in this module; a type from a system header cannot be used by value");
     }
     if (cm_n[r].flags & (CM_PUBLIC | CM_OPEN)) return 0;
+    int lent = value ? cm_lender(r) : -1;
+    if (lent >= 0) return !cm_equal(r, lent);
     if (value) return cm_no(tag, member ? " has a member of type struct or union " : " takes or returns by value the struct or union ", ", which is not exported");
     for (int i = 0; i < cm_nn; i++) if (cm_n[i].unit == cm_unit && cm_n[i].kind == CM_TAG && cm_same(cm_n[i].tok, tag)) cm_n[i].flags |= CM_SHOWN;
     return 0;
@@ -5027,6 +5067,25 @@ static int cm_apart(int d, int units, const int *orig) {
     }
     return 0;
 }
+/* The names that two C modules export: a struct or union, or a typedef of one, is one type in both.  The front end compares them. */
+static int cm_twins(void) {
+    for (int i = 0; i < cxm_ntwin; i += 2) {
+        int d[2], one = 1;
+        for (int k = 0; k < 2; k++) {
+            char *s = cxm_sym[cxm_twin[i + k]], *bare = cxm_bare(s);
+            d[k] = cm_find(cxm_symu[cxm_twin[i + k]], bare, cxm_len(bare), bare != s);
+            if (d[k] < 0) return 1;
+            if (cm_n[d[k]].kind == CM_TAG) continue;
+            CmSpec sp = cm_spec(cm_n[d[k]].spec, cm_nt);
+            CmChain c = {0, -1};
+            cm_decl(cm_n[d[k]].decl, cm_nt, &c);
+            if (cm_n[d[k]].kind != CM_TYPE || c.n || c.over || sp.tag < 0 || cm_is(sp.tag, "enum")) one = 0;
+        }
+        if (!one) return cxm_both(cxm_twin[i], cxm_twin[i + 1]);
+        if (!cm_equal(d[0], d[1])) return 1;
+    }
+    return 0;
+}
 /* Which definitions of other files need a new name: a C module writes the same name and means another thing by it, or
    a file uses the name under an alias. */
 static int cm_clashes(int units, const int *orig) {
@@ -5080,6 +5139,10 @@ static int cm_target(int w, int t) {
             int v = cxm_use[w][k], o = cxm_cmod[v] ? cm_look(v, t, 1) : -1;
             if (o < 0 || o == shown || !(cm_n[o].flags & CM_SHOWN) || cm_n[o].flags & CM_PUBLIC) continue;
             if (d >= 0 && cm_n[d].flags & CM_DEFINED) shown = d;
+            if (shown >= 0 && cxm_cmod[cm_n[shown].unit] && cm_alike(shown, o)) {
+                if (!cm_equal(shown, o)) return -2;
+                continue;
+            }
             if (shown >= 0) {
                 cm_at(cm_t[t].at, "struct or union "); cm_mt(t); cxm_m(" is ");
                 char where[CXM_PATHW + 16];
@@ -5145,7 +5208,7 @@ int cxm_learn(int u, char *text, size_t b, size_t e) {
 }
 int cxm_isolate(char *text, const size_t *end, const int *orig, int units, int (*supplied)(int), int (*where)(int, char *, int)) {
     int any = 0;
-    cm_nt = cm_nn = cm_ne = cm_np = cm_nopen = cm_npub = 0;
+    cm_nt = cm_nn = cm_ne = cm_np = cm_nopen = cm_npub = cm_neq = 0;
     for (int p = 0; p < units; p++) any |= cxm_cmod[orig[p]];
     if (!any) return 0;
     if (end[units - 1] > 0x7fffffff) { cxm_start(-1, 0); cxm_m("program too large for a C module"); return cxm_fail(); }
@@ -5164,7 +5227,7 @@ int cxm_isolate(char *text, const size_t *end, const int *orig, int units, int (
     }
     cm_first[units] = cm_nt;
     for (int p = 0; p < units; p++) if (cxm_cmod[orig[p]] && (cm_exports(orig[p]) || cm_signatures(orig[p]))) return 1;
-    if (cm_clashes(units, orig)) return 1;
+    if (cm_clashes(units, orig) || cm_twins()) return 1;
     for (int p = 0; p < units; p++) {
         int w = orig[p], fn = 0;
         for (int t = cm_first[p]; t < cm_first[p + 1]; t++) {
@@ -5193,7 +5256,26 @@ int cxm_isolate(char *text, const size_t *end, const int *orig, int units, int (
         if (cxm_cmod[n->unit] && n->kind == CM_FN && (n->flags & (CM_DEFINED | CM_PUBLIC)) == CM_DEFINED &&
             cxm_addsym(cm_s + cm_t[n->tok].at, cm_t[n->tok].len, n->unit, 0, -2, 0, 0)) return 1;
     }
+    for (int i = 0; i < cm_neq; i++) {                 /* the text goes away, and with it a name that stays as it was */
+        CmName *n = &cm_n[cm_eq[i]];
+        if (n->text >= 0) continue;
+        CmTok *t = &cm_t[n->tok];
+        if (!cm_grow((void **)&cm_pool, &cm_cp, cm_np + t->len + 1, 1)) return 1;
+        n->text = cm_np;
+        memcpy(cm_pool + cm_np, cm_s + t->at, t->len); cm_np += t->len;
+        cm_pool[cm_np++] = 0;
+    }
     return 0;
+}
+/* The k-th pair of types that must be equal: the modules, the names in the program and what they are, 't' for a typedef, 'T'
+   for a tag; 0 after the last pair. */
+int cxm_equal(int k, int unit[2], const char *name[2]) {
+    if (2 * k >= cm_neq) return 0;
+    for (int i = 0; i < 2; i++) {
+        CmName *n = &cm_n[cm_eq[2 * k + i]];
+        unit[i] = n->unit; name[i] = cm_pool + n->text;
+    }
+    return cm_n[cm_eq[2 * k]].kind == CM_TYPE ? 't' : 'T';
 }
 /* whether the tag with this new spelling is that of a type that its module exports by a typedef name */
 int cxm_tag_open(const char *name) {

@@ -8,6 +8,7 @@ the compile stops before code generation, exit code 1, with the file and line.
 
 - In force since v0.5.161: C modules, and the refusal of `#include` in a `.cx` file.
 - v0.5.162 removed the last exception, a list of nine library files (section D).
+- From v0.5.164: two C modules that include the same header pass its structures and unions by value (B13d).
 - Open, planned for v0.5.163: a file that declares a private function of a `.cx` module by hand (`extern int name(void);`)
   reaches it. A C module keeps such a function to itself (B13), but the message does not say why yet.
 - Settled on 2026-12-31, planned from v0.5.164 on: no function declared by hand in a `.cx` file (A6).
@@ -92,11 +93,12 @@ the compile stops before code generation, exit code 1, with the file and line.
 - **B10.** Every type in the signature of an exported function must be usable outside:
   - a base type, a pointer to one, or an exported type: yes;
   - a pointer to a `struct` or `union` that is not exported: yes, as an opaque type, whose members and size are unknown outside;
-  - such a `struct` or `union` by value: refused, with the function and the type;
+  - such a `struct` or `union` by value: refused, with the function and the type, unless a C module that this one uses
+    exports the same type (B13d);
   - a typedef name that is not exported: replaced by the type it names, under the same rules;
   - a pointer to a function: the same rules for each of its parameters and its result, at any depth;
   - an exported `struct` or `union` with a member, by value, of a `struct` or `union` that is not exported: refused,
-    with both names. A pointer member is allowed and opaque. An unnamed `struct` or `union` member is part of the
+    with both names, unless B13d applies. A pointer member is allowed and opaque. An unnamed `struct` or `union` member is part of the
     exported type, not a type of its own;
   - an `enum` that is not exported: replaced by the integer type that the compiler gives it, by value and behind a pointer;
   - a type from a system header, such as `struct stat`, is not defined in the file. It cannot be exported and
@@ -125,8 +127,18 @@ the compile stops before code generation, exit code 1, with the file and line.
   common is refused only where a file writes that tag; using both modules is allowed. A file that defines its own
   `struct foo` and uses a module whose signature shows an opaque `struct foo` is refused, with both places: the signature
   shows that name to the user, so it counts as an exported one. A private tag that no signature shows never meets the user's.
-- **B13c.** So two C modules share nothing but exported functions. A library of several `.c` files becomes one C module
+- **B13c.** So two C modules share nothing but what they export, and the types of B13d. A library of several `.c` files becomes one C module
   whose file includes the others (A4), or stays on the command line.
+- **B13d.** A header that two C modules include defines its types once in each. A `struct` or `union` of one module and
+  one of the other are the same type when both have the same tag, or typedef name if there is no tag, the same members in the
+  same order, each with the same name, type, offset and width, and the same size and alignment. The types of the members are
+  compared by the same rule, also behind a pointer. An `enum` is the same if it has the same enumerators with the same values. An object of such a type passes from one module to the other by value.
+  The header and the line do not count: a macro, a `#pragma pack` or a typedef can give one line two layouts.
+  - Both modules may export the type, and a file may use both.
+  - If a module has the type in its interface by value and does not export it, a C module that it uses has to.
+  - Where the two have to be one type and are not, the compile is refused:
+    `cx: CXM-module-type: struct Box of lib.n is not that of lib.m: member b`.
+  This holds between C modules only. A `.cx` module and a C module never share a type that each of them defines.
 - **B14.** A C module may call libc functions through the headers it includes. A function that is declared and called but
   neither defined, imported nor known is refused by name. So is an `extern` variable.
 - **B15.** The file must stay valid for a plain C compiler, which ignores the pragmas. Nothing else in it is cx syntax.
@@ -147,6 +159,8 @@ Also accept: a private global and a private function with the same name as one o
 `struct` tag that another module defines differently; a program that defines a function with the name of a libc
 function the module calls; two modules with the same opaque tag; a private enum in a signature. Each runs on every target and
 prints values that show which object was used.
+
+Types that two C modules share (B13d): `tests/check-c-shared-records.cx`.
 
 Refuse, each with its own text: `NAME.cx` beside `NAME.c`; no `module` line; name unlike the file name; no export;
 export of an unknown name; export of a variable; private struct by value; private struct without a tag in a signature; system struct as a member of an exported struct;
