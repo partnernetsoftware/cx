@@ -358,7 +358,7 @@ load: no library unit is scanned, preprocessed or parsed on a warm build. The ti
 | Step | Content | Condition |
 |---|---|---|
 | 0 | Measure the start again after the fifth train (section 3.1) | the train has landed |
-| 1 | S0: each file is read once and cut into words once per process; planner, preprocessor and safety checker use that result | no cache, no format |
+| 1 | S0: each file is read and scanned once by the planner | no cache, no format |
 | 2 | W, first part: the passes over the joined text share one scan | no cache, no format |
 | 3 | **Stop and measure.** All stages of section 2 again, for `build` and `check`; new values for M, U and P | cc decides which of them are built, and in which order |
 | 4 | Container, keys, cleaning, switch, tracing, damage and concurrency tests, with the first kind that was chosen | decision of step 3 |
@@ -369,11 +369,20 @@ load: no library unit is scanned, preprocessed or parsed on a warm build. The ti
 No code of steps 4 to 6 is written before step 3 is decided. Until step 7 the cache is used only with `CX_FE_CACHE=1`. Every step keeps the output
 bytes of all six targets.
 
-**One owner for S0 and the safety checker.** The v0.5.165 work on the safety checker makes it use the compiler's own word cutter and name tables. S0 changes the
-same place. One seat owns both and lands them in this order: the shared word list and name table, then the planner on it (S0), then the checker on it.
-The word list must therefore keep what the checker needs from the start: file, line, joined lines, and which groups `#if` skips. The
-planner reads a file before macros are known and the checker reads the text after macros. They share the cutter and the
-table format, but not one finished list for both texts.
+**One owner for S0 and the safety checker.** Both change the same places of the compiler, so one seat owns both. The order of landing is the list below.
+
+**Ruling by cc, 2026-12-31, after S0 was measured.** The planner and the checker do not get a shared word list in v0.5.165. In `cx check` of `cxsh`
+the cutting by the planner is about 2.0 % and by the checker 3.8 %, and the two read different texts (before and after macros),
+so a shared list saves at most about 2 %, before the cost of making it. The order is now:
+
+1. S0, as it is (71bd4007), and the declarations that `#if` skips in a module file.
+2. W, first part: the passes over the joined text share one scan.
+3. The hot places of the checker, one commit each, with the same bytes and the same messages: first `s3_is` (10.9 %; a trial saved 2.6 %).
+4. The stop of step 3 in the table above. The new measurement also names the part of `s3_init` (22.3 %): the confirm step of
+   `plans/p7-safety-design.md` makes its facts only for functions that are called from the marked one, and `cx check` may gain from the same change.
+
+That several places know how to cut words stays a fault of the structure, not of the
+speed: v0.5.165 adds a test that they agree, v0.5.166 brings them to one cutter.
 
 P has the highest risk. The version can ship without it (ruling 3); by the estimates of section 3 this gives about 725 ms. The notes then give the
 measured number and do not mention 630 ms.

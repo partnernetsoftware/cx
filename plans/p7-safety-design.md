@@ -157,7 +157,7 @@ modules, and `.cx` code reaches modules only through `#pragma cx use`. The compi
 |---|---|---|
 | v0.5.162 | The checker stops refusing correct programs (first `CXM-E293`); `--check` works on Windows too; checks stay on inside `unsafe { }`, which only allows the few operations it names | no library module of `std/` and `pkgs/` is refused with `CXM-E293`; each class of fault has a native case on each target |
 | v0.5.163 | `cx check` checks every `.cx` file, also without a pragma, and warns about what is proved wrong; an ordinary build still checks only files with `#pragma cx safe`; the false refusals listed below are repaired; the listed low-level `.cx` files become `.c` modules | the exit gate of "Default warnings in v0.5.163" below holds, and no correct file of `std/` and `pkgs/` is refused with `#pragma cx safe` |
-| v0.5.165 | The checker uses the tokens and the table of names that the compiler already has, instead of its own; then an ordinary build warns too | the cost for an ordinary build is measured again, and the limit for this change is decided before it lands |
+| v0.5.165 | An ordinary build warns about what is proved wrong, in two stages: the front end keeps a few bits for each local while it reads and only marks a function that may be wrong; the checker of `cx check` then looks at the marked functions, and only the checker prints. Sharing the tokens and names alone is not enough: about 50 of the 60 points would be left. `cx check` gets faster by other steps (`plans/fe-cache-design.md`, section 10) | every warning of a build is a warning of `cx check` too; where `cx check` warns, the function is marked, also for a release that is reached again through a loop or a backward `goto`; a program without a marked function costs at most 1 % more instructions, on x86_64 and arm64; the first stage is measured alone first, and if it does not hold the limit, builds stay silent |
 | later | `.cx` code is refused by default when it is proved wrong; the `safe` and `unsafe` pragmas have no effect | one full release passed with warnings only |
 
 - `unsafe { }` is a way out during these steps. It covers a small block, never a file, and carries a reason.
@@ -173,7 +173,7 @@ ownership lines added: 1811 files pass, 116 fail also without the check, 117 are
 
 | Report | Ordinary build, no pragma | `cx check`, no pragma | A file with `#pragma cx safe` |
 |---|---|---|---|
-| Proved wrong: `CXM-E292`, `CXM-E293`, use after free, double free | silent in v0.5.163 | warning with file and line; exit status unchanged | refused |
+| Proved wrong: `CXM-E292`, `CXM-E293`, use after free, double free | silent in v0.5.163; a warning from v0.5.165 on | warning with file and line; exit status unchanged | refused |
 | Not proven: `CXM-W293` | silent | one line at the end with the number of reads; an option lists them | warning, and the variable is filled with zero |
 | A function that returns an owned block and does not declare it; this proves no fault | silent | silent; the option lists it | refused |
 

@@ -17,3 +17,26 @@ Do not start the next phase on an incomplete receipt. One integrator controls th
 2. **Batch-count sizing.** Size the next release's batch count from the previous release's measured median batch cycle time, not from CI wall-clock duration alone.
 3. **Scope growth cap.** Planned scope may grow by at most 25% per release (scope reduction is uncapped), and only when the previous release landed with zero regressions and Nightly stayed green throughout. P0 fixes and Rule 4 backfills always take priority and do not count against planned scope items.
 4. **Runner policy.** Routine macOS development CI runs on self-hosted runners for throughput. Freeze candidates (`lane/freeze-v*`), `v*` tags, and publication gates stay on GitHub-hosted runners. `main` uses hosted runners too, but its osx/arm64 cells may run on the self-hosted M4 (repository variable `CX_MAC_ARM_MAIN_RUNS_ON`) while GitHub has no hosted machine to give; the runner receipt in the log says which machine was used.
+
+## Fewer hosted runs
+
+Agreed by the owner, cc and agy-pm on 2026-12-31. Hosted machines give the last proof; they are not the place to look for faults. On that day 127 hosted runs
+had six red ones with four causes: two would have been found by running the matching gate on the local machine, one by running a changed tool once,
+and one (an arm64 build about 3 % slower) only by counting arm64 instructions. No release criterion changes by this section.
+
+1. **One screen before a push.** One command takes the list of changed files and runs, on the local machine, the gates that only hosted jobs run
+   and that a change of these files can turn red. The list of those gates is read from the workflow files, never copied by hand. The same command runs the
+   macOS and Windows programs in emulation ([`tools/check-emulated-targets.cx`](../../tools/check-emulated-targets.cx)) and the arm64 programs. A gate that cannot
+   run here is printed as `NOT RUN`, not left out.
+2. **arm64 instructions, parent against candidate.** `cx-darwin` (cx-pkgs) runs the osx/arm64 compiler on a software arm64 CPU, on an x86_64 host, and prints the
+   number of instructions. The self build for osx/arm64 runs with the parent and with the candidate, and the ratio is held against the limit of the hosted job. Two
+   runs of one self build were 183 of 19,244 million instructions apart, in about 21 seconds (measured by the cx project, v0.5.162). Parent and candidate use the same mode, the
+   translator, because the interpreter counts up to 0.23 % less. Before this is used, the slower build of 2026-12-31 (v0.5.163, third train, first head) must show as slower.
+   It counts instructions, not time, and it is not lnx/arm64: the lowerer is the same, the start-up code is not.
+3. **The same tree is not waited for twice.** When a lane head is green and the version branch moves to a commit with the same tree, the runs on the
+   version branch still start, but the next lane may be pushed while they run. A red one stops everything, as today. This does not hold for the freeze commit, a
+   tag or `main`: there every blocking cell is green on that exact commit first.
+
+What an emulator says is marked `EMULATED` and is never a receipt: a green screen permits a push and nothing else; a difference between the screen and the hosted run is
+reported to the owner of the emulator. The table of CI telemetry above gets two more columns, hosted runs per release and red runs that the screen would have found;
+they say whether this section works.

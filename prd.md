@@ -118,12 +118,12 @@ replaced plan moves to `archive/plans/` with a row in `archive/README.md`.
 
 - Direction: `plans/north-star.md`, `plans/quality-next.md`, `plans/test-strategy.md`; the layers of the test suite are in `tests/README.md`.
 - v0.5.161, modules: `plans/c-modules.md`, `plans/pragma-use-in-if.md` (in v0.5.162).
-- v0.5.162 and later, memory safety: `plans/p7-safety-design.md`, `plans/p7-borrow-design.md`, `plans/check-native-entry.md`.
+- v0.5.162 and later, memory safety: `plans/p7-safety-design.md`, `plans/p7-borrow-design.md`, `plans/safety-reuse-design.md`, `plans/check-native-entry.md`.
 - Library and threads: `plans/p9-libc-bridge.md`, `plans/threads-design.md`, `plans/cxrt-private-names.md`, `plans/p7-safedel-under.md`.
 - Calls, images and systems: `plans/indirect-call-abi.md`, `plans/o1-abi-matrix.md`, `plans/win64-unannotated-fnptr-abi-design.md`,
   `plans/linux-strict-host-interop.md`, `plans/darwin-declared-libsystem-imports.md`, `plans/win-pe-unwind.md`, `plans/win-utf8-argv.md`,
   `plans/g6-embed-blob.md`, `plans/asm-and-builtins.md`.
-- Compiler structure: `plans/track-l-thin-slices.md`, `plans/fe-cache-design.md`, `plans/p5-aot-block-cache.md`.
+- Compiler structure: `plans/track-l-thin-slices.md`, `plans/host-interface-v2.md`, `plans/fe-cache-design.md`, `plans/p5-aot-block-cache.md`.
 - Scope of a version, item by item: `plans/scope/`.
 - Interfaces: `plans/p2-cli-design.md`, `plans/p3-workspace-design.md`, `plans/p4-spec-design.md`.
 - Not scheduled: `plans/p8-cxc-container.md`, `plans/wasm32-design.md`, `plans/nightly-audit-artifacts.md`.
@@ -138,10 +138,10 @@ Historical releases through `v0.5.155` are archived in `release/notes-v*.md` and
 |---|---|---|
 | v0.5.163 | Released: `cx check` checks all `.cx` code by default and warns of what it proves wrong; the check no longer grows with the square of the program; a declaration by hand no longer goes round the export list of a module; `--via-tape` is refused | Signed public assets verified |
 | v0.5.164 | Active: the default check of v0.5.163 has to stay quiet for one full release over `cx`, `cx-pkgs` and `moltbaby`; the two C modules that share a struct of a program header by value (KI-159-05); the list of functions that `.cx` files declare by hand, with a warning in `cx check` (rule A6 in `plans/c-modules.md`) | No false warning in the three repositories; the KI-159-05 examples build and give the right values on all six targets; the list for the three repositories is recorded and does not grow |
-| v0.5.165 | Planned, theme "do each thing once": every file is read and scanned once in a run; the checker reuses the tokens and names of the compiler, so that ordinary builds can warn too (`plans/p7-safety-design.md`, section 10). After that the time is measured again and decides which parts of the cache for library modules are built (section "Later", first item). Side work without a change of the source: the counts for the shared compiler | The same program bytes, messages and exit codes as before over `std/`, `pkgs/` and the self build on all six targets; for each cache that is built, the same with and without it, a stale and a damaged entry are both ignored, and a run without entries takes at most 1.05 times as long as before |
+| v0.5.165 | Planned, theme "do each thing once": every file is read and scanned once in a run; ordinary builds warn about proved faults, where the front end marks a function and the checker confirms it (`plans/p7-safety-design.md`, section 10). After that the time is measured again and decides which parts of the cache for library modules are built (section "Later", first item). Side work without a change of the source: the counts for the shared compiler | The same program bytes, messages and exit codes as before over `std/`, `pkgs/` and the self build on all six targets; for each cache that is built, the same with and without it, a stale and a damaged entry are both ignored, and a run without entries takes at most 1.05 times as long as before |
 | v0.5.166 | Planned, theme "the compiler as one shared Tape", first step: every call of the system goes through one interface with a version; the two Linux slices come from one Tape, as a side file that is not shipped (section "Later", One compiler). With it, as the tool to look at that Tape: `cx` prints the canonical Tape text of a file or of one function | The shared part has no branch on the system it runs on; both slices build the compiler with the same bytes as the shipped one. The printed text of every file of `std/` and of the self build is read back and gives the same machine code; a dense `switch`, a long string and a `section(".text")` object are cases |
 | v0.5.167 | Planned, theme "Tape as a checked contract": a checker for Tape text and `tapebin` (gap G3 of `spec/tape-v1.md`): labels, registers, balance of the expression stack, shape of calls; the calling convention in writing (G1, G2); one defined result for division by zero and conversion of NaN (G4, G5) | Everything that the front end writes for `std/`, `pkgs/` and the self build passes; each class of fault has a case that is refused with its line; the same results on both processors |
-| v0.5.168 | Planned: the shared compiler on macOS and Windows, and faster code from Tape, measured on the compiler itself | The rules of `plans/track-l-thin-slices.md`, section 1, on all five slices |
+| v0.5.168 | Planned: the shared compiler on macOS and Windows, and faster code from Tape, measured on the compiler itself and on the Lean checker of `cx-pkgs`, which needs 25 to 30 minutes for mathlib where the same source built with `gcc -O2` needs 12 | The rules of `plans/track-l-thin-slices.md`, section 1, on all five slices |
 | v0.6 | Aim: `cx.com` ships with one shared compiler and runs a delivered `.tape` file; start parts in machine code follow routine by routine | The checker, the contract and the shared compiler above are done |
 
 A version has one theme. The refusal of functions declared by hand (rule A6) has no fixed version: it comes with the first
@@ -184,6 +184,22 @@ Work that is wanted but waits for free hands. An item moves into the table above
   faster code pattern is made once and reaches every slice; a new platform needs a start part and a code generator, not a
   change in the shared part. Each step reports these counts first and the bytes last, and a step that only saves bytes is not
   taken.
+- **Proofs for what the checker cannot prove** (agreed with the cx project on 2026-12-31; from v0.5.165 on each version
+  proves at least one more real module). Two parts exist in `cx-pkgs`, and neither is
+  connected to the compiler. `pkgs/lean` checks proofs written for Lean 4 and accepts its large mathematical library.
+  `pkgs/proof` is a small proof kernel with a translator for a part of C; in its integer model of today it has proved small
+  functions of base64 and hexadecimal text. Results of its first model do not count until they are proved again.
+  - First step, v0.5.165: three small functions where a wrong number becomes a wrong memory access: in `std/` a check of a length
+    before
+    a copy and a narrowing conversion, and in `cxsshd` the check of a length that comes from the other side. The cx project proves them.
+  - A proof runs as a gate: it is checked again on every change of the function, names each assumption that it uses, and fails when
+    the function changed and the proof did not.
+  - Then `cx check --unproven` leaves out a place that such a proof covers. A proof shows that the code meets the contract as
+    written, not that the contract is right, so the tests stay.
+- **Large data stays on the disk** (asked for by the owner on 2026-12-31). A program that reads more data than fits in memory maps the
+  files, so that the operating system decides what stays in memory. The first user is the Lean checker of `cx-pkgs`: 11.7 GB
+  for mathlib today, the goal is a box with 4 GB; its steps are in `pkgs/lean/README.md` there. What it lacks in `sys.mem` or
+  in the compiler goes to the front of the next version.
 - **Tape as an interface** (proposed on 2026-12-31): export in v0.5.166, a checker in v0.5.167, and then Tape as input
   (a delivered `.tape` file is run or built), which is the aim for v0.6. Input waits for the checker, for a written calling
   convention (gaps G1 and G2 of `spec/tape-v1.md`), and for one defined result where the targets differ today (division by
