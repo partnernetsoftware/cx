@@ -23,7 +23,11 @@ tool that needs the word writes it in two parts. History, tags, `archive/` and p
   Several agents share one version worktree; split work by file paths; the integrator lands
   same-file changes one at a time. Read-only snapshots: `git archive REV | tar -x -C "$(mktemp -d)"`.
 - Do not start the next version early in a scratch copy. Open `.worktrees/vX.Y.Z` when the
-  branch is created.
+  branch is created. One thing may be prepared before that: a patch for an item that stands in the
+  scope page of the next version and that the orchestrator gave to one seat. It is made in a
+  read-only snapshot as above, without `.git`, and handed over in `~/.cache/cx-review/` with its base
+  commit, SHA256SUMS and what was run. It is not pushed and does not count as done: on the version branch it is
+  joined, reviewed again where it changed, and passes every gate. Work on the current version goes first.
 - `main` receives only version merges at release and release-note fixes under `release/`.
 - On the shared checkout never use `git stash`, `git reset`, `git clean`, `git checkout -- PATH`
   on paths you did not change.
