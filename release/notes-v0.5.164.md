@@ -2,10 +2,10 @@
 
 - **Version**: `v0.5.164`
 - **Pinned `cx-pkgs` commit**: `f43b042224c74e708c61d62167b16f1a53722725` (`std.lock.tsv`), the same as in `v0.5.163`
-- Release tag: Pending
-- Release assets (six targets): Pending
-- Windows Authenticode signing: Pending
-- Final SHA-256 checksums: Pending
+- Release tag: `v0.5.164` -> `641965260386f891f8d69286d8f811ae1d8f548f`
+- Release assets (six targets): `cx.com` (7368544 bytes), `SHA256SUMS.txt`, `cx.com.prov.tsv`
+- Windows Authenticode signing: Valid, O=PARTNERNET SOFTWARE PTY LTD; Microsoft RFC3161 2026-12-31T19:56:26.5560000Z; run 53028957936, attempt 1
+- Final SHA-256 checksums: `cx.com` `be1af6be762ff4264c98664bf37cd33092c9ecb4afbfca9a3618b133314544e4`; `SHA256SUMS.txt` `95fff59531cb2529e4db5024706888b062562658e4cbbbb758e2735e8a638ea8`; `cx.com.prov.tsv` `34667d1cbd9cd18d955b8b9794014d41367d4143e0218be5e90127bb472a3c43`
 
 `v0.5.164` makes the boundary of a module hold from every side. A function that a module keeps to itself is out of reach for `.c` files, too, and is never exchanged for one of the same name in another file. C modules can share a structure from a header.
 
