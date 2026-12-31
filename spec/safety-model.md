@@ -478,10 +478,11 @@ with a run-time subscript, an out-parameter that the called function writes on
 some of its paths, and a write by code that the compiler does not see, such as
 `memset`. A read whose only doubt is such a write gives
 the warning `CXM-W293`, and the whole local is filled with zero at its
-declaration, so the read never sees old stack contents. When that fill cannot
-be placed for every path to the read, for example because a `goto` enters the
-scope behind the declaration, the read is refused with `CXM-E293`. The zero
-makes the read defined, not right: treat the warning as a fault to look at.
+declaration, so the read never sees old stack contents. When that fill does not
+cover every path to the read, because a `goto` or a `case` enters the scope
+behind the declaration on one of them, the read is refused with `CXM-E293`. A
+`goto` or a `case` behind which the local is not read any more changes nothing.
+The zero makes the read defined, not right: treat the warning as a fault to look at.
 Without the pragma nothing is diagnosed or filled.
 
 Preserved invariant: A byte in the definite set has been initialized on
