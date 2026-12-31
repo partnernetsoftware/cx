@@ -146,7 +146,7 @@ For every silent wrong value or crash, the same round also:
 - One backend: every target is compiled by Tape (`src/cx_tape_front.cx`, `src/cx_lower_*.cx`); no second code generator is
   added. The code generators of v0.5.158 and earlier were removed in v0.5.159; their last state is the tag
   `archive/legacy-codegen-last`, on the parent of the commit that removes them. The integrator pushes that tag before the
-  removal lands. `--via-tape` is accepted and does nothing; `--legacy-codegen` is refused with a message.
+  removal lands. `--via-tape` and `--legacy-codegen` are refused with a message.
 - Documentation describes current state only; version history lives in `release/` and `git log`, and CLI/example descriptions must match the live tree. Checked by: `doc-state`.
 
 ## 7. Roles

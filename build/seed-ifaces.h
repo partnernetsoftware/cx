@@ -17,9 +17,9 @@ int module_write_text(const char *path, const char *text, size_t n);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_embed)
-/* CXIF v0 module cx_embed src-sha256 d11cb00b89ea6cfe -- generated, do not edit */
-#ifndef CXIF_cx_embed_d11cb00b89ea6cfe
-#define CXIF_cx_embed_d11cb00b89ea6cfe
+/* CXIF v0 module cx_embed src-sha256 61b92958ec418a62 -- generated, do not edit */
+#ifndef CXIF_cx_embed_61b92958ec418a62
+#define CXIF_cx_embed_61b92958ec418a62
 enum { CX_EMBED_MAX_BYTES = 8388608, CX_EMBED_MAX_REQ = 12, CX_EMBED_MAX_SECTIONS = 8, CX_EMBED_MAX_RES = 4096, CX_IMAGE_STACK_MIN = 65536, CX_IMAGE_STACK_MAX = 1073741824 };
 struct CxEmbedReq { char key[272]; char path[1024]; int pragma; unsigned char *data; size_t len; };
 struct CxResLeaf { const unsigned char *type, *name; uint32_t lang, len; const unsigned char *data; };
@@ -52,9 +52,9 @@ int pe64_import_ret_gen(const char *dll_name, int *args);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_commands)
-/* CXIF v0 module cx_commands src-sha256 4fcde76f577a5f94 -- generated, do not edit */
-#ifndef CXIF_cx_commands_4fcde76f577a5f94
-#define CXIF_cx_commands_4fcde76f577a5f94
+/* CXIF v0 module cx_commands src-sha256 0d179895b77ceeb9 -- generated, do not edit */
+#ifndef CXIF_cx_commands_0d179895b77ceeb9
+#define CXIF_cx_commands_0d179895b77ceeb9
 int cli_command_at(int i, const char **name, const char **usage, const char **refusal, int *action, int *min_args);
 const char *cli_exit_help(void);
 int cli_exit_ok(void);
@@ -108,10 +108,10 @@ int cli_pkg_main(int argc, char **argv, int (*path_rule)(const char *, int));
 
 #if !defined(CX_SEED_SKIP_cx_cli_host) && \
     !defined(CX_SEED_SKIP_cx_run_cache)
-/* CXIF v0 module cx_run_cache src-sha256 30a36f32578bf7e0 -- generated, do not edit */
-#ifndef CXIF_cx_run_cache_30a36f32578bf7e0
-#define CXIF_cx_run_cache_30a36f32578bf7e0
-enum { RC_TOUCH = 600, RC_RECENT = 1200, RC_DAY = 86400, RC_STALE_LOCK = 600, RC_BUDGET_US = 500000, RC_PATH = 1200 };
+/* CXIF v0 module cx_run_cache src-sha256 36ea70c1533ee4b7 -- generated, do not edit */
+#ifndef CXIF_cx_run_cache_36ea70c1533ee4b7
+#define CXIF_cx_run_cache_36ea70c1533ee4b7
+enum { RC_TOUCH = 600, RC_RECENT = 1200, RC_DAY = 86400, RC_INTERVAL = 900, RC_STALE_LOCK = 600, RC_BUDGET_US = 500000, RC_PATH = 1200 };
 struct RcEntry { char name[96]; long long used, bytes; int busy; };
 struct RcList { struct RcEntry *at; int n, cap; };
 struct RcLive { char *at; int n, cap; };
@@ -191,9 +191,9 @@ const char *tape_heap_shared_text(void);
 #endif
 
 #if !defined(CX_SEED_SKIP_cx_builtin_abi)
-/* CXIF v0 module cx_builtin_abi src-sha256 34a0c8479af72283 -- generated, do not edit */
-#ifndef CXIF_cx_builtin_abi_34a0c8479af72283
-#define CXIF_cx_builtin_abi_34a0c8479af72283
+/* CXIF v0 module cx_builtin_abi src-sha256 02b8b23ac59c448c -- generated, do not edit */
+#ifndef CXIF_cx_builtin_abi_02b8b23ac59c448c
+#define CXIF_cx_builtin_abi_02b8b23ac59c448c
 enum { ABI_SCALARS, ABI_DARWIN_SCALARS, ABI_WIN_SCALARS, ABI_RESULTS, ABI_SYSCALLS, ABI_LIBRARY, ABI_RESERVED, ABI_TABLES };
 enum { WRAPPER = 1024 };
 void tape_set_heap_shared(int v);
@@ -429,9 +429,9 @@ void tape_image_free(struct TapeImage *e);
     !defined(CX_SEED_SKIP_cx_tape_front) && \
     !defined(CX_SEED_SKIP_cx_tape_opset_gen) && \
     !defined(CX_SEED_SKIP_cx_tape_codec)
-/* CXIF v0 module cx_tape_front src-sha256 aa24c2c5ccad1e28 -- generated, do not edit */
-#ifndef CXIF_cx_tape_front_aa24c2c5ccad1e28
-#define CXIF_cx_tape_front_aa24c2c5ccad1e28
+/* CXIF v0 module cx_tape_front src-sha256 d7a5b4b3b5f8e398 -- generated, do not edit */
+#ifndef CXIF_cx_tape_front_d7a5b4b3b5f8e398
+#define CXIF_cx_tape_front_d7a5b4b3b5f8e398
 enum { FE_MAX_IND = 8 };
 struct FeAttrs { int align, packed, layout, priority[2], ms_abi, weak, no_stack_check, gnu_inline; int realigned; int text; };
 enum { FE_ATTR_OBJECT, FE_ATTR_RECORD, FE_ATTR_RECORD_SCAN, FE_ATTR_FIELD, FE_ATTR_FUNCTION, FE_ATTR_NEUTRAL };
