@@ -25,6 +25,8 @@ the compile stops before code generation, exit code 1, with the file and line.
 - **A3.** The implicit prelude is not an `#include` and stays as it is. It does not grow to replace headers: a name
   of the C library that the prelude does not have, such as `signal`, `gmtime`, `isnan` or `EXIT_FAILURE`, comes in
   through a module that exports it, or not at all. That these names go with the `#include` is the purpose of the rule.
+  So the headers of POSIX give `STDIN_FILENO`, `S_IRUSR` and the other modes, and `gettimeofday` to a `.c` file that includes
+  them, and a `.cx` file may use these names for its own.
 - **A3a.** A message about such a name in a `.cx` file names a module, never a header.
 - **A3b.** `jmp_buf`, `setjmp` and `longjmp` are the one exception, because no module can hold them: the frame that called
   `setjmp` would be gone when `longjmp` runs. A name that was only ever reachable by a header, such as `sig_atomic_t` or
