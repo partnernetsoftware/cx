@@ -3618,6 +3618,12 @@ int cxm_owner(char *nm, int *ou) {
     if (p >= 0) { *ou = cxm_symu[p]; return 2; }   /* kind 3: a module's function that is not public */
     return 0;
 }
+/* NAME is a function that the C module u keeps to itself; known once the module is preprocessed (cxm_isolate) */
+int cxm_c_keeps(int u, const char *name) {
+    int i = cxm_hd[cxm_hv((char *)name)];
+    while (i) { i = i - 1; if (cxm_symu[i] == u && cxm_symk[i] == -2 && cxm_eq(cxm_sym[i], (char *)name)) return 1; i = cxm_hn[i]; }
+    return 0;
+}
 /* NAME is a function of module u that is not public: 1, and 2 when another file of the plan has a function of that name */
 int cxm_private_fn(int u, char *nm) {
     int i = cxm_hd[cxm_hv(nm)], own = 0, other = 0;
@@ -3964,6 +3970,8 @@ int cxm_reaches(int u, int v) {
     return cxm_reach[u][v] != 0;
 }
 int cxm_is_c(int u) { return cxm_cmod[u]; }
+/* a .cx file or a C module */
+int cxm_is_cx(int u) { return cxm_iscx[u]; }
 /* -cx-plan: index, path, forced includes (cx.h for a .cx unit, the -include list, the interfaces), one unit a line */
 int cxm_planprint(char **opt, int nopt) {
     int u; int k;
@@ -4735,6 +4743,11 @@ int cxm_isolate(char *text, const size_t *end, const int *orig, int units, int (
             if (d == -2) return 1;
             if (d >= 0 && !supplied(cm_t[t].at) && !cm_edit(t, cm_new(d))) return 1;
         }
+    }
+    for (int i = 0; i < cm_nn; i++) {
+        CmName *n = &cm_n[i];
+        if (cxm_cmod[n->unit] && n->kind == CM_FN && (n->flags & (CM_DEFINED | CM_PUBLIC)) == CM_DEFINED &&
+            cxm_addsym(cm_s + cm_t[n->tok].at, cm_t[n->tok].len, n->unit, 0, -2, 0, 0)) return 1;
     }
     return 0;
 }
