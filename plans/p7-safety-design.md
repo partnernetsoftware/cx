@@ -155,10 +155,22 @@ modules, and `.cx` code reaches modules only through `#pragma cx use`. The compi
 
 | Version | Step | Done when |
 |---|---|---|
-| v0.5.162 | The checker stops refusing correct programs (first `CXM-E293`); `--check` works on Windows too; checks stay on inside `unsafe { }`, which only allows the few operations it names | no false refusal in `std/` and `pkgs/`; each class of fault has a native case on each target |
-| v0.5.163 | `.cx` code is checked by default and warns; the listed low-level `.cx` files become `.c` modules | our repositories give no warning |
+| v0.5.162 | The checker stops refusing correct programs (first `CXM-E293`); `--check` works on Windows too; checks stay on inside `unsafe { }`, which only allows the few operations it names | no library module of `std/` and `pkgs/` is refused with `CXM-E293`; each class of fault has a native case on each target |
+| v0.5.163 | `.cx` code is checked by default and warns; the false refusals listed below are repaired; the listed low-level `.cx` files become `.c` modules | our repositories give no warning, and no correct file of `std/` and `pkgs/` is refused with `#pragma cx safe` |
 | later | `.cx` code is refused by default when it is proved wrong; the `safe` and `unsafe` pragmas have no effect | one full release passed with warnings only |
 
 - `unsafe { }` is a way out during these steps. It covers a small block, never a file, and carries a reason.
 - `.c` files are not affected by any step.
 - A rule that refuses a correct program stays a warning until it is repaired.
+
+False refusals that are left. Measured on 2026-12-31 with `cx-pkgs` f43b0422: `#pragma cx safe` was added to one file at a time.
+Of the library files 13 are refused, none of them with `CXM-E293`; v0.5.160 refuses the same 13.
+
+| Files | Message | What is missing |
+|---|---|---|
+| `std/mem/heap.cx`, `std/mem/vec.cx`, `pkgs/json/jq.cx`, `pkgs/p2p/gsub.cx`, `pkgs/proof/kernel.cx`, `pkgs/proxy/chain.cx`, `pkgs/sshd/sftp.cx`, `pkgs/textx/build.cx`, `pkgs/vm/a64bt.cx`, `pkgs/vm/x86bt.cx` | asks for `#pragma unisa owns` | decide for each file: the contract is written, or the checker finds the owner itself |
+| `pkgs/lean/kernel.cx` | use after free of `p` in `lk_grow` | the checker does not see that the pointer tested after the `free` is never null on that path |
+| `pkgs/proxy/server.cx`, `pkgs/vm/win32.cx` | too large or unbalanced for the flow check | the flow check has a limit on size |
+
+Of the test files 18 are refused with `CXM-E293`. They are not judged one by one yet. One shape is known to be a false
+refusal: a call fills a variable under a condition, and the read is guarded by the result of that call.

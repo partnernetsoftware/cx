@@ -136,11 +136,11 @@ For every silent wrong value or crash, the same round also:
   platform differences go into emitter tables.
 - Data model is LP64 on all six targets, Windows included.
 - Fixed caps in tools have an over-cap refusal and at least 2x headroom (`tools/check-tool-caps.cx`).
-- No `#include` in `.cx` (`CXM-include-in-cx`, refused directly by the compiler; see `plans/c-modules.md`): other cx code comes in via `#pragma cx use`, and C code comes in through a `.c` module (`#pragma cx module NAME`). In `v0.5.161`, only the 9 listed library files remain on the transition list; the list is cleared to zero in `v0.5.162`. Never pass `-include` to `cx` or paste C headers/externs into callers. Checked by: the compiler and `no-include`.
+- No `#include` in `.cx` (`CXM-include-in-cx`, refused directly by the compiler; see `plans/c-modules.md`): other cx code comes in via `#pragma cx use`, and C code comes in through a `.c` module (`#pragma cx module NAME`). The transition list is cleared to zero; no `.cx` file is exempt. Never pass `-include` to `cx` or paste C headers/externs into callers. Checked by: the compiler and `no-include`.
 - No raw `__syscallN` outside L0 `std/`. Checked by: `cx-lint`.
 - Platform differences only in L0 emitter/`std` tables. Checked by: `cx-lint`.
 - Compiler behavioral differences in fact tables -> generators, not ad-hoc special cases. Checked by: `cx-lint`.
-- Single command 90 s timeout ceiling. Checked by: `prepush-gates`.
+- Single command 90 s timeout ceiling; a download step of a hosted workflow is bounded by its own `timeout-minutes` instead. Checked by: `prepush-gates`.
 - Never write build/test artifacts into repo `out/`. Checked by: `cx-lint`.
 - Product, tools, and CI do not invoke external interpreters (python/perl/node/bun/ruby). Checked by: `no-interpreter`.
 - One backend: every target is compiled by Tape (`src/cx_tape_front.cx`, `src/cx_lower_*.cx`); no second code generator is

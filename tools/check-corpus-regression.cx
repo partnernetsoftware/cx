@@ -1,0 +1,411 @@
+/* check-corpus-regression.cx -- Compare old public cx vs candidate cx on a C/CX corpus.
+ *
+ * Catches compile regressions where old compiles (rc=0, non-empty output) and new refuses.
+ * Always runs a mandatory 2-case canary (1 must-pass + 1 must-refuse) on BOTH compilers
+ * first; any canary failure or infrastructure error (timeout, signal, spawn fail, missing
+ * output on rc=0, leftover output on refusal) immediately exits 2.
+ *
+ * Usage:
+ *   check-corpus-regression --old OLD_CX --new NEW_CX --corpus DIR [--corpus DIR ...]
+ *                           [--allowlist TSV] [--limit N]
+ *   check-corpus-regression --self-test [CX_BIN]
+ *
+ * Exit: 0 = PASS (0 unallowed regressions, >=1 comparable sample),
+ *       1 = FAIL (unallowed regressions found),
+ *       2 = canary/infra/empty-comparable/cap error.
+ * Zero #include; pure cx.
+ */
+
+#pragma cx use sys.proc
+#pragma cx use gate_tmp
+
+enum {
+    MAX_FILES = 8192,
+    MAX_ALLOW = 1024,
+    PATH_CAP = 512,
+    REASON_CAP = 256,
+    COMP_OK = 0,
+    COMP_REFUSE = 1,
+    COMP_INFRA = 2
+};
+
+static char g_files[MAX_FILES][PATH_CAP];
+static char g_rel[MAX_FILES][PATH_CAP];
+static int g_nfiles;
+static char g_allow[MAX_ALLOW][PATH_CAP];
+static char g_allow_reason[MAX_ALLOW][REASON_CAP];
+static int g_nallow;
+
+static int ends_with(const char *s, const char *sfx) {
+    size_t ls = strlen(s), lf = strlen(sfx);
+    return ls >= lf && strcmp(s + ls - lf, sfx) == 0;
+}
+
+static void trim_line(char *s) {
+    size_t l = strlen(s);
+    while (l > 0 && (s[l - 1] == '\n' || s[l - 1] == '\r' || s[l - 1] == ' ' || s[l - 1] == '\t')) s[--l] = 0;
+}
+
+static int file_nonempty(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 && st.st_size > 0;
+}
+
+static int write_text(const char *path, const char *s) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return 1;
+    size_t n = strlen(s);
+    int ok = fwrite(s, 1, n, f) == n;
+    if (fclose(f) != 0 || !ok) return 1;
+    return 0;
+}
+
+/* Classify a compiler invocation into COMP_OK, COMP_REFUSE, or COMP_INFRA.
+ * COMP_INFRA covers: timeout (124), timeout-internal/exec-fail (125..127),
+ * signal (>=128 or <0), rc==0 with missing/empty output, or rc!=0 with leftover output.
+ */
+static int compile_one(const char *cx, const char *src, const char *out_bin,
+                       char *diag, int diag_cap, int *out_rc) {
+    unlink(out_bin);
+    if (diag && diag_cap > 0) diag[0] = 0;
+    char *av[] = {"timeout", "10s", "nice", "-n", "15", (char *)cx, "-o", (char *)out_bin, (char *)src, 0};
+    int cut = 0;
+    int rc = sy_run(av, diag, diag_cap, &cut);
+    if (out_rc) *out_rc = rc;
+    int exists = (access(out_bin, F_OK) == 0);
+    int nonempty = exists && file_nonempty(out_bin);
+    unlink(out_bin);
+    if (rc == 0) return nonempty ? COMP_OK : COMP_INFRA;
+    if (rc < 0 || rc >= 124 || exists) return COMP_INFRA;
+    return COMP_REFUSE;
+}
+
+static int run_canaries(const char *label, const char *cx, const char *tmpdir) {
+    char good_src[PATH_CAP], bad_src[PATH_CAP], out_bin[PATH_CAP];
+    static char diag[4096];
+    int rc = 0;
+    snprintf(good_src, sizeof good_src, "%s/canary_good.c", tmpdir);
+    snprintf(bad_src, sizeof bad_src, "%s/canary_bad.c", tmpdir);
+    snprintf(out_bin, sizeof out_bin, "%s/canary.bin", tmpdir);
+    if (write_text(good_src, "int main(void) { return 0; }\n") ||
+        write_text(bad_src, "int main(void) { return @@@; }\n")) {
+        fprintf(stderr, "CORPUS_REGRESSION_CANARY FAIL label=%s reason=write-failed\n", label);
+        return 1;
+    }
+    int pos = compile_one(cx, good_src, out_bin, diag, (int)sizeof diag, &rc);
+    if (pos != COMP_OK) {
+        fprintf(stderr, "CORPUS_REGRESSION_CANARY FAIL label=%s canary=pos state=%d rc=%d\n", label, pos, rc);
+        unlink(good_src); unlink(bad_src);
+        return 1;
+    }
+    int neg = compile_one(cx, bad_src, out_bin, diag, (int)sizeof diag, &rc);
+    unlink(good_src);
+    unlink(bad_src);
+    trim_line(diag);
+    if (neg != COMP_REFUSE || !strstr(diag, "canary_bad.c")) {
+        fprintf(stderr, "CORPUS_REGRESSION_CANARY FAIL label=%s canary=neg state=%d rc=%d matched_src=%d\n",
+                label, neg, rc, strstr(diag, "canary_bad.c") != 0);
+        return 1;
+    }
+    return 0;
+}
+
+static int load_allowlist(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "CORPUS_REGRESSION ERROR cannot open allowlist: %s\n", path);
+        return 1;
+    }
+    char line[1024];
+    int first = 1;
+    while (fgets(line, (int)sizeof line, f)) {
+        if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') continue;
+        trim_line(line);
+        if (!line[0]) continue;
+        char *tab = strchr(line, '\t');
+        if (!tab) {
+            fclose(f);
+            fprintf(stderr, "CORPUS_REGRESSION REFUSE allowlist row missing tab/reason: %s\n", line);
+            return 1;
+        }
+        *tab = 0;
+        char *reason = tab + 1;
+        trim_line(line);
+        trim_line(reason);
+        if (first && strcmp(line, "path") == 0) { first = 0; continue; }
+        first = 0;
+        if (!line[0] || !reason[0]) {
+            fclose(f);
+            fprintf(stderr, "CORPUS_REGRESSION REFUSE allowlist row has empty path or reason\n");
+            return 1;
+        }
+        for (int i = 0; i < g_nallow; i++) {
+            if (strcmp(g_allow[i], line) == 0) {
+                fclose(f);
+                fprintf(stderr, "CORPUS_REGRESSION REFUSE duplicate allowlist path: %s\n", line);
+                return 1;
+            }
+        }
+        if (g_nallow >= MAX_ALLOW) {
+            fclose(f);
+            fprintf(stderr, "CORPUS_REGRESSION REFUSE allowlist exceeds MAX_ALLOW (%d)\n", MAX_ALLOW);
+            return 1;
+        }
+        if (snprintf(g_allow[g_nallow], PATH_CAP, "%s", line) >= PATH_CAP ||
+            snprintf(g_allow_reason[g_nallow], REASON_CAP, "%s", reason) >= REASON_CAP) {
+            fclose(f);
+            fprintf(stderr, "CORPUS_REGRESSION REFUSE allowlist entry exceeds cap\n");
+            return 1;
+        }
+        g_nallow++;
+    }
+    fclose(f);
+    return 0;
+}
+
+static int find_allow(const char *rel) {
+    for (int i = 0; i < g_nallow; i++) {
+        if (strcmp(g_allow[i], rel) == 0) return i;
+    }
+    return -1;
+}
+
+static int check_allow_ambiguous(int n) {
+    for (int i = 0; i < g_nallow; i++) {
+        int hits = 0;
+        for (int j = 0; j < n; j++) {
+            if (strcmp(g_allow[i], g_rel[j]) == 0) hits++;
+        }
+        if (hits > 1) {
+            fprintf(stderr, "CORPUS_REGRESSION REFUSE ambiguous allowlist key=%s matches=%d\n",
+                    g_allow[i], hits);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int collect_corpus(const char *dir) {
+    char *av[] = {"find", (char *)dir, "-type", "f", 0};
+    static char buf[2 << 20];
+    int cut = 0;
+    int rc = sy_run(av, buf, (int)sizeof buf, &cut);
+    if (rc != 0 || cut) {
+        fprintf(stderr, "CORPUS_REGRESSION ERROR cannot scan corpus dir: %s\n", dir);
+        return 1;
+    }
+    size_t dlen = strlen(dir);
+    while (dlen > 1 && dir[dlen - 1] == '/') dlen--;
+    char *p = buf;
+    while (*p) {
+        char *eol = strchr(p, '\n');
+        if (eol) *eol = 0;
+        if (ends_with(p, ".c") || ends_with(p, ".cx")) {
+            if (g_nfiles >= MAX_FILES) {
+                fprintf(stderr, "CORPUS_REGRESSION REFUSE files exceed MAX_FILES (%d)\n", MAX_FILES);
+                return 1;
+            }
+            const char *rel = p;
+            if (strncmp(p, dir, dlen) == 0 && p[dlen] == '/') rel = p + dlen + 1;
+            if (snprintf(g_files[g_nfiles], PATH_CAP, "%s", p) >= PATH_CAP ||
+                snprintf(g_rel[g_nfiles], PATH_CAP, "%s", rel) >= PATH_CAP) {
+                fprintf(stderr, "CORPUS_REGRESSION REFUSE path exceeds PATH_CAP (%d)\n", PATH_CAP);
+                return 1;
+            }
+            g_nfiles++;
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+    return 0;
+}
+
+static int run_screen(const char *old_cx, const char *new_cx, int limit, const char *tmpdir) {
+    if (run_canaries("old", old_cx, tmpdir) != 0 || run_canaries("new", new_cx, tmpdir) != 0) {
+        return 2;
+    }
+    int n = (limit > 0 && limit < g_nfiles) ? limit : g_nfiles;
+    if (n == 0) {
+        fprintf(stderr, "CORPUS_REGRESSION ERROR no corpus files found\n");
+        return 2;
+    }
+    if (check_allow_ambiguous(g_nfiles) != 0) return 2;
+    char out_bin[PATH_CAP];
+    static char diag[4096];
+    snprintf(out_bin, sizeof out_bin, "%s/cand.bin", tmpdir);
+    int both_ok = 0, regressed = 0, allowed = 0, old_fail = 0;
+    for (int i = 0; i < n; i++) {
+        int orc = 0, nrc = 0;
+        int ost = compile_one(old_cx, g_files[i], out_bin, diag, (int)sizeof diag, &orc);
+        if (ost == COMP_INFRA) {
+            fprintf(stderr, "CORPUS_REGRESSION_INFRA side=old rel=%s rc=%d\n", g_rel[i], orc);
+            return 2;
+        }
+        if (ost == COMP_REFUSE) {
+            old_fail++;
+            continue;
+        }
+        int nst = compile_one(new_cx, g_files[i], out_bin, diag, (int)sizeof diag, &nrc);
+        if (nst == COMP_INFRA) {
+            fprintf(stderr, "CORPUS_REGRESSION_INFRA side=new rel=%s rc=%d\n", g_rel[i], nrc);
+            return 2;
+        }
+        if (nst == COMP_OK) {
+            both_ok++;
+            continue;
+        }
+        int ai = find_allow(g_rel[i]);
+        if (ai >= 0) {
+            allowed++;
+            printf("CORPUS_REGRESSION_ALLOWED rel=%s file=%s reason=%s\n",
+                   g_rel[i], g_files[i], g_allow_reason[ai]);
+            continue;
+        }
+        regressed++;
+        char *nl = strchr(diag, '\n');
+        if (nl) *nl = 0;
+        trim_line(diag);
+        printf("CORPUS_REGRESSION_HIT rel=%s file=%s new_rc=%d diag=%.160s\n",
+               g_rel[i], g_files[i], nrc, diag);
+    }
+    if (both_ok + regressed + allowed + old_fail != n) {
+        fprintf(stderr, "CORPUS_REGRESSION ERROR conservation failed\n");
+        return 2;
+    }
+    int comparable = both_ok + regressed + allowed;
+    if (comparable == 0) {
+        fprintf(stderr, "CORPUS_REGRESSION ERROR zero comparable samples old_fail=%d/%d\n", old_fail, n);
+        return 2;
+    }
+    printf("CORPUS_REGRESSION %s canaries=2/2 scanned=%d comparable=%d both_ok=%d allowed=%d old_fail=%d regressed=%d\n",
+           regressed == 0 ? "PASS" : "FAIL", n, comparable, both_ok, allowed, old_fail, regressed);
+    return regressed == 0 ? 0 : 1;
+}
+
+static int self_test(const char *cx_bin) {
+    char dir[4096], cdir[4096], adir[4096], bdir[4096], baddir[4096];
+    char f_ok[PATH_CAP], f_a[PATH_CAP], f_b[PATH_CAP], f_bad[PATH_CAP];
+    char w_refuse[PATH_CAP], w_tmo_neg[PATH_CAP], w_tmo_cand[PATH_CAP], w_bad_diag[PATH_CAP];
+    char al_one[PATH_CAP], al_both[PATH_CAP], al_ambig[PATH_CAP];
+    if (gate_tmp(dir, sizeof dir, "cx-creg-st")) return 1;
+    snprintf(cdir, sizeof cdir, "%s/corpus", dir);
+    snprintf(adir, sizeof adir, "%s/a", cdir);
+    snprintf(bdir, sizeof bdir, "%s/b", cdir);
+    snprintf(baddir, sizeof baddir, "%s/badcorpus", dir);
+    int setup_fail = 0;
+    if (mkdir(cdir, 0755) != 0 || mkdir(adir, 0755) != 0 ||
+        mkdir(bdir, 0755) != 0 || mkdir(baddir, 0755) != 0) setup_fail = 1;
+    snprintf(f_ok, sizeof f_ok, "%s/ok.c", cdir);
+    snprintf(f_a, sizeof f_a, "%s/reg.c", adir);
+    snprintf(f_b, sizeof f_b, "%s/reg.c", bdir);
+    snprintf(f_bad, sizeof f_bad, "%s/only_bad.c", baddir);
+    snprintf(w_refuse, sizeof w_refuse, "%s/fake-refuse.sh", dir);
+    snprintf(w_tmo_neg, sizeof w_tmo_neg, "%s/fake-tmo-neg.sh", dir);
+    snprintf(w_tmo_cand, sizeof w_tmo_cand, "%s/fake-tmo-cand.sh", dir);
+    snprintf(w_bad_diag, sizeof w_bad_diag, "%s/fake-bad-diag.sh", dir);
+    snprintf(al_one, sizeof al_one, "%s/allow_one.tsv", dir);
+    snprintf(al_both, sizeof al_both, "%s/allow_both.tsv", dir);
+    snprintf(al_ambig, sizeof al_ambig, "%s/allow_ambig.tsv", dir);
+    if (!setup_fail) {
+        if (write_text(f_ok, "int main(void) { return 0; }\n") ||
+            write_text(f_a, "int main(void) { return 1; }\n") ||
+            write_text(f_b, "int main(void) { return 2; }\n") ||
+            write_text(f_bad, "int main(void) { return @@@; }\n") ||
+            write_text(al_one, "path\treason\na/reg.c\texpected refusal for a only\n") ||
+            write_text(al_both, "path\treason\na/reg.c\texpected refusal a\nb/reg.c\texpected refusal b\n") ||
+            write_text(al_ambig, "path\treason\nreg.c\tA only\n")) setup_fail = 1;
+        char wsrc[1024];
+        snprintf(wsrc, sizeof wsrc,
+                 "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in */reg.c) echo 'simulated refusal' >&2; exit 1;; esac; done\nexec '%s' \"$@\"\n",
+                 cx_bin);
+        if (write_text(w_refuse, wsrc) || chmod(w_refuse, 0755) != 0) setup_fail = 1;
+        snprintf(wsrc, sizeof wsrc,
+                 "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in *canary_bad.c) exit 124;; esac; done\nexec '%s' \"$@\"\n",
+                 cx_bin);
+        if (write_text(w_tmo_neg, wsrc) || chmod(w_tmo_neg, 0755) != 0) setup_fail = 1;
+        snprintf(wsrc, sizeof wsrc,
+                 "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in */a/reg.c) exit 124;; esac; done\nexec '%s' \"$@\"\n",
+                 cx_bin);
+        if (write_text(w_tmo_cand, wsrc) || chmod(w_tmo_cand, 0755) != 0) setup_fail = 1;
+        snprintf(wsrc, sizeof wsrc,
+                 "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in *canary_bad.c) echo 'compiler unavailable' >&2; exit 1;; esac; done\nexec '%s' \"$@\"\n",
+                 cx_bin);
+        if (write_text(w_bad_diag, wsrc) || chmod(w_bad_diag, 0755) != 0) setup_fail = 1;
+    }
+    int pass = 0, total = 13;
+    if (!setup_fail) {
+        g_nfiles = 0; g_nallow = 0;
+        if (collect_corpus(cdir) == 0 && g_nfiles == 3) {
+            /* 1. Canary pos fail on old -> rc=2 */
+            if (run_screen("/bin/true", cx_bin, 0, dir) == 2) pass++;
+            /* 2. Canary pos fail on new -> rc=2 */
+            if (run_screen(cx_bin, "/bin/true", 0, dir) == 2) pass++;
+            /* 3. Canary neg timeout (rc=124) on old -> rc=2 */
+            if (run_screen(w_tmo_neg, cx_bin, 0, dir) == 2) pass++;
+            /* 4. Canary neg timeout (rc=124) on new -> rc=2 */
+            if (run_screen(cx_bin, w_tmo_neg, 0, dir) == 2) pass++;
+            /* 5. Normal 0-regression (cx vs cx) -> rc=0 */
+            if (run_screen(cx_bin, cx_bin, 0, dir) == 0) pass++;
+            /* 6. Injected regression on a/reg.c and b/reg.c -> rc=1 */
+            if (run_screen(cx_bin, w_refuse, 0, dir) == 1) pass++;
+            /* 7. Exact-path allowlist (a/reg.c only) does NOT exempt b/reg.c -> rc=1 */
+            g_nallow = 0;
+            if (load_allowlist(al_one) == 0 && run_screen(cx_bin, w_refuse, 0, dir) == 1) pass++;
+            /* 8. Exact-path allowlist (a/reg.c + b/reg.c) exempts both -> rc=0 */
+            g_nallow = 0;
+            if (load_allowlist(al_both) == 0 && run_screen(cx_bin, w_refuse, 0, dir) == 0) pass++;
+            /* 9. Candidate timeout (rc=124) on allowlisted a/reg.c -> hard-refuse rc=2 */
+            if (run_screen(cx_bin, w_tmo_cand, 0, dir) == 2) pass++;
+            /* 10. Canary neg generic stderr ('compiler unavailable') -> hard-refuse rc=2 */
+            if (run_screen(cx_bin, w_bad_diag, 0, dir) == 2) pass++;
+        }
+        /* 11. Multi-corpus ambiguous allowlist key (a/reg.c + b/reg.c both rel=reg.c) -> rc=2 */
+        g_nfiles = 0; g_nallow = 0;
+        if (collect_corpus(adir) == 0 && collect_corpus(bdir) == 0 && g_nfiles == 2 &&
+            load_allowlist(al_ambig) == 0 && run_screen(cx_bin, w_refuse, 0, dir) == 2) pass++;
+        /* 12. Multi-corpus ambiguous allowlist key with B before A and limit=1 -> still rc=2 */
+        g_nfiles = 0; g_nallow = 0;
+        if (collect_corpus(bdir) == 0 && collect_corpus(adir) == 0 && g_nfiles == 2 &&
+            load_allowlist(al_ambig) == 0 && run_screen(cx_bin, w_refuse, 1, dir) == 2) pass++;
+        /* 13. All-bad corpus (0 comparable samples) -> hard-refuse rc=2 */
+        g_nfiles = 0; g_nallow = 0;
+        if (collect_corpus(baddir) == 0 && g_nfiles == 1 && run_screen(cx_bin, cx_bin, 0, dir) == 2) pass++;
+    }
+    char *rm[] = {"rm", "-rf", "--", dir, 0};
+    (void)sy_run(rm, 0, 0, 0);
+    int ok = (!setup_fail && pass == total);
+    printf("CORPUS_REGRESSION_SELFTEST %s controls=%d/%d\n", ok ? "PASS" : "FAIL", pass, total);
+    return ok ? 0 : 1;
+}
+
+int main(int argc, char **argv) {
+    const char *old_cx = 0, *new_cx = 0, *allow_tsv = 0;
+    int limit = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--self-test") == 0) {
+            const char *cx = (i + 1 < argc && argv[i + 1][0] != '-') ? argv[i + 1] : "cx";
+            return self_test(cx);
+        }
+        if (strcmp(argv[i], "--old") == 0 && i + 1 < argc) old_cx = argv[++i];
+        else if (strcmp(argv[i], "--new") == 0 && i + 1 < argc) new_cx = argv[++i];
+        else if (strcmp(argv[i], "--corpus") == 0 && i + 1 < argc) {
+            if (collect_corpus(argv[++i]) != 0) return 2;
+        } else if (strcmp(argv[i], "--allowlist") == 0 && i + 1 < argc) allow_tsv = argv[++i];
+        else if (strcmp(argv[i], "--limit") == 0 && i + 1 < argc) limit = atoi(argv[++i]);
+        else {
+            fprintf(stderr, "usage: check-corpus-regression --old OLD --new NEW --corpus DIR [--allowlist TSV] [--limit N] | --self-test [CX]\n");
+            return 2;
+        }
+    }
+    if (!old_cx || !new_cx || g_nfiles == 0) {
+        fprintf(stderr, "CORPUS_REGRESSION ERROR missing --old, --new, or --corpus\n");
+        return 2;
+    }
+    if (allow_tsv && load_allowlist(allow_tsv) != 0) return 2;
+    char tmpdir[4096];
+    if (gate_tmp(tmpdir, sizeof tmpdir, "cx-creg")) return 2;
+    int rc = run_screen(old_cx, new_cx, limit, tmpdir);
+    char *rm[] = {"rm", "-rf", "--", tmpdir, 0};
+    (void)sy_run(rm, 0, 0, 0);
+    return rc;
+}

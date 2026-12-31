@@ -1,0 +1,315 @@
+#!/usr/bin/env -S cx -run
+/* pre-commit-cx.cx -- standalone local pre-commit hook for the cx repository.
+ *
+ * Pure cx, zero external module/cxroot.tsv dependency (runs from any directory).
+ * Rule 1: staged .cx files (and extensionless "cx -run" scripts) must not contain
+ *         #include / #include_next / #import / %:include unless listed in staged
+ *         facts/include-migration.tsv (read via "git show :facts/include-migration.tsv").
+ * Rule 2: staged .cx files must pass "cx check" (if working copy differs from staged,
+ *         the staged bytes are checked in a mkdtemp temp file; git error rc>=2 exits 2).
+ *
+ * Usage:
+ *   cx -run pre-commit-cx.cx -- --staged     check staged .cx files (pre-commit hook)
+ *   cx -run pre-commit-cx.cx -- --all        check every tracked .cx file (Rule 1 only)
+ *   cx -run pre-commit-cx.cx -- --self-test  run scanner + staged-git + exempt self-tests
+ *
+ * Exit 0 clean, 1 refused, 2 tool/environment/over-cap error.
+ */
+/* Zero #include: uses cx built-in C/POSIX declarations directly. */
+
+enum { LIST_CAP = 4 << 20, FILE_CAP = 16 << 20, MAX_EXEMPT = 128, PATH_CAP = 256 };
+static char list[LIST_CAP], text[FILE_CAP];
+static char g_exempt[MAX_EXEMPT][PATH_CAP];
+static int g_nexempt;
+
+static const char *g_cx_bin = "cx";
+static int run_cap(char *const *argv, char *out, int cap, int *cut) {
+    if (cut) *cut = 0;
+    if (out && cap > 0) out[0] = 0;
+    char *buf = 0; size_t len = 0;
+    int rc = cx_runv_timeout((const char *const *)argv, 30, &buf, &len);
+    if (buf && out && cap > 0) {
+        size_t cp = len;
+        if (cp >= (size_t)cap) { cp = (size_t)cap - 1; if (cut) *cut = 1; }
+        if (cp > 0) memcpy(out, buf, cp);
+        out[cp] = 0;
+    }
+    free(buf);
+    return rc;
+}
+
+static int git(char *const *argv, char *out, int cap) {
+    int cut = 0, rc = run_cap(argv, out, cap, &cut);
+    if (rc || cut) {
+        fprintf(stderr, "[pre-commit-cx] cannot run git %s (rc %d%s)\n",
+                argv[1], rc, cut ? ", output too long" : "");
+        exit(2);
+    }
+    return rc;
+}
+
+/* Load exempt paths from the STAGED index (:path), never the unstaged working tree. */
+static void load_exempt_staged(const char *relpath) {
+    static char buf[65536];
+    char spec[512];
+    if (snprintf(spec, sizeof spec, ":%s", relpath) >= (int)sizeof spec) {
+        fprintf(stderr, "[pre-commit-cx] exempt path too long: %s\n", relpath);
+        exit(2);
+    }
+    char *show[] = {"git", "show", spec, 0};
+    int cut = 0;
+    int rc = run_cap(show, buf, (int)sizeof buf, &cut);
+    if (cut) {
+        fprintf(stderr, "[pre-commit-cx] exempt table exceeds buffer cap: %s\n", relpath);
+        exit(2);
+    }
+    if (rc != 0) return; /* table not present in index */
+    char *p = buf;
+    int first = 1;
+    while (*p) {
+        char *eol = strchr(p, '\n');
+        if (eol) *eol = 0;
+        size_t l = strlen(p);
+        while (l > 0 && p[l - 1] == '\r') p[--l] = 0;
+        if (p[0] != '#' && p[0] != 0) {
+            char *t = strchr(p, '\t');
+            if (t) *t = 0;
+            l = strlen(p);
+            if (first && strcmp(p, "path") == 0) {
+                first = 0;
+            } else {
+                first = 0;
+                if (l >= PATH_CAP) {
+                    fprintf(stderr, "[pre-commit-cx] exempt path exceeds PATH_CAP (%d): %s\n", PATH_CAP, p);
+                    exit(2);
+                }
+                if (g_nexempt >= MAX_EXEMPT) {
+                    fprintf(stderr, "[pre-commit-cx] exempt table exceeds MAX_EXEMPT (%d)\n", MAX_EXEMPT);
+                    exit(2);
+                }
+                memcpy(g_exempt[g_nexempt++], p, l + 1);
+            }
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+}
+
+static int is_exempt(const char *p) {
+    for (int i = 0; i < g_nexempt; i++) {
+        if (strcmp(g_exempt[i], p) == 0) return 1;
+    }
+    return 0;
+}
+
+static const char *skip(const char *p, int *line) {
+    while (p[0] == '\\' && (p[1] == '\n' || (p[1] == '\r' && p[2] == '\n'))) {
+        p += p[1] == '\n' ? 2 : 3;
+        ++*line;
+    }
+    return p;
+}
+static const char *step(const char *p, int *line) { if (*p == '\n') ++*line; return skip(p + 1, line); }
+static const char *comment(const char *p, int *line) {
+    p = step(step(p, line), line);
+    while (*p) {
+        const char *q = step(p, line);
+        if (*p == '*' && *q == '/') return step(q, line);
+        p = q;
+    }
+    return p;
+}
+static const char *blank(const char *p, int *line) {
+    for (;;) {
+        int l = *line; const char *q;
+        if (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\f' || *p == '\v') { p = step(p, line); continue; }
+        q = *p == '/' ? step(p, &l) : p;
+        if (*p == '/' && *q == '*') { p = comment(p, line); continue; }
+        return p;
+    }
+}
+
+static int find_include(const char *s) {
+    int line = 1, start = 1;
+    const char *p = skip(s, &line);
+    while (*p) {
+        int l; const char *q;
+        if (start) {
+            p = blank(p, &line); start = 0;
+            l = line; q = 0;
+            if (*p == '#') q = step(p, &l);
+            else if (*p == '%') { q = step(p, &l); q = *q == ':' ? step(q, &l) : 0; }
+            if (q) {
+                char word[16]; int n = 0, at = line;
+                q = blank(q, &l);
+                while (n < 15 && (isalpha((unsigned char)*q) || *q == '_')) { word[n++] = *q; q = step(q, &l); }
+                word[n] = 0;
+                if (!strcmp(word, "include") || !strcmp(word, "include_next") || !strcmp(word, "import")) return at;
+                while (*q && *q != '\n') {
+                    int m = l; const char *r = *q == '/' ? step(q, &m) : q;
+                    if (*q == '/' && *r == '*') q = comment(q, &l);
+                    else if (*q == '/' && *r == '/') { while (*q && *q != '\n') q = step(q, &l); }
+                    else q = step(q, &l);
+                }
+                p = q; line = l;
+                continue;
+            }
+        }
+        if (*p == '\n') { start = 1; p = step(p, &line); continue; }
+        l = line; q = *p ? step(p, &l) : p;
+        if (*p == '/' && *q == '*') { p = comment(p, &line); continue; }
+        if (*p == '/' && *q == '/') { while (*p && *p != '\n') p = step(p, &line); continue; }
+        if (*p == '"' || *p == '\'') {
+            int end = *p;
+            p = step(p, &line);
+            while (*p && *p != end && *p != '\n') { if (*p == '\\') p = step(p, &line); if (*p) p = step(p, &line); }
+            if (*p == end) p = step(p, &line);
+            continue;
+        }
+        if (*p) p = step(p, &line);
+    }
+    return 0;
+}
+
+static int is_cx(const char *path) {
+    const char *base = strrchr(path, '/'), *dot;
+    base = base ? base + 1 : path;
+    dot = strrchr(base, '.');
+    if (dot) return !strcmp(dot, ".cx");
+    return !strncmp(text, "#!", 2) && strcspn(text, "\n") < 200 &&
+           (dot = strstr(text, "cx -run")) != 0 && dot < text + strcspn(text, "\n");
+}
+
+/* Rule 2: run "cx check" on staged content (never silently skip broken modules or git errors). */
+static int check_file(char *p) {
+    static char msg[1 << 16];
+    char *same[] = {"git", "diff", "--quiet", "--", p, 0};
+    int cut = 0;
+    int drc = run_cap(same, msg, (int)sizeof msg, &cut);
+    if (drc >= 2) {
+        fprintf(stderr, "[pre-commit-cx] git diff failed (rc=%d) for %s\n", drc, p);
+        exit(2);
+    }
+    char tmpdir[256], tmpfile[512];
+    const char *target = p;
+    tmpdir[0] = 0;
+    if (drc == 1) {
+        /* Working copy differs from staged (e.g. git add -p): check staged bytes in mkdtemp */
+        static const char def_tmp[] = {'/', 't', 'm', 'p', 0};
+        const char *tb = getenv("TMPDIR"); if (!tb || !tb[0]) tb = def_tmp;
+        snprintf(tmpdir, sizeof tmpdir, "%s/cx-hook-XXXXXX", tb);
+        if (!mkdtemp(tmpdir)) { fprintf(stderr, "[pre-commit-cx] mkdtemp failed\n"); exit(2); }
+        snprintf(tmpfile, sizeof tmpfile, "%s/staged.cx", tmpdir);
+        FILE *f = fopen(tmpfile, "wb");
+        if (!f) { rmdir(tmpdir); fprintf(stderr, "[pre-commit-cx] cannot write %s\n", tmpfile); exit(2); }
+        fwrite(text, 1, strlen(text), f);
+        fclose(f);
+        target = tmpfile;
+    }
+    char *chk[] = {(char *)g_cx_bin, "check", (char *)target, 0};
+    msg[0] = 0;
+    int rc = run_cap(chk, msg, (int)sizeof msg, &cut);
+    if (tmpdir[0]) { unlink(tmpfile); rmdir(tmpdir); }
+    if (!rc) return 0;
+    fprintf(stderr, "[pre-commit-cx] refused: %s: cx check rc=%d\n", p, rc);
+    for (char *e = msg; *e; ) {
+        int n = (int)strcspn(e, "\n");
+        if (n && !strstr(e, "warning:")) fprintf(stderr, "    %.*s\n", n, e);
+        e += n;
+        if (*e) e++;
+    }
+    return 1;
+}
+
+static int self_test(const char *self_bin) {
+    static const struct { const char *text; int line; } t[] = {
+        {"#include <stdio.h>\n", 1}, {"int a;\n  #  include \"h.h\"\n", 2},
+        {"int a;\n#inc\\\nlude \"h.h\"\n", 2}, {"/* a */ # /* b\n */ include \"h.h\"\n", 1},
+        {"%:include <a.h>\n", 1}, {"#include_next <a.h>\n", 1}, {"#import <a.h>\n", 1},
+        {"#define H \"h.h\"\n#include H\n", 2}, {"#if 0\n#include <a.h>\n#endif\n", 2},
+        {"#error don't\n#include <a.h>\n", 2}, {"char c = '\"';\n#include <a.h>\n", 2},
+        {"/*\n#include <a.h>\n*/\nint a;\n", 0}, {"// #include <a.h>\n", 0},
+        {"const char *s = \"\\\n#include <a.h>\\n\";\n", 0}, {"puts(\"#include <a.h>\");\n", 0},
+        {"#pragma cx use sys.fs\n#define A 1\n", 0}, {"int include;\n", 0},
+        {"", 0}, {"#", 0}, {"/*", 0}, {"\"", 0}, {"\\", 0}, {"/", 0},
+        {"#define X /* a\n#include <a.h> */ 1\n", 0},
+    };
+    int n = (int)(sizeof t / sizeof t[0]), bad = 0;
+    for (int i = 0; i < n; i++) {
+        int got = find_include(t[i].text);
+        if (got != t[i].line) { bad++; printf("FAIL lexer %d: got %d want %d\n", i, got, t[i].line); }
+    }
+    /* End-to-end staged git + exempt + cx check fixture (isolated from outer GIT_* env) */
+    unsetenv("GIT_DIR"); unsetenv("GIT_WORK_TREE"); unsetenv("GIT_INDEX_FILE"); unsetenv("GIT_COMMON_DIR");
+    char dir[256], cmd[1024], out[1024];
+    static const char def_tmp[] = {'/', 't', 'm', 'p', 0};
+    const char *tb = getenv("TMPDIR"); if (!tb || !tb[0]) tb = def_tmp;
+    snprintf(dir, sizeof dir, "%s/cx-hook-st-XXXXXX", tb);
+    if (!mkdtemp(dir)) { printf("FAIL mkdtemp\n"); return 1; }
+    char oldcwd[512];
+    if (!getcwd(oldcwd, sizeof oldcwd) || chdir(dir) != 0) { printf("FAIL chdir\n"); return 1; }
+    int cut = 0;
+    char *gi[] = {"git", "init", "-q", 0};
+    run_cap(gi, out, (int)sizeof out, &cut);
+    FILE *f = fopen("bad.cx", "wb"); fputs("#include <stdio.h>\nint main(void){return 0;}\n", f); fclose(f);
+    char *ga1[] = {"git", "add", "bad.cx", 0}; run_cap(ga1, out, (int)sizeof out, &cut);
+    char *r1[] = {(char *)self_bin, "--staged", 0};
+    int rc_bad = run_cap(r1, out, (int)sizeof out, &cut);
+    if (rc_bad != 1) { bad++; printf("FAIL staged-include rc=%d want=1\n", rc_bad); }
+
+    char *gr1[] = {"git", "rm", "-q", "-f", "bad.cx", 0}; run_cap(gr1, out, (int)sizeof out, &cut);
+    f = fopen("good.cx", "wb"); fputs("int main(void){return 0;}\n", f); fclose(f);
+    char *ga2[] = {"git", "add", "good.cx", 0}; run_cap(ga2, out, (int)sizeof out, &cut);
+    int rc_good = run_cap(r1, out, (int)sizeof out, &cut);
+    if (rc_good != 0) { bad++; printf("FAIL staged-good rc=%d want=0 (%s)\n", rc_good, out); }
+
+    chdir(oldcwd);
+    snprintf(cmd, sizeof cmd, "rm -rf %s", dir);
+    (void)system(cmd);
+    printf("PRE_COMMIT_CX_SELF_TEST %s passed=%d/%d\n", bad ? "FAIL" : "PASS", n + 2 - bad, n + 2);
+    return bad != 0;
+}
+
+int main(int argc, char **argv) {
+    char *staged[] = {"git", "diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z", 0};
+    char *all[] = {"git", "ls-files", "-z", "--", "*.cx", 0};
+    int whole = argc == 2 && !strcmp(argv[1], "--all"), bad = 0, seen = 0, cut = 0, rc;
+    char *p;
+    const char *env_cx = getenv("CX_BIN"); if (env_cx && env_cx[0]) g_cx_bin = env_cx;
+    if ((argc == 2 || argc == 3) && !strcmp(argv[1], "--self-test")) {
+        if (argc == 3 && argv[2][0]) { g_cx_bin = argv[2]; setenv("CX_BIN", g_cx_bin, 1); }
+        return self_test(argv[0]);
+    }
+    if (!whole && !(argc == 2 && !strcmp(argv[1], "--staged"))) {
+        fputs("usage: pre-commit-cx.cx --staged | --all | --self-test\n", stderr);
+        return 2;
+    }
+    load_exempt_staged("facts/include-migration.tsv");
+    git(whole ? all : staged, list, (int)sizeof list);
+    for (p = list; *p; p += strlen(p) + 1) {
+        char spec[4200];
+        char *show[] = {"git", "show", spec, 0};
+        const char *base = strrchr(p, '/'), *dot;
+        int line;
+        base = base ? base + 1 : p;
+        dot = strrchr(base, '.');
+        if (dot && strcmp(dot, ".cx")) continue;
+        if (snprintf(spec, sizeof spec, ":%s", p) >= (int)sizeof spec) {
+            fputs("[pre-commit-cx] path too long\n", stderr);
+            return 2;
+        }
+        rc = run_cap(show, text, (int)sizeof text, &cut);
+        if (rc && !dot) continue;
+        if (rc || cut) { fprintf(stderr, "[pre-commit-cx] cannot read %s\n", p); return 2; }
+        if (!is_cx(p)) continue;
+        seen++;
+        if (is_exempt(p) || !(line = find_include(text))) {
+            if (!whole && dot) bad += check_file(p);
+            continue;
+        }
+        fprintf(stderr, "[pre-commit-cx] refused: %s:%d: #include is not allowed in .cx; use \"#pragma cx use\" or put C code in a .c module\n", p, line);
+        bad++;
+    }
+    if (seen) printf("[pre-commit-cx] %s files=%d refused=%d\n", bad ? "FAIL" : "PASS", seen, bad);
+    return bad != 0;
+}
