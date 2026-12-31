@@ -89,7 +89,7 @@ is improved there once is improved on every target. A correct result comes befor
 | No `#include` in `.cx` files | The compiler and `cx check` in every `.cx` file, without a list of exceptions from `v0.5.162`; `tools/check-no-include.cx` (`no-include`) in our own repositories (`plans/c-modules.md`) |
 | No `-include` CLI option | Compiler CLI (`unknown option or excess input: -include`) |
 | C99 code behind `.c` modules (`#pragma cx module`, `#pragma cx export`), reached only via `#pragma cx use` | The compiler from `v0.5.161`, with `tools/check-c-modules.cx` (`plans/c-modules.md`) |
-| `.cx` code is safe by default | Nobody yet: only a file with `#pragma cx safe` is checked. `v0.5.162` repairs the checker, `v0.5.163` warns, a later release refuses (`plans/p7-safety-design.md`) |
+| `.cx` code is safe by default | Nobody yet: only a file with `#pragma cx safe` is checked. `v0.5.162` repairs the checker, `v0.5.163` warns about what it proves wrong and `cx check` counts what it cannot prove, a later release refuses (`plans/p7-safety-design.md`) |
 | No user-facing inline assembly, `.s` assembler, `-S`, or `-c` | Compiler front end / CLI |
 | Tape is the only back end on all six targets | Compiler build + `tools/check-backend-split.cx` |
 | No silent wrong values (D3) across six targets | `tools/check-diff-oracle.cx`, `tools/check-syntax-matrix.cx`, `tools/check-tcc-oracle.cx`, native 6-target CI |
@@ -133,7 +133,7 @@ Historical releases through `v0.5.155` are archived in `release/notes-v*.md` and
 | Version | Scope | Exit gate |
 |---|---|---|
 | v0.5.162 | Released: Memory safety, first step: fewer correct programs refused under `#pragma cx safe`, `--check` on all six targets, bounds checks inside `unsafe` blocks; no `.cx` file has an `#include` | Signed public assets verified |
-| v0.5.163 | Active: `.cx` code is checked by default and warns. Moved here from v0.5.162: the false refusals that are left in `std/` and `pkgs/` (`plans/p7-safety-design.md`, section 10), the private function of a `.cx` module that a file reaches by declaring it by hand (`extern int name(void);`; a C module is not affected), one list of the low-level `.c` files with a scan of their pointer contracts, the refusal of `--via-tape`, the ARM64 performance gate for each processor model, one summary line for each module with unexported references, line numbers in `CXM-E293`, the small module cases that are left | Our repositories give no warning; no false refusal in `std/` and `pkgs/`; the full gates on the six targets |
+| v0.5.163 | Active: `.cx` code is checked by default and warns. Moved here from v0.5.162: the false refusals that are left in `std/` and `pkgs/` (`plans/p7-safety-design.md`, section 10), the private function of a `.cx` module that a file reaches by declaring it by hand (`extern int name(void);`; a C module is not affected), one list of the low-level `.c` files with a scan of their pointer contracts, the refusal of `--via-tape`, the ARM64 performance gate for each processor model, one summary line for each module with unexported references, line numbers in `CXM-E293`, the small module cases that are left | Our repositories give no warning for a read, a pointer or a block that the checker proves wrong; the number of reads that it cannot prove is recorded and does not rise; no false refusal in `std/` and `pkgs/`; `cx check` takes at most 1.5 times as long as without the check; the full gates on the six targets |
 
 ### Later, without a version yet
 
