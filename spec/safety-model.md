@@ -490,11 +490,12 @@ A `.cx` file without the pragma is looked at by `cx check` alone; a compile and 
 run do not check it and say nothing. Nothing is refused or filled in it. `cx check`
 warns, with file and line, only of what it can prove: `CXM-E293` where no path to the read writes the local, or where
 a path without the write needs no other choice than whether the write runs;
-`CXM-E292`; a use after free or a double free under the same rule; and a function
-that returns an owned block without `#pragma cx owns`. Everything else is not
+`CXM-E292`; and a use after free or a double free under the same rule. Everything else is not
 proven either way and silent: no warning does not mean no fault. `cx check` ends
 with the number of such places in the files it was given, and
-`cx check --unproven FILE` lists each with file and line. Modules below `CX_PKGS`,
+`cx check --unproven FILE` lists each with file and line. It also names each function
+that returns an owned block without `#pragma cx owns`: that is no fault, so it is not
+counted, and `cx check` alone does not say it. Modules below `CX_PKGS`,
 or below `repos/cx-pkgs` in the home directory, are silent when a program uses them,
 also through a link; they warn when `cx check` is given the file itself.
 

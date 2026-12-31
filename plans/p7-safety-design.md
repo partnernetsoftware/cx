@@ -173,8 +173,9 @@ ownership lines added: 1811 files pass, 116 fail also without the check, 117 are
 
 | Report | Ordinary build, no pragma | `cx check`, no pragma | A file with `#pragma cx safe` |
 |---|---|---|---|
-| Proved wrong: `CXM-E292`, `CXM-E293`, use after free, double free, a missing owner | silent in v0.5.163 | warning with file and line; exit status unchanged | refused |
+| Proved wrong: `CXM-E292`, `CXM-E293`, use after free, double free | silent in v0.5.163 | warning with file and line; exit status unchanged | refused |
 | Not proven: `CXM-W293` | silent | one line at the end with the number of reads; an option lists them | warning, and the variable is filled with zero |
+| A function that returns an owned block and does not declare it; this proves no fault | silent | silent; the option lists it | refused |
 
 - Without the pragma the output of the compiler is byte for byte that of a build without the check: nothing is filled. The
   text of `CXM-W293` says "filled with zero" only where that is done, and it names the line.

@@ -2165,8 +2165,8 @@ static int cxf_e1(int u) {
                     j = j + 1;
                 }
                 if (hl && (cxm_safe || !cxf_declstatic(nm))) {
-                    cxm_start(u, hl); cxm_m(cxm_safe ? "function " : "warning: function "); cxm_mn(cxm_src + cxf_o[nm], cxf_n[nm]);
-                    cxm_m(" returns an owned block; declare it with #pragma unisa owns "); cxm_mn(cxm_src + cxf_o[nm], cxf_n[nm]);
+                    cxm_start(u, hl); cxm_m(cxm_safe ? "function " : "note: function "); cxm_mn(cxm_src + cxf_o[nm], cxf_n[nm]);
+                    cxm_m(" returns an owned block; declare it with #pragma cx owns "); cxm_mn(cxm_src + cxf_o[nm], cxf_n[nm]);
                     if (cxm_safe) return cxm_fail();
                     cxf_warn();
                 }
@@ -2251,7 +2251,8 @@ static int cxf_unit(int u) {
         } else if (cxf_tp(k, '}') && d > 0) d = d - 1;
         k = k + 1;
     }
-    if (!cxf_hit) return cxf_e1(u);
+    /* a function that hands out a block and does not say so has no fault: without the pragma only --unproven names it */
+    if (!cxf_hit) return cxm_safe || (cxm_list && u < cxm_rootn) ? cxf_e1(u) : 0;
     cxf_say(u);
     return cxm_fail();
 }
