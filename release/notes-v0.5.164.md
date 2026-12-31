@@ -36,7 +36,7 @@
 - Not covered: a `.cx` module and a C module that each define the type, and a `.c` file that is no module and includes the header itself.
 
 ### `cx check` warns about functions declared by hand
-- A `.cx` file that declares a function which is defined in another file gets `CXM-declared-by-hand`. Nobody compares such a declaration with the function, so a wrong type gives a wrong value.
+- A `.cx` file that declares a function which is defined in another file gets `CXM-declared-by-hand`. Nobody compares such a declaration with the function, so a wrong type gives a wrong value. Not reported in this version: a function of a module that is in the program only because another module uses it (`KI-164-01`).
 
   ```c
   int add(int, int);        /* add is in add.c */

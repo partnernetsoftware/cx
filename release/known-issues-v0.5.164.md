@@ -4,7 +4,9 @@ This document records the open known issues in `v0.5.164` and accounts for all t
 
 ## 1. Open known issues in v0.5.164
 
-None are known at the release.
+| ID | Phenomenon | Target / Backend | Version Range | Workaround | Measurement Basis |
+| --- | --- | --- | --- | --- | --- |
+| KI-164-01 | `cx check` does not give the warning `CXM-declared-by-hand` in one case: a `.cx` file declares a function of a module that it does not `use`, and the module is in the program because another module uses it. The program is built and runs as before, and a declaration with another type is refused with `CXM-declared-otherwise`; so no wrong value comes from it. But v0.5.166 is planned to refuse such a declaration, and `cx check` of this version does not announce it | the check is shared by all six targets; measured on Linux x86_64 | v0.5.164 (the warning is new in this version) | Take the declaration out. The compiler then names the module, and the file gets a `#pragma cx use` for it | A file uses `mid`, `mid` uses `base`, and the file declares a function that `base` exports: no warning, exit status 0, and the program gives the right value. The same with a C module in the place of `base`, and with one more module between. With `#pragma cx use base` instead of the declaration it builds without a warning |
 
 ## 2. Disposition of the v0.5.163 known issues
 
