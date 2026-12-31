@@ -127,6 +127,7 @@ C features that cx v0.5.159 refuses at compile time, as v0.5.158 did:
 - the headers `<complex.h>`, `<tgmath.h>` and `<pthread.h>`
 - `wprintf`
 - KI-162-01: under `#pragma cx safe`, a `case` or `default` label inside a loop of its `switch` can hide a read of a local variable that was not written: there is no `CXM-E293`. Give the variable a value at its declaration. Details: `release/known-issues-v0.5.159.md`.
+- KI-162-02: a `.cx` file can reach a function that a `.cx` module does not export by declaring it by hand, and a declaration with the wrong type gives a wrong result without a message. Export the function and use `#pragma cx use`; do not declare it by hand. Details: `release/known-issues-v0.5.159.md`.
 
 The new limits of this release are listed under "Behavioral changes": alignment above 4096 bytes, a zero-length array in `.text`, 256 levels of braces in an initializer, and 16 MiB for the local objects of all active calls. A call through a pointer from `dlsym` that passes very many structures by value, for example 12 structures of 24 bytes, stops with exit status 125 and a message; the default back ends of v0.5.158 refused it at compile time.
 
