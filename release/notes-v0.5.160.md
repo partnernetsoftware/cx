@@ -75,6 +75,7 @@ C features that cx v0.5.160 refuses at compile time, as v0.5.159 did:
 - the headers `<complex.h>`, `<tgmath.h>` and `<pthread.h>`
 - `wprintf`
 - KI-162-01: under `#pragma cx safe`, a `case` or `default` label inside a loop of its `switch` can hide a read of a local variable that was not written: there is no `CXM-E293`. Give the variable a value at its declaration. Details: `release/known-issues-v0.5.160.md`.
+- KI-162-02: a `.cx` file can reach a function that a `.cx` module does not export by declaring it by hand, and a declaration with the wrong type gives a wrong result without a message. Export the function and use `#pragma cx use`; do not declare it by hand. Details: `release/known-issues-v0.5.160.md`.
 
 The limits listed under "Behavioral changes" in the notes of `v0.5.159` still apply.
 

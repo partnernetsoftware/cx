@@ -70,7 +70,7 @@ Recompile with `v0.5.162`:
 
 ## Fixed known issues
 
-`KI-160-03`, `KI-161-01`, `KI-161-02`, `KI-161-03`, `KI-161-04` and `KI-161-05` are repaired. `KI-159-05` stays open and `KI-162-01` is new. Details and evidence: `release/known-issues-v0.5.162.md`.
+`KI-160-03`, `KI-161-01`, `KI-161-02`, `KI-161-03`, `KI-161-04` and `KI-161-05` are repaired. `KI-159-05` stays open, and `KI-162-01` and `KI-162-02` are new. `KI-162-02`: do not declare a function of a module by hand; export it and use `#pragma cx use`. Details and evidence: `release/known-issues-v0.5.162.md`.
 
 ## Limits of `#pragma cx safe`
 
