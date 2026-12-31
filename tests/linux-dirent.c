@@ -3,11 +3,34 @@
 #include <stdio.h>
 #include <string.h>
 
-#ifdef HOST_REFERENCE
-#define OFFSET(f) ((int)offsetof(struct dirent, f))
+#ifdef LIBC_ENTRIES
+/* Use the system stream and the Linux dirent64 wire offsets, not the
+ * candidate's struct declaration or its directory implementation. */
+extern void *dlopen(const char *, int);
+extern void *dlsym(void *, const char *);
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    void *lib = dlopen("libc.so.6", 2);
+    if (!lib) return 3;
+    void *(*start)(const char *) = dlsym(lib, "opendir");
+    unsigned char *(*next)(void *) = dlsym(lib, "readdir64");
+    int (*finish)(void *) = dlsym(lib, "closedir");
+    if (!start || !next || !finish) return 4;
+    void *dir = start(argv[1]);
+    if (!dir) return 5;
+    unsigned char *p;
+    int count = 0;
+    while ((p = next(dir)) != 0) {
+        char *name = (char *)p + 19;
+        if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+        printf("%s %d %d %llu %lld\n", name, (int)p[18], (int)*(unsigned short *)(p + 16),
+               *(unsigned long long *)p, *(long long *)(p + 8));
+        count++;
+    }
+    return finish(dir) != 0 || count != 3;
+}
 #else
 #define OFFSET(f) ((int)((char *)&a[0].f - (char *)&a[0]))
-#endif
 #define FIELD(f) printf(#f " %d %d\n", OFFSET(f), (int)sizeof(a[0].f))
 
 int main(int argc, char **argv) {
@@ -36,3 +59,4 @@ int main(int argc, char **argv) {
     }
     return closedir(dir) != 0 || mask != 7;
 }
+#endif

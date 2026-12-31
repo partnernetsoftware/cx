@@ -18,15 +18,25 @@ static int prepare(const char *path) {
 #define RECORD stat
 #define QUERY stat
 #define OFFSET(member) ((int)((char *)&s[0].member - (char *)&s[0]))
+struct cx_utimbuf64 { long long actime; long long modtime; };
+extern void *LoadLibraryA(const char *);
+extern void *GetProcAddress(void *, const char *);
+static int prepare(const char *path) {
+    struct cx_utimbuf64 t = {1600000000LL, 1700000000LL};
+    FILE *f = fopen(path, "wb");
+    if (!f || fwrite("0123456789abc", 1, 13, f) != 13 || fclose(f)) return 1;
+    void *h = LoadLibraryA("ucrtbase.dll");
+    int (*fn)(const char *, struct cx_utimbuf64 *) = h ? (int (*)(const char *, struct cx_utimbuf64 *))GetProcAddress(h, "_utime64") : 0;
+    if (!fn) return 1;
+    return fn(path, &t) != 0;
+}
 #endif
 #define ROW(member) printf(#member " %d %d %lld\n", OFFSET(member), (int)sizeof(s[0].member), (long long)s[0].member)
 
 int main(void) {
     const char *path = "win-stat-13.bin";
     struct RECORD s[1];
-#ifdef UCRT_REFERENCE
     if (prepare(path)) return 2;
-#endif
     memset(s, 0, sizeof s);
     if (QUERY(path, &s[0])) return 3;
     printf("sizeof %d\n", (int)sizeof(struct RECORD));

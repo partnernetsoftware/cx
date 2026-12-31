@@ -1,4 +1,14 @@
-/* Apple clang owns setup. Hand real, initialized descriptors to either reader. */
+/* Hand initialized Darwin descriptors to the reader. */
+#pragma cx import "libSystem" posix_openpt
+#pragma cx import "libSystem" grantpt
+#pragma cx import "libSystem" unlockpt
+#pragma cx import "libSystem" ptsname
+#pragma cx import "libSystem" socketpair
+int socketpair(int, int, int, int *);
+int posix_openpt(int);
+int grantpt(int);
+int unlockpt(int);
+char *ptsname(int);
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <netinet/in.h>
@@ -24,18 +34,19 @@ int main(int argc, char **argv) {
     char *slave = ptsname(master);
     int tty = slave ? open(slave, O_RDWR | O_NOCTTY) : -1;
     if (tty < 0) return 7;
-    union { struct cmsghdr align; char data[CMSG_SPACE(sizeof(int))]; } buf = {0};
+    /* Darwin ancillary data uses four-byte alignment. One descriptor follows the header. */
+    struct { struct cmsghdr header; int fd; } buf = {0};
     struct iovec iov = {(void *)"K", 1};
     struct msghdr msg = {0};
     msg.msg_iov = &iov;
     msg.msg_iovlen = 1;
-    msg.msg_control = buf.data;
-    msg.msg_controllen = sizeof buf.data;
-    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    msg.msg_control = &buf;
+    msg.msg_controllen = sizeof buf;
+    struct cmsghdr *c = &buf.header;
     c->cmsg_level = SOL_SOCKET;
     c->cmsg_type = SCM_RIGHTS;
-    c->cmsg_len = CMSG_LEN(sizeof file);
-    memcpy(CMSG_DATA(c), &file, sizeof file);
+    c->cmsg_len = sizeof buf;
+    buf.fd = file;
     if (sendmsg(pair[0], &msg, 0) != 1) return 8;
     int fds[] = {file, v4, v6, pair[1], tty};
     char nums[5][16];

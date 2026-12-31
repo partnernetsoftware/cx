@@ -3,7 +3,7 @@
 cx is self-hosting: `cx.com` compiles the cx compiler source into the next `cx.com`.
 In "Reflections on Trusting Trust" (1984) Ken Thompson showed the risk this creates. A compiler
 binary can carry a change that is not in any source file and re-insert it every time it compiles
-itself, so reading the source proves nothing about the binary. cx answers this with four checks.
+itself, so reading the source proves nothing about the binary. cx answers this with three checks.
 
 ## 1. A pinned seed
 
