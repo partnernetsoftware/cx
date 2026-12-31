@@ -343,8 +343,8 @@ it already has S0 and W, and the ratio would hide what they gave.
 | Measure | Limit |
 |---|---|
 | `cxsh` build after the edit, median of new / start, with M, U and P | <= 0.70 |
-| `cxsh` check after the edit, same ratio | recorded; a limit is set after the measurement of step 3 |
-| The same two without P, if P does not ship | recorded and given in the notes; a limit is set after the measurement of step 3 |
+| `cxsh` check after the edit, same ratio, without P | <= 0.76; <= 0.85 if L does not ship (section 10) |
+| `cxsh` build after the edit, same ratio, without P | <= 0.82 |
 | Empty cache, new / start | <= 1.05 (`prd.md`) |
 | Empty cache, new with the cache on / off | recorded: the cost of writing, which S0 and W could hide in the row above |
 | Program without library modules | no file opened below `fe/`; time within noise |
@@ -383,6 +383,21 @@ so a shared list saves at most about 2 %, before the cost of making it. The orde
 
 That several places know how to cut words stays a fault of the structure, not of the
 speed: v0.5.165 adds a test that they agree, v0.5.166 brings them to one cutter.
+
+**Ruling by cc, 2026-12-31, at the stop of step 3** (measured at 55e9600c, `cxsh`, smallest of 15 runs, x86_64 Linux on a shared host).
+
+- W is accepted as it was built. The passes were not joined into one: together they are about 9.5 % of a check, of which about 5 % is
+  the cutting that joining could save, and two of them move the text. Each pass does less needless work instead. With `s3_is`:
+  check 938 -> 855 ms, build 908 -> 846 ms.
+- The order is M, then U, then the results of the checker for library modules (L), each as a step of its own with its own measurement.
+  The upper limits for an edited program: M about 95 to 100 ms (check and build), U about 52 ms (both), L about 82 ms (check only).
+- L is stored only if its answer depends on nothing but the module, what the module uses, the target, the options and the compiler.
+  A test proves that: the same module in two different programs gives the same entry and the same messages. If it fails, L is left out.
+- P (about 138 ms, the highest risk) is not in v0.5.165. It is decided again when M, U and L have landed and are measured.
+- `s3_init` is an item of its own, without a cache: 167 ms of a check, 125 of them in the program's own file, where no library cache helps.
+  Same messages, same exit codes, same bytes.
+- Limits without P, median of new / start as in section 9.7: build <= 0.82; check <= 0.76, or <= 0.85 without L. What `s3_init` saves
+  is recorded apart and does not count for these limits.
 
 P has the highest risk. The version can ship without it (ruling 3); by the estimates of section 3 this gives about 725 ms. The notes then give the
 measured number and do not mention 630 ms.

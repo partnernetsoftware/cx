@@ -97,6 +97,7 @@ is improved there once is improved on every target. A correct result comes befor
 | Byte-identical self-host reproducibility (`g2 == g3`) | `tools/prepush-gates.cx` (`selfhost`, `tape-selfhost`) |
 | `std/` and `pkgs/` pinned via `std.lock.tsv` (no hand-maintained copies in `cx`) | `tools/check-std-lock.cx` (`std-lock-gate`) |
 | No external interpreters in product, tools, or CI | `tools/check-no-interpreter.cx` (`no-interpreter`) |
+| No gcc and no clang in our own work: building, testing, measuring (`plans/own-tools-only.md`) | Nobody yet. Planned: a table that only gets shorter from `v0.5.164`; our checks and the seed made by cx in `v0.5.165`, the expected results in `v0.5.166`, then a gate that refuses them |
 | Documentation matches live tree | `tools/check-doc-state.cx` (`doc-state`) |
 
 ## 2. Repository map
