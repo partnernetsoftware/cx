@@ -137,6 +137,8 @@ Historical releases through `v0.5.155` are archived in `release/notes-v*.md` and
 | v0.5.163 | Active: `.cx` code is checked by default and warns. Moved here from v0.5.162: the false refusals that are left in `std/` and `pkgs/` (`plans/p7-safety-design.md`, section 10), the private function of a `.cx` module that a file reaches by declaring it by hand (`extern int name(void);`; a C module is not affected), one list of the low-level `.c` files with a scan of their pointer contracts, the refusal of `--via-tape`, the ARM64 performance gate for each processor model, one summary line for each module with unexported references, line numbers in `CXM-E293`, the small module cases that are left | Our repositories give no warning for a read, a pointer or a block that the checker proves wrong; the number of reads that it cannot prove is recorded and does not rise; no false refusal in `std/` and `pkgs/`; `cx check` takes at most 1.5 times as long as without the check; the full gates on the six targets |
 | v0.5.164 | Planned: the default check of v0.5.163 has to stay quiet for one full release over `cx`, `cx-pkgs` and `moltbaby`; the two C modules that share a struct of a program header by value (KI-159-05); the list of functions that `.cx` files declare by hand, with a warning in `cx check` (rule A6 in `plans/c-modules.md`) | No false warning in the three repositories; the KI-159-05 examples build and give the right values on all six targets; the list for the three repositories is recorded and does not grow |
 | v0.5.165 | Planned: a cache for the front end of unchanged library modules, used by `cx check` and `cx build` (section "Later", first item) | The same program bytes, messages and exit codes with and without the cache over `std/`, `pkgs/` and the self build on all six targets; a stale and a damaged entry are both ignored; a run without entries takes at most 1.05 times as long as before |
+| v0.5.166 | Planned: `cx` prints the canonical Tape text of a file or of one function; reading only, the program that is built stays the same (section "Later", Tape as an interface) | The printed text of every file of `std/` and of the self build is read back by the Tape reader and gives the same machine code; a dense `switch`, a long string and a `section(".text")` object are cases |
+| v0.5.167 | Planned: a checker for Tape text and `tapebin` (gap G3 of `spec/tape-v1.md`): labels, registers, balance of the expression stack, shape of calls | Everything that the front end writes for `std/`, `pkgs/` and the self build passes; each class of fault has a case that is refused with its line |
 
 ### Later, without a version yet
 
@@ -160,3 +162,12 @@ Work that is wanted but waits for free hands. An item moves into the table above
 - **Tape opset 3** (`spec/tape-v1.md` has opsets 1 and 2): not scheduled. A prototype has to show a measured gain
   first, and the memory safety releases come before it. Work on GPU programs need not wait for it: `gpu.kern` in
   `cx-pkgs` already has types, loops and branches.
+- **Tape as an interface** (proposed on 2026-12-31): export in v0.5.166, a checker in v0.5.167, and then Tape as input
+  (a delivered `.tape` file is run or built), which is the aim for v0.6. Input waits for the checker, for a written calling
+  convention (gaps G1 and G2 of `spec/tape-v1.md`), and for one defined result where the targets differ today (division by
+  zero, conversion of NaN: G4 and G5). Tape has no types (G12), so none of the safety checks of `.cx` hold for it: a program
+  reaches Tape input through a module, as it does with C.
+  A file made today belongs to one target. One file for all six is possible only in the hosted profile of
+  `plans/track-l-thin-slices.md`, the two Linux processors first. A newer `cx` promises to read old files from the first
+  opset made for delivery, not from opsets 1 and 2: the file then names its opset, its profile, the versions of the runtime
+  contract and of the host table, and what it imports. A delivered file is trusted like an executable.
