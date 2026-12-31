@@ -1358,8 +1358,8 @@ int cxm_exported(char *nm, int nl) { int k; k = 0; while (k < cxm_nexp) { if (cx
    `own-flow: releases` comment of the prototype has no product form (comments are blanked before the scan).
    Only a unit that declares safe reaches cxf_unit.
    Capacity (plans/v0.0.78.md items 1-3): a limit is never a silent pass, each one refuses the unit by name.
-     65536 tokens, 4096 nested brackets, unbalanced brackets (also across #if branches, whose directive lines
-       are blank): "unisa safe: too large or unbalanced for the flow check in unit"
+     4096 nested brackets, unbalanced brackets (also across #if branches, whose directive lines
+       are blank): "unisa safe: brackets unbalanced or nested deeper than 4096 for the flow check in unit"
      64 released names per function (CXF_V): "more than 64 released names for the flow check in FUNC"
      32 goto labels per function (CXF_L): "more than 32 goto labels for the flow check in FUNC"
      64 nested loops and switches (CXF_D): "loops or switches nested deeper than 64 for the flow check in FUNC"
@@ -1369,7 +1369,6 @@ int cxm_exported(char *nm, int nl) { int k; k = 0; while (k < cxm_nexp) { if (cx
      512 flow states (CXF_S): "FUNC is too deep for the flow check"
    A declaration in an inner block gives the name its own slot: the outer state is saved and comes back when the
    block ends.  The operand of sizeof (with or without parentheses) is not a use. ---- */
-#define CXF_T 65536
 #define CXF_V 64
 #define CXF_D 64
 #define CXF_L 32
@@ -1377,7 +1376,7 @@ int cxm_exported(char *nm, int nl) { int k; k = 0; while (k < cxm_nexp) { if (cx
 #define CXF_NR 256
 #define CXF_GP 64
 #define CXF_SH 256
-static int cxf_k[CXF_T]; static int cxf_o[CXF_T]; static int cxf_n[CXF_T]; static int cxf_ln[CXF_T]; static int cxf_mt[CXF_T];
+static int *cxf_k; static int *cxf_o; static int *cxf_n; static int *cxf_ln; static int *cxf_mt; static int cxf_cap;
 static int cxf_nt; static int cxf_stk[4096];
 static int cxf_nro[CXF_NR]; static int cxf_nrn[CXF_NR]; static int cxf_nnr;
 static int cxf_vo[CXF_V]; static int cxf_vl[CXF_V]; static int cxf_vd[CXF_V]; static int cxf_nv;
@@ -1431,7 +1430,19 @@ static int cxf_same(int i, int o, int n) {
     k = 0; while (k < n) { if (cxm_src[cxf_o[i] + k] != cxm_src[o + k]) return 0; k = k + 1; }
     return 1;
 }
-/* tokens of the cleaned unit (comments and directive lines are blanks already); 1 bracket mismatch or too many */
+static int cxf_grow(void) {
+    int **of[5]; int k; int cap;
+    of[0] = &cxf_k; of[1] = &cxf_o; of[2] = &cxf_n; of[3] = &cxf_ln; of[4] = &cxf_mt;
+    cap = cxf_cap ? 2 * cxf_cap : 4096; k = 0;
+    while (k < 5) {
+        int *p = (int *)realloc(*of[k], (size_t)cap * sizeof(int));
+        if (!p) return 1;
+        *of[k] = p; k = k + 1;
+    }
+    cxf_cap = cap;
+    return 0;
+}
+/* tokens of the cleaned unit (comments and directive lines are blanks already); 1 bracket mismatch, 2 out of memory */
 static int cxf_lex(void) {
     char *s; int n; int i; int line; int c; int q; int sp; int k; int o;
     s = cxm_src; n = cxm_nsrc; i = 0; line = 1; cxf_nt = 0;
@@ -1439,7 +1450,7 @@ static int cxf_lex(void) {
         c = s[i] & 255;
         if (c == '\n') { line = line + 1; i = i + 1; continue; }
         if (c <= 32) { i = i + 1; continue; }
-        if (cxf_nt >= CXF_T) return 1;
+        if (cxf_nt >= cxf_cap && cxf_grow()) return 2;
         cxf_o[cxf_nt] = i; cxf_ln[cxf_nt] = line; cxf_mt[cxf_nt] = 0 - 1;
         if (c == '"' || c == '\'') {
             q = c; i = i + 1;
@@ -1905,7 +1916,8 @@ static int cxf_e1(int u) {
 /* the safe unit u: every unsafe NAME is a function of the unit, then each other function body is walked */
 static int cxf_unit(int u) {
     int k; int d; int round; int nm; int rb; int s; int j; int ok;
-    if (cxf_lex()) { cxm_start(u, 1); cxm_m("unisa safe: too large or unbalanced for the flow check in unit"); return cxm_fail(); }
+    k = cxf_lex();
+    if (k) { cxm_start(u, 1); cxm_m(k == 2 ? "out of memory for the flow check" : "unisa safe: brackets unbalanced or nested deeper than 4096 for the flow check in unit"); return cxm_fail(); }
     cxf_nnr = 0; round = 0;
     while (round < 3) {
         d = 0; k = 0;
