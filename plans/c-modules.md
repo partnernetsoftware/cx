@@ -6,10 +6,10 @@ the compile stops before code generation, exit code 1, with the file and line.
 
 ## Status
 
-- Neither rule is in a released compiler: v0.5.160 accepts `#include` in a `.cx` file and does not find a `.c` module.
-- A first version exists: tag `keep/cmod160-c17d6d8f`, based on v0.5.158. It is moved to v0.5.161.
-- Order in v0.5.161: C modules; then the listed `.cx` files give up their `#include`; then the refusal.
-- v0.5.161 is released only when no `.cx` file of cx, cx-pkgs and moltbaby has an `#include`.
+- In force since v0.5.161: C modules, and the refusal of `#include` in a `.cx` file.
+- v0.5.162 removed the last exception, a list of nine library files (section D).
+- Open, planned for v0.5.163: a file that declares a private function of a `.cx` module by hand (`extern int name(void);`)
+  reaches it. A C module keeps such a function to itself (B13), but the message does not say why yet.
 
 ## A. CX-M-6 `#include` in a `.cx` file
 
@@ -58,6 +58,9 @@ the compile stops before code generation, exit code 1, with the file and line.
   of a C module, in either order of the uses and also when it comes through another module. When both are public,
   the file that writes the name is refused, also when they are declared alike: `NAME is exported by both A and B`; a public macro beside a public constant, type or
   tag is refused at once.
+- **B6c.** (v0.5.162, `KI-160-03`) A module exports an enum constant and the file has a function of the same name: the
+  name means the function of the file, everywhere in that file. A use as a number is refused with `CXM-not-a-number`; the
+  constant is reached with `#pragma cx use PKG::NAME as OTHER`. It never becomes the address of the function without a word.
 - **B7.** Objects (variables) are not exported in this version. Use a function.
 - **B8.** Macros never cross, in either direction. The user's macros do not change the C module, and the
   C module's macros do not reach the user.
@@ -130,7 +133,10 @@ or a member of an opaque struct; `main` in the module; a cycle; `#include` in `.
 
 Must not change: programs that name a `.c` file on the command line; plain C programs.
 
-## D. The nine files that still have an `#include`
+## D. No `.cx` file has an `#include`
+
+Done in v0.5.162. The compiler had a list of nine library files that could keep an `#include`; the list is gone, and the
+files changed in this way:
 
 | File | Way out |
 |---|---|
@@ -139,10 +145,7 @@ Must not change: programs that name a `.c` file on the command line; plain C pro
 | `std/sys/sig.cx` | no header is needed: a plain `int` flag and the value -1 take the place of `sig_atomic_t` and `SIG_ERR`, which the compiler does not learn |
 | `std/sys/guard.cx` | the compiler knows `jmp_buf`, `setjmp` and `longjmp` without a header. It cannot become a C module: the frame that called `setjmp` would be gone when `longjmp` runs |
 
-Order: a compiler before v0.5.161 cannot use a C module, so the seven files that become one wait until v0.5.161 is public and is
-the oldest compiler that `cx-pkgs` supports. Then the files change, `cx` pins that `cx-pkgs`, and the list in the compiler goes, in v0.5.162.
+A compiler before v0.5.161 cannot use a C module. `cx-pkgs` from f43b0422 therefore needs cx v0.5.161 or later; the last
+commit for older compilers is 0cc667c8.
 
 A name that the compiler provides without a header never overrides a name of the program.
-If the bootstrap compiler makes a file wait, that file alone stays on a list by its path in the library and the one header it
-may include. The library is the one that `CX_PKGS` names, else `$HOME/repos/cx-pkgs`, or a checkout of it: the directory with
-`cxroot.tsv` and `std/manifest.tsv`. A file of a program with an equal path is refused. The list only shrinks.

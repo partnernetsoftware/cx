@@ -80,16 +80,16 @@ is improved there once is improved on every target. A correct result comes befor
   reproducibility (D8-D9), developer/agent ergonomics (D10-D11), and small compiler binary (D12).
 - Design rules: small, fast, modular, memory-safe; no user-facing inline assembly, `.s` assembler,
   `-S`, or `-c`.
-- **C stays behind a module.** C99 is hard to maintain because its pointers, headers and macros have no clear border. In cx, C99 code lives in `.c` modules (`#pragma cx module`, `#pragma cx export`), and `.cx` code reaches it only with `#pragma cx use`. Only exported names cross; macros and header names never do. The C library is no exception: what the implicit prelude does not have comes from a module that exports it, and the prelude does not grow to replace headers; the one exception is `jmp_buf`, `setjmp` and `longjmp` (rule A3b in `plans/c-modules.md`), which no module can hold. A `.cx` file must not contain `#include`; from v0.5.161 the compiler and `cx check` refuse it. (The nine listed library files are exempt only until their includes are removed in v0.5.162.)
+- **C stays behind a module.** C99 is hard to maintain because its pointers, headers and macros have no clear border. In cx, C99 code lives in `.c` modules (`#pragma cx module`, `#pragma cx export`), and `.cx` code reaches it only with `#pragma cx use`. Only exported names cross; macros and header names never do. The C library is no exception: what the implicit prelude does not have comes from a module that exports it, and the prelude does not grow to replace headers; the one exception is `jmp_buf`, `setjmp` and `longjmp` (rule A3b in `plans/c-modules.md`), which no module can hold. A `.cx` file must not contain `#include`; from v0.5.161 the compiler and `cx check` refuse it. From v0.5.162 there is no exception, also not for the library.
 
 ### Hard rules and who guards them
 
 | Hard rule | Guarded by |
 |---|---|
-| No `#include` in `.cx` files (outside the shrinking L0/package transition list) | `tools/check-no-include.cx` (`no-include`), in our own repositories only; the compiler and `cx check` from `v0.5.161` (`plans/c-modules.md`) |
+| No `#include` in `.cx` files | The compiler and `cx check` in every `.cx` file, without a list of exceptions from `v0.5.162`; `tools/check-no-include.cx` (`no-include`) in our own repositories (`plans/c-modules.md`) |
 | No `-include` CLI option | Compiler CLI (`unknown option or excess input: -include`) |
-| C99 code behind `.c` modules (`#pragma cx module`, `#pragma cx export`), reached only via `#pragma cx use` | Nobody yet; the compiler from `v0.5.161` (`plans/c-modules.md`), with `tools/check-c-modules.cx` |
-| `.cx` code is safe by default | Nobody yet; `v0.5.162` repairs the checker, `v0.5.163` warns, a later release refuses (`plans/p7-safety-design.md`) |
+| C99 code behind `.c` modules (`#pragma cx module`, `#pragma cx export`), reached only via `#pragma cx use` | The compiler from `v0.5.161`, with `tools/check-c-modules.cx` (`plans/c-modules.md`) |
+| `.cx` code is safe by default | Nobody yet: only a file with `#pragma cx safe` is checked. `v0.5.162` repairs the checker, `v0.5.163` warns, a later release refuses (`plans/p7-safety-design.md`) |
 | No user-facing inline assembly, `.s` assembler, `-S`, or `-c` | Compiler front end / CLI |
 | Tape is the only back end on all six targets | Compiler build + `tools/check-backend-split.cx` |
 | No silent wrong values (D3) across six targets | `tools/check-diff-oracle.cx`, `tools/check-syntax-matrix.cx`, `tools/check-tcc-oracle.cx`, native 6-target CI |
@@ -133,7 +133,8 @@ Historical releases through `v0.5.155` are archived in `release/notes-v*.md` and
 | Version | Scope | Exit gate |
 |---|---|---|
 | v0.5.161 | Released: Module isolation, import aliases and C modules; `.cx` files reject `#include` outside the nine listed library files | Signed public assets verified |
-| v0.5.162 | Active: Memory safety, first step: the checker stops refusing correct programs, `--check` on all six targets, small `unsafe` blocks; the nine library files lose their `#include`. Warnings by default follow in v0.5.163, refusal later | No false refusal in `std/` and `pkgs/`; no `#include` left in a `.cx` file and no list in the compiler; safety tests and the full gates on the six targets |
+| v0.5.162 | Active: Memory safety, first step: the checker stops refusing correct programs with `CXM-E293`, `--check` on all six targets, small `unsafe` blocks; no `.cx` file has an `#include` and the compiler has no list of exceptions | No library module of `std/` and `pkgs/` is refused with `CXM-E293` under `#pragma cx safe`; no program that v0.5.161 builds and runs right is refused, except the cases that the release notes name; safety tests and the full gates on the six targets |
+| v0.5.163 | Next: `.cx` code is checked by default and warns. Moved here from v0.5.162: the false refusals that are left in `std/` and `pkgs/` (`plans/p7-safety-design.md`, section 10), the private function of a `.cx` module that a file reaches by declaring it by hand (`extern int name(void);`; a C module is not affected), one list of the low-level `.c` files with a scan of their pointer contracts, the refusal of `--via-tape`, the ARM64 performance gate for each processor model, one summary line for each module with unexported references, line numbers in `CXM-E293`, the small module cases that are left | Our repositories give no warning; no false refusal in `std/` and `pkgs/`; the full gates on the six targets |
 
 ### Later, without a version yet
 
