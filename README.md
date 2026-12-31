@@ -50,8 +50,9 @@ Subcommands are also available: `cx run`, `cx build`, `cx check`, `cx test`, `cx
 `cx --help` lists everything.
 
 The run cache (`~/.cache/cx/runcache`, `%LOCALAPPDATA%\cx\runcache`, or `CX_RUN_CACHE_DIR`) is trimmed at most once
-a day, after a compile: programs unused for 30 days go, then the least recently used ones until the rest fits
-`CX_RUN_CACHE_MAX_MB` (default 1024). Running programs and those used in the last 20 minutes stay.
+every 15 minutes, after a compile: programs unused for 30 days go, then the least recently used ones until the rest is
+not more than `CX_RUN_CACHE_MAX_MB` (default 1024) and `CX_RUN_CACHE_MAX_ENTRIES` programs (default 4096).
+`CX_RUN_CACHE_GC_INTERVAL` sets the interval in seconds. Running programs and those used in the last 20 minutes stay.
 `cx cache clean` empties it at once, except for running programs.
 
 Windows: every executable cx writes, and `cx.com` itself, declares the UTF-8 active code page in

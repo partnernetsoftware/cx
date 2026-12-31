@@ -41,8 +41,9 @@ cx -E file.c                 # 只做预处理
 `-Ofast`、`-Wl,...` 等会被拒绝。也可以用子命令：`cx run`、`cx build`、
 `cx check`、`cx test`、`cx fmt`、`cx pkg`、`cx cache clean`。`cx --help` 列出全部。
 
-运行缓存（`~/.cache/cx/runcache`、`%LOCALAPPDATA%\cx\runcache` 或 `CX_RUN_CACHE_DIR`）每天最多清理一次，在编译之后进行：
-先删 30 天未用的程序，再按最久未用的顺序删到总量不超过 `CX_RUN_CACHE_MAX_MB`（默认 1024）。
+运行缓存（`~/.cache/cx/runcache`、`%LOCALAPPDATA%\cx\runcache` 或 `CX_RUN_CACHE_DIR`）每 15 分钟最多清理一次，在编译之后进行：
+先删 30 天未用的程序，再按最久未用的顺序删，直到总量不超过 `CX_RUN_CACHE_MAX_MB`（默认 1024），
+程序个数不超过 `CX_RUN_CACHE_MAX_ENTRIES`（默认 4096）。间隔可用 `CX_RUN_CACHE_GC_INTERVAL` 设定，单位是秒。
 正在运行的程序和最近 20 分钟内用过的程序保留。`cx cache clean` 立即清空，只保留正在运行的程序。
 
 <a id="arms"></a>

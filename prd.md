@@ -80,13 +80,14 @@ is improved there once is improved on every target. A correct result comes befor
   reproducibility (D8-D9), developer/agent ergonomics (D10-D11), and small compiler binary (D12).
 - Design rules: small, fast, modular, memory-safe; no user-facing inline assembly, `.s` assembler,
   `-S`, or `-c`.
-- **C stays behind a module.** C99 is hard to maintain because its pointers, headers and macros have no clear border. In cx, C99 code lives in `.c` modules (`#pragma cx module`, `#pragma cx export`), and `.cx` code reaches it only with `#pragma cx use`. Only exported names cross; macros and header names never do. The C library is no exception: what the implicit prelude does not have comes from a module that exports it, and the prelude does not grow to replace headers; the one exception is `jmp_buf`, `setjmp` and `longjmp` (rule A3b in `plans/c-modules.md`), which no module can hold. A `.cx` file must not contain `#include`; from v0.5.161 the compiler and `cx check` refuse it. From v0.5.162 there is no exception, also not for the library.
+- **C stays behind a module.** C99 is hard to maintain because its pointers, headers and macros have no clear border. In cx, C99 code lives in `.c` modules (`#pragma cx module`, `#pragma cx export`), and `.cx` code reaches it only with `#pragma cx use`. Only exported names cross; macros and header names never do. The C library is no exception: what the implicit prelude does not have comes from a module that exports it, and the prelude does not grow to replace headers; the one exception is `jmp_buf`, `setjmp` and `longjmp` (rule A3b in `plans/c-modules.md`), which no module can hold. A `.cx` file must not contain `#include`; from v0.5.161 the compiler and `cx check` refuse it. From v0.5.162 there is no exception, also not for the library. A `.cx` file also does not declare by hand a function that is defined somewhere else, with or without `extern`: it comes from a module (rule A6 in `plans/c-modules.md`; a warning from v0.5.164, then a refusal).
 
 ### Hard rules and who guards them
 
 | Hard rule | Guarded by |
 |---|---|
 | No `#include` in `.cx` files | The compiler and `cx check` in every `.cx` file, without a list of exceptions from `v0.5.162`; `tools/check-no-include.cx` (`no-include`) in our own repositories (`plans/c-modules.md`) |
+| No function declared by hand in `.cx` files (rule A6 in `plans/c-modules.md`) | Nobody yet. Planned: `cx check` warns from `v0.5.164`; the compiler refuses when `cx`, `cx-pkgs` and `moltbaby` have none left |
 | No `-include` CLI option | Compiler CLI (`unknown option or excess input: -include`) |
 | C99 code behind `.c` modules (`#pragma cx module`, `#pragma cx export`), reached only via `#pragma cx use` | The compiler from `v0.5.161`, with `tools/check-c-modules.cx` (`plans/c-modules.md`) |
 | `.cx` code is safe by default | Nobody yet: only a file with `#pragma cx safe` is checked. `v0.5.162` repairs the checker, `v0.5.163` warns about what it proves wrong and `cx check` counts what it cannot prove, a later release refuses (`plans/p7-safety-design.md`) |
@@ -134,6 +135,8 @@ Historical releases through `v0.5.155` are archived in `release/notes-v*.md` and
 |---|---|---|
 | v0.5.162 | Released: Memory safety, first step: fewer correct programs refused under `#pragma cx safe`, `--check` on all six targets, bounds checks inside `unsafe` blocks; no `.cx` file has an `#include` | Signed public assets verified |
 | v0.5.163 | Active: `.cx` code is checked by default and warns. Moved here from v0.5.162: the false refusals that are left in `std/` and `pkgs/` (`plans/p7-safety-design.md`, section 10), the private function of a `.cx` module that a file reaches by declaring it by hand (`extern int name(void);`; a C module is not affected), one list of the low-level `.c` files with a scan of their pointer contracts, the refusal of `--via-tape`, the ARM64 performance gate for each processor model, one summary line for each module with unexported references, line numbers in `CXM-E293`, the small module cases that are left | Our repositories give no warning for a read, a pointer or a block that the checker proves wrong; the number of reads that it cannot prove is recorded and does not rise; no false refusal in `std/` and `pkgs/`; `cx check` takes at most 1.5 times as long as without the check; the full gates on the six targets |
+| v0.5.164 | Planned: the default check of v0.5.163 has to stay quiet for one full release over `cx`, `cx-pkgs` and `moltbaby`; the two C modules that share a struct of a program header by value (KI-159-05); the list of functions that `.cx` files declare by hand, with a warning in `cx check` (rule A6 in `plans/c-modules.md`) | No false warning in the three repositories; the KI-159-05 examples build and give the right values on all six targets; the list for the three repositories is recorded and does not grow |
+| v0.5.165 | Planned: a cache for the front end of unchanged library modules, used by `cx check` and `cx build` (section "Later", first item) | The same program bytes, messages and exit codes with and without the cache over `std/`, `pkgs/` and the self build on all six targets; a stale and a damaged entry are both ignored; a run without entries takes at most 1.05 times as long as before |
 
 ### Later, without a version yet
 
@@ -146,3 +149,14 @@ Work that is wanted but waits for free hands. An item moves into the table above
   `cx check` takes several files as one program, so a repository needs one process for each file; and nothing keeps
   the checked interface of a module for the next file. Goal: the same 595 files in less than 1 s, with the same
   messages and exit codes as one run for each file.
+  The same cache serves `cx build` and is planned for v0.5.165. Measured on 2026-12-31 with v0.5.162 on the same
+  machine, median after a one-line edit: hello 16 ms, `cxgrep` 361 ms, `cxsh` 906 ms, `cxemu` 1770 ms, `cx` itself
+  2225 ms. Nine library modules with an empty `main` take 440 ms, 315 ms of them for reading and parsing, so the cache
+  is expected to bring `cxsh` to about 630 ms. An edit of `cxsh` in less than 100 ms needs reuse of single functions
+  and has no version; it is decided after the cache is measured.
+- **Faster compiler through better code.** The same compiler source built by gcc -O2 compiles `cxsh` in about 450 ms,
+  built by itself in about 950 ms (2026-12-31, one run). The time is spread over many functions, no single one is the
+  cause. Better code from Tape makes every build faster, without a cache.
+- **Tape opset 3** (`spec/tape-v1.md` has opsets 1 and 2): not scheduled. A prototype has to show a measured gain
+  first, and the memory safety releases come before it. Work on GPU programs need not wait for it: `gpu.kern` in
+  `cx-pkgs` already has types, loops and branches.
