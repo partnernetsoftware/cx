@@ -2630,7 +2630,9 @@ int cxm_scan(int u, int mode) {
             } else i = e;
             continue;
         }
-        bol = 0; seen = 1;
+        bol = 0;
+        if (ib < 0 && s[i] == ';') { i = i + 1; continue; }  /* it ends nothing, and is no declaration */
+        seen = 1;
         if (ib < 0 && (e = cxm_apart(u, s, i, n)) > i) {
             while (i < e) { if (s[i] == '\n') line = line + 1; i = i + 1; }
             continue;
