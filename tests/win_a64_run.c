@@ -27,7 +27,6 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <malloc.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,7 +35,20 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
+#ifdef CX_LOADER
+/* Linux arm64 ucontext: flags, link, stack, signal mask and alignment
+ * occupy 176 bytes before the machine context. */
+typedef struct {
+    unsigned long header[22];
+    struct { unsigned long fault_address, regs[31], sp, pc; } uc_mcontext;
+} ucontext_t;
+#define DT_DIR 4
+#define MAP_NORESERVE 0x4000
+#define MAP_FIXED_NOREPLACE 0x100000
+#define SA_ONSTACK 0x8000000
+#else
 #include <ucontext.h>
+#endif
 #include <unistd.h>
 
 typedef unsigned short wide;
@@ -271,7 +283,14 @@ static int k_move_a(const char *from, const char *to, unsigned flags) {
     b[i] = 0;
     return k_move(a, b, flags);
 }
-static int k_random(void *p, unsigned n) { return getentropy(p, n) == 0; }
+static int k_random(void *p, unsigned n) {
+    if (n > 256) return 0;
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd < 0) return 0;
+    long got = read(fd, p, n);
+    close(fd);
+    return got == n;
+}
 
 static int found(DIR *d, void *to) {
     struct dirent *e = readdir(d);
@@ -322,8 +341,12 @@ int main(int argc, char **argv);
 static int c_putenv(const char *name, const char *value) {
     if (!change(name, *value ? value : 0)) return ENOMEM;
     if (!*value) return unsetenv(name);
+#ifdef CX_LOADER
+    return setenv(name, value, 1);
+#else
     char *text = malloc(strlen(name) + strlen(value) + 2);
     return !text || (sprintf(text, "%s=%s", name, value), putenv(text));
+#endif
 }
 static long c_spawnve(int mode, const char *path, char **args, char **env) {
     static char line[32768], text[32768], *to[256];
@@ -493,10 +516,22 @@ static void enter(void *start, unsigned long reserve, unsigned long commit) {
     stack_low = (unsigned long)low;
     stack_done = stack_low + reserve - ((commit + 4095) & ~4095ul);
     mprotect((void *)stack_done, stack_low + reserve - stack_done, PROT_READ | PROT_WRITE);
+#ifdef CX_LOADER
+    unsigned *jump = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (jump == MAP_FAILED) _exit(98);
+    jump[0] = 0x9100003f; /* mov sp, x1 */
+    jump[1] = 0xaa0203f3; /* mov x19, x2 */
+    jump[2] = 0xd63f0000; /* blr x0 */
+    jump[3] = 0xd61f0260; /* br x19 */
+    __builtin___clear_cache((char *)jump, (char *)(jump + 4));
+    if (mprotect(jump, 4096, PROT_READ | PROT_EXEC)) _exit(98);
+    ((void (*)(void *, unsigned long, void (*)(int)))jump)(start, stack_low + reserve - 64, exit);
+#else
     register void *f __asm__("x9") = start;
     register unsigned long top __asm__("x10") = stack_low + reserve - 64;
     register void (*end)(int) __asm__("x19") = exit;
     __asm__ volatile("mov sp, x10\nblr x9\nblr x19\n" : : "r"(f), "r"(top), "r"(end) : "x0", "x30", "memory");
+#endif
 }
 
 

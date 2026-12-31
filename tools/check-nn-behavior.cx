@@ -1,13 +1,16 @@
-/* P6 N1: run both C frontends against the target GCC. Layout is not a verdict.
+/* P6 N1: --record G3 QEMU freezes exit codes and binary stdout digests.
  * SHARD CX NN QEMU writes a candidate receipt; --merge DIR checks all four
  * receipts in DIR/nn-behavior-{0,1,2,3}/nightly-gate.log, never updates facts. */
-#pragma cx use target_ref
+#pragma cx use ref_record
 #pragma cx use sys.proc
 #define CASES 362
 #define SHARDS 4
 static char keys[CASES][256], refused[CASES][64];
 static char *targets[] = {"lnx/x86_64", "lnx/arm64"};
-static const char *compilers[] = {"gcc", "aarch64-linux-gnu-gcc"};
+#define REF_SHA "7d1f45b7cb0439e325c8c931171eaaf3a0c21b0b"
+#define REF_RUN "52994395391"
+static const char *paths[] = {"facts/nn-behavior-x86_64.tsv", "facts/nn-behavior-arm64.tsv"};
+static RefTable refs[2];
 static const char *runners[2];
 static char *cx, *nn;
 static char scratch[4096];
@@ -81,22 +84,35 @@ static char *contents(const char *path, size_t *n) {
     return s;
 }
 
-static int measure(int i, int arm) {
+static int prepare(int arm, int record) {
+    RefTable *t = &refs[arm];
+    if (record) return !rr_init(t,REF_SHA,REF_RUN,targets[arm]);
+    if (rr_load(t,paths[arm]) || strcmp(t->commit_sha,REF_SHA) || strcmp(t->run_id,REF_RUN) ||
+        strcmp(t->target,targets[arm]) || t->nrows != CASES) return 0;
+    for (int i=0;i<CASES;i++) {
+        const RefRow *r = &t->rows[i];
+        if (strcmp(r->case_id,keys[i]) || strcmp(r->status,refused[i][0] ? "REFUSE" : "PASS") || strcmp(r->match_mode,"EXACT") ||
+            r->exit_code < 0 || r->exit_code >= 124 || strlen(r->expected)!=64 ||
+            strspn(r->expected,"0123456789abcdef")!=64 || strcmp(r->note,refused[i])) return 0;
+    }
+    return 1;
+}
+
+static int measure(int i, int arm, int record, int control) {
     char exe[4096], out[4096], err[4096];
     if (cx_path_join(exe,sizeof exe,scratch,"bin") || cx_path_join(out,sizeof out,scratch,"out") ||
         cx_path_join(err,sizeof err,scratch,"err")) return 0;
     char *src = keys[i], *target = targets[arm];
-    char *ref[] = {"timeout","-k","1","8",(char *)compilers[arm],"-static","-std=c99",src,"-lm","-o",exe,NULL};
     char *logic[] = {"timeout","-k","1","8",cx,"-b",target,src,"-o",exe,NULL};
     char *neural[] = {"timeout","-k","1","8",nn,"-b",target,src,"-o",exe,NULL};
     char *run[] = {"timeout","-k","1","8",arm ? (char *)runners[arm] : exe,arm ? exe : NULL,NULL};
-    char *expected = NULL;
-    int status = -1;
-    size_t length = 0;
     char fields[3][96];
-    for (int lane = 0; lane < 3; lane++) {
+    char *logic_text = NULL;
+    size_t logic_len = 0;
+    RefTable *t = &refs[arm];
+    for (int lane = 1; lane < 3; lane++) {
         if (unlink(exe) && errno != ENOENT) return 0;
-        int rc = invoke(lane == 0 ? ref : lane == 1 ? logic : neural, out, err, 0);
+        int rc = invoke(lane == 1 ? logic : neural, out, err, 0);
         if (lane == 2 && refused[i][0]) {
             size_t n;
             char *msg = contents(err,&n), want[512];
@@ -125,16 +141,32 @@ static int measure(int i, int arm) {
         int off = snprintf(fields[lane],sizeof fields[lane],"%d:",rc);
         if (off < 0 || (size_t)off + 65 > sizeof fields[lane]) return 0;
         cx_sha256_hex(text,n,fields[lane]+off);
-        if (!lane) { expected = text; length = n; status = rc; }
-        else {
-            if (rc != status || n != length || memcmp(text,expected,n)) {
-                fprintf(stderr,"N1 mismatch lane=%d rc=%d reference=%d bytes=%zu reference_bytes=%zu\n",lane,rc,status,n,length);
+        if (!record && lane == 1 && !refused[i][0]) {
+            logic_text = text;
+            logic_len = n;
+        } else {
+            int same = !logic_text || (n == logic_len && !memcmp(text,logic_text,n));
+            free(text);
+            free(logic_text);
+            if (!same) { fprintf(stderr,"N1 stdout mismatch %s\n",src); return 0; }
+        }
+        char *digest = fields[lane]+off;
+        /* REFUSE describes the neural lane. The logic lane still owes the digest. */
+        if (record) return !rr_add(t,src,refused[i][0] ? "REFUSE" : "PASS",rc,"EXACT",digest,refused[i]);
+        const RefRow *r = &t->rows[i];
+        if (rr_match(r,rc,digest,64)) {
+            fprintf(stderr,"N1 mismatch lane=%d got=%s reference=%d:%s\n",lane,fields[lane],r->exit_code,r->expected);
+            return 0;
+        }
+        if (lane == 1) {
+            snprintf(fields[0],sizeof fields[0],"%d:%s",r->exit_code,r->expected);
+            /* Keep the helper's .tamper sibling private to this shard. */
+            if (control && (strlen(out)+8 > 512 || rr_write(t,out) || rr_tamper_byte(out,src,rc,digest,64))) {
+                fprintf(stderr,"N1 digest tamper control failed\n");
                 return 0;
             }
-            free(text);
         }
     }
-    free(expected);
     printf("N1\t%s\t%s\t%s\t%s\t%s\n",src,target,fields[0],fields[1],fields[2]);
     return 1;
 }
@@ -152,9 +184,10 @@ static int valid_row(char *line,int i,int arm) {
     if (!end || end[1]) return 0;
     *end = 0;
     if (strcmp(v[0],"N1") || strcmp(v[1],keys[i]) || strcmp(v[2],targets[arm])) return 0;
-    size_t n = strspn(v[3],"0123456789");
-    if (!n || n > 3 || atoi(v[3]) >= 124 || v[3][n] != ':' || strlen(v[3]+n+1) != 64 ||
-        strspn(v[3]+n+1,"0123456789abcdef") != 64 || strcmp(v[3],v[4])) return 0;
+    const RefRow *r = &refs[arm].rows[i];
+    char expected[96];
+    snprintf(expected,sizeof expected,"%d:%s",r->exit_code,r->expected);
+    if (strcmp(v[3],expected) || strcmp(v[3],v[4])) return 0;
     if (!refused[i][0]) return !strcmp(v[3],v[5]);
     return !strncmp(v[5],"REFUSE:",7) && !strcmp(v[5]+7,refused[i]);
 }
@@ -231,26 +264,35 @@ int main(int argc,char **argv) {
     const char *tmp=getenv("TMPDIR");
     if (!tmp || tmp[0]!='/') return 2;
     if (!load_cases()) { fprintf(stderr,"N1 invalid denominator or refusal registry\n"); return 1; }
+    int record=argc==4 && !strcmp(argv[1],"--record");
+    for (int arm=0;arm<2;arm++) if (!prepare(arm,record)) {
+        fprintf(stderr,"N1 invalid reference %s\n",paths[arm]);
+        return 1;
+    }
     if (argc==3 && !strcmp(argv[1],"--merge")) {
         if (!merge(argv[2],1)) { fprintf(stderr,"N1 incomplete or inconsistent shard receipts\n"); return 1; }
         if (!controls(argv[2],tmp)) { fprintf(stderr,"N1 control failure\n"); return 1; }
         printf("NN_BEHAVIOR_UNION PASS keys=%d targets=2 rows=%d nn_refusals=4\n",CASES,2*CASES);
         return 0;
     }
-    if (argc!=5 || strlen(argv[1])!=1 || argv[1][0]<'0' || argv[1][0]>='0'+SHARDS) return 2;
-    int part=argv[1][0]-'0';
-    cx=argv[2]; nn=argv[3]; runners[1]=argv[4];
-    for (int j=2;j<5;j++) if (argv[j][0]!='/' || access(argv[j],X_OK)) return 2;
-    for (int arm=0;arm<2;arm++) if (target_ref_select(targets[arm],&compilers[arm],&runners[arm])) return 2;
+    if (!record && (argc!=5 || strlen(argv[1])!=1 || argv[1][0]<'0' || argv[1][0]>='0'+SHARDS)) return 2;
+    int part=record ? 0 : argv[1][0]-'0';
+    cx=argv[2]; nn=record ? NULL : argv[3]; runners[1]=argv[argc-1];
+    for (int j=2;j<argc;j++) if (argv[j][0]!='/' || access(argv[j],X_OK)) return 2;
     if (cx_path_join(scratch,sizeof scratch,tmp,"cx-n1.XXXXXX") || !mkdtemp(scratch)) return 2;
     int count=0;
-    for (int i=part;i<CASES;i+=SHARDS) {
-        for (int arm=0;arm<2;arm++) if (!measure(i,arm)) {
+    for (int i=part;i<CASES;i+=(record ? 1 : SHARDS)) {
+        for (int arm=0;arm<2;arm++) if (!measure(i,arm,record,i==part)) {
             fprintf(stderr,"N1 FAIL %s %s\n",keys[i],targets[arm]); cx_rmtree(scratch); return 1;
         }
         count++;
     }
     if (cx_rmtree(scratch)) return 2;
+    if (record) {
+        for (int arm=0;arm<2;arm++) if (refs[arm].nrows!=CASES || rr_write(&refs[arm],paths[arm])) return 1;
+        printf("NN_BEHAVIOR RECORD keys=%d targets=2 rows=%d\n",count,2*count);
+        return 0;
+    }
     printf("NN_BEHAVIOR PASS shard=%d keys=%d denominator=%d targets=2\n",part,count,CASES);
     return 0;
 }
