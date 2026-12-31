@@ -204,7 +204,7 @@ the range was run.
   on those temporaries.
 - **Workaround:** pass a pointer to the structure, or build with the default back end (up to v0.5.158).
 - **From v0.5.159:** the 16 KiB limit is gone. Calls with structures of up to 300,000 bytes were
-  tested. `--via-tape` has no effect, because Tape is the only back end.
+  tested. `--via-tape` has no effect up to v0.5.162 and is refused from v0.5.163: leave it out.
 
 ## 17. A declaration that lists several functions is refused
 
@@ -235,4 +235,4 @@ the range was run.
   need more than 4,088 bytes.
 - **Workaround:** pass a pointer to the structure, or use the default back end (up to v0.5.158).
 - **From v0.5.159:** the 4,088-byte limit is gone. Calls with structures of up to 300,000 bytes were
-  tested. `--via-tape` has no effect, because Tape is the only back end.
+  tested. `--via-tape` has no effect up to v0.5.162 and is refused from v0.5.163: leave it out.
