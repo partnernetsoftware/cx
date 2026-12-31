@@ -104,6 +104,7 @@ fall into any of the following groups:
 - `const`-qualified pointer typedefs (`const Text`) in certain declarations are refused on `default arm64` (planned fix `v0.5.159`).
 - See `release/known-issues-v0.5.158.md` for the complete list of remaining open known issues and workarounds.
 - KI-162-01: under `#pragma cx safe`, a `case` or `default` label inside a loop of its `switch` can hide a read of a local variable that was not written: there is no `CXM-E293`. Give the variable a value at its declaration. Details: `release/known-issues-v0.5.158.md`.
+- KI-162-02: a `.cx` file can reach a function that a `.cx` module does not export by declaring it by hand, and a declaration with the wrong type gives a wrong result without a message. Export the function and use `#pragma cx use`; do not declare it by hand. Details: `release/known-issues-v0.5.158.md`.
 
 ## Platform status (auto-generated from run 52070511633)
 
