@@ -128,6 +128,7 @@ C features that cx refuses at compile time, as `v0.5.160` did:
 - the headers `<complex.h>`, `<tgmath.h>` and `<pthread.h>`
 - `wprintf`
 - at file scope, a variable and a function declared in one declaration, such as `int x, f(void);`; write two declarations
+- KI-162-01: under `#pragma cx safe`, a `case` or `default` label inside a loop of its `switch` can hide a read of a local variable that was not written: there is no `CXM-E293`. Give the variable a value at its declaration. Details: `release/known-issues-v0.5.161.md`.
 
 ## Deprecated option
 

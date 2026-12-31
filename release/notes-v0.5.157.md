@@ -50,6 +50,8 @@ earlier if they use any of the three patterns fixed below:
 
 ## Known issues
 
+- KI-162-01: under `#pragma cx safe`, a `case` or `default` label inside a loop of its `switch` can hide a read of a local variable that was not written: there is no `CXM-E293`. Give the variable a value at its declaration. Details: `release/known-issues-v0.5.157.md`.
+
 See [known-issues-v0.5.157.md](known-issues-v0.5.157.md) for the complete
 table. High-impact items remaining open in v0.5.157 (planned for v0.5.158)
 include:
