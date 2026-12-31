@@ -455,37 +455,74 @@ int cxm_flag(char *a) {
 /* The path of a .c file, for the lookup of `use` */
 static int cxu_iscpath(const char *p) { int n = cxm_len((char *)p); return n >= 2 && p[n - 2] == '.' && p[n - 1] == 'c'; }
 
-/* read unit u into cxm_src and clean it in place: each splice becomes \001 + its newline, comments become blanks
-   (their newlines kept), a shebang line is blanked; strings and character constants are kept as they are */
-int cxm_load(char *path, int u) {
-    int n; int i; int q; char *s;
-    n = cxm_rd_dyn(path);
-    if (n == 0 - 2) { cxm_start(u, 1); cxm_m("source too large for the module scan"); return cxm_fail(); }
-    if (n < 0) return 0 - 1;
-    cxm_nsrc = n; s = cxm_src; s[n] = 0;
-    i = 0;
+/* the length of the splice, a backslash and its line end, at S[I], or 0; S ends in a zero byte */
+static int cxm_splice(const char *s, int i) {
+    if (s[i] != '\\') return 0;
+    return s[i + 1] == '\n' ? 2 : s[i + 1] == '\r' && s[i + 2] == '\n' ? 3 : 0;
+}
+static int cxm_unsplice(const char *s, int i) {
+    for (int k; (k = cxm_splice(s, i)) != 0;) i += k;
+    return i;
+}
+/* The end of the comment that starts at S[I], or I.  Its marks may be cut by splices, and a line comment that ends in
+   one goes on in the next line (C99 5.1.1.2). */
+static int cxm_comment(const char *s, int i, int n) {
+    if (s[i] != '/') return i;
+    int j = cxm_unsplice(s, i + 1);
+    if (s[j] == '/') {
+        for (j++; j < n && s[j] != '\n';) {
+            int k = cxm_splice(s, j);
+            j += k ? k : 1;
+        }
+        return j;
+    }
+    if (s[j] != '*') return i;
+    for (j++; j < n; j++) {
+        if (s[j] != '*') continue;
+        int k = cxm_unsplice(s, j + 1);
+        if (s[k] == '/') return k + 1;
+    }
+    return n;
+}
+/* clean the N bytes of cxm_src in place: each splice becomes \001 + its newline, comments become blanks (their
+   newlines and splices kept), a shebang line is blanked; strings and character constants are kept as they are */
+static void cxm_clean(int n) {
+    char *s = cxm_src;
+    int i = 0;
+    cxm_nsrc = n; s[n] = 0;
     /* Match E2 P0S: only a complete UTF-8 BOM at physical source start. */
     if (n >= 3 && (s[0] & 255) == 239 && (s[1] & 255) == 187 && (s[2] & 255) == 191) { s[0] = ' '; s[1] = ' '; s[2] = ' '; i = 3; }
     if (i + 1 < n && s[i] == '#' && s[i + 1] == '!') { while (i < n && s[i] != '\n') { s[i] = ' '; i = i + 1; } }
     while (i < n) {
         int c = s[i];
         if (c >= '0' && c != '\\') { i = i + 1; continue; }
-        if (c == '\\' && i + 1 < n && s[i + 1] == '\n') { s[i] = 1; i = i + 2; continue; }
-        if (c == '/' && i + 1 < n && s[i + 1] == '*') {
-            s[i] = ' '; s[i + 1] = ' '; i = i + 2;
-            while (i < n && !(s[i] == '*' && i + 1 < n && s[i + 1] == '/')) { if (s[i] != '\n') s[i] = ' '; i = i + 1; }
-            if (i < n) { s[i] = ' '; s[i + 1] = ' '; i = i + 2; }
-            continue;
-        }
-        if (c == '/' && i + 1 < n && s[i + 1] == '/') { while (i < n && s[i] != '\n') { s[i] = ' '; i = i + 1; } continue; }
         if (c == '"' || c == 39) {
-            q = c; i = i + 1;
-            while (i < n && s[i] != q && s[i] != '\n') { if (s[i] == '\\' && i + 1 < n) i = i + 1; i = i + 1; }
-            if (i < n && s[i] == q) i = i + 1;
+            i = i + 1;
+            while (i < n && s[i] != c && s[i] != '\n') { if (s[i] == '\\' && i + 1 < n) i = i + 1; i = i + 1; }
+            if (i < n && s[i] == c) i = i + 1;
             continue;
         }
-        i = i + 1;
+        if (c != '/' && c != '\\') { i = i + 1; continue; }
+        int end = cxm_comment(s, i, n), comment = end > i;
+        if (!comment) end = i + 1;
+        while (i < end) {
+            int k = cxm_splice(s, i);
+            if (k) {
+                s[i] = ' '; s[i + k - 2] = 1; /* the mark stands before the newline, also behind a \r */
+                i += k;
+            } else {
+                if (comment && s[i] != '\n') s[i] = ' ';
+                i++;
+            }
+        }
     }
+}
+/* read unit u into cxm_src and clean it */
+int cxm_load(char *path, int u) {
+    int n = cxm_rd_dyn(path);
+    if (n == 0 - 2) { cxm_start(u, 1); cxm_m("source too large for the module scan"); return cxm_fail(); }
+    if (n < 0) return 0 - 1;
+    cxm_clean(n);
     return 0;
 }
 /* one token of s[i..e): an identifier or number, a string or character constant, or one punctuator; whitespace
@@ -518,15 +555,8 @@ static int cxu_marked(char *path) {
     if (n >= 3 && (s[0] & 255) == 239 && (s[1] & 255) == 187 && (s[2] & 255) == 191) i = 3;
     for (;;) {
         while (i < n && (s[i] & 255) <= 32) i++;
-        if (i + 1 < n && s[i] == '/' && s[i + 1] == '/') {
-            while (i < n && s[i] != '\n') i++;
-            continue;
-        }
-        if (i + 1 < n && s[i] == '/' && s[i + 1] == '*') {
-            for (i += 2; i + 1 < n && (s[i] != '*' || s[i + 1] != '/'); i++) {}
-            i += 2;
-            continue;
-        }
+        int after = i < n ? cxm_comment(s, i, n) : i;
+        if (after > i) { i = after; continue; }
         if (i >= n || s[i] != '#') return 0;
         int e = i;
         while (e < n && s[e] != '\n') e++;
@@ -5302,30 +5332,9 @@ const char *cxm_edits(int k, int *at, int *len) {
    newline, so later line numbers do not move.  Returns the byte length written to
    OUT, 0 when the unit has no non-static function, -1 on overflow or scan failure. */
 int cxm_buf(char *src, int n) {
-    int i; int q; char *s;
     if (n < 0 || ((!cxm_src || n > cxm_srccap) && cxm_grow_src(n > 0 ? n : 1))) return -1;
-    i = 0; while (i < n) { cxm_src[i] = src[i]; i = i + 1; }
-    cxm_nsrc = n; s = cxm_src; s[n] = 0;
-    i = 0;
-    if (n >= 3 && (s[0] & 255) == 239 && (s[1] & 255) == 187 && (s[2] & 255) == 191) { s[0] = ' '; s[1] = ' '; s[2] = ' '; i = 3; }
-    if (i + 1 < n && s[i] == '#' && s[i + 1] == '!') { while (i < n && s[i] != '\n') { s[i] = ' '; i = i + 1; } }
-    while (i < n) {
-        if (s[i] == '\\' && i + 1 < n && s[i + 1] == '\n') { s[i] = 1; i = i + 2; continue; }
-        if (s[i] == '/' && i + 1 < n && s[i + 1] == '*') {
-            s[i] = ' '; s[i + 1] = ' '; i = i + 2;
-            while (i < n && !(s[i] == '*' && i + 1 < n && s[i + 1] == '/')) { if (s[i] != '\n') s[i] = ' '; i = i + 1; }
-            if (i < n) { s[i] = ' '; s[i + 1] = ' '; i = i + 2; }
-            continue;
-        }
-        if (s[i] == '/' && i + 1 < n && s[i + 1] == '/') { while (i < n && s[i] != '\n') { s[i] = ' '; i = i + 1; } continue; }
-        if (s[i] == '"' || s[i] == 39) {
-            q = s[i]; i = i + 1;
-            while (i < n && s[i] != q && s[i] != '\n') { if (s[i] == '\\' && i + 1 < n) i = i + 1; i = i + 1; }
-            if (i < n && s[i] == q) i = i + 1;
-            continue;
-        }
-        i = i + 1;
-    }
+    for (int i = 0; i < n; i++) cxm_src[i] = src[i];
+    cxm_clean(n);
     return 0;
 }
 /* identifier NAME[0..NL) appears as a whole token in S[B..E), ignoring string
