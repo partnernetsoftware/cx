@@ -7,6 +7,23 @@ Nothing in sections 3 to 9 ships today unless the text says "today". Code is cit
 Numbers marked *measured* come from one shared lnx/x86_64 host (Skylake VM, 16 vCPU, no SHA-NI). Section 9.1
 holds the S0 baseline with its method; numbers marked *est.* are estimates.
 
+## 0. What this is for, and where it stands
+
+The purpose is one place for each thing: shared logic, reuse, a clear boundary, so that a correction or a faster code pattern is
+made once and reaches every platform. A smaller `cx.com` only follows from it. The work is judged by four counts, first these and
+the bytes last. A step that only saves bytes is not taken.
+
+| Count | At `4f34730f`, 2026-12-31 | Goal |
+|---|---:|---|
+| `#if` on a system or processor in `src/` | 14 in 3 files | none on the running system in the shared part |
+| Decisions on a system at run time | 53 in 2 files; not yet split into running system and target | only on the target |
+| Host interfaces side by side | 3 (`cli_host_*`, `cx_host_*`, `l0_*`), 402 places | 1, with a version |
+| Shared files that a new platform changes | 3, with 37 places | none |
+
+The old back ends left the product with v0.5.159, so stage S6 is done. The figures of sections 2, 4, 6 and 9.1 compare with them or
+include them; they are measured again before they decide anything. Versions: `prd.md`, section 3 (v0.5.166 for both Linux
+architectures from one Tape, v0.5.168 for macOS and Windows, v0.6 for the product).
+
 ## 1. Scope and standing rulings
 
 - No new size gates: no `facts/size-thin.tsv`, no per-release byte ceiling, no new size ratchet. Existing

@@ -156,7 +156,8 @@ modules, and `.cx` code reaches modules only through `#pragma cx use`. The compi
 | Version | Step | Done when |
 |---|---|---|
 | v0.5.162 | The checker stops refusing correct programs (first `CXM-E293`); `--check` works on Windows too; checks stay on inside `unsafe { }`, which only allows the few operations it names | no library module of `std/` and `pkgs/` is refused with `CXM-E293`; each class of fault has a native case on each target |
-| v0.5.163 | `.cx` code is checked by default and warns about what is proved wrong; the false refusals listed below are repaired; the listed low-level `.cx` files become `.c` modules | the exit gate of "Default warnings in v0.5.163" below holds, and no correct file of `std/` and `pkgs/` is refused with `#pragma cx safe` |
+| v0.5.163 | `cx check` checks every `.cx` file, also without a pragma, and warns about what is proved wrong; an ordinary build still checks only files with `#pragma cx safe`; the false refusals listed below are repaired; the listed low-level `.cx` files become `.c` modules | the exit gate of "Default warnings in v0.5.163" below holds, and no correct file of `std/` and `pkgs/` is refused with `#pragma cx safe` |
+| v0.5.165 | The checker uses the tokens and the table of names that the compiler already has, instead of its own; then an ordinary build warns too | the cost for an ordinary build is measured again, and the limit for this change is decided before it lands |
 | later | `.cx` code is refused by default when it is proved wrong; the `safe` and `unsafe` pragmas have no effect | one full release passed with warnings only |
 
 - `unsafe { }` is a way out during these steps. It covers a small block, never a file, and carries a reason.
@@ -170,19 +171,24 @@ ownership lines added: 1811 files pass, 116 fail also without the check, 117 are
 ("not statically proven") appears for 3760 reads in 900 files. Most ordinary code gives it: an array that a loop fills,
 `memset`, `stat(path, &st)`. As a default warning it would hide the reports that matter.
 
-| Report | A file without a pragma | `cx check` | A file with `#pragma cx safe` |
+| Report | Ordinary build, no pragma | `cx check`, no pragma | A file with `#pragma cx safe` |
 |---|---|---|---|
-| Proved wrong: `CXM-E292`, `CXM-E293`, use after free, double free, a missing owner | warning with file and line; exit status unchanged | the same | refused |
+| Proved wrong: `CXM-E292`, `CXM-E293`, use after free, double free, a missing owner | silent in v0.5.163 | warning with file and line; exit status unchanged | refused |
 | Not proven: `CXM-W293` | silent | one line at the end with the number of reads; an option lists them | warning, and the variable is filled with zero |
 
 - Without the pragma the output of the compiler is byte for byte that of a build without the check: nothing is filled. The
   text of `CXM-W293` says "filled with zero" only where that is done, and it names the line.
-- "Checked by default" means: checked for what can be proved wrong. The notes of the release say so and give the number of
+- "Checked by default" means: `cx check` looks for what can be proved wrong. The notes of the release say so, say that an
+  ordinary build does not look, and give the number of
   reads that are not proven.
 - Three shapes are repaired first, because each is sound and gives many reports: a function of the same program that always
   ends the program; the address of a variable given to a function that writes it; `memset` over the whole object and a loop
   with constant bounds over the whole array. A write by a function outside the program counts as assumed, not as proven.
 - `CXM-W293` is not driven to zero. A run-time index and a partly filled buffer stay unknown.
+
+Why not in an ordinary build: measured on 2026-12-31, the check adds 60 % (x86_64) and 66 % (arm64) to the instructions of the
+self-compilation, of which about 43 points are the analysis of the paths. In `cx check` alone the ordinary build costs 0.0005 % more, and
+`cx check` takes 1.24 times as long over 2044 files.
 
 Exit gate: `cx`, `cx-pkgs` and `moltbaby` give no warning of the first row, and each false report of the measurement is a
 regression case. The number of reads that are not proven is recorded for each repository, and a gate refuses a rise.
