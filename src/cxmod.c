@@ -125,10 +125,12 @@ int *cxm_ib; int *cxm_ie; int *cxm_ibody; int *cxm_iline; int *cxm_icond;
 int *cxm_ikind; int cxm_nitem; int cxm_icap;
 static int *cxm_pk;
 cxm_s64 *cxm_mac; int cxm_nmac; int cxm_maccap;
-/* of a module, the text of each #define after the word (cxm_macb: its place in cxm_mact, -1 none), its line, and
-   whether it stands under #if or an #undef follows */
-static int *cxm_macb, *cxm_macln; static char *cxm_macbad; /* 1: defined or undefined under #if, 2: undefined after it */
+/* the text of each #define after the word (cxm_macb: its place in cxm_mact), its line, and whether it stands under #if or an
+   #undef follows */
+static int *cxm_macb, *cxm_macln; static char *cxm_macbad; /* 1: defined or undefined under #if, 2: undefined after it, 4: being read */
 static char *cxm_mact; static int cxm_nmact, cxm_mactcap;
+/* the macros of all units of the plan, for the calls of them in other units: name, unit, and what cxm_macgives says */
+static cxm_s64 *cxm_seenm; static int *cxm_seenmu, cxm_nseenm, cxm_seenmcap;
 static int cxm_nlisted; /* symbols that an export list names */
 int cxm_nsplit; /* pairs of types with one name in two units that a file reaches, not both public or one of them renamed there */
 int cxm_ntalias; /* uses that give a type another name */
@@ -2093,13 +2095,13 @@ int cxm_directive(int u, int mode, int i, int line, int *cond, int seen, int *en
     if (mode == 0) cxm_cond(s, a, b, e, line, *cond);
     if (cxm_eqn(s + a, b - a, "if") || cxm_eqn(s + a, b - a, "ifdef") || cxm_eqn(s + a, b - a, "ifndef")) *cond = *cond + 1;
     if (cxm_eqn(s + a, b - a, "endif") && *cond > 0) *cond = *cond - 1;
-    if (mode == 2) return 0; /* Physical definition lookup, without module side effects. */
     if (cxm_eqn(s + a, b - a, "define")) {
         we = cxm_id(s, b, e, &wb);
         if (we > wb) { if (cxm_nmac >= cxm_maccap && cxm_grow_macros(u, line)) return 1; cxm_cpyn(cxm_mac[cxm_nmac], s + wb, we - wb, CXM_SYMW); cxm_macb[cxm_nmac] = -1; cxm_macbad[cxm_nmac] = *cond > 0; cxm_nmac = cxm_nmac + 1;
-            if (mode == 1 && cxm_modseen && cxm_mackeep(u, line, s, wb, e)) return 1; }
+            if (cxm_mackeep(u, line, s, wb, e)) return 1; }
         if (mode == 0 && cxf_define(u, line, s, b, e)) return 1;
     }
+    if (mode == 2) return 0; /* Physical definition lookup, without module side effects. */
     if (mode == 1 && cxm_modseen && cxm_eqn(s + a, b - a, "undef")) {
         we = cxm_id(s, b, e, &wb);
         k = 0; while (k < cxm_nmac) { if (cxm_eqn(s + wb, we - wb, cxm_mac[k])) cxm_macbad[k] = cxm_macbad[k] | (*cond > 0 ? 1 : 2); k = k + 1; }
@@ -2263,6 +2265,84 @@ static int cxm_grow_items(int u, int line) {
     cxm_icap = ncap;
     return 0;
 }
+/* A macro call at file scope needs no ';' when the macro gives whole items: MAX(int) for a function.  What follows the call is
+   then an item of its own.  A macro that gives a part of a declaration, as `static` or a type, belongs to what follows. */
+static int cxm_macgives(int u, int k);
+int cxm_module_alias(int w, const char *s, int n);
+/* what the macro that is the L characters at S gives in unit U; with V not negative, the macro of that module */
+static int cxm_gives(int u, char *s, int l, int v) {
+    int k, r = 0, n = 0;
+    for (k = 0; v < 0 && k < cxm_nmac; k++) if (cxm_eqn(s, l, cxm_mac[k])) {
+        int g = cxm_macgives(u, k);
+        if (!g || (n++ && g != r)) return 0;
+        r = g;
+    }
+    if (n || u < 0 || !cxm_on) return r;
+    for (k = 0; k < cxm_nseenm; k++) {
+        int w = cxm_seenmu[k] >> 2, g = cxm_seenmu[k] & 3;
+        if (!cxm_eqn(s, l, cxm_seenm[k]) || (v < 0 ? !cxm_reach[u][w] : w != v)) continue;
+        if (!g || (n++ && g != r)) return 0;
+        r = g;
+    }
+    return r;
+}
+/* the end of the macro call at T[I] when the macro gives whole items, or I */
+static int cxm_apart(int u, char *t, int i, int e) {
+    int j = cxm_tok(t, i, e), b = cxm_tokb, l = cxm_tokl, v = -1;
+    if (!l || !cxm_idch(t[b] & 255) || (t[b] >= '0' && t[b] <= '9') || cxm_declword(t + b, l)) return i;
+    if (j + 1 < e && t[j] == ':' && t[j + 1] == ':') {
+        v = cxm_module_alias(u, t + b, l); if (v < 0) return i;
+        j = cxm_tok(t, j + 2, e); b = cxm_tokb; l = cxm_tokl;
+    }
+    int g = cxm_gives(u, t + b, l, v);
+    if (g < 2) return g ? j : i;
+    j = cxm_tok(t, j, e);
+    return cxm_tokl == 1 && t[cxm_tokb] == '(' ? cxm_skipgrp(t, j, e) : i;
+}
+/* what macro K of the scanned unit gives: 1 whole items, 2 the same and it takes arguments, 0 anything else.  Nothing at all
+   counts for a macro with arguments only: a word that is defined as nothing marks a declaration. */
+static int cxm_macgives(int u, int k) {
+    char *t = cxm_mact; int i = cxm_macb[k], e = k + 1 < cxm_nmac ? cxm_macb[k + 1] : cxm_nmact, args, b, d = 0, open = 0, eq = 0, body = 0, last = 0;
+    if (cxm_macbad[k] & 4) return 0;
+    while (cxm_idch(t[i] & 255)) i++;
+    args = t[i] == '(';
+    if (args) while (i < e && t[i++] != ')') { }
+    b = i;
+    while (e > b && (t[e - 1] & 255) <= 32) e--;
+    if (e == b) return args * 2;
+    if (t[e - 1] != '}' && t[e - 1] != ';' && t[e - 1] != ')') return 0;
+    cxm_macbad[k] = cxm_macbad[k] | 4;
+    while (i < e && d >= 0) {
+        if (!open && (b = cxm_apart(u, t, i, e)) > i) { i = b; continue; }
+        i = cxm_tok(t, i, e); if (cxm_tokl == 0) break;
+        char c = cxm_tokl == 1 ? t[cxm_tokb] : 'a';
+        open = 1;
+        if (c == '{' && d == 0 && last == ')' && !eq) body = 1;
+        if (c == '(' || c == '[' || c == '{') d++;
+        if (c == ')' || c == ']' || c == '}') d--;
+        if (c == '=' && d == 0) eq = 1;
+        if (d == 0 && (c == ';' || (c == '}' && body))) open = eq = body = 0;
+        last = c;
+    }
+    cxm_macbad[k] = cxm_macbad[k] & 3;
+    return open ? 0 : 1 + args;
+}
+/* keep what the macros of unit U give, for the units that use it */
+static int cxm_macs_seen(int u) {
+    if (cxm_nseenm + cxm_nmac > cxm_seenmcap) {
+        int ncap = (cxm_nseenm + cxm_nmac) * 2;
+        cxm_s64 *p = (cxm_s64 *)realloc(cxm_seenm, (size_t)ncap * CXM_SYMW);
+        if (p) cxm_seenm = p;
+        int *pu = p ? (int *)realloc(cxm_seenmu, (size_t)ncap * sizeof(int)) : 0;
+        if (!pu) { cxm_start(u, 1); cxm_m("out of memory growing CXM_MACROS"); return cxm_fail(); }
+        cxm_seenmu = pu; cxm_seenmcap = ncap;
+    }
+    for (int k = 0; k < cxm_nmac; k++) {
+        cxm_cpy(cxm_seenm[cxm_nseenm], cxm_mac[k], CXM_SYMW);
+        cxm_seenmu[cxm_nseenm++] = u * 4 + cxm_macgives(u, k);
+    }
+    return 0;
+}
 int cxm_scan(int u, int mode) {
     char *s; int n; int i; int line; int bol; int depth; int cond; int seen; int ib; int iline; int icond; int body; int eq; int last; int q; int e;
     s = cxm_src; n = cxm_nsrc; i = 0; line = 1; bol = 1; depth = 0; cond = 0; seen = 0;
@@ -2280,6 +2360,10 @@ int cxm_scan(int u, int mode) {
             continue;
         }
         bol = 0; seen = 1;
+        if (ib < 0 && (e = cxm_apart(u, s, i, n)) > i) {
+            while (i < e) { if (s[i] == '\n') line = line + 1; i = i + 1; }
+            continue;
+        }
         if (ib < 0) { ib = i; iline = line; icond = cond > 0; body = 0 - 1; eq = 0; }
         if (cond > 0) icond = 1;
         if (s[i] == '"' || s[i] == 39) {
@@ -2314,6 +2398,7 @@ int cxm_scan(int u, int mode) {
         }
         last = s[i]; i = i + 1;
     }
+    if (mode == 0 && cxm_on && cxm_macs_seen(u)) return 1;
     if (cxm_nown > 0 && cxm_ownschk(u)) return 1;
     if (cxm_safe) return cxf_unit(u);
     return 0;
@@ -3911,7 +3996,7 @@ static int cxu_visit(int u) {
    0 with cxm_n units (cxm_arg[u] is the path to compile, the given string for a command-line unit), 1 refused. */
 int cxm_plan_inner(char **paths, int n) {
     int u; int k; int t; int v; int r; int direct;
-    cxm_n = 0; cxm_on = 1; cxm_symreset(); cxm_nift = 0; cxm_ntopo = 0; cxm_nstk = 0; cxm_nren = 0; cxm_named = 0;
+    cxm_n = 0; cxm_on = 1; cxm_symreset(); cxm_nift = 0; cxm_ntopo = 0; cxm_nstk = 0; cxm_nren = 0; cxm_named = 0; cxm_nseenm = 0;
     cxm_rootn = n;
     u = 0;
     while (u < n) {
