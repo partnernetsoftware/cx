@@ -1,5 +1,12 @@
-/* Windows host calls the command-line modules make: stat with the UCRT record, directory listing, a
+/* Windows host calls that the command-line driver (src/cx_cli_host.cx) makes: stat with the UCRT record, directory listing, a
    prototype inside a block, a process started suspended. Run by tools/check-win-host-calls.cx. */
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static int fail(const char *what, long v) {
     printf("WIN_HOST_CALLS FAIL %s v=%ld errno=%d\n", what, v, errno);

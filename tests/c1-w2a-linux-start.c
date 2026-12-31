@@ -1,4 +1,4 @@
-#pragma cx use sys.mem
+#include <sys/mman.h>
 
 /* Draft L0 ABI: the kernel writes the same word before clone returns and
  * clears it on exit. The child receives arg, and a returned entry exits only
@@ -39,23 +39,24 @@ static int wait_for_exit(unsigned *tid) {
 
 static int check_start_and_exit(int early_exit) {
     enum { GUARD = 65536, STACK = 65536, MAP = GUARD + STACK };
-    void *mapping = 0;
+    void *mapping;
     unsigned tid = 0;
     struct Probe state = {0, 0x1234U, 0, (unsigned)early_exit};
     unsigned long tcb[4];
     tcb[0] = (unsigned long)tcb;
     tcb[2] = 0;
     tcb[3] = 0;
-    if (sy_map_none(&mapping, MAP) != 0) return 10;
+    mapping = mmap(0, MAP, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mapping == MAP_FAILED) return 10;
     char *stack = (char *)mapping + GUARD;
     tcb[1] = (unsigned long)stack + 16384;
-    if (sy_protect_rw(stack, STACK) != 0) {
-        sy_unmap(mapping, MAP);
+    if (mprotect(stack, STACK, PROT_READ | PROT_WRITE)) {
+        munmap(mapping, MAP);
         return 11;
     }
     long child = __builtin_cx_thread_start(stack + STACK, tcb, &tid, worker, &state);
     if (child <= 0) {
-        sy_unmap(mapping, MAP);
+        munmap(mapping, MAP);
         return 12;
     }
     if (early_exit) {
@@ -68,7 +69,7 @@ static int check_start_and_exit(int early_exit) {
     }
     if (wait_for_exit(&tid) != 0) return 13;
     unsigned count = __atomic_load_n(&state.ran, __ATOMIC_ACQUIRE);
-    if (sy_unmap(mapping, MAP) != 0) return 14;
+    if (munmap(mapping, MAP) != 0) return 14;
     if (count != 1) return 15;
     return state.result != (0x1234U ^ 0x55aaU);
 }
