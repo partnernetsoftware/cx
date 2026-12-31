@@ -61,6 +61,24 @@ the compile stops before code generation, exit code 1, with the file and line.
   - The type in the C module is still written by a person. It is copied from the header of the vendor, and a test on that
     system calls the function and compares a result.
 
+- **A6d.** A file that another C compiler builds too (the first build of cx with gcc or clang) gets no lasting exception. It is
+  written in two branches, and cx reads only the first:
+
+  ```
+  #if defined(__cx__)
+  #pragma cx use helper
+  #else
+  int helper_add(int a, int b);
+  #endif
+  ```
+
+  A declaration in a branch that is false for cx on every target is not a declaration for cx: A6 does not concern it, and the
+  list does not count it. The check accepts for this only a condition on `__cx__` or `__UNISA__` alone; a condition on a
+  system or processor still counts, because cx reads it on another target. `#pragma cx use` accepts `__cx__` in its condition,
+  not `__UNISA__`.
+- **A6e.** A test about a declaration written by hand is no exception either. If its subject is C, it becomes a `.c` file; if
+  its subject is the refusal, it expects the message.
+
 ## B. CX-M-7 C modules
 
 ### Mark and lookup
