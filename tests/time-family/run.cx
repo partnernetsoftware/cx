@@ -150,6 +150,19 @@ static int digest(const char *file, char *sha) {
     free(s);
     return 1;
 }
+/* RtlGetVersion tells the version as it is, also to a program without a manifest. */
+static int system_version(void) {
+#ifdef _WIN32
+    unsigned int info[69] = {sizeof info};
+    void *ntdll = LoadLibraryA("ntdll.dll");
+    if (!ntdll) return 0;
+    int (__attribute__((ms_abi)) *get)(unsigned int *) =
+        (int (__attribute__((ms_abi)) *)(unsigned int *))GetProcAddress(ntdll,"RtlGetVersion");
+    if (!get || get(info) || !info[1]) { fprintf(stderr,"TIME_TOOL_FAIL id=system-version\n"); return 0; }
+    fprintf(summary,"# system\tWindows %u.%u.%u\n",info[1],info[2],info[3]);
+#endif
+    return 1;
+}
 static int identity(char *commit, char *url) {
     char *inputs[] = { SRC "run.cx", SRC "native.tsv", SRC "probe.c", SRC "fixture.c", SRC "headers.c", SRC "noheader.cx",
         SRC "signals.c", SRC "signals.cx", SRC "tape.c", SRC "windows.c", "tools/check-diff-oracle.cx", "std.lock.tsv" };
@@ -170,8 +183,7 @@ static int identity(char *commit, char *url) {
         char *sdk[] = {"/usr/bin/xcrun","--sdk","macosx","--show-sdk-version",0};
         ok &= tool("sdk-version",sdk);
     } else {
-        char *sdk = getenv("WindowsSDKVersion");
-        if (!sdk || !*sdk || !save("sdk-version",".stdout",sdk)) return 0;
+        ok &= system_version();
     }
     return ok;
 }
@@ -282,31 +294,120 @@ static int sdk_exports(void) {
     for (int i = 0; mac_imports[i]; ++i) if (!found[i]) return 0;
     return 1;
 }
+/* The names that an image for Windows imports, one "DLL<tab>name" to a line, or NULL when its table of imports is not
+ * whole. Every read is checked against the size of the file. The form is that of tools/check-pe-import-exports.cx. */
+static unsigned int word(const unsigned char *p) {
+    return p[0] | (unsigned int)p[1] << 8 | (unsigned int)p[2] << 16 | (unsigned int)p[3] << 24;
+}
+static size_t pe_offset(const unsigned char *b, size_t n, size_t sections, int count, unsigned int rva, size_t need) {
+    for (int i = 0; i < count; ++i) {
+        const unsigned char *s = b + sections + i * 40;
+        size_t start = word(s+12), size = word(s+16);
+        if (rva < start || rva - start >= size) continue;
+        size_t at = word(s+20) + (rva - start);
+        return at + need <= n ? at : 0;
+    }
+    return 0;
+}
+static char *pe_imports(const unsigned char *b, size_t n) {
+    if (n < 256 || b[0] != 'M' || b[1] != 'Z') return NULL;
+    size_t pe = word(b+60);
+    if (pe + 24 + 128 > n || memcmp(b+pe,"PE\0\0",4) || b[pe+24] != 0x0b || b[pe+25] != 2) return NULL;
+    int count = b[pe+6] | b[pe+7] << 8;
+    size_t sections = pe + 24 + (b[pe+20] | b[pe+21] << 8);
+    if (sections + count * 40 > n) return NULL;
+    size_t cap = 65536, len = 0;
+    char *out = malloc(cap);
+    if (!out) return NULL;
+    for (unsigned int table = word(b+pe+24+120); ; table += 20) {
+        size_t d = pe_offset(b,n,sections,count,table,20);
+        if (!d) break;
+        unsigned int names = word(b+d) ? word(b+d) : word(b+d+16), dll = word(b+d+12);
+        if (!names && !dll) { out[len] = 0; if (len) return out; break; }
+        size_t lib = pe_offset(b,n,sections,count,dll,1);
+        if (!lib || !memchr(b+lib,0,n-lib)) break;
+        for (; ; names += 8) {
+            size_t t = pe_offset(b,n,sections,count,names,8);
+            if (!t) { free(out); return NULL; }
+            if (!word(b+t) && !word(b+t+4)) break;
+            if (b[t+7] & 128) continue; /* by number */
+            size_t name = pe_offset(b,n,sections,count,word(b+t),3);
+            if (!name || !b[name+2] || !memchr(b+name+2,0,n-name-2)) { free(out); return NULL; }
+            int k = snprintf(out+len,cap-len,"%s\t%s\n",(const char *)b+lib,(const char *)b+name+2);
+            if (k < 0 || k >= cap-len) { free(out); return NULL; }
+            len += k;
+        }
+    }
+    free(out);
+    return NULL;
+}
 /* An image for Windows always lists _time64 and Sleep and finds clock and system at run time: what a program that reads
  * the clock adds are the three below. */
+static int pe_judge(const char *id, const char *s, int used, int quiet) {
+    char *clocks[] = {"QueryPerformanceCounter","QueryPerformanceFrequency","GetSystemTimeAsFileTime",0};
+    /* _time32 never. The precise clock is of Windows 8 and later: a static import would refuse to load on Windows 7,
+     * so it is found at run time. */
+    char *never[] = {"_time32","GetSystemTimePreciseAsFileTime",0};
+    int ok = 1;
+    for (int i = 0; clocks[i]; ++i) {
+        if (symbol(s,clocks[i]) == used) continue;
+        if (!quiet) fprintf(stderr,"TIME_IMPORT_FAIL %s %s want=%d\n",id,clocks[i],used);
+        ok = 0;
+    }
+    for (int i = 0; never[i]; ++i) {
+        if (!symbol(s,never[i])) continue;
+        if (!quiet) fprintf(stderr,"TIME_IMPORT_FAIL %s %s is a static import\n",id,never[i]);
+        ok = 0;
+    }
+    return ok;
+}
+/* A copy of the image with one name changed, or with the table of imports outside the file, has to be refused. */
+static int pe_control(const char *id, const unsigned char *b, size_t n, const char *from, const char *to) {
+    unsigned char *copy = malloc(n);
+    if (!copy) return 0;
+    memcpy(copy,b,n);
+    int changes = 0;
+    size_t len = strlen(from)+1;
+    if (!*from) { memset(copy+word(b+60)+24+120,0xff,4); changes = 1; }
+    else for (size_t i = 0; i+len <= n; ++i) if (!memcmp(copy+i,from,len)) { memcpy(copy+i,to,len); ++changes; }
+    char *s = pe_imports(copy,n);
+    int killed = changes && (*from ? s && !pe_judge(id,s,1,1) : !s);
+    fprintf(summary,"control\timport-%s\t%s\n",*to ? to : "table",killed ? "KILLED" : "FAIL");
+    if (!killed) fprintf(stderr,"TIME_IMPORT_FAIL %s the changed image with %s is accepted\n",id,*to ? to : "no table");
+    free(s); free(copy);
+    return killed;
+}
+static int pe_check(const char *id, const char *exe, int used) {
+    size_t n;
+    unsigned char *b = (unsigned char *)load(exe,&n);
+    char *s = b ? pe_imports(b,n) : NULL;
+    int ok = s && save(id,".stdout",s) && pe_judge(id,s,used,0);
+    if (!s) fprintf(stderr,"TIME_IMPORT_FAIL %s no whole table of imports\n",id);
+    if (ok && used) {
+        ok &= pe_control(id,b,n,"QueryPerformanceCounter","QueryPerformanceCounteR");
+        ok &= pe_control(id,b,n,"QueryPerformanceFrequency","QueryPerformanceFrequencY");
+        ok &= pe_control(id,b,n,"GetSystemTimeAsFileTime","GetSystemTimeAsFileTimE");
+        ok &= pe_control(id,b,n,"_time64","_time32");
+        ok &= pe_control(id,b,n,"","");
+    }
+    free(s); free(b);
+    return ok;
+}
 static int imports(char *id, char *exe, int used) {
+    if (windows) return pe_check(id,exe,used);
     char *args[] = {"/usr/bin/readelf","-l",exe,0};
     if (darwin) { args[0] = "/usr/bin/nm"; args[1] = "-u"; }
-    if (windows) { args[0] = "dumpbin.exe"; args[1] = "/imports"; }
     if (!tool(id,args)) return 0;
     char *s = text(id,".stdout");
     if (!s) return 0;
     int ok = 1;
     if (linux_host) ok = strstr(s,"LOAD") && !strstr(s,"INTERP") && !strstr(s,"DYNAMIC");
     else {
-        char *clocks[] = {"QueryPerformanceCounter","QueryPerformanceFrequency","GetSystemTimeAsFileTime",0};
-        char **names = windows ? clocks : mac_imports;
-        for (int i = 0; names[i]; ++i) {
-            if (symbol(s,names[i]) != used) {
-                fprintf(stderr,"TIME_IMPORT_FAIL %s %s want=%d\n",id,names[i],used);
+        for (int i = 0; mac_imports[i]; ++i) {
+            if (symbol(s,mac_imports[i]) != used) {
+                fprintf(stderr,"TIME_IMPORT_FAIL %s %s want=%d\n",id,mac_imports[i],used);
                 ok = 0;
             }
-        }
-        if (windows && symbol(s,"_time32")) ok = 0;
-        /* Windows 8+: a static import would refuse to load on Windows 7; resolved at run time */
-        if (windows && symbol(s,"GetSystemTimePreciseAsFileTime")) {
-            fprintf(stderr,"TIME_IMPORT_FAIL %s GetSystemTimePreciseAsFileTime is a static import\n",id);
-            ok = 0;
         }
     }
     free(s);
@@ -363,17 +464,20 @@ static int fields(char *raw, const char *key, long long *v) {
 static int ordered(long long *a, long long *b) {
     return a[0] < b[0] || (a[0] == b[0] && a[1] <= b[1]);
 }
-static int stamp(const char *id, const char *side, long long *v) {
+/* time of the C library reads the coarse clock of Windows, which can be a tick behind the precise one: its two sides are
+ * taken from the coarse clock too. */
+static int stamp(int family, const char *id, const char *side, long long *v) {
     char label[128], raw[160];
     snprintf(label,sizeof label,"%s-%s",id,side);
 #ifdef _WIN32
     void *kernel = LoadLibraryA("kernel32.dll");
     if (!kernel) return 0;
-    void (__attribute__((ms_abi)) *precise)(long long *) =
-        (void (__attribute__((ms_abi)) *)(long long *))GetProcAddress(kernel,"GetSystemTimePreciseAsFileTime");
-    if (!precise) return 0;
+    void (__attribute__((ms_abi)) *now)(long long *) =
+        (void (__attribute__((ms_abi)) *)(long long *))GetProcAddress(kernel,
+            family == 1 ? "GetSystemTimeAsFileTime" : "GetSystemTimePreciseAsFileTime");
+    if (!now) return 0;
     long long ticks;
-    precise(&ticks);
+    now(&ticks);
     v[0] = ticks / 10000000 - 11644473600LL;
     v[1] = ticks % 10000000 * 100;
     v[2] = v[0]; v[3] = v[1];
@@ -409,9 +513,9 @@ static int observe(int family, char *id, char *mutation, int expected) {
     char *args[] = {"./cx.exe",families[family],file,mutation,0};
     long long lo[4],hi[4];
     int sample = family == 1 || family == 3 || family == 4;
-    int ok = !sample || stamp(id,"before",lo);
+    int ok = !sample || stamp(family,id,"before",lo);
     int rc = capture(id,args);
-    if (sample) ok &= stamp(id,"after",hi);
+    if (sample) ok &= stamp(family,id,"after",hi);
     char *raw = text(id,".raw");
     if (!raw || !*raw || !exact(id,".stderr","") || !ok || rc < 0) { free(raw); return 0; }
     if (!rc && sample) {
@@ -475,10 +579,6 @@ int main(int argc, char **argv) {
     if (!fixture_env || strcmp(fixture_env,"inherited")) {
         fprintf(stderr,"TIME_FAMILY requires CX_TIME_FIXTURE=inherited to test child environment\n");
         return 2;
-    }
-    if (!strncmp(argv[3], "win/", 4) && (!getenv("WindowsSDKVersion") || !*getenv("WindowsSDKVersion"))) {
-        printf("TIME_SKIP reason=prior-step-failed\n");
-        return 1;
     }
     int local = !strcmp(argv[4],"local") && !strcmp(argv[5],"local");
     if (!local) {
