@@ -162,6 +162,16 @@ modules, and `.cx` code reaches modules only through `#pragma cx use`. The compi
 | v0.5.167 | A released pointer is followed further, in this order: `realloc` that succeeded; a function of the same program that releases its parameter on every path; a copy `q = p` or `q = p + n` in the same function. A member, an element and a file-scope variable are counted as not proven, not followed | each shape is refused in a file with `#pragma cx safe` and warned about by `cx check`, and its twin without the fault is accepted; no correct file of `std/` and `pkgs/` is refused; what stays unknown is in the number; the time of `cx check` grows by at most 5 % |
 | later | `.cx` code is refused by default when it is proved wrong; the `safe` and `unsafe` pragmas have no effect | one full release passed with warnings only |
 
+### Unfollowed release shapes across the three repositories (v0.5.166)
+
+Measured on 2027-01-01 over git-tracked `.cx` files only (`git ls-files '*.cx'` / `git ls-tree`) using a pure `.cx` lexical scan (20-line same-function forward window, excluding nulling assignments `p = 0` / `NULL` and `if (!n) { free(p); ... }` error paths). Note: these counts are lexical suspect sites, not proven faults.
+
+| Repo (commit) | `.cx` files | `free(x->f)` / `free(x.f)` (suspect reuse) | `free(a[i])` (suspect reuse) | `free(g_*)` (suspect reuse) | `realloc(p, ...)` (old `p` suspect reuse) | `*_free`/`*_destroy(p)` (suspect reuse) | alias `q = p` / `q = p + n` |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `cx` (`02e4d0c4`) | 640 | 217 (51) | 47 (5) | 20 (9) | 156 (10) | 158 (60) | not measured (lexical scan cannot distinguish pointer aliases without types) |
+| `cx-pkgs` (`46e44c03`) | 2054 | 877 (331) | 39 (8) | 2 (2) | 169 (5) | 4681 (1903) | not measured (same) |
+| `moltbaby` (`a33f727e`) | 605 | 39 (5) | 1 (0) | 0 (0) | 18 (2) | 2859 (1191) | not measured (same) |
+
 - `unsafe { }` is a way out during these steps. It covers a small block, never a file, and carries a reason.
 - `.c` files are not affected by any step.
 - A rule that refuses a correct program stays a warning until it is repaired.

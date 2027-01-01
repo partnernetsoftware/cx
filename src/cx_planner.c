@@ -2,7 +2,7 @@
 #pragma cx use cx_word
 #pragma cx export cxm_alias_home, cxm_alone, cxm_c_keeps, cxm_c_private, cxm_constant_standing
 #pragma cx export cxm_dependency_count, cxm_edits, cxm_equal, cxm_fn_home, cxm_hidden
-#pragma cx export cxm_identity, cxm_include_refused, cxm_interface, cxm_is_c, cxm_is_cx
+#pragma cx export cxm_identity, cxm_include_refused, cxm_interface, cxm_is_c, cxm_unit_kind
 #pragma cx export cxm_isolate, cxm_learn, cxm_lock_path_ok, cxm_macro_private, cxm_missed
 #pragma cx export cxm_missing, cxm_module_alias, cxm_names, cxm_open, cxm_outranked
 #pragma cx export cxm_plan, cxm_plan_memory, cxm_planprint, cxm_private_fn, cxm_public

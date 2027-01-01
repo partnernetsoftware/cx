@@ -111,6 +111,7 @@ char cxm_name[CXM_MAXU][CXM_NAMEW];
 char cxm_stem[CXM_MAXU][CXM_NAMEW];
 int cxm_iscx[CXM_MAXU]; int cxm_lib[CXM_MAXU];
 static char cxm_lists[CXM_MAXU]; /* the file has an export list, used as a module or not */
+static char cxm_module_decl[CXM_MAXU]; /* the file declares a module, even without an export list */
 /* A C module (CX-M-7): a used .c file with a module line.  Its text is C, so the scan of this file reads its
    directives only; what it defines is read after the preprocessor.  cxm_seen: the uses of a unit were read. */
 static int cxm_cmod[CXM_MAXU], cxm_seen[CXM_MAXU];
@@ -5039,6 +5040,7 @@ static int cxu_visit(int u) {
             if ((cxm_memory_plan && cxu_includes(u, 1)) || cxm_firstscan(u)) return 1;
         }
         cxm_lists[u] = r == 0 && cxm_nexp > 0;
+        cxm_module_decl[u] = r == 0 && cxm_modseen;
     }
     cxm_seen[u] = 1;
     return 0;
@@ -5057,6 +5059,7 @@ int cxm_plan_inner(char **paths, int n) {
         if (cxm_norm(paths[u], cxm_path[u])) cxm_cpy(cxm_path[u], paths[u], CXM_PATHW);
         cxm_stemof(paths[u], cxm_stem[u]); cxm_cpy(cxm_name[u], cxm_stem[u], CXM_NAMEW);
         cxm_iscx[u] = cxu_iscxunit(paths[u]); cxm_lib[u] = 0; cxm_nuse[u] = 0; cxm_cmod[u] = 0; cxm_seen[u] = 0; cxm_lists[u] = 0;
+        cxm_module_decl[u] = 0;
         if (cxm_memory_plan && cxu_iscpath(paths[u]) && cxu_marked(paths[u])) {   /* `cx check` of a C module that nobody uses */
             cxm_iscx[u] = cxm_cmod[u] = cxm_lib[u] = 1; cxm_stem[u][cxm_len(cxm_stem[u]) - 2] = 0;
         }
@@ -5191,8 +5194,8 @@ int cxm_reaches(int u, int v) {
     return cxm_reach[u][v];
 }
 int cxm_is_c(int u) { return cxm_cmod[u]; }
-/* a .cx file or a C module */
-int cxm_is_cx(int u) { return cxm_iscx[u]; }
+/* 2: module (cx or C), 1: other cx source, 0: plain C. */
+int cxm_unit_kind(int u) { return cxm_lib[u] || cxm_module_decl[u] ? 2 : cxm_iscx[u]; }
 /* -cx-plan: index, path, forced includes (cx.h for a .cx unit, the -include list, the interfaces), one unit a line */
 int cxm_planprint(char **opt, int nopt) {
     int u; int k;

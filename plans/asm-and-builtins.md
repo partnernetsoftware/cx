@@ -171,6 +171,56 @@ a longer constant stay as they are. The same for `.memset` only if a measurement
 
 arm64 copies in blocks and has not been measured for short lengths; the first step there is the same measurement.
 
+### 3.2 Fewer instructions for each operation (planned for v0.5.168, first step of "faster code from Tape")
+
+**Today.** The code from Tape uses many instructions for a small amount of work. Three inner loops of multi-word multiplication show it.
+Measured on 2027-01-01 and 2027-01-02 on a Skylake Xeon with the commit 00fc1387 of v0.5.166; v0.5.165 takes the same time:
+
+| Loop | ns per step | Instructions per step | ns per instruction |
+|---|---|---|---|
+| carry kept per word | 4.4 | 46 | 0.09 |
+| column of products | 3.4 to 3.8 | 36 | 0.10 |
+| column, four products a step | 2.1 | 26 | 0.08 |
+
+The time follows the number of instructions. A first guess, that the time goes into locals kept in memory, was tested with a prototype
+and is wrong: with the carry and the index in registers the first loop has 52 instructions and takes 4.7 ns, and the compiler built that
+way executes 3.2 % more instructions and takes 3.2 % longer to build itself. A register that is first copied to another one saves nothing.
+
+**Change.** One shape at a time, in the lowering or in the text before it, each as a commit of its own:
+
+1. Constants that are put into a register and never read.
+2. An operand read from the frame or from a register by the operation itself, without a copy to `rcx` first.
+3. An index times 1, 2, 4 or 8 in the address of the load or store. A sign extension that repeats an earlier one goes as well.
+4. A value kept over the right side of an operation in one register, without two copies.
+5. A comparison that only steers a jump, without the value 0 or 1.
+
+After these, locals of an innermost loop in registers are tried again; the prototype is kept for that. arm64 is counted in the same way
+and may need another order.
+
+**Done when.**
+
+| What | Measure |
+|---|---|
+| Each step | The instructions of the fixed sources (`tools/check-tape-d6.cx`) go down, for the compiler that is built with the step; a step that does not show this is left out |
+| All steps | The three loops take at most 25, 20 and 15 instructions a step; the time of the self build is given before and after |
+| Goal with loop registers | 1.5, 1.2 and 0.8 ns for the three loops on the same host |
+| Result | The same output as without the change for the test set and for generated expressions and loops, on all six targets. Flags are read only where they are still valid |
+| A check that can fail | At least one mutant for each step is killed |
+
+### 3.3 High half of a 64-bit product: `__umulh` (planned for v0.5.168)
+
+**Today.** There is no way to get the upper 64 bits of a 64 by 64 bit product in one step: `unsigned __int128` and inline assembly with a
+template are refused. Public-key code falls back to words of 28 or 32 bits and does four to five times as many steps.
+
+**Change.** The builtin `unsigned long long __umulh(unsigned long long, unsigned long long)`, a name that code for Windows already uses on
+both processors: `mul` on x86_64, `umulh` on arm64. The lower half is the ordinary product. It is found by `__has_builtin`.
+
+**Done when.** All pairs of the edge values 0, 1, 2^32-1, 2^32, 2^63, 2^64-1 and 100,000 generated pairs equal a version made of four 32-bit
+products, on all six targets, also with constant arguments; a mutant that uses the signed instruction is killed.
+
+The type `unsigned __int128` itself has no version. It touches the calling convention of every target; it is taken up when a program needs
+it for more than the high half of a product.
+
 ---
 
 ## 4. Track C: Out of Plan (Reopened Only by Chairman Decision)
@@ -181,7 +231,7 @@ The following are **not planned** and will only be reopened by explicit Chairman
    - Requires maintaining a full textual assembler parser and constraint solver per architecture, directly conflicting with `cx`'s small single-APE binary and zero-silent-wrong-value goal (`prd.md:17`).
 2. **External or built-in `.s` / `.S` text assembler**:
    - Breaks single-language `.cx` source purity and introduces target-specific dialect drift (AT&T vs Intel, GAS vs Apple `as` vs MASM).
-3. **`-S` (emit assembly) and `-c` (emit object files)**:
+3. **`-S` (emit assembly)**. (`-c` stood here until 2027-01-02; it comes with Tape in the object file, `plans/cc-compat.md`.)
    - Conflicts with `cx`'s single-file APE compilation model, module visibility boundaries (`#pragma cx use`), and byte-identical `G2==G3` self-host reproducibility.
 
 ---

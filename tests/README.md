@@ -36,6 +36,13 @@ One set of words for `cx` and `cx-pkgs` (the owner, 2027-01-01):
 2. **A whole machine.** `cxemu` with our own small Linux and Windows images: started once, kept as a snapshot, forked for a test and thrown away.
 3. **The real system.** Hosted runners and the M4. It is the only one that gives a receipt (`AGENTS.md`).
 
+Two names that belong together (the owner, 2027-01-01): **`cxsimu`** is the first kind, programs in user mode, and **`cxemu`** is the second,
+whole machines. Under `cxsimu` no other system is started: our own code answers the system calls of the program, as Wine does. In `cxemu`
+the guest has its own kernel and we play the hardware. Whether the program runs natively or on a software CPU is a separate question and can
+be so in both. `cx-darwin` and `cx-windows` (until now `cx-win32`) are parts of `cxsimu`; `cx-linux`, for Linux arm64 programs on our x86_64 machines, is planned as the
+third. `cxemu` is for our own development and research, in parallel to hosted runners; it is not a mature product and others are advised not
+to use it in products or commercially. The whole picture stands in the PRD of cxemu in `cx-pkgs` (`apps/cxemu/prd/`).
+
 When a batch of checks may move from the third to the first: `plans/process/orch-release-train.md`, "A batch of macOS checks leaves the lane".
 
 ## Order of a change

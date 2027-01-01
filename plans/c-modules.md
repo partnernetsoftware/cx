@@ -250,3 +250,20 @@ A name that the compiler provides without a header never overrides a name of the
 | A variable declared by hand with `extern` | the same rule, after the functions; counted until then |
 | A module exports a variable (B7) | not planned: a function gives the value |
 | The interface of a module says who owns a pointer | v0.5.170 (`plans/p7-safety-design.md`, section 11) |
+
+## F. Names that show where they come from
+
+**Today.** The language has the forms (`spec/cx-language-spec.md`, CX-M-1), and the code hardly uses them: of 9192 `use` lines in `cx-pkgs`
+(1864c0e3 with `std.core.host`, 2027-01-02) 10 have an alias or name one function. The prefixes of the functions do not help a reader: `mem.heap` has `mm_`,
+`text.text` has `tx_`, and `sys.fs` and `sys.proc` both have `sy_`.
+
+- **F1.** New code, examples and documents take a module with `as`, or take single names with `::`. Files that exist are changed when they are
+  worked on, not in one sweep.
+- **F2.** (after v0.5.168) `cx-lint` gives a hint, not an error, for a new `use` of a whole module without `as` in a file that uses three or
+  more modules. Generated files are left out.
+- **F3.** (no version) A module gives a function a short name for use behind an alias, so that `heap::zalloc` stands beside
+  `heap::mm_zalloc`. It is taken up when F1 has been tried in one package and the double prefix is found to disturb.
+- **F4.** (no version) Several names in one line, `use mem.heap::{mm_zalloc, mm_free}`. It is taken up when files with many single lines show the need.
+- **F5.** (v0.5.168) Every form in the table of CX-M-1, and every refusal beside it, is a case of a check that reads the table. A form
+  that is missing there, or that the compiler treats in another way, makes the check red. On 2027-01-02 three statements of that document were out of date: a form was missing, `-c` was
+  described though it is refused, and nine library files were said to keep an `#include`.
