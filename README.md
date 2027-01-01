@@ -55,6 +55,10 @@ not more than `CX_RUN_CACHE_MAX_MB` (default 1024) and `CX_RUN_CACHE_MAX_ENTRIES
 `CX_RUN_CACHE_GC_INTERVAL` sets the interval in seconds. Running programs and those used in the last 20 minutes stay.
 `cx cache clean` empties it at once, except for running programs.
 
+The front-end cache (`fe/` in the same directory) keeps what the compiler reads from library modules (`std/` and `pkgs/`), so that
+`cx check` and builds need not read them again. A changed file is read again; the output is the same with and without the cache. It holds
+at most `CX_FE_CACHE_MAX_MB` (default 256), entries unused for 30 days go, and `cx cache clean` empties it too. `CX_FE_CACHE=0` turns it off.
+
 Windows: every executable cx writes, and `cx.com` itself, declares the UTF-8 active code page in
 its manifest, so `argv` and the narrow C library functions use UTF-8. That needs Windows 10 1903
 or Windows Server 2022 or later; on older Windows an argument character outside the system ANSI

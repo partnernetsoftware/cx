@@ -92,7 +92,7 @@ int cxm_use[CXM_MAXU][CXM_MAXDECL]; int cxm_nuse[CXM_MAXU];
 /* per use, the imported symbol and its alias (both empty = import the whole module) */
 char cxm_usym[CXM_MAXU][CXM_MAXDECL][CXM_SYMW]; char cxm_ualias[CXM_MAXU][CXM_MAXDECL][CXM_SYMW];
 int cxm_uline[CXM_MAXU][CXM_MAXDECL];
-char cxm_reach[CXM_MAXU][CXM_MAXU];
+char cxm_reach[CXM_MAXU][CXM_MAXU]; /* 2: the file uses that one itself, 1: only through others */
 int cxm_topo[CXM_MAXU]; int cxm_ntopo; int cxm_color[CXM_MAXU]; int cxm_stk[CXM_MAXU]; int cxm_nstk;
 char *cxm_ift; int cxm_nift; int cxm_iftcap;
 int cxm_tb[CXM_MAXU]; int cxm_te[CXM_MAXU]; int cxm_fb[CXM_MAXU]; int cxm_fe[CXM_MAXU];
@@ -1396,7 +1396,7 @@ int cxm_adduse(int u, char *w, int n, int line, char *sym, int sn, char *alias, 
             }
             if (rr != 0) cxm_m("; no cxroot.tsv in any ancestor directory resolving this module");
             k = 0; while (k < n && w[k] != '.') k = k + 1;
-            if (k == n) cxm_m("; the package table matches leading segments only: for a single-segment name add a whole-name row R<TAB>NAME<TAB>DIR to cxroot.tsv or use a two-segment prefix");
+            if (k == n) cxm_m("; the package table matches leading segments only: for a single-segment name add a whole-name row R<TAB>NAME<TAB>FILE_WITHOUT_SUFFIX to cxroot.tsv (path to the file without .cx/.c, not a directory) or use a two-segment prefix");
             return cxm_fail();
         }
         if (cxm_n >= CXM_MAXU) { cxm_start(u, line); cxm_m("more than "); cxm_md(CXM_MAXU); cxm_m(" units in one program [CXM_MAXU=256]"); return cxm_fail(); }
@@ -4721,7 +4721,7 @@ int cxm_plan_inner(char **paths, int n) {
             t = 0;
             while (t < cxm_nuse[u]) {
                 v = cxm_use[u][t];
-                if (!cxm_reach[u][v]) { cxm_reach[u][v] = 1; k = 1; }
+                if (cxm_reach[u][v] < 2) { cxm_reach[u][v] = 2; k = 1; }
                 r = 0; while (r < cxm_n) { if (cxm_reach[v][r] && !cxm_reach[u][r]) { cxm_reach[u][r] = 1; k = 1; } r = r + 1; }
                 t = t + 1;
             }
@@ -4825,9 +4825,10 @@ int cxm_dependency_count(int u) {
     while (v < cxm_n) { if (cxm_reach[u][v]) n = n + 1; v = v + 1; }
     return n;
 }
+/* 0, or as in cxm_reach */
 int cxm_reaches(int u, int v) {
     if (u < 0 || u >= cxm_n || v < 0 || v >= cxm_n) return 0;
-    return cxm_reach[u][v] != 0;
+    return cxm_reach[u][v];
 }
 int cxm_is_c(int u) { return cxm_cmod[u]; }
 /* a .cx file or a C module */

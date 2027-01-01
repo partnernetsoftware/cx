@@ -272,8 +272,9 @@ cache.
 | Interface files (`$TMPDIR/ua-cxif-*`) | interface texts | the planner | unchanged; on an M hit the text comes from the record |
 | **Front-end cache (`fe/`)** | M, U and P | `check`, `build`, and `run` after a miss | new |
 
-`cx check` writes nothing to disk today. With this change it writes to the private cache directory and to no other place (ruling 1).
-When that directory cannot be written, it checks as usual and says nothing. The help text of `cx check` and `docs/CLI-AND-PKG-SPEC.md` (both
+`cx check` writes to the private cache directory and to no other place (ruling 1).
+The first library module makes the directory: a program without one leaves nothing behind.
+When that directory cannot be written, it checks as usual and says nothing. `README.md` and `docs/CLI-AND-PKG-SPEC.md` (both
 languages) name the directory, `CX_FE_CACHE=0` and `cx cache clean`.
 
 The earlier draft `module-cache-m1-design.md` caches machine code for each module. It would also save the time of the lowerer (242 ms here), but it needs a
@@ -379,15 +380,19 @@ checks `shell.cx` as a file of the user, so both do the same work. (Ruling by cc
 Ratios are used because absolute times on this shared host moved by 10% within minutes. CI checks a count that does not depend on
 load: no library unit is scanned, preprocessed or parsed on a warm build. The times in ms are recorded for the release and are not a gate.
 
-Measured with `d3704049` in such a copy. The start is not there yet; `7d1f45b7`, the head of `v0.5.164`, stands for it, and the measurement is made
-again when the `v0.5.165` branch opens. P is not in these numbers.
+Measured with the cache on by default, against the start `2d50f552`, in three rounds one after the other. P and L are not in these numbers. The
+load of the host was between 5 and 20.
 
-| `cxsh`, ratio of the medians of 15 pairs | check | build |
-|---|---|---|
-| Full cache, after the edit, new / `7d1f45b7` | 0.816 | 0.844 |
-| Full cache, after the edit, new / `v0.5.163` | 0.811 | 0.832 |
-| Empty cache, new / `7d1f45b7` (limit 1.05) | 0.960 | 1.001 |
-| Empty cache, new with the cache on / off | 1.065 | 1.050 |
+| `cxsh`, ratio of the medians of 15 pairs | check | limit | build | limit |
+|---|---|---|---|---|
+| Full cache, after the edit, new / start | 0.811, 0.801, 0.774 | 0.85 | 0.793, 0.809, 0.798 | 0.82 |
+| Empty cache, new / start | 0.950, 0.938, 0.963 | 1.05 | 0.979, 0.964, 0.990 | 1.05 |
+| Cache off, new / start | 0.910, 0.901, 0.926 | - | 0.914, 0.908, 0.904 | - |
+| Empty cache, new with the cache on / off | 1.043, 1.039, 1.046 | recorded | 1.057, 1.063, 1.090 | recorded |
+
+Two rounds before these, of a compiler that differs only in when it makes the directory, gave 0.890 and 0.829 for the check with a full cache and
+0.795 and 0.845 for the build, with a load of 10 to 17: one of the two is over the limit each time. The count of instructions does not move: a check
+with a full cache takes 7,050,333,673 at the start and 5,505,230,670 now, a ratio of 0.781.
 
 ## 10. Order of work
 
@@ -402,7 +407,7 @@ again when the `v0.5.165` branch opens. P is not in these numbers.
 | 6 | The table of front-end state and its gate, then P, if chosen | as above; may move to a later version |
 | 7 | Speed record, documentation, default on | last |
 
-No code of steps 4 to 6 is written before step 3 is decided. Until step 7 the cache is used only with `CX_FE_CACHE=1`. Every step keeps the output
+No code of steps 4 to 6 is written before step 3 is decided. The cache is on unless `CX_FE_CACHE=0`. Every step keeps the output
 bytes of all six targets.
 
 **One owner for S0 and the safety checker.** Both change the same places of the compiler, so one seat owns both. The order of landing is the list below.

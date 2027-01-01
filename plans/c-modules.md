@@ -49,6 +49,7 @@ the compile stops before code generation, exit code 1, with the file and line.
      warning. The first release after `cx`, `cx-pkgs` and `moltbaby` have none left refuses it, and the notes of the version
      before announce it.
 
+  A module that the file has only through another module is not one that it uses.
   A file that has the `use` and repeats the declaration is not refused: the function comes from the module, and the
   compiler compares the two types (`CXM-declared-otherwise`).
   When a source file becomes a module, the declarations of its functions in other files go in the same change.
