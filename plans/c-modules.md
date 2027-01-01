@@ -89,6 +89,18 @@ the compile stops before code generation, exit code 1, with the file and line.
   not `__UNISA__`.
 - **A6e.** A test about a declaration written by hand is no exception either. If its subject is C, it becomes a `.c` file; if
   its subject is the refusal, it expects the message.
+- **A6f.** A function that the host program supplies to a library is no exception. The library has a small module that keeps the address, and
+  the host hands its function over at the start:
+
+  ```
+  static void (*on_panic)(const char *);
+  void core_host_set(void (*panic)(const char *)) { on_panic = panic; }
+  ```
+
+  The library calls through this module, which also says what happens when the host handed over nothing. So nothing is declared by hand, the library
+  builds without a host, and a host may be a module or not. `#pragma cx import` is for the library of the system, not for this.
+  Before that, a library with a declaration such as `extern void core_host_panic(const char *);` is refused from v0.5.166 on only when the host
+  defines the function in a module; a host that is an ordinary file keeps working until the second part of A6a.
 
 ## B. CX-M-7 C modules
 
