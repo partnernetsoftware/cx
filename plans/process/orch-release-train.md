@@ -44,6 +44,31 @@ What an emulator says is marked `EMULATED` and is never a receipt: a green scree
 reported to the owner of the emulator. The table of CI telemetry above gets two more columns, hosted runs per release and red runs that the screen would have found;
 they say whether this section works.
 
+## The compiler itself in cxsimu before every push
+
+`cxsimu` is the name for the tools that run one program of another system without that system: `cx-win32` (later `cx-windows`) and `cx-darwin` in cx-pkgs. The screen
+above runs small language programs with them. This one runs the compiler of Windows and of macOS. It is a screen, not a receipt: the hosted jobs stay.
+
+Measured on 2027-01-01 on a Linux x86_64 machine, each target building itself from `src/selfhost-sources.txt`, without the cache of the front end:
+
+| Target | Small cases: exit 7, exit -5, a crash, a missing file, much output | It builds itself | Open |
+|---|---|---|---|
+| win/x86_64 | right | 3.7 s, the same bytes as the cross build | the gates that need `whoami` and `icacls` |
+| osx/x86_64 | right, with cx-pkgs #1008, #1009 and #1010 applied | 2.8 s, the same bytes as the cross build | these three are not merged |
+| osx/arm64 | do not start | not tried | `strdup` is missing on the software arm64 CPU |
+| win/arm64 | not possible | not possible | `cx-win32` has no arm64 CPU; no date |
+
+| Step | Done when | Who |
+|---|---|---|
+| 1. A tool for win/x86_64 with the small cases of `tests/README.md` and the self build | red for `3ab67468`, green for `2c1b3e9b`, and it takes less than 30 seconds | the base team, as soon as the first train of v0.5.166 has landed |
+| 2. The same tool for osx/x86_64 | as in step 1, with a fault put back by hand for the red run | the base team, when #1008 to #1010 are merged |
+| 3. osx/arm64 starts | the small cases are right | cx-pkgs |
+| 4. Our own Windows gates run in it unchanged | `tools/check-win-heap-check.cx` gives 6 of 6 | cx-pkgs, after the rename |
+| 5. It is part of the one screen before a push | a push to a lane names its result | the base team, v0.5.167 |
+
+What it is worth is counted, not assumed: for every red hosted job of Windows or macOS from step 1 on, the train's notes say whether this screen had shown it, could have
+shown it, or cannot (time, threads, limits of the real system). After two releases the count decides what is built next.
+
 ## A batch of macOS checks leaves the lane
 
 The layers are named in `tests/README.md`. A batch is a fixed list of cases. It may run on `cx-darwin` instead of a hosted Mac **in the lane of a train** when all of this holds:
