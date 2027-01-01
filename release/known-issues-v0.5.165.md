@@ -11,7 +11,7 @@ This document records the open known issues in `v0.5.165` and accounts for all f
 
 ## 2. Disposition of the v0.5.164 known issues
 
-Each row was tried with v0.5.164 and with the compiler built from `11ec9c41`, on Linux x86_64. The checks and the reading of arguments are shared by the targets. The native run of the frozen head: Pending.
+Each row was tried with v0.5.164 and with the compiler built from `11ec9c41`, on Linux x86_64. The checks and the reading of arguments are shared by the targets. The frozen head `5cda0336` passed the whole behavioural run on the six targets (run 53116758700); these rows were not tried one by one there.
 
 | ID | v0.5.165 Status | Verification Basis |
 | --- | --- | --- |
