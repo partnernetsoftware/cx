@@ -208,8 +208,8 @@ lowerers also write the eight-byte value of r0 to stdout on return.
 ## 6. Calling convention and runtime contract (C front end, `--via-tape`)
 
 Tape itself only has `call`, `callr`, `callm` and `ret`. The convention below is what the C and `.cx`
-front end emits and the lowerers rely on today. It is the Tape-level C ABI; it is not yet a normative,
-tested document (gaps G1, G2).
+front end emits and the lowerers rely on today. The normative text is `tape-cabi.md`; where this section and that page differ,
+that page holds.
 
 ### 6.1 Registers
 
@@ -270,9 +270,10 @@ builtins on the Darwin lowerer and have no stable meaning elsewhere.
 
 Each gap names the evidence. Items marked (plan) are tracked in the Tape improvement plan.
 
-- G1. No written Tape-level C calling convention document (`spec/tape-cabi.md` is referenced as planned in
-  company-dev-hub `docs/products/cx-multi-language-front-ends.md` and does not exist). Section 6 is its seed.
-- G2. The `hw_stack` entry and exit sequence, the guard words and leaf reserve are only in `src/cx_tape_front.cx`.
+- G1. Closed: the Tape-level C calling convention is `spec/tape-cabi.md`. Open in it: a bare `call L` carries no prototype, so a tape
+  alone does not show whether the number and classes of the arguments are right (clause C5).
+- G2. Closed: entry and exit (`__tape_get_sp`, `__tape_set_sp`) are in clauses F1 to F4 of `spec/tape-cabi.md`, the guard words and the leaf
+  reserve in its section 4. The clauses G1 to G4 there are not the gaps of this list.
 - G3. No structural verifier. Section 4 rejects malformed containers only; a tape with an undefined label, a
   jump into an expression stack, or a wrong call shape is found by a lowerer, if at all.
 - G4. Divide by zero and `INT64_MIN / -1` differ by target (trap on x86_64, no trap on arm64). Tape should define one result or declare a trap. Shift counts are taken mod 64 on both targets; this is stable but not yet a normative rule.
