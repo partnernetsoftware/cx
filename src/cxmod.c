@@ -29,9 +29,12 @@
    planner without that runtime and need the portable implementation. */
 #ifdef __UNISA__
 #define cxm_sha256_hex cx_sha256_hex
+#ifndef CXM_DRIVER_MODULE
 int word_span(const char *, int, int);
 int word_sign(int, int);
 const unsigned char *word_classes(void);
+#endif
+
 #else
 #include "../include/unisa_sha256.h"
 #include "cx_word.cx"
@@ -51,12 +54,27 @@ const unsigned char *word_classes(void);
 int (*cxm_path_identity)(const char *, long long *) = cxm_native_identity;
 int (*cxm_stat_errno)(void) = cxm_native_errno;
 int (*cxm_link_probe)(const char *) = cxm_native_symlink;
+#ifdef CXM_DRIVER_MODULE
+static int (*cxm_rd)(char *, char *, int);
+static int (*cxm_wr)(char *, char *, int);
+static int (*cxm_say)(int, char *, int);
+static void (*cxm_dep)(int, const char *, const char *, int);
+
+void cxm_bind_io(int (*read_file)(char *, char *, int), int (*write_file)(char *, char *, int),
+                 int (*emit)(int, char *, int), void (*depend)(int, const char *, const char *, int)) {
+    cxm_rd = read_file;
+    cxm_wr = write_file;
+    cxm_say = emit;
+    cxm_dep = depend;
+}
+#else
 int cxm_rd(char *path, char *buf, int cap);
 int cxm_wr(char *path, char *buf, int n);
 int cxm_say(int fd, char *s, int n);
 /* Tells the driver what an answer depended on: 'L' PATH is no symbolic link, 'C' the entries of PATH like NAME.
    'G': PATH is written by this module and named by its content, so its sources stand for it. */
 void cxm_dep(int kind, const char *path, const char *name, int len);
+#endif
 
 #define CXM_MAXU 256
 #define CXM_MAXUSE 48
@@ -2696,6 +2714,33 @@ static struct { int on, taken, line; char why[CXM_SYMW]; } cxm_conds[CXM_CONDS];
 static char *cxm_cwhy;
 static int cxm_cmoved; /* the unit defines or undefines a macro of the target */
 int (*cxm_target_macro)(const char *name, int n); /* the driver: 1 or 0, -1 for a name that is no macro of the target */
+
+#ifdef CXM_DRIVER_MODULE
+void cxm_bind_host(int (*identity)(const char *, long long *), int (*error_number)(void),
+                   int (*link_probe)(const char *), int (*macro)(const char *, int)) {
+    cxm_path_identity = identity;
+    cxm_stat_errno = error_number;
+    cxm_link_probe = link_probe;
+    cxm_target_macro = macro;
+}
+
+void cxm_bind_cache(int (*get)(const char *, const char *, const char *, int, const char *, int, char *, char **),
+                    void (*put)(const char *, const char *, int)) {
+    cxm_rec_get = get;
+    cxm_rec_put = put;
+}
+
+void cxm_bind_check(int (*packaged)(const char *), int list) {
+    cxm_packaged = packaged;
+    cxm_list = list;
+}
+
+int cxm_check_count(void) { return cxm_unproven; }
+int cxm_split_types(void) { return cxm_nsplit; }
+int cxm_type_aliases(void) { return cxm_ntalias; }
+int cxm_qualifiers(void) { return cxm_nqual; }
+#endif
+
 static int cxm_cskip(char *s, int i, int e) { while (i < e && (s[i] & 255) <= 32) i = i + 1; return i; }
 /* no value: the token at *i stands where it may not; the rest of the line is not read */
 static int cxm_cbad(char *s, int *i, int e) {
