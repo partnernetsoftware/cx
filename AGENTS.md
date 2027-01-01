@@ -96,18 +96,19 @@ For every silent wrong value or crash, the same round also:
   tool caps. One command window is 90 s; split or parallelise, never raise the limit.
 - Also required before every push, outside the shared CI/full window:
   `timeout 90s sh "$BOOT" -run tools/prepush-gates.cx -- --mode=tape-selfhost "$BOOT"`
-  with the absolute pinned bootstrap, locked `CX_PKGS` and `CX_OLD_RELEASE`, the absolute path of the `cx.com` named in
-  `facts/old-release.tsv` (the reference of the Tape gates, full and CI modes included; the bootstrap never stands in
-  for it). Require the 75 s Tape gate,
+  with the absolute pinned bootstrap, locked `CX_PKGS` and `CX_SELF_RELEASE`, the absolute path of the `cx.com` in
+  `facts/self-release.tsv` for DDC and self builds. Keep `CX_OLD_RELEASE` set to the absolute `cx.com` in
+  `facts/old-release.tsv` for benchmarks and corpus comparisons. The bootstrap never substitutes for either.
+  Require the 75 s Tape gate,
   `t1==t2==t3`, per-generation times and matching output on the same tree.
 - In a separate window run `timeout 90s sh "$BOOT" -run tools/prepush-gates.cx -- --mode=tape-bench "$BOOT"`.
   The 25 s smoke check does not replace the five timed comparisons. Keep all raw samples;
   append only lower geomean ceilings to `facts/tape-bench-ratchet.tsv`.
   With `release/notes-v<VERSION>.md` present, the ceiling must also meet the version target
   in `facts/tape-bench-targets.tsv`. Rehearse with `--mode=tape-bench --freeze-target vX.Y.Z "$BOOT"`.
-- Record the self-build ratios on one host: the candidate compiling cx divided by v0.5.158, the last release with the old
-  code generators, with its default options, compiling the same sources with the same flags. It is a fixed reference and
-  does not move with the bootstrap pin (`facts/old-release.tsv`). `tools/check-tape-d6.cx --selfhost` gives build time and
+- Record the self-build ratios on one host: the candidate compiling cx divided by v0.5.163 compiling the same sources
+  with the same flags. This reference (`facts/self-release.tsv`) does not move with the bootstrap pin.
+  `tools/check-tape-d6.cx --selfhost` gives build time and
   image size (time is only reported on x86_64; on native Linux ARM64 it is judged against the parent compiler),
   `tools/check-tape-self-ir.cx --measure` gives Callgrind Ir. The accepted ceilings are the last rows of
   `facts/tape-build-ratchet.tsv`, `facts/tape-build-ratchet-arm64.tsv` and `facts/tape-self-ir-ratchet.tsv`; a ceiling is
