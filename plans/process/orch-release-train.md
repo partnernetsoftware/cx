@@ -70,3 +70,8 @@ the fault: in `cx-pkgs` the row of `ports/curl/tests/check-curl.cx` got 14 diffe
    with its reason, or the row becomes a lasting limit that the documents name. The change of the compiler version in `cx-pkgs` does not move dates.
 3. When a version opens, its scope page lists the rows that end in it, each with a seat.
 4. At the freeze the page says for each of them: repaired, removed, or a lasting limit.
+
+The cx prepush gate `expiry-moves` watches the dated rows in the exception, declaration, target and test tables, and the dated raise notes in the ratchets.
+It uses the opening of v0.5.166 as its history floor and follows merged commits. The table path and the row's case, symbol or recorded raise identity stay the same when an owner or reason changes.
+Deleting a row does not give it a second move. Commit a first date change with a nonempty `Expiry-Reason:` trailer describing what was tried before running the gate.
+The separate expiry checks still enforce when a row is due. A checkout without the history back to the floor cannot qualify.
