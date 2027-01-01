@@ -65,6 +65,15 @@ When invoked with legacy flags (`cx -c`, `cx -S`, `cx -cx-plan`, or `sh ./cx.com
 
 ---
 
+### Inspecting Tape
+
+`cx --emit-tape [-b TARGET] FILE... [-o OUT]` prints the target's canonical
+Tape text before lowering. The default output is stdout (`-o -`). A module
+need not define `main`. `cx --emit-tape=NAME FILE...` selects a single source
+definition, including its entry and internal labels. This excerpt is not a
+standalone program. Missing or ambiguous names fail without replacing OUT.
+Use the whole output for replay with the matching target lowerer.
+
 ## 3. Declarative Workspaces: `cx.toml` & `cx.lock`
 
 ### 3.1 `cx.toml` (Human-Authored Manifest)
