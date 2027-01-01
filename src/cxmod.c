@@ -2569,7 +2569,12 @@ static int cxf_e1(int u) {
     }
     return 0;
 }
+static void (*cxf_walked)(int, int); /* a build: gets the first and the last line of each function that was read whole */
+static int cxf_said;
+/* the body LB..RB hands a local to a release */
+static int cxf_releases(int lb, int rb) { int k = lb; while (k < rb) { int s = cxf_relarg(k); if (s >= 0 && cxf_local(s, lb, rb)) return 1; k = k + 1; } return 0; }
 static int cxf_say(int u) {
+    cxf_said = cxf_said + 1;
     cxm_start(u, cxf_hl); cxm_m(cxm_safe ? "unisa safe: " : "warning: ");
     cxm_m(cxf_hit == 2 ? "double free of " : "use after free of ");
     cxm_mn(cxm_src + cxf_vo[cxf_hv], cxf_vl[cxf_hv]); cxm_m(" in "); cxm_mn(cxm_src + cxf_fo, cxf_fn);
@@ -2686,6 +2691,7 @@ static int cxf_unit(int u) {
                 cxf_fo = cxf_o[nm]; cxf_fn = cxf_n[nm];
                 if (!cxf_isuns(nm) && (cxm_safe || !cxf_cond(k))) cxf_body(k, rb);
                 if (!cxm_safe) {
+                    if (cxf_walked && !cxf_over && (!cxf_cond(k) || !cxf_releases(k, rb))) cxf_walked(cxf_ln[nm], cxf_ln[rb]);
                     if (cxf_hit && !cxf_over) { cxf_say(u); cxf_warn(); }
                     cxf_hit = 0; cxf_over = 0; k = rb + 1; continue;
                 }
@@ -2841,9 +2847,9 @@ int cxm_directive(int u, int mode, int i, int line, int *cond, int seen, int *en
         we = cxm_id(s, b, e, &wb);
         if (we > wb) { if (cxm_nmac >= cxm_maccap && cxm_grow_macros(u, line)) return 1; cxm_cpyn(cxm_mac[cxm_nmac], s + wb, we - wb, CXM_SYMW); cxm_macb[cxm_nmac] = -1; cxm_macbad[cxm_nmac] = *cond > 0; cxm_nmac = cxm_nmac + 1;
             if (cxm_mackeep(u, line, s, wb, e)) return 1; }
-        if (mode == 0 && cxf_define(u, line, s, b, e)) return 1;
+        if ((mode == 0 || (mode == 2 && u >= 0)) && cxf_define(u, line, s, b, e)) return 1;
     }
-    if (mode == 0 && !*dead && (cxm_eqn(s + a, b - a, "define") || cxm_eqn(s + a, b - a, "undef")) && cxf_macro(u, line, s, b, e, *cond > 0, s[a] == 'u')) return 1;
+    if ((mode == 0 || (mode == 2 && u >= 0)) && !*dead && (cxm_eqn(s + a, b - a, "define") || cxm_eqn(s + a, b - a, "undef")) && cxf_macro(u, line, s, b, e, *cond > 0, s[a] == 'u')) return 1;
     if (mode == 2) return 0; /* Physical definition lookup, without module side effects. */
     if (cxm_modseen && cxm_eqn(s + a, b - a, "undef")) {
         we = cxm_id(s, b, e, &wb);
@@ -3105,7 +3111,7 @@ int cxm_scan(int u, int mode) {
         if (bol && s[i] == '#') {
             if (cxm_directive(u, mode, i, line, &cond, seen, &e, &dead)) return 1;
             if (mode == 2) {
-                while (i < e) { if (s[i] == '\n') line = line + 1; i = i + 1; }
+                while (i < e) { if (s[i] == '\n') line = line + 1; else if (u >= 0) s[i] = ' '; i = i + 1; }
             } else i = e;
             continue;
         }
@@ -3157,6 +3163,15 @@ int cxm_scan(int u, int mode) {
     return 0;
 }
 
+/* The check of releases alone, of the planned unit U as its file has it, for a build. Returns how many it named. */
+int cxm_released(int u, void (*walked)(int, int)) {
+    if (cxm_load(cxm_arg[u], u) || cxm_scan(u, 2)) return 0;
+    cxf_said = 0;
+    cxf_walked = walked;
+    cxf_unit(u);
+    cxf_walked = 0;
+    return cxf_said;
+}
 /* Slow error path: accept only an unambiguous physical declaration in its unit. */
 int cxm_static_definition_line(char *path, const char *name) {
     if (cxm_load(path, -1) != 0 || cxm_scan(-1, 2)) return 0;
