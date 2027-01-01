@@ -2,10 +2,10 @@
 
 - **Version**: `v0.5.165`
 - **Pinned `cx-pkgs` commit**: `227dee58705f2e1d2b24daa5fae1fb7bae2fe954` (`std.lock.tsv`)
-- Release tag: Pending
-- Release assets (six targets): Pending
-- Windows Authenticode signing: Pending
-- Final SHA-256 checksums: Pending
+- Release tag: `v0.5.165` -> `5cda033641abf8a468973426d3e6e2c3887f49af`
+- Release assets (six targets): `cx.com` (7773776 bytes), `SHA256SUMS.txt`, `cx.com.prov.tsv`
+- Windows Authenticode signing: Valid, O=PARTNERNET SOFTWARE PTY LTD; Microsoft RFC3161 2027-01-01T09:32:07.5900000Z; run 53119545443, attempt 1
+- Final SHA-256 checksums: `cx.com` `3fae61dc2b16c04a43c9c29301f389715a95474ef46e205e27e4922430af3dce`; `SHA256SUMS.txt` `f835462526f5a3ba58fa9f558e402de0a0d1c385a84126ecd80ce5b30ac56331`; `cx.com.prov.tsv` `b5f2587d78b2c2539fd286caa22104986486b87b5718b432e997a84d26de9deb`
 
 `v0.5.165` does each step of a compilation once. It reads and scans a module file one time instead of three, and it can keep the work on library files for the next run. `cx` is now built and tested without any other C compiler.
 
