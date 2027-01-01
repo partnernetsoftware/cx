@@ -233,7 +233,7 @@ A name that the compiler provides without a header never overrides a name of the
 | Step | Version or condition |
 |---|---|
 | A function of a module of the program is not declared by hand (A6a, first part) | v0.5.166 |
-| The sources of the compiler have no such declaration: 48, 53 and 57 rows of `facts/declared-by-hand.tsv` | before v0.5.167, v0.5.168 and v0.6.0 open |
+| The sources of the compiler have no such declaration: 49, 53 and 57 rows of `facts/declared-by-hand.tsv` | before v0.5.167, v0.5.168 and v0.6.0 open |
 | Every other function is refused as well (A6a, second part). A function that the same file defines further down may still be declared first (A6) | Aim v0.5.168, as the class table of `cx-pkgs` says, which comes before v0.5.166: `cx`, `cx-pkgs` and `moltbaby` have none left, and the six names that `.cx` reaches on macOS without a module have one. The release before announces it |
 | A variable declared by hand with `extern` | the same rule, after the functions; counted until then |
 | A module exports a variable (B7) | not planned: a function gives the value |

@@ -95,9 +95,12 @@ An error of the front end that all of these miss is possible. If a wrong value i
 
 ## When v0.5.158 stops building our sources
 
-Settled on 2027-01-01. v0.5.158 knows no C modules, so 48 functions declared by hand stay in `src/` as long as it has to build them
+Settled on 2027-01-01. v0.5.158 knows no C modules, so 49 functions declared by hand stay in `src/` as long as it has to build them
 (`facts/declared-by-hand.tsv`, rows that end before v0.5.167). Three uses hold it there: the pair of releases in `tools/check-ddc.cx`, the
 speed of the self build in `tools/check-tape-d6.cx`, and the instruction count in `tools/check-tape-self-ir.cx`. They end in the first days of v0.5.166, in this order:
+
+One row was added on 2027-01-01 (`cxm_released`, for the warnings of a build), although the list only shrinks: the function is in `src/cxmod.c` like 38 others, and there
+was no other way while v0.5.158 builds these sources. It ends on the same day. It is the only one: a new function of `src/cxmod.c` after v0.5.165 waits for the C module.
 
 1. **v0.5.163 takes the place**, for all three. It has its row in `facts/bootstrap-anchor.tsv`, so gcc, clang and v0.5.158 came to the same file as it did.
 2. **One last run side by side**, on the frozen commit of v0.5.165: v0.5.158 and v0.5.163 each build it, and the third generation is the

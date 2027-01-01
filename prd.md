@@ -87,17 +87,17 @@ is improved there once is improved on every target. A correct result comes befor
 | Hard rule | Guarded by |
 |---|---|
 | No `#include` in `.cx` files | The compiler and `cx check` in every `.cx` file, without a list of exceptions from `v0.5.162`; `tools/check-no-include.cx` (`no-include`) in our own repositories (`plans/c-modules.md`) |
-| No function declared by hand in `.cx` files (rule A6 in `plans/c-modules.md`) | In part. `cx check` warns since `v0.5.164`, but not yet when the module comes into the program only through another module. In our own repository the gate `declared-by-hand` lets the list `facts/declared-by-hand.tsv` only get shorter. Planned: from `v0.5.166` the compiler refuses it when the function is defined in a module of the program; the rest is refused when `cx`, `cx-pkgs` and `moltbaby` have none left |
+| No function declared by hand in `.cx` files (rule A6 in `plans/c-modules.md`) | In part. `cx check` warns since `v0.5.164`, and since `v0.5.165` also when the module comes into the program only through another module. In our own repository the gate `declared-by-hand` lets the list `facts/declared-by-hand.tsv` only get shorter. Planned: from `v0.5.166` the compiler refuses it when the function is defined in a module of the program; the rest is refused when `cx`, `cx-pkgs` and `moltbaby` have none left |
 | No `-include` CLI option | Compiler CLI (`unknown option or excess input: -include`) |
 | C99 code behind `.c` modules (`#pragma cx module`, `#pragma cx export`), reached only via `#pragma cx use` | The compiler from `v0.5.161`, with `tools/check-c-modules.cx` (`plans/c-modules.md`) |
-| `.cx` code is safe by default | In part. A file with `#pragma cx safe` is checked in every build. Since `v0.5.163` `cx check` looks at every `.cx` file, warns about what it proves wrong and counts what it cannot prove (`tools/check-default-safety.cx`). An ordinary build says nothing yet: `v0.5.165` brings the warning to ordinary builds, a later release refuses (`plans/p7-safety-design.md`) |
+| `.cx` code is safe by default | In part. A file with `#pragma cx safe` is checked in every build. Since `v0.5.163` `cx check` looks at every `.cx` file, warns about what it proves wrong and counts what it cannot prove (`tools/check-default-safety.cx`). Since `v0.5.165` an ordinary build gives these warnings, too (`tools/check-build-safety.cx`); it can be silent behind some macros. A later release refuses (`plans/p7-safety-design.md`) |
 | No user-facing inline assembly, `.s` assembler, `-S`, or `-c` | Compiler front end / CLI |
 | Tape is the only back end on all six targets | Compiler build + `tools/check-backend-split.cx` |
 | No silent wrong values (D3) across six targets | `tools/check-diff-oracle.cx`, `tools/check-syntax-matrix.cx`, `tools/check-tcc-oracle.cx`, native 6-target CI |
 | Byte-identical self-host reproducibility (`g2 == g3`) | `tools/prepush-gates.cx` (`selfhost`, `tape-selfhost`) |
 | `std/` and `pkgs/` pinned via `std.lock.tsv` (no hand-maintained copies in `cx`) | `tools/check-std-lock.cx` (`std-lock-gate`) |
 | No external interpreters in product, tools, or CI | `tools/check-no-interpreter.cx` (`no-interpreter`) |
-| No gcc and no clang in our own work: building, testing, measuring (`plans/own-tools-only.md`) | Nobody yet. Planned: a table that only gets shorter from `v0.5.164`; our checks, the seed and the expected results by our own means in `v0.5.165`, and from its end a gate that refuses them. The one exception is the product `cx-gcc.com` and `cx-clang.com` |
+| No gcc and no clang in our own work: building, testing, measuring (`plans/own-tools-only.md`) | `tools/check-no-foreign-cc.cx`, since `v0.5.165`: it reads the whole tree and refuses a call of gcc, clang or MSVC; no exception is left. The one exception is the product `cx-gcc.com` and `cx-clang.com` |
 | Documentation matches live tree | `tools/check-doc-state.cx` (`doc-state`) |
 
 ## 2. Repository map
