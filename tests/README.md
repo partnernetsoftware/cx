@@ -43,6 +43,14 @@ When a batch of checks may move from the third to the first: `plans/process/orch
 `lang` and the layer of the change first, on the local machine. Then the emulated targets. Then the lane with
 the native targets. `self`, `speed` and `real` before a landing. The whole table before a release.
 
+**The compiler itself as a Windows program, before a push.** A change of the code that starts a program, passes on its exit status, or works with files and temporary
+directories (`src/cx_host_v2_*.cx` first of all) is tried in `cx-win32` on the local machine: build the compiler for win/x86_64, then let that `cx.exe` run small
+programs. At least: a normal exit, a negative exit status, a crash, a program that does not exist, an argument with spaces, much output. `cx-win32` passes on the low 8 bits
+of the status, so -5 is 251 there and the crash code 0xc0000005 is 5. Status 125 means that `cx-win32` lacks something: it is printed as `NOT RUN`, never as a pass.
+
+On 2027-01-01 a version of the compiler gave 127 for both, and only the hosted Windows jobs saw it. In `cx-win32` the same two programs show it in less than 0.2 seconds
+each. This screen finds faults early; the receipt still comes from the real system.
+
 ## Known gaps
 
 - The `cx` layer is thin for its weight: 14 of 367 gates. C modules, whole-module aliases and the refusal of `#include`
