@@ -92,3 +92,19 @@ An error of the front end that all of these miss is possible. If a wrong value i
 ## Not covered yet
 
 `cx-pkgs` names gcc or clang in 25 files (its fuzzer compares against gcc in `ports-native.yml`). That repository is led by the cx project, which decides the order there.
+
+## When v0.5.158 stops building our sources
+
+Settled on 2027-01-01. v0.5.158 knows no C modules, so 48 functions declared by hand stay in `src/` as long as it has to build them
+(`facts/declared-by-hand.tsv`, rows that end before v0.5.167). Three uses hold it there: the pair of releases in `tools/check-ddc.cx`, the
+speed of the self build in `tools/check-tape-d6.cx`, and the instruction count in `tools/check-tape-self-ir.cx`. They end in the first days of v0.5.166, in this order:
+
+1. **v0.5.163 takes the place**, for all three. It has its row in `facts/bootstrap-anchor.tsv`, so gcc, clang and v0.5.158 came to the same file as it did.
+2. **One last run side by side**, on the frozen commit of v0.5.165: v0.5.158 and v0.5.163 each build it, and the third generation is the
+   same file. Its hash is written into the anchor table. After that v0.5.158 builds no newer source.
+3. **The limits move by measurement and get no looser.** Both releases are measured on that commit, on one machine, on one day. New limit = old limit x (ratio
+   with v0.5.163 / ratio with v0.5.158), rounded down. A compiler that the old limit refuses on that commit is refused by the new one as well.
+4. **Each of the three shows once that it still goes red** with the new reference.
+5. Only then the 38 functions of `src/cxmod.c` and the 10 of Windows leave the list.
+
+`facts/old-release.tsv` is not changed for everybody: what v0.5.158 does without building our sources (small programs, timing, the trading corpus) stays.

@@ -144,7 +144,8 @@ Historical releases through `v0.5.155` are archived in `release/notes-v*.md` and
 | v0.5.168 | Planned: the shared compiler on macOS and Windows, and faster code from Tape, measured on the compiler itself and on the Lean checker of `cx-pkgs`, which needs 25 to 30 minutes for mathlib where the same source built with `gcc -O2` needs 12 | The rules of `plans/track-l-thin-slices.md`, section 1, on all five slices |
 | v0.6 | Aim: `cx.com` ships with one shared compiler and runs a delivered `.tape` file; start parts in machine code follow routine by routine | The checker, the contract and the shared compiler above are done |
 
-A version has one theme. The refusal of functions declared by hand (rule A6) comes in two parts: v0.5.166 refuses a function that is
+A version has one theme. Beside it each version closes lines of memory safety and of modules; which ones stands in `plans/p7-safety-design.md`, section 11, and
+`plans/c-modules.md`, section E. The refusal of functions declared by hand (rule A6) comes in two parts: v0.5.166 refuses a function that is
 defined in a module of the program; the rest has no fixed version and comes with the first
 release after `cx`, `cx-pkgs` and `moltbaby` have none left, together with modules for the six names that `.cx` files reach on
 macOS without one (`gettimeofday`, `statfs`, `sysctl`, `sysctlbyname`, `sysctlnametomib`, `malloc_zone_from_ptr`). A repair of a

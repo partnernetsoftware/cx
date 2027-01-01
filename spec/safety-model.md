@@ -492,12 +492,20 @@ warns, with file and line, only of what it can prove: `CXM-E293` where no path t
 a path without the write needs no other choice than whether the write runs;
 `CXM-E292`; and a use after free or a double free under the same rule. Everything else is not
 proven either way and silent: no warning does not mean no fault. `cx check` ends
-with the number of such places in the files it was given, and
+with the number of reads of locals that are not proven to have a value, in the files it was given, and
 `cx check --unproven FILE` lists each with file and line. It also names each function
 that returns an owned block without `#pragma cx owns`: that is no fault, so it is not
 counted, and `cx check` alone does not say it. Modules below `CX_PKGS`,
 or below `repos/cx-pkgs` in the home directory, are silent when a program uses them,
 also through a link; they warn when `cx check` is given the file itself.
+
+What is followed for a released pointer is the name of a local variable in the function that releases it: `free(p)`, then
+a use of `p` or a second release, on every path and round a loop. Not followed, in no mode of the static check, are these
+(measured on 2027-01-01): `p` is released by another function of the program; `p` was copied to `q`, or `q = p + 1`, and one of them is
+released and the other used; the pointer stands in a member of a structure, in an element of an array, or in a file-scope variable;
+`realloc(p, n)` succeeded and `p` is used. Such a program gets no message, also in a file with `#pragma cx safe`, and the
+number that `cx check` prints does not count these places: it counts reads of locals whose first value is not proven. `cx run
+--check` stops at each of these uses with `heap-uaf` or `heap-uaf-after-realloc` when the run reaches it.
 
 Preserved invariant: A byte in the definite set has been initialized on
 every represented path. For other bytes, a successful shadow check

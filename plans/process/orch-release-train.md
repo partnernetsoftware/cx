@@ -43,3 +43,30 @@ and one (an arm64 build about 3 % slower) only by a measurement on arm64. No rel
 What an emulator says is marked `EMULATED` and is never a receipt: a green screen permits a push and nothing else; a difference between the screen and the hosted run is
 reported to the owner of the emulator. The table of CI telemetry above gets two more columns, hosted runs per release and red runs that the screen would have found;
 they say whether this section works.
+
+## A batch of macOS checks leaves the lane
+
+The layers are named in `tests/README.md`. A batch is a fixed list of cases. It may run on `cx-darwin` instead of a hosted Mac **in the lane of a train** when all of this holds:
+
+1. Ten runs in a row, on ten different heads of the compiler, gave the same exit code and the same output for every case as a real Mac with the same program. A case that
+   did not start, or called a function that `cx-darwin` does not have, is not the same.
+2. At least three faults that a real Mac found earlier are put back one at a time, and the batch turns red on `cx-darwin` for each.
+3. The batch does not ask about time, threads, signals, memory order of arm64, loading, signing or limits of the system. Those stay on a real Mac.
+
+After the move the real Mac still runs the whole batch on every head of the version branch, and on the freeze commit, the tag and `main` it is green on that exact commit first.
+A lane that is green through `cx-darwin` lets a train land and is still no receipt; the next train waits until the real Mac is green on the landed head.
+One difference between the two sends the batch back, and the ten runs start again. When our machine is offline the batch runs on a hosted Mac; it is never skipped.
+
+Measured on 2027-01-01 over the last 12 or 13 finished runs of each job: `macos-arm64` waited 3 seconds in the middle (at most 163) and `macos-x86_64` 10 (at most 180); `linux-x86_64` takes the longest, 370 to
+838 seconds of work. So in this repository the move saves little waiting today. Its use is that a fault is seen before the push. No batch has moved, and none has a version yet.
+
+## Dates of known faults
+
+A row in a list of exceptions (a known fault, a test that does not run, a raised limit, a declaration that waits) says when it ends. A date that is only moved on hides
+the fault: in `cx-pkgs` the row of `ports/curl/tests/check-curl.cx` got 14 different dates between 2026-12-15 and 2027-01-01, one with almost every new compiler.
+
+1. Every row names the cause, one person or seat, and the version in which it ends. "Still fails" is not a cause.
+2. The date is moved once at most, and the change that moves it says what was tried since. After that the row is repaired, or the test is removed
+   with its reason, or the row becomes a lasting limit that the documents name. The change of the compiler version in `cx-pkgs` does not move dates.
+3. When a version opens, its scope page lists the rows that end in it, each with a seat.
+4. At the freeze the page says for each of them: repaired, removed, or a lasting limit.
