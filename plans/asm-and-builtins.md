@@ -141,6 +141,36 @@ As of `50b27505`, `cx` implements the following behavior across its backends:
   - **Negative control**: Inject a 1-byte mutation in the intrinsic or canary buffer -> differential harness must fail non-zero.
 - **User-visible change**: Programs running on the Tape backend (`--via-tape`) get native-speed memory and SHA-256 primitives automatically without writing target-specific assembly, while preserving byte-identical builds across machines.
 
+### 3.1 Short copies of a constant length (x86_64, planned for v0.5.167)
+
+**Today.** `src/cx_lower_x64.cx` makes `rep movsb` of every `.memcpy`, whatever its length. Measured on 2027-01-01 on a Skylake Xeon
+with v0.5.165: `memcpy(b, a, 8)` takes 13 ns, and about 33 ns when the target lies 8 or 16 bytes behind the source, as two
+locals often do. Eight releases from v0.5.115 to v0.5.165 take 12 to 16 ns in the first case, so it is no regression. A program
+that turns a double into 64 bits with `memcpy`, the way C prescribes, pays this each time: in the JavaScript engine of
+`cxbun` a plain loop became twice as fast when only that was written in another way.
+
+**Change.** When the length is a constant from 0 to 64, the lowering writes plain loads and stores. A length known only at run time and
+a longer constant stay as they are. The same for `.memset` only if a measurement shows a gain.
+
+**Kept as it is.**
+
+- The result of the call is the target, and both arguments are evaluated once, also for length 0.
+- `__cx_move_forward`, with which the runtime builds `memmove`, relies on a copy from low to high addresses. It keeps `rep movsb`, or the
+  short form loads everything before it stores anything.
+- No instruction beyond SSE2, and the same code on every build host.
+
+**Done when.**
+
+| What | Measure |
+|---|---|
+| Speed | `memcpy` of 8 constant bytes takes at most 2 ns on the host of the measurement above, in both positions |
+| Result | Every length from 0 to 65, every alignment from 0 to 15 of source and target, with guard bytes before and behind: equal to a copy byte by byte, on all targets with x86_64 |
+| `memmove` | Its overlap cases pass in both directions |
+| Cost | The instructions of the fixed sources and the size of `cx.com` do not grow; the self-build is measured before and after |
+| A check that can fail | One mutant in the short form (a length off by one) is killed by the case above |
+
+arm64 copies in blocks and has not been measured for short lengths; the first step there is the same measurement.
+
 ---
 
 ## 4. Track C: Out of Plan (Reopened Only by Chairman Decision)
