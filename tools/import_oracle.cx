@@ -3,6 +3,7 @@
 #pragma cx export import_oracle_run
 #pragma cx use sys.fs
 #pragma cx use gate_tmp
+#pragma cx use ref_record
 
 typedef struct {
     char name[128];
@@ -122,15 +123,14 @@ static int import_load_rskip(const char *table, ImportCase *cases, int n) {
     return ok;
 }
 
-/* cx -E retains its macro-definition trace; cc -E -P does not. Drop only
- * those trace directives, then compare preprocessing tokens, not whitespace. */
-static const char *pp_skip(const char *p, int trace, int *line_start) {
+/* Omit the macro-definition trace, comments and whitespace from the token stream. */
+static const char *pp_skip(const char *p, int *line_start) {
     for (;;) {
         while (*p && isspace((unsigned char)*p)) {
             if (*p == '\n') *line_start = 1;
             p++;
         }
-        if (trace && *line_start && (*p == '#')) {
+        if (*line_start && *p == '#') {
             const char *q = p + 1;
             while (*q == ' ' || *q == '\t') q++;
             if (!strncmp(q, "define", 6) && (q[6] == ' ' || q[6] == '\t')) {
@@ -178,20 +178,20 @@ static size_t pp_token(const char *p) {
     return 1;
 }
 
-static int pp_equal(const char *ref, const char *cx, const char *name, int *has_main) {
-    int rline = 1, cline = 1;
-    for (int i = 1; ; i++) {
-        ref = pp_skip(ref, 0, &rline); cx = pp_skip(cx, 1, &cline);
-        size_t r = pp_token(ref), c = pp_token(cx);
-        if (r != c || memcmp(ref, cx, r)) {
-            printf("DIFF %s pp token=%d cc='%.*s' cx='%.*s'\n", name, i,
-                   r > 60 ? 60 : (int)r, ref, c > 60 ? 60 : (int)c, cx);
-            return 0;
-        }
-        if (!r) return 1;
-        if (r == 4 && !memcmp(ref, "main", 4)) *has_main = 1;
-        ref += r; cx += c;
-        rline = 0; cline = 0;
+static int pp_tokens(const char *p, char *out, size_t cap, int *has_main) {
+    int line = 1;
+    size_t used = 0;
+    for (;;) {
+        p = pp_skip(p, &line);
+        size_t n = pp_token(p);
+        if (!n) { out[used] = 0; return 0; }
+        if (used) out[used++] = ' ';
+        if (n >= cap - used) return -1;
+        memcpy(out + used, p, n);
+        used += n;
+        if (n == 4 && !memcmp(p, "main", 4)) *has_main = 1;
+        p += n;
+        line = 0;
     }
 }
 
@@ -255,7 +255,7 @@ static void import_run_free(ImportRun *r) { free(r->out); free(r->err); }
 
 static void import_diag(const char *kind, const char *name, int rr, int cr, const char *out) {
     size_t n = out ? strcspn(out, "\r\n") : 0;
-    printf("%s %s cc_rc=%d cx_rc=%d %.*s\n", kind, name, rr, cr, n > 220 ? 220 : (int)n, out ? out : "");
+    printf("%s %s ref_rc=%d cx_rc=%d %.*s\n", kind, name, rr, cr, n > 220 ? 220 : (int)n, out ? out : "");
 }
 
 static int bad_transport(int rc) { return rc < 0 || rc >= 124; }
@@ -270,92 +270,144 @@ static int import_reject(ImportCase *c, int rr, int cr, const char *diagnostic, 
     return ERROR;
 }
 
-static int import_case(ImportCase *c, const char *dir, const char *cc, const char *cx,
-                       char *ref_exe, char *cx_exe, int pp, const char *work) {
+#define PP_FACTS "facts/pp-oracle-lnx-x86_64.tsv"
+#define IMPORT_FACTS "facts/ref-import-c.tsv"
+
+typedef struct {
+    RefTable table;
+    int checked, control;
+} PpFacts;
+
+static int pp_match(PpFacts *facts, const ImportCase *c, const char *stream, int rc,
+                    const char *data, size_t len, const char *work) {
+    char id[160];
+    snprintf(id, sizeof id, "%s:%s", c->name, stream);
+    const char *status = c->refusal[0] ? "REFUSE" : "PASS";
+    const char *note = c->refusal[0] ? (c->ref_reject ? "both" : "cx") : "";
+    const RefRow *row = rr_find(&facts->table, id);
+    if (!row || strcmp(row->status, status) || strcmp(row->match_mode, "EXACT") ||
+        strcmp(row->note, note) || rr_match(row, rc, data, len)) {
+        printf("DIFF %s rc=%d bytes=%zu\n", id, rc, len);
+        return 0;
+    }
+    facts->checked++;
+    if (!facts->control && len && !strcmp(stream, "tokens")) {
+        char path[512];
+        if (cx_fmt(path, sizeof path, "%s/pp.tsv", work) || strlen(path) + 7 >= sizeof path) return 0;
+        int failed = rr_write(&facts->table, path) || rr_tamper_byte(path, id, rc, data, len);
+        if (unlink(path) || failed) { fprintf(stderr, "REFUSE PP_ORACLE tamper control\n"); return 0; }
+        facts->control = 1;
+    }
+    return 1;
+}
+
+static int pp_case(ImportCase *c, char *src, const char *cx, char *exe, const char *work, PpFacts *facts) {
+    char *pre[] = {(char *)cx, "-E", src, NULL};
+    char *build[] = {(char *)cx, src, "-o", exe, NULL};
+    char *run[] = {exe, NULL};
+    ImportRun x;
+    import_run(pre, &x, work);
+    char tokens[4096];
+    int has_main = 0, result = NONE;
+    if (bad_transport(x.rc)) {
+        import_diag("ERROR pp-transport", c->name, c->ref_reject, x.rc, x.err);
+        result = ERROR;
+    } else if (memchr(x.out, 0, x.len) || pp_tokens(x.out, tokens, sizeof tokens, &has_main)) {
+        printf("DIFF %s invalid token stream\n", c->name);
+        result = DIFF;
+    } else {
+        int match = pp_match(facts, c, "tokens", x.rc, tokens, strlen(tokens), work);
+        if (!pp_match(facts, c, "diagnostic", x.rc, x.err, x.errlen, work)) match = 0;
+        if (x.rc && match) {
+            /* pp_match checked the recorded rejection class against the manifest. */
+            result = import_reject(c, c->ref_reject, x.rc, x.err, 1);
+        }
+        else if (!has_main) result = SAME;
+        if (!match) result = DIFF;
+    }
+    import_run_free(&x);
+    if (result != NONE) return result;
+
+    import_run(build, &x, work);
+    if (x.rc) result = bad_transport(x.rc) ? ERROR : import_reject(c, 0, x.rc, x.err, 0);
+    import_run_free(&x);
+    if (result != NONE) return result;
+    import_run(run, &x, work);
+    if (bad_transport(x.rc)) {
+        import_diag("ERROR runtime", c->name, 0, x.rc, x.err);
+        result = ERROR;
+    } else {
+        int match = pp_match(facts, c, "stdout", x.rc, x.out, x.len, work);
+        if (!pp_match(facts, c, "stderr", x.rc, x.err, x.errlen, work)) match = 0;
+        result = match ? SAME : DIFF;
+        if (match) printf("SAME_RUN %s rc=%d\n", c->name, x.rc);
+    }
+    import_run_free(&x);
+    return result;
+}
+
+static int import_case(ImportCase *c, const char *dir, const char *cx, char *exe,
+                       PpFacts *facts, const char *work, int pp) {
     char src[256];
     int sl = snprintf(src, sizeof src, "%s/%.127s", dir, c->name);
     if (sl < 0 || (size_t)sl >= sizeof src) return ERROR;
-    ImportRun r, x;
-    int result;
-    if (pp) {
-        char *rv[] = {(char *)cc, "-w", "-E", "-P", src, NULL};
-        char *cv[] = {(char *)cx, "-E", src, NULL};
-        import_run(rv, &r, work); import_run(cv, &x, work);
-        int has_main = 0;
-        if (bad_transport(r.rc) || bad_transport(x.rc)) { import_diag("ERROR pp-transport", c->name, r.rc, x.rc, x.err); result = ERROR; }
-        else if (x.rc) result = import_reject(c, r.rc, x.rc, x.err, 1);
-        else if (r.rc) { import_diag("DIFF pp-accepted-reference-rejection", c->name, r.rc, x.rc, r.err); result = DIFF; }
-        else if (memchr(r.out, 0, r.len) || memchr(x.out, 0, x.len)) {
-            printf("DIFF %s pp embedded NUL in compiler output\n", c->name);
-            result = DIFF;
-        } else if (!pp_equal(r.out, x.out, c->name, &has_main)) result = DIFF;
-        else result = has_main ? NONE : SAME;
-        import_run_free(&r); import_run_free(&x);
-        if (result != NONE) return result;
-    }
-
-    char *rv[] = {(char *)cc, "-w", "-std=gnu11", src, "-lm", "-o", ref_exe, NULL};
-    char *cv[] = {(char *)cx, src, "-o", cx_exe, NULL};
-    import_run(rv, &r, work);
-    if (c->skip[0]) {
-        if (r.rc == 1 && strstr(r.err, c->skip)) { printf("SKIP %s (%s)\n", c->name, c->skip); result = SKIP; }
-        else { import_diag("SKIP_STALE", c->name, r.rc, -1, r.err); result = ERROR; }
-        import_run_free(&r);
-        return result;
-    }
-    if (r.rc) { import_diag("REF_ERROR", c->name, r.rc, -1, r.err); import_run_free(&r); return ERROR; }
-    import_run_free(&r);
+    if (pp) return pp_case(c, src, cx, exe, work, facts);
+    const RefRow *row = rr_find(&facts->table,c->name);
+    const char *reason = c->skip[0] ? c->skip : c->rskip;
+    if (!row || strcmp(row->status,*reason ? "SKIP" : "PASS") || strcmp(row->note,reason) ||
+        strcmp(row->match_mode,"EXACT") || row->exit_code != !!c->skip[0]) return ERROR;
+    facts->checked++;
+    ImportRun x;
+    char *cv[] = {(char *)cx, src, "-o", exe, NULL};
     import_run(cv, &x, work);
+    if (c->skip[0]) {
+        int valid = x.rc == 1 && row->expected[0] && (strstr(x.err,row->expected) || strstr(x.out,row->expected));
+        if (valid) printf("SKIP %s (%s)\n",c->name,c->skip);
+        else import_diag("SKIP_STALE",c->name,1,x.rc,x.err);
+        import_run_free(&x);
+        return valid ? SKIP : ERROR;
+    }
     if (x.rc) {
-        result = bad_transport(x.rc) ? ERROR : import_reject(c, 0, x.rc, x.err, 0);
-        if (bad_transport(x.rc)) import_diag("ERROR cx-build-transport", c->name, 0, x.rc, x.err);
+        int result = bad_transport(x.rc) ? ERROR : import_reject(c,0,x.rc,x.err,0);
+        if (bad_transport(x.rc)) import_diag("ERROR cx-build-transport", c->name,0,x.rc,x.err);
         import_run_free(&x);
         return result;
     }
     import_run_free(&x);
-
-    char *r_run[5] = {ref_exe, NULL, NULL, NULL, NULL};
-    char *c_run[5] = {cx_exe, NULL, NULL, NULL, NULL};
-    if (!strcmp(c->name, "win-ffi-pread.c")) { r_run[1] = src; c_run[1] = src; }
-    if (!strcmp(c->name, "posix-tz.c")) {
-        r_run[1] = c_run[1] = "2024-01-01 00:00:00 +0000 UTC";
-        r_run[2] = c_run[2] = "2024-07-01 00:00:00 +0000 UTC";
-        r_run[3] = c_run[3] = "00";
+    char *av[5] = {exe,0,0,0,0};
+    if (!strcmp(c->name,"win-ffi-pread.c")) av[1] = src;
+    if (!strcmp(c->name,"posix-tz.c")) {
+        av[1] = "2024-01-01 00:00:00 +0000 UTC";
+        av[2] = "2024-07-01 00:00:00 +0000 UTC";
+        av[3] = "00";
     }
-    import_run(r_run, &r, work); import_run(c_run, &x, work);
-    if (c->rskip[0]) {
-        if (!bad_transport(r.rc) && r.rc != 0 && x.rc == 0) {
-            printf("SKIP %s (%s)\n", c->name, c->rskip);
-            result = SKIP;
-        } else {
-            import_diag("ERROR runtime-skip", c->name, r.rc, x.rc, x.rc ? x.err : r.err);
-            result = ERROR;
+    import_run(av,&x,work);
+    if (!x.rc && !strcmp(c->name,"darwin-monotonic.c")) {
+        char *p = strstr(x.out,"\tdelta_ns=");
+        char *end = 0;
+        long ns = p ? strtol(p+10,&end,10) : 0;
+        if (!p || *end != '\t' || ns < 50000000 || ns > 500000000) {
+            import_run_free(&x);
+            return DIFF;
         }
-    } else if (bad_transport(r.rc) || bad_transport(x.rc) || (!pp && r.rc != 0)) {
-        import_diag("ERROR runtime", c->name, r.rc, x.rc, r.rc ? r.err : x.err); result = ERROR;
-    } else {
-        /* The clock probe itself asserts the measured range. Compare all other bytes. */
-        if (!strcmp(c->name, "darwin-monotonic.c") && !r.rc && !x.rc) {
-            char *rd = strstr(r.out, "\tdelta_ns="), *cd = strstr(x.out, "\tdelta_ns=");
-            if (rd && cd) {
-                char *re = strchr(rd + 1, '\t'), *ce = strchr(cd + 1, '\t');
-                if (re && ce) {
-                    memmove(rd, re, strlen(re) + 1); memmove(cd, ce, strlen(ce) + 1);
-                    r.len = strlen(r.out); x.len = strlen(x.out);
-                }
-            }
-        }
-        result = r.rc == x.rc && r.len == x.len && r.errlen == x.errlen &&
-                 !memcmp(r.out, x.out, r.len) && !memcmp(r.err, x.err, r.errlen) ? SAME : DIFF;
-        if (result == SAME) printf("SAME_RUN %s rc=%d\n", c->name, r.rc);
-        if (result == DIFF) {
-            printf("DIFF %s runtime cc_rc=%d cx_rc=%d cc_stdout=%zu cx_stdout=%zu cc_stderr=%zu cx_stderr=%zu\n",
-                   c->name, r.rc, x.rc, r.len, x.len, r.errlen, x.errlen);
-            fwrite(r.out, 1, r.len, stdout); fwrite(x.out, 1, x.len, stdout);
-            fwrite(r.err, 1, r.errlen, stdout); fwrite(x.err, 1, x.errlen, stdout);
-        }
+        memmove(p,end,strlen(end)+1);
+        x.len -= end-p;
     }
-    import_run_free(&r); import_run_free(&x);
+    /* rr_match ignores SKIP rows; a runtime skip still has a pinned cx result. */
+    int result = bad_transport(x.rc) ? ERROR :
+        x.rc || x.errlen || x.len != strlen(row->expected) || memcmp(x.out,row->expected,x.len) ? DIFF :
+        c->rskip[0] ? SKIP : SAME;
+    if (result == SAME && x.len && !facts->control) {
+        char path[1100];
+        snprintf(path,sizeof path,"%s/import.tsv",work);
+        if (rr_write(&facts->table,path) || rr_tamper_byte(path,c->name,x.rc,x.out,x.len)) result = ERROR;
+        else facts->control = 1;
+        unlink(path);
+    }
+    if (result == SAME) printf("SAME_RUN %s rc=%d\n",c->name,x.rc);
+    else if (result == SKIP) printf("SKIP %s (%s)\n",c->name,c->rskip);
+    else import_diag("DIFF runtime",c->name,0,x.rc,x.errlen ? x.err : x.out);
+    import_run_free(&x);
     return result;
 }
 
@@ -370,23 +422,30 @@ static int import_main(int argc, char **argv, ImportCase *cases, int n, int pp) 
     for (int i = 0; i < n; i++) if (!cases[i].indexed) {
         fprintf(stderr, "REFUSE %s unregistered %s\n", suite, cases[i].name); return 2;
     }
-    const char *cc = getenv("CC");
-    if (!cc || !*cc) cc = "cc";
     const char *tmp = getenv("TMPDIR");
     if (!tmp || !*tmp) tmp = "/tmp";
-    char work[1024], ref_exe[1050], cx_exe[1050];
+    char work[1024], cx_exe[1050];
     int len = snprintf(work, sizeof work, "%s/cx-import.XXXXXX", tmp);
     if (len < 0 || (size_t)len >= sizeof work || setenv("TZ", "UTC0", 1) ||
         setenv("LC_ALL", "C", 1) || !mkdtemp(work)) {
         fprintf(stderr, "REFUSE %s scratch or environment\n", suite); return 2;
     }
-    snprintf(ref_exe, sizeof ref_exe, "%s/ref", work);
     snprintf(cx_exe, sizeof cx_exe, "%s/cx", work);
+    PpFacts facts = {0};
+    const char *path = pp ? PP_FACTS : IMPORT_FACTS;
+    if (rr_load(&facts.table,path) || strcmp(facts.table.target,"lnx/x86_64") ||
+        strcmp(facts.table.commit_sha,"7d1f45b7cb0439e325c8c931171eaaf3a0c21b0b") ||
+        strcmp(facts.table.run_id,pp ? "52994395363" : "0")) {
+        fprintf(stderr,"REFUSE %s record %s\n",suite,path);
+        rr_free(&facts.table);
+        rmdir(work);
+        return 1;
+    }
     int counts[6] = {0};
     int stale = 0, allowed = 0, known = 0;
     for (int i = 0; i < n; i++) {
         ImportCase *c = &cases[i];
-        int result = import_case(c, dir, cc, argv[1], ref_exe, cx_exe, pp, work);
+        int result = import_case(c,dir,argv[1],cx_exe,&facts,work,pp);
         counts[result]++;
         if (result == SAME) printf("SAME %s\n", c->name);
         if (c->refusal[0]) {
@@ -394,8 +453,12 @@ static int import_main(int argc, char **argv, ImportCase *cases, int n, int pp) 
             if (c->hit != 1) { printf("REFUSE_STALE %s hits=%d\n", c->name, c->hit); stale++; }
             else known++;
         }
-        unlink(ref_exe); unlink(cx_exe);
+        unlink(cx_exe);
     }
+    int invalid = !facts.control || facts.checked != facts.table.nrows;
+    printf("%s_RECORD checked=%d rows=%d tamper=%s\n",suite,facts.checked,facts.table.nrows,
+           facts.control ? "PASS" : "FAIL");
+    rr_free(&facts.table);
     if (rmdir(work)) { fprintf(stderr, "REFUSE %s scratch cleanup %s\n", suite, work); return 2; }
     int accounted = counts[SAME] + counts[DIFF] + counts[REJECT] + counts[SKIP] + counts[ERROR];
     int unexpected = counts[REJECT] - known;
@@ -404,7 +467,7 @@ static int import_main(int argc, char **argv, ImportCase *cases, int n, int pp) 
     printf("%s_REFUSE_RATCHET expected=%d actual=%d unexpected=%d stale=%d\n", suite,
            allowed, counts[REJECT], unexpected, stale);
     printf("%s_PARITY accounted=%d dir_files=%d\n", suite, accounted, n);
-    return accounted != n || counts[DIFF] || counts[ERROR] || unexpected || stale ? 1 : 0;
+    return invalid || accounted != n || counts[DIFF] || counts[ERROR] || unexpected || stale ? 1 : 0;
 }
 
 /* One command line of -E: the arguments after the target, the exit status, and what the text has to keep. */

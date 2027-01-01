@@ -91,7 +91,7 @@ For every silent wrong value or crash, the same round also:
 ## 5. Gates
 
 - Before every push to `vX.Y.Z`: `tools/prepush-gates.cx` over `facts/prepush-gates.tsv` (the same
-  table CI uses): self-host g2==g3, C-bootstrap with host cc, 6-target cross gen, diff oracle,
+  table CI uses): self-host g2==g3, two old releases against each other (`ddc`), 6-target cross gen, diff oracle,
   syntax matrix, TCC oracle, real corpus, moltbaby compile sweep, conform, std pin, ratchets,
   tool caps. One command window is 90 s; split or parallelise, never raise the limit.
 - Also required before every push, outside the shared CI/full window:

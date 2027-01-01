@@ -1,52 +1,5 @@
-/* C oracle, not part of the compiler. The bridge arm links only the code
- * section and the import slots. Build with -fno-builtin on both arms. */
-#ifdef P9_BRIDGE
-typedef __SIZE_TYPE__ size_t;
-typedef long ssize_t;
-typedef struct stream FILE;
-typedef struct directory DIR;
-struct dirent;
-#ifdef P9_DARWIN
-typedef unsigned clockid_t;
-#else
-typedef int clockid_t;
-#endif
-struct timespec { long tv_sec, tv_nsec; };
-#define CLOCK_REALTIME 0
-#define P9(key, ret, args) extern ret key args __attribute__((visibility("hidden")));
-#define P9_DATA(key, type) extern type *slot_##key(void) __attribute__((visibility("hidden")));
-#include "imports.h"
-#define stdout (*slot_stdout())
-#define errno (*__cx_errno_ptr())
-/* What snprintf.cx takes from its caller. */
-#include <stdarg.h>
-typedef __WCHAR_TYPE__ wchar_t;
-#ifdef P9_DARWIN
-#define EILSEQ 92
-#else
-#define EILSEQ 84
-#endif
-/* snprintf.cx tests a conversion letter with strchr; the bridge imports no string search,
- * so a local one stands in. */
-static const char *p9_strchr(const char *s, int c) {
-    for (;; s++) {
-        if (*s == (char)c) return s;
-        if (!*s) return 0;
-    }
-}
-#define strchr p9_strchr
-/* Use the locked cx formatter, not host printf. It is a real variadic
- * function (va_list). */
-#include "snprintf.cx"
-static int print_string(const char *fmt, const char *s) {
-    char text[64];
-    int n = snprintf(text, sizeof text, fmt, s);
-    if (n < 0 || (size_t)n >= sizeof text) return -1;
-    return fwrite(text, 1, n, stdout) == (size_t)n ? n : -1;
-}
-#define printf print_string
-#define ENTRY __attribute__((section(".text.entry")))
-#else
+/* A second candidate, not an oracle. Exercise the same calls through cx's
+ * declarations and variadic formatter as well as the native import slots. */
 #define _DARWIN_C_SOURCE 1
 #define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
@@ -61,15 +14,14 @@ static int print_string(const char *fmt, const char *s) {
 #else
 #define __cx_errno_ptr __errno_location
 #endif
-/* Redeclare against the headers: GCC attributes such as noreturn and const
- * are not part of the call ABI but affect pointer type compatibility. */
+/* Spell out the LP64 type in unnamed prototype arguments. */
+#define size_t unsigned long
 #define P9(key, ret, args) extern ret (key) args;
-#define P9_DATA(key, type) _Static_assert(__builtin_types_compatible_p(__typeof__(key), type), #key);
+#define P9_DATA(key, type) static type p9_##key(void) { return key; }
 #include "imports.h"
+#undef size_t
 _Static_assert(sizeof(struct timespec) == 16 && __builtin_offsetof(struct timespec, tv_nsec) == 8, "timespec");
 _Static_assert(CLOCK_REALTIME == 0 && sizeof(clockid_t) == 4 && sizeof(long) == 8, "clock ABI");
-#define ENTRY
-#endif
 
 #ifdef P9_BINDINGS
 /* nm of this object captures the SDK's exact linkage names (including
@@ -82,7 +34,14 @@ void *bindings[] = {
 #include "imports.h"
 };
 #else
-ENTRY int main(void) {
+static int print_string(const char *fmt, const char *s) {
+    char text[64];
+    int n = snprintf(text, sizeof text, fmt, s);
+    if (n < 0 || (size_t)n >= sizeof text) return -1;
+    return fwrite(text, 1, n, p9_stdout()) == (size_t)n ? n : -1;
+}
+#define printf print_string
+int main(void) {
     const char *mode = getenv("P9_CASE");
     if (!mode) return 1;
     if (!strcmp(mode, "hello")) return puts("hello") < 0;

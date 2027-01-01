@@ -27,6 +27,17 @@ Every gate belongs to one of ten layers. `facts/gate-layers.tsv` gives the layer
 6. **Cases are files** in the folder of their layer, not text inside a tool, when they can stand alone.
 7. **Emulation finds faults early; it does not replace a native run** before a release.
 
+## Where a program of another system runs
+
+One set of words for `cx` and `cx-pkgs` (the owner, 2027-01-01):
+
+1. **The program alone, without an installed system.** `cx-darwin` runs macOS programs and `cx-win32` runs Windows programs on our own Linux machines. `cx-darwin`
+   is our own implementation of the macOS system interface; it is not a virtual machine of macOS and holds no file of it. This comes first, every day.
+2. **A whole machine.** `cxemu` with our own small Linux and Windows images: started once, kept as a snapshot, forked for a test and thrown away.
+3. **The real system.** Hosted runners and the M4. It is the only one that gives a receipt (`AGENTS.md`).
+
+When a batch of checks may move from the third to the first: `plans/process/orch-release-train.md`, "A batch of macOS checks leaves the lane".
+
 ## Order of a change
 
 `lang` and the layer of the change first, on the local machine. Then the emulated targets. Then the lane with

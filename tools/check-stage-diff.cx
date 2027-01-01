@@ -1,7 +1,6 @@
-/* tools/check-stage-diff.cx -- Unit C differential gate: cx (g2) vs gcc.
- * Invokes tools/gen-width-probes.cx (building it via host cc if a .cx source path is given)
- * to generate the corpus from tests/width-axes.tsv, runs BATCH probes as 1 C99 program and
- * SINGLE probes individually against gcc (ABI-matched char signedness), and enforces
+/* Unit C: compile the generator with cx. Compare BATCH and SINGLE values
+ * with the recorded target table, including the generator's skip reasons.
+ * --record explicitly writes a new table from the pinned cx build. Enforce
  * tests/width-known.tsv (strict owner, expiry, no stale rows, no '*' wildcard,
  * pinned KNOWN_BUG, two-run MISCOMPILE_NONDET with deterministic suffix pin, named REFUSE,
  * KNOWN_REFUSE_UNNAMED without CXM- code, and exact count assertions).
@@ -9,7 +8,8 @@
  * Usage: check-stage-diff <cx_bin> <gen_bin_or_cx> <axes_tsv> <known_tsv>
  *        [--target T] [--expect-match N] [--expect-refused N] [--expect-known N] [--expect-nondet N] [--expect-skipped N] [--no-self-test]
  */
-#pragma cx use target_ref
+#pragma cx use target_ref::target_ref_host
+#pragma cx use ref_record
 #pragma cx use sys.env::sy_tmpdir
 #pragma cx use sys.fs::sy_mkdtemp
 #pragma cx use sys.proc
@@ -20,21 +20,41 @@ static int stage_exec(const char *runner, const char *bin, char *buf, size_t cap
     char *out = 0;
     size_t n = 0;
     int rc = cx_runv_timeout(av, 15, &out, &n);
-    if (n >= cap) rc = 1;
+    if (n >= cap || (n && memchr(out, 0, n))) rc = 1;
     else { if (n) memcpy(buf, out, n); buf[n] = 0; }
     free(out);
     return rc;
 }
 
-static int stage_reference(const char *cc, const char *runner, const char *src, const char *bin,
-                           char *buf, size_t cap) {
-    char *av[] = {(char *)cc, "-std=c99", "-O1", "-w", (char *)src, "-o", (char *)bin, runner ? "-static" : 0, 0};
-    char *out = 0;
-    size_t n = 0;
-    int rc = cx_runv_timeout(av, 15, &out, &n);
-    if (rc && n) fwrite(out, 1, n, stderr);
-    free(out);
-    return rc || stage_exec(runner, bin, buf, cap);
+static RefTable table;
+static int recording;
+static const char *sha = "7d1f45b7cb0439e325c8c931171eaaf3a0c21b0b";
+
+static int check_skips(const char *dir, int count) {
+    char path[320], line[512];
+    snprintf(path, sizeof path, "%s/skips.tsv", dir);
+    FILE *f = fopen(path, "rb");
+    if (!f) return 1;
+    int n = 0;
+    while (fgets(line, sizeof line, f)) {
+        char *end = strchr(line, '\n');
+        if (!end || strncmp(line, "SKIP\t", 5)) break;
+        *end = 0;
+        char *id = line + 5, *reason = strchr(id, '\t');
+        if (!reason) break;
+        *reason++ = 0;
+        if (recording) {
+            if (rr_add(&table, id, "SKIP", 0, "EXACT", "", reason)) break;
+        } else {
+            const RefRow *r = &table.rows[n];
+            if (n >= count || strcmp(r->case_id, id) || strcmp(r->status, "SKIP") ||
+                strcmp(r->note, reason) || r->exit_code || r->expected[0] || strcmp(r->match_mode, "EXACT")) break;
+        }
+        n++;
+    }
+    int bad = ferror(f) || n != count || !feof(f);
+    fclose(f);
+    return bad;
 }
 
 #define MAX_KNOWN 512
@@ -47,7 +67,7 @@ typedef struct {
 
 typedef struct {
     char id[96], mode[16], path[320];
-    char gcc_out[128], cx_out[128], cx_out2[128];
+    char cx_out[128], cx_out2[128];
 } ProbeRow;
 
 static KnownRow g_known[MAX_KNOWN];
@@ -137,8 +157,7 @@ static void load_kv(const char *text, int slot) {
             int i;
             for (i = 0; i < g_nprobes; i++) {
                 if (strcmp(g_probes[i].id, k) == 0) {
-                    if (slot == 0) strcpy(g_probes[i].gcc_out, v);
-                    else if (slot == 1) strcpy(g_probes[i].cx_out, v);
+                    if (slot == 1) strcpy(g_probes[i].cx_out, v);
                     else strcpy(g_probes[i].cx_out2, v);
                     break;
                 }
@@ -180,6 +199,7 @@ int main(int argc, char **argv) {
     for (ai = 5; ai < argc; ai++) {
         if (strcmp(argv[ai], "--target") == 0 && ai + 1 < argc) target = argv[++ai];
         else if (strcmp(argv[ai], "--no-self-test") == 0) run_self = 0;
+        else if (strcmp(argv[ai], "--record") == 0) recording = 1;
         else if (strcmp(argv[ai], "--expect-match") == 0 && ai + 1 < argc) exp_match = atoi(argv[++ai]);
         else if (strcmp(argv[ai], "--expect-refused") == 0 && ai + 1 < argc) exp_refused = atoi(argv[++ai]);
         else if (strcmp(argv[ai], "--expect-known") == 0 && ai + 1 < argc) exp_known = atoi(argv[++ai]);
@@ -188,9 +208,27 @@ int main(int argc, char **argv) {
         else { fprintf(stderr, "REFUSE\tunknown-arg\t%s\n", argv[ai]); return 2; }
     }
 
-    const char *cc = 0, *runner = 0;
+    const char *runner = 0;
     if (strcmp(target, "lnx/x86_64") && strcmp(target, "lnx/arm64")) return 2;
-    if (target_ref_select(target, &cc, &runner)) return 2;
+    if (strcmp(target, target_ref_host())) {
+        if (strcmp(target, "lnx/arm64") || strcmp(target_ref_host(), "lnx/x86_64")) return 2;
+        runner = getenv("QEMU_AARCH64");
+        if (!runner || !*runner) runner = "qemu-aarch64-static";
+    }
+    /* The nightly job covered x86_64 only. Zero denotes no external run.
+       ARM64 PASS means equality with the local cx recording only. */
+    int local_only = !strcmp(target, "lnx/arm64");
+    const char *run_id = local_only ? "0" : "52994395391";
+    if (recording && strcmp(target_ref_host(), "lnx/x86_64")) return 2;
+    char path[128];
+    snprintf(path, sizeof path, "facts/stage-diff-%s.tsv", target + 4);
+    if (recording) {
+        if (rr_init(&table, sha, run_id, target)) return 2;
+    } else if (rr_load(&table, path) || strcmp(table.commit_sha, sha) ||
+               strcmp(table.run_id, run_id) || strcmp(table.target, target)) {
+        fprintf(stderr, "REFUSE\tinvalid-record\t%s\n", path);
+        return 2;
+    }
 
     char today[16];
     if (today_ymd(today) != 0) return 2;
@@ -206,7 +244,7 @@ int main(int argc, char **argv) {
     const char *gen_bin = gen_arg;
     if (ends_with(gen_arg, ".cx")) {
         snprintf(gen_bin_buf, sizeof gen_bin_buf, "%s/gen.bin", tdir);
-        snprintf(cmd, sizeof cmd, "gcc -std=c99 -O1 -Werror=implicit-function-declaration -include include/cx.h -x c '%s' -o '%s' 2>&1", gen_arg, gen_bin_buf);
+        snprintf(cmd, sizeof cmd, "'%s' '%s' -o '%s' 2>&1", cx_bin, gen_arg, gen_bin_buf);
         if (run_cap(cmd, sink, sizeof sink) != 0) {
             fprintf(stderr, "REFUSE\tgen-build-failed\t%s\n", sink);
             cleanup_dir(tdir);
@@ -245,32 +283,25 @@ int main(int argc, char **argv) {
         snprintf(pr->id, sizeof pr->id, "%s", line);
         snprintf(pr->mode, sizeof pr->mode, "%s", t1 + 1);
         snprintf(pr->path, sizeof pr->path, "%s", t2 + 1);
-        pr->gcc_out[0] = 0; pr->cx_out[0] = 0; pr->cx_out2[0] = 0;
     }
     fclose(lf);
+    if (!g_nprobes || skipped < 0 || skipped > RR_MAX_ROWS - g_nprobes ||
+        (!recording && table.nrows != g_nprobes + skipped) || check_skips(tdir, skipped)) {
+        fprintf(stderr, "REFUSE\tprobe-or-skip-count\n");
+        cleanup_dir(tdir);
+        return 2;
+    }
 
-    char batch_c[320], gcc_bin[320], cx_out[320];
+    char batch_c[320], cx_out[320];
     snprintf(batch_c, sizeof batch_c, "%s/batch.c", tdir);
-    snprintf(gcc_bin, sizeof gcc_bin, "%s/batch.gcc", tdir);
     snprintf(cx_out, sizeof cx_out, "%s/batch.cxbin", tdir);
-
-    char *out_gcc = (char *)malloc(131072);
-    char *out_cx = (char *)malloc(131072);
-    char *out_cx2 = (char *)malloc(131072);
-    if (!out_gcc || !out_cx || !out_cx2) {
-        fprintf(stderr, "REFUSE\toom\n");
-        free(out_gcc); free(out_cx); free(out_cx2); cleanup_dir(tdir); return 2;
-    }
-    if (stage_reference(cc, runner, batch_c, gcc_bin, out_gcc, 131072)) {
-        fprintf(stderr, "ORACLE_BATCH_FAIL\n");
-        free(out_gcc); free(out_cx); free(out_cx2); cleanup_dir(tdir); return 2;
-    }
+    char *out_cx = malloc(131072), *out_cx2 = malloc(131072);
     snprintf(cmd, sizeof cmd, "'%s' -O2 -b %s '%s' -o '%s' 2>&1", cx_bin, target, batch_c, cx_out);
-    if (run_cap(cmd, sink, sizeof sink) || stage_exec(runner, cx_out, out_cx, 131072) || stage_exec(runner, cx_out, out_cx2, 131072)) {
+    if (!out_cx || !out_cx2 || run_cap(cmd, sink, sizeof sink) ||
+        stage_exec(runner, cx_out, out_cx, 131072) || stage_exec(runner, cx_out, out_cx2, 131072)) {
         fprintf(stderr, "CX_BATCH_FAIL\t%s\n", sink);
-        free(out_gcc); free(out_cx); free(out_cx2); cleanup_dir(tdir); return 1;
+        free(out_cx); free(out_cx2); cleanup_dir(tdir); return 1;
     }
-    load_kv(out_gcc, 0);
     load_kv(out_cx, 1);
     load_kv(out_cx2, 2);
 
@@ -279,15 +310,20 @@ int main(int argc, char **argv) {
     for (i = 0; i < g_nprobes; i++) {
         ProbeRow *pr = &g_probes[i];
         int ki = find_known(target, pr->id);
+        const RefRow *row = recording ? NULL : &table.rows[skipped + i];
+        char note[128];
+        snprintf(note, sizeof note, "%s%s", pr->mode,
+                 local_only ? "; cx only; host=lnx/x86_64; runner=qemu-aarch64; external=not-compared" : "");
+        if (row && (strcmp(row->case_id, pr->id) || strcmp(row->status, "PASS") ||
+                    strcmp(row->match_mode, "EXACT") || strcmp(row->note, note) ||
+                    row->exit_code || !row->expected[0])) {
+            fprintf(stderr, "REFUSE\tbad-record\t%s\n", pr->id);
+            mismatch++;
+            continue;
+        }
         if (strcmp(pr->mode, "SINGLE") == 0) {
-            char sg[320], sc[320], gbuf[256], cbuf[256], cbuf2[256];
-            snprintf(sg, sizeof sg, "%s/sg_%d", tdir, i);
+            char sc[320], cbuf[256], cbuf2[256];
             snprintf(sc, sizeof sc, "%s/sc_%d", tdir, i);
-            if (stage_reference(cc, runner, pr->path, sg, gbuf, sizeof gbuf)) {
-                fprintf(stderr, "ORACLE_SINGLE_FAIL\t%s\n", pr->id); crash++; continue;
-            }
-            size_t gl = strlen(gbuf); while (gl > 0 && (gbuf[gl - 1] == '\n' || gbuf[gl - 1] == '\r')) gbuf[--gl] = 0;
-            char *gt = strchr(gbuf, '\t'); const char *gv = gt ? (gt + 1) : gbuf;
 
             snprintf(cmd, sizeof cmd, "'%s' -O2 -b %s '%s' -o '%s' 2>&1", cx_bin, target, pr->path, sc);
             int cst = run_cap(cmd, sink, sizeof sink);
@@ -304,7 +340,13 @@ int main(int argc, char **argv) {
                 if (rst != 0) { fprintf(stderr, "CRASH\t%s\t%s\tst=%d\n", target, pr->id, rst); crash++; continue; }
                 size_t cl = strlen(cbuf); while (cl > 0 && (cbuf[cl - 1] == '\n' || cbuf[cl - 1] == '\r')) cbuf[--cl] = 0;
                 char *ct = strchr(cbuf, '\t'); const char *cv = ct ? (ct + 1) : cbuf;
-                if (strcmp(gv, cv) == 0) {
+                if (recording) {
+                    if (!*cv || ki >= 0 || rr_add(&table, pr->id, "PASS", 0, "EXACT", cv, note)) mismatch++;
+                    else match++;
+                    continue;
+                }
+                const char *gv = row->expected;
+                if (!rr_match(row, rst, cv, strlen(cv))) {
                     if (ki >= 0) { fprintf(stderr, "FIXED_STILL_KNOWN\t%s\t%s\tval=[%s]\n", target, pr->id, cv); mismatch++; }
                     else match++;
                 } else if (ki >= 0 && strcmp(g_known[ki].status, "KNOWN_BUG") == 0 && strcmp(g_known[ki].wrong, cv) == 0) {
@@ -315,24 +357,30 @@ int main(int argc, char **argv) {
                     size_t cl2 = strlen(cbuf2); while (cl2 > 0 && (cbuf2[cl2 - 1] == '\n' || cbuf2[cl2 - 1] == '\r')) cbuf2[--cl2] = 0;
                     char *ct2 = strchr(cbuf2, '\t'); const char *cv2 = ct2 ? (ct2 + 1) : cbuf2;
                     if (check_nondet(&g_known[ki], gv, cv, cv2)) miscompile_nondet++;
-                    else { fprintf(stderr, "MISMATCH\t%s\t%s\tnondet-check-failed\tgcc=[%s]\tcx1=[%s]\tcx2=[%s]\n", target, pr->id, gv, cv, cv2); mismatch++; }
+                    else { fprintf(stderr, "MISMATCH\t%s\t%s\tnondet-check-failed\tref=[%s]\tcx1=[%s]\tcx2=[%s]\n", target, pr->id, gv, cv, cv2); mismatch++; }
                 } else {
-                    fprintf(stderr, "MISMATCH\t%s\t%s\tgcc=[%s]\tcx=[%s]\n", target, pr->id, gv, cv); mismatch++;
+                    fprintf(stderr, "MISMATCH\t%s\t%s\tref=[%s]\tcx=[%s]\n", target, pr->id, gv, cv); mismatch++;
                 }
             }
             continue;
         }
         /* BATCH probe */
-        if (strcmp(pr->gcc_out, pr->cx_out) == 0) {
+        if (recording) {
+            if (!pr->cx_out[0] || strcmp(pr->cx_out, pr->cx_out2) || ki >= 0 ||
+                rr_add(&table, pr->id, "PASS", 0, "EXACT", pr->cx_out, note)) mismatch++;
+            else match++;
+            continue;
+        }
+        if (!rr_match(row, 0, pr->cx_out, strlen(pr->cx_out))) {
             if (ki >= 0) { fprintf(stderr, "FIXED_STILL_KNOWN\t%s\t%s\tval=[%s]\n", target, pr->id, pr->cx_out); mismatch++; }
             else match++;
         } else if (ki >= 0 && strcmp(g_known[ki].status, "KNOWN_BUG") == 0 && strcmp(g_known[ki].wrong, pr->cx_out) == 0) {
             known_bug++;
         } else if (ki >= 0 && strcmp(g_known[ki].status, "MISCOMPILE_NONDET") == 0) {
-            if (check_nondet(&g_known[ki], pr->gcc_out, pr->cx_out, pr->cx_out2)) miscompile_nondet++;
-            else { fprintf(stderr, "MISMATCH\t%s\t%s\tnondet-check-failed\tgcc=[%s]\tcx1=[%s]\tcx2=[%s]\n", target, pr->id, pr->gcc_out, pr->cx_out, pr->cx_out2); mismatch++; }
+            if (check_nondet(&g_known[ki], row->expected, pr->cx_out, pr->cx_out2)) miscompile_nondet++;
+            else { fprintf(stderr, "MISMATCH\t%s\t%s\tnondet-check-failed\tref=[%s]\tcx1=[%s]\tcx2=[%s]\n", target, pr->id, row->expected, pr->cx_out, pr->cx_out2); mismatch++; }
         } else {
-            fprintf(stderr, "MISMATCH\t%s\t%s\tgcc=[%s]\tcx=[%s]\n", target, pr->id, pr->gcc_out, pr->cx_out); mismatch++;
+            fprintf(stderr, "MISMATCH\t%s\t%s\tref=[%s]\tcx=[%s]\n", target, pr->id, row->expected, pr->cx_out); mismatch++;
         }
     }
 
@@ -344,9 +392,18 @@ int main(int argc, char **argv) {
         }
     }
 
-    free(out_gcc); free(out_cx); free(out_cx2);
+    free(out_cx); free(out_cx2);
+    if (!recording && run_self && !mismatch && !crash) {
+        char copy[320];
+        snprintf(copy, sizeof copy, "%s/ref.tsv", tdir);
+        const RefRow *first = &table.rows[skipped];
+        if (rr_write(&table, copy) || rr_tamper_byte(copy, first->case_id, 0, first->expected, strlen(first->expected))) {
+            fprintf(stderr, "SELF_TEST_FAIL tamper-byte\n");
+            mismatch++;
+        }
+    }
     cleanup_dir(tdir);
-    printf("STAGE_DIFF\ttarget=%s\tgcc_abi=default\ttotal=%d\tskipped=%d", target, g_nprobes, skipped);
+    printf("STAGE_DIFF\ttarget=%s\ttotal=%d\tskipped=%d", target, g_nprobes, skipped);
     printf("\tmatch=%d\trefused=%d\tknown_bug=%d", match, refused_ok, known_bug);
     printf("\tmiscompile_nondet=%d\tmismatch=%d\tcrash=%d\tstale=%d\n", miscompile_nondet, mismatch, crash, stale);
     if (mismatch || crash || stale) return 1;
@@ -360,6 +417,12 @@ int main(int argc, char **argv) {
                 match, refused_ok, known_bug, miscompile_nondet, skipped);
         return 1;
     }
+    if (recording) {
+        if (table.nrows != skipped + g_nprobes || rr_write(&table, path)) return 2;
+        rr_free(&table);
+        return 0;
+    }
+    rr_free(&table);
     if (run_self) {
         char stdir[256], tf[320], scmd[1024], ssink[4096], self_buf[512];
         if (sy_mkdtemp(tmp, "cx-sdiff-st-", stdir, sizeof stdir) < 0) return 2;
@@ -375,9 +438,21 @@ int main(int argc, char **argv) {
             self_bin = self_buf;
         }
         int sfail = 0;
+        if (ends_with(gen_arg, ".cx")) {
+            snprintf(gen_bin_buf, sizeof gen_bin_buf, "%s/gen.bin", stdir);
+            snprintf(scmd, sizeof scmd, "'%s' '%s' -o '%s' 2>&1", cx_bin, gen_arg, gen_bin_buf);
+            if (run_cap(scmd, ssink, sizeof ssink)) { cleanup_dir(stdir); return 2; }
+            gen_arg = gen_bin_buf;
+        }
         /* The two wrong-value controls inject a deterministic result for a
            single probe, and the refusal controls a named refusal of another,
            so their coverage does not require a real compiler bug or refusal. */
+        /* The injected executable must also run under the target runner. */
+        snprintf(tf, sizeof tf, "%s/wrong.c", stdir);
+        FILE *fixture = fopen(tf, "wb");
+        if (!fixture) { cleanup_dir(stdir); return 2; }
+        fputs("#include <stdio.h>\nint main(void){puts(\"seed_macro_deref_write\\t7 0\");return 0;}\n", fixture);
+        if (fclose(fixture)) { cleanup_dir(stdir); return 2; }
         char wrong_cx[320];
         snprintf(wrong_cx, sizeof wrong_cx, "%s/wrong-cx", stdir);
         FILE *wrong = fopen(wrong_cx, "wb");
@@ -385,9 +460,9 @@ int main(int argc, char **argv) {
         fprintf(wrong, "#!/bin/sh\n"
                        "case \"$4\" in\n"
                        "*/single_seed_macro_deref_write.c)\n"
-                       "  printf '%%s\\n' '#!/bin/sh' \"printf 'seed_macro_deref_write\\\\t7 0\\\\n'\" > \"$6\" && chmod +x \"$6\";;\n"
+                       "  exec '%s' -O2 -b \"$3\" '%s' -o \"$6\";;\n"
                        "*) exec '%s' \"$@\";;\n"
-                       "esac\n", cx_bin);
+                       "esac\n", cx_bin, tf, cx_bin);
         if (fclose(wrong) != 0) { cleanup_dir(stdir); return 2; }
         char refuse_cx[320];
         snprintf(refuse_cx, sizeof refuse_cx, "%s/refuse-cx", stdir);
@@ -415,7 +490,7 @@ int main(int argc, char **argv) {
         snprintf(scmd, sizeof scmd, "cp '%s' '%s' && printf '%%s\\tseed_macro_deref_write\\tKNOWN_BUG\\t7 1\\tagy1\\t2099-12-31\\n' '%s' >> '%s'", known_p, tf, target, tf);
         if (run_cap(scmd, ssink, sizeof ssink) != 0) { cleanup_dir(stdir); return 2; }
         snprintf(scmd, sizeof scmd, "'%s' '%s' '%s' '%s' '%s' --target '%s' --no-self-test 2>&1", self_bin, wrong_cx, gen_arg, axes_p, tf, target);
-        if (run_cap(scmd, ssink, sizeof ssink) == 0 || !strstr(ssink, "seed_macro_deref_write\tgcc=[7 77]\tcx=[7 0]")) { fprintf(stderr, "SELF_TEST_FAIL st3_pinned_wrong\n"); sfail++; }
+        if (run_cap(scmd, ssink, sizeof ssink) == 0 || !strstr(ssink, "seed_macro_deref_write\tref=[7 77]\tcx=[7 0]")) { fprintf(stderr, "SELF_TEST_FAIL st3_pinned_wrong\n"); sfail++; }
         /* st4: MATCH probe marked KNOWN_BUG must fail with FIXED_STILL_KNOWN */
         snprintf(tf, sizeof tf, "%s/st4.tsv", stdir);
         snprintf(scmd, sizeof scmd, "cp '%s' '%s' && printf '%%s\\tlocal_i32_sub_rw\\tKNOWN_BUG\\t44 96\\tagy1\\t2099-12-31\\n' '%s' >> '%s'", known_p, tf, target, tf);

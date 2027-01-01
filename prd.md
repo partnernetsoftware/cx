@@ -4,11 +4,11 @@
 
 | Field | Value |
 |---|---|
-| Active | `v0.5.164` (in development) |
-| Latest released | `v0.5.163` ([release notes](release/notes-v0.5.163.md)) |
+| Active | `v0.5.165` (in development) |
+| Latest released | `v0.5.164` ([release notes](release/notes-v0.5.164.md)) |
 | Logic arm (`cx.com`) | Active default (`~/.local/share/cx-lgc/<tag>/cx.com`) |
 | NN arm (`cx-nn.com`) | Paused (no active release target) |
-| Spec version | Current (`v0.5.164`; history lives in `release/` and `git log`) |
+| Spec version | Current (`v0.5.165`; history lives in `release/` and `git log`) |
 
 Single source for what cx is, where things are, what is done and what is next. Rules for agents
 are in `AGENTS.md`. Product vision and positioning: `docs/BLUEPRINT.md` (this file wins on
@@ -87,17 +87,17 @@ is improved there once is improved on every target. A correct result comes befor
 | Hard rule | Guarded by |
 |---|---|
 | No `#include` in `.cx` files | The compiler and `cx check` in every `.cx` file, without a list of exceptions from `v0.5.162`; `tools/check-no-include.cx` (`no-include`) in our own repositories (`plans/c-modules.md`) |
-| No function declared by hand in `.cx` files (rule A6 in `plans/c-modules.md`) | Nobody yet. Planned: `cx check` warns from `v0.5.164`; the compiler refuses when `cx`, `cx-pkgs` and `moltbaby` have none left |
+| No function declared by hand in `.cx` files (rule A6 in `plans/c-modules.md`) | In part. `cx check` warns since `v0.5.164`, and since `v0.5.165` also when the module comes into the program only through another module. In our own repository the gate `declared-by-hand` lets the list `facts/declared-by-hand.tsv` only get shorter. Planned: from `v0.5.166` the compiler refuses it when the function is defined in a module of the program; the rest is refused when `cx`, `cx-pkgs` and `moltbaby` have none left |
 | No `-include` CLI option | Compiler CLI (`unknown option or excess input: -include`) |
 | C99 code behind `.c` modules (`#pragma cx module`, `#pragma cx export`), reached only via `#pragma cx use` | The compiler from `v0.5.161`, with `tools/check-c-modules.cx` (`plans/c-modules.md`) |
-| `.cx` code is safe by default | Nobody yet: only a file with `#pragma cx safe` is checked. `v0.5.162` repairs the checker, in `v0.5.163` `cx check` warns about what it proves wrong and counts what it cannot prove, `v0.5.165` brings the warning to ordinary builds, a later release refuses (`plans/p7-safety-design.md`) |
+| `.cx` code is safe by default | In part. A file with `#pragma cx safe` is checked in every build. Since `v0.5.163` `cx check` looks at every `.cx` file, warns about what it proves wrong and counts what it cannot prove (`tools/check-default-safety.cx`). Since `v0.5.165` an ordinary build gives these warnings, too (`tools/check-build-safety.cx`); it can be silent behind some macros. A later release refuses (`plans/p7-safety-design.md`) |
 | No user-facing inline assembly, `.s` assembler, `-S`, or `-c` | Compiler front end / CLI |
 | Tape is the only back end on all six targets | Compiler build + `tools/check-backend-split.cx` |
 | No silent wrong values (D3) across six targets | `tools/check-diff-oracle.cx`, `tools/check-syntax-matrix.cx`, `tools/check-tcc-oracle.cx`, native 6-target CI |
 | Byte-identical self-host reproducibility (`g2 == g3`) | `tools/prepush-gates.cx` (`selfhost`, `tape-selfhost`) |
 | `std/` and `pkgs/` pinned via `std.lock.tsv` (no hand-maintained copies in `cx`) | `tools/check-std-lock.cx` (`std-lock-gate`) |
 | No external interpreters in product, tools, or CI | `tools/check-no-interpreter.cx` (`no-interpreter`) |
-| No gcc and no clang in our own work: building, testing, measuring (`plans/own-tools-only.md`) | Nobody yet. Planned: a table that only gets shorter from `v0.5.164`; our checks and the seed made by cx in `v0.5.165`, the expected results in `v0.5.166`, then a gate that refuses them |
+| No gcc and no clang in our own work: building, testing, measuring (`plans/own-tools-only.md`) | `tools/check-no-foreign-cc.cx`, since `v0.5.165`: it reads the whole tree and refuses a call of gcc, clang or MSVC; no exception is left. The one exception is the product `cx-gcc.com` and `cx-clang.com` |
 | Documentation matches live tree | `tools/check-doc-state.cx` (`doc-state`) |
 
 ## 2. Repository map
@@ -137,15 +137,16 @@ Historical releases through `v0.5.155` are archived in `release/notes-v*.md` and
 
 | Version | Scope | Exit gate |
 |---|---|---|
-| v0.5.163 | Released: `cx check` checks all `.cx` code by default and warns of what it proves wrong; the check no longer grows with the square of the program; a declaration by hand no longer goes round the export list of a module; `--via-tape` is refused | Signed public assets verified |
-| v0.5.164 | Active: the default check of v0.5.163 has to stay quiet for one full release over `cx`, `cx-pkgs` and `moltbaby`; the two C modules that share a struct of a program header by value (KI-159-05); the list of functions that `.cx` files declare by hand, with a warning in `cx check` (rule A6 in `plans/c-modules.md`) | No false warning in the three repositories; the KI-159-05 examples build and give the right values on all six targets; the list for the three repositories is recorded and does not grow |
-| v0.5.165 | Planned, theme "do each thing once": every file is read and scanned once in a run; ordinary builds warn about proved faults, where the front end marks a function and the checker confirms it (`plans/p7-safety-design.md`, section 10). After that the time is measured again and decides which parts of the cache for library modules are built (section "Later", first item). Side work without a change of the source: the counts for the shared compiler | The same program bytes, messages and exit codes as before over `std/`, `pkgs/` and the self build on all six targets; for each cache that is built, the same with and without it, a stale and a damaged entry are both ignored, and a run without entries takes at most 1.05 times as long as before |
+| v0.5.164 | Released: a function that a module keeps to itself is out of reach for `.c` files, too, and is never exchanged for one of the same name in another file; C modules share a structure of a header; `cx check` warns about functions declared by hand | Signed public assets verified |
+| v0.5.165 | Active, theme "do each thing once": every file is read and scanned once in a run; ordinary builds warn about proved faults, where the front end marks a function and the checker confirms it (`plans/p7-safety-design.md`, section 10). After that the time is measured again and decides which parts of the cache for library modules are built (section "Later", first item). Side work without a change of the source: the counts for the shared compiler | The same program bytes, messages and exit codes as before over `std/`, `pkgs/` and the self build on all six targets; for each cache that is built, the same with and without it, a stale and a damaged entry are both ignored, and a run without entries takes at most 1.05 times as long as before |
 | v0.5.166 | Planned, theme "the compiler as one shared Tape", first step: every call of the system goes through one interface with a version; the two Linux slices come from one Tape, as a side file that is not shipped (section "Later", One compiler). With it, as the tool to look at that Tape: `cx` prints the canonical Tape text of a file or of one function | The shared part has no branch on the system it runs on; both slices build the compiler with the same bytes as the shipped one. The printed text of every file of `std/` and of the self build is read back and gives the same machine code; a dense `switch`, a long string and a `section(".text")` object are cases |
 | v0.5.167 | Planned, theme "Tape as a checked contract": a checker for Tape text and `tapebin` (gap G3 of `spec/tape-v1.md`): labels, registers, balance of the expression stack, shape of calls; the calling convention in writing (G1, G2); one defined result for division by zero and conversion of NaN (G4, G5) | Everything that the front end writes for `std/`, `pkgs/` and the self build passes; each class of fault has a case that is refused with its line; the same results on both processors |
 | v0.5.168 | Planned: the shared compiler on macOS and Windows, and faster code from Tape, measured on the compiler itself and on the Lean checker of `cx-pkgs`, which needs 25 to 30 minutes for mathlib where the same source built with `gcc -O2` needs 12 | The rules of `plans/track-l-thin-slices.md`, section 1, on all five slices |
 | v0.6 | Aim: `cx.com` ships with one shared compiler and runs a delivered `.tape` file; start parts in machine code follow routine by routine | The checker, the contract and the shared compiler above are done |
 
-A version has one theme. The refusal of functions declared by hand (rule A6) has no fixed version: it comes with the first
+A version has one theme. Beside it each version closes lines of memory safety and of modules; which ones stands in `plans/p7-safety-design.md`, section 11, and
+`plans/c-modules.md`, section E. The refusal of functions declared by hand (rule A6) comes in two parts: v0.5.166 refuses a function that is
+defined in a module of the program; the rest has no fixed version and comes with the first
 release after `cx`, `cx-pkgs` and `moltbaby` have none left, together with modules for the six names that `.cx` files reach on
 macOS without one (`gettimeofday`, `statfs`, `sysctl`, `sysctlbyname`, `sysctlnametomib`, `malloc_zone_from_ptr`). A repair of a
 wrong value goes into the next version, whatever its theme.

@@ -1,4 +1,4 @@
-/* Native-only driver. Build with cc (Unix) or clang-cl (Windows), then:
+/* Native-only driver. Build with cx, then:
  * atomic-stress-host WORKER TARGET default|tape
  * WORKER is an AOT executable built from atomic-stress.c by the fresh cx.
  * Never compile that translation unit into the host. */
@@ -9,6 +9,46 @@
 #include <stdint.h>
 #ifdef _WIN32
 #include <windows.h>
+/* cx provides the calling convention but not the Windows SDK records.
+ * All Windows targets here have 64-bit handles and 32-bit DWORDs. */
+typedef void *HANDLE;
+typedef unsigned int DWORD;
+typedef struct { DWORD length; void *descriptor; int inherit; } SECURITY_ATTRIBUTES;
+typedef struct { DWORD cb; DWORD fields[25]; } STARTUPINFOA;
+typedef struct { HANDLE hProcess, hThread; DWORD pid, tid; } PROCESS_INFORMATION;
+typedef struct { uint64_t QuadPart; } LARGE_INTEGER;
+_Static_assert(sizeof(SECURITY_ATTRIBUTES) == 24 && sizeof(STARTUPINFOA) == 104 &&
+               sizeof(PROCESS_INFORMATION) == 24 && sizeof(LARGE_INTEGER) == 8, "Win64 records");
+#define INVALID_HANDLE_VALUE ((HANDLE)-1)
+#define TRUE 1
+#define FALSE 0
+#define WAIT_OBJECT_0 0
+#define WAIT_TIMEOUT 258
+#define GENERIC_READ 0x80000000u
+#define GENERIC_EXECUTE 0x20000000u
+#define FILE_SHARE_READ 1
+#define OPEN_EXISTING 3
+#define PAGE_EXECUTE_READ 32
+#define PAGE_READWRITE 4
+#define FILE_MAP_WRITE 2
+#define FILE_MAP_READ 4
+#define FILE_MAP_EXECUTE 32
+
+extern uint64_t GetTickCount64(void);
+extern void Sleep(DWORD);
+
+static HANDLE (WINAPI *CreateFileMappingA)(HANDLE, SECURITY_ATTRIBUTES *, DWORD, DWORD, DWORD, const char *);
+static void *(WINAPI *MapViewOfFile)(HANDLE, DWORD, DWORD, DWORD, size_t);
+static int (WINAPI *GetFileSizeEx)(HANDLE, LARGE_INTEGER *);
+
+static int load_kernel(void) {
+    HANDLE kernel = LoadLibraryA("kernel32.dll");
+    if (!kernel) return 1;
+    CreateFileMappingA = GetProcAddress(kernel, "CreateFileMappingA");
+    MapViewOfFile = GetProcAddress(kernel, "MapViewOfFile");
+    GetFileSizeEx = GetProcAddress(kernel, "GetFileSizeEx");
+    return !CreateFileMappingA || !MapViewOfFile || !GetFileSizeEx;
+}
 #define NATIVE "win/" STRESS_ARCH
 #define DELIVERY "crt-raise-sync"
 /* The raw Tape PE sink uses a 4096-byte software frame at r7. On x64
@@ -23,12 +63,42 @@ _Alignas(64) static unsigned char frames[2][4096];
 #include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
-#include <mach-o/loader.h>
+#define MH_MAGIC_64 0xfeedfacfu
+#define LC_SEGMENT_64 25
+struct mach_header_64 { unsigned magic, cpu, subtype, type, ncmds, bytes, flags, reserved; };
+struct segment_command_64 {
+    unsigned cmd, cmdsize;
+    char segname[16];
+    uint64_t vmaddr, vmsize, fileoff, filesize;
+    unsigned maxprot, initprot, nsects, flags;
+};
+struct section_64 {
+    char sectname[16], segname[16];
+    uint64_t addr, size;
+    unsigned offset, rest[7];
+};
 #define NATIVE "osx/" STRESS_ARCH
 static void *darwin_got;
 #define FRAME(handler) __atomic_load_n(&darwin_got, __ATOMIC_RELAXED)
 #else
-#include <elf.h>
+#define ELFMAG "\177ELF"
+#define SELFMAG 4
+#define PT_LOAD 1
+#define PF_R 4
+#define PF_W 2
+#define PF_X 1
+typedef struct {
+    unsigned char e_ident[16];
+    unsigned short type, machine;
+    unsigned version;
+    uint64_t entry, e_phoff, shoff;
+    unsigned flags;
+    unsigned short ehsize, phentsize, e_phnum, shentsize, shnum, shstrndx;
+} Elf64_Ehdr;
+typedef struct {
+    unsigned p_type, p_flags;
+    uint64_t p_offset, p_vaddr, paddr, p_filesz, p_memsz, align;
+} Elf64_Phdr;
 #define NATIVE "lnx/" STRESS_ARCH
 #define FRAME(handler) NULL
 #endif
@@ -51,7 +121,14 @@ static void dispatch(int sig) {
 static int participate(int id) {
     if (!id) {
 #ifdef _WIN32
-        if (signal(SIGTERM, dispatch) == SIG_ERR || raise(SIGTERM)) return 3;
+        /* cx has no Windows POSIX signal wrapper. Use the same CRT for
+         * both operations so raise dispatches the registered handler. */
+        void *crt = LoadLibraryA("ucrtbase.dll");
+        if (!crt) return 3;
+        typedef void (*Handler)(int);
+        Handler (*install)(int, Handler) = GetProcAddress(crt, "signal");
+        int (*deliver)(int) = GetProcAddress(crt, "raise");
+        if (!install || !deliver || install(SIGTERM, dispatch) == SIG_ERR || deliver(SIGTERM)) return 3;
 #else
         struct sigaction sa = {0};
         sa.sa_handler = dispatch;
@@ -107,22 +184,26 @@ static int map_worker(const char *path, size_t *size, Word *key) {
  * __c_init. Match the two incoming slot stores and jump to its body,
  * confined to the entry stub; refuse changes to the calling convention. */
 static size_t raw_offset(size_t size) {
-    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)entry;
-    if (size < sizeof *dos || dos->e_magic != IMAGE_DOS_SIGNATURE ||
-        (size_t)dos->e_lfanew > size - sizeof *dos || size - dos->e_lfanew < sizeof(IMAGE_NT_HEADERS64)) return size;
-    const IMAGE_NT_HEADERS64 *pe = (const IMAGE_NT_HEADERS64 *)(entry + dos->e_lfanew);
-    if (pe->Signature != IMAGE_NT_SIGNATURE || !pe->FileHeader.NumberOfSections) return size;
-    const IMAGE_SECTION_HEADER *section = IMAGE_FIRST_SECTION(pe);
-    if ((const unsigned char *)(section + 1) > entry + size || memcmp(section->Name, ".text", 5)) return size;
-    size_t text_off = section->PointerToRawData;
+    /* DOS e_lfanew, PE signature, 20-byte COFF header, optional header,
+     * then the first 40-byte section record. */
+    if (size < 64 || memcmp(entry, "MZ", 2)) return size;
+    size_t pe = *(const DWORD *)(entry + 60);
+    if (pe > size || size - pe < 264 || memcmp(entry + pe, "PE\0\0", 4) ||
+        !*(const unsigned short *)(entry + pe + 6)) return size;
+    unsigned machine = *(const unsigned short *)(entry + pe + 4);
+    unsigned optional = *(const unsigned short *)(entry + pe + 20);
+    if (optional < 240 || *(const unsigned short *)(entry + pe + 24) != 0x20b) return size;
+    size_t section = pe + 24 + optional;
+    if (section > size - 40 || memcmp(entry + section, ".text", 5)) return size;
+    size_t text_off = *(const DWORD *)(entry + section + 20);
     if (text_off + 144 > size) return size;
     for (size_t i = text_off; i < text_off + 128; i++) {
 #if defined(_M_ARM64) || defined(__aarch64__)
-        if (pe->FileHeader.Machine != IMAGE_FILE_MACHINE_ARM64) return size;
+        if (machine != 0xaa64) return size;
         if (!(i & 3) && (entry[i + 3] & 0xfc) == 0x14 &&
             !memcmp(entry + i + 4, "\x53\x03\x00\xf9\x54\x07\x00\xf9", 8)) return i;
 #else
-        if (pe->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64) return size;
+        if (machine != 0x8664) return size;
         if (entry[i] == 0xe9 && !memcmp(entry + i + 5, "\x49\x89\x01\x49\x89\x49\x08", 7)) return i;
 #endif
     }
@@ -174,10 +255,9 @@ static void pause_poll(void) { usleep(1000); }
 /* Unix Tape frames read the image's stack guard from BSS. Reserve its
  * entire virtual span first, then overlay only file-backed code RX.
  * Keep the zero-fill area read-only: the worker owns no global state.
- * Linux x64 Tape references its fixed ELF addresses; never replace a
- * pre-existing mapping to satisfy them. */
+ * The freestanding Linux leaf needs no absolute data references. Its
+ * preferred ELF address is already occupied by the cx-built host. */
 static const unsigned char *map_text(int f, size_t *size, int tape) {
-    void *base = NULL;
     size_t span = 0;
 #ifdef __APPLE__
     struct mach_header_64 h;
@@ -224,28 +304,18 @@ static const unsigned char *map_text(int f, size_t *size, int tape) {
         rw.p_filesz > rw.p_memsz || rw.p_offset > *size || rw.p_filesz > *size - rw.p_offset) return MAP_FAILED;
     *size = p.p_filesz;
     span = rw.p_vaddr - p.p_vaddr + rw.p_memsz;
-#ifdef __x86_64__
-    base = (void *)(uintptr_t)p.p_vaddr;
-#endif
 #endif
     if (span < *size) return MAP_FAILED;
-    void *reserved = mmap(base, span, PROT_READ, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
-    if (reserved == MAP_FAILED || (base && reserved != base)) return MAP_FAILED;
+    void *reserved = mmap(NULL, span, PROT_READ, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+    if (reserved == MAP_FAILED) return MAP_FAILED;
 #ifndef __APPLE__
-    /* Initialized data is read-only here too: the worker owns no global state.
-     * Compact ELF RW p_vaddr may have a non-zero page offset; align mprotect to
-     * the host page boundary while pread still writes at exact data. */
+    /* Compact ELF data may start mid-page. The reservation itself is
+     * page-aligned on every host and contains no executable code yet. */
     if (rw.p_filesz) {
-        long pg_l = sysconf(_SC_PAGESIZE);
-        if (pg_l <= 0) return MAP_FAILED;
-        size_t pg = (size_t)pg_l;
         char *data = (char *)reserved + (rw.p_vaddr - p.p_vaddr);
-        uintptr_t da = (uintptr_t)data;
-        uintptr_t page_start = da & ~(uintptr_t)(pg - 1);
-        size_t prot_len = (size_t)(da - page_start) + (size_t)rw.p_filesz;
-        if (mprotect((void *)page_start, prot_len, PROT_READ | PROT_WRITE) ||
+        if (mprotect(reserved, span, PROT_READ | PROT_WRITE) ||
             pread(f, data, rw.p_filesz, rw.p_offset) != (ssize_t)rw.p_filesz ||
-            mprotect((void *)page_start, prot_len, PROT_READ)) return MAP_FAILED;
+            mprotect(reserved, span, PROT_READ)) return MAP_FAILED;
     }
 #endif
 #ifdef __APPLE__
@@ -402,6 +472,7 @@ static int verify(void) {
 
 int main(int argc, char **argv) {
 #ifdef _WIN32
+    if (load_kernel()) return 2;
     if (argc == 6 && !strcmp(argv[1], "--child")) return child_main(argv);
 #endif
     if (argc != 4 || strcmp(argv[2], NATIVE) || (strcmp(argv[3], "default") && strcmp(argv[3], "tape"))) return 2;
@@ -444,7 +515,7 @@ int main(int argc, char **argv) {
     Wide retries = 0;
     for (int i = 0; i < WORKERS; i++) retries += page->failures[i];
     const char *commit = getenv("ATOMIC_COMMIT");
-    printf("ATOMIC_HOST commit=%s native=%s cc=%s\n", commit ? commit : "local", NATIVE, __VERSION__);
+    printf("ATOMIC_HOST commit=%s native=%s cc=cx\n", commit ? commit : "local", NATIVE);
     printf("ATOMIC_STRESS target=%s backend=%s isa=%s workers=%d rounds=%d fetch=%llu cas=%u retries=%llu "
            "tickets=%d/%d negative=3/3 signal=%s:%u/%d message=%d sb=%d ms=%llu pairs_per_s=%llu PASS\n",
            NATIVE, argv[3], STRESS_ISA, WORKERS, ROUNDS, page->fetch, page->cas, retries,

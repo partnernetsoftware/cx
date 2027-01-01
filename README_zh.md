@@ -46,6 +46,9 @@ cx -E file.c                 # 只做预处理
 程序个数不超过 `CX_RUN_CACHE_MAX_ENTRIES`（默认 4096）。间隔可用 `CX_RUN_CACHE_GC_INTERVAL` 设定，单位是秒。
 正在运行的程序和最近 20 分钟内用过的程序保留。`cx cache clean` 立即清空，只保留正在运行的程序。
 
+前端缓存（同一目录下的 `fe/`）保存编译器从库模块（`std/` 和 `pkgs/`）读出的内容，`cx check` 和编译不必重读。文件改了就重新读；开不开缓存，
+输出都一样。它最多占 `CX_FE_CACHE_MAX_MB`（默认 256），30 天没用的条目会删除，`cx cache clean` 也会清空它。`CX_FE_CACHE=0` 关闭。
+
 <a id="arms"></a>
 ## 两臂一库
 

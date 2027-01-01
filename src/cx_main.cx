@@ -14,6 +14,7 @@
 #pragma cx use cli.cx_test
 #pragma cx use compiler.cx_cli_host
 #pragma cx use compiler.cx_run_cache
+#pragma cx use compiler.cx_fe_cache
 #pragma cx use compiler.cx_module_io
 #pragma cx use compiler.cx_embed
 #pragma cx use cx_tape
@@ -154,9 +155,9 @@ static int cx_streq(const char *a, const char *b) {
     return *a == *b;
 }
 
-static const char *driver_version = "cx 0.5.164 (logic, 6 emit targets, APE)\n";
+static const char *driver_version = "cx 0.5.165 (logic, 6 emit targets, APE)\n";
 
-/* "0.5.164" of driver_version: the version the run cache keeps Track L's compiler images for */
+/* "0.5.165" of driver_version: the version the run cache keeps Track L's compiler images for */
 static const char *cx_version_number(void) {
     static char number[32];
     if (!number[0]) {
@@ -250,6 +251,8 @@ int cxm_say(int fd, char *s, int n) {
 
 int cxm_plan(char **paths, int n);
 extern int (*cxm_packaged)(const char *path);
+extern int (*cxm_rec_get)(const char *path, const char *name, const char *pack, int npack, const char *src, int n, char *key, char **data);
+extern void (*cxm_rec_put)(const char *key, const char *data, int n);
 extern int cxm_unproven, cxm_list, cxm_rootn;
 int cxm_lock_path_ok(const char *s, int n);
 int cxm_plan_memory(char **paths, int n);
@@ -371,6 +374,35 @@ static int pp_cur_orig = -1;
 static int cx_unit_count;
 static uint64_t cx_unit_type_headers[CX_UNITS + 1];
 static int cx_seg_unit;
+static unsigned char cx_unit_watched[CX_UNITS + 1]; /* 1: a .cx file without `#pragma cx safe`; 2: and not of the library; 3: another .cx file; 0: none */
+static int cx_from_library(const char *path);
+/* A place in a function that the front end took for one with a possible fault. SAW: 1 the check of values went through
+ * the function, 2 that of releases did. */
+static struct CxDoubt { const char *at; int unit, saw; } *cx_doubts;
+static int cx_ndoubts, cx_doubts_cap, cx_doubts_lost;
+static void cx_doubt(int unit, const char *at) {
+    if (!unit && !at) { cx_ndoubts = cx_doubts_lost = 0; return; }
+    if (!unit && cx_unit_count == 1) unit = 1;
+    if (cx_ndoubts == cx_doubts_cap) {
+        int cap = cx_doubts_cap ? 2 * cx_doubts_cap : 64;
+        struct CxDoubt *more = realloc(cx_doubts, (size_t)cap * sizeof *more);
+        if (!more) { cx_doubts_lost++; return; }
+        cx_doubts = more;
+        cx_doubts_cap = cap;
+    }
+    cx_doubts[cx_ndoubts].at = at;
+    cx_doubts[cx_ndoubts].unit = unit;
+    cx_doubts[cx_ndoubts++].saw = 0;
+}
+static int cx_confirmed; /* how much the check of a build said */
+static int cx_confirm(void);
+static int cx_unit_sieved(int unit) {
+    if (!unit && cx_unit_count == 1) unit = 1;
+    if (unit < 1 || unit > cx_unit_count) return 0;
+    unsigned char *w = &cx_unit_watched[unit - 1];
+    if (*w == 1) *w = cx_unit_orig[unit - 1] >= cxm_rootn && cx_from_library(cx_unit_path[unit - 1]) ? 3 : 2;
+    return *w == 3 ? 1 : *w;
+}
 
 /* NAME as the source has it: own_name gives a function of the program another one when the library has it too. */
 static const char *cx_source_function(const char *name, char *plain, size_t size) {
@@ -426,10 +458,12 @@ static int cx_c_module_keeps(const char *name, int caller) {
     return 0;
 }
 
-/* OWNER -1: the front end knows no function NAME for a call in CALLER.  Without a NAME: no more of these come. */
+/* OWNER -1: the front end knows no function NAME for a call in CALLER.  OWNER -2: private-only check (no static-definition file scan).  Without a NAME: no more of these come. */
 int cx_static_cross_unit(const char *name, int caller, int owner) {
     if (!name) return cxm_missed();
     if (owner == -1 && caller > 0 && caller <= cx_unit_count && caller != cx_library_unit) return cx_c_module_keeps(name, caller);
+    int priv_only = owner == -2;
+    if (priv_only) owner = 0;
     if (caller <= 0 || caller > cx_unit_count || owner < 0 || owner > cx_unit_count || owner == caller)
         return 0;
     const char *ref_path = cx_unit_path[caller - 1];
@@ -444,6 +478,7 @@ int cx_static_cross_unit(const char *name, int caller, int owner) {
         fputs(cxm_unit_module(cx_unit_orig[i - 1]), stderr);
     }
     if (homes) { fputs("; a declaration does not reach it, the module has to export it\n", stderr); return 1; }
+    if (priv_only) return 0;
     for (int i = first; i <= end; i++) {
         if (i == caller) continue;
         const char *definition = cx_unit_path[i - 1];
@@ -465,9 +500,10 @@ static int cx_unit_place(int unit) {
     return unit > 0 && unit <= cx_unit_count ? cx_unit_orig[unit - 1] : 0;
 }
 
+/* 0 no, 1 through other modules, 2 with a use of its own or without the need of one */
 int cx_unit_can_see(int user_unit, int def_unit) {
-    if (def_unit <= 0 || user_unit <= 0) return 1;
-    if (user_unit == def_unit) return 1;
+    if (def_unit <= 0 || user_unit <= 0) return 2;
+    if (user_unit == def_unit) return 2;
     if (user_unit > cx_unit_count || def_unit > cx_unit_count) return 0;
     return cxm_reaches(cx_unit_orig[user_unit - 1], cx_unit_orig[def_unit - 1]);
 }
@@ -493,7 +529,10 @@ static int cx_fn_alone(int unit, const char *name) {
  * keeps none?  Such a file may not name one of another module. */
 static int cx_fn_private(int unit, const char *name) {
     if (unit < 0) return -unit <= cx_unit_count && -unit != cx_library_unit && !cx_unit_keeps(-unit, name);
-    for (int i = 0; !unit && i < cx_unit_count; i++) if (cx_unit_keeps(i + 1, name)) return 1;
+    if (!unit) {
+        char plain[128];
+        return cxm_private_fn(-1, (char *)cx_source_function(name, plain, sizeof plain));
+    }
     return unit > 0 && unit <= cx_unit_count && unit != cx_library_unit ? cx_unit_keeps(unit, name) : 0;
 }
 /* cxm_constant_standing for the units of the plan. */
@@ -842,6 +881,7 @@ static char *merge_planned_units(const char *plan_text, int records) {
     cx_unit_count = npaths;
     tape_set_unit_vis(cx_unit_can_see, cx_merged_supplied, cx_merged_header, cx_unit_includes, cx_merged_includes, cx_header_type_declared);
     tape_set_unit_place(cx_unit_place);
+    tape_set_sieve(cx_unit_sieved, cx_doubt, cx_confirm);
     tape_set_unit_functions(cx_fn_home, cx_fn_alone, cx_fn_private);
     tape_set_unit_macros(cx_body_macro);
     tape_set_unit_types(cxm_nsplit ? cx_type_rank : 0, cx_unit_module, cxm_ntalias ? cx_type_home : 0, cx_type_renamed, cx_constant_standing, cx_unit_open);
@@ -1547,6 +1587,7 @@ static int pp_lookup_macro(int nm, const char *id, int n, int asked) {
 }
 static int pp_embedded_header(const char *name);
 static int pp_embed_seen;       /* a "#pragma cx embed" or "#pragma cx image" */
+static int pp_unit_open;        /* the text of this unit depends on more than its key, or something was said about it */
 
 static int pp_is_directory(const char *path) {
     struct stat st;
@@ -1563,6 +1604,7 @@ static int pp_header_exists(const char *path) {
 }
 
 static int pp_check_has_include(const char *as, const char *ae, CxFnMacro *ms_stale, int nm, int next) {
+    pp_unit_open = 1;
     while (as < ae && (*as == ' ' || *as == '\t')) as++;
     while (ae > as && (ae[-1] == ' ' || ae[-1] == '\t')) ae--;
     const char *arg = as;
@@ -2473,7 +2515,9 @@ static PpWatch pp_watch(const char *p) {
         first[(unsigned char)pp_watched[i][1]] |= 1u << i;
         second[(unsigned char)pp_watched[i][2]] |= 1u << i;
     }
-    while (*(p = pp_skip_space(p))) {
+    for (;;) {
+        if (*p <= ' ' || *p == '/') p = pp_skip_space(p);
+        if (!*p) break;
         if (*p == '#') {
             while (*p && *p != '\n') p++;
             continue;
@@ -2495,8 +2539,8 @@ static PpWatch pp_watch(const char *p) {
         else if (*p == '}') depth--;
         else if (!depth && *p == '=') initializer = 1;
         else if (!depth && *p == ';') initializer = 0;
-        const char *end = pp_number_end(p);
-        while (pp_idch(*end)) end++;
+        const char *end = *p == '.' || (*p >= '0' && *p <= '9') ? pp_number_end(p) : p;
+        while (k_pp_idch[(unsigned char)*end] & 5) end++;
         p = end + (end == p);
     }
     return w;
@@ -4618,6 +4662,7 @@ static int lib_unit(const char *merged, int units, char *source, size_t size) {
 
 static void pp_include(const char *arg, const char *end, CxFnMacro *ms_stale, int *nm,
                        int target_os, char **out, size_t *len, size_t *cap, int line) {
+    pp_unit_open = 1;
     pp_ws(&arg);
     int literal = *arg == '"' || *arg == '<';
     char *expanded = 0;
@@ -5107,7 +5152,7 @@ static void expand_text_rec(const char *src, CxFnMacro *ms_stale, int *nm, int d
                 q += 6; pp_ws(&q);
                 int embed_rc = embed_pragma(q, pp_path);
                 if (embed_rc) {
-                    pp_embed_seen = 1;
+                    pp_embed_seen = pp_unit_open = 1;
                     if (embed_rc < 0) pp_error = 1;
                     p = pp_discard_line(p, out, olen, ocap);
                     continue;
@@ -5600,6 +5645,8 @@ typedef struct {
     int automatic, extent, parameter, before; /* before: one more than the last name with this hash, or 0 */
     int next, slot; /* one more than the next member of the same record or enum; place in a flow of its function */
     int order; /* 1, 2, ... of a parameter; of a function with a body, 1 when nothing in it can end the program */
+    int unit; /* the file of the plan that has it, or -1 */
+    int weak; /* of a function with a body: the program may have another one for it, so nothing of what it does is known */
     uint64_t value, reads_entry;
 } S3Name;
 typedef struct {
@@ -5707,14 +5754,17 @@ static unsigned char s3_key(const char *p, int len) {
 static int s3_is(S3 *s, int i, const char *keys) {
     if (i<0 || i>=s->n) return 0;
     int k=s->t[i].key;
-    return k && strchr(keys,k)!=0;
+    if (!k) return 0;
+    while (*keys && (unsigned char)*keys != k) keys++; /* mostly one key: a call costs more */
+    return *keys != 0;
 }
 static int s3_id(S3 *s, int i) { return i >= 0 && i < s->n && s->t[i].id; }
-static int *s3_last(S3 *s, int token) {
+static int *s3_chain(S3 *s, const char *name, int len) {
     unsigned h = 0;
-    for (int i = 0; i < s->t[token].len; i++) h = h * 31 + (unsigned char)s->t[token].p[i];
+    for (int i = 0; i < len; i++) h = h * 31 + (unsigned char)name[i];
     return &s->last[(h ^ h >> 14) & 16383];
 }
+static int *s3_last(S3 *s, int token) { return s3_chain(s, s->t[token].p, s->t[token].len); }
 static int s3_find(S3 *s, int token, int at, int tag) {
     if (!s3_id(s, token)) return -1;
     int j = s->t[token].chain;
@@ -5744,7 +5794,7 @@ static S3Name *s3_add(S3 *s, int tok, int kind, int domain, int end) {
     int *last = s3_live(s, tok);
     name->before = *last;
     *last = ++s->nn;
-    name->token = tok; name->kind = kind; name->domain = domain; name->end = end;
+    name->token = tok; name->kind = kind; name->domain = domain; name->end = end; name->unit = pp_cur_orig;
     return name;
 }
 /* The last added name is a member of the record or enum DOMAIN. */
@@ -6076,6 +6126,29 @@ static int s3_unary_end(S3 *s, int at, int to) {
     }
     return at;
 }
+/* `&((T *)0)->m`, the hand-written offsetof: the address of a member of a literal
+ * null, computed without reading memory. After the `->` only `.` and subscripts
+ * of array members may follow; a pointer member would be read. */
+static int s3_null_member(S3 *s, int from, int to) {
+    s3_unwrap(s,&from,&to);
+    int open = from+1, close = open < s->n ? s->t[open].mate : -1, cast = open+1;
+    if (!s3_is(s,from,S3K_AMP) || !s3_is(s,open,S3K_LP) || close <= open || close+3 > to ||
+        !s3_is(s,close+1,S3K_ARROW) || !s3_is(s,cast,S3K_LP) || !s3_pointer_cast(s,cast,s->t[cast].mate) ||
+        !s3_null(s,cast,close)) return 0;
+    int type = 0, ptr = 0;
+    if (s3_stars(s,s3_type(s,cast+1,&type,&ptr),&ptr) != s->t[cast].mate || ptr != 1) return 0;
+    int k = s3_field(s,type,close+2,0), at = close+3;
+    for (;;) {
+        if (k < 0 || s->names[k].kind != S3_FIELD) return 0;
+        int rank = 0;
+        for (int t = s->names[k].token+1; s3_is(s,t,S3K_LB); t = s3_step(s,t)) rank++;
+        while (rank && at < to && s3_is(s,at,S3K_LB)) { at = s3_step(s,at); rank--; }
+        if (at == to) return 1;
+        if (rank || !s3_is(s,at,S3K_DOT) || at+2 > to) return 0;
+        k = s3_field(s,s->names[k].domain,at+1,0);
+        at += 2;
+    }
+}
 /* Resolve the type of value-preserving expressions without using the
  * expression's spelling as its enum identity. Ordinary arithmetic erases it. */
 static int s3_expr_type(S3 *s, int from, int to, int *ptr, int depth) {
@@ -6355,6 +6428,7 @@ static void i3_null_error(I3 *c, int at) {
     char place[4200];
     s3_place(s,at,place,sizeof place);
     fprintf(stderr,"cx: %s: %sCXM-E292 dereference of a null pointer\n",place,s->safe ? "" : "warning: ");
+    cx_confirmed++;
     c->seen[at] |= I3_SAID;
     if (s->safe) s->failed = 1;
 }
@@ -6477,6 +6551,11 @@ static int i3_runtime(S3 *s, int at) {
     }
     return 0;
 }
+/* The spelling of a local in the source: a long one is another in the text of a build. */
+static const char *s3_spelled(const S3Tok *t, char *out, size_t cap) {
+    snprintf(out,cap,"%.*s",t->len,t->p);
+    return cx_source_name(out);
+}
 enum { I3_NOTED = 1, I3_WARNED }; /* of a local, in I3.noted */
 static void i3_read(I3 *c, I3Flow *flow, int place, uint64_t mask, int appended, int at) {
     S3 *s = c->s;
@@ -6501,7 +6580,9 @@ static void i3_read(I3 *c, I3Flow *flow, int place, uint64_t mask, int appended,
         if (!proved) cxm_unproven++;
         if (!proved && !cxm_list) return;
         s3_place(s,at,where,sizeof where);
-        if (proved) fprintf(stderr,"cx: %s: warning: CXM-E293 read of local '%.*s' without definite initialization\n",where,t->len,t->p);
+        char name[512];
+        cx_confirmed++;
+        if (proved) fprintf(stderr,"cx: %s: warning: CXM-E293 read of local '%s' without definite initialization\n",where,s3_spelled(t,name,sizeof name));
         else fprintf(stderr,"cx: %s: note: CXM-W293 unverified read of local '%.*s': initialization not statically proven\n",where,t->len,t->p);
         return;
     }
@@ -6611,6 +6692,10 @@ static int i3_pointee(S3 *s, int a, int b, uint64_t *mask) {
 /* Expand a cast operand only as far as its first primary expression. */
 static void i3_deref_null(I3 *c, I3Flow *flow, int from) {
     S3 *s = c->s;
+    if (s3_is(s,from,S3K_AMP)) {
+        if (s3_null_member(s,from,s3_unary_end(s,from,s->n))) i3_null_error(c,from);
+        return;
+    }
     int at = from, end = s3_step(s,from);
     while (s3_is(s,at,S3K_LP) && s3_pointer_cast(s,at,s->t[at].mate) && end < s->n) {
         at = end;
@@ -6731,22 +6816,56 @@ static uint64_t i3_touched(S3 *s, int fn) {
 }
 static int i3_same_word(const S3Tok *a, const S3Tok *b) { return a->len == b->len && !memcmp(a->p,b->p,(size_t)a->len); }
 static int i3_text(const S3Tok *t, const char *word) { return t->len == (int)strlen(word) && !memcmp(t->p,word,(size_t)t->len); }
-/* The function with a body that a call of NAME reaches: that of this unit, else the only external one of the units before. */
+/* The declaration of the function at TOKEN has __attribute__((weak)). */
+static int i3_says_weak(S3 *s, int token) {
+    int j = token;
+    while (j > s->first && !s3_is(s,j-1,S3K_SEMI S3K_LC S3K_RC)) j--;
+    for (; j < s->n && !s3_is(s,j,S3K_SEMI S3K_LC); j++) {
+        if ((s->t[j].len != 4 && s->t[j].len != 8) || (!i3_text(&s->t[j],"weak") && !i3_text(&s->t[j],"__weak__"))) continue;
+        int up = s->t[j].up;
+        if (up >= 0) up = s->t[up].up;
+        if (up > 0 && (i3_text(&s->t[up-1],"__attribute__") || i3_text(&s->t[up-1],"__attribute"))) return 1;
+    }
+    return 0;
+}
+/* One of the declarations of function FN in this unit does. */
+static int i3_weak(S3 *s, int fn) {
+    int name = s->names[fn].token;
+    for (int j = *s3_last(s,name)-1; j >= s->own; j = s->names[j].before-1)
+        if (s->names[j].kind == S3_FUNC && s->names[j].token >= s->first && i3_same_word(&s->t[s->names[j].token],&s->t[name]) &&
+            i3_says_weak(s,s->names[j].token)) return 1;
+    return 0;
+}
+static int i3_static(S3 *s, int token) {
+    int b = token-1;
+    while (b >= 0 && s->t[b].decl && !s3_is(s,b,S3K_STATIC)) b--;
+    while (b >= 0 && s3_is(s,b,S3K_EXTERN S3K_INLINE)) b--;
+    return s3_is(s,b,S3K_STATIC);
+}
+/* The function with a body that a call of NAME reaches: that of this unit, else the one of the module that an alias names, else
+ * the only one of the units before that is not kept to its file.  A weak one gives way to any other. */
 static int i3_callee(S3 *s, int name) {
-    int own = i3_defined(s,name), found = -1;
-    if (own >= 0) return own;
-    for (int j = *s3_last(s,name)-1; j >= 0; j = s->names[j].before-1) {
+    int own = i3_defined(s,name), found = -1, len = s->t[name].len;
+    if (own >= 0 && !s->names[own].weak) return own;
+    char word[256], plain[256], *real = word;
+    if (len >= (int)sizeof word) return -1;
+    memcpy(word,s->t[name].p,(size_t)len);
+    word[len] = 0;
+    int home = cxm_fn_home(pp_cur_orig,word,&real);
+    if (home >= 0) len = (int)strlen(real);
+    else real = word;
+    char *source = (char *)cx_source_function(real,plain,sizeof plain);
+    if (own >= 0 && (cxm_private_fn(pp_cur_orig,source) || cxm_alone(pp_cur_orig,source))) return own;
+    for (int j = *s3_chain(s,real,len)-1; j >= 0; j = s->names[j].before-1) {
         S3Name *f = &s->names[j];
-        if (f->kind != S3_FUNC || !s3_is(s,s3_step(s,f->token+1),S3K_LC) || s->t[f->token].len != s->t[name].len ||
-            memcmp(s->t[f->token].p,s->t[name].p,(size_t)s->t[name].len)) continue;
-        int b = f->token-1;
-        while (b >= 0 && s->t[b].decl && !s3_is(s,b,S3K_STATIC)) b--;
-        while (b >= 0 && s3_is(s,b,S3K_EXTERN S3K_INLINE)) b--;
-        if (s3_is(s,b,S3K_STATIC)) continue;
+        if (f->kind != S3_FUNC || s->t[f->token].len != len || memcmp(s->t[f->token].p,real,(size_t)len) ||
+            !s3_is(s,s3_step(s,f->token+1),S3K_LC)) continue;
+        if (home >= 0 ? f->unit != home : i3_static(s,f->token) || cxm_private_fn(f->unit,source) || cxm_alone(f->unit,source)) continue;
+        if (f->weak) { if (own < 0) own = j; continue; }
         if (found >= 0) return -1;
         found = j;
     }
-    return found;
+    return found >= 0 ? found : own;
 }
 /* The library's functions that do not return. */
 static int i3_ends(S3 *s, int name) {
@@ -6959,7 +7078,7 @@ static void i3_expr(I3 *c, I3Flow *flow, int a, int b, int depth) {
         if (k >= 0 && i3_pointer(&s->names[k])) {
             int ref = i3_alias(s,flow,assign+1,b);
             uint64_t escaped = flow->bits[s->names[k].slot] & I3_ESCAPED;
-            uint64_t facts = s3_null(s,assign+1,b) ? I3_NULL : (uint64_t)(ref+1) << 1;
+            uint64_t facts = s3_null(s,assign+1,b) || s3_null_member(s,assign+1,b) ? I3_NULL : (uint64_t)(ref+1) << 1;
             i3_put(c,flow,k,1);
             flow->bits[s->names[k].slot] = escaped | 1 | (escaped ? 0 : facts);
             if (ref < 0 && !s3_null(s,assign+1,b)) i3_escape(c,flow,assign+1,b);
@@ -7049,8 +7168,10 @@ static void i3_expr(I3 *c, I3Flow *flow, int a, int b, int depth) {
                     flow->bits[s->names[k].slot] &= I3_ESCAPED | 1;
             }
         }
+        /* `&((T *)0)->m` as a whole reads nothing; the same address read at once does */
+        int offset = j > a && s3_is(s,j-1,S3K_AMP) && (j-1 == a || !i3_operand_end(s,j-2)) && s3_null_member(s,j-1,s3_unary_end(s,j-1,b));
         if (s3_is(s,next,S3K_LB S3K_ARROW) && s3_is(s,j,S3K_LP) &&
-            (s3_null(s,j,next) || i3_is_null(s,flow,i3_name(s,j,next)))) i3_null_error(c,j);
+            ((s3_null(s,j,next) && !offset) || s3_null_member(s,j,next) || i3_is_null(s,flow,i3_name(s,j,next)))) i3_null_error(c,j);
         if (next > j+1 && !s->t[j].decl) i3_expr(c,flow,j+1,next-1,depth+1);
         /* A call through an expression callee is opaque to the summaries. */
         if (next > j+1 && s3_is(s,j,S3K_LP) && j > a &&
@@ -7418,18 +7539,21 @@ static void s3_init(S3 *s) {
     uint64_t *work = calloc(2,(size_t)(wide+1)*I3_WORDS*sizeof(uint64_t)), *touched = calloc((size_t)s->nn+1,sizeof(uint64_t));
     uint64_t *partial = calloc((size_t)s->nn+1,sizeof(uint64_t)), *asks = calloc((size_t)s->nn+1,sizeof(uint64_t));
     unsigned char *noted = calloc((size_t)s->nn+1,1), *appended = calloc((size_t)s->n+1,1), *seen = calloc((size_t)s->n+1,1), *lost = calloc((size_t)s->nn+1,1);
-    if (!work || !touched || !partial || !asks || !noted || !appended || !seen || !lost) {
-        free(local); free(work); free(touched); free(partial); free(asks); free(noted); free(appended); free(seen); free(lost);
+    int *fn_ver = calloc((size_t)s->nn+1,sizeof(int)), *fn_ran = calloc((size_t)s->nn+1,sizeof(int));
+    if (!work || !touched || !partial || !asks || !noted || !appended || !seen || !lost || !fn_ver || !fn_ran) {
+        free(local); free(work); free(touched); free(partial); free(asks); free(noted); free(appended); free(seen); free(lost); free(fn_ver); free(fn_ran);
         s->failed = 1;
         return;
     }
     for (int j = s->own; j < s->nn; j++) {
         S3Name *n = &s->names[j];
-        if (n->kind == S3_FUNC && n->token >= s->first && s3_is(s,s3_step(s,n->token+1),S3K_LC))
-            touched[j] = i3_touched(s,j);
+        if (n->kind == S3_FUNC && n->token >= s->first && s3_is(s,s3_step(s,n->token+1),S3K_LC)) {
+            n->weak = i3_weak(s,j);
+            touched[j] = n->weak ? ~0ULL : i3_touched(s,j);
+        }
     }
     /* A function that never returns is known behind its body. A caller before it makes the first pass start again. */
-    int again = 0;
+    int again = 0, stamp = 0;
     for (int pass = 0, tries = 0; pass < 2-s->quiet && !s->failed; pass += !again) {
         again = 0;
         for (int j = s->own; j < s->nn && !s->failed; j++) {
@@ -7438,6 +7562,16 @@ static void s3_init(S3 *s) {
             int body = s3_step(s,n->token+1);
             if (!s3_is(s,body,S3K_LC)) continue;
             int labels = 0, close = s->t[body].mate;
+            if (!pass && tries > 0) {
+                int need = 0;
+                for (int t = body+1; t < close && !need; t++) {
+                    if (!s3_id(s,t) || !s3_is(s,t+1,S3K_LP) || s3_is(s,t-1,S3K_DOT S3K_ARROW)) continue;
+                    int cal = i3_callee(s,t);
+                    if (cal >= s->own && fn_ver[cal] > fn_ran[j]) need = 1;
+                }
+                if (!need) continue;
+            }
+            if (!pass) fn_ran[j] = stamp;
             width = 0;
             for (int k = j+1; k < s->nn && s->names[k].token < close; k++)
                 if (s->names[k].automatic || s->names[k].parameter) local[width++] = k;
@@ -7476,7 +7610,12 @@ static void s3_init(S3 *s) {
             }
             for (int k = 0; k < c.nlabels; k++) free(c.label_state[k].bits);
             free(c.label_at); free(c.label_state);
-            if (!pass) {
+            if (pass && !c.lost && !s->failed)
+                for (int d = 0; d < cx_ndoubts; d++) if (cx_doubts[d].at >= s->t[n->token].p && cx_doubts[d].at <= s->t[close].p) cx_doubts[d].saw |= 1;
+            if (!pass) lost[j] = (unsigned char)c.lost;
+            if (!pass && !n->weak) {
+                uint64_t old_val = n->value, old_re = n->reads_entry, old_part = partial[j], old_asks = asks[j];
+                int old_hit = n->hit, old_ord = n->order, sum_changed = 0;
                 partial[j] = c.wrote;
                 asks[j] = c.asked;
                 n->reads_entry = c.reads_old;
@@ -7484,6 +7623,7 @@ static void s3_init(S3 *s) {
                 for (int k = 0; k < width; k++) {
                     S3Name *p = &s->names[local[k]];
                     if (!p->parameter) continue;
+                    uint64_t old_pv = p->value;
                     int fixed = i3_stable(s,local[k],body,close);
                     if (!fixed) c.rebound |= 1ULL << (p->parameter-1);
                     p->value = fixed && exits.live && !c.lost ? exits.bits[p->slot] : 0;
@@ -7491,20 +7631,24 @@ static void s3_init(S3 *s) {
                     for (int q = j+1; p->value && p->domain >= 0 && q < s->nn && s->names[q].token < s->t[open].mate; q++)
                         if (s->names[q].order && s->names[q].order < 63 && p->value >> s->names[q].order & 1 && !i3_stable(s,q,body,close))
                             p->value &= ~(1ULL << s->names[q].order);
+                    if (p->value != old_pv) sum_changed = 1;
                 }
                 n->value = exits.live ? exits.out & ~(c.reads_old | c.rebound) : 0;
-                lost[j] = (unsigned char)c.lost;
                 if (ends && !n->hit && tries < 4)
                     for (int q = *s3_last(s,n->token)-1; q >= 0; q = s->names[q].before-1)
                         if (s->names[q].kind == S3_FUNC && s->names[q].token >= s->first && s->names[q].token < n->token &&
                             i3_same_word(&s->t[s->names[q].token],&s->t[n->token])) again = 1;
                 n->hit = ends;
                 n->order = !c.ends && !c.lost;
+                if (sum_changed || n->value != old_val || n->reads_entry != old_re ||
+                    partial[j] != old_part || asks[j] != old_asks ||
+                    n->hit != old_hit || n->order != old_ord)
+                    fn_ver[j] = ++stamp;
             }
         }
         tries++;
     }
-    free(local); free(work); free(touched); free(partial); free(asks); free(noted); free(appended); free(seen); free(lost);
+    free(local); free(work); free(touched); free(partial); free(asks); free(noted); free(appended); free(seen); free(lost); free(fn_ver); free(fn_ran);
 }
 
 /* S3-MOVE and S3-BORROW use their own structured control flow walk.
@@ -8052,11 +8196,78 @@ static int s3_tokenize(S3 *s, const char *text, size_t begin) {
     return 1;
 }
 
+/* A later unit asks for these functions by i3_callee only. */
+static void s3_known(S3 *s) {
+    for (int j = s->own; j < s->nn; j++) if (s->names[j].kind == S3_FUNC) s->names[j].value = s->names[j].reads_entry = 0;
+}
 /* The units of a program stand one behind another in one text. Each check goes on from the last. */
 static S3 s3_units;
 static void s3_forget(void) {
     free(s3_units.names); free(s3_units.t);
     memset(&s3_units,0,sizeof s3_units);
+}
+int cxm_released(int u, void (*walked)(int, int));
+static int cx_doubt_unit;
+static void cx_walked(int from, int to) {
+    for (int d = 0; d < cx_ndoubts; d++) {
+        char where[4200];
+        if (cx_doubts[d].unit != cx_doubt_unit || cx_doubts[d].saw & 2 || !cx_merged_location(cx_doubts[d].at,where,sizeof where)) continue;
+        char *colon = strrchr(where,':');
+        int line = atoi(colon+1);
+        *colon = 0;
+        if (from <= line && line <= to && !strcmp(where,cx_unit_path[cx_doubt_unit-1])) cx_doubts[d].saw |= 2;
+    }
+}
+/* The checks of `cx check` for each unit with a doubt, in its order: releases, then values. Both read the units whole, and
+ * the check of values gets from the units before them what their functions do. A doubt that either did not come through is
+ * said, never dropped. */
+static int cx_confirm(void) {
+    static const char *done;
+    static int said;
+    if (!cx_ndoubts && !cx_doubts_lost) return 0;
+    if (done == cx_unit_source) return said; /* the same text compiled again */
+    done = cx_unit_source;
+    unsigned char *doubted = calloc((size_t)cx_unit_count+1,1);
+    int last = 0, orig = pp_cur_orig;
+    cx_confirmed = 0;
+    for (int d = 0; doubted && d < cx_ndoubts; d++) {
+        int unit = cx_doubts[d].unit;
+        if (unit < 1 || unit > cx_unit_count) continue;
+        doubted[unit] = 1;
+        if (unit > last) last = unit;
+    }
+    for (int u = 1; u <= last; u++) if (doubted[u]) {
+        cx_doubt_unit = u;
+        cx_confirmed += cxm_released(cx_unit_orig[u-1],cx_walked);
+    }
+    S3 *s = &s3_units;
+    s3_forget();
+    for (int u = 1; u <= last && !s->failed; u++) if (cxm_is_cx(cx_unit_orig[u-1])) {
+        char *end = (char *)cx_unit_source+cx_unit_end[u-1], kept = *end;
+        *end = 0;
+        pp_cur_orig = cx_unit_orig[u-1];
+        s->path = cx_unit_path[u-1];
+        s->quiet = !doubted[u];
+        if (s3_tokenize(s,cx_unit_source,u > 1 ? cx_unit_end[u-2] : 0)) s3_scan(s,1);
+        else s->failed = 1;
+        if (!s->failed) s3_init(s);
+        if (!s->failed) s3_known(s);
+        *end = kept;
+    }
+    s3_forget();
+    pp_cur_orig = orig;
+    free(doubted);
+    for (int d = 0; d < cx_ndoubts; d++) if (cx_doubts[d].saw != 3) {
+        char where[4200];
+        int unit = cx_doubts[d].unit;
+        if (!cx_merged_location(cx_doubts[d].at,where,sizeof where))
+            snprintf(where,sizeof where,"%s",unit > 0 && unit <= cx_unit_count ? cx_unit_path[unit-1] : "<text>");
+        fprintf(stderr,"cx: %s: note: this function may have a fault, and the check for %s could not read all of it\n",where,
+                !cx_doubts[d].saw ? "unwritten locals, null pointers and released memory" : cx_doubts[d].saw == 1 ? "released memory" : "unwritten locals and null pointers");
+        cx_confirmed++;
+    }
+    if (cx_doubts_lost) { fprintf(stderr,"cx: note: out of memory: %d function%s with a possible fault not checked\n",cx_doubts_lost,cx_doubts_lost == 1 ? "" : "s"); cx_confirmed++; }
+    return said = cx_confirmed;
 }
 /* Without SAFE, in `cx check` alone, only what is proved wrong is named, in a warning, and the text stays as it is. */
 static void s3_check(const char *path, char **out, size_t *len, size_t *cap, size_t begin, int safe) {
@@ -8114,8 +8325,7 @@ static void s3_check(const char *path, char **out, size_t *len, size_t *cap, siz
             }
         }
     }
-    /* A later unit asks for these functions by i3_callee only. */
-    if (!s->failed) for (int j = s->own; j < s->nn; j++) if (s->names[j].kind == S3_FUNC) s->names[j].value = s->names[j].reads_entry = 0;
+    if (!s->failed) s3_known(s);
 }
 
 /* CXM-printf-unknown-conversion: a literal format of the printf family with a directive that
@@ -8170,6 +8380,7 @@ static int pf_literals(const char *p, char *fmt) {
     return *p == ',' || *p == ')' ? n : -1;
 }
 
+
 static void pf_check_call(const char *path, const char *p, int line) {
     int n = pf_literals(p, 0);
     if (n <= 0) return;
@@ -8187,6 +8398,7 @@ static void pf_check_call(const char *path, const char *p, int line) {
         if (*f && strchr("diouxXfFeEgGaAcspn%", *f)) { f++; continue; }
         int k = (int)(f - s) + (*f != 0);
         cxm_dep('X', 0, 0, 0);
+        pp_unit_open = 1;
         fprintf(stderr, "cx: %s:%d: warning: CXM-printf-unknown-conversion '", path, line);
         for (int j = 0; j < k; j++) fputc(s[j] == '\n' ? ' ' : s[j], stderr);
         fputs("' is no C99 conversion (undefined, 7.19.6.1p9)\n", stderr);
@@ -8401,6 +8613,186 @@ static void pp_macros_back(void) {
     free(pp_macros);
     pp_macros = pp_aside; pp_macro_cap = pp_aside_cap; pp_nmacros = pp_naside;
 }
+enum { FE_OFF, FE_ASKED, FE_OPEN };
+static int fe_state;
+static int fe_ready(void);
+static char *pu_text;
+static size_t pu_len, pu_cap;
+static int pu_bad; /* no room */
+static void pu_add(const char *p, size_t n) {
+    size_t want = pu_len + n;
+    if (!pu_bad) sb_append(&pu_text, &pu_len, &pu_cap, p, n);
+    if (pu_len != want) pu_bad = 1;
+}
+
+/* What pp_unit makes of a .cx file of the library depends on its bytes, its name and the macros it sees, and on nothing else: KEY is
+ * the digest of these.  A macro of a module that it does not reach is none of them, nor the module of one that it does.  A q::name
+ * means a module by its place in the program, so a file that has one, or sees a macro with one, has no key. */
+static void pu_key(const char *src, const char *path, char key[65]) {
+    char digest[65], line[80];
+    key[0] = 0;
+    if (!fe_state || pp_output_only || !pp_is_cx_unit || pp_error || !cx_from_library(path) || !fe_ready()) return;
+    if (pp_aliases && (cxm_module_alias(pp_cur_orig, 0, 0) >= 0 || strstr(src, PP_COLONS))) return;
+    pu_len = 0;
+    pu_bad = 0;
+    pu_add(line, (size_t)snprintf(line, sizeof line, "%d %d", pp_aliases, g_cx_internal) + 1);
+    for (int i = 0; i < pp_nmacros; i++) {
+        const CxFnMacro *m = &pp_macros[i];
+        if (!m->active || !pp_macro_visible(m)) continue;
+        const char *body = m->body ? m->body : "";
+        if (pp_aliases && strstr(body, PP_COLONS)) return;
+        int home = m->def_orig_p1 - 1;
+        int kept = home >= 0 && home != pp_cur_orig && cxm_macro_private(home, m->name);
+        pu_add(m->name, (size_t)m->name_len + 1);
+        pu_add(line,
+                  (size_t)snprintf(line, sizeof line, "%d %d%d%d%d%d", m->nparams, m->is_variadic, m->is_undef, m->own, m->tested, kept) + 1);
+        for (int k = 0; k < m->nparams; k++) pu_add(m->params[k], strlen(m->params[k]) + 1);
+        pu_add(body, strlen(body) + 1);
+    }
+    cx_sha256_hex(src, strlen(src), digest);
+    fe_cache_field(path, strlen(path));
+    fe_cache_field(digest, 64);
+    fe_cache_field(pu_text, pu_len);
+    fe_cache_key('U', key);
+}
+
+static void pu_number(size_t v) {
+    char b[4] = {(char)v, (char)(v >> 8), (char)(v >> 16), (char)(v >> 24)};
+    pu_add(b, 4);
+}
+
+enum { PU_SAFE = 1, PU_LONG = 2, PU_FLAGS = 3, PU_VARIADIC = 1, PU_UNDEF = 2, PU_ACTIVE = 4 };
+
+/* Keep the text from BEGIN on, its places from the segment SEG on and the macros from MACRO on:
+ *   sizes of the text, of the places and of the macros, flags; for each place: offset, line, 1 for a line of the file
+ *   for each macro: parameters + 1, flags, sizes of its name and its body, both, for each parameter: size, name; then the text */
+static void pu_keep(const char *key, const char *path, const char *text, size_t n, size_t begin, int seg, int macro, int flags) {
+    if (pp_error || pp_unit_open || pp_pack_value || pp_pack_depth || n > 0x7fffffff) return;
+    pu_len = 0;
+    pu_bad = 0;
+    pu_number(n);
+    pu_number((size_t)(cx_nsegs - seg));
+    pu_number((size_t)(pp_nmacros - macro));
+    pu_number((size_t)flags);
+    for (int i = seg; i < cx_nsegs; i++) {
+        if (cx_segs[i].path ? strcmp(cx_segs[i].path, path) != 0 : cx_segs[i].header != 0) return;
+        pu_number(cx_segs[i].off - begin);
+        pu_number((size_t)cx_segs[i].line);
+        pu_number(cx_segs[i].path != 0);
+    }
+    for (int i = macro; i < pp_nmacros; i++) {
+        const CxFnMacro *m = &pp_macros[i];
+        if (m->def_orig_p1 != pp_cur_orig + 1 || m->from_inc || m->own || m->tested) return;
+        size_t body = m->body ? strlen(m->body) : 0;
+        pu_number((size_t)(m->nparams + 1));
+        pu_number((size_t)((m->is_variadic ? PU_VARIADIC : 0) | (m->is_undef ? PU_UNDEF : 0) | (m->active ? PU_ACTIVE : 0)));
+        pu_number((size_t)m->name_len);
+        pu_number(body);
+        pu_add(m->name, (size_t)m->name_len);
+        pu_add(m->body ? m->body : "", body);
+        for (int k = 0; k < m->nparams; k++) {
+            size_t size = strlen(m->params[k]);
+            pu_number(size);
+            pu_add(m->params[k], size);
+        }
+    }
+    pu_add(text, n);
+    if (!pu_bad && pu_len <= 0x7fffffff) fe_cache_put('U', key, pu_text, (int)pu_len);
+}
+
+struct PuRead { const char *at, *end; int bad; };
+static size_t pu_next(struct PuRead *r) {
+    if (r->bad || r->end - r->at < 4) { r->bad = 1; return 0; }
+    const unsigned char *b = (const unsigned char *)r->at;
+    r->at += 4;
+    return (size_t)b[0] | (size_t)b[1] << 8 | (size_t)b[2] << 16 | (size_t)b[3] << 24;
+}
+static const char *pu_bytes(struct PuRead *r, size_t n) {
+    const char *p = r->at;
+    if (r->bad || (size_t)(r->end - p) < n || memchr(p, 0, n)) { r->bad = 1; return ""; }
+    r->at += n;
+    return p;
+}
+
+/* One pass over what pu_keep wrote, which only looks with USE 0 and else does what the preprocessor did.  0: it is not well formed. */
+static int pu_read(const char *data, int size, const char *path, char **out, size_t *len, size_t *cap, int *flags, int use) {
+    struct PuRead r = {data, data + size, 0};
+    size_t n = pu_next(&r), places = pu_next(&r), macros = pu_next(&r), begin = *len, last = 0;
+    *flags = (int)pu_next(&r);
+    if (r.bad || *flags & ~PU_FLAGS || n > (size_t)size || places > (size_t)size || macros > (size_t)size) return 0;
+    for (size_t i = 0; i < places && !r.bad; i++) {
+        size_t off = pu_next(&r), line = pu_next(&r), own = pu_next(&r);
+        if (off > n || (i && off <= last) || line > 0x7fffffff || own > 1) return 0;
+        last = off;
+        if (use) cx_seg_mark(begin + off, own ? path : 0, (int)line);
+    }
+    for (size_t i = 0; i < macros && !r.bad; i++) {
+        size_t params = pu_next(&r), bits = pu_next(&r), name_len = pu_next(&r), body_len = pu_next(&r);
+        const char *name = pu_bytes(&r, name_len), *body = pu_bytes(&r, body_len);
+        if (r.bad || params > CX_PP_MAX_ARGS + 1 || bits & ~(size_t)7 || !name_len) return 0;
+        CxFnMacro *m = 0;
+        if (use) {
+            if (!pp_macro_reserve(pp_nmacros)) { pp_refuse_cond("macro-capacity"); return 1; }
+            m = &pp_macros[pp_nmacros++];
+            m->name = pp_name(name, (int)name_len);
+            m->name_len = (int)name_len;
+            pp_macro_note(m->name);
+            m->nparams = (int)params - 1;
+            m->is_variadic = (bits & PU_VARIADIC) != 0;
+            m->is_undef = (bits & PU_UNDEF) != 0;
+            m->active = (bits & PU_ACTIVE) != 0;
+            m->def_orig_p1 = pp_cur_orig + 1;
+            m->expanding = m->from_inc = m->own = m->tested = 0;
+            char *copy = (char *)realloc(m->body, body_len + 1);
+            if (!copy) { pp_refuse_cond("macro-capacity"); return 1; }
+            memcpy(copy, body, body_len);
+            copy[body_len] = 0;
+            m->body = copy;
+            if ((int)params - 1 > m->param_cap) {
+                const char **names = (const char **)realloc((void *)m->params, (params - 1) * sizeof *names);
+                if (!names) { pp_refuse_cond("macro-capacity"); return 1; }
+                m->params = names;
+                m->param_cap = (int)params - 1;
+            }
+        }
+        for (size_t k = 1; k < params && !r.bad; k++) {
+            size_t bytes = pu_next(&r);
+            const char *param = pu_bytes(&r, bytes);
+            if (use) m->params[k - 1] = pp_name(param, (int)bytes);
+        }
+    }
+    const char *text = pu_bytes(&r, n);
+    if (r.bad || r.at != r.end) return 0;
+    if (use) sb_append(out, len, cap, text, n);
+    return 1;
+}
+
+/* What the cache has under KEY stands in OUT as if the file had been preprocessed.  An #undef in it makes the next file read the headers of
+ * pp_unit again; that is left out here, for a file cannot take away a macro of these headers from another one. */
+static int pu_take(const char *key, const char *path, char **out, size_t *len, size_t *cap) {
+    char *data;
+    int flags = 0, size = fe_cache_get('U', key, &data), good = size > 0 && pu_read(data, size, path, out, len, cap, &flags, 0);
+    if (good) {
+        pu_read(data, size, path, out, len, cap, &flags, 1);
+        pp_safe_unit = (flags & PU_SAFE) != 0;
+        if (flags & PU_LONG) pp_long_names = 1;
+    } else if (size > 0) fe_cache_refuse('U', key);
+    free(data);
+    return good;
+}
+
+/* The marks of the preprocessor between BEGIN and END become blanks. */
+static void pp_unmark(char *c, char *end) {
+    while (c < end) {
+        if (*c > '/' || *c == ' ') c++; /* most of the text: no mark, quote or comment */
+        else if (*c == PP_GAP || *c == PP_PAINT) *c++ = ' ';
+        else if (*c == '"' || *c == '\'') c += pp_quote_on_line(c) - c;
+        else if (*c == '/') {
+            const char *next = pp_comment_end(c);
+            c += next == c ? 1 : next - c;
+        } else c++;
+    }
+}
 static void pp_unit(const char *src, const char *path, char **out, size_t *len, size_t *cap) {
     pp_pack_value = 0;
     pp_pack_depth = 0;
@@ -8445,30 +8837,34 @@ static void pp_unit(const char *src, const char *path, char **out, size_t *len, 
         pp_cur_orig = owner;
         pp_tape_hdrs_live = 1;
     }
-    char *joined = pp_phase2(src);
     pp_aliases = cxm_nqual > 0;
-    if (cxm_module_alias(pp_cur_orig, 0, 0) >= 0) {
-        char *words = pp_join_aliases(joined ? joined : src);
-        if (words) { free(joined); joined = words; }
-    }
-    if (joined) src = joined;
     cx_seg_mark(begin, 0, 0);
     cx_seg_mark(*len, path, 1);
-    pf_unit_src = src;
-    expand_text_rec(src, pp_macros, &pp_nmacros, 0, pp_target_os, out, len, cap, 0, 1);
-    pf_unit_src = 0;
-    free(joined);
-    cx_seg_mark(*len, 0, 0);
-    for (char *c = *out + begin, *end = *out + *len; c < end;) {
-        if (*c > '/' || *c == ' ') c++; /* most of the text: no mark, quote or comment */
-        else if (*c == PP_GAP || *c == PP_PAINT) *c++ = ' ';
-        else if (*c == '"' || *c == '\'') c += pp_quote_on_line(c) - c;
-        else if (*c == '/') {
-            const char *next = pp_comment_end(c);
-            c += next == c ? 1 : next - c;
-        } else c++;
+    pp_unmark(*out + begin, *out + *len);
+    char key[65];
+    pu_key(src, path, key);
+    if (!key[0] || !pu_take(key, path, out, len, cap)) {
+        size_t text = *len;
+        int seg = cx_nsegs - 1, macro = pp_nmacros, long_names = pp_long_names;
+        pp_unit_open = pp_long_names = 0;
+        char *joined = pp_phase2(src);
+        if (cxm_module_alias(pp_cur_orig, 0, 0) >= 0) {
+            char *words = pp_join_aliases(joined ? joined : src);
+            if (words) { free(joined); joined = words; }
+        }
+        if (joined) src = joined;
+        pf_unit_src = src;
+        expand_text_rec(src, pp_macros, &pp_nmacros, 0, pp_target_os, out, len, cap, 0, 1);
+        pf_unit_src = 0;
+        free(joined);
+        pp_unmark(*out + text, *out + *len);
+        if (key[0]) pu_keep(key, path, *out + text, *len - text, text, seg, macro,
+                            (pp_safe_unit ? PU_SAFE : 0) | (pp_long_names ? PU_LONG : 0));
+        pp_long_names |= long_names;
     }
+    cx_seg_mark(*len, 0, 0);
     if (!pp_output_only && !pp_is_cx_unit && !pp_error) pp_tape_records(out, len, cap, begin);
+    cx_unit_watched[cx_seg_unit] = pp_is_cx_unit ? pp_safe_unit ? 3 : 1 : 0;
     if ((pp_safe_unit || (pp_is_cx_unit && g_check_only)) && !pp_error) s3_check(path, out, len, cap, begin, pp_safe_unit);
     if (pp_pack_value && !pp_error) {
         sb_append(out, len, cap, "\n", 1);
@@ -8635,7 +9031,7 @@ static const char *own_user_path(size_t off) {
     return lo ? cx_segs[lo - 1].path : 0;
 }
 
-/* Package sources under CX_PKGS supply library functions by design; the program does not. */
+/* Package sources under CX_PKGS supply library functions by design; the program does not. The length of the root, or 0. */
 static int own_from_package(const char *path);
 /* cx check: functions that a .cx file declares by hand (plans/c-modules.md, A6).  A file of a package only when it is
  * one of SRCS: the user of the package cannot mend it. */
@@ -8665,11 +9061,22 @@ static int own_from_package(const char *path) {
     while (n > 1 && (root[n - 1] == '/' || root[n - 1] == '\\')) n--;
     for (int i = 0; i < n; i++)
         if (path[i] != root[i] && !(path[i] == '/' && root[i] == '\\')) return 0;
-    return path[n] == '/' || path[n] == '\\';
+    return path[n] == '/' || path[n] == '\\' ? n : 0;
 }
 
-/* PATH is a file of the library: below $CX_PKGS or below its place in the home directory. Links are followed on both
- * sides, so a link into the library is of it, and a link in it to a directory of the user is not. */
+/* REST of the path of a file, behind the root of the packages, is of std/ or pkgs/. An application in apps/ is the user's. */
+static int cx_library_part(const char *rest) {
+    static const char *const parts[] = {"std", "pkgs"};
+    for (int i = 0; i < 2; i++) {
+        size_t n = strlen(parts[i]);
+        if (!strncmp(rest + 1, parts[i], n) && (rest[n + 1] == '/' || rest[n + 1] == '\\')) return 1;
+    }
+    return 0;
+}
+
+/* PATH is a file of the library: in std/ or pkgs/ below $CX_PKGS or below its place in the home directory. A module of
+ * cx.lock is always there. Links are followed on both sides, so a link into the library is of it, and a link in it to a
+ * directory of the user is not. */
 static int cx_from_library(const char *path) {
     static char roots[2][4097];
     static int known;
@@ -8681,11 +9088,12 @@ static int cx_from_library(const char *path) {
         if (home && *home && snprintf(name, sizeof name, "%s/repos/cx-pkgs", home) < (int)sizeof name && !realpath(name, roots[1])) roots[1][0] = 0;
         known = 1;
     }
-    if (!realpath(path, file)) return own_from_package(path);
+    int below = 0;
+    if (!realpath(path, file)) return (below = own_from_package(path)) && cx_library_part(path + below);
     for (int i = 0; i < 2; i++) {
         size_t n = strlen(roots[i]);
         while (n > 1 && (roots[i][n - 1] == '/' || roots[i][n - 1] == '\\')) n--;
-        if (n && !strncmp(file, roots[i], n) && (file[n] == '/' || file[n] == '\\')) return 1;
+        if (n && !strncmp(file, roots[i], n) && (file[n] == '/' || file[n] == '\\') && cx_library_part(file + n)) return 1;
     }
     return 0;
 }
@@ -9360,7 +9768,7 @@ static const char *cx_hosted_target(void) {
 #elif defined(__APPLE__) && defined(__aarch64__)
 #define CX_DEFAULT_TARGET "osx/arm64"
 /* Older seeds lack the JIT imports. Their G1 still emits them for G2. */
-#if !defined(__UNISA__) || defined(__CX_DARWIN_JIT__)
+#if defined(__CX_DARWIN_JIT__)
 #define CX_DARWIN_JIT 1
 #endif
 #elif defined(__APPLE__)
@@ -9773,21 +10181,9 @@ static int cx_pe64_run_inproc(const unsigned char *pe, size_t plen, int argc, ch
 #endif
 #else
 static uint32_t cx_host_uid(void) { return (uint32_t)geteuid(); }
-#ifndef __UNISA__
-extern void *mmap(void *addr, size_t len, int prot, int flags, int fd, long off);
-extern int mprotect(void *addr, size_t len, int prot);
-extern int munmap(void *addr, size_t len);
-static int64_t cx_host_mmap(void *a, size_t l, int p, int f, int fd, long o) {
-    void *r = mmap(a, l, p, f, fd, o);
-    return r == (void *)-1 ? -1 : (int64_t)(uintptr_t)r;
-}
-static int cx_host_mprotect(void *a, size_t l, int p) { return mprotect(a, l, p); }
-static int cx_host_munmap(void *a, size_t l) { return munmap(a, l); }
-#else
 static int64_t cx_host_mmap(void *a, size_t l, int p, int f, int fd, long o) { return __mmap(a, l, p, f, fd, o); }
 static int cx_host_mprotect(void *a, size_t l, int p) { return (int)__mprotect(a, l, p); }
 static int cx_host_munmap(void *a, size_t l) { return (int)__munmap(a, l); }
-#endif
 static const struct CxtbHostOps *cx_cxtb_host_ops(void) {
     static struct CxtbHostOps ops = { cx_host_uid, cx_host_mmap, cx_host_mprotect, cx_host_munmap, 0 };
     ops.target = tape_cxtb_target(CX_DEFAULT_TARGET);
@@ -10097,6 +10493,69 @@ static int run_env_on(const char *name) {
     return v && v[0] == '1';
 }
 
+/* The record of a module of the library for the plan (cxm_rec_get in cxmod.c). */
+static int fe_module_get(const char *path, const char *name, const char *pack, int npack, const char *src, int n, char *key, char **data) {
+    char digest[65];
+    key[0] = 0;
+    *data = 0;
+    if (!cx_from_library(path) || !fe_ready()) return 0;
+    cx_sha256_hex(src, (size_t)n, digest);
+    fe_cache_field(path, strlen(path));
+    fe_cache_field(name, strlen(name));
+    fe_cache_field(npack < 0 ? 0 : pack, npack < 0 ? 0 : (size_t)npack);
+    fe_cache_field(digest, 64);
+    fe_cache_key('M', key);
+    return key[0] ? fe_cache_get('M', key, data) : 0;
+}
+
+static void fe_module_put(const char *key, const char *data, int n) {
+    if (data) fe_cache_put('M', key, data, n);
+    else fe_cache_refuse('M', key);
+}
+
+/* Is the front-end cache there?  The first module of the library makes its directory: a program without one leaves no trace. */
+static int fe_ready(void) {
+    if (fe_state != FE_ASKED) return fe_state == FE_OPEN;
+    char dir[1024];
+    const char *root = run_cache_root();
+    int k = root ? snprintf(dir, sizeof dir, "%s/fe", root) : -1;
+    fe_state = FE_OFF;
+    if (k < 0 || k >= (int)sizeof dir || !run_cache_dir(dir, 0)) return 0;
+    fe_cache_open(dir);
+    fe_state = FE_OPEN;
+    return 1;
+}
+
+/* Use the front-end cache, unless CX_FE_CACHE=0. */
+static void fe_start(const char *self, const char *target, const char **macros, const char *undef, int nmacros) {
+    char resolved[4096], text[256];
+    long long id[7];
+    const char *set = getenv("CX_FE_CACHE");
+    if (set && set[0] == '0') return;
+    const char *exe = cli_host_path(self, resolved, sizeof resolved);
+    if (!exe || !cxm_identity(exe, id)) return;
+    fe_cache_start();
+    fe_cache_common(driver_version, strlen(driver_version));
+    int k = snprintf(text, sizeof text, "%lld:%lld:%lld:%lld.%lld:%lld.%lld", id[0], id[1], id[2], id[3], id[4], id[5], id[6]);
+    fe_cache_common(text, (size_t)k);
+    fe_cache_common(target, strlen(target));
+    for (int i = 0; i < nmacros; i++) {
+        fe_cache_common(undef[i] ? "U" : "D", 1);
+        fe_cache_common(macros[i], strlen(macros[i]));
+    }
+    fe_state = FE_ASKED;
+    cxm_rec_get = fe_module_get;
+    cxm_rec_put = fe_module_put;
+}
+
+/* The compiler takes nothing more from the front-end cache. */
+static void fe_end(void) {
+    if (!fe_state) return;
+    const char *timing = getenv("CX_TIMING");
+    if (timing && !strcmp(timing, "1")) fe_cache_report();
+    if (fe_cache_stored()) run_cache_collect(run_cache_root(), cx_cli_native_windows(), cx_version_number());
+}
+
 /* Successful AOT builds only. Legacy parses and lowers in one invocation;
  * attribute that interval to lower and mark parse as combined. */
 enum CxTimingMark { CX_T0, CX_PP_END, CX_PARSE_END, CX_LINK_START, CX_TMARKS };
@@ -10333,7 +10792,6 @@ static int darwin_slots(struct TapeImage *img, int arm, struct DarwinSlots *s) {
 #ifdef CX_DARWIN_JIT
 /* CXTB for osx/arm64. This driver has one merged input and one JIT arena.
  * No cached pointer is ever trusted or patched into a text page. */
-#ifdef __UNISA__
 void *__cxrt_jit_map(void *, size_t, int, int, int, long);
 int __cxrt_jit_unmap(void *, size_t);
 int __cxrt_jit_protect(void *, size_t, int);
@@ -10341,19 +10799,6 @@ void *__cxrt_jit_sym(void *, const char *);
 int __cxrt_jit_supported(void);
 void __cxrt_jit_wp(int);
 void __cxrt_jit_flush(void *, size_t);
-#else
-extern int pthread_jit_write_protect_supported_np(void);
-extern void pthread_jit_write_protect_np(int);
-extern void sys_icache_invalidate(void *, size_t);
-extern void *dlsym(void *, const char *);
-#define __cxrt_jit_map mmap
-#define __cxrt_jit_unmap munmap
-#define __cxrt_jit_protect mprotect
-#define __cxrt_jit_sym dlsym
-#define __cxrt_jit_supported pthread_jit_write_protect_supported_np
-#define __cxrt_jit_wp pthread_jit_write_protect_np
-#define __cxrt_jit_flush sys_icache_invalidate
-#endif
 
 static void dj_hash(const void *p, size_t n, unsigned char *out) {
     char hex[65];
@@ -10630,11 +11075,18 @@ static int cx_cli_execute(const char *path, int run, int start, int argc, char *
         return cli_host_exec_wait(path, argv + start - 1);
     }
     if (run) return cx_cli_launch(path, argv + start - 1);
-    char *av[128]; int n = 0;
-    av[n++] = (char *)path;
-    for (int i = start; i < argc && n < 127; i++) av[n++] = argv[i];
-    av[n] = 0;
-    return cx_cli_launch(path, av);
+    size_t count = (size_t)(argc - start);
+    char **av = (char **)malloc((count + 2) * sizeof *av);
+    if (!av) {
+        fputs("cx: cannot allocate run arguments\n", stderr);
+        return 2;
+    }
+    av[0] = (char *)path;
+    memcpy(av + 1, argv + start, count * sizeof *av);
+    av[count + 1] = 0;
+    int rc = cx_cli_launch(path, av);
+    free(av);
+    return rc;
 }
 
 static int cx_output_file_in_use(const char *path, int saved_errno) {
@@ -11446,14 +11898,16 @@ int main(int argc, char **argv) {
     g_planbuf[0] = 0;
     g_inspect_stdout = 0;
     if (g_check_only) cxm_packaged = cx_from_library;
+    if (!preproc_mode) fe_start(argv[0], target, macros, undef, nmacros);
     int plan_rc = g_check_only ? cxm_plan_memory(srcs, nsrc) : cxm_plan(srcs, nsrc);
     if (plan_rc != 0) {
+        fe_end();
         RUN_COMPILE_ERROR("module-plan");
         cx_plan_clear();
         free(g_planbuf);
         return 1;
     }
-    if (cxm_planprint(0, 0) != 0) { cx_plan_clear(); free(g_planbuf); return 1; }
+    if (cxm_planprint(0, 0) != 0) { fe_end(); cx_plan_clear(); free(g_planbuf); return 1; }
     if (!pp_macro_reserve(3)) { RUN_COMPILE_ERROR("allocate-macros"); cx_plan_clear(); free(g_planbuf); return 2; }
     pp_macros[0].name = "__STDC__"; pp_macros[0].name_len = 8; pp_macro_note("__STDC__");
     pp_set_body(&pp_macros[0], "1");
@@ -11485,6 +11939,7 @@ int main(int argc, char **argv) {
         if (!cli_macro(macros[k], undef[k])) {
             fprintf(stderr, "cx: invalid or unsupported macro option -%c%s\n",
                     undef[k] ? 'U' : 'D', macros[k]);
+            fe_end();
             cx_plan_clear();
             free(g_planbuf);
             free(pp_macros);
@@ -11493,6 +11948,7 @@ int main(int argc, char **argv) {
     }
 
     char *merged = merge_planned_units(g_planbuf, !preproc_mode);
+    fe_end();
     if (merged && !pp_error && !preproc_mode) merged = isolate_c_modules(merged);
     if (cxm_missed()) pp_error = 1;
     if (merged && !pp_error && !preproc_mode) merged = own_reserved_functions(merged);
@@ -11628,7 +12084,7 @@ int main(int argc, char **argv) {
             /* Full cache key: version + lowerer/codec build_id + opset + target + flags + merged.
              * CX_TAPE_CACHE_BUILD_ID is a test-only override hook for key-miss negative control. */
             const char *bid = getenv("CX_TAPE_CACHE_BUILD_ID");
-            if (!bid || !bid[0]) bid = "cx_tape_codec:69ce2f7e0ee25b4d+cx_lower_x64:1582ab0eba76fdec";
+            if (!bid || !bid[0]) bid = "cx_tape_codec:804532609577d779+cx_lower_x64:1582ab0eba76fdec";
             size_t mlen_k = strlen(merged);
             size_t khdr_cap = 256 + strlen(bid) + strlen(target);
             char *kbuf = malloc(khdr_cap + mlen_k + 1);

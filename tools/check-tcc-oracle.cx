@@ -1,33 +1,26 @@
-/* tools/check-tcc-oracle.cx -- Differential oracle over tests/tcc-oracle/*.c (tcc tests2).
- * Cleanly separates SAME / COMPILE_REFUSE / RUNTIME_DIFF / SKIPPED against system cc.
- * Usage: cx tools/check-tcc-oracle.cx -- <cx_bin> [cases_dir]
- */
+/* Replay the tests2 exit and stdout records. A refusal must still be a refusal. */
+#pragma cx use sys.proc
+#pragma cx use ref_record
+#pragma cx use ref_exact
+#pragma cx use gate_tmp
 
-/* where the program of a case runs: some of them write files where they are */
-static const char *run_dir;
-
-static int run_cmd(char *const argv[], const char *out_path, const char *err_path, int timeout_s) {
-    pid_t pid = fork();
-    if (pid < 0) return -1;
-    if (pid == 0) {
-        if (run_dir && chdir(run_dir)) _exit(126);
-        if (out_path) {
-            FILE *fo = fopen(out_path, "wb");
-            if (fo) { dup2(fileno(fo), 1); fclose(fo); }
-        }
-        if (err_path) {
-            FILE *fe = fopen(err_path, "wb");
-            if (fe) { dup2(fileno(fe), 2); fclose(fe); }
-        }
-        (void)timeout_s;
-        execvp(argv[0], argv);
-        _exit(127);
-    }
-    int st = 0;
-    if (waitpid(pid, &st, 0) < 0) return -1;
-    if (WIFEXITED(st)) return WEXITSTATUS(st);
-    if (WIFSIGNALED(st)) return 128 + WTERMSIG(st);
-    return -1;
+static int run_case(char *image, const char *dir, const char *output) {
+    int fd = open(output, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    char *args[] = {image, 0};
+    sy_spawn_t opts;
+    sy_exit_t st;
+    sy_spawn_init(&opts);
+    opts.argv = args;
+    opts.env = environ;
+    opts.cwd = dir;
+    opts.in_fd = SY_STDIO_NULL;
+    opts.err_fd = SY_STDIO_NULL;
+    opts.out_fd = fd;
+    opts.deadline_ms = 3000;
+    int rc = sy_proc_run(&opts, &st);
+    close(fd);
+    return rc || st.sig || st.timed_out ? -1 : sy_exit_code(&st);
 }
 
 static int read_all(const char *path, char **buf_out, size_t *len_out) {
@@ -41,8 +34,9 @@ static int read_all(const char *path, char **buf_out, size_t *len_out) {
     char *b = (char *)malloc((size_t)(sz + 1));
     if (!b) { fclose(fp); return -1; }
     size_t n = sz > 0 ? fread(b, 1, (size_t)sz, fp) : 0;
-    b[n] = 0;
     fclose(fp);
+    if (n != (size_t)sz) { free(b); return -1; }
+    b[n] = 0;
     *buf_out = b; *len_out = n;
     return 0;
 }
@@ -73,10 +67,15 @@ static int load_status(void) {
     return 0;
 }
 
-static int result_expected(const char *name, int cc_rc, int cx_rc) {
-    for (int i = 0; i < nstatus; i++)
-        if (!strcmp(name, status[i].name)) { status[i].seen = 1; return cc_rc == status[i].cc && cx_rc == status[i].cx; }
-    return cc_rc == cx_rc;
+static int result_expected(const RefRow *row, int cx_rc) {
+    for (int i = 0; i < nstatus; i++) {
+        if (strcmp(row->case_id, status[i].name)) continue;
+        char note[64];
+        snprintf(note, sizeof note, "reference=%d", status[i].cc);
+        status[i].seen = 1;
+        return !strcmp(row->status, "KNOWN_DIFF") && !strcmp(row->note, note) && cx_rc == status[i].cx;
+    }
+    return !strcmp(row->status, "PASS");
 }
 
 int main(int argc, char **argv) {
@@ -105,66 +104,60 @@ int main(int argc, char **argv) {
     closedir(dp);
     qsort(names, (size_t)ncases, sizeof(char *), cmp_str);
 
-    char tmpdir[128];
-    snprintf(tmpdir, sizeof(tmpdir), "/tmp/tcc_ora_%d", (int)getpid());
-    mkdir(tmpdir, 0700);
+    RefTable table;
+    if (exact_load(&table, "facts/ref-tcc-oracle.tsv", ncases, "00_assignment.c")) return 2;
+    char tmpdir[512], image[544], output[544];
+    if (gate_tmp(tmpdir, sizeof tmpdir, "cx-tcc") ||
+        cx_fmt(image, sizeof image, "%s/probe", tmpdir) ||
+        cx_fmt(output, sizeof output, "%s/stdout", tmpdir)) return 2;
 
     int same = 0, compile_refuse = 0, runtime_diff = 0, skipped = 0;
     int i;
     for (i = 0; i < ncases; i++) {
-        char src[512], cc_bin[512], cx_out_bin[512], cc_out[512], cx_out[512], errf[512];
-        snprintf(src, sizeof(src), "%s/%s", dir_path, names[i]);
-        snprintf(cc_bin, sizeof(cc_bin), "%s/cc.bin", tmpdir);
-        snprintf(cx_out_bin, sizeof(cx_out_bin), "%s/cx.bin", tmpdir);
-        snprintf(cc_out, sizeof(cc_out), "%s/cc.out", tmpdir);
-        snprintf(cx_out, sizeof(cx_out), "%s/cx.out", tmpdir);
-        snprintf(errf, sizeof(errf), "%s/err.txt", tmpdir);
-
-        unlink(cc_bin); unlink(cx_out_bin);
-        char *cc_av[8];
-        cc_av[0] = "cc"; cc_av[1] = "-w"; cc_av[2] = src; cc_av[3] = "-o"; cc_av[4] = cc_bin; cc_av[5] = "-lm"; cc_av[6] = 0;
-        if (run_cmd(cc_av, "/dev/null", errf, 5) != 0) {
+        const RefRow *row = rr_find(&table, names[i]);
+        if (!row) { fprintf(stderr, "REFUSE unrecorded %s\n", names[i]); runtime_diff++; continue; }
+        if (!strcmp(row->status, "SKIP")) {
             skipped++;
-            printf("SKIPPED %s (cc compile fail)\n", names[i]);
+            printf("SKIPPED %s (%s)\n", names[i], row->note);
             continue;
         }
-        char *run_cc[2]; run_cc[0] = cc_bin; run_cc[1] = 0;
-        run_dir = tmpdir;
-        int cc_rc = run_cmd(run_cc, cc_out, "/dev/null", 3);
-        run_dir = 0;
-        if (cc_rc < 0 || cc_rc == 142) {
-            skipped++;
-            printf("SKIPPED %s (cc timeout/err rc=%d)\n", names[i], cc_rc);
+        char src[512];
+        if (cx_fmt(src, sizeof src, "%s/%s", dir_path, names[i])) return 2;
+        unlink(image);
+        char *build[] = {(char *)cx_bin, src, "-o", image, 0};
+        int built = cx_runv_timeout(build, 5, 0, 0);
+        if (built || !strcmp(row->status, "REFUSE")) {
+            if (built == 1 && !strcmp(row->status, "REFUSE") && !rr_match(row, built, "", 0)) {
+                compile_refuse++;
+                printf("COMPILE_REFUSE %s rc=%d\n", names[i], built);
+            } else {
+                runtime_diff++;
+                printf("COMPILE_DIFF %s rc=%d expected=%s\n", names[i], built, row->status);
+            }
             continue;
         }
-
-        char *cx_av[6];
-        cx_av[0] = (char *)cx_bin; cx_av[1] = src; cx_av[2] = "-o"; cx_av[3] = cx_out_bin; cx_av[4] = 0;
-        int cx_cc_rc = run_cmd(cx_av, "/dev/null", errf, 5);
-        if (cx_cc_rc != 0) {
-            compile_refuse++;
-            printf("COMPILE_REFUSE %s rc=%d\n", names[i], cx_cc_rc);
-            continue;
-        }
-
-        char *run_cx[2]; run_cx[0] = cx_out_bin; run_cx[1] = 0;
-        run_dir = tmpdir;
-        int cx_rc = run_cmd(run_cx, cx_out, "/dev/null", 3);
-        run_dir = 0;
-        char *rb = 0, *cb = 0; size_t rn = 0, cn = 0;
-        read_all(cc_out, &rb, &rn);
-        read_all(cx_out, &cb, &cn);
-        int eq = result_expected(names[i], cc_rc, cx_rc) && (rn == cn) && (rn == 0 || memcmp(rb, cb, rn) == 0);
-        if (eq) {
+        int cx_rc = run_case(image, tmpdir, output);
+        char *bytes = 0;
+        size_t n = 0;
+        int ok = cx_rc >= 0 && result_expected(row, cx_rc) && !read_all(output, &bytes, &n);
+        if (ok && !strcmp(row->note, "sha256")) {
+            /* Binary or long output cannot be represented by a single text field. */
+            char hash[65];
+            cx_sha256_hex(bytes, n, hash);
+            ok = !rr_match(row, cx_rc, hash, 64);
+        } else if (ok) ok = !rr_match(row, cx_rc, bytes, n);
+        free(bytes);
+        if (ok) {
             same++;
             printf("SAME %s rc=%d\n", names[i], cx_rc);
         } else {
             runtime_diff++;
-            printf("RUNTIME_DIFF %s cc_rc=%d cx_rc=%d cc_bytes=%zu cx_bytes=%zu\n", names[i], cc_rc, cx_rc, rn, cn);
+            printf("RUNTIME_DIFF %s expected_rc=%d cx_rc=%d cx_bytes=%zu\n", names[i], row->exit_code, cx_rc, n);
         }
-        if (rb) free(rb);
-        if (cb) free(cb);
     }
+    for (i = 0; i < ncases; i++) free(names[i]);
+    rr_free(&table);
+    cx_rmtree(tmpdir);
     printf("TCC_ORACLE total=%d same=%d compile_refuse=%d runtime_diff=%d skipped=%d\n",
            ncases, same, compile_refuse, runtime_diff, skipped);
     for (i = 0; i < nstatus; i++)

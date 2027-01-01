@@ -2,18 +2,14 @@
  * tests/linux-a64-boundary-lib.c and crosses the AAPCS64 boundary in both directions, then uses the
  * system math library (a host double function, a data symbol it writes, dlclose).  One line per case
  * with the values it computed; one case per run (argv: LIBRARY CASE), so a crash names its case.  The
- * reference compiler builds the same file with -DSB_REFERENCE; its output is the oracle. */
+ * gate checks these lines against the AAPCS64 record. */
 #include <stdio.h>
 #include <string.h>
-#ifdef SB_REFERENCE
-#include <dlfcn.h>
-#else
 extern void *dlopen(const char *, int);
 extern void *dlsym(void *, const char *);
 extern int dlclose(void *);
 extern char *dlerror(void);
 enum { RTLD_NOW = 2 };
-#endif
 
 struct D3 { double a, b, c; };
 struct F4 { float a, b, c, d; };

@@ -89,7 +89,8 @@ with `#pragma cx safe` are checked (`s3_check`, called at the end of `pp_unit`).
 ## 4. What is stored
 
 One directory, `<run cache root>/fe/`, with three kinds of entry. "Library module" means a unit that the planner resolved from `std/`,
-`pkgs/` or a locked package. A file named on the command line is never one, and neither is an application module such as
+`pkgs/` or a locked package: a file in `std/` or `pkgs/` below the root of the packages (`cx_from_library`). A file named on the command line is
+never one, and neither is an application module in `apps/` such as
 `cxsh.shell`.
 
 ### 4.1 M: planner record of one module
@@ -100,16 +101,33 @@ Contents: the `use` lines with their aliases, the exports and types that `cxm_sc
 Still done on every run, never taken from the cache: resolving each `use` to a file, the lock file and package rules, cycles,
 `cxm_usechk`, `cxm_collisions`, and the judgment of the recorded calls. These depend on the whole program.
 
+A module has no record when the planner says anything about it, when it may take an item from a macro of another file (its text has the name of
+such a macro), or when `cx check` would refuse an `#include` in it. When a recorded call is refused, the file is read as usual, so the
+messages name each place.
+
+The package root and the lock row are not in the key: resolving is never taken from the cache, and the record depends on the path and the bytes that
+it gives. `cxpack.tsv` is in it, because the planner compares the export list with it.
+
 ### 4.2 U: preprocessed text of one unit
 
-Contents: the text that `pp_unit` appends, its segment marks (file and line), the standard headers it emitted, the type names it
-noted, and the word summary for W.
+Contents: the text that `pp_unit` makes of a `.cx` library file before the safety check, its segment marks (offset, line), the macros that it
+leaves in the table, and two flags: `#pragma cx safe`, and a name of more than 63 characters.
 
-Only `.cx` units. A C module may include any file, so it is preprocessed as today; the two in `cxsh` take 1 ms together.
+The safety check runs on this text every time, on a hit too. So `check` and `build` share one entry, and the messages and the count of
+section 4.4 do not come from the cache. What the checker finds in the library is a step of its own.
 
-A unit is not stored when it uses `__COUNTER__`, `__DATE__`, `__TIME__`, `__has_include` or an embedded file.
+The declarations that the first `.cx` unit gets from the standard headers stand before the stored text and are made on each run.
 
-The safety check runs inside `pp_unit`, so a U hit skips it. Section 4.4 says what has to be kept for it.
+Only `.cx` units. A C module may include any file, so it is preprocessed as before; the two in `cxsh` take 1 ms together.
+
+A unit is not stored when it
+
+- has an `#include` or an embedded file, or asks `__has_include`;
+- was refused, or gave a warning;
+- leaves `#pragma pack` on;
+- has a `use a as q`, or sees a macro whose body says `q::name`: such a name means a module by its place in the program.
+
+`__COUNTER__` and `__LINE__` begin again in each unit, so they do not matter.
 
 ### 4.3 P: front-end state at the end of the library prefix
 
@@ -137,20 +155,23 @@ If the whole prefix misses, the longest stored shorter prefix is used. Probing g
 
 ### 4.4 Messages, warnings and the count of reads that are not proven
 
+U stores the text before the checker, which runs each time, so of these rules U needs only the first. The others are for an entry with what the
+checker finds in a library, the step after U.
+
 From the fifth train on, `cx check` ends with one line that gives the number of reads it could not prove, and an option lists them. In a file without a
 pragma these reads give no message where they stand. An entry that leaves them out would make the number too small, and nobody would see it.
 
 - **Refusal or warning in a unit:** the unit is not stored. The stage runs again each time and prints the message itself, in the usual
   order.
-- **Read that is not proven, without a message:** the U entry stores each one with file, line and name, in the order of the checker. On a hit
+- **Read that is not proven, without a message:** the entry stores each one with file, line and name, in the order of the checker. On a hit
   they are added to the list of the program. The last line and the option read this one list; they never ask whether a unit
   came from the cache.
 - **Entry written by `cx build`:** it holds the same list, although `build` does not print it. If `build` does not count, it stores the
   mark "not counted". `check` takes such an entry as a miss and writes the complete one.
-- **Zero fill:** in a file with `#pragma cx safe` the checker changes the text. The changed text is what U stores. Such a read gives a warning, so the
+- **Zero fill:** in a file with `#pragma cx safe` the checker changes the text. The changed text is what the entry stores. Such a read gives a warning, so the
   unit is not stored anyway.
 - **What the checker knows about other files:** a function that always ends the program, or that writes through its parameter, changes the
-  result in the files that call it. This can change when only a body changes. So the key of U contains, next to the interface texts, a digest
+  result in the files that call it. This can change when only a body changes. So its key contains, next to the interface texts, a digest
   of what the checker used about functions of other units.
 - **Warnings of the front end inside the prefix:** P is not stored.
 
@@ -165,13 +186,14 @@ number come first.
 | Compiler: version text and identity of the running image (device, inode, size, mtime, ctime) | x | x | x |
 | Target, and hosted build or not | x | x | x |
 | Path of the unit as the compiler spells it | x | x | x |
-| Module name and the package it was resolved from (root, lock row) | x | x | x |
+| Module name | x | not needed: the text does not have it | x |
+| The `cxpack.tsv` beside the file, or that there is none | x | | |
 | SHA-256 of the source bytes | x | x | through the text |
-| Digest of every interface text the unit is compiled with, in order | | x | through the text |
+| The macros the unit sees, in order: name, parameters, body, and whether their module keeps them to itself | | x | through the text |
 | Macros: `-D`, `-U` in order, and the built-in ones | x | x | through the text |
-| Which standard headers and prelude texts came before | | x | through the text |
-| What the safety checker used about functions of other units (section 4.4) | | x | through the text |
-| Options of the safety checker, and the version of its rules | | x | through the text |
+| Which standard headers and prelude texts came before | | through their macros | through the text |
+| What the safety checker used about functions of other units (section 4.4) | | not needed: it runs each time | through the text |
+| Options of the safety checker, and the version of its rules | | not needed | through the text |
 | The joined text of the prefix, after `isolate_c_modules`, `own_reserved_functions` and all later edits | | | x |
 | Modes of the front end: options, quantum, bounds, `--check`, host calls (`sysv_host`, `maps_code`), context kind, `regions`, names set apart, late static names | | | x |
 | Answers about module visibility (section 5.2) | | | x |
@@ -208,8 +230,8 @@ There is no invalidation step. A changed input gives another key, and the old en
 | Change | M | U | P |
 |---|---|---|---|
 | Body of library A | A | A | prefixes that contain A |
-| Interface of A | A | A and each unit that gets its interface | prefixes that contain A |
-| Body of A, so that the checker knows something else about one of its functions | A | A and each unit that calls it | prefixes that contain A |
+| Interface of A | A | A, and with a macro each unit that sees it | prefixes that contain A |
+| Body of A, so that the checker knows something else about one of its functions | A | A | prefixes that contain A |
 | Comment or blank line in A | A | A | prefixes that contain A, because lines move |
 | The program file only | none | none | none, unless it changes a mode, a name or an answer |
 | New file that is found before A | A is resolved to the new file | same | same |
@@ -250,8 +272,9 @@ cache.
 | Interface files (`$TMPDIR/ua-cxif-*`) | interface texts | the planner | unchanged; on an M hit the text comes from the record |
 | **Front-end cache (`fe/`)** | M, U and P | `check`, `build`, and `run` after a miss | new |
 
-`cx check` writes nothing to disk today. With this change it writes to the private cache directory and to no other place (ruling 1).
-When that directory cannot be written, it checks as usual and says nothing. The help text of `cx check` and `docs/CLI-AND-PKG-SPEC.md` (both
+`cx check` writes to the private cache directory and to no other place (ruling 1).
+The first library module makes the directory: a program without one leaves nothing behind.
+When that directory cannot be written, it checks as usual and says nothing. `README.md` and `docs/CLI-AND-PKG-SPEC.md` (both
 languages) name the directory, `CX_FE_CACHE=0` and `cx cache clean`.
 
 The earlier draft `module-cache-m1-design.md` caches machine code for each module. It would also save the time of the lowerer (242 ms here), but it needs a
@@ -340,6 +363,10 @@ Measured on one host, old and new compiler in turn, 15 pairs, after one warm run
 "Start" is the commit that opens the `v0.5.165` branch, before S0 and W. The same compiler with the cache off is not the reference here:
 it already has S0 and W, and the ratio would hide what they gave.
 
+`cxsh` is measured in a copy outside `$CX_PKGS`. Beside it stand links to `std` and `pkgs` and a copy of `cxroot.tsv`; `CX_PKGS` names the library
+as usual. Until `d3704049` a file in `apps/` counted as one of the library, and `cx check` was silent about `shell.cx`. In the copy every compiler
+checks `shell.cx` as a file of the user, so both do the same work. (Ruling by cc on `d3704049`; the limit of 1.05 stays.)
+
 | Measure | Limit |
 |---|---|
 | `cxsh` build after the edit, median of new / start, with M, U and P | <= 0.70 |
@@ -353,6 +380,20 @@ it already has S0 and W, and the ratio would hide what they gave.
 Ratios are used because absolute times on this shared host moved by 10% within minutes. CI checks a count that does not depend on
 load: no library unit is scanned, preprocessed or parsed on a warm build. The times in ms are recorded for the release and are not a gate.
 
+Measured with the cache on by default, against the start `2d50f552`, in three rounds one after the other. P and L are not in these numbers. The
+load of the host was between 5 and 20.
+
+| `cxsh`, ratio of the medians of 15 pairs | check | limit | build | limit |
+|---|---|---|---|---|
+| Full cache, after the edit, new / start | 0.811, 0.801, 0.774 | 0.85 | 0.793, 0.809, 0.798 | 0.82 |
+| Empty cache, new / start | 0.950, 0.938, 0.963 | 1.05 | 0.979, 0.964, 0.990 | 1.05 |
+| Cache off, new / start | 0.910, 0.901, 0.926 | - | 0.914, 0.908, 0.904 | - |
+| Empty cache, new with the cache on / off | 1.043, 1.039, 1.046 | recorded | 1.057, 1.063, 1.090 | recorded |
+
+Two rounds before these, of a compiler that differs only in when it makes the directory, gave 0.890 and 0.829 for the check with a full cache and
+0.795 and 0.845 for the build, with a load of 10 to 17: one of the two is over the limit each time. The count of instructions does not move: a check
+with a full cache takes 7,050,333,673 at the start and 5,505,230,670 now, a ratio of 0.781.
+
 ## 10. Order of work
 
 | Step | Content | Condition |
@@ -362,11 +403,11 @@ load: no library unit is scanned, preprocessed or parsed on a warm build. The ti
 | 2 | W, first part: the passes over the joined text share one scan | no cache, no format |
 | 3 | **Stop and measure.** All stages of section 2 again, for `build` and `check`; new values for M, U and P | cc decides which of them are built, and in which order |
 | 4 | Container, keys, cleaning, switch, tracing, damage and concurrency tests, with the first kind that was chosen | decision of step 3 |
-| 5 | The other chosen kinds; U brings the stored summaries for W | as above |
+| 5 | The other chosen kinds | as above |
 | 6 | The table of front-end state and its gate, then P, if chosen | as above; may move to a later version |
 | 7 | Speed record, documentation, default on | last |
 
-No code of steps 4 to 6 is written before step 3 is decided. Until step 7 the cache is used only with `CX_FE_CACHE=1`. Every step keeps the output
+No code of steps 4 to 6 is written before step 3 is decided. The cache is on unless `CX_FE_CACHE=0`. Every step keeps the output
 bytes of all six targets.
 
 **One owner for S0 and the safety checker.** Both change the same places of the compiler, so one seat owns both. The order of landing is the list below.

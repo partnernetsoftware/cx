@@ -25,7 +25,7 @@ cx <子命令> [编译选项] <目标文件或目录> [业务参数...]
 |---|---|---|
 | **`cx run`** | `cx run [选项] <file> [file...] [--] [args...]` | 编译并运行多个源文件。首文件后的连续 `.c`、`.cx`、`.o` 路径作为编译输入；`--` 结束输入列表且不转发，否则从首个非输入参数开始原样转发给 `main`，不计入编译缓存键。旧式 `cx -run` 不带 `--` 时，不存在的源码形路径也会开始程序参数列表。 |
 | **`cx build`** | `cx build <file.cx> -o <bin> [--target <os/arch>]` | 免外部链接器，直出 `{lnx, osx, win} × {x86_64, arm64}` 六目标零依赖原生可执行文件（ELF / Mach-O / PE）。 |
-| **`cx check`** | `cx check FILE...` | cx 的 lint。对文件及其用到的全部模块做预处理、语法和类型检查，报告模块、可见性与安全错误，不生成可执行文件。多个文件按一个程序检查；不接受目录。文件被接受时退出码为 0。`.cx` 文件手写声明了函数，而本文件和它用到的模块里都没有定义时，给出带文件和行号的警告（`CXM-declared-by-hand`），退出码仍为 0。 |
+| **`cx check`** | `cx check FILE...` | cx 的 lint。对文件及其用到的全部模块做预处理、语法和类型检查，报告模块、可见性与安全错误，不生成可执行文件。它只写前端缓存，即运行缓存目录下的 `fe/`（`CX_FE_CACHE=0` 关闭，`cx cache clean` 清空）；写不了时照常检查。多个文件按一个程序检查；不接受目录。文件被接受时退出码为 0。`.cx` 文件手写声明了函数，而本文件和它用到的模块里都没有定义时，给出带文件和行号的警告（`CXM-declared-by-hand`），退出码仍为 0。 |
 | **`cx test`** | `cx test [PATH]` | 自动发现并运行 `*_test.cx` 与 `*_test.c` 测试文件，默认带 88 秒有界超时与结构化回执输出。 |
 | **`cx pkg`** | `cx pkg <init\|add\|remove\|lock\|verify\|vendor>` | 对接 `partnernetsoftware/cx-pkgs`（及可选私有 L2 源），管理 `cx.toml` 与确定性锁文件 `cx.lock`。 |
 | **`cx self-update`** | `cx self-update [--version vX.Y.Z]` | 从 `partnernetsoftware/cx` 官方 Release 拉取 `cx.com` 与 `SHA256SUMS.txt`，完成哈希核验后原子替换升级。 |
@@ -48,7 +48,8 @@ cx <子命令> [编译选项] <目标文件或目录> [业务参数...]
 记录：`preprocess`、`parse`、`lower`、`link` 和 `total`，以整数微秒（`elapsed_us`）
 计。预处理含模块规划，总耗时从模块规划起算至可执行文件输出。默认后端不拆分解析
 与降级：`parse` 标记 `combined=lower`，耗时归入 `lower`。禁用时不输出计时，
-stdout 和产物不变。`cx run`、`cx check` 和仅预处理的请求不计时。
+stdout 和产物不变。另有两行 `fe-cache kind=M` 和 `kind=U`，给出从前端缓存取到多少；`cx check` 只打印这两行。
+`cx run`、`cx check` 和仅预处理的请求不计时。
 
 ### 向后兼容过渡期约定
 

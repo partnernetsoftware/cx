@@ -158,6 +158,8 @@ modules, and `.cx` code reaches modules only through `#pragma cx use`. The compi
 | v0.5.162 | The checker stops refusing correct programs (first `CXM-E293`); `--check` works on Windows too; checks stay on inside `unsafe { }`, which only allows the few operations it names | no library module of `std/` and `pkgs/` is refused with `CXM-E293`; each class of fault has a native case on each target |
 | v0.5.163 | `cx check` checks every `.cx` file, also without a pragma, and warns about what is proved wrong; an ordinary build still checks only files with `#pragma cx safe`; the false refusals listed below are repaired; the listed low-level `.cx` files become `.c` modules | the exit gate of "Default warnings in v0.5.163" below holds, and no correct file of `std/` and `pkgs/` is refused with `#pragma cx safe` |
 | v0.5.165 | An ordinary build warns about what is proved wrong, in two stages: the front end keeps a few bits for each local while it reads and only marks a function that may be wrong; the checker of `cx check` then looks at the marked functions, and only the checker prints. Sharing the tokens and names alone is not enough: about 50 of the 60 points would be left. `cx check` gets faster by other steps (`plans/fe-cache-design.md`, section 10) | every warning of a build is a warning of `cx check` too; where `cx check` warns, the function is marked, also for a release that is reached again through a loop or a backward `goto`; a program without a marked function costs at most 1 % more instructions, on x86_64 and arm64; the first stage is measured alone first, and if it does not hold the limit, builds stay silent |
+| v0.5.166 | The number of `cx check` says what it counts. Today its line says "not proven to be initialized or alive", but a pointer that may be released in a way the checker does not follow is not counted (`spec/safety-model.md`, S3-INIT, last paragraph). With it a measurement: in how many places of `cx`, `cx-pkgs` and `moltbaby` is a pointer used after it, or a copy of it, went to a function that releases it, to `realloc`, or was released through a member | the line and the specification agree; the eight shapes of 2027-01-01 are cases with their result of today; the numbers of the three repositories stand here |
+| v0.5.167 | A released pointer is followed further, in this order: `realloc` that succeeded; a function of the same program that releases its parameter on every path; a copy `q = p` or `q = p + n` in the same function. A member, an element and a file-scope variable are counted as not proven, not followed | each shape is refused in a file with `#pragma cx safe` and warned about by `cx check`, and its twin without the fault is accepted; no correct file of `std/` and `pkgs/` is refused; what stays unknown is in the number; the time of `cx check` grows by at most 5 % |
 | later | `.cx` code is refused by default when it is proved wrong; the `safe` and `unsafe` pragmas have no effect | one full release passed with warnings only |
 
 - `unsafe { }` is a way out during these steps. It covers a small block, never a file, and carries a reason.
@@ -208,3 +210,31 @@ Of the library files 13 are refused, none of them with `CXM-E293`; v0.5.160 refu
 
 Of the test files 18 are refused with `CXM-E293`. They are not judged one by one yet. One shape is known to be a false
 refusal: a call fills a variable under a condition, and the read is guarded by the result of that call.
+
+## 11. What is open, and the version of each line
+
+Set on 2027-01-01, after the owner asked for a version or a missing condition for every line that is not done. Measured with v0.5.164 on Linux x86_64.
+The themes of `prd.md`, section 3, stay; each version takes the lines below beside its theme. A version after v0.5.167 is an aim until its scope page opens.
+
+`cx run --check` today is an allocator with guard pages and a fault handler. It finds an access behind a heap block, a use after free and a double free, on
+Linux, macOS and Windows. It looks at no single load or store, so it cannot find the lines of v0.5.168 and v0.5.169 below: they need one
+new mechanism, a map of the memory and a check at each access, built once as a pass over Tape.
+
+| Version | Line | Done when |
+|---|---|---|
+| v0.5.165 | An ordinary build warns about what is proved wrong in `.cx` code | section 10 |
+| v0.5.166 | The number of `cx check` says what it counts; the eight silent shapes of a use after release are cases (section 10). `--check` stops no correct program: today the 8193rd live block ends the run with `heap-check-resource-exhausted`. Then `cx build --check` writes a program that carries the checks; today it is refused | a program with 100,000 live blocks runs to its end; the written program gives the same message and exit code 120 as `cx run --check` for each heap case, on six targets |
+| v0.5.167 | Static: a successful `realloc`, a function that releases its parameter on every path, a copy in the same function. The fact "releases its parameter" is one record for each function, in the form in which v0.5.170 puts it into the interface of a module. At a call, an array of known length that is shorter than `int a[static n]` asks for gets a warning | section 10; an array that is longer gets no warning |
+| v0.5.168 | The new mechanism of `--check`, heap first: a read of memory never written, an access before the block, an access in the rest of a block of 10 bytes. Static: a release through a member or an element with a constant index of a local object | each shape ends with exit code 120 and its twin runs; the tests of `std/` and `pkgs/` give no report; the slowdown is written down |
+| v0.5.169 | The same for the stack and for file-scope arrays: an index through a plain pointer or a parameter, a local that was never written, the address of a local used after its function returned. Leaks at the end of the program and overflow of signed numbers, which section 2 promises | as above |
+| v0.5.170 | Ownership in the interface of a module: a use after a call of another module that takes the pointer is refused in a `safe` file. Pointers in file-scope variables. A move on some paths only, a borrow of a part of an object, a borrow of a borrow (`plans/p7-borrow-design.md`, section 3, whose versions this line replaces) | no library file is newly refused |
+
+Without a version, with the condition that is missing:
+
+- **`.cx` code is refused by default when it is proved wrong.** One full release with the warnings of v0.5.165 has passed; the 13 library files and the 18 test files of
+  section 10 are settled; the fill with zero costs at most 2 % on the five slowest files.
+- **Data races.** Threads are accepted on all six targets first (`plans/threads-design.md`), and the allocator of `--check` gets a lock. Then `--check` looks for races with the
+  mechanism of v0.5.168. Nothing is claimed about threads before.
+- **The bounds of every plain pointer in an ordinary build.** Not planned: a pointer would have to carry its length, and then it is no C pointer any more. An ordinary build checks arrays
+  whose length it knows, also arrays of variable length; `--check` is the tool for the rest, and a slice of `std/` carries its length.
+- **`.c` files.** They get `--check` and the checks of array bounds; no static rule refuses them.

@@ -1,5 +1,5 @@
-/* Behaviour of <signal.h> on Linux and macOS: every line must equal the host cc's.
-   tools/check-real-signal-legacy.cx builds it with both backends. */
+/* Behaviour of <signal.h> on Linux and macOS: every line must equal facts/ref-real-signal.tsv.
+   tools/check-real-signal.cx builds and runs it. */
 #include <errno.h>
 #include <setjmp.h>
 #include <signal.h>

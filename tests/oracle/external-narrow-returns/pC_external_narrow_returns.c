@@ -17,9 +17,11 @@
 #define ABI_RETURN_SIGN (-1)
 #endif
 
+#ifndef __UNISA__
 extern void *mmap(void *, unsigned long, int, int, int, long);
 extern int mprotect(void *, unsigned long, int);
 extern int munmap(void *, unsigned long);
+#endif
 
 typedef unsigned long long Bits;
 typedef signed int (*ReturnSI)(Bits);
@@ -37,7 +39,7 @@ static void *return_stub(void) {
     /* mov %rdi, %rax; ret: copy all 64 bits, regardless of the caller's type. */
     const unsigned char code[] = {0x48, 0x89, 0xf8, 0xc3};
 #endif
-    unsigned char *entry = mmap(0, 4096, 3, 34, -1, 0);
+    unsigned char *entry = (unsigned char *)mmap(0, 4096, 3, 34, -1, 0);
     if ((Bits)entry >= (Bits)-4095) return 0;
     for (int i = 0; i < 4; i++) entry[i] = code[i];
     if (mprotect(entry, 4096, 5)) { munmap(entry, 4096); return 0; }

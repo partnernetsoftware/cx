@@ -6,12 +6,8 @@
 #ifdef __linux__
 #include <sys/mman.h>
 #elif defined(_WIN32)
-#ifdef __UNISA__
 void *LoadLibraryA(const char *name);
 void *GetProcAddress(void *module, const char *name);
-#else
-#include <windows.h>
-#endif
 #else
 static char storage[64] = "a/b/c";
 #endif
@@ -29,12 +25,12 @@ int main(void) {
 #endif
     if (p != address) return 90;
 #elif defined(_WIN32)
-    /* The loader calls the helper with the Windows ABI on both architectures. */
-    void *module = LoadLibraryA(".\\history-probe-work\\history-high-win.dll");
+    typedef void *(__attribute__((ms_abi)) *Allocate)(void *, unsigned long long, unsigned int, unsigned int);
+    void *module = LoadLibraryA("kernel32.dll");
     if (!module) return 93;
-    char **slot = (char **)GetProcAddress(module, "history_high_address");
-    if (!slot) return 93;
-    char *p = *slot;
+    Allocate allocate = (Allocate)GetProcAddress(module, "VirtualAlloc");
+    if (!allocate) return 93;
+    char *p = allocate((void *)0x200000000ULL, 4096, 0x3000, 4);
     if (!p) return 94;
 #else
     char *p = storage;

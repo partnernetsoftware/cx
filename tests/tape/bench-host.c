@@ -1,13 +1,16 @@
-/* Host measurement only. Keep pthread and spawn ABI out of the compiler
- * under test. Blocking wait avoids rounding samples to a polling interval. */
+/* Blocking wait avoids rounding samples to a polling interval. */
 #include <math.h>
-#include <pthread.h>
-#include <spawn.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <sys/mman.h>
+
+void *bench_shared(size_t bytes) {
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+}
 
 void bench_cpu_model(char model[512]) {
     char line[512];
@@ -49,32 +52,33 @@ long now_ns(void) {
 }
 
 long bench_elapsed(char *bin, int fd) {
-    posix_spawn_file_actions_t fa;
-    if (posix_spawn_file_actions_init(&fa)) return 0;
     char *av[] = {"timeout", "15s", bin, NULL};
-    pid_t pid;
     int st = 0;
-    int err = posix_spawn_file_actions_adddup2(&fa, fd, STDOUT_FILENO);
     long start = now_ns();
-    if (!err) err = posix_spawnp(&pid, av[0], &fa, NULL, av, environ);
-    if (!err && waitpid(pid, &st, 0) != pid) err = 1;
+    int pid = fork();
+    if (!pid) {
+        if (dup2(fd, STDOUT_FILENO) >= 0) execvp(av[0], av);
+        _exit(127);
+    }
+    if (pid < 0 || waitpid(pid, &st, 0) != pid) return 0;
     long end = now_ns();
-    posix_spawn_file_actions_destroy(&fa);
-    if (err || !WIFEXITED(st) || WEXITSTATUS(st) || start < 0 || end <= start) return 0;
+    if (st || start < 0 || end <= start) return 0;
     return end - start;
 }
 
 int bench_parallel(int count, void *(*lane)(void *)) {
-    pthread_t threads[count];
-    int ids[count], started = 0;
+    int pids[count];
+    int started = 0;
     for (; started < count; started++) {
-        ids[started] = started;
-        if (pthread_create(&threads[started], NULL, lane, &ids[started])) break;
+        int pid = fork();
+        if (!pid) _exit(lane(&started) != NULL);
+        if (pid < 0) break;
+        pids[started] = pid;
     }
     int rc = started != count;
     for (int j = 0; j < started; j++) {
-        void *error = NULL;
-        if (pthread_join(threads[j], &error) || error) rc = 1;
+        int st = 0;
+        if (waitpid(pids[j], &st, 0) != pids[j] || st) rc = 1;
     }
     return rc;
 }

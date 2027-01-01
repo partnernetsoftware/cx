@@ -32,7 +32,7 @@ they compete for the same person.
 | Metamorphic | consistency inside cx | none | same program via `-run`, `build`, `--via-tape` (P5), and per target must agree |
 | Real users (sandboxed) | what production relies on | 28 | all agy2 and moltbaby programs compile; offline self-tests run; empty HOME, no network |
 | Shadow before switch | production behaviour | per release | every agy2 upgrade gated by byte-identical shadow cycles |
-| Self-host and bootstrap | compiler identity | g2==g3, C bootstrap, 6-target cross gen | unchanged |
+| Self-host and bootstrap | compiler identity | g2==g3, two old releases against each other, 6-target cross gen | unchanged |
 | Mutation | the tests can fail | 6 mutants | 30 mutants spread over parser, typing, codegen, ABI, libc; all killed |
 | Performance | no speed regressions | none | `bench/` timed every release; a slowdown over 5 percent blocks unless justified |
 

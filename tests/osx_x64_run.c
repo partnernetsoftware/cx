@@ -3,7 +3,7 @@
  * work, so the program writes and exits through imports.  It shows how arguments are passed; it is no substitute
  * for macOS.  Exit status: the program's; 97 for an import it does not have, 98 for a file it cannot load. */
 #define _GNU_SOURCE
-#include <errno.h>
+#include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,18 +11,30 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-static int *error_location(void) { return &errno; }
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+
 static void *thread_self(void) { return 0; }
-static void *stack_address(void *t) { (void)t; return (char *)__builtin_frame_address(0) + 65536; }
+static void *stack_address(void *t) { return (void *)((uintptr_t)&t + 65536); }
 static size_t stack_size(void *t) { (void)t; return 4u << 20; }
 
-static const struct { const char *name; void *function; } imports[] = {
-    {"___error", error_location}, {"_fopen", fopen}, {"_fclose", fclose}, {"_fgets", fgets}, {"_fputs", fputs},
-    {"_fprintf", fprintf}, {"_vfprintf", vfprintf}, {"_dprintf", dprintf}, {"_vdprintf", vdprintf}, {"_exit", exit},
-    {"__exit", _exit}, {"_write", write}, {"_malloc", malloc}, {"_free", free}, {"_mmap", mmap}, {"_munmap", munmap},
-    {"_remove", remove}, {"_strtod", strtod}, {"_fwrite", fwrite}, {"_isatty", isatty}, {"_read", read}, {"_close", close}, {"_lseek", lseek},
-    {"_pthread_self", thread_self}, {"_pthread_get_stackaddr_np", stack_address}, {"_pthread_get_stacksize_np", stack_size},
-};
+/* Use the host ABI, not cx's stream or variadic functions. Only resolve the
+ * imports supported by this runner, even when libc exports other names. */
+static void *resolve(void *libc, const char *name) {
+    static const char *const imports[] = {
+        "_fopen", "_fclose", "_fgets", "_fputs", "_fprintf", "_vfprintf", "_dprintf", "_vdprintf",
+        "_exit", "__exit", "_write", "_malloc", "_free", "_mmap", "_munmap", "_remove", "_strtod",
+        "_fwrite", "_isatty", "_read", "_close", "_lseek"
+    };
+    if (!strcmp(name, "_pthread_self")) return thread_self;
+    if (!strcmp(name, "_pthread_get_stackaddr_np")) return stack_address;
+    if (!strcmp(name, "_pthread_get_stacksize_np")) return stack_size;
+    if (!strcmp(name, "___error")) return dlsym(libc, "__errno_location");
+    for (size_t i = 0; i < sizeof imports / sizeof *imports; i++)
+        if (!strcmp(name, imports[i])) return dlsym(libc, name + 1);
+    return 0;
+}
 
 static uint64_t uleb(const unsigned char **p) {
     uint64_t v = 0;
@@ -62,6 +74,8 @@ int main(int argc, char **argv) {
         } else if (cmd == 0x80000028u) entry = rd64(p + 8); /* LC_MAIN */
     }
     if (!base || !entry) return 98;
+    void *libc = dlopen("libc.so.6", RTLD_NOW);
+    if (!libc) return 97;
     const char *name = "";
     uint64_t at = 0;
     for (const unsigned char *q = image + bind, *end = q + bind_size; q < end;) {
@@ -73,9 +87,7 @@ int main(int argc, char **argv) {
         case 0x70: at = start[op & 15] + uleb(&q); break;
         case 0x80: at += uleb(&q); break;
         case 0x90: {
-            void *function = 0;
-            for (size_t i = 0; i < sizeof imports / sizeof *imports; i++)
-                if (!strcmp(imports[i].name, name)) function = imports[i].function;
+            void *function = resolve(libc, name);
             if (!function) {
                 fprintf(stderr, "osx_x64_run: no import %s\n", name);
                 return 97;
