@@ -50,6 +50,20 @@ gave, and cx can write it down. No new run of gcc is needed.
    emulated targets.
 5. **The gate can go red.** One changed byte in a recorded result makes the gate fail.
 
+**A library that another compiler built.** Six tests load a library that Apple clang or Microsoft's compiler built, and call it from a program that cx built: the pointer calls on macOS
+(`x86_64` and `arm64`), and on Windows the edge cases, the callback filter and the two sets of records. An output on record is no substitute there, because the test is the call
+itself. So the library is kept in the repository as test data, taken from the last run of the present steps, with its SHA-256, the number of that run, the command and the source.
+Each run builds the side of cx anew, compares the SHA-256, loads the library, calls it and compares the output. A missing file or another SHA-256 is red. For each place a mutant
+that breaks the calling convention of cx has to be red in the old step and in the new one. When cx can build such a library itself, that one is compared with it and takes its place.
+
+**The seven gates on Linux.** They ask `target_ref_select` for a compiler. They are of two kinds:
+
+- *The other compiler only says what to print* (`tape-cond-branch`, `tape-mov-fold`, `tape-ext32`, and the reference programs of `linux-sysv-boundary` and `o1-abi-host`): the output is
+  recorded, as for the other tests of use C.
+- *The other compiler builds a library that cx calls, or that calls cx* (`linux-sysv-boundary`, `o1-abi-host`, `tape-host-library`, `tape-host-threads`): the library is kept as test data, for
+  `x86_64` and for `arm64`, by the rule above.
+
+`tape-foreign-stack` was counted with them, but it starts only cx. The mutants of a gate move with it, in the same push.
 The records of macOS and Windows are the same ones the emulated screen compares with.
 
 ## Rules
@@ -58,7 +72,7 @@ The records of macOS and Windows are the same ones the emulated screen compares 
    compares it with the tree.
 2. A use ends only when its replacement has run beside it once and found the same: the same verdict for every case, the same red for every mutant. No case is dropped because
    gcc was needed for it.
-3. At the end of v0.5.165 the table holds the exception and nothing else, and the gate refuses any other start of a foreign compiler, on hosted machines too: all other jobs run with a `PATH` without one.
+3. From v0.5.165 on, the exception is all that is left. The gate refuses any other start of a foreign compiler, on hosted machines too: all other jobs run with a `PATH` without one.
 4. The release criterion does not change.
 5. It holds from today for work by hand, too: spot checks, trials, reviews and measurements are made with cx, its earlier releases, Tape and the emulators of `cx-pkgs`. The only
    runs of gcc or clang that are left are those of the table, until each one ends.

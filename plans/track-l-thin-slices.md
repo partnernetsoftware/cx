@@ -13,12 +13,25 @@ The purpose is one place for each thing: shared logic, reuse, a clear boundary, 
 made once and reaches every platform. A smaller `cx.com` only follows from it. The work is judged by four counts, first these and
 the bytes last. A step that only saves bytes is not taken.
 
-| Count | At `4f34730f`, 2026-12-31 | Goal |
-|---|---:|---|
-| `#if` on a system or processor in `src/` | 14 in 3 files | none on the running system in the shared part |
-| Decisions on a system at run time | 53 in 2 files; not yet split into running system and target | only on the target |
-| Host interfaces side by side | 3 (`cli_host_*`, `cx_host_*`, `l0_*`), 402 places | 1, with a version |
-| Shared files that a new platform changes | 3, with 37 places | none |
+| Count | At `9566be26`, 2026-12-31 | Reads the running system | Reads the target | Goal |
+|---|---:|---:|---:|---|
+| `#if` on a system or processor in `src/` | 14 in 3 files | 14 | 0 | none on the running system in the shared part |
+| Decisions on a system at run time | 53 in 2 files | 21 (`cx_cli_native_windows`) | 32 (`is_win`) | only on the target |
+| Host interfaces side by side | 3, 402 places | 402 | 0 | 1, with a version |
+| Shared files that a new platform changes | 3, with 37 places | 0 | 37 | none |
+
+So v0.5.166 has 35 places to move behind the host interface: 14 and 21. The 32 and the 37 ask for the target and may stay in the shared part; the goal
+for the 37 is one table of targets instead of names in three files.
+
+The three host interfaces of today:
+
+| Interface | Functions | Places | Where |
+|---|---:|---:|---|
+| `cli_host_*` | 8 | 36 | `cx_cli_host.cx` 16, `cx_main.cx` 11, `cx_run_cache.cx` 8, `cx_tape_codec.cx` 1 |
+| `cx_host_*` | 7 | 18 | `cx_main.cx` 11, `cx_l0_a64.cx` 2, `cx_hostops.cx` 2, `cx_host_call.cx`, `cx_l0_lnx.cx` and `cx_l0_x64.cx` 1 each |
+| `l0_*` | 73 | 348 | `cx_l0_core.cx` 276, `cx_l0_lnx.cx` 64, `cx_l0_a64.cx` 4, `cx_l0_x64.cx` 4 |
+
+None of them has a version number that the other side can read.
 
 The old back ends left the product with v0.5.159, so stage S6 is done. The figures of sections 2, 4, 6 and 9.1 compare with them or
 include them; they are measured again before they decide anything. Versions: `prd.md`, section 3 (v0.5.166 for both Linux
