@@ -31,7 +31,7 @@
 #define cxm_sha256_hex cx_sha256_hex
 int word_span(const char *, int, int);
 int word_sign(int, int);
-int word_name(int);
+const unsigned char *word_classes(void);
 #else
 #include "../include/unisa_sha256.h"
 #include "cx_word.cx"
@@ -593,6 +593,7 @@ static int cxm_comment(const char *s, int i, int n) {
 /* clean the N bytes of cxm_src in place: each splice becomes \001, twice for a \r\n, + its newline, comments become blanks (their
    newlines and splices kept), a shebang line is blanked; strings and character constants are kept as they are */
 static void cxm_clean(int n) {
+    const unsigned char *classes = word_classes();
     char *s = cxm_src;
     int i = 0;
     cxm_nsrc = n; s[n] = 0;
@@ -600,8 +601,9 @@ static void cxm_clean(int n) {
     if (n >= 3 && (s[0] & 255) == 239 && (s[1] & 255) == 187 && (s[2] & 255) == 191) { s[0] = ' '; s[1] = ' '; s[2] = ' '; i = 3; }
     if (i + 1 < n && s[i] == '#' && s[i + 1] == '!') { while (i < n && s[i] != '\n') { s[i] = ' '; i = i + 1; } }
     while (i < n) {
-        int c = s[i];
-        if (c == '<' || c == ':' || c == '%') {
+        int c = (unsigned char)s[i], kind = classes[c];
+        if (!(kind & 32)) { i++; continue; }
+        if (kind & 16) {
             int next = cxm_unsplice(s, i + 1);
             int sign = word_sign(c, s[next]);
             if (sign) {
@@ -612,7 +614,6 @@ static void cxm_clean(int n) {
             }
             if (s[next] == c && c == '<') { i = next + 1; continue; }
         }
-        if (c >= '0' && c != '\\') { i = i + 1; continue; }
         if (c == '"' || c == 39) {
             i = i + 1;
             while (i < n && s[i] != c && s[i] != '\n') { if (s[i] == '\\' && i + 1 < n) i = i + 1; i = i + 1; }
@@ -651,10 +652,20 @@ int cxm_load(char *path, int u) {
 /* one token of s[i..e): an identifier or number, a string or character constant, or one punctuator; whitespace
    (and the splice mark) is skipped.  Sets cxm_tokb/cxm_tokl (0 at the end) and returns the index after it. */
 int cxm_tok(char *s, int i, int e) {
+    /* A module probe may tokenize a slice before any unit is cleaned. */
+    static const unsigned char *cxm_classes;
+    if (!cxm_classes) cxm_classes = word_classes();
     while (i < e && (s[i] & 255) <= 32) i++;
     cxm_tokb = i;
-    cxm_tokl = i < e ? word_span(s + i, e - i, 0) : 0;
-    return i + cxm_tokl;
+    if (i < e) {
+        int kind = cxm_classes[(unsigned char)s[i]];
+        if (kind & 1) {
+            do { i++; } while (i < e && (cxm_classes[(unsigned char)s[i]] & 3));
+        } else if (kind & 6) i += word_span(s + i, e - i, 0);
+        else i++;
+    }
+    cxm_tokl = i - cxm_tokb;
+    return i;
 }
 int cxm_is(char *s, char *w) { return cxm_eqn(s + cxm_tokb, cxm_tokl, w); }
 /* 1 when the .c file PATH starts with `#pragma cx module NAME`; only blanks and comments may stand before it.
@@ -1807,6 +1818,7 @@ static int cxf_macros(int *room) {
 }
 /* tokens of the cleaned unit (comments and directive lines are blanks already); 1 bracket mismatch, 2 out of memory */
 static int cxf_lex(void) {
+    const unsigned char *cxm_classes = word_classes();
     char *s; int n; int i; int line; int c; int sp; int k; int o; int room;
     s = cxm_src; n = cxm_nsrc; i = 0; line = 1; cxf_nt = 0; room = n + 1;
     while (i < n) {
@@ -1815,10 +1827,18 @@ static int cxf_lex(void) {
         if (c <= 32) { i = i + 1; continue; }
         if (cxf_nt >= cxf_cap && cxf_grow()) return 2;
         cxf_o[cxf_nt] = i; cxf_ln[cxf_nt] = line; cxf_mt[cxf_nt] = 0 - 1;
-        int digits = (c >= '0' && c <= '9') || (c == '.' && s[i+1] >= '0' && s[i+1] <= '9');
-        cxf_k[cxf_nt] = digits || c == '"' || c == '\'' ? 3 : word_name(c) ? 1 : 2;
-        cxf_n[cxf_nt] = word_span(s + i, n - i, 0);
-        i += cxf_n[cxf_nt];
+        int kind = cxm_classes[c], start = i;
+        if (kind & 1) {
+            do { i++; } while (cxm_classes[(unsigned char)s[i]] & 3);
+            cxf_k[cxf_nt] = 1;
+        } else if (kind & 6) {
+            i += word_span(s + i, n - i, 0);
+            cxf_k[cxf_nt] = c == '.' && i == start + 1 ? 2 : 3;
+        } else {
+            i++;
+            cxf_k[cxf_nt] = 2;
+        }
+        cxf_n[cxf_nt] = i - start;
         if (s[i] == 1 && cxm_idch(c)) {
             o = i; i = cxf_joined(cxf_nt, i, &room); s = cxm_src;
             if (i < 0) return 2;
