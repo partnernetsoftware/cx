@@ -1,0 +1,399 @@
+#pragma cx use gate_tmp
+#pragma cx use target_ref::target_ref_host
+#pragma cx use ref_record
+#pragma cx use sys.proc
+
+#define SHA "2d50f55262211aa23845a9fc1ca0a00f6925a970"
+#define RUN "53032547141"
+enum { PARTS = 32 };
+static const struct { const char *target, *hash; int count; } profiles[] = {
+    {"osx/arm64", "c8c55b462e17b792606348a16a3dec6ad83a5e2f1ae174f819ce1a9156494a5d", 783},
+    {"osx/x86_64", "b7e7186f006603d0805524bc8542a838d9bb4f793c8d9d7bdfe3b0cf692903f0", 784},
+    {"win/arm64", "02da01397d3b1cabc9b43f887fddbb91785c01e266ab17d68ecf66da8ec66af9", 664},
+    {"win/x86_64", "c3719dce6ef0978dfd23196445fd74366fad0b06d5e9c702823a18871608cb94", 666}
+};
+
+static int hash_ok(const char *path, const char *want) {
+    size_t n = 0;
+    char *data = cx_read(path, &n), hash[65];
+    if (!data) return 0;
+    cx_sha256_hex((unsigned char *)data, n, hash);
+    free(data);
+    return !strcmp(hash, want);
+}
+
+static int collect(RefTable *t, char *cx, char *src, int want, const char *dir) {
+    char bin[1024], home[1024];
+    /* The hosted Windows job gives each worker a separate, network-blocked
+     * executable path. Its working directory is still private to this run. */
+    int win = !strncmp(target_ref_host(), "win/", 4);
+    const char *work = win ? getenv("CX_SAME_WORK") : 0;
+    if (cx_fmt(bin, sizeof bin, "%s/probe%s", work ? work : dir, win ? ".exe" : "") ||
+        !getcwd(home, sizeof home)) return 1;
+    char *build[] = {cx, src, "-o", bin, 0}, *run[] = {bin, 0}, *out = 0;
+    size_t n = 0;
+    int rc = cx_runv_timeout(build, 10, &out, &n);
+    if (rc) fprintf(stderr, "BUILD %s rc=%d %.*s\n", src, rc, (int)(n > 400 ? 400 : n), out ? out : "");
+    free(out);
+    if (rc || chdir(dir)) return 1;
+    out = 0; n = 0;
+    rc = cx_runv_timeout(run, 10, &out, &n);
+    if (chdir(home) || unlink(bin) || rc != want || (n && !out)) {
+        fprintf(stderr, "RUN %s rc=%d want=%d\n", src, rc, want);
+        free(out); return 1;
+    }
+    size_t w = 0;
+    int raw = 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = out[i];
+        if (c == '\r' && i+1 < n && out[i+1] == '\n') continue;
+        if ((c < 32 && c != '\r' && c != '\n' && c != '\t') || c > 126) raw = 1;
+        out[w++] = c;
+    }
+    if (out) out[w] = 0;
+    char digest[72] = "SHA256:", note[128];
+    int hashed = raw || w >= 4096 || (w >= 7 && !memcmp(out, "SHA256:", 7));
+    if (hashed) cx_sha256_hex((unsigned char *)out, w, digest+7);
+    snprintf(note, sizeof note, "historical SAME; native cx replay bytes=%zu %s", w, hashed ? "digest" : "literal");
+    const char *name = strrchr(src, '/');
+    int bad = rr_add(t, name ? name+1 : src, "PASS", rc, "EXACT", hashed ? digest : out, note);
+    free(out);
+    return bad;
+}
+
+static int checked_write(RefTable *t, const char *path, const char *dir) {
+    RefTable copy = {0};
+    if (rr_write(t, path) || rr_load(&copy, path)) return 1;
+    int bad = strcmp(copy.target,t->target) || strcmp(copy.commit_sha,SHA) || strcmp(copy.run_id,RUN) || copy.nrows!=t->nrows;
+    const RefRow *control = 0;
+    for (int i=0; !bad && i<t->nrows; i++) {
+        const RefRow *r=t->rows+i, *s=copy.rows+i;
+        bad = strcmp(r->case_id,s->case_id) || strcmp(s->status,"PASS") || strcmp(s->match_mode,"EXACT") ||
+              strcmp(r->note,s->note) || rr_match(s,r->exit_code,r->expected,strlen(r->expected));
+        if (!control && *r->expected) control=r;
+    }
+    char tmp[480];
+    if (!bad && control) bad = cx_fmt(tmp,sizeof tmp,"%s/control.tsv",dir) || rr_write(t,tmp) ||
+        rr_tamper_byte(tmp,control->case_id,control->exit_code,control->expected,strlen(control->expected));
+    rr_free(&copy);
+    return bad || !control;
+}
+
+static int process(char **av, const char *dir) {
+    int check = !strcmp(av[1],"--check"), merge = !strcmp(av[1],"--merge");
+    const char *target = av[2];
+    int p=0;
+    while (p<4 && strcmp(target,profiles[p].target)) p++;
+    if (p==4 || !hash_ok(av[3],profiles[p].hash)) return 2;
+    int part=-1;
+    if (!check && !merge && (strcmp(target_ref_host(),target) || sscanf(av[5],"%d",&part)!=1 || part<0 || part>=PARTS)) return 2;
+    FILE *f=fopen(av[3],"rb");
+    if (!f) return 2;
+    char line[512], path[1024];
+    RefTable t={0};
+    if (rr_init(&t,SHA,RUN,target)) return 2;
+    for (int i=0;i<5;i++) if (!fgets(line,sizeof line,f)) return 2;
+    if (merge) for (int i=0;i<PARTS;i++) {
+        RefTable s={0};
+        if (cx_fmt(path,sizeof path,"%s/part-%d.tsv",av[4],i) || rr_load(&s,path) || strcmp(s.commit_sha,SHA) ||
+            strcmp(s.run_id,RUN) || strcmp(s.target,target) || s.nrows!=(profiles[p].count+PARTS-1-i)/PARTS) return 1;
+        for (int k=0;k<s.nrows;k++) {
+            const RefRow *r=s.rows+k;
+            if (strcmp(r->status,"PASS") || strcmp(r->match_mode,"EXACT") || rr_find(&t,r->case_id) ||
+                rr_add(&t,r->case_id,r->status,r->exit_code,r->match_mode,r->expected,r->note)) return 1;
+        }
+        rr_free(&s);
+    }
+    int count=0;
+    while (fgets(line,sizeof line,f)) {
+        char src[256], hash[65]; int rc=0;
+        if (sscanf(line,"%255s %d %64s",src,&rc,hash)!=3) return 1;
+        int index=count++;
+        if (part>=0 && index%PARTS!=part) continue;
+        if (!hash_ok(src,hash)) { fprintf(stderr,"source drift %s\n",src); return 1; }
+        if (merge) {
+            const RefRow *r=rr_find(&t,strrchr(src,'/')+1);
+            if (!r || r->exit_code!=rc) return 1;
+        } else if (!check && collect(&t,av[1],src,rc,dir)) return 1;
+    }
+    if (ferror(f) || fclose(f) || count!=profiles[p].count) return 1;
+    if (!check) {
+        if (merge) { if (t.nrows!=count || cx_fmt(path,sizeof path,"%s",av[5])) return 1; }
+        else if (t.nrows!=(count+PARTS-1-part)/PARTS || cx_fmt(path,sizeof path,"%s/part-%d.tsv",av[4],part)) return 1;
+        if (checked_write(&t,path,dir)) return 1;
+    }
+    printf("NATIVE_SAME PASS target=%s manifest=%d part=%d recorded=%d\n",target,count,part,t.nrows);
+    rr_free(&t);
+    return 0;
+}
+
+/* The plan job has already downloaded and authenticated the bootstrap.
+ * Recheck it against the historical pin before using it to build anything. */
+enum { WORKERS = 4, CPATH = 1024 };
+enum { CHILD_MS = 90000 };
+static int captured_run(char **av, const char *cwd) {
+    sy_spawn_t opts;
+    sy_exit_t status;
+    sy_spawn_init(&opts);
+    opts.argv = av;
+    opts.cwd = cwd;
+    opts.deadline_ms = CHILD_MS;
+    int rc = sy_proc_run(&opts, &status);
+    if (!rc) rc = sy_exit_code(&status);
+    if (rc) fprintf(stderr, "NATIVE_SAME child=%s rc=%d\n", av[0], rc);
+    return rc != 0;
+}
+
+static int head_is(char *tree, const char *sha) {
+    char *av[] = {"git", "-C", tree, "rev-parse", "HEAD", 0}, *out = 0;
+    size_t n = 0;
+    int rc = cx_runv_timeout(av, 10, &out, &n);
+    int ok = !rc && out && n >= 40 && !memcmp(out, sha, 40) && (out[40]=='\n' || out[40]=='\r');
+    free(out);
+    return ok;
+}
+
+static int pin_line(const char *file, char *out, size_t cap) {
+    FILE *f = fopen(file, "rb");
+    if (!f) return 1;
+    int ok = fgets(out, cap, f) != 0;
+    if (ok) out[strcspn(out, "\r\n")] = 0;
+    return fclose(f) || !ok;
+}
+
+static int pin_seed(const char *history, const char *seed) {
+    char path[CPATH], line[512], sha[65];
+    if (cx_fmt(path, sizeof path, "%s/build/bootstrap-pin.tsv", history)) return 1;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 1;
+    int ok = fgets(line, sizeof line, f) && fgets(line, sizeof line, f) &&
+        sscanf(line, "cx_bootstrap %*s %*s %*s %64s", sha) == 1;
+    return fclose(f) || !ok || !hash_ok(seed, sha);
+}
+
+static int file_digest(const char *path, char sha[65]) {
+    size_t n = 0;
+    char *bytes = cx_read(path, &n);
+    if (!bytes) return 1;
+    cx_sha256_hex((unsigned char *)bytes, n, sha);
+    free(bytes);
+    return 0;
+}
+
+static int write_digest(FILE *f, const char *path, const char *name) {
+    char sha[65];
+    return file_digest(path, sha) || fprintf(f, "%s  %s\n", sha, name) < 0;
+}
+
+static int spelling_key(char key[32], const char *target) {
+    for (int i = 0; i < 4; i++) if (!strcmp(profiles[i].target, target)) {
+        strcpy(key, target);
+        *strchr(key, '/') = '-';
+        return 0;
+    }
+    return 1;
+}
+
+static int build_history(char *seed, char *tgt, char *history, char *g1, char *cx, char *fixed, int win) {
+    char list[CPATH];
+    if (cx_fmt(list, sizeof list, "%s/src/selfhost-sources.txt", history)) return 1;
+    FILE *f = fopen(list, "rb");
+    if (!f) return 1;
+    char lines[64][160], *sources[64];
+    int n = 0;
+    while (n < 64 && fgets(lines[n], sizeof lines[n], f)) {
+        lines[n][strcspn(lines[n], "\r\n")] = 0;
+        sources[n] = lines[n];
+        n++;
+    }
+    int error = ferror(f);
+    if (fclose(f) || error || !n || n == 64) return 1;
+    char *compilers[] = {seed, g1, cx}, *outputs[] = {g1, cx, fixed};
+    for (int stage = 0; stage < 3; stage++) {
+        char *av[72];
+        int k = 0;
+        if (!stage && !win) av[k++] = "/bin/sh";
+        av[k++] = compilers[stage];
+        if (!win) av[k++] = "-O2";
+        av[k++] = "-b"; av[k++] = !stage && win ? "win/x86_64" : tgt;
+        for (int i = 0; i < n; i++) av[k++] = sources[i];
+        av[k++] = "-o"; av[k++] = outputs[stage]; av[k] = 0;
+        if (captured_run(av, history)) return 1;
+    }
+    char a[65], b[65];
+    return file_digest(cx, a) || file_digest(fixed, b) || strcmp(a,b);
+}
+
+typedef struct {
+    char work[CPATH], home[CPATH+16], tmp[CPATH+16], temp[CPATH+16], tmpdir[CPATH+16], cache[CPATH+24], slot[CPATH+24];
+    char *env[12], *av[12], number[16], rule[80];
+    sy_child_t child;
+} NativeWorker;
+
+static int isolation(NativeWorker *w, const char *root, int slot, char *pkg_env,
+                     char *system_env, char *windir_env, char *path_env, char *netsh) {
+    char home[CPATH], tmp[CPATH], probe[CPATH+24];
+    if (cx_fmt(w->work, sizeof w->work, "%s/worker-%d", root, slot) ||
+        cx_fmt(home, sizeof home, "%s/home", w->work) ||
+        cx_fmt(tmp, sizeof tmp, "%s/tmp", w->work) ||
+        mkdir(w->work,0700) || mkdir(home,0700) || mkdir(tmp,0700) ||
+        cx_fmt(w->home, sizeof w->home, "HOME=%s", home) ||
+        cx_fmt(w->tmp, sizeof w->tmp, "TMP=%s", tmp) ||
+        cx_fmt(w->temp, sizeof w->temp, "TEMP=%s", tmp) ||
+        cx_fmt(w->tmpdir, sizeof w->tmpdir, "TMPDIR=%s", tmp) ||
+        cx_fmt(w->cache, sizeof w->cache, "CX_CACHE_DIR=%s", w->work) ||
+        cx_fmt(w->slot, sizeof w->slot, "CX_SAME_WORK=%s", w->work)) return 1;
+    int n = 0;
+    w->env[n++] = w->home; w->env[n++] = w->tmp; w->env[n++] = w->temp; w->env[n++] = w->tmpdir;
+    w->env[n++] = w->cache; w->env[n++] = pkg_env; w->env[n++] = path_env;
+    if (*netsh) {
+        w->env[n++] = system_env; w->env[n++] = windir_env; w->env[n++] = w->slot;
+        if (cx_fmt(probe, sizeof probe, "program=%s/probe.exe", w->work) ||
+            cx_fmt(w->rule, sizeof w->rule, "name=cx-same-%d-%d", getpid(), slot)) return 1;
+        for (char *p = probe; *p; p++) if (*p == '/') *p = '\\';
+        char *wall[] = {netsh, "advfirewall", "firewall", "add", "rule", w->rule, "dir=out", "action=block", probe, "enable=yes", 0};
+        if (captured_run(wall, 0)) { w->rule[0] = 0; return 1; }
+    }
+    w->env[n] = 0;
+    return 0;
+}
+
+static int start_record(NativeWorker *w, const char *history, char *rec, char **args, int win) {
+    int n = 0;
+    if (!win) {
+        w->av[n++] = "/usr/bin/sandbox-exec"; w->av[n++] = "-p";
+        w->av[n++] = "(version 1)(allow default)(deny network*)";
+    }
+    w->av[n++] = rec;
+    for (int i = 0; args[i]; i++) w->av[n++] = args[i];
+    w->av[n] = 0;
+    sy_spawn_t opts;
+    sy_spawn_init(&opts);
+    opts.argv = w->av; opts.env = w->env; opts.cwd = history;
+    opts.deadline_ms = CHILD_MS;
+    return sy_proc_spawn(&opts, &w->child) != 0;
+}
+
+static int await_record(NativeWorker *w) {
+    sy_exit_t st;
+    return sy_proc_wait(&w->child, &st) || sy_exit_code(&st);
+}
+
+static int run_record(NativeWorker *w, const char *history, char *rec, char **args, int win) {
+    return start_record(w, history, rec, args, win) || await_record(w);
+}
+
+static int receipts(const char *out, const char *key, const char *target,
+                    const char *seed, const char *cx, const char *rec, const char *list) {
+    char path[CPATH], name[80];
+    const char *commit = getenv("GITHUB_SHA"), *run = getenv("GITHUB_RUN_ID"), *attempt = getenv("GITHUB_RUN_ATTEMPT");
+    if (!commit || !run || !attempt || cx_fmt(path, sizeof path, "%s/provenance.tsv", out)) return 1;
+    FILE *f = fopen(path, "wb");
+    if (!f) return 1;
+    int bad = fprintf(f, "source\t%s\ncapture_commit\t%s\nrun_id\t%s\nattempt\t%s\ntarget\t%s\n",
+                      SHA, commit, run, attempt, target) < 0;
+    if (fclose(f) || bad || cx_fmt(path, sizeof path, "%s/inputs.sha256", out)) return 1;
+    f = fopen(path, "wb");
+    if (!f) return 1;
+    bad = write_digest(f, cx, "history.exe") || write_digest(f, rec, "record.exe") ||
+          write_digest(f, list, "manifest.tsv") || write_digest(f, seed, "cx-same-seed.exe");
+    if (fclose(f) || bad || cx_fmt(path, sizeof path, "%s/SHA256SUMS", out)) return 1;
+    f = fopen(path, "wb");
+    if (!f) return 1;
+    for (int i = 0; !bad && i < PARTS; i++)
+        bad = cx_fmt(name, sizeof name, "part-%d.tsv", i) ||
+              cx_fmt(path, sizeof path, "%s/%s", out, name) || write_digest(f, path, name);
+    if (!bad) bad = cx_fmt(name, sizeof name, "%s.tsv", key) ||
+        cx_fmt(path, sizeof path, "%s/%s", out, name) || write_digest(f, path, name);
+    if (!bad) bad = cx_fmt(path, sizeof path, "%s/provenance.tsv", out) || write_digest(f, path, "provenance.tsv") ||
+        cx_fmt(path, sizeof path, "%s/inputs.sha256", out) || write_digest(f, path, "inputs.sha256");
+    return fclose(f) || bad;
+}
+
+static int capture_job(char *target, char *seed_arg) {
+    char key[32], top[CPATH], seed[CPATH], pkg[CPATH], root[CPATH], history[CPATH], out[CPATH];
+    char g1[CPATH], cx[CPATH], fixed[CPATH], rec[CPATH], list[CPATH], dest[CPATH], pin[65];
+    char pkg_env[CPATH+24], system_env[CPATH+24], windir_env[CPATH+24], path_env[CPATH+24], netsh[CPATH] = "";
+    const char *arch = getenv("RUNNER_ARCH"), *expect = getenv("EXPECT_ARCH"), *os = getenv("RUNNER_OS");
+    int win = !strncmp(target, "win/", 4);
+    const char *pkg_arg = getenv("CX_PKGS");
+    if (spelling_key(key,target) || !arch || !expect || strcmp(arch,expect) ||
+        !os || strcmp(os,win?"Windows":"macOS") || !pkg_arg || !realpath(pkg_arg,pkg) ||
+        !getcwd(top,sizeof top) || !realpath(seed_arg,seed) || !head_is("historical",SHA) ||
+        pin_line("historical/std.lock.tsv",pin,sizeof pin) || strlen(pin)!=40 || !head_is(pkg,pin) ||
+        pin_seed("historical",seed)) {
+        fputs("NATIVE_SAME REFUSE runner, historical checkout, package pin or bootstrap digest\n",stderr);
+        return 1;
+    }
+    if (win) {
+        const char *system = getenv("SystemRoot");
+        if (!system || cx_fmt(netsh,sizeof netsh,"%s\\System32\\netsh.exe",system) ||
+            cx_fmt(system_env,sizeof system_env,"SystemRoot=%s",system) ||
+            cx_fmt(windir_env,sizeof windir_env,"WINDIR=%s",system) ||
+            cx_fmt(path_env,sizeof path_env,"PATH=%s\\System32;%s",system,system)) return 1;
+    } else strcpy(path_env, "PATH=/usr/bin:/bin");
+    if (gate_tmp(root,sizeof root,"cx-native-replay") ||
+        cx_fmt(history,sizeof history,"%s/replay",root) || mkdir(history,0700) ||
+        cx_fmt(g1,sizeof g1,"%s/g1.exe",root) || cx_fmt(cx,sizeof cx,"%s/history.exe",root) ||
+        cx_fmt(fixed,sizeof fixed,"%s/fixed.exe",root) || cx_fmt(rec,sizeof rec,"%s/record.exe",root) ||
+        cx_fmt(out,sizeof out,"%s/capture",top) || mkdir(out,0700) ||
+        cx_fmt(list,sizeof list,"%s/facts/native-same/%s.tsv",top,key) ||
+        cx_fmt(dest,sizeof dest,"%s/%s.tsv",out,key) ||
+        cx_fmt(pkg_env,sizeof pkg_env,"CX_PKGS=%s",pkg)) return 1;
+    char archive_option[CPATH+16], outer[CPATH];
+    if (cx_fmt(outer,sizeof outer,"%s/history.tar",root) ||
+        cx_fmt(archive_option,sizeof archive_option,"--output=%s",outer)) return 1;
+    char *archive[] = {"git","-C","historical","archive",archive_option,SHA,0};
+    char *extract[] = {"tar","-xf","../history.tar",0};
+    char *build[] = {cx,"-b",target,"tools/record-native-same.cx","-o",rec,0};
+    if (captured_run(archive,0)) return 1;
+    int extract_failed = captured_run(extract,history);
+    if (unlink(outer) || extract_failed || build_history(seed,target,history,g1,cx,fixed,win) ||
+        captured_run(build,0)) return 1;
+    NativeWorker workers[WORKERS] = {0};
+    int bad = 0;
+    for (int i = 0; !bad && i < WORKERS; i++)
+        bad = isolation(&workers[i],root,i,pkg_env,system_env,windir_env,path_env,netsh);
+    char *check[] = {"--check",target,list,0}, *self[] = {"--self-test",cx,0};
+    if (!bad) bad = run_record(workers,history,rec,check,win) || run_record(workers,history,rec,self,win);
+    for (int base = 0; !bad && base < PARTS; base += WORKERS) {
+        int started = 0;
+        for (; started < WORKERS; started++) {
+            NativeWorker *w = &workers[started];
+            snprintf(w->number,sizeof w->number,"%d",base+started);
+            char *args[] = {cx,target,list,out,w->number,0};
+            if (start_record(w,history,rec,args,win)) { bad = 1; break; }
+        }
+        for (int i = 0; i < started; i++) if (await_record(&workers[i])) bad = 1;
+    }
+    char *merge[] = {"--merge",target,list,out,dest,0};
+    if (!bad) bad = run_record(workers,history,rec,merge,win) || receipts(out,key,target,seed,cx,rec,list);
+    for (int i = 0; win && i < WORKERS; i++) if (workers[i].rule[0]) {
+        char *remove[] = {netsh,"advfirewall","firewall","delete","rule",workers[i].rule,0};
+        if (captured_run(remove,0)) bad = 1;
+    }
+    return bad;
+}
+
+int main(int argc,char **argv) {
+    if (argc<2) return 2;
+    if (argc == 4 && !strcmp(argv[1],"--capture")) return capture_job(argv[2],argv[3]);
+    int self=!strcmp(argv[1],"--self-test");
+    if (argc!=(self?3:!strcmp(argv[1],"--check")?4:6)) return 2;
+    char made[448], root[4096], dir[464], full[4096];
+    if (gate_tmp(made,sizeof made,"cx-native-same") || !realpath(made,root) ||
+        cx_fmt(dir,sizeof dir,"%s/work",made) || mkdir(dir,0700) || !realpath(dir,full)) return 2;
+    int rc=0;
+    if (self) {
+        char file[512];
+        RefTable t={0};
+        rc = rr_init(&t,SHA,RUN,target_ref_host()) || cx_fmt(file,sizeof file,"%s/self.tsv",dir) ||
+             collect(&t,argv[2],"tests/oracle/p11_va_sum.c",57,dir) ||
+             collect(&t,argv[2],"tests/oracle/pT_literal_bitfield_family.c",0,dir) ||
+             t.nrows!=2 || !*t.rows[1].expected || checked_write(&t,file,dir);
+        rr_free(&t);
+        if (!rc) puts("NATIVE_SAME_SELFTEST PASS cases=2/2 tamper=rejected");
+    } else rc=process(argv,dir);
+    if (cx_rmtree_under(root,full) || rmdir(root)) return 2;
+    return rc;
+}
