@@ -29,8 +29,12 @@
    planner without that runtime and need the portable implementation. */
 #ifdef __UNISA__
 #define cxm_sha256_hex cx_sha256_hex
+int word_span(const char *, int, int);
+int word_sign(int, int);
+int word_name(int);
 #else
 #include "../include/unisa_sha256.h"
+#include "cx_word.cx"
 #define cxm_sha256_hex unisa_sha256_hex
 #endif
 #include <dirent.h>
@@ -597,6 +601,17 @@ static void cxm_clean(int n) {
     if (i + 1 < n && s[i] == '#' && s[i + 1] == '!') { while (i < n && s[i] != '\n') { s[i] = ' '; i = i + 1; } }
     while (i < n) {
         int c = s[i];
+        if (c == '<' || c == ':' || c == '%') {
+            int next = cxm_unsplice(s, i + 1);
+            int sign = word_sign(c, s[next]);
+            if (sign) {
+                /* Preserve offsets and physical line numbers for the planner. */
+                s[i] = sign;
+                while (++i <= next) if (s[i] != '\n') s[i] = ' ';
+                continue;
+            }
+            if (s[next] == c && c == '<') { i = next + 1; continue; }
+        }
         if (c >= '0' && c != '\\') { i = i + 1; continue; }
         if (c == '"' || c == 39) {
             i = i + 1;
@@ -636,22 +651,10 @@ int cxm_load(char *path, int u) {
 /* one token of s[i..e): an identifier or number, a string or character constant, or one punctuator; whitespace
    (and the splice mark) is skipped.  Sets cxm_tokb/cxm_tokl (0 at the end) and returns the index after it. */
 int cxm_tok(char *s, int i, int e) {
-    int q;
-    while (i < e && (s[i] & 255) <= 32) i = i + 1;
-    cxm_tokb = i; cxm_tokl = 0;
-    if (i >= e) return e;
-    if (cxm_idch(s[i] & 255)) {
-        do { i = i + 1; } while (i < e && cxm_idch(s[i] & 255));
-        cxm_tokl = i - cxm_tokb;
-        return i;
-    }
-    if (s[i] == '"' || s[i] == 39) {
-        q = s[i]; i = i + 1;
-        while (i < e && s[i] != q) { if (s[i] == '\\') i = i + 1; i = i + 1; }
-        if (i < e) i = i + 1;
-        cxm_tokl = i - cxm_tokb; return i;
-    }
-    cxm_tokl = 1; return i + 1;
+    while (i < e && (s[i] & 255) <= 32) i++;
+    cxm_tokb = i;
+    cxm_tokl = i < e ? word_span(s + i, e - i, 0) : 0;
+    return i + cxm_tokl;
 }
 int cxm_is(char *s, char *w) { return cxm_eqn(s + cxm_tokb, cxm_tokl, w); }
 /* 1 when the .c file PATH starts with `#pragma cx module NAME`; only blanks and comments may stand before it.
@@ -1804,7 +1807,7 @@ static int cxf_macros(int *room) {
 }
 /* tokens of the cleaned unit (comments and directive lines are blanks already); 1 bracket mismatch, 2 out of memory */
 static int cxf_lex(void) {
-    char *s; int n; int i; int line; int c; int q; int sp; int k; int o; int room;
+    char *s; int n; int i; int line; int c; int sp; int k; int o; int room;
     s = cxm_src; n = cxm_nsrc; i = 0; line = 1; cxf_nt = 0; room = n + 1;
     while (i < n) {
         c = s[i] & 255;
@@ -1812,18 +1815,10 @@ static int cxf_lex(void) {
         if (c <= 32) { i = i + 1; continue; }
         if (cxf_nt >= cxf_cap && cxf_grow()) return 2;
         cxf_o[cxf_nt] = i; cxf_ln[cxf_nt] = line; cxf_mt[cxf_nt] = 0 - 1;
-        if (c == '"' || c == '\'') {
-            q = c; i = i + 1;
-            while (i < n && s[i] != q && s[i] != '\n') { if (s[i] == '\\') i = i + 1; i = i + 1; }
-            i = i + 1; cxf_k[cxf_nt] = 3;
-        } else if (cxm_idch(c) && !(c >= '0' && c <= '9')) {
-            while (i < n && cxm_idch(s[i] & 255)) i = i + 1;
-            cxf_k[cxf_nt] = 1;
-        } else if (c >= '0' && c <= '9') {
-            while (i < n && (cxm_idch(s[i] & 255) || s[i] == '.')) i = i + 1;
-            cxf_k[cxf_nt] = 3;
-        } else { i = i + 1; cxf_k[cxf_nt] = 2; }
-        cxf_n[cxf_nt] = i - cxf_o[cxf_nt];
+        int digits = (c >= '0' && c <= '9') || (c == '.' && s[i+1] >= '0' && s[i+1] <= '9');
+        cxf_k[cxf_nt] = digits || c == '"' || c == '\'' ? 3 : word_name(c) ? 1 : 2;
+        cxf_n[cxf_nt] = word_span(s + i, n - i, 0);
+        i += cxf_n[cxf_nt];
         if (s[i] == 1 && cxm_idch(c)) {
             o = i; i = cxf_joined(cxf_nt, i, &room); s = cxm_src;
             if (i < 0) return 2;
@@ -1847,8 +1842,11 @@ static int cxf_releaser(int i) { return cxf_tid(i) && cxf_isrel(cxm_src + cxf_o[
 /* releaser call at I: the token of its single plain-name argument (parentheses and one cast stripped), or -1 */
 static int cxf_relarg(int i) {
     int a; int e; int c; int j; int typ;
-    if (!cxf_releaser(i) || !cxf_tp(i + 1, '(') || cxf_mt[i + 1] < 0 || cxf_tp(i - 1, '.') || cxf_tp(i - 1, '>')) return 0 - 1;
-    a = i + 2; e = cxf_mt[i + 1] - 1;
+    if (!cxf_releaser(i) || cxf_tp(i - 1, '.') || cxf_tp(i - 1, '>')) return -1;
+    int left = i, call = i + 1;
+    while (cxf_tp(left - 1, '(') && cxf_mt[left - 1] == call) { left--; call++; }
+    if (!cxf_tp(call, '(') || cxf_mt[call] < 0) return -1;
+    a = call + 1; e = cxf_mt[call] - 1;
     while (a < e && cxf_tp(a, '(') && cxf_mt[a] == e) { a = a + 1; e = e - 1; }
     if (a < e && cxf_tp(a, '(') && cxf_mt[a] > a && cxf_mt[a] < e && cxf_tid(a + 1)) {
         c = cxf_mt[a]; typ = 1; j = a + 1;
@@ -2174,6 +2172,7 @@ static int cxf_expr(int a, int b) {
                 if (cxf_st[0][v]) cxf_report(v, cxf_ln[s], 2);
                 else { cxf_st[0][v] = 1; cxf_fl[0][v] = cxf_ln[s]; cxf_pf[0][v] = lazy ? 0 : 3; cxf_gt[0][v] = 0; }
             }
+            while (cxf_tp(k + 1, ')')) k++;
             k = cxf_mt[k + 1] + 1; continue;
         }
         if (cxf_tid(k) && !cxf_tp(k + 1, '(')) {
