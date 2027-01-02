@@ -94,6 +94,9 @@ For every silent wrong value or crash, the same round also:
   table CI uses): self-host g2==g3, two old releases against each other (`ddc`), 6-target cross gen, diff oracle,
   syntax matrix, TCC oracle, real corpus, moltbaby compile sweep, conform, std pin, ratchets,
   tool caps. One command window is 90 s; split or parallelise, never raise the limit.
+- The same gates run before every push to `lane/**`, on the joined tree: all rows of the `ci` layer that Linux x86_64 can judge, and every mutant of each
+  check that the train changes, not only the new ones. A seat that waits may run them while another seat joins the train. Measured from 2026-12-31 to
+  2027-01-02: 14 of 23 red lane pushes were red on Linux x86_64 as well.
 - Also required before every push, outside the shared CI/full window:
   `timeout 90s sh "$BOOT" -run tools/prepush-gates.cx -- --mode=tape-selfhost "$BOOT"`
   with the absolute pinned bootstrap, locked `CX_PKGS` and `CX_SELF_RELEASE`, the absolute path of the `cx.com` in

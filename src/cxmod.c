@@ -1648,7 +1648,7 @@ int cxm_exported(char *nm, int nl) { int k; k = 0; while (k < cxm_nexp) { if (cx
      64 nested loops and switches (CXF_D): "loops or switches nested deeper than 64 for the flow check in FUNC"
      goto: the body is walked again until the label states are stable, at most 64 walks (CXF_GP):
        "goto labels not stable after 64 walks for the flow check in FUNC"
-     256 live shadowing declarations (CXF_SH): "more than 256 shadowing declarations for the flow check in FUNC"
+     the live shadowing declarations have no fixed number: their stack grows with them (cxf_shadow)
      512 flow states (CXF_S): "FUNC is too deep for the flow check"
    A declaration in an inner block gives the name its own slot: the outer state is saved and comes back when the
    block ends.  The operand of sizeof (with or without parentheses) is not a use.
@@ -1663,7 +1663,6 @@ int cxm_exported(char *nm, int nl) { int k; k = 0; while (k < cxm_nexp) { if (cx
 #define CXF_S 512
 #define CXF_NR 256
 #define CXF_GP 64
-#define CXF_SH 256
 static int *cxf_k; static int *cxf_o; static int *cxf_n; static int *cxf_ln; static int *cxf_mt; static int cxf_cap;
 static int cxf_nt; static int cxf_stk[4096];
 static int cxf_nro[CXF_NR]; static int cxf_nrn[CXF_NR]; static int cxf_nnr;
@@ -1676,27 +1675,33 @@ static int cxf_frk[CXF_D]; static int cxf_frdef[CXF_D]; static int cxf_frb[CXF_D
 static int cxf_lbo[CXF_L]; static int cxf_lbn[CXF_L]; static int cxf_nlb;
 static int cxf_depth; static int cxf_hit; static int cxf_hv; static int cxf_hl; static int cxf_fo; static int cxf_fn;
 /* shadowing: the outer state of a name declared again in a deeper block, restored when that block ends */
-static int cxf_shv[CXF_SH]; static int cxf_shs[CXF_SH]; static int cxf_shf[CXF_SH]; static int cxf_shd[CXF_SH]; static int cxf_nsh;
+static int *cxf_shv; static int *cxf_shs; static int *cxf_shf; static int *cxf_shd; static int cxf_nsh, cxf_shcap;
+/* the names of the function by their text: bucket heads (name + 1) and the chain of each name (cxf_var) */
+static int cxf_vhead[4096]; static int *cxf_vnext; static int *cxf_vhash;
 /* label states before a goto walk, to see whether another walk can change them */
 /* cxf_pf: 1 freed on every path, 2 on a proved one.  cxf_et, cxf_ev: a local and the token of the constant it is equal to;
    cxf_gt, cxf_gv: the same, but only on the paths that freed the name */
 static int *cxf_pf; static int cxf_et[CXF_S][2]; static int cxf_ev[CXF_S][2]; static int *cxf_gt; static int *cxf_gv;
-static int *cxf_ownt; static int *cxf_ownr; static int cxf_nown, cxf_owncap;
+static int *cxf_ownr; static int cxf_owncap; /* the answer of cxf_own for each entry of cxf_owns */
 static int cxf_quiet; static int *cxf_doubt; static int cxf_lb; static int cxf_rb; static int cxf_u;
 static int *cxf_gs; static int cxf_gd[CXF_L + 1];
 /* the first capacity limit met (1 states, 2 names, 3 labels, 4 nesting, 5 goto walks, 6 shadowing) */
 static int cxf_ov(int r) { if (!cxf_over) cxf_over = r; return 0; }
-/* The tables of names of the flow check: one column of CXF_S states (CXF_L + 1 label states for cxf_gs) for each of
-   cxf_w names, a name after another, so that more names only add columns at the end.  A new column is the state of a
-   name that nothing has touched: not freed, no copy (-1). */
-#define CXF_AT(t, a, v) (t)[(size_t)(v) * CXF_S + (size_t)(a)]
-#define CXF_GAT(t, l, v) (t)[(size_t)(v) * (CXF_L + 1) + (size_t)(l)]
+/* The tables of names of the flow check: for each of CXF_S states (CXF_L + 1 label states for cxf_gs) one row of cxf_w
+   names, so that a walk over the names of a state reads one row.  More names widen every row; a new name has the state of
+   a name that nothing has touched: not freed, no copy (-1). */
+#define CXF_AT(t, a, v) (t)[(size_t)(a) * (size_t)cxf_w + (size_t)(v)]
+#define CXF_GAT(t, l, v) (t)[(size_t)(l) * (size_t)cxf_w + (size_t)(v)]
 static int *cxf_rl; static int cxf_w;
 static int cxf_grown(int **t, size_t per, int w, int fill) {
-    int *p = (int *)realloc(*t, per * (size_t)w * sizeof(int));
+    int *p = (int *)malloc(per * (size_t)w * sizeof(int));
     if (!p) return 1;
-    for (size_t i = per * (size_t)cxf_w; i < per * (size_t)w; i++) p[i] = fill;
-    *t = p; return 0;
+    for (size_t r = 0; r < per; r++) {
+        size_t i = 0;
+        for (; i < (size_t)cxf_w; i++) p[r * (size_t)w + i] = (*t)[r * (size_t)cxf_w + i];
+        for (; i < (size_t)w; i++) p[r * (size_t)w + i] = fill;
+    }
+    free(*t); *t = p; return 0;
 }
 /* room for one more name; 1 when out of memory, which the unit is refused for */
 static int cxf_widen(void) {
@@ -1705,7 +1710,8 @@ static int cxf_widen(void) {
     if (cxf_grown(&cxf_st, CXF_S, w, 0) || cxf_grown(&cxf_fl, CXF_S, w, 0) || cxf_grown(&cxf_al, CXF_S, w, 0 - 1) ||
         cxf_grown(&cxf_pf, CXF_S, w, 0) || cxf_grown(&cxf_gt, CXF_S, w, 0) || cxf_grown(&cxf_gv, CXF_S, w, 0) ||
         cxf_grown(&cxf_gs, CXF_L + 1, w, 0) || cxf_grown(&cxf_vo, 1, w, 0) || cxf_grown(&cxf_vl, 1, w, 0) ||
-        cxf_grown(&cxf_vd, 1, w, 0) || cxf_grown(&cxf_doubt, 1, w, 0) || cxf_grown(&cxf_rl, 1, w, 0)) return 1;
+        cxf_grown(&cxf_vd, 1, w, 0) || cxf_grown(&cxf_doubt, 1, w, 0) || cxf_grown(&cxf_rl, 1, w, 0) ||
+        cxf_grown(&cxf_vnext, 1, w, 0) || cxf_grown(&cxf_vhash, 1, w, 0)) return 1;
     cxf_w = w;
     return 0;
 }
@@ -1989,6 +1995,36 @@ static void cxf_noargs(int *i, int *out, int end) {
 /* Macros of the file: a name that gives a releaser or an allocator is renamed to it.  In the file as it is (not after the
    preprocessor), the arguments of a call of another macro that takes arguments are taken out: what the macro makes of
    them (sizeof(*(x)), #x, nothing) is seen only after the preprocessor, where a safe file is read too (cxm_released). */
+static unsigned cxf_hash(int i) {
+    unsigned h = 2166136261u; int k = 0;
+    while (k < cxf_n[i]) { h = (h ^ (unsigned char)cxm_src[cxf_o[i] + k]) * 16777619u; k = k + 1; }
+    return h & 4095;
+}
+/* tokens by their text: bucket heads (entry + 1), the token and the next entry of each entry */
+typedef struct { int head[4096]; int *tok; int *next; int n, cap; } CxfSet;
+static void cxfs_clear(CxfSet *s) { if (s->n) { memset(s->head, 0, sizeof s->head); s->n = 0; } }
+/* the entry of a token written as the one at K, or -1 */
+static int cxfs_find(CxfSet *s, int k) {
+    int e = s->head[cxf_hash(k)];
+    while (e && !(s->tok[e - 1] == k || (k > 0 && s->tok[e - 1] > 0 && cxf_same(s->tok[e - 1], cxf_o[k], cxf_n[k])))) e = s->next[e - 1];
+    return e - 1;
+}
+/* a new entry for the token at K; -1 when out of memory */
+static int cxfs_add(CxfSet *s, int k) {
+    if (s->n == s->cap) {
+        int cap = s->cap ? s->cap * 2 : 64;
+        int *t = (int *)realloc(s->tok, (size_t)cap * sizeof(int));
+        if (t) s->tok = t;
+        int *n = t ? (int *)realloc(s->next, (size_t)cap * sizeof(int)) : 0;
+        if (!n) return 0 - 1;
+        s->next = n; s->cap = cap;
+    }
+    unsigned h = cxf_hash(k);
+    s->tok[s->n] = k; s->next[s->n] = s->head[h]; s->n = s->n + 1; s->head[h] = s->n;
+    return s->n - 1;
+}
+/* the declared names of the body cxf_dlb..cxf_drb and the names whose address it takes from LB on */
+static CxfSet cxf_decl; static CxfSet cxf_addr; static CxfSet cxf_owns; static int cxf_dlb = -1, cxf_drb = -1;
 static int cxf_macros(int *room) {
     int out = 0;
     for (int i = 0; i < cxf_nt; i++, out++) {
@@ -2043,6 +2079,7 @@ static int cxf_macros(int *room) {
         i += skip;
     }
     cxf_nt = out;
+    cxf_dlb = cxf_drb = -1;
     return 0;
 }
 /* cxm_released: the line of the file where each line of the text after the preprocessor begins, and MARKS pairs of an offset
@@ -2054,6 +2091,7 @@ static int cxf_lex(void) {
     const unsigned char *cxm_classes = word_classes();
     char *s; int n; int i; int line; int c; int sp; int k; int o; int room;
     s = cxm_src; n = cxm_nsrc; i = 0; line = 1; cxf_nt = 0; room = n + 1;
+    cxf_dlb = cxf_drb = -1; /* new tokens: the table of declarations is of no body */
     int fl = cxf_lines ? cxf_lines[0] : 0, mk = 0;
     while (i < n) {
         c = s[i] & 255;
@@ -2163,9 +2201,11 @@ static int cxf_kw(int i) {
 }
 static int cxf_var(int i, int add) {
     int v;
-    v = 0; while (v < cxf_nv) { if (cxf_same(i, cxf_vo[v], cxf_vl[v])) return v; v = v + 1; }
+    unsigned h = cxf_hash(i);
+    v = cxf_vhead[h] - 1; while (v >= 0) { if (cxf_same(i, cxf_vo[v], cxf_vl[v])) return v; v = cxf_vnext[v] - 1; }
     if (!add) return 0 - 1;
     if (cxf_widen()) { cxf_ov(2); return 0 - 1; }
+    cxf_vnext[cxf_nv] = cxf_vhead[h]; cxf_vhash[cxf_nv] = (int)h; cxf_vhead[h] = cxf_nv + 1;
     cxf_vo[cxf_nv] = cxf_o[i]; cxf_vl[cxf_nv] = cxf_n[i]; cxf_vd[cxf_nv] = 0; CXF_AT(cxf_st, 0, cxf_nv) = 0; CXF_AT(cxf_fl, 0, cxf_nv) = 0; cxf_doubt[cxf_nv] = 0;
     cxf_nv = cxf_nv + 1;
     return cxf_nv - 1;
@@ -2242,7 +2282,16 @@ static int cxf_new(void) { if (cxf_ns >= CXF_S) { cxf_ov(1); return CXF_S - 1; }
 /* a declaration of V at the current depth: a deeper block saves the outer state of V first */
 static int cxf_shadow(int v) {
     if (cxf_vd[v] >= cxf_depth) return 0;
-    if (cxf_nsh >= CXF_SH) { cxf_ov(6); return 0; }
+    if (cxf_nsh == cxf_shcap) {
+        int cap = cxf_shcap ? cxf_shcap * 2 : 64;
+        int **t[4] = {&cxf_shv, &cxf_shs, &cxf_shf, &cxf_shd};
+        for (int k = 0; k < 4; k++) {
+            int *p = (int *)realloc(*t[k], (size_t)cap * sizeof(int));
+            if (!p) { cxf_ov(6); return 0; }
+            *t[k] = p;
+        }
+        cxf_shcap = cap;
+    }
     cxf_shv[cxf_nsh] = v; cxf_shs[cxf_nsh] = CXF_AT(cxf_st, 0, v); cxf_shf[cxf_nsh] = CXF_AT(cxf_fl, 0, v); cxf_shd[cxf_nsh] = cxf_vd[v];
     cxf_nsh = cxf_nsh + 1;
     cxf_vd[v] = cxf_depth;
@@ -2282,9 +2331,24 @@ static int cxf_isdecl(int k) {
     if (cxf_tid(k - 1) && !cxf_kw(k - 1)) return 1;
     return cxf_tp(k - 1, '*') && (cxf_tid(k - 2) || cxf_tp(k - 2, '*') || cxf_tp(k - 2, ',')) && !cxf_kw(k - 2);
 }
+/* the table of the declarations of [LB, RB), read once for the body; 1 when out of memory */
+static int cxf_decls(int lb, int rb, int k) {
+    cxfs_clear(&cxf_decl); cxfs_clear(&cxf_addr); /* the tokens may be new: not by their hash */
+    cxf_dlb = cxf_drb = -1;
+    while (k < rb) {
+        if (cxf_tid(k) && cxf_isdecl(k) && cxfs_add(&cxf_decl, k) < 0) return 1;
+        if (k >= lb && cxf_tp(k, '&') && k + 1 < rb && cxfs_add(&cxf_addr, k + 1) < 0) return 1;
+        k = k + 1;
+    }
+    cxf_dlb = lb; cxf_drb = rb;
+    return 0;
+}
 static int cxf_local(int i, int lb, int rb) {
     int k;
     k = lb; if (cxf_tp(lb - 1, ')') && cxf_mt[lb - 1] > 0) k = cxf_mt[lb - 1];
+    if ((lb == cxf_dlb && rb == cxf_drb) || !cxf_decls(lb, rb, k)) {
+        return cxfs_find(&cxf_decl, i) >= 0;
+    }
     while (k < rb) { if (cxf_tid(k) && cxf_same(k, cxf_o[i], cxf_n[i]) && cxf_isdecl(k)) return 1; k = k + 1; }
     return 0;
 }
@@ -2293,6 +2357,14 @@ static int cxf_local(int i, int lb, int rb) {
 static int cxf_isptr(int i, int lb, int rb) {
     int k; int n;
     k = lb; n = 0; if (cxf_tp(lb - 1, ')') && cxf_mt[lb - 1] > 0) k = cxf_mt[lb - 1];
+    if ((lb == cxf_dlb && rb == cxf_drb) || !cxf_decls(lb, rb, k)) { /* every declaration of the text, by its chain */
+        int e = cxf_decl.head[cxf_hash(i)];
+        for (; e; e = cxf_decl.next[e - 1]) {
+            k = cxf_decl.tok[e - 1];
+            if (cxf_same(k, cxf_o[i], cxf_n[i])) { if (!cxf_tp(k - 1, '*')) return 0; n = n + 1; }
+        }
+        return n > 0;
+    }
     while (k < rb) {
         if (cxf_tid(k) && cxf_same(k, cxf_o[i], cxf_n[i]) && cxf_isdecl(k)) { if (!cxf_tp(k - 1, '*')) return 0; n = n + 1; }
         k = k + 1;
@@ -2390,19 +2462,19 @@ static int cxf_unknown(int a, int b) { int k; k = a; while (k < b) { if (cxf_tid
 /* the name at K is a local of the body whose address is not taken; asked once for each name */
 static int cxf_own(int k) {
     int i; int j;
-    i = 0; while (i < cxf_nown && !cxf_samet(cxf_ownt[i], k)) i = i + 1;
-    if (i < cxf_nown) return cxf_ownr[i];
-    if (i == cxf_owncap) {
-        int cap = cxf_owncap ? cxf_owncap * 2 : 16;
-        int *t = (int *)realloc(cxf_ownt, (size_t)cap * sizeof(int));
-        if (t) cxf_ownt = t;
-        int *r = t ? (int *)realloc(cxf_ownr, (size_t)cap * sizeof(int)) : 0;
+    i = cxfs_find(&cxf_owns, k);
+    if (i >= 0) return cxf_ownr[i];
+    int own = cxf_local(k, cxf_lb, cxf_rb);
+    if (own && cxf_dlb == cxf_lb && cxf_drb == cxf_rb) own = cxfs_find(&cxf_addr, k) < 0;
+    else { j = cxf_lb; while (own && j < cxf_rb) { if (cxf_tp(j, '&') && cxf_samet(j + 1, k)) own = 0; j = j + 1; } }
+    if ((i = cxfs_add(&cxf_owns, k)) < 0) { cxf_ov(2); return 0; }
+    if (cxf_owns.cap > cxf_owncap) {
+        int *r = (int *)realloc(cxf_ownr, (size_t)cxf_owns.cap * sizeof(int));
         if (!r) { cxf_ov(2); return 0; }
-        cxf_ownr = r; cxf_owncap = cap;
+        cxf_ownr = r; cxf_owncap = cxf_owns.cap;
     }
-    cxf_ownr[i] = cxf_local(k, cxf_lb, cxf_rb); cxf_ownt[i] = k; cxf_nown = i + 1;
-    j = cxf_lb; while (cxf_ownr[i] && j < cxf_rb) { if (cxf_tp(j, '&') && cxf_samet(j + 1, k)) cxf_ownr[i] = 0; j = j + 1; }
-    return cxf_ownr[i];
+    cxf_ownr[i] = own;
+    return own;
 }
 /* the name at K is equal to the constant at V in state A; not for a name that others may write */
 static int cxf_equal(int a, int k, int v) {
@@ -2929,7 +3001,8 @@ static int cxf_stmt(int i, int rb) {
 }
 static int cxf_body(int lb, int rb) {
     int d; int s; int pass; int gt; int nl; int l; int ch; int last;
-    cxf_nv = 0; cxf_nlb = 0; gt = 0; cxf_lb = lb; cxf_rb = rb; last = 0; cxf_nown = 0;
+    while (cxf_nv > 0) { cxf_nv = cxf_nv - 1; cxf_vhead[cxf_vhash[cxf_nv]] = 0; }
+    cxf_nlb = 0; gt = 0; cxf_lb = lb; cxf_rb = rb; last = 0; cxfs_clear(&cxf_owns);
     d = lb + 1;
     while (d < rb) {
         s = cxf_relarg(d);
@@ -3243,7 +3316,7 @@ static int cxf_unit(int u) {
                     else if (cxf_over == 3) cxm_m("more than 32 goto labels");
                     else if (cxf_over == 4) cxm_m("loops or switches nested deeper than 64");
                     else if (cxf_over == 5) cxm_m("goto labels not stable after 64 walks");
-                    else cxm_m("more than 256 shadowing declarations");
+                    else cxm_m("out of memory for the shadowing declarations");
                     cxm_m(" for the flow check in "); cxm_mn(cxm_src + cxf_fo, cxf_fn);
                     return cxm_fail();
                 }
