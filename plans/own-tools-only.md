@@ -34,6 +34,25 @@ CI and for local runs.
 - Exit code 125 of a `cxsimu` tool (a function that is not written yet) is a failure of the step, never a pass.
 - A pass on `cxsimu` is quick evidence. The native cell stays the last word, and a release needs it.
 - `tools/check-no-foreign-cc.cx` refuses a workflow or a tool that installs or starts Wine, and QEMU as soon as its last use is gone, both in v0.5.167.
+- QEMU is gone when no file in `.github/`, `tools/`, `tests/` and no gate row can start it: the argument `--qemu`, the variable `QEMU_AARCH64`, the placeholder `@qemu` and every default runner
+  of that name go as well. Notes of old releases and recorded results keep the word.
+
+### cxsimu in our own CI
+
+Owner, 2027-01-02: `cxsimu` is to help our own CI soon; what it lacks is repaired. The compiler of the target and the checking program both run inside `cxsimu`. They take the
+machine for that system, and read the results that were recorded on the real one; no check is rewritten.
+
+Measured on 2027-01-02, on Linux x86_64 with the head of v0.5.167 (emulation, not native evidence):
+
+- `tools/check-diff-oracle.cx` as an osx/x86_64 program in `cx-darwin`: 7.5 seconds. 773 programs agree with the record; 8 differ in the same way on the real machine; 10 differ only here.
+- The same check as a win/x86_64 program in `cx-windows` stops at its private directory: `whoami.exe` and `icacls.exe` are missing. 67 of 169 gates stop at this one place.
+
+Order:
+
+1. A gate on Linux x86_64 runs `check-diff-oracle` for osx/x86_64 in `cx-darwin`. A table names the programs that differ only there, each with its cause; a new difference is red, and a row whose
+   program agrees again is red too. Target: v0.5.167.
+2. The same for win/x86_64 in `cx-windows` as soon as the two programs exist there, and for osx/arm64 on the arm64 machine of GitHub.
+3. A lane asks these gates first. The six native cells run for a train, a freeze and a release; their number of cases does not go down.
 
 ### The goal: no third-party product in our own work
 
