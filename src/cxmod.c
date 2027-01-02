@@ -312,7 +312,7 @@ static int cxm_nomem(char *what) { cxm_start(0 - 1, 0); cxm_m("out of memory gro
 /* room for unit U and the one after it in every table of units, each grown to twice its size as often as needed;
    1 after a message when out of memory */
 int cxm_room(int u) {
-    int old = cxm_cap, cap = cxm_cap ? cxm_cap : 64, k;
+    int old = cxm_cap, cap = cxm_cap ? cxm_cap : 4, k; /* most programs are one unit: a cold start zeroes little */
     if (u < cxm_cap) return 0;
     while (cap <= u) cap = cap * 2;
     if (!old) old = 0 - 1; /* nothing to keep */
@@ -1699,7 +1699,7 @@ static int cxf_define(int u, int line, char *s, int b, int e) {
    are kept as CXF_NOT.  In use after the line of the directive.  The preprocessor of a build is not at hand here: a macro
    of another unit or of the command line is not seen. */
 enum { CXF_OBJECT = -1, CXF_NOT = -2, CXF_MT = 512 };
-struct cxf_mac { char name[CXM_SYMW]; int np, line, cond, text, next; }; /* np: parameters, whose names and a ')' precede the text */
+struct cxf_mac { char name[CXM_SYMW]; int np, line, cond, text, next, call; }; /* np: parameters, whose names and a ')' precede the text; call: it takes arguments */
 static struct cxf_mac *cxf_ma; static int cxf_nma, cxf_macap, cxf_mh[256]; /* hash chains, the last first: index + 1 */
 static char *cxf_mx; static int cxf_nmx, cxf_mxcap;
 static int cxf_steps;
@@ -1715,7 +1715,8 @@ static int cxf_macro(int u, int line, const char *s, int b, int e, int cond, int
     t[n] = 0;
     int a = cxf_sk(t, 0, n), z = cxf_wd(t, a, n), from = z, body = z;
     if (z == a || z - a >= CXM_SYMW) return 0;
-    if (np == CXF_OBJECT && t[z] == '(') {
+    int call = np == CXF_OBJECT && t[z] == '(';
+    if (call) {
         from = z + 1; np = 0; body = cxf_sk(t, from, n);
         while (np >= 0 && t[body] != ')') {
             int w = cxf_wd(t, body, n), c = cxf_sk(t, w, n);
@@ -1744,7 +1745,7 @@ static int cxf_macro(int u, int line, const char *s, int b, int e, int cond, int
     struct cxf_mac *m = &cxf_ma[cxf_nma++];
     int *head = &cxf_mh[cxf_mhash(t + a, z - a)];
     cxm_cpyn(m->name, t + a, z - a, CXM_SYMW);
-    m->np = np; m->line = line; m->cond = cond; m->text = cxf_nmx; m->next = *head; *head = cxf_nma;
+    m->np = np; m->line = line; m->cond = cond; m->text = cxf_nmx; m->next = *head; *head = cxf_nma; m->call = call;
     if (np > CXF_NOT) { memcpy(cxf_mx + cxf_nmx, t + from, (size_t)(n - from + 1)); cxf_nmx += n - from + 1; }
     return 0;
 }
@@ -1915,6 +1916,32 @@ static int cxf_rename(int k, char *p, int *room) {
 }
 /* Each macro that gives one name, or a call of one name with one name, gives its tokens.  Nothing else is replaced, and no
    name of an allocator is: what a file may do with a macro of its own for one stays as it is.  1 without memory. */
+/* the name P[0..N) at LINE is, at its last definition before LINE, a macro of the file that takes arguments */
+static int cxf_callmacro(const char *p, int n, int line) {
+    for (int i = cxf_mh[cxf_mhash(p, n)]; i; i = cxf_ma[i - 1].next) {
+        struct cxf_mac *m = &cxf_ma[i - 1];
+        if (m->line < line && cxm_eqn((char *)p, n, m->name)) return m->call;
+    }
+    return 0;
+}
+/* the ')' that closes the '(' at token I + 1, or -1 */
+static int cxf_callend(int i) {
+    for (int j = i + 1, depth = 0; j < cxf_nt; j++) {
+        if (cxf_tp(j, '(')) depth++;
+        else if (cxf_tp(j, ')') && !--depth) return j;
+    }
+    return -1;
+}
+/* the call of a macro at token *I, whose ')' is token END, stands as NAME ( ) at *OUT on */
+static void cxf_noargs(int *i, int *out, int end) {
+    int o = *out, at = *i;
+    o++; cxf_k[o] = cxf_k[at + 1]; cxf_o[o] = cxf_o[at + 1]; cxf_n[o] = 1; cxf_ln[o] = cxf_ln[at + 1];
+    o++; cxf_k[o] = cxf_k[end]; cxf_o[o] = cxf_o[end]; cxf_n[o] = 1; cxf_ln[o] = cxf_ln[end];
+    *out = o; *i = end;
+}
+/* Macros of the file: a name that gives a releaser or an allocator is renamed to it.  In the file as it is (not after the
+   preprocessor), the arguments of a call of another macro that takes arguments are taken out: what the macro makes of
+   them (sizeof(*(x)), #x, nothing) is seen only after the preprocessor, where a safe file is read too (cxm_released). */
 static int cxf_macros(int *room) {
     int out = 0;
     for (int i = 0; i < cxf_nt; i++, out++) {
@@ -1923,7 +1950,8 @@ static int cxf_macros(int *room) {
         struct cxf_mac *m = cxf_k[i] == 1 && cxf_n[i] < CXM_SYMW ? cxf_macro_at(cxm_src + cxf_o[i], cxf_n[i], cxf_ln[i]) : 0;
         int k = out, skip = 0, line = cxf_ln[i];
         cxf_k[k] = cxf_k[i]; cxf_o[k] = cxf_o[i]; cxf_n[k] = cxf_n[i]; cxf_ln[k] = line; cxf_mt[k] = cxf_mt[i];
-        if (!m) continue;
+        int end = cxf_k[i] == 1 && cxf_tp(i + 1, '(') && cxf_callmacro(cxm_src + cxf_o[i], cxf_n[i], line) ? cxf_callend(i) : -1;
+        if (!m) { if (end > 0) cxf_noargs(&i, &out, end); continue; }
         cxm_cpyn(name, cxm_src + cxf_o[i], cxf_n[i], CXF_MT);
         if (m->np == CXF_OBJECT) {
             if (!cxf_replace(name, line) || (p = cxf_onename(name)) == 0) continue;
@@ -1954,7 +1982,7 @@ static int cxf_macros(int *room) {
                     else p = 0;
                 }
             }
-            if (!p) continue;
+            if (!p) { if (end > 0) cxf_noargs(&i, &out, end); continue; } /* a call that gives no name */
         } else p = name;
         if (cxf_allocname(p, cxm_len(p))) continue;
         if (cxf_rename(k, p, room)) return 1;

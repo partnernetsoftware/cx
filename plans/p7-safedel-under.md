@@ -15,10 +15,9 @@ Rulings this design follows (cc, 2026-12-15):
 - A new builtin `cx_rmtree_under(root, path)`. It has no global state; the caller passes, byte for
   byte, the root it recorded when it created the tree. The builtin gets a row in
   `facts/builtin-abi.tsv`.
-- The 2026-10-23 commissar ruling stands unchanged. The old `cx_rmtree(path)`, `cx_remove` and
-  `cx_trash` keep refusing every call on Windows (fail closed). Only the new interface deletes on
-  Windows, and only below an explicitly given root. No safety ruling is overturned, so no owner
-  signature is needed.
+- The original Windows implementation added only the explicit-root interface. The implicit
+  `cx_rmtree(path)` now uses the same handle walk with a whitelisted root selected by the guard.
+  `cx_remove` and `cx_trash` still refuse on Windows.
 - The walk opens each level through the handle of the level above it, never by re-resolving a path
   string. On Windows that is `NtCreateFile` relative to the parent handle. On POSIX it is `openat`
   with `O_NOFOLLOW`. The six targets have the same semantics.
@@ -42,26 +41,21 @@ through `unisa_safedel`.
 - The `safedel-rules` gate keeps the two copies equal. It compares the string literals of both
   marked policy regions item by item, and the two ceilings. The `rmtree-guard` suite (57 cases)
   checks the behavior.
-- On POSIX the walk goes by descriptor (section 5.2). On Windows every call is refused (3),
-  unchanged.
+- On POSIX the walk goes by descriptor (section 5.2). Windows uses the checked handle walk
+  described in section 5.1.
 
-**What is still missing.** Two gaps remain, and `cx_rmtree_under` closes both.
-- **Windows.** A check cannot delete its own scratch tree through the guard there, because
-  `cx_rmtree` refuses everything. cx-pkgs works around this in `testx.check` 0.2.10:
-  - `tk_cleanup` falls back to std `sy_remove_all` for directories that `tk_scratch` made;
-  - the comparison uses the temp root recorded when the directory was made.
-
-  That workaround bypasses the guard. It is removed once the cx-pkgs floor compiler has
-  `cx_rmtree_under` (section 9).
-- **The environment at delete time.** `cx_rmtree` finds its roots in the environment of the moment
-  it is called: `$TMPDIR`, `$HOME` and the cwd. A caller that changed `TMPDIR` after creating its
-  tree is refused. `check-real-corpus` had to restore `TMPDIR` before its cleanup for this reason.
-  A caller that recorded the root when it made the tree should pass that root instead.
+**The environment at delete time.** `cx_rmtree` finds its roots using the current temporary
+directory settings, home and the cwd. A caller that recorded the root when it made the tree
+should pass that root to `cx_rmtree_under` instead.
 
 **Final layering.**
-- `cx_rmtree(path)` keeps the refusal list. It finds the allowed root that holds `path` and then
-  calls `cx_rmtree_under(root, path)`.
-- The handle walk then exists once per OS. `cx_rmtree` adds only the step that picks the root.
+- `cx_rmtree(path)` keeps the refusal list. It finds the allowed root that holds `path` and uses
+  the same handle walk as `cx_rmtree_under(root, path)`.
+- On Windows, the implicit form accepts only targets strictly below `%TMP%`, `%TEMP%`, or a
+  repository's `out` or `.trash`. A checkout below a temp root still protects its sources.
+  A short spelling of the trusted temp prefix is normalized without resolving a caller-supplied
+  descendant or following a junction in that suffix. The explicit form still requires the
+  canonical root and path.
 
 ## 2. Interface
 
@@ -151,7 +145,7 @@ that each string equals the form the operating system reports for the opened obj
   - U2b: `%TMP%` and `%TEMP%`, without a `GetTempPathW` import. `GetTempPathW` reads `TMP`, then
     `TEMP`, then falls back to the user profile or the Windows directory; the guard takes only the
     two variables, so the fallbacks are never temp roots (fail closed).
-  - U2b: a repository is an ancestor of the root that holds `.git` (`GetFileAttributesA`); the
+  - A repository is an ancestor of the root that holds `.git` (opened without following a link); the
     root must then lie in its `out` or `.trash`. The cwd, `%USERPROFILE%` and their ancestors are
     refused. The `$HOME/.cache/unisacc` cache chains are not allowed roots on Windows.
 - **Unchanged rules:** the entry ceiling (`SAFEDEL_MAX_FILES` or the listed cache ceiling), the

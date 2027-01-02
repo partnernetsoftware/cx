@@ -17,7 +17,9 @@ CODE(256) const int last[2] = {32, 33};
 #define A(x) x x x x x x x x
 volatile int v = 1, w;
 int far(int n) {
-    if (n) { A(A(A(A(A(w += v;))))) }
+    /* Two conditions cross the same long body. With just one, the final
+     * layout can already be aligned even without the relaxation padding. */
+    if (n && v) { A(A(A(A(A(w += v;))))) }
     return n + 1;
 }
 int off(const void *p, int n) { return (int)((unsigned long long)p % (unsigned)n); }

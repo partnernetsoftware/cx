@@ -86,7 +86,39 @@ static void swap_hook(const char *dir, const char *name) {
     if (rename(g_swap_dir, g_swap_aside) != 0 || junction(g_swap_dir, g_swap_to) != 0) g_swapped = -1;
 }
 
-int main(void) {
+static void implicit_cases(void) {
+    char a[4096], b[4096], c[4096], path[4096];
+    snprintf(a, sizeof a, "%s/wrapper", g_root);
+    cat(b, a, "child");
+    cat(c, b, "data");
+    if (mkdir(a, 0700) || mkdir(b, 0700)) { check("implicit-setup", 1, 0, 0); return; }
+    put(c, "nested");
+    int rc = cx_rmtree(a);
+    check("implicit-tree", rc, 0, !exists(a) && outside_ok());
+    rc = cx_rmtree(a);
+    check("implicit-missing", rc, 0, !exists(a));
+    rc = cx_rmtree(g_t);
+    check("implicit-temp-root", rc, 3, exists(g_base) && outside_ok());
+
+    cat(a, g_root, "checkout");
+    cat(b, a, ".GIT");
+    cat(c, a, "src");
+    if (mkdir(a, 0700) || mkdir(b, 0700) || mkdir(c, 0700)) { check("implicit-repo-setup", 1, 0, 0); return; }
+    rc = cx_rmtree(c);
+    check("implicit-repo", rc, 3, exists(c));
+    rc = cx_rmtree(b);
+    check("implicit-dotgit", rc, 3, exists(b));
+    rc = cx_rmtree(a);
+    check("implicit-protected-tree", rc, 3, exists(c) && exists(b) && outside_ok());
+    cat(c, a, "out");
+    cat(path, c, "build");
+    if (mkdir(c, 0700) || mkdir(path, 0700)) { check("implicit-out-setup", 1, 0, 0); return; }
+    rc = cx_rmtree(path);
+    check("implicit-repo-out", rc, 0, !exists(path) && outside_ok());
+    rmdir(c); rmdir(b);
+}
+
+int main(int argc, char **argv) {
     char a[4096], b[4096], c[4096], d[4096], p[4096];
     const char *raw = getenv("TEMP");
     const char *spec = getenv("ComSpec");
@@ -109,6 +141,19 @@ int main(void) {
     if (chmod(p, 0400) || !outside_ok()) {
         fprintf(stderr, "WIN_RMTREE_UNDER FAIL setup read-only outside file\n");
         return 2;
+    }
+
+    implicit_cases();
+    if (argc == 2 && !strcmp(argv[1], "--implicit-only")) {
+        rc = cx_rmtree_under(g_base, g_root);
+        check("implicit-cleanup", rc, 0, !exists(g_root) && outside_ok());
+        rmdir(g_base);
+        cat(p, g_out, "keep.txt"); unlink(p);
+        cat(p, g_out, "ro-out.txt"); chmod(p, 0600); unlink(p);
+        rmdir(g_out);
+        if (g_fail) return 1;
+        printf("WIN_RMTREE_IMPLICIT PASS cases=%d\n", g_cases);
+        return 0;
     }
 
     /* P1: files, nested and empty directories, a read-only file */
@@ -289,14 +334,12 @@ int main(void) {
         in = in && chdir(b) == 0;
         check("root-above-cwd", in ? cx_rmtree_under(a, c) : -1, 3, exists(c));
         check("target-above-cwd", in ? cx_rmtree_under(g_root, a) : -1, 3, exists(b) && exists(c));
+        rc = in ? cx_rmtree(a) : -1;
+        check("implicit-above-cwd", rc, 3, exists(b) && exists(c));
         check("cwd-restored", in ? chdir(w0) : -1, 0, 1);
         check("root-not-cwd", cx_rmtree_under(a, c), 0, !exists(c) && exists(b));
         rmdir(b); rmdir(a);
     }
-
-    /* the old interface still refuses everything on Windows */
-    cat(a, g_root, "old"); mkdir(a, 0700);
-    check("cx_rmtree-refuses", cx_rmtree(a), 3, exists(a));
 
     /* cleanup through the guard: BASE is strictly below the canonical temp directory */
     check("cleanup", cx_rmtree_under(g_base, g_root), 0, !exists(g_root));
