@@ -63,7 +63,7 @@ int main(void) {
         fflush(stdout);
         pid_t pid = fork();
         if (!pid) {
-            close(2); /* QEMU reports the signal there */
+            close(2); /* the child's stderr stays out of the probe's output */
             tcb[0] = (unsigned long)tcb;
             tcb[1] = (unsigned long)(at + BELOW + GUARD) + 16384;
             if (__builtin_cx_thread_start(at + BELOW + GUARD + STACK, tcb, &tid, work[i], 0) <= 0) _exit(3);

@@ -26,17 +26,16 @@ It also runs two explicit `.cx` inputs together, runs and builds two plain `.c` 
 
 To test artifacts outside the checkout, pass both absolute paths after `--`. The existing checks remain available for running one case at a time.
 
-## Linux ARM64 emulation check
+## Linux ARM64 build check
 
-From the CX checkout on Linux x86_64, install the ARM64 GNU cross compiler and sysroot, Clang, and QEMU user mode. Run:
+From the CX checkout on Linux, install the ARM64 GNU cross compiler and sysroot and Clang. Run:
 
 ```sh
 CX_ROOT="$PWD" cx tests/conform/check-host-arm64.cx -- \
-  "$PWD/cx-gcc.com" "$PWD/cx-clang.com" \
-  "$(command -v qemu-aarch64-static)" /usr/aarch64-linux-gnu
+  "$PWD/cx-gcc.com" "$PWD/cx-clang.com"
 ```
 
-Both APEs must emit ARM64 programs from plain C and a two-unit CX module plan. QEMU verifies exit `19` and exact stdout for each output. This exercises the generated programs under emulation, not the APE's own ARM64 slice.
+Both APEs must emit ARM64 programs from plain C and a two-unit CX module plan, and each output must be an AArch64 ELF executable. On a Linux ARM64 host every program also runs and must exit `19` with exact stdout; on any other host it is built and checked, not run (`run=not-run`).
 
 ## Windows ARM64 cross-build check
 

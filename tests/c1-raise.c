@@ -106,7 +106,7 @@ static int aborted(void) {
         pid_t pid = fork();
         if (!pid) {
             struct sigaction act;
-            close(2); /* QEMU reports the end of a guest there */
+            close(2); /* the child's stderr stays out of the test's output */
             NO_CORE(); /* the program that takes a core dump needs more time than the test */
             memset(&act, 0, sizeof act);
             act.sa_handler = w == 1 ? returns : w == 2 ? SIG_IGN : w == 4 ? mine : w == 5 ? forks : SIG_DFL;

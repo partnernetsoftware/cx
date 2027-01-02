@@ -1,4 +1,4 @@
-/* Run a program of cx for win/arm64 on Linux arm64 (usually under qemu-aarch64): win_a64_run PROGRAM [ARG...]
+/* Run a program of cx for win/arm64 on a Linux arm64 host: win_a64_run PROGRAM [ARG...]
  * It moves the image from its preferred base when the image allows that, applies its relocations, gives every section the
  * rights it asks for, and binds its imports to functions here.  The program runs on a stack of the size that the image
  * reserves; a page is added only when the program touches the one next to the last.  After a call of an import the registers

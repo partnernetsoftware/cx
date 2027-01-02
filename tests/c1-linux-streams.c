@@ -165,8 +165,7 @@ static void signals(void) {
     fclose(file);
 }
 
-/* With an argument it runs under qemu-user, whose own locks are not given back in the child of a process with threads:
- * the child then waits inside the emulator, so that only a native run tests fork. */
+/* With no argument it also tests fork in a process with threads; an argument leaves that part out. */
 int main(int argc, char **argv) {
     (void)argv;
     snprintf(name, sizeof name, "/tmp/c1-streams-%d", (int)getpid());
