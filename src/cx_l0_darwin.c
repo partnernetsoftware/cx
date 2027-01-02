@@ -8,6 +8,7 @@
 #pragma cx export mac_chmod
 #pragma cx export mac_link
 #pragma cx export mac_limit
+#pragma cx export mac_stack
 #pragma cx export mac_fault
 #include <stdint.h>
 #include <signal.h>
@@ -22,6 +23,8 @@
 #pragma cx import "libSystem" getrlimit
 #pragma cx import "libSystem" setrlimit
 #pragma cx import "libSystem" pthread_self
+#pragma cx import "libSystem" pthread_get_stackaddr_np
+#pragma cx import "libSystem" pthread_get_stacksize_np
 #pragma cx import "libSystem" pthread_kill
 #pragma cx import "libSystem" pthread_sigmask
 int _NSGetExecutablePath(char *, unsigned *);
@@ -35,9 +38,16 @@ long readlinkat(int, const char *, char *, unsigned long);
 int getrlimit(int, void *);
 int setrlimit(int, const void *);
 void *pthread_self(void);
+void *pthread_get_stackaddr_np(void *);
+unsigned long pthread_get_stacksize_np(void *);
 int pthread_kill(void *, int);
 int pthread_sigmask(int, const unsigned *, unsigned *);
 
+uintptr_t mac_stack(uint64_t *size) {
+    void *thread = pthread_self();
+    *size = pthread_get_stacksize_np(thread);
+    return (uintptr_t)pthread_get_stackaddr_np(thread);
+}
 int mac_self(char *out, unsigned *cap) { return _NSGetExecutablePath(out, cap); }
 int mac_lock(int fd, int how) { return flock(fd, how); }
 int mac_clone(void) { return fork(); }
