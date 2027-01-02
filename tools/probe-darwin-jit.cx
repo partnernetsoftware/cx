@@ -1,0 +1,241 @@
+/* P0 only. No hosted entry, loader or cache. Run the signed executable, not -run. */
+#pragma cx use sys.fs::sy_self_path
+
+enum { PAGE = 16384, PAIRS = 100 };
+typedef struct { const char *name; size_t text, ro, data, bss; } Sample;
+/* 4A hosted CXTB headers; both images have zero GOT entries. Use eight
+ * of the 16 reserved trailing bytes for a synthetic pointer, not extra pages. */
+static const Sample samples[] = {
+    {"tiny", 28, 4, 8, 0}, {"L1", 421888, 4176, 14784, 56032}, {"L2", 3462852, 185400, 276960, 32099272}
+};
+typedef struct { size_t ro, data, slot, span; } Layout;
+static size_t pages(size_t n) { return (n + PAGE - 1) & ~(size_t)(PAGE - 1); }
+static Layout layout(const Sample *s) {
+    Layout l;
+    l.ro = pages(s->text);
+    l.data = l.ro + pages(s->ro);
+    l.slot = l.data + ((s->data + s->bss + 7) & ~(size_t)7);
+    l.span = pages(l.slot + 16);
+    return l;
+}
+/* ADRP counts 4 KiB units even on a host with 16 KiB pages. */
+static unsigned adrp(unsigned reg, size_t off) {
+    unsigned n = off >> 12;
+    return 0x90000000u | ((n & 3u) << 29) | ((n >> 2) << 5) | reg;
+}
+static void words(unsigned *w, const Layout *l, unsigned increment) {
+    w[0] = adrp(9, l->ro);
+    w[1] = 0xb9400120u; /* ldr w0,[x9] */
+    w[2] = adrp(10, l->slot);
+    w[3] = 0xf940014au | (((l->slot & 4095u) >> 3) << 10); /* ldr x10,[x10,#slot] */
+    w[4] = 0x11000000u | (increment << 10); /* add w0,w0,#increment */
+    w[5] = 0xb9000140u; /* str w0,[x10] */
+    w[6] = 0xd65f03c0u; /* ret */
+}
+static size_t address(unsigned w) { return (((w >> 29) & 3u) | (((w >> 5) & 524287u) << 2)) * 4096UL; }
+static int geometry(void) {
+    for (int i = 0; i < 3; i++) {
+        Layout l = layout(&samples[i]);
+        unsigned w[7]; words(w, &l, 2);
+        printf("LAYOUT %s ro=%zu data=%zu slot=%zu span=%zu\n", samples[i].name,l.ro,l.data,l.slot,l.span);
+        if ((l.ro | l.data | l.span) % PAGE || l.slot + 16 > l.span || l.slot < l.data + samples[i].data + samples[i].bss ||
+            address(w[0]) != l.ro || address(w[2]) + ((w[3] >> 10) & 4095u) * 8 != l.slot || w[4] != 0x11000800u) return 1;
+    }
+    return 0;
+}
+
+#if defined(__APPLE__) && defined(__aarch64__)
+void *__cxrt_jit_map(void *, size_t, int, int, int, long);
+int __cxrt_jit_unmap(void *, size_t);
+int __cxrt_jit_protect(void *, size_t, int);
+int __cxrt_jit_supported(void);
+void __cxrt_jit_wp(int);
+void __cxrt_jit_flush(void *, size_t);
+typedef unsigned char Byte;
+typedef unsigned (*Call)(void);
+enum { ANON_PRIVATE = 0x1002, FIXED = 0x10, JIT = 0x800 };
+static int fail(const char *stage) {
+    int e = errno;
+    fprintf(stderr,"P0 FAIL stage=%s errno=%d\n",stage,e);
+    return 1;
+}
+static Byte *reserve(Byte *at, size_t n, int flags) {
+    return __cxrt_jit_map(at,n,(flags & JIT) ? 7 : 3,ANON_PRIVATE | flags,-1,0);
+}
+/* Verify every leaf covering a segment, including a possibly coalesced tail. */
+static int region(Byte *p, size_t n, int want) {
+    unsigned long a = (unsigned long)p, end = a+n;
+    while (a < end) {
+        unsigned long start = a, size = 0;
+        unsigned depth = 1024, count = 19;
+        int info[19] = {0};
+        int kr = __mach_vm_region_recurse(__task_self_trap(),&start,&size,&depth,info,&count);
+        if (want == -1) return kr == 1 || (!kr && start >= end) ? 0 : 1;
+        if (kr || !count || start > a || start+size <= a || (want == 5 ? (info[0]&5)!=5 : info[0]!=want)) {
+            fprintf(stderr,"P0 REGION kr=%d want=%d prot=%d bytes=%lu\n",kr,want,info[0],size);
+            return 1;
+        }
+        a = start+size;
+    }
+    return 0;
+}
+static int drop(Byte *p, size_t n) {
+    if (__cxrt_jit_unmap(p,n) || region(p,n,-1)) return fail("release");
+    return 0;
+}
+static void publish(Byte *p, unsigned *code, size_t n) {
+    __cxrt_jit_wp(0);
+    memcpy(p,code,n);
+    __cxrt_jit_wp(1);
+    __cxrt_jit_flush(p,n);
+}
+static int controls(void) {
+    Byte *p = reserve(0,PAGE,0);
+    if (p == (void *)-1) return fail("ordinary");
+    p[0] = 9;
+    if (region(p,PAGE,3) || drop(p,PAGE)) return 1;
+    p = reserve(0,PAGE,JIT);
+    if (p == (void *)-1) return fail("jit-only");
+    unsigned code[2] = {0x52800540u,0xd65f03c0u};
+    publish(p,code,sizeof code);
+    if (((Call)p)()!=42 || region(p,PAGE,5)) return fail("jit-return");
+    return drop(p,PAGE);
+}
+/* Advisory only. Never access a hint as though it were a returned address. */
+static int hints(void) {
+    for (int k=0;k<3;k++) {
+        Layout l=layout(&samples[k]);
+        int adjacent=0, jit_fail=0, tail_fail=0;
+        for (int i=0;i<PAIRS;i++) {
+            Byte *p=reserve(0,l.ro,JIT);
+            if (p==(void *)-1) { jit_fail++; continue; }
+            Byte *q=reserve(p+l.ro,l.span-l.ro,0);
+            if (q==(void *)-1) tail_fail++;
+            else {
+                adjacent += q==p+l.ro;
+                if (__cxrt_jit_unmap(q,l.span-l.ro)) return fail("hint-tail-release");
+            }
+            if (__cxrt_jit_unmap(p,l.ro)) return fail("hint-text-release");
+        }
+        printf("P0 HINT_ONLY %s adjacent=%d/%d jit_fail=%d tail_fail=%d\n",samples[k].name,adjacent,PAIRS,jit_fail,tail_fail);
+    }
+    return 0;
+}
+static volatile unsigned long expected;
+static void fault(int sig,void *info,void *context) {
+    /* Darwin siginfo_t.si_addr is at byte 24. A random crash is not evidence. */
+    _exit(info && ((unsigned long *)info)[3]==expected ? 80+sig : 75);
+}
+static int negative(Byte *p, Layout *l, int mode) {
+    unsigned long act[2]={(unsigned long)fault,64UL<<32}; /* Darwin SA_SIGINFO */
+    if (sigaction(10,act,0) || sigaction(11,act,0)) return fail("sigaction");
+    Byte *q = mode==1 ? p : mode==2 ? p+l->ro : p+l->data;
+    if (mode==3) {
+        unsigned ret=0xd65f03c0u;
+        memcpy(q,&ret,4); __cxrt_jit_flush(q,4);
+    }
+    expected=(unsigned long)q;
+    printf("P0 ARMED mode=%d offset=%zu\n",mode,(size_t)(q-p)); fflush(stdout);
+    if (mode==3) ((Call)q)();
+    else *(volatile Byte *)q = 0;
+    return fail("access-not-denied");
+}
+static int trial(int k,int mode) {
+    Layout l=layout(&samples[k]);
+    Byte *p=reserve(0,l.span,JIT);
+    if (p==(void *)-1) return fail("reserve");
+    if (mode==4) return drop(p,l.span); /* injected abort after reservation */
+    Byte *q=reserve(p+l.ro,l.span-l.ro,FIXED);
+    if (q!=p+l.ro) {
+        fail("fixed-overlay");
+        if (q!=(void *)-1) __cxrt_jit_unmap(q,l.span-l.ro);
+        __cxrt_jit_unmap(p,l.span);
+        return 1;
+    }
+    unsigned *data=(unsigned *)(p+l.data);
+    *(unsigned *)q=40;
+    *(unsigned **)(p+l.slot)=data;
+    if (__cxrt_jit_protect(q,l.data-l.ro,1)) { fail("seal-ro"); drop(p,l.span); return 1; }
+    if (region(p,l.ro,5) || region(q,l.data-l.ro,1) || region(p+l.data,l.span-l.data,3)) {
+        fail("layout"); drop(p,l.span); return 1;
+    }
+    if (!k) puts("P0 VM text=RX-capable ro=R data=RW slot=RW");
+    /* Data must remain writable with either thread permission. An injected
+       abort after filling text must also leave the caller in execute mode. */
+    __cxrt_jit_wp(0);
+    *(volatile unsigned *)data=17;
+    *(volatile unsigned *)p=0xd65f03c0u;
+    __cxrt_jit_wp(1);
+    if (*(volatile unsigned *)data!=17) { drop(p,l.span); return fail("write-mode-data"); }
+    if (mode==5) return drop(p,l.span);
+    for (unsigned i=1;i<=2;i++) {
+        unsigned code[7]; words(code,&l,i);
+        *data=0;
+        publish(p,code,sizeof code);
+        if (((Call)p)()!=40+i || *(volatile unsigned *)data!=40+i) {
+            fail("sentinel"); drop(p,l.span); return 1;
+        }
+    }
+    if (mode>=1 && mode<=3) return negative(p,&l,mode);
+    return drop(p,l.span);
+}
+static int worker(const char *name) {
+    if (!__cxrt_jit_supported()) return fail("thread-protection");
+    __cxrt_jit_wp(1);
+    if (!strcmp(name,"hint")) return hints();
+    if (!strcmp(name,"control")) return controls();
+    if (!strcmp(name,"cycles")) {
+        if (trial(0,4) || trial(0,5)) return 1;
+        for (int i=0;i<PAIRS;i++) {
+            if (trial(1,0) || trial(2,0)) { fprintf(stderr,"P0 cycle=%d\n",i); return 1; }
+        }
+        printf("P0 PAIRS completed=%d images=%d publications=%d\n",PAIRS,2*PAIRS,4*PAIRS);
+        return 0;
+    }
+    if (!strcmp(name,"tiny")) return trial(0,0);
+    if (!strcmp(name,"text-write")) return trial(0,1);
+    if (!strcmp(name,"ro-write")) return trial(0,2);
+    if (!strcmp(name,"data-exec")) return trial(0,3);
+    return 2;
+}
+static int native(void) {
+    char self[4096],os[128]={0};
+    int translated=0, arm=0;
+    unsigned long page=0;
+    size_t n=sizeof translated;
+    if (sysctlbyname("sysctl.proc_translated",&translated,&n,0,0) && errno!=ENOENT) return fail("translation");
+    n=sizeof arm;
+    if (sysctlbyname("hw.optional.arm64",&arm,&n,0,0) || !arm || translated) return fail("native-arm64");
+    n=sizeof page;
+    if (sysctlbyname("hw.pagesize",&page,&n,0,0) || page!=PAGE) return fail("page-size");
+    n=sizeof os;
+    if (sysctlbyname("kern.osversion",os,&n,0,0) || sy_self_path(self,sizeof self)<=0) return fail("identity");
+    printf("P0 HOST arm64=%d translated=%d page=%lu build=%s supported=%d\n",arm,translated,page,os,__cxrt_jit_supported());
+    static const char *const names[]={"hint","control","tiny","text-write","ro-write","data-exec","cycles"};
+    int bad=0;
+    for (int i=0;i<7;i++) {
+        char *av[]={self,"--child",(char *)names[i],0}, *out=0;
+        size_t len=0;
+        fflush(stdout);
+        int rc=cx_runv_timeout(av,10,&out,&len);
+        if (len) fwrite(out,1,len,stdout);
+        int ok=rc==0;
+        if (i>=3 && i<=5) ok=(rc==90 || rc==91) && out && strstr(out,"P0 ARMED ");
+        if (i==6) ok=ok && out && strstr(out,"P0 PAIRS completed=100 images=200 publications=400");
+        printf("P0 TRIAL %s rc=%d result=%s\n",names[i],rc,ok?"OK":"FAILED");
+        free(out);
+        if (i && !ok) bad=1;
+    }
+    printf("P0 PROBE %s hint_is_advisory=1\n",bad?"FAIL":"PASS");
+    return bad;
+}
+#endif
+int main(int argc,char **argv) {
+    if (argc==2 && !strcmp(argv[1],"--geometry")) return geometry();
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (argc==3 && !strcmp(argv[1],"--child")) return worker(argv[2]);
+    if (argc==1 && !geometry()) return native();
+#endif
+    fputs("P0 NOT RUN: requires native macOS arm64 and a signed standalone probe\n",stderr);
+    return 2;
+}
