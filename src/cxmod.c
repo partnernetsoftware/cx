@@ -2080,6 +2080,17 @@ static int cxf_local(int i, int lb, int rb) {
     while (k < rb) { if (cxf_tid(k) && cxf_same(k, cxf_o[i], cxf_n[i]) && cxf_isdecl(k)) return 1; k = k + 1; }
     return 0;
 }
+/* every declaration of the name at I in the function [LB, RB) (parameters included) is a pointer: `T *name`, and there
+   is one; an integer that holds an address or a difference of two pointers is no pointer */
+static int cxf_isptr(int i, int lb, int rb) {
+    int k; int n;
+    k = lb; n = 0; if (cxf_tp(lb - 1, ')') && cxf_mt[lb - 1] > 0) k = cxf_mt[lb - 1];
+    while (k < rb) {
+        if (cxf_tid(k) && cxf_same(k, cxf_o[i], cxf_n[i]) && cxf_isdecl(k)) { if (!cxf_tp(k - 1, '*')) return 0; n = n + 1; }
+        k = k + 1;
+    }
+    return n > 0;
+}
 static int cxf_stmt(int i, int rb);
 static int cxf_send(int i, int rb) {
     int j;
@@ -2201,12 +2212,35 @@ static int cxf_free(int v, int line, int lazy) {
     return 0;
 }
 static int cxf_zero(int ca, int cb);
+static int cxf_cast(int c);
+/* the value after a '=' that starts at token J, past its outer casts to a pointer or a basic type and its outer
+   parentheses: its first token.  *E is the ')' that closes the innermost parenthesis taken away (the value ends
+   there), or -1 when none was.  One rule for the realloc of item 5 and for a copy of a pointer. */
+static int cxf_rhs(int j, int *e) {
+    int c;
+    *e = 0 - 1;
+    while (cxf_tp(j, '(') && (c = cxf_mt[j]) > j) {
+        if (cxf_cast(c) && (cxf_tid(c + 1) || cxf_tp(c + 1, '('))) { j = c + 1; continue; }
+        if (*e < 0 ? !(cxf_tp(c + 1, ';') || cxf_tp(c + 1, ',')) : c + 1 != *e) break;
+        *e = c; j = j + 1;
+    }
+    return j;
+}
+/* the name that takes the value whose first token, past casts and parentheses, is K (`n = (T *)realloc(...)`): its
+   token, or -1 */
+static int cxf_lhs(int k) {
+    int j = k, e;
+    while (j > 1 && (cxf_tp(j - 1, '(') || (cxf_tp(j - 1, ')') && cxf_cast(j - 1)))) j = cxf_tp(j - 1, '(') ? j - 1 : cxf_mt[j - 1];
+    if (!cxf_tp(j - 1, '=') || !cxf_tid(j - 2) || cxf_tp(j - 2, '=') || cxf_rhs(j, &e) != k || !cxf_isptr(j - 2, cxf_lb, cxf_rb)) return 0 - 1;
+    if (e >= 0 && cxf_tp(k + 1, '(') && cxf_mt[k + 1] + 1 != e) return 0 - 1;
+    return j - 2;
+}
 /* the realloc at K stands alone (`n = realloc(...)` as a statement or the first value of a declaration), and the first
    later word N of its result is the whole test of an if: `if (n)`, `if (!n)`, `if (n == 0)` or `if (n != 0)`.  Else (the
    result or whether it is null went into a flag, a member, an argument, another name or a switch) the argument is
    left as it was: better a release missed than a correct program refused. */
-static int cxf_rtest(int k) {
-    int t = k - 2, j, o, c;
+static int cxf_rtest(int t, int k) {
+    int j, o, c;
     if (!(cxf_tp(t - 1, ';') || cxf_tp(t - 1, '{') || cxf_tp(t - 1, '}') || cxf_isdecl(t))) return 0;
     j = cxf_mt[k + 1] + 1;
     while (j < cxf_rb && !(cxf_tid(j) && cxf_samet(j, t))) j = j + 1;
@@ -2216,14 +2250,20 @@ static int cxf_rtest(int k) {
     if (c == j + 1) return 1;
     return o == j - 1 && (cxf_tp(j + 1, '=') || cxf_tp(j + 1, '!')) && cxf_tp(j + 2, '=') && cxf_zero(j + 3, c);
 }
-/* the name at K takes the block of the tracked name at K + 2 (NAME [+-] N), B the end of the expression: its index, or -1 */
+/* the name at K takes the block of the tracked name after its '=' (NAME [+-] N, past casts and parentheses), B the end of
+   the expression: its index, or -1 */
 static int cxf_alias(int k, int b) {
-    int e;
-    if (!cxf_tp(k + 1, '=') || cxf_tp(k + 2, '=') || !cxf_tid(k + 2)) return 0 - 1;
-    e = k + 3;
-    if ((cxf_tp(e, '+') || cxf_tp(e, '-')) && !cxf_tp(e + 1, cxm_src[cxf_o[e]]) && (cxf_k[e + 1] == 3 || cxf_tid(e + 1))) e = e + 2;
-    if (!(e >= b || cxf_tp(e, ';') || cxf_tp(e, ','))) return 0 - 1;
-    return cxf_var(k + 2, 0);
+    int e, j, lim;
+    if (!cxf_tp(k + 1, '=') || cxf_tp(k + 2, '=') || !cxf_isptr(k, cxf_lb, cxf_rb)) return 0 - 1;
+    j = cxf_rhs(k + 2, &lim);
+    if (!cxf_tid(j)) return 0 - 1;
+    e = j + 1;
+    if ((cxf_tp(e, '+') || cxf_tp(e, '-')) && !cxf_tp(e + 1, cxm_src[cxf_o[e]]) && (cxf_k[e + 1] == 3 || cxf_tid(e + 1))) {
+        if (cxf_tp(e, '-') && cxf_tid(e + 1) && cxf_isptr(e + 1, cxf_lb, cxf_rb)) return 0 - 1; /* p - e: a number */
+        e = e + 2;
+    }
+    if (lim >= 0 ? e != lim : !(e >= b || cxf_tp(e, ';') || cxf_tp(e, ','))) return 0 - 1;
+    return cxf_var(j, 0);
 }
 /* the test [A, B) came out as TRUTH in state ST */
 static int cxf_know(int st, int a, int b, int truth) {
@@ -2311,9 +2351,9 @@ static int cxf_expr(int a, int b) {
             n = 0;
             while (n < 31 && np < 8) { s = cxf_relparam(k, n); if (s >= 0 && cxf_var(s, 0) >= 0) { pe[np] = cxf_mt[k + 1]; pt[np] = s; pr[np] = 0; pl[np] = lazy; np = np + 1; } n = n + 1; }
         }
-        if (np < 8 && cxf_nv && cxf_tis(k, "realloc") && cxf_tp(k + 1, '(') && cxf_mt[k + 1] > k && cxf_tp(k - 1, '=') && cxf_tid(k - 2) && !cxf_tp(k - 3, '.') && !cxf_tp(k - 3, '>')
-            && cxf_nth(k + 1, 0, &x, &y) && (s = cxf_plainarg(x, y)) >= 0 && !cxf_samet(s, k - 2) && cxf_var(s, 0) >= 0 && cxf_rtest(k)) {
-            pe[np] = cxf_mt[k + 1]; pt[np] = s; pr[np] = k - 2; pl[np] = lazy; np = np + 1;
+        if (np < 8 && cxf_nv && cxf_tis(k, "realloc") && cxf_tp(k + 1, '(') && cxf_mt[k + 1] > k && (n = cxf_lhs(k)) >= 0 && !cxf_tp(n - 1, '.') && !cxf_tp(n - 1, '>')
+            && cxf_nth(k + 1, 0, &x, &y) && (s = cxf_plainarg(x, y)) >= 0 && !cxf_samet(s, n) && cxf_var(s, 0) >= 0 && cxf_rtest(n, k)) {
+            pe[np] = cxf_mt[k + 1]; pt[np] = s; pr[np] = n; pl[np] = lazy; np = np + 1;
         }
         s = cxf_relarg(k);
         if (s >= 0) {
@@ -2689,8 +2729,8 @@ static int cxf_body(int lb, int rb) {
     while (cxf_nv && l < 2) {
         d = lb + 1;
         while (d < rb) {
-            if (cxf_tid(d) && cxf_tp(d + 1, '=') && !cxf_tp(d + 2, '=') && cxf_tid(d + 2) && !cxf_tp(d + 3, '(') && !cxf_tp(d + 3, '[') && !cxf_tp(d + 3, '.') && !(cxf_tp(d + 3, '-') && cxf_tp(d + 4, '>'))
-                && (cxf_var(d, 0) >= 0) != (cxf_var(d + 2, 0) >= 0) && cxf_local(d, lb, rb) && cxf_local(d + 2, lb, rb)) { cxf_var(d, 1); cxf_var(d + 2, 1); }
+            if (cxf_tid(d) && cxf_tp(d + 1, '=') && !cxf_tp(d + 2, '=') && cxf_tid(s = cxf_rhs(d + 2, &ch)) && !cxf_tp(s + 1, '(') && !cxf_tp(s + 1, '[') && !cxf_tp(s + 1, '.') && !(cxf_tp(s + 1, '-') && cxf_tp(s + 2, '>'))
+                && (cxf_var(d, 0) >= 0) != (cxf_var(s, 0) >= 0) && cxf_local(d, lb, rb) && cxf_local(s, lb, rb) && cxf_isptr(d, lb, rb)) { cxf_var(d, 1); cxf_var(s, 1); }
             d = d + 1;
         }
         l = l + 1;
