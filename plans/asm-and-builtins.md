@@ -7,7 +7,7 @@ Baseline commit: `50b27505` (v0.5.127).
 
 As of `50b27505`, `cx` implements the following behavior across its backends:
 
-- **Statement-level inline assembly & GCC extended assembly**: Rejected. There is no statement-level `asm` / `__asm__` lowering in `src/cx_codegen_x86_64.cx`, `src/cx_codegen_arm64.cx`, or `src/cx_tape_front.cx`.
+- **Statement-level inline assembly & GCC extended assembly**: Rejected. There is no statement-level `asm` / `__asm__` lowering in `src/cx_codegen_x86_64.cx`, `src/cx_codegen_arm64.cx`, or `src/cx_tape_front.cx`. One exception is planned for v0.5.168: an empty template (`plans/cc-compat.md`, "The five projects").
 - **Assembly files and object/asm emission**: `-S` (emit assembly) and `-c` (emit relocatable object file) are refused with exit code 2; `.s` / `.S` assembly inputs are not supported (note: `src/cx_main.cx:4565` does not reject the first input solely by suffix, so failure stage and exit code depend on input position/parse).
 - **Assembly symbol labels (`__asm__("label")`)**: Parsed only in limited declaration positions (`src/cx_codegen_x86_64.cx:11902`, `src/cx_codegen_arm64.cx:5035-5053`, `src/cx_tape_front.cx:5565`). Today, block-scope `extern` variable labels work (and `arm64:5035-5053` already handles block-scope function asm bindings), whereas **file-scope** `extern` variable labels and **file-scope** function declaration labels fail (at parse, codegen, or link depending on backend).
 - **Builtins**: Only three builtins are implemented:
@@ -196,6 +196,11 @@ way executes 3.2 % more instructions and takes 3.2 % longer to build itself. A r
 
 After these, locals of an innermost loop in registers are tried again; the prototype is kept for that. arm64 is counted in the same way
 and may need another order.
+
+**State on 2027-01-02.** The five steps are written and wait for v0.5.168. The self build executes 4 % fewer instructions. The three loops take 33, 28 and
+19 instructions a step; that is not yet the 25, 20 and 15 of the table below, so the item stays open. Loop registers on top of the five steps were tried:
+45, 38 and 20 instructions, and 3.2 % more for the self build. The copies between registers, the cut to 32 bits and the temporary slots are still there. Before
+another try, an operation and a comparison have to use a resident register directly, and the lowering has to know which value is still needed and how wide it is.
 
 **Done when.**
 

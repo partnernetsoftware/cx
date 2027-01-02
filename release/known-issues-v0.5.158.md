@@ -4,6 +4,8 @@ This document lists known **silent wrong values and run-time crashes** that rema
 
 Each row records the observed phenomenon, affected target/backend, historical measured range and v0.5.158 status, workaround, and measurement basis. Each row gives its own historical measured range (with `v0.5.117` not measured) and notes where v0.5.158 was not re-measured. Carried-over rows were tried again on Linux x86_64 and ARM64 with small programs; the last column gives the v0.5.158 result where there is one. "Not reproduced" means that our programs gave right results, not that the issue is known to be fixed. Unless stated otherwise, Linux ARM64 was measured under QEMU and Windows/macOS targets under emulated loaders rather than native hardware.
 
+Post-release finding: [KI-165-07](known-issues-v0.5.165.md) affects v0.5.158. On Linux x86_64, trailing whitespace in macro replacement lists causes 6 of 10 stringified results to contain extra spaces. Remove the trailing whitespace and place comments before the replacement list.
+
 ## 1. Carried Over from v0.5.154 Section 1 (5 items)
 
 | ID | Phenomenon | Target / Backend | Version Range | Workaround | Measurement Basis |

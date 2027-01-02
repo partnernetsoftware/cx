@@ -71,6 +71,10 @@ the compile stops before code generation, exit code 1, with the file and line.
     available to cx, the C module includes it instead of writing the declaration.
   - The type in the C module is still written by a person. It is copied from the header of the vendor, and a test on that
     system calls the function and compares a result.
+  - One such module for each system serves a whole package. Measured with v0.5.165: a module that a program uses comes in whole,
+    so each function of the system that it calls is bound, also when the program never calls it. On macOS the name is then in the import
+    table. On Linux a module with `dlopen` makes a static program a dynamic one. So `dlopen`, `dlsym`, `dlclose` and `dlerror` stand in a module of their
+    own, and so does a name that an older release of the system does not have. The module exports names of its own, not `fcntl` or `ioctl`.
 
 - **A6d.** A file that another C compiler builds too (the first build of cx with gcc or clang) gets no lasting exception. It is
   written in two branches, and cx reads only the first:
@@ -246,7 +250,7 @@ A name that the compiler provides without a header never overrides a name of the
 |---|---|
 | A function of a module of the program is not declared by hand (A6a, first part) | v0.5.166 |
 | The sources of the compiler have no such declaration: 49, 53 and 57 rows of `facts/declared-by-hand.tsv` | before v0.5.167, v0.5.168 and v0.6.0 open |
-| Every other function is refused as well (A6a, second part). A function that the same file defines further down may still be declared first (A6) | Aim v0.5.168, as the class table of `cx-pkgs` says, which comes before v0.5.166: `cx`, `cx-pkgs` and `moltbaby` have none left, and the six names that `.cx` reaches on macOS without a module have one. The release before announces it |
+| Every other function is refused as well (A6a, second part). A function that the same file defines further down may still be declared first (A6) | v0.5.169, or v0.5.168 if all is clean before its freeze: `cx`, `cx-pkgs` and `moltbaby` have none left, and the six names that `.cx` reaches on macOS without a module have one. The release before announces it |
 | A variable declared by hand with `extern` | the same rule, after the functions; counted until then |
 | A module exports a variable (B7) | not planned: a function gives the value |
 | The interface of a module says who owns a pointer | v0.5.170 (`plans/p7-safety-design.md`, section 11) |

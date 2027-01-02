@@ -187,7 +187,7 @@ Work that is wanted but waits for free hands. An item moves into the table above
   change in the shared part. Each step reports these counts first and the bytes last, and a step that only saves bytes is not
   taken.
 - **Proofs for what the checker cannot prove** (agreed with the cx project on 2026-12-31; from v0.5.165 on each version
-  proves at least one more real module). Two parts exist in `cx-pkgs`, and neither is
+  proves at least one more real module; v0.5.166 is the exception, it makes the translators refuse what they do not model). Two parts exist in `cx-pkgs`, and neither is
   connected to the compiler. `pkgs/lean` checks proofs written for Lean 4 and accepts its large mathematical library.
   `pkgs/proof` is a small proof kernel with a translator for a part of C; in its integer model of today it has proved small
   functions of base64 and hexadecimal text. Results of its first model do not count until they are proved again.

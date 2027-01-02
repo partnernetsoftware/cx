@@ -45,7 +45,13 @@ architectures from one Tape, v0.5.168 for macOS and Windows, v0.6 for the produc
 - Warm start (startup of `cx -run` on an empty `main`, and self-compile R4) must not be slower than the
   native slice, same host, paired. Tolerance: at most 1.05 on instructions and on paired wall clock
   (section 11).
-- Every CXTB load is SHA-256 verified before execution. This is never bypassed or disabled.
+- **When an image is hashed.** Every CXTB image is hashed in full with SHA-256 before it runs for the first time, and again whenever it is not the file that was
+  hashed: the stamp beside it holds device, inode, size, both times, the key and the digest of the last full check, and a start may rely on it only when all of
+  them agree. No stamp is written for a file that changed less than two seconds ago, and none where the system gives no such identity; there every start hashes.
+  `CX_CACHE_VERIFY=full` hashes at every start. This finds accidental damage. It is no defence against the same user or root, who can write a new digest too, and it
+  does not see damage by the disk that leaves the identity as it was; the switch does. Ruled on 2026-12-21 for L0, written here on 2027-01-02: this line said "before
+  every execution", which costs 28 ms for an image of 4.3 MB where a start takes 4 ms. The digest in the stamp and the two seconds are new and are made in step 3
+  of section 9.2.
 - All six targets keep self-host fixed points, native parity, signing and PE hygiene.
 - Milestones report; they do not block releases.
 
@@ -187,7 +193,7 @@ the native lowerer's.
 ## 7. Cache
 
 - **Unit.** One image per block, so that `cx --version` or a cached `cx run` maps only L2a (target 200 KB).
-  Each image is verified in full before it runs.
+  When an image is hashed in full is ruled in section 1.
 - **Key.** SHA-256 over a version tag, block name, hash of the block's Tape, hash of the L1 Tape, `arch_os`,
   CXTB format version, Tape opset, host-vector major version and lowering flags. Not the hash of `cx.com`:
   signing changes those bytes. Not the CPU model: optional instructions are chosen at run time.
@@ -196,7 +202,7 @@ the native lowerer's.
   `cx --install` releases at install time, so read-only installs start warm.
 - **Install.** Write a temporary name, `fsync`, `rename`. Lowering is deterministic, so concurrent writers
   produce the same bytes. An advisory lock with a bounded wait keeps parallel first runs from all lowering.
-- **Hashing.** Verify the bytes that will execute. Hashing a private file mapping in place saves a copy but
+- **Hashing.** Section 1 says when. When an image is hashed, the bytes hashed are the ones that will execute. Hashing a private file mapping in place saves a copy but
   leaves the window described in section 7.1; hardware SHA-256 is used where present. The hot-index path of
   `tape_cxtb_load`, which skips the hash, is never used for compiler blocks.
 - **Pruning.** Images take a name the launcher's existing prune covers. Today `cxtb-*.bin` files are never removed.
@@ -301,12 +307,36 @@ T0b, so only lnx/x86_64 has figures on both trees.
 Two decisions stay separate. **D-a**, the shipped compiler is itself built through Tape, is required for S7.
 **D-b**, the legacy backends leave the product, is not: until then they sit in an L3 block.
 
+### 9.2 The steps for macOS and Windows (from v0.5.168)
+
+Counted at `782f76ef` by `v0.5.168-item1-slices-study-ompcdx2`; the report names the files and the gates of each step. Linux is done: both processors take the same
+side section (`tools/check-l0.cx --pair`). macOS and Windows have no launcher yet, and the image for Linux names Linux in three places: the system that runs is fixed,
+`-run` and module callbacks are bound a second time, and L1 opens `/proc/self/fd`.
+
+| Step | What | Waits for |
+|---|---|---|
+| 1 | The contract is frozen: a table of each operation that L0 and L1 reach, per system, with result, error and refusal | - |
+| 2 | Three things are kept apart: the system that made the image, the one that runs it, and the one that is compiled for | 1 |
+| 3 | The start of L1 no longer needs Linux: it reads the shared member through the host interface. The stamp gets the digest and the two seconds (section 1) | 2 |
+| 4 | macOS: launcher and host table, x86_64, then arm64 | 3 |
+| 5 | Windows x86_64: launcher and host table | 3; beside step 4 |
+| 6 | The old loader goes: `CxtbHostOps`, the macOS and Windows arms of `m2_fp_ops`, and their four tools, in one change | 4 and 5 |
+| 7 | Five slices beside the product, compared byte by byte on real systems | 6 |
+
+Steps 1 to 3 change nothing that a user sees and each lands alone. A step is done on its native systems; an emulator does not count. What is not done when v0.5.168 is
+frozen moves to the next scope page by its number. Shipping the thin form stays with v0.6.
+
+Cases for the stamp, each has to lead to a full hash or a refusal: one byte changed and the time put back; the file replaced by another of the same size; a stamp
+that is cut, edited, of another version, or of another user; a directory or a file that others may write; a link in place of the file or the stamp; a digest in the
+stamp that is not the one in the header; a file that was changed within the two seconds. One case is shown to pass and is named as outside the rule: a changed byte
+together with a new digest and a new stamp.
+
 ## 10. Risks
 
 | Risk | Handling |
 |---|---|
 | Tape-built compiler slower at self-compile | measured in section 9.1; S4 is its own track; a ship criterion, not a prototype blocker |
-| Hash cost on CPUs without SHA instructions | blocks on demand; report these CPUs separately; per-chunk verification goes to 2:cc only if S2 misses. Every executed byte stays verified |
+| Hash cost on CPUs without SHA instructions | blocks on demand; report these CPUs separately; per-chunk verification goes to 2:cc only if S2 misses. When an image is hashed is ruled in section 1 |
 | Antivirus treats a small PE that maps generated code as a loader stub | sign the side artifact and record the result in S5, before S7 |
 | 1.2 to 1.6 s first run (*est.*) | release at install time; one stderr line when it exceeds 300 ms |
 | Mapped images have no symbols for debuggers | the monolithic build is the supported debug build |
