@@ -1,7 +1,7 @@
 # cx v0.5.167 Release Notes
 
 - **Version**: `v0.5.167`
-- **Pinned `cx-pkgs` commit**: Pending (`std.lock.tsv`)
+- **Pinned `cx-pkgs` commit**: `30ce4e97120691dec13aaf43d247b2afbd3912d3` (`std.lock.tsv`)
 - Release tag: Pending
 - Release assets (six targets): Pending
 - Windows Authenticode signing: Pending
