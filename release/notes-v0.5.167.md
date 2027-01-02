@@ -2,10 +2,10 @@
 
 - **Version**: `v0.5.167`
 - **Pinned `cx-pkgs` commit**: `30ce4e97120691dec13aaf43d247b2afbd3912d3` (`std.lock.tsv`)
-- Release tag: Pending
-- Release assets (six targets): Pending
-- Windows Authenticode signing: Pending
-- Final SHA-256 checksums: Pending
+- Release tag: `v0.5.167` -> `bc82dedd52eea4d02154cd9e7303a128dbaa56a8`
+- Release assets (six targets): `cx.com` (8019472 bytes), `SHA256SUMS.txt`, `cx.com.prov.tsv`
+- Windows Authenticode signing: Valid, O=PARTNERNET SOFTWARE PTY LTD; Microsoft RFC3161 2027-01-02T10:49:58.1690000Z; run 53286790320, attempt 1
+- Final SHA-256 checksums: `cx.com` `13ff44bf342760d57767f5991bae8ae6919c008038d8f4f2a642ea03b8398416`; `SHA256SUMS.txt` `7200ca66a37ac45af80007f35a4326a8986cc22a306e3565029b2e8b44172f5f`; `cx.com.prov.tsv` `03639b4c9c5acfb952e315c6b7fdb90379de1cd8c975e3e1c3d964faba724d07`
 
 `v0.5.167` gives division by zero, `INT64_MIN / -1` and the conversion of a floating value to an integer one defined result on all six targets, follows a released pointer further in `cx check` and in safe files, and writes programs that carry the heap checks (`cx build --check`). A short `memcpy` on x86_64 is about eight times as fast. Inside, the Tape has a checker and a written calling convention, and our own tests use neither QEMU nor Wine any more.
 
