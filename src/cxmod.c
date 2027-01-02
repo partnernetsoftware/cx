@@ -76,8 +76,6 @@ int cxm_say(int fd, char *s, int n);
 void cxm_dep(int kind, const char *path, const char *name, int len);
 #endif
 
-#define CXM_MAXUSE 48
-#define CXM_MAXDECL 48
 #define CXM_MAXEXP_INIT 128
 #define CXM_MAXEXP 128
 #define CXM_PATHW 512
@@ -118,10 +116,10 @@ static char *cxm_module_decl; /* the file declares a module, even without an exp
 /* A C module (CX-M-7): a used .c file with a module line.  Its text is C, so the scan of this file reads its
    directives only; what it defines is read after the preprocessor.  cxm_seen: the uses of a unit were read. */
 static int *cxm_cmod, *cxm_seen;
-int (*cxm_use)[CXM_MAXDECL]; int *cxm_nuse;
+int **cxm_use; int *cxm_nuse; static int *cxm_usecap; /* the uses of each unit: a row grows as it fills */
 /* per use, the imported symbol and its alias (both empty = import the whole module) */
-char (*cxm_usym)[CXM_MAXDECL][CXM_SYMW]; char (*cxm_ualias)[CXM_MAXDECL][CXM_SYMW];
-int (*cxm_uline)[CXM_MAXDECL];
+cxm_s64 **cxm_usym; cxm_s64 **cxm_ualias;
+int **cxm_uline;
 char **cxm_reach; /* 2: the file uses that one itself, 1: only through others */
 int *cxm_topo; int cxm_ntopo; int *cxm_color; int *cxm_stk; int cxm_nstk;
 char *cxm_ift; int cxm_nift; int cxm_iftcap;
@@ -323,7 +321,7 @@ int cxm_room(int u) {
     CXM_GROW(cxm_usym); CXM_GROW(cxm_ualias); CXM_GROW(cxm_uline); CXM_GROW(cxm_topo); CXM_GROW(cxm_color); CXM_GROW(cxm_stk);
     CXM_GROW(cxm_tb); CXM_GROW(cxm_te); CXM_GROW(cxm_fb); CXM_GROW(cxm_fe); CXM_GROW(cxm_sha); CXM_GROW(cxm_full); CXM_GROW(cxm_typ);
     CXM_GROW(cxm_ninc); CXM_GROW(cxm_bodysrc); CXM_GROW(cxm_namer); CXM_GROW(cxm_haslist); CXM_GROW(cxm_held); CXM_GROW(cxm_warn_last);
-    CXM_GROW(cxm_reach); CXM_GROW(cxm_inc); CXM_GROW(cxm_inccap);
+    CXM_GROW(cxm_reach); CXM_GROW(cxm_inc); CXM_GROW(cxm_inccap); CXM_GROW(cxm_usecap);
     CXM_GROW(cxm_check_names);
     if (old < 0) old = 0; else old = old + 1;
     for (k = 0; k <= cap; k++) { /* the rows of the square table, one more column each for every unit */
@@ -343,9 +341,25 @@ static int cxm_incroom(int u) {
     cxm_inc[u] = q; cxm_inccap[u] = cap;
     return 0;
 }
+/* room for one more use in the row of unit U: the uses of a unit have no fixed number */
+static int cxm_useroom(int u) {
+    int old = cxm_usecap[u], cap = old ? old * 2 : 8;
+    void *q;
+    if (cxm_nuse[u] < old) return 0;
+    if (!(q = cxm_more((void *)cxm_use[u], sizeof(int), old, cap))) return cxm_nomem("cxm_use");
+    cxm_use[u] = q;
+    if (!(q = cxm_more((void *)cxm_uline[u], sizeof(int), old, cap))) return cxm_nomem("cxm_uline");
+    cxm_uline[u] = q;
+    if (!(q = cxm_more((void *)cxm_usym[u], sizeof(cxm_s64), old, cap))) return cxm_nomem("cxm_usym");
+    cxm_usym[u] = q;
+    if (!(q = cxm_more((void *)cxm_ualias[u], sizeof(cxm_s64), old, cap))) return cxm_nomem("cxm_ualias");
+    cxm_ualias[u] = q;
+    cxm_usecap[u] = cap;
+    return 0;
+}
 /* room for one more renamed interface path */
 static int cxm_renroom(void) {
-    int cap = cxm_rencap ? cxm_rencap * 2 : CXM_MAXDECL;
+    int cap = cxm_rencap ? cxm_rencap * 2 : 64;
     if (cxm_nren < cxm_rencap) return 0;
     void *q = cxm_more((void *)cxm_renpool, sizeof *cxm_renpool, cxm_rencap, cap);
     if (!q) return cxm_nomem("cxm_renpool");
@@ -1514,8 +1528,7 @@ int cxm_adduse(int u, char *w, int n, int line, char *sym, int sn, char *alias, 
             if (k == n) cxm_m("; the package table matches leading segments only: for a single-segment name add a whole-name row R<TAB>NAME<TAB>FILE_WITHOUT_SUFFIX to cxroot.tsv (path to the file without .cx/.c, not a directory) or use a two-segment prefix");
             return cxm_fail();
         }
-        /* cxu_visit made room for every use of this unit before the scan: the tables do not move under the scan */
-        if (v >= cxm_cap) { cxm_start(u, line); cxm_m("more new modules in one unit than its uses [CXM_MAXDECL=48]"); return cxm_fail(); }
+        if (cxm_room(v)) return 1; /* a new unit: the tables may move, and no caller holds a place in them */
         cxm_cpy(cxm_path[v], norm, CXM_PATHW); cxm_arg[v] = cxm_keep(norm);
         if (cxm_arg[v] == 0) { cxm_start(u, line); cxm_m("out of memory keeping the path of a module"); return cxm_fail(); }
         cxm_cpyn(cxm_name[v], w, n, CXM_NAMEW); cxm_stemof(norm, cxm_stem[v]);
@@ -1535,23 +1548,7 @@ int cxm_adduse(int u, char *w, int n, int line, char *sym, int sn, char *alias, 
             cxm_eqsn(cxm_ualias[u][k], alias, an)) return 0;
         k = k + 1;
     }
-    if (cxm_nuse[u] >= CXM_MAXUSE) {
-        int distinct = 0, present = 0;
-        for (int z = 0; z < cxm_nuse[u]; z++) {
-            int unit = cxm_use[u][z], first = 0;
-            if (unit == v) { present = 1; break; }
-            while (first < z && cxm_use[u][first] != unit) first++;
-            if (first == z) distinct++;
-        }
-        if (!present && distinct >= CXM_MAXUSE) {
-            cxm_start(u, line); cxm_m("too many distinct modules in one unit [CXM_MAXUSE=");
-            cxm_md(CXM_MAXUSE); cxm_m("]"); return cxm_fail();
-        }
-    }
-    if (cxm_nuse[u] >= CXM_MAXDECL) {
-        cxm_start(u, line); cxm_m("too many use declarations in one unit [CXM_MAXDECL=");
-        cxm_md(CXM_MAXDECL); cxm_m("]"); return cxm_fail();
-    }
+    if (cxm_useroom(u)) return 1;
     cxm_use[u][cxm_nuse[u]] = v;
     cxm_uline[u][cxm_nuse[u]] = line;
     cxm_cpyn(cxm_usym[u][cxm_nuse[u]], sym, sn, CXM_SYMW);
@@ -2995,11 +2992,12 @@ static int cxf_e1(int u) {
 }
 static void (*cxf_walked)(int, int); /* a build: gets the first and the last line of each function that was read whole */
 static int cxf_said;
+static int cxf_refuse; /* a safe file read after the preprocessor: what is proved is refused */
 /* the body LB..RB hands a local to a release */
 static int cxf_releases(int lb, int rb) { int k = lb; while (k < rb) { int s = cxf_relarg(k); if (s >= 0 && cxf_local(s, lb, rb)) return 1; k = k + 1; } return 0; }
 static int cxf_say(int u) {
     cxf_said = cxf_said + 1;
-    cxm_start(u, cxf_hl); cxm_m(cxm_safe ? "unisa safe: " : "warning: ");
+    cxm_start(u, cxf_hl); cxm_m(cxm_safe || cxf_refuse ? "unisa safe: " : "warning: ");
     cxm_m(cxf_hit == 2 ? "double free of " : "use after free of ");
     cxm_mn(cxm_src + cxf_vo[cxf_hv], cxf_vl[cxf_hv]); cxm_m(" in "); cxm_mn(cxm_src + cxf_fo, cxf_fn);
     return 0;
@@ -3646,15 +3644,19 @@ int cxm_scan(int u, int mode) {
 /* The check of releases alone, of the planned unit U as the preprocessor gave it: TEXT[0..N), where LINES[k] is the line of
    the file where line k of the text begins, and MARKS[2j] an offset from which on the line of the file is MARKS[2j+1] (lines
    of other files are blanks).  WALKED: a build, else `cx check`.  A safe file is read as its file has it, as the plan read
-   it.  Returns how many it named. */
-int cxm_released(int u, const char *text, int n, const int *lines, const int *marks, int nmarks, void (*walked)(int, int)) {
+   it.  REFUSE: a file with `#pragma cx safe` that the plan passed, read after the preprocessor as a file without the pragma
+   is, because a release or a use inside a macro (do { free(p); } while (0), if (p) free(p), (free(p), 0)) is seen there
+   only; what that read proves is said as a refusal.  Returns how many it named. */
+int cxm_released(int u, const char *text, int n, const int *lines, const int *marks, int nmarks, void (*walked)(int, int),
+                 int refuse) {
     if (cxm_load(cxm_arg[u], u) || cxm_scan(u, 2)) return 0;
     cxf_said = 0;
     cxf_walked = walked;
     if (cxm_safe) {
         if (walked) cxf_unit(u);
-    } else if (walked || (cxm_packaged && !cxu_iscpath(cxm_path[u]) && (u < cxm_rootn || !cxm_packaged(cxm_path[u])))) {
+    } else if (walked || refuse || (cxm_packaged && !cxu_iscpath(cxm_path[u]) && (u < cxm_rootn || !cxm_packaged(cxm_path[u])))) {
         if (n + 1 > cxm_srccap && cxm_grow_src(n + 1)) { cxf_walked = 0; return 0; }
+        cxf_refuse = refuse;
         memcpy(cxm_src, text, (size_t)n); cxm_src[n] = 0; cxm_nsrc = n;
         cxm_clean(n);  /* the preprocessor keeps the comments */
         for (int i = 0, bol = 1; i < n; i++) {  /* what directives the preprocessor left are no code */
@@ -3667,6 +3669,7 @@ int cxm_released(int u, const char *text, int n, const int *lines, const int *ma
         cxf_lines = lines; cxf_marks = marks; cxf_nmarks = nmarks;
         cxf_unit(u);
         cxf_lines = cxf_marks = 0; cxf_nmarks = 0;
+        cxf_refuse = 0;
     }
     cxf_walked = 0;
     return cxf_said;
@@ -5371,7 +5374,7 @@ static int cxm_rec_visit(int u) {
     r.at = 0;
     while (cxm_rec_next(h->rec, h->nrec, &r) && r.tag != 'P') {
         if (r.tag == 'H') cxm_cpy(cxm_sha[u], r.s[0], 17);
-        else if (r.tag == 'U') { if (cxm_adduse(u, r.s[0], r.l[0], r.v[0], r.s[1], r.l[1], r.s[2], r.l[2])) return 1; }
+        else if (r.tag == 'U') { if (cxm_adduse(u, r.s[0], r.l[0], r.v[0], r.s[1], r.l[1], r.s[2], r.l[2])) return 1; h = &cxm_held[u]; } /* a new unit moves the tables */
         else {
             if (cxm_seen_room(u, 1)) return 1;
             cxm_cpy(cxm_seenm[cxm_nseenm], r.s[0], CXM_SYMW); cxm_seenmu[cxm_nseenm++] = u * 4 + r.v[0];
@@ -5420,6 +5423,7 @@ static int cxm_firstscan(int u) {
     if (!(cxm_src = (char *)malloc((size_t)cxm_nsrc + 1))) { cxm_src = was; return cxm_nohold(u); }
     memcpy(cxm_src, was, (size_t)cxm_nsrc + 1); cxm_srccap = cxm_nsrc;
     int bad = cxm_scan(u, 0) || cxm_hold_scan(u);
+    h = &cxm_held[u]; /* a use in the scan may have added a unit and moved the tables */
     h->nruns = cxm_runs(was, 0);
     if (!bad && !(h->raw = (char *)malloc((size_t)h->nruns + 1))) bad = cxm_nohold(u);
     if (!bad) cxm_runs(was, h->raw);
@@ -5525,7 +5529,7 @@ static int cxu_includes(int u, int say) {
 }
 /* read the uses of unit u; the list of units may grow */
 static int cxu_visit(int u) {
-    if (cxm_room(cxm_n + CXM_MAXDECL)) return 1; /* each use of U may add a unit; the scan holds places in the tables */
+    if (cxm_room(cxm_n)) return 1;
     if (cxm_iscx[u]) {
         int r = cxm_fetch(cxm_arg[u], u);
         if (r > 0) return 1;

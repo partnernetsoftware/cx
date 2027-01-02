@@ -53,6 +53,9 @@ Order:
    program agrees again is red too. Target: v0.5.167.
 2. The same for win/x86_64 in `cx-windows` as soon as the two programs exist there, and for osx/arm64 on the arm64 machine of GitHub.
 3. A lane asks these gates first. The six native cells run for a train, a freeze and a release; their number of cases does not go down.
+4. In `cx-behav-gate.yml`, for `lane/**` only, one Linux job comes before the six native cells: the start layer in `cx-darwin`, the arm64 mutation rows and the arm64 oracle in `cx-linux`. When it is
+   red, the native cells do not start; when it is green, all of them run. Version branches, `main` and a release do not wait for it. The same screen runs here before the push. Target: v0.5.168.
+5. `cx-windows` joins that job when its stack is like the one of Windows: reserved, committed page by page, with a guard page. Today it does not see a function that skips the guard page.
 
 Where the time of CI goes, measured on `8bc312d1` (Behavioural 53270600482, full run 53270600512):
 
@@ -61,7 +64,10 @@ Where the time of CI goes, measured on `8bc312d1` (Behavioural 53270600482, full
 | Behavioural, `linux-x86_64` | 571 s, the longest cell; 427 s of it are the prepush shards in one job | Two jobs share the shards. The check of exact coverage counts both |
 | Behavioural, `windows-arm64`, `macos-x86_64`, `windows-x86_64` | 449, 401 and 343 s; 161, 151 and 103 s of them are the lock, parity and conform checks | They stay native. `cx-windows` and `cx-darwin` run the same checks before a push |
 | Full run, mutation rows on arm64 | 51 jobs, 1715 s of machine time. 42 rows need an arm64 machine; a job spends about 13 of its 34 s on the gate | The rows that arm64 has to judge go into three jobs |
-| Full run, mutation rows on x86_64 | 51 jobs, 3937 s | Not decided |
+| Full run, mutation rows on x86_64 | 51 jobs, 3937 s; a job takes 78 s on average | About 17 jobs. Each group of rows keeps its own limit of 86 s, and `mutation-union` checks that no row is lost. Target: v0.5.168 |
+
+How long jobs wait for a machine, measured on 2027-01-02: a job of a push waits 5 to 18 s in the median. The full run 53266437990 met other full runs: 160 jobs, and the median wait was 630 s on x86_64
+and 1750 s on arm64. With the arm64 mutation rows in three jobs the plan has 109 jobs. The first train of v0.5.168 needed seven pushes to its lane; the seventh was all green.
 
 What `cxsimu` lacks for the checks before a push:
 
