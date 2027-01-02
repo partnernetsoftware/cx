@@ -97,6 +97,8 @@ static void implicit_cases(void) {
     check("implicit-tree", rc, 0, !exists(a) && outside_ok());
     rc = cx_rmtree(a);
     check("implicit-missing", rc, 0, !exists(a));
+    rc = cx_rmtree(c);
+    check("implicit-missing-ancestor", rc, 0, !exists(a) && !exists(c) && outside_ok());
     rc = cx_rmtree(g_t);
     check("implicit-temp-root", rc, 3, exists(g_base) && outside_ok());
 
