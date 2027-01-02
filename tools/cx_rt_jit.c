@@ -8,9 +8,6 @@
 #pragma cx export cx_jit_flush
 #include <stddef.h>
 
-#if defined(__aarch64__)
-void __cx_icache_sync(void *addr, size_t len);
-#endif
 #if defined(__APPLE__) && defined(__aarch64__)
 void *__cxrt_jit_map(void *addr, size_t len, int prot, int flags, int fd, long off);
 int __cxrt_jit_unmap(void *addr, size_t len);
@@ -22,7 +19,7 @@ void __cxrt_jit_flush(void *addr, size_t len);
 
 void cx_jit_icache_sync(void *addr, size_t len) {
 #if defined(__aarch64__)
-    __cx_icache_sync(addr, len);
+    __builtin___clear_cache((char *)addr, (char *)addr + len);
 #else
     (void)addr; (void)len;
 #endif
