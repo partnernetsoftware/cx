@@ -94,6 +94,7 @@ is improved there once is improved on every target. A correct result comes befor
 | No user-facing inline assembly, `.s` assembler or `-S`; `-c` is refused until `v0.5.169` | Compiler front end / CLI |
 | Tape is the only back end on all six targets | Compiler build + `tools/check-backend-split.cx` |
 | No silent wrong values (D3) across six targets | `tools/check-diff-oracle.cx`, `tools/check-syntax-matrix.cx`, `tools/check-tcc-oracle.cx`, native 6-target CI |
+| No fixed number of things in a program: a table of the compiler grows with the program. A limit that has to stay is named in the message with its number, and a full table never goes on without a word | Not yet. `v0.5.168`, item 8, with a gate that makes programs grow in 31 ways. Today the 128th module of a program is dropped without a word |
 | Byte-identical self-host reproducibility (`g2 == g3`) | `tools/prepush-gates.cx` (`selfhost`, `tape-selfhost`) |
 | `std/` and `pkgs/` pinned via `std.lock.tsv` (no hand-maintained copies in `cx`) | `tools/check-std-lock.cx` (`std-lock-gate`) |
 | No external interpreters in product, tools, or CI | `tools/check-no-interpreter.cx` (`no-interpreter`) |
