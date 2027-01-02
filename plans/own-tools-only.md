@@ -35,6 +35,20 @@ CI and for local runs.
 - A pass on `cxsimu` is quick evidence. The native cell stays the last word, and a release needs it.
 - `tools/check-no-foreign-cc.cx` refuses a workflow or a tool that installs or starts Wine, and QEMU as soon as its last use is gone, both in v0.5.167.
 
+### The goal: no third-party product in our own work
+
+Owner, 2027-01-02: the cx universe grows by itself; the goal is to use no third-party product. Each outside tool that our own work still starts has a row here, with what
+takes its place and the version in which it goes. "Not possible yet" is a row with a plan, not an end.
+
+| Tool | Where | What takes its place | Version |
+|---|---|---|---|
+| rsync | the full run, `tools/corpus_stage.cx` | a copy written in cx | v0.5.168 |
+| bubblewrap | the full run: a read-only tree, no network, no home | `cx-ctr` of cx-pkgs, which has the same namespaces; the cases "writes outside", "reaches the network" and "reads the home directory" have to fail under it first | v0.5.168 |
+| Valgrind | instruction counts: `compile-ir.yml` and the Ir tools | the software CPU `vm.x86`, which counts each instruction, with a lnx/x86_64 program under `cx-linux`. Both count side by side for one version; the limits are then set by measurement and get no looser | side by side in v0.5.169, Valgrind goes in v0.5.170 |
+
+Not meant: the operating systems and machines on which cx has to run (the native cells, the old Windows images), because they are what is tested; GitHub and the signing
+service, which are services; the C library and the DLLs of a system, which a program of that system needs.
+
 ### Use B: two old releases instead of two foreign compilers
 
 Tried on 2026-12-31 on Linux x86_64 with the sources of `68cf82fc`: v0.5.158, which still has the old back ends, and v0.5.163, which
