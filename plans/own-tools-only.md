@@ -20,6 +20,21 @@ Counted at `be9a4d65` (the first v0.5.164 train), by name in the files:
 | C. gcc says what the right result of a test is (`tape-e2e`, `check-diff-oracle`, `check-c99-conform`, `check-gen-cprog` and others) | 28 tools and tests | The result is written down in the repository, see "Use C" below. A new case states its result and the paragraph of C99 it comes from, or checks itself | v0.5.165 |
 | D. Speed is given against `gcc -O2` (`prd.md`, sections 1 and 3) | a few numbers | The published numbers stay as history. From now on speed is compared with our own last release and with the reference release | v0.5.165 |
 
+### Programs of another system or processor: cxsimu and cxemu, not Wine, QEMU or UTM
+
+Owner, 2027-01-02: we do not use Wine, QEMU or UTM; tests across systems and processors run on our own `cxsimu` (programs) and `cxemu` (whole machines). This holds for
+CI and for local runs.
+
+| Was | What takes its place | Version |
+|---|---|---|
+| Wine, one step of the linux-x86_64 cell of `cx-behav-gate.yml` (73 SQLite checks as a win/x86_64 program) | `cx-windows`: the same 73 checks pass on 2027-01-02, 0.03 s. The two native Windows cells run them too, and a failure there stops the run | v0.5.167 |
+| QEMU for lnx/arm64, CI: the linux-x86_64 cell and the full run | the native linux-arm64 cell, and an arm64 machine for the arm64 part of the full run; no case is dropped | v0.5.167 |
+| QEMU for lnx/arm64, local runs | `cx-linux` on the software CPU `vm.a64`. Until it runs: arm64 code is tried as an osx/arm64 program with `cx-darwin`, which uses that CPU today | with the first `cx-linux`, v0.5.167 at the latest |
+
+- Exit code 125 of a `cxsimu` tool (a function that is not written yet) is a failure of the step, never a pass.
+- A pass on `cxsimu` is quick evidence. The native cell stays the last word, and a release needs it.
+- `tools/check-no-foreign-cc.cx` refuses a workflow or a tool that installs or starts Wine, and QEMU as soon as its last use is gone, both in v0.5.167.
+
 ### Use B: two old releases instead of two foreign compilers
 
 Tried on 2026-12-31 on Linux x86_64 with the sources of `68cf82fc`: v0.5.158, which still has the old back ends, and v0.5.163, which
