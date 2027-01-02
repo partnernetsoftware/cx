@@ -1,0 +1,298 @@
+#pragma cx module cx_l0_osx
+#pragma cx export mac_boot
+#pragma cx use cx_l0_lnx
+#pragma cx use cx_host_v2
+#pragma cx use cx_l0_core
+#pragma cx use cx_l0_darwin
+
+/* The hosted wire uses Linux x64 values, not the constants of libSystem. */
+static long wire_error(int e) {
+    static const int errors[] = {
+        0,1,2,3,4,5,6,7,8,9,10,35,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,
+        11,115,114,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,
+        40,36,112,113,39,87,122,116,66,71,71,71,71,71,37,38,22,22,13,13,1,5,75,8,8,8,8,125,43,42,84,61,74,72,63,67,60,71,62,95,1,131,130,28
+    };
+    return e > 0 && e < (int)(sizeof errors / sizeof errors[0]) ? -errors[e] : -5;
+}
+static long result(long rc) { return rc == -1 ? wire_error(errno) : rc; }
+static int at_fd(int fd) { return fd == -100 ? -2 : fd; }
+static int open_flags(int f) {
+    if (f & ~(3|64|128|256|512|1024|2048|32768|65536|131072|524288)) return -1;
+    return (f & 3) | (f&64 ? O_CREAT : 0) | (f&128 ? O_EXCL : 0) | (f&256 ? 0x20000 : 0) |
+           (f&512 ? O_TRUNC : 0) | (f&1024 ? O_APPEND : 0) | (f&2048 ? O_NONBLOCK : 0) |
+           (f&65536 ? O_DIRECTORY : 0) | (f&131072 ? O_NOFOLLOW : 0) | (f&524288 ? O_CLOEXEC : 0);
+}
+static long descriptor(int fd, int cmd, long arg) {
+    if (cmd == 3) {
+        int f = fcntl(fd, 3);
+        return f < 0 ? wire_error(errno) : (f&3) | (f&O_APPEND ? 1024 : 0) | (f&O_NONBLOCK ? 2048 : 0);
+    }
+    if (cmd == 4) {
+        arg = open_flags(arg);
+        if (arg < 0) return -22;
+    } else if (cmd == 1030) cmd = 67;
+    else if (cmd < 0 || cmd > 2) return -22;
+    return result(fcntl(fd, cmd, arg));
+}
+static long wire_stat(int fd, const char *path, void *out, int flags) {
+    struct stat s = {0};
+    if (!out) return -14;
+    if (flags & ~256) return -22;
+    if (path ? fstatat(at_fd(fd), path, &s, flags ? 32 : 0) : fstat(fd, &s)) return wire_error(errno);
+    uint64_t v[18] = {0};
+    v[0] = (unsigned)s.st_dev; v[1] = s.st_ino; v[2] = s.st_nlink;
+    v[3] = s.st_mode | ((uint64_t)s.st_uid << 32); v[4] = s.st_gid;
+    v[5] = (unsigned)s.st_rdev; v[6] = s.st_size; v[7] = s.st_blksize; v[8] = s.st_blocks;
+    v[9] = s.st_atim.tv_sec; v[10] = s.st_atim.tv_nsec;
+    v[11] = s.st_mtim.tv_sec; v[12] = s.st_mtim.tv_nsec;
+    v[13] = s.st_ctim.tv_sec; v[14] = s.st_ctim.tv_nsec;
+    memcpy(out, v, sizeof v);
+    return 0;
+}
+/* Darwin dirent64: ino, seekoff, reclen, namlen, type, name. Each Linux
+ * record fits in its source record after removing the two-byte namlen. */
+static long entries(int fd, unsigned char *p, long cap) {
+    long off = 0;
+    if (cap < 24) return -22;
+    long n = mac_dir(fd, p, cap, &off);
+    if (n < 0) return wire_error(errno);
+    for (long at = 0; at < n;) {
+        unsigned short len = 0, names = 0;
+        if (n-at < 22) return -5;
+        memcpy(&len, p+at+16, 2); memcpy(&names, p+at+18, 2);
+        if (len > n-at || len < 22+names || p[at+21+names]) return -5;
+        memmove(p+at+18, p+at+20, names+2);
+        at += len;
+    }
+    return n;
+}
+static void *rw(size_t n) {
+    void *p = mmap(0, n, 3, 0x1002, -1, 0);
+    return p == (void *)-1 ? 0 : p;
+}
+static void unmap(void *p, size_t n) { munmap(p,n); }
+static int seal(void *text, uint64_t ts, void *ro, uint64_t rs) {
+    if (rs && mprotect(ro, rs, 1)) return -errno;
+    return ts && mprotect(text, ts, 5) ? -errno : 0;
+}
+static int map_image(void *file, void *base, uint64_t ts, uint64_t text, uint64_t rs, uint64_t ro) {
+    int64_t fd = 0;
+    memcpy(&fd, file, 8);
+    if (ts && mmap(base, ts, 5, 0x12, fd, text) == (void *)-1) return -errno;
+    if (rs && mmap((char *)base+ts, rs, 1, 0x12, fd, ro) == (void *)-1) return -errno;
+    return 0;
+}
+static long resize(void *old, long before, long after, int flags) {
+    if (before <= 0 || after <= 0 || (flags & ~1)) return -22;
+    if (before == after) return (long)old;
+    if (!(flags & 1)) return -12;
+    void *p = rw(after);
+    if (!p) return wire_error(errno);
+    memcpy(p, old, before < after ? before : after);
+    if (munmap(old, before)) { long rc = wire_error(errno); unmap(p, after); return rc; }
+    return (long)p;
+}
+
+/* Two launcher-local descriptors. L1 consumes the read-only Tape stream
+ * and may produce one anonymous CXTB, even without writable storage. */
+enum { MEMBER = 0x7ffffffe, OUTPUT = 0x7ffffffd, IMAGE_CAP = 128 << 20 };
+struct Stream { unsigned char *p; long size, at; int closed; };
+static struct Stream member, output;
+static int anonymous;
+static int64_t blob(void *bytes, uint64_t n) {
+    if (member.p) return -16;
+    member.p = bytes; member.size = n; member.at = 0; member.closed = 0;
+    return MEMBER;
+}
+static void anon_on(int on) { anonymous = on; }
+static unsigned char *take(uint64_t *n) {
+    if (!output.closed || output.size < 192) return 0;
+    unsigned char *p = output.p;
+    *n = output.size;
+    long used = (output.size+16383)&~16383L;
+    if (used < IMAGE_CAP) unmap(p+used, IMAGE_CAP-used);
+    memset(&output, 0, sizeof output);
+    return p;
+}
+static long stream_io(int op, int fd, long b, long c) {
+    struct Stream *s = fd == MEMBER ? &member : &output;
+    if (!s->p || s->closed) return -9;
+    if (op == 3) {
+        s->closed = 1;
+        if (fd == MEMBER) { unmap(s->p, (s->size+16383)&~16383L); s->p = 0; }
+        return 0;
+    }
+    if (op == 72) return b == 3 ? (fd == MEMBER ? 0 : 1) : -22;
+    if (op == 74) return fd == OUTPUT ? 0 : -22;
+    if (op == 8) {
+        long base = c == 0 ? 0 : c == 1 ? s->at : s->size;
+        if (c < 0 || c > 2 || b < -base || b > (fd == OUTPUT ? IMAGE_CAP : s->size)-base) return -22;
+        s->at = base+b;
+        return s->at;
+    }
+    if (c < 0) return -22;
+    if (!op && fd == MEMBER) {
+        if (c > s->size-s->at) c = s->size-s->at;
+        memcpy((void *)b, s->p+s->at, c);
+    } else if (op == 1 && fd == OUTPUT) {
+        if (c > IMAGE_CAP-s->at) return -27;
+        memcpy(s->p+s->at, (void *)b, c);
+        if (s->at+c > s->size) s->size = s->at+c;
+    } else return -9;
+    s->at += c;
+    return c;
+}
+static long ready(void *fds, long count, long *ts, long mask) {
+    if (mask || count < 0 || count > 0x7fffffff) return -22;
+    long ms = -1;
+    if (ts) {
+        if (ts[0] < 0 || ts[0] > 2147483 || ts[1] < 0 || ts[1] >= 1000000000) return -22;
+        ms = ts[0]*1000+(ts[1]+999999)/1000000;
+        if (ms > 2147483647) return -22;
+    }
+    return result(poll(fds, count, ms));
+}
+static long make_pipe(int *fds, int flags) {
+    if (flags & ~(2048|524288)) return -22;
+    if (pipe(fds)) return wire_error(errno);
+    for (int i=0; i<2; i++) {
+        if (((flags&524288) && fcntl(fds[i],2,1)) || ((flags&2048) && fcntl(fds[i],4,O_NONBLOCK))) {
+            long rc = wire_error(errno); close(fds[0]); close(fds[1]); return rc;
+        }
+    }
+    return 0;
+}
+static int native_signal(int sig) {
+    static const int map[] = {0,1,2,3,4,5,6,10,8,9,30,11,31,13,14,15,-1,20,19,17,18,21,22,16,24,25,26,27,28,23,-1,12};
+    return sig >= 0 && sig < 32 ? map[sig] : -1;
+}
+static long wait_child(int pid, int *status, int options, long usage) {
+    if (usage || (options & ~3)) return -22;
+    int value = 0;
+    int child = waitpid(pid, &value, options);
+    if (child > 0 && status) {
+        int sig = value & 127;
+        if (sig && sig != 127) for (int i=1;i<32;i++) if (native_signal(i)==sig) { value = (value&~127)|i; break; }
+        *status = value;
+    }
+    return result(child);
+}
+static unsigned mac_arch;
+static L0Pages mac_pages;
+static int64_t mac_call(uint64_t packed, int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f) {
+    unsigned op = (unsigned)packed;
+    if ((a == MEMBER || a == OUTPUT) && (op <= 8 || op == 72 || op == 74)) return stream_io(op,a,b,c);
+    if (anonymous && (op == 257 || op == 263 || op == 264 || op == 268) && b &&
+        !strncmp((char *)b,"/proc/cx-l0-anon/",17)) {
+        if (op != 257) return 0;
+        if (output.p) return -17;
+        output.p = rw(IMAGE_CAP);
+        return output.p ? OUTPUT : -12;
+    }
+    switch (op) {
+    case 0: return result(read(a,(void *)b,c));
+    case 1: return result(write(a,(void *)b,c));
+    case 3: return result(close(a));
+    case 5: return wire_stat(a,0,(void *)b,0);
+    case 8: return result(lseek(a,b,c));
+    case 9: {
+        if ((d & ~0x33L) || (c & ~7L) || (c&6)==6) return -22;
+        void *p = mmap((void *)a,b,c,(d&19)|((d&32)?4096:0),e,f);
+        return result((long)p);
+    }
+    case 10: return (c&6)==6 ? -13 : result(mprotect((void *)a,b,c));
+    case 11: return result(munmap((void *)a,b));
+    case 16: {
+        if (b == 0x5401) {
+            unsigned char term[80] = {0};
+            if (ioctl(a,0x40487413UL,term)) return wire_error(errno);
+            unsigned *dest = (unsigned *)c;
+            for (int i=0;i<4;i++) memcpy(dest+i, term+i*8,4);
+            ((unsigned char *)dest)[16] = 0;
+            memcpy((unsigned char *)dest+17,term+32,19);
+            return 0;
+        }
+        if (b != 0x541b && b != 0x5413) return -25;
+        return result(ioctl(a,b == 0x541b ? 0x4004667f : 0x40087468,(void *)c));
+    }
+    case 25: return resize((void *)a,b,c,d);
+    case 39: return getpid();
+    case 56: return (a == 17 || a == 0x4011) && !b && !c && !d && !e ? result(mac_clone()) : -22;
+    case 59: return result(execve((char *)a,(char **)b,(char **)c));
+    case 61: return wait_child(a,(int *)b,c,d);
+    case 62: return native_signal(b)<0 ? -22 : result(kill(a,native_signal(b)));
+    case 72: return descriptor(a,b,c);
+    case 74: return result(fsync(a));
+    case 79: return getcwd((char *)a,b) ? (long)strlen((char *)a)+1 : wire_error(errno);
+    case 107: return geteuid();
+    case 109: return result(setpgid(a,b));
+    case 217: return entries(a,(unsigned char *)b,c);
+    case 228: return a==0 || a==1 ? result(clock_gettime(a ? CLOCK_MONOTONIC : CLOCK_REALTIME,(struct timespec *)b)) : -22;
+    case 231: _exit(a); break;
+    case 257: {
+        int flags = open_flags(c);
+        return flags < 0 ? -22 : result(openat(at_fd(a),(char *)b,flags,d));
+    }
+    case 258: return result(mkdirat(at_fd(a),(char *)b,c));
+    case 262: return wire_stat(a,(char *)b,(void *)c,d);
+    case 263: return c && c!=512 ? -22 : result(unlinkat(at_fd(a),(char *)b,c ? 128 : 0));
+    case 264: return result(renameat(at_fd(a),(char *)b,at_fd(c),(char *)d));
+    case 267: return result(mac_link(at_fd(a),(char *)b,(char *)c,d));
+    case 268: return result(mac_chmod(at_fd(a),(char *)b,c));
+    case 269: return result(mac_access(at_fd(a),(char *)b,c));
+    case 271: return ready((void *)a,b,(long *)c,d);
+    case 292: {
+        if (a==b || (c && c!=524288)) return -22;
+        if (dup2(a,b)<0) return wire_error(errno);
+        if (c && fcntl(b,2,1)) { long rc=wire_error(errno); close(b); return rc; }
+        return b;
+    }
+    case 293: return make_pipe((int *)a,b);
+    case 302: {
+        static const int resources[] = {0,1,2,3,4,5,7,8,6,5};
+        if (a && a!=getpid()) return -1;
+        if (b<0 || b>=10) return -22;
+        uint64_t old[2]={0}, next[2]={0};
+        if (c) for (int i=0;i<2;i++) { uint64_t x=((uint64_t *)c)[i]; next[i]=x==UINT64_MAX ? INT64_MAX : x; }
+        if (mac_limit(resources[b],c ? next : 0,d ? old : 0)) return wire_error(errno);
+        if (d) for (int i=0;i<2;i++) ((uint64_t *)d)[i]=old[i]==INT64_MAX ? UINT64_MAX : old[i];
+        return 0;
+    }
+    case 318: if (c&~3L || b<0) return -22; mac_random((void *)a,b); return b;
+    case 0x7f0001: return 0x200 | mac_arch;
+    case 0x7f0004: { int rc=mac_fault(); return rc<0 ? wire_error(errno) : rc ? wire_error(rc) : 0; }
+    }
+    return -38;
+}
+static int executable(char *path, int cap) {
+    unsigned size = cap;
+    char buf[4096];
+    if (size > sizeof buf) size = sizeof buf;
+    if (mac_self(buf,&size)) {
+        char *p = malloc(size);
+        if (!p) return -1;
+        int ok = !mac_self(p,&size) && realpath(p,path);
+        free(p);
+        return ok ? 0 : -1;
+    }
+    return realpath(buf,path) ? 0 : -1;
+}
+static int lock_fd(int fd) { return mac_lock(fd,6) ? -errno : 0; }
+static int unlock_fd(int fd) { return mac_lock(fd,8) ? -errno : 0; }
+static uint32_t uid(void) { return geteuid(); }
+static void coherent(void *p, size_t n) { (void)p; (void)n; }
+static void fill(struct CxHostV2 *h, L0Pages *pages) {
+    *pages = mac_pages;
+    h->map_rw = rw; h->map_image = map_image; h->unmap = unmap; h->seal = seal;
+    h->uid = uid; h->lock = lock_fd; h->unlock = unlock_fd;
+    h->blob_fd = blob; h->anon_on = anon_on;
+}
+int mac_boot(int argc, char **argv, char **envp, unsigned arch,
+             unsigned char *(*reserve)(uint64_t, uint64_t),
+             int (*publish)(unsigned char *, uint64_t, uint64_t, const unsigned char *, uint64_t)) {
+    mac_arch = arch;
+    mac_pages.reserve = reserve;
+    mac_pages.publish = publish;
+    return l0_core_main(argc, argv, envp, 0x10100 | arch, arch == CX_ARCH_ARM64 ? "l1.a64" : "l1.x64", arch,
+                        mac_call, coherent, executable, fill, take);
+}

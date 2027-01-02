@@ -2,7 +2,7 @@
  * Verifies:
  *   1. Every op in the explicit caller-to-op map whose source-level caller appears in
  *      src/selfhost-sources.txt (outside strings/comments) is present in BOTH
- *      facts/cx-host-ops.tsv and src/cx_host_v2_lnx.cx (l0_ops[], outside comments), with
+ *      facts/cx-host-ops.tsv and src/cx_l0_wire.cx (l0_ops[], outside comments), with
  *      exact 64-bit packed op hex matching (a64 << 32) | x64.
  *   2. Reverse coverage: every row of facts/cx-host-ops.tsv (36 Linux + 4 L0)
  *      is accounted for by either a source-caller mapping or an explicit runtime/L0 reason.
@@ -54,7 +54,7 @@ static const struct CallerMap g_caller_map[] = {
     { "getcwd",        "getcwd",                                 0 },
     { "geteuid",       "geteuid",                                0 },
     { "setpgid",       "setpgid",                                0 },
-    { "getdents64",    "getdents64,opendir,readdir",             0 },
+    { "getdents64",    "getdents64,opendir,readdir,cxm_dir_match", 0 },
     { "clock_gettime", "clock_gettime,time",                     0 },
     { "exit_group",    "exit,_exit,exit_group",                  0 },
     { "openat",        "open,fopen,openat",                      0 },
@@ -179,7 +179,7 @@ static int load_host_ops(const char *tsv_text, struct OpRow *rows, int cap) {
     return n;
 }
 
-/* Search l0_ops[] in src/cx_host_v2_lnx.cx while skipping C comments. */
+/* Search l0_ops[] in src/cx_l0_wire.cx while skipping C comments. */
 static int core_has_op(const char *core_text, const char *hex) {
     const char *q = strstr(core_text, "static const uint64_t l0_ops[] = {");
     if (!q) return 0;
@@ -336,9 +336,150 @@ static int run_neg_remove(const char *host_ops, const char *l0_core, const char 
     return rc == 1 && mi == 1 && !strcmp(first, op_name);
 }
 
+/* The packed ABI and the observable contract change together, by review.
+ * Hash the complete byte range, including any bytes after an embedded NUL. */
+static int frozen(const char *data, size_t size, const char *want) {
+    char hex[65] = {0};
+    cx_sha256_hex((const unsigned char *)data, size, hex);
+    return !strcmp(hex, want);
+}
+
+static int contract_has(const char *table, const char *edge, const char *name, size_t len) {
+    size_t n = strlen(edge);
+    for (const char *p = table; (p = strchr(p, '\n')); ) {
+        p++;
+        if (!strncmp(p, edge, n) && p[n] == '\t' && !strncmp(p+n+1, name, len) && p[n+1+len] == '\t') return 1;
+    }
+    return 0;
+}
+
+/* Check the boot edges in both directions. Skip comments and quoted text
+ * just as for source callers above. The slot assignments are not calls. */
+static int boot_covered(const char *table, const char *src) {
+    const char *p = src;
+    while (*p) {
+        if (!strncmp(p, "//", 2)) { p += strcspn(p, "\n"); continue; }
+        if (!strncmp(p, "/*", 2)) {
+            p = strstr(p + 2, "*/");
+            if (!p) return 0;
+            p += 2;
+            continue;
+        }
+        if (*p == '"' || *p == '\'') {
+            char quote = *p++;
+            while (*p && *p != quote) {
+                if (*p == '\\' && p[1]) p++;
+                p++;
+            }
+            if (*p) p++;
+            continue;
+        }
+        if (!is_id_ch(*p)) { p++; continue; }
+        const char *s = p;
+        while (is_id_ch(*p)) p++;
+        const char *edge = 0;
+        if (p-s == 14 && !memcmp(s, "g_l1_host_call", 14)) {
+            const char *q = p + strspn(p, " \t\r\n");
+            if (*q != '(') continue;
+            q++;
+            q += strspn(q, " \t\r\n");
+            static const char target[] = "(uint64_t)TAPE_CXTB_HOST_TARGET << 32 | TAPE_CXTB_HOST_TARGET,";
+            static const char blob[] = "0x007f0002007f0002ull,";
+            if (strncmp(q, target, sizeof target - 1) && strncmp(q, blob, sizeof blob - 1)) return 0;
+        }
+        if (!strncmp(s, "l0_os_", 6) || (p-s == 7 && !memcmp(s, "l0_page", 7))) edge = "boot";
+        if (p-s == 8 && !memcmp(s, "l0_table", 8)) {
+            p += strspn(p, " \t\r\n");
+            if (*p != '.') continue;
+            p++;
+            p += strspn(p, " \t\r\n");
+            s = p;
+            while (is_id_ch(*p)) p++;
+            edge = "slot";
+        }
+        if (p-s == 6 && !memcmp(s, "l0_sys", 6)) {
+            const char *q = p + strspn(p, " \t\r\n");
+            if (*q != '(') continue;
+            q++;
+            q += strspn(q, " \t\r\n");
+            if (strncmp(q, "L0_", 3)) continue;
+            s = q + 3;
+            p = s;
+            while (is_id_ch(*p)) p++;
+            if (!contract_has(table, "private", s, p-s)) return 0;
+        }
+        if (edge && p[strspn(p, " \t\r\n")] == '(' && !contract_has(table, edge, s, p-s)) return 0;
+    }
+    return 1;
+}
+
+static int check_contract(void) {
+    static const char seal[] = "5523aa8a387fd50ab31cd58563415ba6b4962815bd12826662f29f6a1e872e46";
+    size_t size = 0, bytes = 0;
+    char *table = cx_read("facts/l0-l1-ops.tsv", &size);
+    char *wire = cx_read("facts/cx-host-ops.tsv", &bytes);
+    char *core = slurp_file("src/cx_l0_core.cx");
+    char *os = slurp_file("src/cx_l0_lnx.cx");
+    char *image = slurp_file("src/cx_l0_image.cx");
+    char *l1 = slurp_file("src/cx_l1_main.cx");
+    if (!table || !wire || !core || !os || !image || !l1 || !frozen(table, size, seal) ||
+        !frozen(wire, bytes, "ac9c6997949a5bcd4372ef526a183ca4a66244ef4e2cb3cf5fa41c089f497c82")) {
+        fputs("L0_CONTRACT FAIL missing or changed operation contract\n", stderr);
+        return 1;
+    }
+    struct OpRow ops[MAX_OPS];
+    int count = load_host_ops(wire, ops, MAX_OPS);
+    int ok = count > 0 && boot_covered(table, core) && boot_covered(table, os) && boot_covered(table, image) && boot_covered(table, l1);
+    for (int i = 0; i < count; i++)
+        if (!contract_has(table, "wire", ops[i].name, strlen(ops[i].name))) ok = 0;
+    int rows = 0, packed = 0;
+    for (char *p = strchr(table, '\n') + 1; *p; p = strchr(p, '\n') + 1) {
+        char edge[16] = {0}, name[64] = {0};
+        if (sscanf(p, "%15s\t%63s", edge, name) != 2) return 1;
+        if (!strcmp(edge, "wire")) packed++;
+        if (!strcmp(edge, "boot")) {
+            if (!strcmp(name, "l0_os_reserve") || !strcmp(name, "l0_os_publish")) {
+                char binding[128];
+                snprintf(binding, sizeof binding, "image_loader.%s = %s;", name+6, name);
+                if (!strstr(core, binding) || !mentions_call(image, name+6)) ok = 0;
+            } else if (!mentions_call(core, name)) ok = 0;
+        }
+        if (!strcmp(edge, "l1") && !mentions_call(l1, name)) ok = 0;
+        if (!strcmp(edge, "slot") || !strcmp(edge, "private")) {
+            char call[96] = {0};
+            if (!strcmp(edge, "slot")) snprintf(call, sizeof call, "l0_table.%s(", name);
+            else snprintf(call, sizeof call, "l0_sys(L0_%s,", name);
+            if (!strstr(os, call) && !strstr(core, call) && !strstr(image, call)) ok = 0;
+        }
+        rows++;
+    }
+    if (!ok || packed != count) {
+        fputs("L0_CONTRACT FAIL source coverage\n", stderr);
+        return 1;
+    }
+    /* A validly shaped result edit must not pass, nor can a newly
+     * introduced boot call inherit some other operation's contract. */
+    char *result = strstr(table, "bytes; zero EOF");
+    if (!result) return 1;
+    *result ^= 1;
+    int changed = frozen(table, size, seal);
+    *result ^= 1;
+    if (changed || frozen(table, size-1, seal) || boot_covered(table, "l0_table.new_slot(0);") ||
+        boot_covered(table, "l0_os_extra();") || boot_covered(table, "l0_sys(L0_EXTRA, 0);") ||
+        boot_covered(table, "g_l1_host_call(0x007f0003007f0003ull, a, b, c, d, 0, 0);") ||
+        !boot_covered(table, "/* l0_os_extra(); */ \"l0_table.new_slot()\"")) {
+        fputs("L0_CONTRACT_SELFTEST FAIL drift\n", stderr);
+        return 1;
+    }
+    printf("L0_CONTRACT_SELFTEST PASS cases=7 rows=%d wire=%d systems=3\n", rows, packed);
+    free(image); free(l1); free(os); free(core); free(wire); free(table);
+    return 0;
+}
+
 int main(void) {
+    if (check_contract()) return 1;
     char *host_ops = slurp_file("facts/cx-host-ops.tsv");
-    char *l0_core = slurp_file("src/cx_host_v2_lnx.cx");
+    char *l0_core = slurp_file("src/cx_l0_wire.cx");
     char *manifest = slurp_file("src/selfhost-sources.txt");
     if (!host_ops || !l0_core || !manifest) {
         fprintf(stderr, "L0_REACHABLE_OPS FAIL read inputs\n");

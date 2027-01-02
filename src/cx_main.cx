@@ -33,6 +33,12 @@
 
 #if defined(__CX_HOSTED__)
 struct CxHostV2 *boot_host_v2;
+/* The planner calls stat and mkdir in the image. Its libc, not the
+ * launcher that serviced the operation, owns the resulting errno. */
+static int hosted_planner_errno(void) { return errno; }
+#define CX_PLANNER_ERRNO(h) hosted_planner_errno
+#else
+#define CX_PLANNER_ERRNO(h) ((h)->stat_errno)
 #endif
 
 const char *cx_libc_src_perror_linux(void);
@@ -225,7 +231,16 @@ void cxm_dep(int kind, const char *path, const char *name, int len);
 
 static const char *run_cache_root(void);
 
+/* A pipe cannot be reopened by the planner or a second preprocessing pass. */
+static char *cli_stdin;
+static size_t cli_stdin_len;
+
 int cxm_rd(char *path, char *buf, int cap) {
+    if (cli_stdin && !strcmp(path, "-")) {
+        if (cli_stdin_len >= (size_t)cap) return -2;
+        memcpy(buf, cli_stdin, cli_stdin_len + 1);
+        return (int)cli_stdin_len;
+    }
     int n = module_read(path, buf, cap);
     cxm_dep(n >= 0 || n == -2 ? 'F' : n == -1 && errno == ENOENT ? 'N' : 'X', path, 0, 0);
     return n;
@@ -248,7 +263,14 @@ int cxm_say(int fd, char *s, int n) {
         if (k > 0 && fwrite(s, 1, k, stdout) != k) return 1;
         return 0;
     }
-    if (!g_planbuf || g_plann + k + 1 > g_plancap) return 1;
+    if (!g_planbuf) return 1;
+    if (g_plann + k + 1 > g_plancap) { /* the plan of a long chain of modules outgrows the first MiB */
+        size_t ncap = g_plancap;
+        while (g_plann + k + 1 > ncap) ncap *= 2;
+        char *nb = (char *)realloc(g_planbuf, ncap);
+        if (!nb) { fprintf(stderr, "cx: CXM-plan-memory: out of memory growing the module plan to %zu bytes\n", ncap); return 1; }
+        g_planbuf = nb; g_plancap = ncap;
+    }
     if (k) memcpy(g_planbuf + g_plann, s, k);
     g_plann += k;
     g_planbuf[g_plann] = 0;
@@ -289,12 +311,12 @@ static const char *read_err_text(void) {
     return "I/O error";
 }
 
-static char *read_all(const char *path, int *missing) {
+/* Borrow fd. Only the opener owns it; stdin belongs to the caller. */
+static char *read_input(const char *path, int *missing, int fd) {
     if (missing) *missing = 0;
     g_read_err_path[0] = 0;
     g_read_err_no = 0;
     g_read_win_err = 0;
-    int fd = open(path, O_RDONLY);
     if (fd < 0) {
         int e = errno;
         record_read_err(path, e);
@@ -303,21 +325,31 @@ static char *read_all(const char *path, int *missing) {
     }
     size_t cap = 65536, n = 0;
     char *b = (char *)malloc(cap);
-    if (!b) { int e = errno; record_read_err(path, e); close(fd); return 0; }
+    if (!b) { int e = errno; record_read_err(path, e); return 0; }
     for (;;) {
         if (n + 4096 > cap) {
             cap *= 2;
             char *nb = (char *)realloc(b, cap);
-            if (!nb) { int e = errno; record_read_err(path, e); free(b); close(fd); return 0; }
+            if (!nb) { int e = errno; record_read_err(path, e); free(b); return 0; }
             b = nb;
         }
         ssize_t r = read(fd, b + n, cap - n - 1);
-        if (r < 0) { int e = errno; record_read_err(path, e); free(b); close(fd); return 0; }
+        if (r < 0) { int e = errno; record_read_err(path, e); free(b); return 0; }
         if (r == 0) break;
         n += (size_t)r;
     }
-    if (close(fd) != 0) { int e = errno; record_read_err(path, e); free(b); return 0; }
     b[n] = 0;
+    return b;
+}
+
+static char *read_all(const char *path, int *missing) {
+    int fd = open(path, O_RDONLY);
+    char *b = read_input(path, missing, fd);
+    if (fd >= 0 && close(fd) != 0 && b) {
+        record_read_err(path, errno);
+        free(b);
+        return 0;
+    }
     return b;
 }
 
@@ -328,17 +360,19 @@ static int cx_refuse_by_hand(const char *at, const char *name, int unit, int hom
 
 /* Offsets refer to the final preprocessed plan, not the input file names. */
 static const char *cx_unit_source;
-enum { CX_UNITS = 128 }; /* the files of a program; the unit of library functions declared without a header comes behind them */
-static size_t cx_unit_end[CX_UNITS + 1];
-static char *cx_unit_path[CX_UNITS + 1];
-static int cx_unit_orig[CX_UNITS + 1];
+/* The tables of the files of a program have room for cx_unit_cap of them (cx_units_room): the units that the planner has,
+ * and the unit of library functions declared without a header behind them.  No fixed number of files. */
+static int cx_unit_cap;
+static size_t *cx_unit_end;
+static char **cx_unit_path;
+static int *cx_unit_orig;
 enum { PP_SHARED = -2 }; /* pp_cur_orig while expanding text shared by all units: only unowned macros are seen */
 static int pp_error;
 static int pp_cur_orig = -1;
 static int cx_unit_count;
-static uint64_t cx_unit_type_headers[CX_UNITS + 1];
+static uint64_t *cx_unit_type_headers;
 static int cx_seg_unit;
-static unsigned char cx_unit_watched[CX_UNITS + 1]; /* 1: a .cx file without `#pragma cx safe`; 2: and not of the library; 3: another .cx file; 0: none */
+static unsigned char *cx_unit_watched; /* 1: a .cx file without `#pragma cx safe`; 2: and not of the library; 3: another .cx file; 0: none */
 static int cx_from_library(const char *path);
 /* A place in a function that the front end took for one with a possible fault. SAW: 1 the check of values went through
  * the function, 2 that of releases did. */
@@ -512,6 +546,11 @@ static int cx_type_rank(int a, int b, const char *key) {
 }
 static const char *cx_unit_module(int unit) { return cxm_unit_module(cx_unit_orig[unit - 1]); }
 
+static int cx_check_export(int unit, int function, const char *name) {
+    return unit > 0 && unit <= cx_unit_count && unit != cx_library_unit &&
+           cxm_check_export(cx_unit_orig[unit - 1], function, name);
+}
+
 static int cx_unit_open(int unit) { return unit > 0 && unit <= cx_unit_count && unit != cx_library_unit && cxm_open(cx_unit_orig[unit - 1]); }
 
 /* cxm_type_home and cxm_renamed for the units of the plan, where 0 is none. */
@@ -574,7 +613,7 @@ static CxLineSeg *cx_segs;
 static int cx_nsegs, cx_seg_cap;
 static int cx_seg_header; /* 1 + the standard header whose text is written */
 static int cx_seg_unit;   /* the file that is preprocessed */
-static uint64_t cx_unit_headers[CX_UNITS + 1]; /* the standard headers that each file includes */
+static uint64_t *cx_unit_headers; /* the standard headers that each file includes */
 static int cx_seg_paused; /* the text goes to a buffer that is thrown away: its offsets are not those of the plan */
 
 static void cx_seg_mark(size_t off, const char *path, int line) {
@@ -658,7 +697,7 @@ int cx_unit_includes(int unit, int header) {
 }
 /* The names of the types that the text of standard headers gives to each file, with a 0 byte after each. The text stands in
  * the program for the first file only, so its typedefs do not say which of the other files have them. */
-static struct { char *names; size_t len, cap; } cx_unit_types[CX_UNITS + 1];
+static struct { char *names; size_t len, cap; } *cx_unit_types;
 
 /* The types that the compiler knows by itself, by the header that declares them in the C library of Linux. Such a header need
  * not have a text. */
@@ -716,6 +755,37 @@ static void pp_macros_aside(int base_nmacros);
 static void pp_macros_back(void);
 static void s3_forget(void);
 
+/* the planned files of merge_planned_units, in the order of the text, with their number of dependencies and their place in the plan */
+static char **cx_plan_paths;
+static int *cx_plan_ndeps, *cx_plan_orig;
+/* T, a table of OLD elements, with room for CAP of them, the new ones zero: 1 when out of memory (T stays) */
+static int cx_more(void **t, size_t size, int old, int cap) {
+    char *q = (char *)realloc(*t, size * (size_t)cap);
+    if (!q) return 1;
+    memset(q + size * (size_t)old, 0, size * (size_t)(cap - old));
+    *t = q;
+    return 0;
+}
+/* room for N files in every table of the files of a program: 1 after a message when out of memory */
+static int cx_units_room(int n) {
+    int old = cx_unit_cap, cap = cx_unit_cap ? cx_unit_cap : 64;
+    if (n <= cx_unit_cap) return 0;
+    while (cap < n) cap *= 2;
+    if (cx_more((void **)&cx_unit_end, sizeof *cx_unit_end, old, cap) || cx_more((void **)&cx_unit_path, sizeof *cx_unit_path, old, cap) ||
+        cx_more((void **)&cx_unit_orig, sizeof *cx_unit_orig, old, cap) ||
+        cx_more((void **)&cx_unit_type_headers, sizeof *cx_unit_type_headers, old, cap) ||
+        cx_more((void **)&cx_unit_watched, sizeof *cx_unit_watched, old, cap) ||
+        cx_more((void **)&cx_unit_headers, sizeof *cx_unit_headers, old, cap) ||
+        cx_more((void **)&cx_unit_types, sizeof *cx_unit_types, old, cap) ||
+        cx_more((void **)&cx_plan_paths, sizeof *cx_plan_paths, old, cap) ||
+        cx_more((void **)&cx_plan_ndeps, sizeof *cx_plan_ndeps, old, cap) || cx_more((void **)&cx_plan_orig, sizeof *cx_plan_orig, old, cap)) {
+        fprintf(stderr, "cx: CXM-units: out of memory growing the tables of the files of a program to %d files\n", cap);
+        return 1;
+    }
+    cx_unit_cap = cap;
+    return 0;
+}
+
 /* Parse cxm_planprint output ("<idx>\t<path>\t<hdr>\n") and concatenate units
  * with dependencies first. Forced-include counts omit transitive units without interfaces. */
 static char *merge_planned_units(const char *plan_text, int records) {
@@ -724,11 +794,13 @@ static char *merge_planned_units(const char *plan_text, int records) {
     pp_tape_hdrs_live = 0;
     cx_seg_reset();
     s3_forget();
-    char *paths[CX_UNITS];
-    int ndeps[CX_UNITS], orig[CX_UNITS];
+    /* every unit of the plan and the unit of the library: the number the planner has, no other */
+    if (cx_units_room(cxm_units() + 1)) return 0;
+    char **paths = cx_plan_paths;
+    int *ndeps = cx_plan_ndeps, *orig = cx_plan_orig;
     int npaths = 0;
     const char *p = plan_text;
-    while (*p && npaths < CX_UNITS) {
+    while (*p) {
         const char *eol = strchr(p, '\n');
         size_t l = eol ? (size_t)(eol - p) : strlen(p);
         const char *t1 = (const char *)memchr(p, '\t', l);
@@ -738,15 +810,20 @@ static char *merge_planned_units(const char *plan_text, int records) {
             const char *t2 = (const char *)memchr(path_s, '\t', rem);
             size_t plen = t2 ? (size_t)(t2 - path_s) : rem;
             if (plen > 0 && plen < 4096) {
-                char *up = (char *)malloc(plen + 1);
-                if (up) {
-                    memcpy(up, path_s, plen);
-                    up[plen] = 0;
-                    paths[npaths] = up;
-                    ndeps[npaths] = npaths ? cxm_dependency_count(npaths) : 999999;
-                    orig[npaths] = npaths;
-                    npaths++;
+                /* every planned unit is read or the build stops: a unit left out only shows up later as a missing function */
+                char *up = npaths < cxm_units() ? (char *)malloc(plen + 1) : 0;
+                if (!up) {
+                    if (npaths < cxm_units()) fprintf(stderr, "cx: CXM-units: out of memory reading the planned units\n");
+                    else fprintf(stderr, "cx: CXM-units: the plan has more units than the planner counted (%d)\n", cxm_units());
+                    while (npaths > 0) free(paths[--npaths]);
+                    return 0;
                 }
+                memcpy(up, path_s, plen);
+                up[plen] = 0;
+                paths[npaths] = up;
+                ndeps[npaths] = npaths ? cxm_dependency_count(npaths) : 999999;
+                orig[npaths] = npaths;
+                npaths++;
             }
         }
         if (!eol) break;
@@ -795,6 +872,7 @@ static char *merge_planned_units(const char *plan_text, int records) {
         cx_unit_types[k].len = 0;
         if (cx_unit_types[k].names) *cx_unit_types[k].names = 0;
         const char *source = g_check_only ? cx_plan_bytes(paths[i]) : 0;
+        if (cli_stdin && !strcmp(paths[i], "-")) source = cli_stdin;
         char *ubuf = 0;
         if (!source) {
             ubuf = read_all(paths[i], 0);
@@ -813,7 +891,7 @@ static char *merge_planned_units(const char *plan_text, int records) {
         cx_seg_unit = k;
         cx_unit_headers[k] = 0;
         size_t begin = len;
-        pp_unit(source, paths[i], &merged, &len, &cap);
+        pp_unit(source, source == cli_stdin ? "<stdin>" : paths[i], &merged, &len, &cap);
         pp_cur_orig = -1;
         if (own_table) pp_macros_back();
         if (own_table && !pp_error && cxm_learn(orig[i], merged, begin, len)) pp_error = 1;
@@ -853,6 +931,7 @@ static char *merge_planned_units(const char *plan_text, int records) {
     tape_set_unit_macros(cx_body_macro);
     tape_set_unit_types(cxm_split_types() ? cx_type_rank : 0, cx_unit_module, cxm_type_aliases() ? cx_type_home : 0, cx_type_renamed, cx_constant_standing, cx_unit_open);
     tape_set_record_vis(cx_unit_owns, cx_unit_is_c, cx_unit_reaches, cx_types_equal);
+    tape_set_export_check(g_check_only ? cx_check_export : 0);
     pp_prune_signal_runtime(merged);
     pp_prune_math_c99_runtime(merged);
     return merged;
@@ -1713,6 +1792,7 @@ static int pp_builtin(const char *id, int n, int target_os) {
     if (n == 6 && !strncmp(id, "__cx__", 6)) return 1;
     if (n == 8 && !strncmp(id, "__LP64__", 8)) return 1;
     if (n == 9 && !strncmp(id, "__LLP64__", 9)) return 0;
+    if (n == 13 && !strncmp(id, "__has_builtin", 13)) return 1;
     if (n == 13 && !strncmp(id, "__has_include", 13)) return 1;
     if (n == 18 && !strncmp(id, "__has_include_next", 18)) return 1;
     if (n == 11 && !strncmp(id, "__COUNTER__", 11)) return 1;
@@ -2040,6 +2120,21 @@ static uint64_t pp_unary(const char **pp, int target_os, CxFnMacro *ms_stale, in
         if (paren) { if (*p == ')') p++; else *unk = 1; }
         *pp = p;
         return v;
+    }
+    if (pp_kw(p, "__has_builtin")) {
+        p += 13;
+        pp_ws(&p);
+        if (*p != '(') { *unk = 1; return 0; }
+        p++;
+        pp_ws(&p);
+        if (!pp_idstart(*p)) { *unk = 1; return 0; }
+        const char *id = p;
+        while (pp_idch(*p)) p++;
+        int supported = builtin_available(id, (int)(p - id), target_os, pp_arm64);
+        pp_ws(&p);
+        if (*p != ')') { *unk = 1; return 0; }
+        *pp = p + 1;
+        return supported;
     }
     if (pp_kw(p, "__has_include") || pp_kw(p, "__has_include_next")) {
         int next = pp_kw(p, "__has_include_next");
@@ -2988,7 +3083,7 @@ static int pp_sys_header_mask(const char *name) {
     static const char hdr_posix[] =
         "dlfcn.h\0"
         "regex.h\0semaphore.h\0sys/mman.h\0sys/mount.h\0"
-        "sys/statvfs.h\0sys/wait.h\0";
+        "sys/statvfs.h\0sys/wait.h\0utime.h\0";
     static const char hdr_linux[] =
         "sys/prctl.h\0";
     static const char hdr_darwin[] =
@@ -3296,7 +3391,9 @@ static const char *pp_signal_runtime(int target_os) {
 /* C99 7.19.9.1 and 7.19.9.3, for Tape. fpos_t is as large as in the C library of the system; the functions are a part of the runtime. */
 #define PP_FILE_POSITION \
     "#if defined(_WIN32) || defined(__APPLE__)\ntypedef long long fpos_t;\n#else\ntypedef struct { long __at, __state; } fpos_t;\n#endif\n" \
-    "int fgetpos(FILE *, fpos_t *);\nint fsetpos(FILE *, const fpos_t *);\n"
+    "int fgetpos(FILE *, fpos_t *);\nint fsetpos(FILE *, const fpos_t *);\n" \
+    "#define L_tmpnam 64\n" \
+    "#ifdef __linux__\n#define fseeko fseek\n#define ftello ftell\n#endif\n"
 
 static const char *pp_tape_posix_header(const char *name) {
     if (pp_target_os == 1) {
@@ -3562,6 +3659,7 @@ static const char *pp_header_text(const char *name, int target_os) {
         "typedef long jmp_buf[32];\n"
         "int setjmp(jmp_buf env);\n"
         "void longjmp(jmp_buf env, int val);\n"
+        "#ifndef _WIN32\n#define _setjmp setjmp\n#define _longjmp longjmp\n#endif\n"
         "#endif\n";
     if (!strcmp(name, "signal.h")) return pp_signal_header(target_os);
     if (!strcmp(name, "time.h")) return pp_time_header(target_os);
@@ -3796,9 +3894,22 @@ static const char *pp_header_text(const char *name, int target_os) {
 /* What a header of POSIX gives to a .c file only.  pp_tape_posix_header is also the prelude of .cx files, which does not grow
  * (plans/c-modules.md, A3). */
 static const char *pp_c_header_text(const char *name, int target_os) {
+    if (target_os != 2 && !strcmp(name, "utime.h")) return
+        "#ifndef __CX_C_UTIME_H\n#define __CX_C_UTIME_H 1\n"
+        "typedef long time_t;\n"
+        "struct utimbuf { time_t actime, modtime; };\n"
+        "int utime(const char *, const struct utimbuf *);\n"
+        "#endif\n";
     if (!strcmp(name, "unistd.h")) return
         "#ifndef __CX_C_UNISTD_H\n#define __CX_C_UNISTD_H 1\n"
-        "#define STDIN_FILENO 0\n#define STDOUT_FILENO 1\n#define STDERR_FILENO 2\n#endif\n";
+        "#define STDIN_FILENO 0\n#define STDOUT_FILENO 1\n#define STDERR_FILENO 2\n"
+        "#if defined(__APPLE__)\n"
+        "#define _SC_PAGESIZE 29\n#define _SC_NPROCESSORS_CONF 57\n#define _SC_NPROCESSORS_ONLN 58\n#define _SC_CLK_TCK 3\n#define _SC_OPEN_MAX 5\n"
+        "#elif defined(__linux__)\n"
+        "#define _SC_PAGESIZE 30\n#define _SC_NPROCESSORS_CONF 83\n#define _SC_NPROCESSORS_ONLN 84\n#define _SC_CLK_TCK 2\n#define _SC_OPEN_MAX 4\n"
+        "#endif\n"
+        "#ifdef _SC_PAGESIZE\n#define _SC_PAGE_SIZE _SC_PAGESIZE\nlong sysconf(int);\n#endif\n"
+        "#endif\n";
     if (!strcmp(name, "sys/stat.h") || !strcmp(name, "fcntl.h")) return
         "#ifndef __CX_C_MODES_H\n#define __CX_C_MODES_H 1\n"
         "#define S_IRUSR 0400\n#define S_IWUSR 0200\n#define S_IXUSR 0100\n#define S_IRWXU 0700\n"
@@ -3823,9 +3934,33 @@ static const char *pp_lp64_header(const char *name, int target_os) {
 #undef CX_PRI_ROW
 #undef CX_SCN_ROW
 
+/* Only successful disk reads are Make prerequisites. Virtual headers have
+ * no file, and a failed search or __has_include is not an inclusion. */
+static int make_deps, make_phony;
+static const char *make_file;
+static char **make_headers;
+static int make_count, make_cap;
+static char *make_rule;
+static size_t make_len, make_size;
+
+static void make_header(const char *path) {
+    for (int i = 0; i < make_count; i++) if (!strcmp(make_headers[i], path)) return;
+    if (make_count == make_cap) {
+        int cap = make_cap ? make_cap * 2 : 16;
+        char **p = realloc(make_headers, (size_t)cap * sizeof *p);
+        if (!p) { pp_refuse_cond("dependency-alloc"); return; }
+        make_headers = p;
+        make_cap = cap;
+    }
+    char *name = strdup(path);
+    if (!name) { pp_refuse_cond("dependency-alloc"); return; }
+    make_headers[make_count++] = name;
+}
+
 static char *pp_read_include(const char *path) {
     int missing;
     char *header = read_all(path, &missing);
+    if (make_deps && header) make_header(path);
     cxm_dep(header ? 'F' : missing ? 'N' : 'D', path, 0, 0);
     if (!header && !missing && !pp_is_directory(path)) {
         fprintf(stderr, "cx: CXM-pp-include cannot read %s\n", path);
@@ -4682,9 +4817,9 @@ static void pp_include(const char *arg, const char *end, CxFnMacro *ms_stale, in
             if (strcmp(once->path, norm) == 0 || (once->body && once->mtime == hmtime && strcmp(once->body, header) == 0)) { free(header); return; }
         }
     }
-    /* All virtual standard headers use the same fallback and own include guards. */
+    /* C99 6.10.2p3: after a quoted search fails, use the system header search. */
     int math_c99_runtime = 0, signal_runtime = 0, is_std_hdr = 0;
-    if (!header && !quote) {
+    if (!header && rel[0] != '/') {
         const char *standard = pp_lp64_header(rel, target_os);
         if (standard) {
             is_std_hdr = 1;
@@ -4696,13 +4831,13 @@ static void pp_include(const char *arg, const char *end, CxFnMacro *ms_stale, in
         }
     }
     if (!header) {
-        if (!quote && rel[0] != '/') {
+        int mask = pp_sys_header_mask(rel);
+        if (rel[0] != '/' && (!quote || mask || !strcmp(rel, "pthread.h"))) {
             if (strcmp(rel, "pthread.h") == 0) {
                 fputs("cx: CXM-pthread-unsupported: bundled pthread.h is not supported\n", stderr);
                 pp_error = 1;
                 return;
             }
-            int mask = pp_sys_header_mask(rel);
             if (!mask) {
                 fprintf(stderr, "cx: CXM-pp-include-unknown %s\n", rel);
                 pp_error = 1;
@@ -9788,6 +9923,74 @@ static int cx_guard_output(const char *out, char **srcs, int nsrc) {
     return 1;
 }
 
+static int make_append(const char *s, size_t n) {
+    size_t end = make_len + n;
+    sb_append(&make_rule, &make_len, &make_size, s, n);
+    return make_len == end;
+}
+
+/* Quote filenames, but not literal -MT expressions. Double the run of
+ * backslashes before an escaped space so Make still sees the separator. */
+static int make_name(const char *s) {
+    const char *begin = s;
+    for (const char *p = s; *p; p++) {
+        if (*p == '\n' || *p == '\r') return 0;
+        if (!strchr(" \t#$:", *p)) continue;
+        if (!make_append(begin, p - begin)) return 0;
+        if (*p == ' ' || *p == '\t') {
+            const char *q = p;
+            while (q > begin && q[-1] == '\\') q--;
+            if (!make_append(q, p - q)) return 0;
+        }
+        if (!make_append(*p == '$' ? "$" : "\\", 1)) return 0;
+        begin = p;
+    }
+    return make_append(begin, strlen(begin));
+}
+
+static int make_write(const char *output, char **src, int n) {
+    const char *base = output && strcmp(output, "-") ? output : 0;
+    const char *stem = base ? base : !strcmp(src[0], "-") ? "stdin" : src[0];
+    const char *slash = strrchr(stem, '/');
+    if (!base && slash) stem = slash + 1;
+    const char *dot = strrchr(stem, '.');
+    size_t len = dot && dot != stem && (!slash || dot > slash + 1) ? (size_t)(dot - stem) : strlen(stem);
+    char *name = malloc(len + 3);
+    if (!name) return 0;
+    memcpy(name, stem, len);
+    strcpy(name + len, ".o");
+    int ok = (make_len || make_name(base ? base : name)) && make_append(":", 1);
+    name[len + 1] = 'd';
+    const char *file = make_file ? make_file : name;
+    int to_stdout = !strcmp(file, "-");
+    if (!to_stdout && (!cx_guard_output(file, src, n) || !cx_guard_output(file, make_headers, make_count))) ok = 0;
+    if (base && !to_stdout) {
+        char a[4096], b[4096];
+        pp_norm_path(file, a, sizeof a);
+        pp_norm_path(base, b, sizeof b);
+        if (!strcmp(a, b)) ok = 0;
+    }
+    for (int i = 0; ok && i < n; i++)
+        if (strcmp(src[i], "-")) ok = make_append(" ", 1) && make_name(src[i]);
+    for (int i = 0; ok && i < make_count; i++)
+        ok = make_append(" ", 1) && make_name(make_headers[i]);
+    if (ok) ok = make_append("\n", 1);
+    for (int i = 0; ok && make_phony && i < make_count; i++)
+        ok = make_name(make_headers[i]) && make_append(":\n", 2);
+    if (ok && to_stdout) ok = fwrite(make_rule, 1, make_len, stdout) == make_len && !fflush(stdout);
+    else if (ok) {
+        module_output_set_cli_path(file, host_v2()->replace);
+        ok = !module_write_text(file, make_rule, make_len);
+        module_output_set_cli_path(output, host_v2()->replace);
+    }
+    if (!ok) fprintf(stderr, "cx: cannot write dependencies to %s\n", file);
+    for (int i = 0; i < make_count; i++) free(make_headers[i]);
+    free(make_headers);
+    free(make_rule);
+    free(name);
+    return ok;
+}
+
 /* Refuse a program with a declaration that C does not allow, whatever reads it afterwards, by the name in it. */
 static int declarations_allowed(const char *merged) {
     const char *name = 0;
@@ -9866,24 +10069,19 @@ static long long g_deps_start;
 /* The entries of DIR that a use of NAME could mean ('-' and '_' are the same there), "!" for no directory. */
 static int dep_candidates(const char *dir, const char *name, char *out, size_t cap) {
     size_t n = 0, len = strlen(name);
-    DIR *d = opendir(dir);
-    struct dirent *e;
+    int at = 0, err = 0;
+    const char *a;
     out[0] = 0;
-    if (!d) { if (errno != ENOENT) return 0; strcpy(out, "!"); return 1; }
-    while ((errno = 0, e = readdir(d))) {
-        const char *a = e->d_name;
-        size_t i = 0;
-        while (a[i] && (a[i] == name[i] || ((a[i] == '-' || a[i] == '_') && (name[i] == '-' || name[i] == '_')))) i++;
-        if (a[i] || i != len) continue;
-        if (n + len + 2 > cap) { closedir(d); return 0; }
+    /* the planner reads each directory once for a plan; a module search asks for every use */
+    while ((a = cxm_dir_match(dir, name, (int)len, &at, &err)) != 0) {
+        if (n + len + 2 > cap) return 0;
         memcpy(out + n, a, len);
         n += len;
         out[n++] = '/';
         out[n] = 0;
     }
-    int ok = errno == 0;
-    closedir(d);
-    return ok;
+    if (err == ENOENT) { strcpy(out, "!"); return 1; }
+    return err == 0;
 }
 
 static void dep_note(int kind, const char *path, const char *name, int len) {
@@ -10686,7 +10884,7 @@ static int cli_macro(const char *arg, int undef) {
     const char *name = pp_name(arg, n);
     if ((undef && pp_reserved_macro(name, n)) || cx_streq(name, "__COUNTER__") || cx_streq(name, "__LINE__") ||
         cx_streq(name, "__FILE__") || cx_streq(name, "__has_include") ||
-        cx_streq(name, "__has_include_next")) return 0;
+        cx_streq(name, "__has_include_next") || cx_streq(name, "__has_builtin")) return 0;
     int mi = find_active_macro(pp_macros, pp_nmacros, name);
     if (undef) {
         if (mi >= 0) pp_macros[mi].active = 0;
@@ -10740,7 +10938,7 @@ static int cli_source_arg(const char *arg) {
 
 /* A terminating -- makes the entire source list explicit. Without it,
  * a plain -run must still pass a nonexistent source-shaped argument to main. */
-static int cli_run_inputs(int argc, char **argv, int i, char **srcs, int *nsrc, int cap, int plain) {
+static int cli_run_inputs(int argc, char **argv, int i, char **srcs, int *nsrc, int plain) {
     int end = i + 1;
     while (end < argc && argv[end][0] != '-' && cli_source_arg(argv[end])) end++;
     int separated = end < argc && cx_streq(argv[end], "--");
@@ -10748,10 +10946,6 @@ static int cli_run_inputs(int argc, char **argv, int i, char **srcs, int *nsrc, 
     for (; i < end; i++) {
         if (plain && !separated && i != first && access(argv[i], 0) &&
             (errno == ENOENT || errno == ENOTDIR)) return i;
-        if (*nsrc == cap) {
-            fprintf(stderr, "cx: unknown option or excess input: %s\n", argv[i]);
-            return -1;
-        }
         srcs[(*nsrc)++] = argv[i];
     }
     /* For explicit run, the slot before the program arguments is argv[0]. */
@@ -11135,7 +11329,7 @@ int main(int argc, char **argv) {
     struct CxHostV2 *host = host_v2();
     if (host_v2_validate_cli(host)) return 9;
     cxm_bind_io(cxm_rd, cxm_wr, cxm_say, cxm_dep);
-    cxm_bind_host(host->path_identity, host->stat_errno, host->is_symlink, target_macro);
+    cxm_bind_host(host->path_identity, CX_PLANNER_ERRNO(host), host->is_symlink, target_macro);
 #ifdef CX_EXTERNAL_SHARED
     static char self_path[4096];
     const char *self = argc > 0 && argv[0] ? host_v2()->self_path(argv[0], self_path, sizeof self_path) : 0;
@@ -11154,7 +11348,9 @@ int main(int argc, char **argv) {
         if (!dir) { fputs("cx cache clean: no usable cache directory\n", stderr); return cli_exit_failure(); }
         return run_cache_clean(dir, cx_version_number());
     }
-    char *srcs[64];
+    /* Compact only consumed arguments. Keep the command and the program's argv intact. */
+    char **srcs = argv + (action ? 2 : 1);
+    int dump_machine = 0;
     int nsrc = 0;
     const char *out_path = 0;
     const char *target = CX_DEFAULT_TARGET;
@@ -11167,15 +11363,14 @@ int main(int argc, char **argv) {
     int run_arg_start = argc;
     int modern_run = action == cli_action_run();
     int modern_build = action == cli_action_build();
-    int separated = 0, target_set = 0;
+    int separated = 0, target_set = 0, stdin_input = 0;
     const char *macros[512];
     char undef[512];
     int nmacros = 0;
     int i;
     for (i = action ? 2 : 1; i < argc; i++) {
         if (modern_run && argv[i][0] != '-') {
-            run_arg_start = cli_run_inputs(argc, argv, i, srcs, &nsrc, sizeof srcs / sizeof srcs[0], 0);
-            if (run_arg_start < 0) return 2;
+            run_arg_start = cli_run_inputs(argc, argv, i, srcs, &nsrc, 0);
             run_mode = 1;
             break;
         }
@@ -11282,6 +11477,40 @@ int main(int argc, char **argv) {
             return 2;
         }
         if (cx_streq(kind, "ignore")) continue;
+        if (cx_streq(kind, "machine")) { dump_machine = 1; continue; }
+        if (cx_streq(kind, "dependencies")) { make_deps = 1; continue; }
+        if (cx_streq(kind, "phony")) { make_phony = 1; continue; }
+        if (cx_streq(kind, "depfile") || cx_streq(kind, "deptarget")) {
+            const char *arg = opt + 3;
+            if (!*arg && i + 1 < argc) arg = argv[++i];
+            if (!*arg || (*arg == '-' && arg[1]) || strpbrk(arg, "\r\n")) {
+                fprintf(stderr, "cx: %s requires an operand\n", opt);
+                return 2;
+            }
+            if (cx_streq(kind, "depfile")) make_file = arg;
+            else if ((make_len && !make_append(" ", 1)) || !make_append(arg, strlen(arg))) return 2;
+            continue;
+        }
+        if (cx_streq(kind, "stdin")) {
+            if (stdin_input) { fputs("cx: duplicate stdin input\n", stderr); return 2; }
+            stdin_input = 1;
+            if (modern_run || (run_mode && !nsrc)) {
+                run_arg_start = cli_run_inputs(argc, argv, i, srcs, &nsrc, !modern_run);
+                run_mode = 1;
+                break;
+            }
+            srcs[nsrc++] = argv[i];
+            continue;
+        }
+        if (cx_streq(kind, "library")) {
+            if (opt[2]) continue;
+            if (i + 1 == argc || !argv[i + 1][0] || argv[i + 1][0] == '-') {
+                fputs("cx: -L requires a directory\n", stderr);
+                return 2;
+            }
+            i++;
+            continue;
+        }
         if (cx_streq(kind, "versioninfo")) {
             const char *val = 0;
             const char *eq = strchr(opt, '=');
@@ -11314,7 +11543,7 @@ int main(int argc, char **argv) {
             continue;
         }
         if (cx_streq(kind, "separator")) { separated = 1; run_arg_start = i + 1; break; }
-        if (argv[i][0] != '-' && nsrc < 64) {
+        if (argv[i][0] != '-') {
             int allow_run_split = !action && !modern_build && !g_check_only &&
                 !out_path && !preproc_mode && !emit_tape && !plan_mode && !if_mode && !target_set;
             if (allow_run_split && !run_mode) {
@@ -11329,6 +11558,11 @@ int main(int argc, char **argv) {
                     }
                     const char *lk = cli_option(argv[k]);
                     if (!*lk) break;
+                    if (!first_cx && ((cx_streq(lk, "library") && !argv[k][2]) ||
+                        ((cx_streq(lk, "depfile") || cx_streq(lk, "deptarget")) && !argv[k][3]))) {
+                        k++;
+                        continue;
+                    }
                     if (cx_streq(lk, "output") || cx_streq(lk, "preprocess") ||
                         cx_streq(lk, "plan") || cx_streq(lk, "interface") || cx_streq(lk, "tape")) {
                         allow_run_split = 0;
@@ -11341,8 +11575,7 @@ int main(int argc, char **argv) {
                 size_t alen = strlen(argv[i]);
                 if (nsrc == 0) {
                     if (run_mode) {
-                        run_arg_start = cli_run_inputs(argc, argv, i, srcs, &nsrc, sizeof srcs / sizeof srcs[0], 1);
-                        if (run_arg_start < 0) return 2;
+                        run_arg_start = cli_run_inputs(argc, argv, i, srcs, &nsrc, 1);
                         break;
                     }
                     srcs[nsrc++] = argv[i];
@@ -11371,6 +11604,22 @@ int main(int argc, char **argv) {
                 srcs[nsrc++] = argv[i];
             }
         } else {
+            if (cx_streq(opt, "-c")) {
+                fputs("cx: -c: object files are not supported; build all C sources in one command with -o OUT\n", stderr);
+                return 2;
+            }
+            if (cx_streq(opt, "-S")) {
+                fputs("cx: -S: assembly output is not supported; use --emit-tape to inspect the program\n", stderr);
+                return 2;
+            }
+            if (cx_streq(opt, "-shared")) {
+                fputs("cx: -shared: shared libraries are not supported; build an executable with -o OUT\n", stderr);
+                return 2;
+            }
+            if (!strncmp(opt, "-l", 2)) {
+                fprintf(stderr, "cx: %s: external library linking is not supported; use a C module instead\n", opt);
+                return 2;
+            }
             if (cx_streq(argv[i], "--legacy-codegen") || cx_streq(argv[i], "--via-tape")) return cli_removed_backend(argv[i], 0);
             if (cx_streq(argv[i], "--count-fd3") || cx_streq(argv[i], "--count-l4-dyn")) return cli_removed_backend(argv[i], 1);
             fprintf(stderr, "cx: unknown option or excess input: %s\n", argv[i]);
@@ -11381,13 +11630,23 @@ int main(int argc, char **argv) {
     if (backend && cx_streq(backend, "--legacy-codegen")) return cli_removed_backend("CX_MUTATION_BACKEND", 0);
     if (run_env_on("CX_COUNT")) return cli_removed_backend("CX_COUNT", 1);
     if (run_env_on("CX_COUNT_L4_DYN")) return cli_removed_backend("CX_COUNT_L4_DYN", 1);
+    if (dump_machine) {
+        const char *machine = cli_machine(target);
+        if (!machine) { fprintf(stderr, CLI_TARGET_UNKNOWN, target); return 2; }
+        puts(machine);
+        return 0;
+    }
     if ((modern_run && !nsrc) ||
         (modern_build && (!nsrc || !out_path || run_mode || plan_mode || if_mode || preproc_mode || separated))) {
         cli_usage_topic(1, argv[1]);
         return 2;
     }
 
-    if (((plan_mode || if_mode) && (nmacros || pp_ninclude_dirs || preproc_mode || out_path)) ||
+    if (!make_deps && (make_file || make_len || make_phony)) {
+        fputs("cx: -MF, -MT and -MP require -MD or -MMD\n", stderr);
+        return 2;
+    }
+    if (((plan_mode || if_mode) && (nmacros || pp_ninclude_dirs || preproc_mode || out_path || make_deps || stdin_input)) ||
         (run_mode && (out_path || preproc_mode)) ||
         (emit_tape && (run_mode || preproc_mode || plan_mode || if_mode || separated)) ||
         (out_path && !preproc_mode && !emit_tape && cx_streq(out_path, "-"))) {
@@ -11422,7 +11681,7 @@ int main(int argc, char **argv) {
     if (!out_path && !preproc_mode && !emit_tape && !g_check_only) run_mode = 1;
     if (heap_check) {
         /* cx run runs the checked program, cx build writes it */
-        if (!(run_mode || out_path) || preproc_mode || plan_mode || if_mode || emit_tape || g_check_only) {
+        if (!(run_mode || out_path) || preproc_mode || plan_mode || if_mode || g_check_only) {
             fprintf(stderr, "cx: --check is only supported by cx run and cx build\n");
             return 2;
         }
@@ -11441,7 +11700,12 @@ int main(int argc, char **argv) {
     tape_set_missing_definition_hook(cli_missing_definition);
     char direct[1024];
     direct[0] = 0;
-    if (run_mode && !g_check_only && !g_versioninfo_set && !embedded && host_v2()->cache_verify()) {
+    if (stdin_input) {
+        cli_stdin = read_input("<stdin>", 0, 0);
+        if (!cli_stdin) { fputs("cx: cannot read stdin\n", stderr); return 2; }
+        cli_stdin_len = strlen(cli_stdin);
+    }
+    if (run_mode && !stdin_input && !make_deps && !g_check_only && !g_versioninfo_set && !embedded && host_v2()->cache_verify()) {
         char image[1024];
         run_direct_key(direct, sizeof direct, argv[0], target, engine, heap_check, no_bounds,
                        srcs, nsrc, macros, undef, nmacros);
@@ -11470,7 +11734,7 @@ int main(int argc, char **argv) {
     g_planbuf[0] = 0;
     g_inspect_stdout = 0;
     if (g_check_only) cxm_bind_check(cx_from_library, cxm_list);
-    if (!preproc_mode) fe_start(argv[0], target, macros, undef, nmacros);
+    if (!preproc_mode && !make_deps && !stdin_input) fe_start(argv[0], target, macros, undef, nmacros);
     int plan_rc = g_check_only ? cxm_plan_memory(srcs, nsrc) : cxm_plan(srcs, nsrc);
     if (plan_rc != 0) {
         fe_end();
@@ -11521,6 +11785,12 @@ int main(int argc, char **argv) {
 
     char *merged = merge_planned_units(g_planbuf, !preproc_mode);
     fe_end();
+    free(cli_stdin);
+    cli_stdin = 0;
+    if (make_deps && merged && !pp_error && !make_write(out_path, srcs, nsrc)) {
+        free(merged);
+        return 2;
+    }
     if (merged && !pp_error && !preproc_mode) merged = isolate_c_modules(merged);
     /* `cx check` reads the releases of each .cx file without `#pragma cx safe` as a build reads them: after the preprocessor */
     if (merged && !pp_error && !preproc_mode && g_check_only)
@@ -11659,7 +11929,7 @@ int main(int argc, char **argv) {
             /* Full cache key: version + lowerer/codec build_id + opset + target + flags + merged.
              * CX_TAPE_CACHE_BUILD_ID is a test-only override hook for key-miss negative control. */
             const char *bid = getenv("CX_TAPE_CACHE_BUILD_ID");
-            if (!bid || !bid[0]) bid = "cx_tape_codec:492a1eb122ec779f+cx_lower_x64:d0401ba4deb8f0d8";
+            if (!bid || !bid[0]) bid = "cx_tape_codec:9861c6eebc45562d+cx_lower_x64:716af2ef6c8602bf";
             size_t mlen_k = strlen(merged);
             size_t khdr_cap = 256 + strlen(bid) + strlen(target);
             char *kbuf = malloc(khdr_cap + mlen_k + 1);

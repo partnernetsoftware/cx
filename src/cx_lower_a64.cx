@@ -94,6 +94,31 @@ static uint32_t a64_pair(uint32_t op, int t, int t2, int off) {
     return op | ((uint32_t)((off / 8) & 0x7f) << 15) | ((uint32_t)t2 << 10) | (31u << 5) | (uint32_t)t;
 }
 
+/* __tape_chk_slow, the slow path of .chk and .chk2: x16 the address (the source of a pair), x17 the target of a pair or
+ * 0, x9 the width and kind.  It calls __cxh_chk_slow of the checked allocator as a Tape function (arguments r0, r1,
+ * [r7 + 16] and [r7 + 24], the last one the r0 of the program) and keeps every Tape register and x27, x28, x29, x30. */
+static int a64_chk_stub(struct TapeImage *e) {
+    int used = 0;
+    for (int i = 0; i < e->fixes.count && !used; i++) used = !strcmp(tape_fix_name(e, i), "__tape_chk_slow");
+    if (!used) return 0;
+    if (tape_lower_label_add(&e->labels, "__tape_chk_slow", e->len)) return -1;
+    a64_w(e, a64_pair(0xa9800000u, 29, 30, -96));   /* stp x29, x30, [sp, #-96]! */
+    a64_w(e, 0x910003fdu);                          /* mov x29, sp */
+    for (int r = 19; r <= 27; r += 2) a64_w(e, a64_pair(0xa9000000u, r, r + 1, 16 + (r - 19) * 8));
+    a64_w(e, 0xd10083ffu);                          /* sub sp, sp, #32 */
+    a64_w(e, 0xf9000be9u);                          /* str x9, [sp, #16] */
+    a64_w(e, 0xf9000ff3u);                          /* str x19, [sp, #24]: r0 of the program */
+    a64_w(e, 0xaa1003f3u);                          /* mov x19, x16 */
+    a64_w(e, 0xaa1103f4u);                          /* mov x20, x17 */
+    a64_w(e, 0x910003fau);                          /* mov x26, sp */
+    a64_add_patch(e, 2, "__cxh_chk_slow", 0);       /* bl __cxh_chk_slow */
+    a64_w(e, 0x910083ffu);                          /* add sp, sp, #32 */
+    for (int r = 27; r >= 19; r -= 2) a64_w(e, a64_pair(0xa9400000u, r, r + 1, 16 + (r - 19) * 8));
+    a64_w(e, a64_pair(0xa8c00000u, 29, 30, 96));    /* ldp x29, x30, [sp], #96 */
+    a64_w(e, 0xd65f03c0u);                          /* ret */
+    return e->overflow ? -1 : 0;
+}
+
 static int a64_centry_stubs(struct TapeImage *e, int darwin) {
     const uint32_t X_STP_PRE = 0xa9800000u, X_STP = 0xa9000000u, X_LDP = 0xa9400000u, X_LDP_POST = 0xa8c00000u;
     const uint32_t D_STP_PRE = 0x6d800000u, D_STP = 0x6d000000u, D_LDP = 0x6d400000u, D_LDP_POST = 0x6cc00000u;
@@ -640,11 +665,117 @@ static int a64_pdata(struct TapeImage *e, int start, int epilog, const char *cod
     return 0;
 }
 
+/* B.cond and CBZ have the same signed 19-bit displacement. For jumpz,
+ * reg is either a condition (0..15) or a Tape register (x19..x26). */
+static uint32_t a64_cond_branch(int reg, int rel, int skip) {
+    if (reg < 16) return a64_encode_branch(0x54000000u | (uint32_t)(reg ^ skip), rel, 19);
+    return a64_encode_cbz(reg, rel) | ((uint32_t)skip << 24);
+}
+
+/* A small positive proof, never a guess from a register's usual role.
+ * Follow a plain jump to a loop body or exit, and look through frame
+ * loads and constant definitions only. Unknown instructions keep CSET. */
+static int a64_kills_bool(struct TapeImage *e, int at, int reg) {
+    for (int step = 0; step < 4 && at >= 0 && (unsigned)at < e->len; step++) {
+        uint32_t w = ((uint32_t *)e->code)[at];
+        if (w == 0xd503201fu) {
+            int lo = 0, hi = e->fixes.count;
+            while (lo < hi) {
+                int mid = lo + (hi - lo) / 2;
+                if (e->fixes.entries[mid].offset < at) lo = mid + 1;
+                else hi = mid;
+            }
+            if (lo == e->fixes.count) return 0;
+            const struct TapeLowerFix *b = &e->fixes.entries[lo];
+            if (b->offset != at || b->kind != 0) return 0;
+            at = tape_lower_label_find(&e->labels, tape_lower_name(&e->fixes.names, b->name));
+            continue;
+        }
+        uint32_t frame = w & 0xffc003e0u;
+        int load = frame == 0xf9400340u || frame == 0xb9400340u || frame == 0xb9800340u;
+        if (load && reg == 26) return 0;
+        if (!load && (w & 0x7f800000u) != 0x52800000u && (w & 0x7f800000u) != 0x12800000u) return 0;
+        if ((int)(w & 31) == reg) return 1;
+        at++;
+    }
+    return 0;
+}
+
+/* Trace one factor through register copies to a W load. Never cross a
+ * label, unknown writer or control transfer. LDRSW is not a W load. */
+static int a64_word_factor(const uint32_t *code, int first, int pos, int reg) {
+    for (int i = pos - 1; i >= first && i >= pos - 16; i--) {
+        uint32_t w = code[i], top = w & 0xffc00000u;
+        if (top == 0xf9000000u || top == 0xb9000000u) continue; /* STR, no writeback */
+        int word = top == 0xb9400000u || (w & 0xffe00c00u) == 0xb8400000u ||
+                   (w & 0xffe00c00u) == 0xb8600800u;
+        int copy = (w & 0xffe0ffe0u) == 0xaa0003e0u;
+        if (!word && !copy && top != 0xf9400000u && top != 0xb9800000u &&
+            (w & 0xff800000u) != 0xd2800000u && (w & 0xffe0fc00u) != 0xcb000000u) return 0;
+        if ((int)(w & 31) != reg) continue;
+        if (!copy) return word;
+        reg = (int)(w >> 16) & 31;
+    }
+    return 0;
+}
+
+/* The add must overwrite the product. A pop or a frame load may
+ * supply the accumulator between MUL and ADD. If it overwrites a
+ * factor, bypass the preceding copy of that factor, not its source. */
+static int a64_umaddl(struct TapeImage *e, int first, const int *vr) {
+    int d = vr[0], end = (int)e->len;
+    if (end <= first || (vr[1] == d) == (vr[2] == d)) return 0;
+    int acc = vr[1] == d ? vr[2] : vr[1];
+    uint32_t *code = (uint32_t *)e->code;
+    uint32_t last = code[end - 1];
+    int gap = (int)(last & 31) == acc &&
+              (((last & 0xffe0ffe0u) == 0xaa0003e0u && (int)((last >> 16) & 31) != d &&
+                (int)((last >> 16) & 31) != acc) ||
+               ((last & 0xffc003e0u) == 0xf9400340u && d != 26 && acc != 26));
+    int mul = end - 1 - gap;
+    if (mul < first || (code[mul] & 0xffe0fc1fu) != (0x9b007c00u | (uint32_t)d)) return 0;
+    int a = (int)(code[mul] >> 5) & 31, b = (int)(code[mul] >> 16) & 31;
+    int start = mul;
+    if (gap && (a == acc || b == acc)) {
+        if (mul == first || (code[mul - 1] & 0xffe0ffffu) != (0xaa0003e0u | (uint32_t)acc)) return 0;
+        int source = (int)(code[--start] >> 16) & 31;
+        if (source == acc) return 0;
+        if (a == acc) a = source;
+        if (b == acc) b = source;
+    }
+    if (!a64_word_factor(code, first, start, a) || !a64_word_factor(code, first, start, b)) return 0;
+    if (gap) code[start++] = last;
+    code[start] = 0x9ba00000u | ((uint32_t)b << 16) | ((uint32_t)acc << 10) | ((uint32_t)a << 5) | (uint32_t)d;
+    e->len = (unsigned)start + 1;
+    return 1;
+}
+
+/* Match test -> exit, B body, update, B test, body, B update.
+ * The three jumps must be consecutive fixups. Reject any embedded
+ * PC-relative or control instruction that could depend on the layout. */
+static int a64_loop_tail(struct TapeImage *e, int i, int limit) {
+    if (!i || i + 2 >= e->fixes.count) return 0;
+    const struct TapeLowerFix *f = e->fixes.entries + i;
+    if (f[-1].kind != 1 || f[-1].offset + 1 != f[0].offset || f[1].kind || f[2].kind ||
+        f[2].offset >= limit || f[1].offset <= f[0].offset + 1 || f[2].offset <= f[1].offset + 1) return 0;
+    int head = tape_lower_label_find(&e->labels, tape_lower_name(&e->fixes.names, f[1].name));
+    if (head < 0 || head > f[-1].offset ||
+        tape_lower_label_find(&e->labels, tape_lower_name(&e->fixes.names, f[-1].name)) != f[2].offset + 1 ||
+        tape_lower_label_find(&e->labels, tape_lower_name(&e->fixes.names, f[0].name)) != f[1].offset + 1 ||
+        tape_lower_label_find(&e->labels, tape_lower_name(&e->fixes.names, f[2].name)) != f[0].offset + 1) return 0;
+    for (int j = f[0].offset + 1; j < f[2].offset; j++) {
+        if (j == f[1].offset) continue;
+        uint32_t w = ((uint32_t *)e->code)[j];
+        if ((w & 0x1c000000u) == 0x14000000u || (w & 0x1f000000u) == 0x10000000u ||
+            (w & 0x3b000000u) == 0x18000000u) return 0;
+    }
+    return 1;
+}
+
 static int a64_sv_stubs(struct TapeImage *e, int darwin);
-static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwin, uint32_t cxtb) {
+static int a64_build_stream(struct TapeImage *e, FILE *f, int darwin, uint32_t cxtb) {
     int win_pe = (darwin == 2);
     darwin = (darwin == 1);
-    FILE *f = fopen(tape_path, "r");
     if (!f) return -1;
     int start_bl_idx = cxtb ? a64_cxtb_entry(e, cxtb) : (darwin ? a64_darwin_entry(e) : a64_elf_entry(e));
     if (e->overflow) { fclose(f); return -1; }
@@ -652,11 +783,22 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
     struct TapeLowerInput in = {0};
     int memory = 0, divzero = 0;
     int body = -1, prolog = -1, leaving = 0, unpaired = 0; /* leaving: behind __cr_, the only return of the function; a loop's range check ends in ret too */
-    int read_rc, op, count_imm = 0;
+    int read_rc, op = 0, count_imm = 0;
     /* "mov r1 r0" (x20 <- x19) right after a one-word load into x19: when the next operation only writes
      * x19, the load writes x20 itself and the mov goes (2:cc (a)).  last_ld: the word index of such a load
      * ending the previous operation (or -1); mv_pos / mv_at: the pending mov and that load. */
     int last_ld = -1, mv_pos = -1, mv_at = -1;
+    /* An adjacent frame add can disappear when the memory operation kills
+     * its address, or the very next instruction overwrites it unread. */
+    int frame_reg = -1, frame_at = 0, frame_end = 0, frame_off = 0, frame_k = 0;
+    uint32_t frame_word = 0, base_reload = 0;
+    /* In-place index multiply, optional frame reload of the base, then
+     * in-place pointer add. Track actual Tape adjacency as well as words:
+     * even a zero-word definition may change a deferred operand. */
+    int ix_at = -1, ix_reg = 0, ix_k = 0, ix_base = -1, ix_reload = -1;
+    int signed_end = -1, signed_reg = -1;
+    int cmp_dst = -1;
+    int block_start = (int)e->len;
     /* 32-bit extension (2:cc): "shl64 r r K; shr64/lshr64 r r K" with K a deferred 32 is sxtw / uxtw, and a
      * 32-bit load right before it becomes ldrsw (signed) or is already the result (unsigned).  shl_at / ldw_at:
      * the word index of the last immediate lsl #32 and of the last 32-bit load, with their registers; the
@@ -703,17 +845,120 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
                     a64_w(e, 0x910003fdu); /* mov fp, sp */
                 }
             }
+            cmp_dst = -1;
+            block_start = (int)e->len;
+            frame_reg = ix_at = signed_end = -1;
+            frame_word = base_reload = 0;
             last_ld = mv_pos = -1;
             shl_at = ldw_at = -1;
             continue;
         }
         int *vr = in.regs;
+        int set_at = op == 28 && cmp_dst == vr[0] ? (int)e->len - 1 : -1;
+        cmp_dst = ((op >= 15 && op <= 20) || (op >= 52 && op <= 54) || (op >= 59 && op <= 61)) ? vr[0] : -1;
         int64_t *im = in.imm;
         const char *sym = in.sym;
         if (darwin && sym && !strncmp(sym, "__tape_linux_", 13)) {
             in.item = sym;
             in.reason = "Linux helper on Darwin";
             goto invalid_tape;
+        }
+        if (frame_reg >= 0) {
+            int addr = frame_reg;
+            frame_reg = -1;
+            if (frame_word) {
+                /* Only the store value may have been materialized between
+                 * ADD and STR. Keep those words, and never cross a label. */
+                int kill = !in.stack_op && vr[0] == addr &&
+                           (op == 0 || op == 25 || ((op == 1 || op == 21 || op == 23) && vr[1] != addr) ||
+                            (op >= 2 && op <= 20 && vr[1] != addr && vr[2] != addr));
+                if (kill && !e->overflow) {
+                    uint32_t *code = (uint32_t *)e->code;
+                    int end = (int)e->len - 1;
+                    if (base_reload) code[frame_at++] = base_reload;
+                    int removed = frame_end - frame_at;
+                    if (end > frame_end)
+                        memmove(code + frame_at, code + frame_end, (size_t)(end - frame_end) * 4);
+                    code[end - removed] = frame_word;
+                    e->len -= removed;
+                    signed_end = -1;
+                    if (last_ld == end) last_ld -= removed;
+                    if (ldw_at == end) ldw_at -= removed;
+                    if (removed > 1 && frame_k != addr && (int)(frame_word & 31) != frame_k)
+                        pend |= 1u << frame_k;
+                }
+                frame_word = base_reload = 0;
+            } else if (!in.stack_op && op >= 21 && op <= 24 && im[0] == 0) {
+                int store = op == 22 || op == 24, rt = vr[store];
+                int width = op <= 22 ? 8 : (int)im[1];
+                if (vr[!store] == addr && (width == 1 || width == 2 || width == 4 || width == 8) &&
+                    !(frame_off & (width - 1)) && frame_off / width <= 4095) {
+                    if (!store && rt == addr) {
+                        /* Re-defer the offset if the add needed a register.
+                         * A subsequent use must still see the constant. */
+                        e->len = (unsigned)frame_at;
+                        if (frame_k != addr) pend |= 1u << frame_k;
+                        vr[1] = 26;
+                        im[0] = frame_off;
+                    } else if (rt != addr) {
+                        uint32_t scale = width == 8 ? 3 : width == 4 ? 2 : width == 2 ? 1 : 0;
+                        frame_word = a64_encode_mem_offset((store ? 0x39000000u : 0x39400000u) | (scale << 30), rt, 26, frame_off);
+                        frame_end = (int)e->len;
+                        /* A store of the offset itself needs its materialized value. */
+                        if (store && rt == frame_k) frame_at = frame_end - 1;
+                        frame_reg = addr;
+                    }
+                }
+            }
+        }
+        if (ix_at >= 0) {
+            int at = ix_at;
+            ix_at = -1;
+            if (!in.stack_op && ix_base < 0 && op == 21 && ix_reload < 0 && vr[1] == 26 &&
+                vr[0] != ix_reg && vr[0] != ix_k && vr[0] != 26 && !(pend >> 26 & 1) &&
+                im[0] >= 0 && im[0] <= 32760 && !(im[0] & 7)) {
+                ix_reload = vr[0];
+                ix_at = at;
+            } else if (ix_base < 0 && op == 2 && vr[0] == ix_reg && vr[2] == ix_reg &&
+                       vr[1] != ix_reg && vr[1] != ix_k && !(pend >> vr[1] & 1) &&
+                       (ix_reload < 0 || ix_reload == vr[1])) {
+                ix_base = vr[1];
+                ix_at = at;
+            } else if (ix_base >= 0 && !in.stack_op && op >= 21 && op <= 24 && !im[0] &&
+                       e->len == (unsigned)(at + 3 + (ix_reload >= 0))) {
+                int store = op == 22 || op == 24, rt = vr[store];
+                int64_t width = op <= 22 ? 8 : im[1];
+                if (vr[!store] == ix_reg && pval[ix_k] == width && (width == 1 || width == 2 || width == 4 || width == 8) &&
+                    !(store && (rt == ix_reg || rt == ix_k))) {
+                    uint32_t *code = (uint32_t *)e->code;
+                    int sign = signed_end == at && signed_reg == ix_reg;
+                    uint32_t scale = width == 8 ? 3 : width == 4 ? 2 : width == 2 ? 1 : 0;
+                    uint32_t word = (store ? 0x38200800u : 0x38600800u) | (scale << 30) |
+                                    (sign ? 0xd000u : 0x7000u) | ((uint32_t)ix_reg << 16) |
+                                    ((uint32_t)ix_base << 5) | (uint32_t)rt;
+                    /* SXTW in the address consumes the original low word.
+                     * Keep a preceding LDRSW: it supplies the index itself. */
+                    if (sign && code[at - 1] == (0x93407c00u | ((uint32_t)ix_reg << 5) | (uint32_t)ix_reg)) at--;
+                    uint32_t reload = ix_reload >= 0 ? code[e->len - 2] : 0;
+                    if (!store && rt == ix_reg) {
+                        if (reload) code[at++] = reload;
+                        code[at] = word;
+                        e->len = (unsigned)at + 1;
+                        pend |= 1u << ix_k;
+                        last_ld = rt == 19 ? at : -1;
+                        if (width == 4) { ldw_at = at; ldw_reg = rt; }
+                        signed_end = shl_at = -1;
+                        continue;
+                    }
+                    /* Same delayed kill proof as a frame-relative store. */
+                    frame_word = word;
+                    base_reload = reload;
+                    frame_at = at;
+                    frame_end = (int)e->len;
+                    frame_k = ix_k;
+                    frame_reg = ix_reg;
+                }
+            }
         }
         int prev_ld = last_ld;
         last_ld = -1;
@@ -770,6 +1015,7 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
                 if (op == 9 && fold) code[ldw_at] ^= 0x00c00000u;       /* ldr w -> ldrsw (same addressing) */
                 else if (op == 9) a64_w(e, 0x93407c00u | ((uint32_t)d << 5) | (uint32_t)d); /* sxtw */
                 else if (!fold) a64_w(e, 0x2a0003e0u | ((uint32_t)d << 16) | (uint32_t)d); /* mov wd, wd */
+                if (op == 9) { signed_end = (int)e->len; signed_reg = d; }
                 shl_at = ldw_at = -1;
             } else if (!s) {
                 if (a != d) a64_w(e, 0xaa0003e0u | ((uint32_t)a << 16) | (uint32_t)d);
@@ -808,6 +1054,13 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
             a64_w(e, 0x13930273u | (n << 10)); /* ror w19, w19, #n */
             continue;
         }
+        if (op == 2 && vr[1] == 26 && vr[0] != 26 && !(pend >> 26 & 1) && (pend >> vr[2] & 1) &&
+            (uint64_t)pval[vr[2]] <= 32760) {
+            frame_at = (int)e->len;
+            frame_reg = vr[0];
+            frame_k = vr[2];
+            frame_off = (int)pval[frame_k];
+        }
         if (op != 0 && pend) {
             uint32_t uses = 0, defs = 0;
             int simple = 1;
@@ -820,6 +1073,14 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
             else simple = 0;
             if (!simple) a64_mat_all(e, &pend, pval);
             else if (pend & (uses | defs)) {
+                /* LDR W already cleared the upper half. Only an in-place
+                 * low-word mask is redundant; a deferred redefinition of
+                 * the loaded register also breaks the proof. */
+                if (op == 6 && ldw_at >= 0 && (unsigned)ldw_at + 1 == e->len &&
+                    vr[0] == ldw_reg && (uses & defs) && !(pend & defs)) {
+                    int mask_reg = vr[1] == ldw_reg ? vr[2] : vr[1];
+                    if (pval[mask_reg] == 4294967295LL) continue;
+                }
                 uint32_t folded = (op >= 2 && op <= 7) || (op >= 15 && op <= 20) ? a64_fold_imm(op, vr, pend, pval) : 0;
                 if (folded) {
                     a64_w(e, folded);
@@ -830,8 +1091,19 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
                     pend &= ~defs;
                     continue;
                 }
+                uint32_t deferred = pend;
                 a64_mat_mask(e, &pend, pval, uses);
                 pend &= ~defs;
+                /* Materialization is in register order. Require the scale
+                 * to be the final single MOVZ, not part of the index. */
+                if (op == 4 && vr[0] == vr[1] && vr[0] != 26 && vr[2] != 26 && vr[0] != vr[2] &&
+                    (deferred >> vr[2] & 1) && (!(deferred >> vr[0] & 1) || vr[0] < vr[2]) &&
+                    pval[vr[2]] >= 1 && pval[vr[2]] <= 8 && !e->overflow) {
+                    ix_at = (int)e->len - 1;
+                    ix_reg = vr[0];
+                    ix_k = vr[2];
+                    ix_base = ix_reload = -1;
+                }
             }
         }
         switch (op) {
@@ -846,7 +1118,11 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
                 mv_at = prev_ld;
             }
             break;
-        case 2: a64_w(e, 0x8b000000u | ((uint32_t)vr[2] << 16) | ((uint32_t)vr[1] << 5) | (uint32_t)vr[0]); break;
+        case 2:
+            if (ix_at < 0 && !e->overflow && a64_umaddl(e, block_start, vr)) {
+                shl_at = ldw_at = signed_end = -1;
+            } else a64_w(e, 0x8b000000u | ((uint32_t)vr[2] << 16) | ((uint32_t)vr[1] << 5) | (uint32_t)vr[0]);
+            break;
         case 3: a64_w(e, 0xcb000000u | ((uint32_t)vr[2] << 16) | ((uint32_t)vr[1] << 5) | (uint32_t)vr[0]); break;
         case 4: a64_w(e, 0x9b007c00u | ((uint32_t)vr[2] << 16) | ((uint32_t)vr[1] << 5) | (uint32_t)vr[0]); break;
         case 5: a64_w(e, 0xca000000u | ((uint32_t)vr[2] << 16) | ((uint32_t)vr[1] << 5) | (uint32_t)vr[0]); break;
@@ -901,6 +1177,53 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
             }
             break;
         }
+        case 76: case 77: {
+            /* .chk rB off w kind / .chk2 rS offS rD offD w (--check only, spec/tape-v1.md section 3.5): x9, x16 and x17
+             * are the only registers written; the slow path keeps every other one, x30 included. */
+            int pair = op == 77, w = (int)im[pair ? 2 : 1], kind = pair ? 4 : (int)im[2];
+            if (w < !pair || w > 512 || kind < 0 || (!pair && kind > 6)) { fclose(f); return -1; }
+            a64_mat_reg(e, &pend, pval, vr[0]);
+            if (pair) a64_mat_reg(e, &pend, pval, vr[1]);
+            if (!w || kind >= 5) a64_mat_reg(e, &pend, pval, 0); /* the slow path reads r0 */
+            a64_add_patch(e, darwin ? 6 : 3, "__cxh_cr", 17);
+            int to_slow = -1, to_done[2] = {-1, -1};
+            for (int side = 0; side <= pair && w; side++) { /* a pair of width 0 (r0 bytes) always calls */
+                a64_mov_imm64(e, 16, (uint64_t)im[side]);
+                a64_w(e, 0x8b100010u | (uint32_t)vr[side] << 5); /* add x16, xB, x16 */
+                a64_w(e, 0xf9400229u);                  /* ldr x9, [x17] */
+                a64_w(e, 0xcb090210u);                  /* sub x16, x16, x9 */
+                a64_w(e, 0xf9400629u);                  /* ldr x9, [x17, #8] */
+                a64_w(e, 0xeb09021fu);                  /* cmp x16, x9 */
+                if (pair && !side) { to_slow = (int)e->len; a64_w(e, 0x54000003u); continue; } /* b.lo slow */
+                to_done[0] = (int)e->len; a64_w(e, 0x54000002u); /* b.hs done */
+            }
+            if (!pair && kind < 5 && (w == 1 || w == 2 || w == 4 || w == 8)) {
+                /* every byte 2 (written) is the fast answer for each kind */
+                static const uint32_t ld[] = {0x39400209u, 0x79400209u, 0, 0xb9400209u, 0, 0, 0, 0xf9400209u};
+                a64_w(e, 0xf9400a29u);                  /* ldr x9, [x17, #16] */
+                a64_w(e, 0x8b090210u);                  /* add x16, x16, x9 */
+                a64_w(e, ld[w - 1]);                    /* ldr{b,h,w,x} x9, [x16] */
+                a64_mov_imm64(e, 17, 0x0202020202020202ULL >> (64 - 8 * w));
+                a64_w(e, 0xeb11013fu);                  /* cmp x9, x17 */
+                to_done[1] = (int)e->len; a64_w(e, 0x54000000u); /* b.eq done */
+            }
+            if (to_slow >= 0 && !e->overflow)
+                ((uint32_t *)e->code)[to_slow] |= (uint32_t)(((int)e->len - to_slow) & 0x7ffff) << 5;
+            a64_mov_imm64(e, 16, (uint64_t)im[0]);
+            a64_w(e, 0x8b100010u | (uint32_t)vr[0] << 5); /* add x16, xS, x16 */
+            if (pair) {
+                a64_mov_imm64(e, 17, (uint64_t)im[1]);
+                a64_w(e, 0x8b110011u | (uint32_t)vr[1] << 5); /* add x17, xD, x17 */
+            } else a64_w(e, 0xd2800011u);               /* mov x17, #0 */
+            a64_mov_imm64(e, 9, (uint64_t)(w | kind << 16));
+            a64_w(e, 0xf81f0ffeu);                      /* str x30, [sp, #-16]! */
+            a64_add_patch(e, 2, "__tape_chk_slow", 0);  /* bl __tape_chk_slow */
+            a64_w(e, 0xf84107feu);                      /* ldr x30, [sp], #16 */
+            for (int i = 0; i < 2 && !e->overflow; i++)
+                if (to_done[i] >= 0) ((uint32_t *)e->code)[to_done[i]] |= (uint32_t)(((int)e->len - to_done[i]) & 0x7ffff) << 5;
+            shl_at = ldw_at = -1;
+            break;
+        }
         case 26: {
             if (im[1] < 0 || im[1] > 512 || im[0] < -2147483647LL || im[0] > 2147483135LL) {
                 fclose(f); return -1;
@@ -935,7 +1258,19 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
                 prolog = -1;
             }
             break;
-        case 28: a64_add_patch(e, 1, sym, vr[0]); break;
+        case 28: {
+            int test = vr[0];
+            if (set_at >= 0 && !e->overflow) {
+                /* CSET is CSINC with the false condition already encoded.
+                 * FCMP unordered must take PL, HI and NE for !<, !<= and
+                 * != respectively, not the ordered >= or > predicates.
+                 * Deferred constants emitted since CSET preserve NZCV. */
+                int cc = (int)(((uint32_t *)e->code)[set_at] >> 12) & 15;
+                test = (((int)e->len - set_at) << 5) | cc;
+            }
+            a64_add_patch(e, 1, sym, test);
+            break;
+        }
         case 250: { /* .jtab <n>: 16-byte PIC jump table dispatch on r2 (x21) */
             if (pend) a64_mat_all(e, &pend, pval);
             a64_w(e, 0x10000090u); /* adr x16, #16 */
@@ -954,6 +1289,10 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
         }
         case 29: case 30: case 31: {
             if (op == 29 && sym[0] == '.') {
+                if (!strcmp(sym, ".umulh")) {
+                    a64_w(e, 0x9bd47e73u); /* umulh x19,x19,x20 */
+                    break;
+                }
                 int width = 0;
                 int atom = tape_atomic_decode(sym, &width);
                 if (atom < 0) {
@@ -1219,6 +1558,7 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
     }
     a64_mat_all(e, &pend, pval);
     if (read_rc < 0 || body >= 0 || prolog >= 0 || unpaired) goto invalid_tape;
+    int tape_end = (int)e->len;
     if (memory && a64_memory_bodies(e, memory)) goto invalid_tape;
     if (divzero && a64_divzero_body(e, darwin, win_pe, cxtb)) goto invalid_tape;
     /* section(".text") objects: their bytes go with the code, aligned in memory, bound as code labels (words).
@@ -1240,6 +1580,7 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
     }
     a64_keep_free(&stk_keep);
     fclose(f);
+    if (a64_chk_stub(e)) return -1;
     if (!darwin && a64_elf_helpers(e, in.is_stdio, start_bl_idx, win_pe, cxtb)) return -1;
     if ((cxtb & 0xffffu) == TAPE_CXTB_LNX_A64 && a64_sv_stubs(e, 0)) return -1;
     if (darwin && a64_centry_stubs(e, 1)) return -1;
@@ -1251,12 +1592,20 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
         return -1;
     }
 
-    /* Relax out-of-range 19-bit CBZ branches into CBNZ +2; B target (26-bit). */
+    /* Compact dead CSETs in the same coordinate map as far branches.
+     * A positive high field is the distance back to the adjacent CSET;
+     * after compaction only the condition remains. */
     for (;;) {
-        int need = 0;
+        int need = 0, compact = 0;
         for (int i = 0; i < e->fixes.count; i++) {
             struct TapeLowerFix *fix = &e->fixes.entries[i];
             const char *fix_name = tape_lower_name(&e->fixes.names, fix->name);
+            if (tape_end && !fix->kind && a64_loop_tail(e, i, tape_end)) {
+                fix->kind = 10; /* move the update and keep its jump to the test */
+                compact++;
+                i += 2;
+                continue;
+            }
             if (fix->kind != 1) continue;
             int lw = tape_lower_label_find(&e->labels, fix_name);
             if (lw < 0) {
@@ -1264,12 +1613,22 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
                 tape_missing_definition(fix_name);
                 return -1;
             }
-            if (!a64_encode_cbz(fix->reg, lw - fix->offset)) {
+            if (fix->reg >= 32) {
+                int set_at = fix->offset - (fix->reg >> 5);
+                int reg = (int)(((uint32_t *)e->code)[set_at] & 31);
+                if (a64_kills_bool(e, fix->offset + 1, reg) && a64_kills_bool(e, lw, reg)) {
+                    compact++;
+                    continue;
+                }
+                fix->reg &= 15;
+            }
+            if (!a64_cond_branch(fix->reg, lw - fix->offset, 0)) {
                 fix->kind = 5;
                 need++;
             }
         }
-        if (!need) break;
+        tape_end = 0; /* only the original layout has this bound */
+        if (!need && !compact) break;
         if (e->len + need + text_pad > A64_MAX_WORDS) {
             fprintf(stderr, "REFUSE a64-lower: code limit after branch relaxation (words=%d)\n",
                     e->len + need);
@@ -1292,7 +1651,30 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
             ncode[dst++] = ((uint32_t *)e->code)[wi];
             while (fi < e->fixes.count && e->fixes.entries[fi].offset < wi) fi++;
             if (fi < e->fixes.count && e->fixes.entries[fi].offset == wi) {
-                if (e->fixes.entries[fi].kind == 5) ncode[dst++] = 0xd503201fu;
+                struct TapeLowerFix *branch = &e->fixes.entries[fi];
+                if (branch->kind == 10) {
+                    int latch = branch[1].offset, tail = branch[2].offset;
+                    dst--; /* replace B body with the body itself */
+                    for (int j = latch + 1; j < tail; j++) {
+                        new_pos[j] = dst;
+                        ncode[dst++] = ((uint32_t *)e->code)[j];
+                    }
+                    new_pos[tail] = dst; /* old B update now falls through */
+                    for (int j = wi + 1; j <= latch; j++) {
+                        new_pos[j] = dst;
+                        ncode[dst++] = ((uint32_t *)e->code)[j];
+                    }
+                    wi = tail;
+                    fi += 3;
+                    continue;
+                }
+                if (branch->kind == 1 && branch->reg >= 32) {
+                    int distance = branch->reg >> 5;
+                    int start = dst - 1 - distance;
+                    memmove(ncode + start, ncode + start + 1, (size_t)distance * sizeof(*ncode));
+                    new_pos[wi] = --dst - 1;
+                    branch->reg &= 15;
+                } else if (branch->kind == 5) ncode[dst++] = 0xd503201fu;
                 fi++;
             }
         }
@@ -1309,10 +1691,18 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
             if (e->labels.slots[j].name)
                 e->labels.slots[j].offset = new_pos[e->labels.slots[j].offset];
         }
+        int kept = 0;
         for (int i = 0; i < e->fixes.count; i++) {
-            e->fixes.entries[i].offset = new_pos[e->fixes.entries[i].offset];
-            if (e->fixes.entries[i].kind == 5) e->fixes.entries[i].kind = 4;
+            int rotate = e->fixes.entries[i].kind == 10;
+            if (rotate) i++; /* only the back edge remains */
+            struct TapeLowerFix *entry = &e->fixes.entries[i];
+            entry->offset = new_pos[entry->offset];
+            if (entry->kind == 5) entry->kind = 4;
+            if (kept != i) e->fixes.entries[kept] = *entry;
+            kept++;
+            if (rotate) i++;
         }
+        e->fixes.count = kept;
         free(new_pos);
         free(e->code);
         e->code = (unsigned char *)ncode;
@@ -1403,9 +1793,9 @@ static int a64_patch_image_at(struct TapeImage *e, size_t code_off, size_t data_
             return -1;
         }
         int32_t rel = lw - fix->offset;
-        if (fix->kind == 1) words[fix->offset] = a64_encode_cbz(fix->reg, rel);
+        if (fix->kind == 1) words[fix->offset] = a64_cond_branch(fix->reg, rel, 0);
         else if (fix->kind == 4) {
-            words[fix->offset] = 0xb5000040u | ((uint32_t)fix->reg & 31u); /* cbnz Xreg, +2 */
+            words[fix->offset] = a64_cond_branch(fix->reg, 2, 1);
             words[fix->offset + 1] = a64_encode_branch(0x14000000u, rel - 1, 26); /* b target */
             if (!words[fix->offset + 1]) {
                 fprintf(stderr, "REFUSE a64-lower: conditional branch out of range: %s\n", fix_name);
@@ -1424,6 +1814,10 @@ static int a64_patch_image_at(struct TapeImage *e, size_t code_off, size_t data_
 
 static int a64_patch_image(struct TapeImage *e, size_t data_off) {
     return a64_patch_image_at(e, A64_CODE_OFF, data_off, tape_elf_ro_off(e, data_off, A64_DATA_OFF));
+}
+
+static int a64_build_image(struct TapeImage *e, const char *path, int darwin, uint32_t target) {
+    return a64_build_stream(e, fopen(path, "r"), darwin, target);
 }
 
 int tape_darwin_a64(struct TapeImage *e, const char *tape_path) {
@@ -2282,9 +2676,9 @@ static int a64_write_pe64(struct TapeImage *e, const char *pe_path) {
             return -1;
         }
         int rel = target - fix->offset;
-        if (fix->kind == 1) words[fix->offset] = a64_encode_branch(0xb4000000u | ((uint32_t)fix->reg & 31u), rel, 19);
+        if (fix->kind == 1) words[fix->offset] = a64_cond_branch(fix->reg, rel, 0);
         else if (fix->kind == 4) {
-            words[fix->offset] = 0xb5000040u | ((uint32_t)fix->reg & 31u);
+            words[fix->offset] = a64_cond_branch(fix->reg, 2, 1);
             words[fix->offset + 1] = a64_encode_branch(0x14000000u, rel - 1, 26);
         } else words[fix->offset] = a64_encode_branch(fix->kind == 0 ? 0x14000000u : 0x94000000u, rel, 26);
     }
@@ -2445,11 +2839,15 @@ int tape_lower_a64_cxtb_win(const char *tape_path, const char *cxtb_path, const 
     return rc;
 }
 
-int tape_lower_a64_cxtb_unix(const char *tape_path, const char *cxtb_path, const unsigned char *key_digest, uint32_t target) {
-    if (!tape_path || !cxtb_path || !key_digest || (target & 255u) != TAPE_CXTB_A64 || tape_opset_init() != 0) return 1;
+int tape_lower_a64_cxtb_stream(FILE *input, const char *cxtb_path, const unsigned char *key_digest, uint32_t target) {
+    if (!input) return -1;
+    if (!cxtb_path || !key_digest || (target & 255u) != TAPE_CXTB_A64 || tape_opset_init() != 0) {
+        fclose(input);
+        return 1;
+    }
     struct TapeImage *e = calloc(1, sizeof(*e));
-    if (!e) return -1;
-    int rc = a64_build_image(e, tape_path, 0, target);
+    if (!e) { fclose(input); return -1; }
+    int rc = a64_build_stream(e, input, 0, target);
     if (!rc) rc = a64_patch_cxtb(e);
     if (!rc) {
         struct TapeImage img = *e;
@@ -2458,4 +2856,8 @@ int tape_lower_a64_cxtb_unix(const char *tape_path, const char *cxtb_path, const
     }
     tape_image_free(e);
     return rc;
+}
+
+int tape_lower_a64_cxtb_unix(const char *tape_path, const char *out, const unsigned char *key, uint32_t target) {
+    return tape_path ? tape_lower_a64_cxtb_stream(fopen(tape_path, "r"), out, key, target) : 1;
 }

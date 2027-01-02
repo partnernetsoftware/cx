@@ -3,6 +3,8 @@
 #pragma cx use cx_host_v2
 #pragma cx use cx_inflate
 #pragma cx use cx_l0_lnx
+#pragma cx use cx_l0_stamp
+#pragma cx use cx_l0_image
 
 /* L0, the thin slice of Track L (plans/track-l-thin-slices.md sections 5 to 7): its part that no operating
  * system shapes.  It holds no compiler code.  It reads the shared section, finds or makes the compiler's hosted
@@ -53,25 +55,9 @@ static void l0_hex64(char *out, uint64_t v) {
     out[16] = 0;
 }
 
-static int l0_hexval(int c) {
-    return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
-}
-
-static int l0_parse_key(const char *hex, u8 *key) {
-    for (int i = 0; i < 32; i++) {
-        int hi = l0_hexval(hex[2 * i]), lo = hi < 0 ? -1 : l0_hexval(hex[2 * i + 1]);
-        if (lo < 0) return -1;
-        key[i] = (u8)(hi << 4 | lo);
-    }
-    return hex[64] ? -1 : 0;
-}
-
-static uint32_t l0_r32(const u8 *p) { return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
-static uint64_t l0_r64(const u8 *p) { return l0_r32(p) | (uint64_t)l0_r32(p + 4) << 32; }
-/* l0_page is exported by cx_l0_lnx */
 
 static u8 *l0_alloc(uint64_t n) {
-    u8 *p = l0_os_alloc(n);
+    u8 *p = l0_os_alloc(l0_page(n));
     if (!p) l0_die("map", 7);
     return p;
 }
@@ -82,11 +68,6 @@ static void l0_report(const char *name, int64_t ns) {
     l0_put(b);
 }
 
-static void l0_sha(const u8 *p, uint64_t n, u8 *out) {
-    char hex[65];
-    cx_sha256_hex(p, n, hex);
-    l0_parse_key(hex, out);
-}
 
 /* ---- the shared section: CXSH0001 with a hashed TOC and one digest per member ---- */
 static L0File l0_sh = {-1, 0};
@@ -163,123 +144,57 @@ static int64_t l0_blob(const char *name) {
 
 /* ---- images ---- */
 typedef int64_t (*L0Entry)(int64_t, char **, char **, struct CxHostV2 *);
-static int64_t l0_t_read, l0_t_hash, l0_t_map;
-
-/* The header checks of tape_cxtb_check, by the same names (tools/check-l0.cx compares them). */
-static const char *l0_header(const u8 *h, uint64_t size, const u8 *key) {
-    static const u8 fixed[8] = {1, 0, 0, 0, 7, 0, 0, 0};
-    if (memcmp(h, "CXTB", 4)) return "magic";
-    if (h[4] != 2 || h[5]) return "version";
-    if (h[6] != (L0_TARGET & 255) || h[7] != (L0_TARGET >> 8 & 255)) return "target";
-    if ((h[12] & 4) != 4) return "hosted";
-    u8 sz[8];
-    for (int i = 0; i < 8; i++) sz[i] = (u8)(size >> (8 * i));
-    if (memcmp(h + 8, fixed, 8) || memcmp(h + 16, sz, 8) || h[92] || h[93] || h[94] || h[95]) return "header";
-    return memcmp(h + 128, key, 32) ? "key" : 0;
-}
-
-static int l0_refusal_code(const char *why) {
-    return !strcmp(why, "key") ? 6 : !strcmp(why, "digest") ? 5 : !strncmp(why, "file", 4) ? 3 : 4;
-}
-
+static int64_t l0_t_read;
+static L0Image image_loader;
+static int l0_copy_only;
 static const char *l0_load_mode = "copy";
 
-/* Map an image and return its entry, or 0 with *WHY.
- * With IMG, the private buffer of SIZE bytes (consumed): FULL hashes it, and the code that runs is copied from
- * the bytes hashed.  Without IMG, F is an image whose stamp matched (l0_load): only its header, relocations and
- * data are read, text and read-only data are mapped from F ("unmappable" when the OS layer cannot). */
-static L0Entry l0_map_from(u8 *img, L0File *f, uint64_t size, const u8 *key, const char **why, int full) {
-    int64_t t1 = l0_table.mono_ns();
-    u8 hdr[192], digest[32], *relbuf = 0;
-    if (size < 192) { *why = "header"; return 0; }
-    if (img) memcpy(hdr, img, 192);
-    else if (l0_os_read(f, hdr, 192, 0)) { *why = "file"; return 0; }
-    if ((*why = l0_header(hdr, size, key))) return 0;
-    if (img && full) {
-        /* The digest covers [0,96) and [128,size).  Slide the first 96 bytes up against the key so that the
-         * covered bytes are contiguous in the private buffer; the header is kept in HDR. */
-        memmove(img + 32, img, 96);
-        l0_sha(img + 32, size - 32, digest);
-        if (memcmp(digest, hdr + 96, 32)) { *why = "digest"; return 0; }
-    }
-    int64_t t2 = l0_table.mono_ns();
+static int read_image(void *file, u8 *buf, uint64_t n, uint64_t at) {
+    return l0_os_read(file, buf, n, at);
+}
 
-    uint64_t text = l0_r32(hdr + 24), tn = l0_r32(hdr + 28), ro = l0_r32(hdr + 32), rn = l0_r32(hdr + 36);
-    uint64_t da = l0_r32(hdr + 40), dn = l0_r32(hdr + 44), bss = l0_r32(hdr + 48), got = l0_r32(hdr + 52);
-    uint64_t rel = l0_r32(hdr + 56), nrel = l0_r32(hdr + 60);
-    if ((text | ro | da) & 0x3fff || text + tn > size || ro + rn > size || da + dn > size ||
-        rel + nrel * 16 > size || nrel != got) {
-        *why = "header-layout";
-        return 0;
-    }
-    uint64_t ts = l0_page(tn ? tn : 1), rs = l0_page(rn ? rn : 1), g = (dn + bss + 7) & ~(uint64_t)7;
-    uint64_t span = ts + rs + l0_page(g + got * 8 + 16);
-    u8 *base = l0_alloc(span), *rw = base + ts + rs;
-    const u8 *rels = img ? img + rel : 0;
-    if (img) {
-        memcpy(base, img + text, tn);
-        memcpy(base + ts, img + ro, rn);
-        memcpy(rw, img + da, dn);
-    } else {
-        /* the file whose identity matched the stamp: nothing else is opened in between */
-        relbuf = l0_alloc(nrel * 16);
-        if (l0_table.map_image(f, base, tn ? ts : 0, text, rn ? rs : 0, ro) || l0_os_read(f, rw, dn, da) ||
-            l0_os_read(f, relbuf, nrel * 16, rel)) {
-            l0_os_free(base, span);
-            l0_os_free(relbuf, nrel * 16);
-            *why = "unmappable";
-            return 0;
-        }
-        rels = relbuf;
-    }
-    for (uint64_t i = 0; i < nrel; i++) {
-        const u8 *r = rels + 16 * i;
-        uint64_t at = l0_r32(r);
-        int64_t add = (int32_t)l0_r32(r + 12);
-        if (r[4] != 4 || r[5] > 3 || r[6] != 1 || r[7] || at + 8 > got * 8) {
-            *why = "header-relocation";
-            return 0;
-        }
-        u8 *sec = r[5] == 0 ? base : r[5] == 1 ? base + ts : r[5] == 2 ? rw : rw + dn;
-        uint64_t v = (uint64_t)(uintptr_t)(sec + add);
-        memcpy(rw + g + at, &v, 8);
-    }
-    if (img) {
-        l0_os_free(img, size);
-        l0_table.icache(base, tn);
-        if (l0_table.seal(base, ts, base + ts, rs))
-            l0_die("CXL0-no-exec-memory: this host does not let written code become executable "
-                   "(SELinux execmem, MemoryDenyWriteExecute); there is no fallback before B1", 7);
-    } else l0_os_free(relbuf, nrel * 16);
+static L0Entry l0_map_from(u8 *img, L0File *f, uint64_t size, const u8 *key, const char **why, const u8 *stamped) {
+    image_loader.host = &l0_table;
+    image_loader.target = L0_TARGET;
+    image_loader.read_at = read_image;
+    image_loader.reserve = l0_os_reserve;
+    image_loader.publish = l0_os_publish;
+    image_loader.release = l0_os_release;
     l0_load_mode = img ? "copy" : "mapped";
-    l0_t_hash += t2 - t1;
-    l0_t_map += l0_table.mono_ns() - t2;
-    return (L0Entry)(void *)base;
+    return (L0Entry)l0_map_image(&image_loader, img, f, size, key, why, stamped);
 }
 
-static L0Entry l0_map(u8 *img, uint64_t size, const u8 *key, const char **why, int full) {
-    return l0_map_from(img, 0, size, key, why, full);
+static L0Entry l0_map(u8 *img, uint64_t size, const u8 *key, const char **why) {
+    L0Entry entry = l0_map_from(img, 0, size, key, why, 0);
+    l0_os_free(img, size);
+    return entry;
 }
 
-/* The warm trust model (2:cc, 2026-12-21): an image is hashed in full when it is installed and whenever its
- * stamp does not describe it.  The stamp, written beside it after a full check, holds the file's identity
- * (on Linux device, inode, size, mtime, ctime; see the OS layer) and the key.  No user can set ctime back, so
- * rewriting the file in place and restoring its mtime still changes it.  A warm run whose file still matches
- * its stamp checks only the header, in a directory only this user can write, as ccache and the Go build cache
- * do.  CX_CACHE_VERIFY=full hashes every time. */
+/* Only a stable, private file with the same full key and header digest
+ * can reuse a prior check. The OS layer declines recent or weak identities.
+ * This is an accidental damage check, not protection against the owner. */
 static const char *l0_verify_mode = "full";
 
-static int l0_stamp_text(char *out, size_t cap, L0File *f, const u8 *key) {
-    char id[128], khex[17];
-    if (l0_os_identity(f, id, sizeof id)) return -1;
-    l0_hex64(khex, l0_r64(key));
-    int n = snprintf(out, cap, "cx-l0-stamp 2 %s %s\n", id, khex);
-    return n > 0 && n < (int)cap ? n : -1;
+static int l0_stamp_text(char *out, size_t cap, L0File *f, const u8 *key, u8 *digest) {
+    char id[160];
+    if (l0_os_identity(f, id, sizeof id) || l0_os_read(f, digest, 32, 96)) return -1;
+    int n = snprintf(out, cap, "cx-l0-stamp 3 %s", id);
+    if (n <= 0 || (size_t)n + 132 > cap) return -1;
+    for (int k = 0; k < 2; k++) {
+        const u8 *bytes = k ? digest : key;
+        out[n++] = ' ';
+        for (int i = 0; i < 32; i++) {
+            out[n++] = "0123456789abcdef"[bytes[i] >> 4];
+            out[n++] = "0123456789abcdef"[bytes[i] & 15];
+        }
+    }
+    out[n++] = '\n';
+    out[n] = 0;
+    return n;
 }
 
-/* whether the stamp file holds WANT, the N-byte stamp of the image */
 static int l0_stamp_matches(const char *stamp, const char *want, int n) {
-    char got[200];
+    char got[320];
     const char *full = getenv("CX_CACHE_VERIFY");
     if (!stamp || n <= 0 || (full && !strcmp(full, "full"))) return 0;
     return l0_os_read_small(stamp, got, sizeof got) == n && !memcmp(got, want, (size_t)n);
@@ -292,23 +207,30 @@ static L0Entry l0_load(const char *path, const u8 *key, const char **why, const 
     L0File f;
     if ((*why = l0_os_open_image(path, &f))) return 0;
     /* the stamp text is taken before the image is read and hashed, so it describes no later state of the file */
-    char stext[200];
-    int sn = stamp ? l0_stamp_text(stext, sizeof stext, &f, key) : -1;
-    int full = !l0_stamp_matches(stamp, stext, sn);
-    l0_verify_mode = full ? "full" : "stamp";
-    if (!full) {
-        L0Entry mapped = l0_map_from(0, &f, f.size, key, why, 0);
+    char stext[320];
+    u8 digest[32];
+    /* Apple silicon always hashes the staged bytes. Never map cached text RX. */
+    int sn = stamp && !l0_copy_only ? l0_stamp_text(stext, sizeof stext, &f, key, digest) : -1;
+    if (l0_stamp_matches(stamp, stext, sn)) {
+        L0Entry mapped = l0_map_from(0, &f, f.size, key, why, digest);
         if (mapped || strcmp(*why, "unmappable")) {
+            l0_verify_mode = "stamp";
             l0_os_close(&f);
             l0_t_read += l0_table.mono_ns() - t0;
             return mapped;
         }
     }
     u8 *img = l0_alloc(f.size);
-    if (l0_os_read(&f, img, f.size, 0)) { l0_os_close(&f); *why = "file"; return 0; }
+    if (l0_os_read(&f, img, f.size, 0)) { l0_os_free(img, f.size); l0_os_close(&f); *why = "file"; return 0; }
     l0_t_read += l0_table.mono_ns() - t0;
-    L0Entry entry = l0_map(img, f.size, key, why, full);
-    if (entry && full && stamp && sn > 0) l0_os_write_small(stamp, stext, sn);
+    l0_verify_mode = "full";
+    if (sn > 0 && memcmp(digest, img + 96, 32)) sn = -1;
+    L0Entry entry = l0_map(img, f.size, key, why);
+    if (entry && sn > 0) {
+        char after[320];
+        if (l0_stamp_text(after, sizeof after, &f, key, digest) == sn && !memcmp(after, stext, sn))
+            l0_os_write_small(stamp, stext, sn);
+    }
     l0_os_close(&f);
     return entry;
 }
@@ -322,10 +244,12 @@ static int64_t l0_run(L0Entry entry, int argc, char **argv, char **envp) {
         l0_put(l0_load_mode);
         l0_put("\n");
         l0_report("L0_READ_NS", l0_t_read);
-        l0_report("L0_HASH_NS", l0_t_hash);
-        l0_report("L0_MAP_NS", l0_t_map);
+        l0_report("L0_HASH_NS", image_loader.hash_ns);
+        l0_report("L0_MAP_NS", image_loader.map_ns);
     }
-    return entry(argc, argv, envp, &l0_table);
+    int64_t rc = entry(argc, argv, envp, &l0_table);
+    l0_os_release();
+    return rc;
 }
 
 /* the member "keys": lines "version V", "l1.x64 HEX" and "l1.a64 HEX" (each L1's Tape), "l2 HEX" (compiler Tape) */
@@ -350,14 +274,21 @@ static const char *l0_keys_field(const u8 *k, uint64_t n, const char *field, cha
 enum { L0_LOCK_WAIT_MS = 120000 };
 
 /* L1, from the shared section, lowers the compiler Tape into OUT */
-static void l0_lower(const u8 *l1key, char *l2hex, char *out, char **envp) {
+static void l0_lower(const u8 *l1key, char *l2hex, char *out, char **envp, u8 **anon, uint64_t *size) {
     const char *why = 0;
     uint64_t n = 0;
     u8 *l1 = l0_inflate(g_l0_arch_l1, &n);
-    L0Entry lower = l0_map(l1, n, l1key, &why, 1);
+    L0Entry lower = l0_map(l1, n, l1key, &why);
     if (!lower) l0_die2("l1", why, l0_refusal_code(why));
     char *lv[] = {"cx-l1", "lower-blob", "l2.tape", out, l2hex, 0};
-    if (lower(5, lv, envp, &l0_table)) l0_die("l1-lower", 10);
+    if (anon) l0_table.anon_on(1);
+    int64_t rc = lower(5, lv, envp, &l0_table);
+    if (anon) {
+        l0_table.anon_on(0);
+        if (!rc) *anon = l0_os_anon_take(size);
+    }
+    l0_os_release();
+    if (rc) l0_die("l1-lower", 10);
 }
 
 /* the version of the shared section, as it goes into a cache file name: digits and dots only */
@@ -380,8 +311,7 @@ static int l0_thin(int argc, char **argv, char **envp) {
         l0_die("shared-keys", 8);
     /* The cache key of the compiler block (plans/track-l-thin-slices.md section 7) names the file; the image
      * header carries the key of its Tape, as every lowering of that Tape does, so L0 checks that one. */
-    int tn = snprintf(text, sizeof text, "cx-l0|block=l2|ver=%s|l2=%s|l1=%s|target=lnx/x86_64|cxtb=2|opset=1|host=2|flags=O2",
-                      version, l2hex, l1hex);
+    int tn = l0_cache_text(text, sizeof text, l0_table.os_kind, l0_table.arch_kind, version, l2hex, l1hex);
     if (tn <= 0 || tn >= (int)sizeof text) l0_die("shared-keys", 8);
     l0_sha((const u8 *)text, (uint64_t)tn, key);
     int cache = l0_os_cache_dir(dir, sizeof dir);
@@ -392,12 +322,10 @@ static int l0_thin(int argc, char **argv, char **envp) {
     if (!cache) {
         /* 3. no usable cache directory: lower into memory for this run only */
         l0_put("cx: no usable cache directory (set CX_RUN_CACHE_DIR); lowering the compiler into memory for this run\n");
-        l0_table.anon_on(1);
-        l0_lower(l1key, l2hex, L0_ANON "l2.cxtb", envp);
-        l0_table.anon_on(0);
         uint64_t n = 0;
-        u8 *img = l0_os_anon_take(&n);
-        entry = img ? l0_map(img, n, l2key, &why, 1) : 0;
+        u8 *img = 0;
+        l0_lower(l1key, l2hex, L0_ANON "l2.cxtb", envp, &img, &n);
+        entry = img ? l0_map(img, n, l2key, &why) : 0;
         if (!entry) l0_die2("anon-image", img ? why : "file-size", img ? l0_refusal_code(why) : 3);
         return (int)(l0_run(entry, argc, argv, envp) & 255);
     }
@@ -418,7 +346,7 @@ static int l0_thin(int argc, char **argv, char **envp) {
             l0_put(msg);
             if (l0_os_unlink(image)) l0_die2("cache-replace", image, 10);
         }
-        l0_lower(l1key, l2hex, image, envp);
+        l0_lower(l1key, l2hex, image, envp, 0, 0);
         entry = l0_load(image, l2key, &why, stamp);
         if (!entry) l0_die2("cache-installed", why, l0_refusal_code(why));
     }
@@ -428,17 +356,19 @@ static int l0_thin(int argc, char **argv, char **envp) {
 
 int l0_core_main(int argc, char **argv, char **envp, uint32_t arch_target, const char *arch_l1, uint32_t arch_kind,
                  int64_t (*arch_call)(uint64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t),
-                 void (*arch_flush)(void *, size_t)) {
+                 void (*arch_flush)(void *, size_t), int (*executable)(char *, int),
+                 void (*fill)(struct CxHostV2 *, L0Pages *), unsigned char *(*take)(uint64_t *)) {
     g_l0_arch_target = arch_target;
     g_l0_arch_l1 = arch_l1;
     g_l0_arch_kind = arch_kind;
     g_l0_arch_flush = arch_flush;
     l0_os_set_arch(arch_call);
-    l0_os_init();
+    l0_os_init(executable, fill, take);
     l0_os_set_member_fd(l0_blob);
-    l0_table.arch_kind = g_l0_arch_kind;
+    if (l0_table.arch_kind != g_l0_arch_kind) return 9;
     l0_table.icache = g_l0_arch_flush;
-    if (host_v2_validate_l0(&l0_table)) return 9;
+    if (host_v2_validate_l0(&l0_table) || l0_table.host_os() != l0_table.os_kind) return 9;
+    l0_copy_only = l0_copy_required(l0_table.os_kind, g_l0_arch_kind);
     if (argc < 2 || strcmp(argv[1], "--enter")) return l0_thin(argc, argv, envp);
     u8 key[32];
     if (argc < 5) l0_die("usage: cx-l0 --enter IMAGE KEYHEX ARGV0 [ARGS...]", 2);

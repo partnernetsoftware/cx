@@ -223,7 +223,7 @@ When the normal path is unavailable, `cx` steps down and says so once on stderr:
 | Linux | anonymous RW map, read, verify, `mprotect` RX; or private file map, verify, `mprotect` RX | the file map saves a copy but can observe a later write by the same user; same-user writers are outside the threat model (`plans/p5-aot-block-cache.md`) |
 | macOS arm64 | `MAP_JIT`: read, verify, copy, write-protect, flush the instruction cache | avoids the first-execution check on new Mach-O files |
 | macOS x86_64 | map, verify, `mprotect` RX | |
-| Windows | `VirtualAlloc` RW, read, verify, `VirtualProtect` RX, flush, `RtlAddFunctionTable` | ACG blocks this path; use step 4 |
+| Windows | `VirtualAlloc` RW, read, verify, `VirtualProtect` RX, flush | ACG blocks this path: named refusal (section 9.2). The hosted image has no function table yet, see section 9.2 |
 
 ## 8. Proof and gates
 
@@ -267,6 +267,24 @@ not change. T-numbers are the dispatch names for the same work.
 | **S8** | L0 squeezed routine by routine; B1 if chosen | F4 per routine |
 
 S0 to S3 need only Linux runners. No stage is tied to a release number: the effort of S4 is unknown.
+
+### Apple silicon reservation evidence
+
+The P0 r2 probe used the linker's ordinary ad hoc signature, without re-signing
+or a JIT entitlement. Both native runs passed all seven trials, including three
+address-checked SIGBUS results (rc 90), 100 pairs, 200 images and 400 sentinel
+publications:
+
+- macos-15, build 24H241, run 53263443530: `supported=0 mode=mprotect`.
+- Physical M4, macOS 26.5.1 build 25F80, issue 197 comment 8301472878:
+  `supported=1 mode=thread` (reported by the hardware operator).
+
+These results cover the probe, not the launcher. Before release repeat the
+actual `--mac-arm64` launcher gate on physical Apple silicon as well as CI.
+Only text uses MAP_JIT. The suffix is ordinary memory at its required address;
+an adjacent hint is not a substitute. Both modes rehash and copy on every
+launch, restore execute permission before cache invalidation and fail closed
+on denial. No executable file fallback.
 
 ### 9.1 S0 baseline
 
@@ -325,6 +343,25 @@ side section (`tools/check-l0.cx --pair`). macOS and Windows have no launcher ye
 
 Steps 1 to 3 change nothing that a user sees and each lands alone. A step is done on its native systems; an emulator does not count. What is not done when v0.5.168 is
 frozen moves to the next scope page by its number. Shipping the thin form stays with v0.6.
+
+Settled for steps 4 and 5:
+
+- **Cache key.** The system and the processor in the key come from the checked host vector. The text for Linux x86_64 stays as it is; old entries of Linux arm64 miss once.
+- **No executable memory.** The launcher refuses by name and ends with 7. Item 4 of the list in section 7 (a real executable image) is not part of these steps; B1 is
+  decided at S5. Memory is never writable and executable at the same time.
+- **Reservation.** Space for an image is taken by an operation that only the start can reach; `map_rw` and the slot at byte 368 do not change. On macOS arm64 only the
+  text is JIT memory. L1 is released before L2 is mapped. A probe on real hardware comes before the code for arm64.
+- **Windows: two calling conventions.** The hosted image speaks System V. One bridge leads in, one leads out of each slot that the image calls; both are static code of
+  the launcher with unwind data. A Win64 function pointer never stands in a slot that the image sees.
+- **Windows: the stack.** A hosted image moves `rsp` without touching the pages between (the lowerer puts the probe into PE images only), and Windows commits a stack page
+  by page behind one guard page. So the launcher runs the image on a stack that is committed in full, and `prlimit64` reports the size of that stack. The shared image
+  does not change for this.
+- **Windows: faults.** The bodies of a hosted image do not keep the frame that the unwind data of PE images describes, so a table made for them now would be wrong. No
+  table is registered in step 5. A vectored handler of the launcher, which runs before any unwinding, names the fault and ends the process; no exception and no
+  `longjmp` crosses a frame of the image. A right table, written by the lowerer and covered by the digest of the image, is a condition for shipping (v0.6).
+- **Windows: the members in a signed file.** The offsets in the shared section count from its own start, as `cx_shared_open_buf` reads them. The launcher takes the
+  logical end in front of the certificate, goes back by the total length in the footer, and reads from there; the packer moves no offset, and the members are byte for
+  byte those of the side file. The test puts a certificate-shaped tail behind the section; a real signature belongs to the release.
 
 Cases for the stamp, each has to lead to a full hash or a refusal: one byte changed and the time put back; the file replaced by another of the same size; a stamp
 that is cut, edited, of another version, or of another user; a directory or a file that others may write; a link in place of the file or the stamp; a digest in the

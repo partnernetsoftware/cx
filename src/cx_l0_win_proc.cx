@@ -1,0 +1,311 @@
+#pragma cx module cx_l0_win_proc
+#pragma cx use cx_l0_win_api
+#pragma cx use cx_l0_win_fd
+#pragma cx export wb_proc
+
+/* Owned by the image thread. The table also bounds a wait-any handle set. */
+typedef unsigned short WpChar;
+typedef struct {
+    void *process, *job;
+    unsigned pid, signal;
+} WpChild;
+static WpChild wp_children[64];
+
+typedef struct {
+    unsigned size;
+    void *reserved, *desktop, *title;
+    unsigned x, y, width, height, cols, rows, fill, flags;
+    unsigned short show, bytes;
+    void *data, *stdio[3], *attrs;
+} WpStartup;
+typedef struct {
+    void *process, *thread;
+    unsigned pid, tid;
+} WpInfo;
+typedef int (*WpCreate)(const WpChar *, WpChar *, void *, void *, int, unsigned,
+                        void *, const WpChar *, WpStartup *, WpInfo *);
+enum { WP_COMMAND = 32767, WP_TIMEOUT = 258, WP_KILLED = 0x43580000 };
+
+static void wp_close(void *h) {
+    int (*close_handle)(void *) = (int (*)(void *))wb_api("CloseHandle");
+    if (h) close_handle(h);
+}
+
+/* The CRT parses argv[0] separately. For later arguments double backslashes
+ * only before a quote (including the closing delimiter), then escape it. */
+static long wp_command(WpChar *cmd, char **argv) {
+    size_t at = 0;
+    for (int i = 0; argv[i]; i++) {
+        WpChar *s = wb_wide(argv[i]);
+        if (!s) return -84;
+        int quote = !i || !*s;
+        for (size_t j = 0; s[j]; j++) {
+            if (!i && s[j] == '"') { free(s); return -22; }
+            if (s[j] == ' ' || s[j] == '\t' || s[j] == '"') quote = 1;
+        }
+        if (at + (i != 0) + 2 * quote >= WP_COMMAND) { free(s); return -7; }
+        if (i) cmd[at++] = ' ';
+        if (quote) cmd[at++] = '"';
+        size_t pos = 0;
+        while (s[pos]) {
+            size_t n = 0;
+            while (s[pos] == '\\') { n++; pos++; }
+            WpChar ch = s[pos];
+            if (i && quote && (!ch || ch == '"')) n = 2 * n + (ch == '"');
+            if (at + n + (ch != 0) + quote >= WP_COMMAND) { free(s); return -7; }
+            for (size_t k = 0; k < n; k++) cmd[at++] = '\\';
+            if (ch) { cmd[at++] = ch; pos++; }
+        }
+        if (quote) cmd[at++] = '"';
+        free(s);
+    }
+    cmd[at] = 0;
+    return 0;
+}
+
+typedef struct { WpChar *text; int key, len; } WpVar;
+
+/* A null envp is an empty environment, not the launcher's environment. */
+static long wp_environment(char **envp, WpChar **out) {
+    int (*compare)(const WpChar *,int,const WpChar *,int,int) =
+        (int (*)(const WpChar *,int,const WpChar *,int,int))wb_api("CompareStringOrdinal");
+    size_t count = 0, size = 1;
+    while (envp && envp[count]) count++;
+    WpVar *vars = count ? malloc(count * sizeof(WpVar)) : 0;
+    if (count && !vars) return -12;
+    long rc = 0;
+    size_t used = 0;
+    while (used < count) {
+        WpChar *s = wb_wide(envp[used]);
+        if (!s) { rc = -84; break; }
+        int key = 0, len = 0;
+        while (s[len]) {
+            if (len && !key && s[len] == '=') key = len;
+            len++;
+        }
+        if (!key) { free(s); rc = -22; break; }
+        size_t j = used;
+        while (j && compare(vars[j-1].text, vars[j-1].key, s, key, 1) == 3) {
+            vars[j] = vars[j-1]; j--;
+        }
+        vars[j].text = s; vars[j].key = key; vars[j].len = len + 1;
+        size += len + 1; used++;
+    }
+    if (!rc) {
+        if (!count) size++;
+        WpChar *block = malloc(size * sizeof(WpChar));
+        if (!block) rc = -12;
+        else {
+            size_t at = 0;
+            if (!count) block[at++] = 0;
+            for (size_t j = 0; j < count; j++) {
+                memcpy(block + at, vars[j].text, vars[j].len * sizeof(WpChar));
+                at += vars[j].len;
+            }
+            block[at] = 0; *out = block;
+        }
+    }
+    for (size_t j = 0; j < used; j++) free(vars[j].text);
+    free(vars);
+    return rc;
+}
+
+/* Only private inheritable duplicates go into the attribute list. Never
+ * toggle inheritance on the parent's live pipe ends or file handles. */
+static long wp_start(WpCreate create, WpChar *path, WpChar *cmd, WpChar *env,
+                     int group, WpInfo *pi, int *attempted) {
+    int (*dup)(void *,void *,void *,void **,unsigned,int,unsigned) =
+        (int (*)(void *,void *,void *,void **,unsigned,int,unsigned))wb_api("DuplicateHandle");
+    int (*init)(void *,unsigned,unsigned,size_t *) =
+        (int (*)(void *,unsigned,unsigned,size_t *))wb_api("InitializeProcThreadAttributeList");
+    int (*update)(void *,unsigned,size_t,void *,size_t,void *,size_t *) =
+        (int (*)(void *,unsigned,size_t,void *,size_t,void *,size_t *))wb_api("UpdateProcThreadAttribute");
+    void (*discard)(void *) = (void (*)(void *))wb_api("DeleteProcThreadAttributeList");
+    WpStartup si = {0};
+    si.flags = 0x100; /* STARTF_USESTDHANDLES */
+    void *handles[3] = {0};
+    unsigned mask = wb_fdmask(), n = 0;
+    long rc = 0;
+    int initialized = 0;
+    for (int i = 0; i < 3; i++) {
+        if (!(mask & (1u << i))) continue;
+        void *h = wb_handle(i);
+        if (h == (void *)-1) { rc = -9; break; }
+        if (!dup((void *)-1, h, (void *)-1, &si.stdio[i], 0, 1, 2)) { rc = wb_error(); break; }
+        handles[n++] = si.stdio[i];
+    }
+    if (!rc && n) {
+        size_t bytes = 0;
+        init(0, 1, 0, &bytes);
+        if (!bytes) rc = wb_error();
+        else {
+            si.attrs = malloc(bytes);
+            if (!si.attrs) rc = -12;
+            else if (!init(si.attrs, 1, 0, &bytes)) rc = wb_error();
+            else {
+                initialized = 1;
+                if (!update(si.attrs, 0, 0x20002, handles, n * sizeof(void *), 0, 0)) rc = wb_error();
+            }
+        }
+    }
+    if (!rc) {
+        si.size = n ? sizeof(WpStartup) : sizeof(WpStartup) - sizeof(void *);
+        unsigned flags = 0x400 | (n ? 0x80000 : 0) | (group ? 4 : 0);
+        *attempted = 1;
+        if (!create(path, cmd, 0, 0, n != 0, flags, env, 0, &si, pi)) rc = wb_error();
+    }
+    if (initialized) discard(si.attrs);
+    free(si.attrs);
+    for (unsigned i = 0; i < n; i++) wp_close(handles[i]);
+    return rc;
+}
+
+/* Windows can reject an executable before creating a process. Run the
+ * launcher's restricted failure entry so wait and kill still use a real PID. */
+static long wp_failed_child(WpCreate create, int group, WpInfo *pi) {
+    unsigned (*module)(void *,WpChar *,unsigned) =
+        (unsigned (*)(void *,WpChar *,unsigned))wb_api("GetModuleFileNameW");
+    WpChar *path = malloc(32768 * sizeof(WpChar));
+    if (!path) return -12;
+    unsigned n = module(0, path, 32768);
+    long rc = !n ? wb_error() : n >= 32768 ? -36 : 0;
+    if (!rc) {
+        WpChar *cmd = wb_wide(group ? "cx --spawn-error 125" : "cx --spawn-error 127");
+        WpStartup si = {0};
+        si.size = sizeof(WpStartup) - sizeof(void *);
+        if (!cmd) rc = -12;
+        else if (!create(path, cmd, 0, 0, 0, 0, 0, 0, &si, pi)) rc = wb_error();
+        free(cmd);
+    }
+    free(path);
+    return rc;
+}
+
+/* The only thread is still suspended. On failure it must never execute
+ * outside the job. Closing the job on reap also stops surviving descendants. */
+static long wp_group(WpChild *child, WpInfo *pi) {
+    void *(*make)(void *,const WpChar *) = (void *(*)(void *,const WpChar *))wb_api("CreateJobObjectW");
+    int (*limit)(void *,unsigned,void *,unsigned) =
+        (int (*)(void *,unsigned,void *,unsigned))wb_api("SetInformationJobObject");
+    int (*assign)(void *,void *) = (int (*)(void *,void *))wb_api("AssignProcessToJobObject");
+    unsigned (*resume)(void *) = (unsigned (*)(void *))wb_api("ResumeThread");
+    int (*stop)(void *,unsigned) = (int (*)(void *,unsigned))wb_api("TerminateProcess");
+    uint64_t limits[18] = {0}; /* JOBOBJECT_EXTENDED_LIMIT_INFORMATION */
+    limits[2] = 0x2000; /* JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE */
+    void *job = make(0, 0);
+    if (job && limit(job, 9, limits, sizeof limits) && assign(job, pi->process) &&
+        resume(pi->thread) != (unsigned)-1) {
+        child->job = job;
+        return 0;
+    }
+    long rc = stop(pi->process, 125) ? 0 : wb_error();
+    wp_close(job);
+    return rc;
+}
+
+static long wp_spawn(const char *path, char **argv, char **envp, int group) {
+    if (!path || !argv || !argv[0]) return -14;
+    WpChild *child = 0;
+    for (int i = 0; i < 64; i++) {
+        if (!wp_children[i].process) { child = &wp_children[i]; break; }
+    }
+    if (!child) return -11;
+    WpCreate create = (WpCreate)wb_api("CreateProcessW");
+    WpChar *exe = wb_wide(path);
+    if (!exe) return -84;
+    WpChar *cmd = malloc(WP_COMMAND * sizeof(WpChar)), *env = 0;
+    WpInfo pi = {0};
+    int attempted = 0;
+    long rc = cmd ? wp_command(cmd, argv) : -12;
+    if (!rc) rc = wp_environment(envp, &env);
+    if (!rc) rc = wp_start(create, exe, cmd, env, group, &pi, &attempted);
+    free(env); free(cmd); free(exe);
+    if (rc) {
+        if (!attempted || rc == -12 || rc == -11 || rc == -23 || rc == -24) return rc;
+        rc = wp_failed_child(create, group, &pi);
+        if (rc) return rc;
+    } else if (group) rc = wp_group(child, &pi);
+    wp_close(pi.thread);
+    if (rc) { wp_close(pi.process); return rc; }
+    child->process = pi.process; child->pid = pi.pid;
+    return pi.pid;
+}
+
+static long wp_kill(long pid, long sig) {
+    if (sig != 0 && sig != 9 && sig != 15) return -22;
+    for (int i = 0; i < 64; i++) {
+        WpChild *child = &wp_children[i];
+        if (!child->process) continue;
+        int group = child->job && pid == -(long)child->pid;
+        if (!group && pid != child->pid) continue;
+        unsigned (*wait)(void *,unsigned) = (unsigned (*)(void *,unsigned))wb_api("WaitForSingleObject");
+        unsigned state = wait(child->process, 0);
+        if (state == (unsigned)-1) return wb_error();
+        if (!group && !state) return -3;
+        if (!sig) return 0;
+        int (*stop)(void *,unsigned) = (int (*)(void *,unsigned))wb_api(group ? "TerminateJobObject" : "TerminateProcess");
+        if (!stop(group ? child->job : child->process, WP_KILLED + sig)) return wb_error();
+        child->signal = sig;
+        return 0;
+    }
+    return -3;
+}
+
+static long wp_usage(void *process, long *usage) {
+    int (*times)(void *,uint64_t *,uint64_t *,uint64_t *,uint64_t *) =
+        (int (*)(void *,uint64_t *,uint64_t *,uint64_t *,uint64_t *))wb_api("GetProcessTimes");
+    uint64_t start = 0, end = 0, kernel = 0, user = 0;
+    if (!times(process, &start, &end, &kernel, &user)) return wb_error();
+    long ru[18] = {0};
+    ru[0] = user / 10000000; ru[1] = user % 10000000 / 10;
+    ru[2] = kernel / 10000000; ru[3] = kernel % 10000000 / 10;
+    memcpy(usage, ru, sizeof ru);
+    return 0;
+}
+
+static long wp_wait(long pid, int *status, long options, long *usage) {
+    if (options & ~1L) return -22;
+    void *handles[64] = {0};
+    WpChild *set[64] = {0};
+    unsigned count = 0;
+    for (int i = 0; i < 64; i++) {
+        WpChild *child = &wp_children[i];
+        if (!child->process) continue;
+        if (pid == -1 || pid == child->pid || (child->job && pid == -(long)child->pid)) {
+            handles[count] = child->process; set[count++] = child;
+            if (pid != -1) break;
+        }
+    }
+    if (!count) return -10;
+    unsigned ms = options ? 0 : (unsigned)-1, result = 0;
+    if (count == 1) {
+        unsigned (*wait)(void *,unsigned) = (unsigned (*)(void *,unsigned))wb_api("WaitForSingleObject");
+        result = wait(handles[0], ms);
+    } else {
+        unsigned (*many)(unsigned,void **,int,unsigned) =
+            (unsigned (*)(unsigned,void **,int,unsigned))wb_api("WaitForMultipleObjects");
+        result = many(count, handles, 0, ms);
+    }
+    if (result == WP_TIMEOUT) return 0;
+    if (result >= count) return wb_error();
+    WpChild *child = set[result];
+    int (*exit_code)(void *,unsigned *) = (int (*)(void *,unsigned *))wb_api("GetExitCodeProcess");
+    unsigned code = 0;
+    if (!exit_code(child->process, &code)) return wb_error();
+    if (usage) {
+        long rc = wp_usage(child->process, usage);
+        if (rc) return rc;
+    }
+    if (status) *status = child->signal && code == WP_KILLED + child->signal ? child->signal : (code & 255) << 8;
+    long got = child->pid;
+    wp_close(child->job); wp_close(child->process);
+    memset(child, 0, sizeof(WpChild));
+    return got;
+}
+
+long wb_proc(unsigned op, long a, long b, long c, long d, long e, long f) {
+    if (op == 0x7f0003) return wp_spawn((const char *)a, (char **)b, (char **)c, d != 0);
+    if (op == 61) return wp_wait(a, (int *)b, c, (long *)d);
+    if (op == 62) return wp_kill(a, b);
+    return -38;
+}

@@ -37,6 +37,54 @@ static void begin(int n, void (*entry)(void *)) {
 }
 static void finish(int n) { for (int i = 0; i < n; i++) while (__atomic_load_n(&tid[i], __ATOMIC_ACQUIRE)) {} }
 
+static int tried, entered, unlocked_mode;
+static void lock_reader(void *p) {
+    (void)p;
+    wait_go();
+    __atomic_store_n(&tried, 1, __ATOMIC_RELEASE);
+    int c = unlocked_mode ? getc_unlocked(file) : fgetc(file);
+    __atomic_store_n(&entered, c, __ATOMIC_RELEASE);
+}
+static int wait_stream_flag(int *flag, int ms) {
+    for (int i = 0; i < ms; i++) {
+        int v = __atomic_load_n(flag, __ATOMIC_ACQUIRE);
+        if (v) return v;
+        usleep(1000);
+    }
+    return 0;
+}
+
+static void explicit_locks(void) {
+    file = fopen(name, "w+");
+    if (!file) { failed = 1; return; }
+    if (fputs("ABC", file) < 0 || fseek(file, 0, SEEK_SET)) { failed = 1; fclose(file); return; }
+    /* A recursive lock must still exclude ordinary stdio after its first release. */
+    flockfile(file);
+    flockfile(file);
+    tried = entered = 0;
+    unlocked_mode = 0;
+    begin(1, lock_reader);
+    int began = wait_stream_flag(&tried, 400);
+    funlockfile(file);
+    int early = wait_stream_flag(&entered, 100);
+    funlockfile(file);
+    int ended = wait_stream_flag(&entered, 400);
+    if (!ended) exit(9); /* a missing release must not leave finish spinning */
+    finish(1);
+    if (!began || early || ended != 'A') { puts("FAIL explicit recursive stream lock"); failed = 1; }
+
+    /* No other thread touches the buffer: getc_unlocked must not take the stream lock. */
+    tried = entered = 0;
+    unlocked_mode = 1;
+    flockfile(file);
+    begin(1, lock_reader);
+    int unlocked = wait_stream_flag(&entered, 400);
+    funlockfile(file);
+    finish(1);
+    if (unlocked != 'B' || fgetc(file) != 'C') { puts("FAIL unlocked stream read"); failed = 1; }
+    fclose(file);
+}
+
 static int listed(FILE *f, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -169,6 +217,7 @@ static void signals(void) {
 int main(int argc, char **argv) {
     (void)argv;
     snprintf(name, sizeof name, "/tmp/c1-streams-%d", (int)getpid());
+    explicit_locks();
     for (kind = -1; kind < 5; kind++) {
         file = fopen(name, "w");
         if (!file) return 2;

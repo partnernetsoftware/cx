@@ -1,0 +1,152 @@
+#pragma cx module cx_l0_image
+#pragma cx use cx_host_v2
+#pragma cx export l0_parse_key, l0_sha, l0_r32, l0_r64, l0_refusal_code, l0_map_image
+#pragma cx export L0Image
+
+typedef unsigned char u8;
+typedef struct L0Image {
+    struct CxHostV2 *host;
+    uint32_t target;
+    int (*read_at)(void *, unsigned char *, uint64_t, uint64_t);
+    u8 *(*reserve)(uint64_t, uint64_t, uint64_t);
+    u8 *(*publish)(uint64_t, const u8 *);
+    void (*release)(void);
+    int64_t hash_ns, map_ns;
+} L0Image;
+
+#define l0_table (*ctx->host)
+static uint64_t l0_page(uint64_t n) { return (n + 16383) & ~16383ULL; }
+static u8 *image_alloc(L0Image *ctx, uint64_t n) {
+    u8 *p = l0_table.map_rw(l0_page(n ? n : 1));
+    if (!p) l0_table.exit(7);
+    return p;
+}
+
+static int l0_hexval(int c) {
+    return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+}
+
+int l0_parse_key(const char *hex, u8 *key) {
+    for (int i = 0; i < 32; i++) {
+        int hi = l0_hexval(hex[2 * i]), lo = hi < 0 ? -1 : l0_hexval(hex[2 * i + 1]);
+        if (lo < 0) return -1;
+        key[i] = (u8)(hi << 4 | lo);
+    }
+    return hex[64] ? -1 : 0;
+}
+
+uint32_t l0_r32(const u8 *p) { return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+uint64_t l0_r64(const u8 *p) { return l0_r32(p) | (uint64_t)l0_r32(p + 4) << 32; }
+
+void l0_sha(const u8 *p, uint64_t n, u8 *out) {
+    char hex[65];
+    cx_sha256_hex(p, n, hex);
+    l0_parse_key(hex, out);
+}
+
+/* The header checks of tape_cxtb_check, by the same names (tools/check-l0.cx compares them). */
+static const char *l0_header(uint32_t target, const u8 *h, uint64_t size, const u8 *key) {
+    static const u8 fixed[8] = {1, 0, 0, 0, 7, 0, 0, 0};
+    if (memcmp(h, "CXTB", 4)) return "magic";
+    if (h[4] != 2 || h[5]) return "version";
+    if (h[6] != (target & 255) || h[7] != (target >> 8 & 255)) return "target";
+    if ((h[12] & 4) != 4) return "hosted";
+    u8 sz[8];
+    for (int i = 0; i < 8; i++) sz[i] = (u8)(size >> (8 * i));
+    if (memcmp(h + 8, fixed, 8) || memcmp(h + 16, sz, 8) || h[92] || h[93] || h[94] || h[95]) return "header";
+    return memcmp(h + 128, key, 32) ? "key" : 0;
+}
+
+int l0_refusal_code(const char *why) {
+    return !strcmp(why, "key") ? 6 : !strcmp(why, "digest") ? 5 : !strncmp(why, "file", 4) ? 3 : 4;
+}
+
+/* Map an image and return its entry, or 0 with *WHY.
+ * With IMG, a caller-owned private buffer of SIZE bytes: always hash it, and copy the code from
+ * the bytes hashed.  Without IMG, F is an image whose stamp matched (l0_load): only its header, relocations and
+ * data are read, text and read-only data are mapped from F ("unmappable" when the OS layer cannot). */
+void *l0_map_image(L0Image *ctx, u8 *img, void *f, uint64_t size, const u8 *key, const char **why, const u8 *stamped) {
+    int64_t t1 = l0_table.mono_ns();
+    u8 hdr[192], digest[32], *relbuf = 0;
+    if (size < 192) { *why = "header"; return 0; }
+    if (img) memcpy(hdr, img, 192);
+    else if (ctx->read_at(f, hdr, 192, 0)) { *why = "file"; return 0; }
+    if ((*why = l0_header(ctx->target, hdr, size, key))) return 0;
+    if (!img && memcmp(hdr + 96, stamped, 32)) { *why = "unmappable"; return 0; }
+    if (img) {
+        /* The digest covers [0,96) and [128,size).  Slide the first 96 bytes up against the key so that the
+         * covered bytes are contiguous in the private buffer; the header is kept in HDR. */
+        memmove(img + 32, img, 96);
+        l0_sha(img + 32, size - 32, digest);
+        if (memcmp(digest, hdr + 96, 32)) { *why = "digest"; return 0; }
+    }
+    int64_t t2 = l0_table.mono_ns();
+
+    uint64_t text = l0_r32(hdr + 24), tn = l0_r32(hdr + 28), ro = l0_r32(hdr + 32), rn = l0_r32(hdr + 36);
+    uint64_t da = l0_r32(hdr + 40), dn = l0_r32(hdr + 44), bss = l0_r32(hdr + 48), got = l0_r32(hdr + 52);
+    uint64_t rel = l0_r32(hdr + 56), nrel = l0_r32(hdr + 60);
+    if (!tn || text < 192 || ((text | ro | da) & 0x3fff) || text + tn > size || ro + rn > size || da + dn > size ||
+        rel + nrel * 16 > size || nrel != got) {
+        *why = "header-layout";
+        return 0;
+    }
+    uint64_t ts = l0_page(tn ? tn : 1), rs = l0_page(rn ? rn : 1), g = (dn + bss + 7) & ~(uint64_t)7;
+    uint64_t span = ts + rs + l0_page(g + got * 8 + 16);
+    if (!img) relbuf = image_alloc(ctx, nrel * 16);
+    u8 *base = ctx->reserve ? ctx->reserve(span, ts, rs) : image_alloc(ctx, span);
+    if (!base) {
+        const char msg[] = "L0_REFUSED CXL0-no-exec-memory: cannot reserve image\n";
+        l0_table.write_err(msg, sizeof msg - 1);
+        l0_table.exit(7);
+    }
+    u8 *rw = base + ts + rs;
+    const u8 *rels = img ? img + rel : 0;
+    if (img) {
+        memcpy(base + ts, img + ro, rn);
+        memcpy(rw, img + da, dn);
+    } else {
+        /* the file whose identity matched the stamp: nothing else is opened in between */
+        if (l0_table.map_image(f, base, ts, text, rn ? rs : 0, ro) || ctx->read_at(f, rw, dn, da) ||
+            ctx->read_at(f, relbuf, nrel * 16, rel)) {
+            ctx->release();
+            l0_table.unmap(relbuf, l0_page(nrel ? nrel * 16 : 1));
+            *why = "unmappable";
+            return 0;
+        }
+        rels = relbuf;
+    }
+    for (uint64_t i = 0; i < nrel; i++) {
+        const u8 *r = rels + 16 * i;
+        uint64_t at = l0_r32(r);
+        int64_t add = (int32_t)l0_r32(r + 12);
+        if (r[4] != 4 || r[5] > 3 || r[6] != 1 || r[7] || at + 8 > got * 8) {
+            if (relbuf) l0_table.unmap(relbuf, l0_page(nrel * 16));
+            if (ctx->release) ctx->release();
+            else l0_table.unmap(base, span);
+            *why = "header-relocation";
+            return 0;
+        }
+        u8 *sec = r[5] == 0 ? base : r[5] == 1 ? base + ts : r[5] == 2 ? rw : rw + dn;
+        uint64_t v = (uint64_t)(uintptr_t)(sec + add);
+        memcpy(rw + g + at, &v, 8);
+    }
+    if (relbuf) l0_table.unmap(relbuf, l0_page(nrel ? nrel * 16 : 1));
+    if (ctx->publish) {
+        base = ctx->publish(tn, img ? img + text : 0);
+        if (!base) ctx->release();
+    } else {
+        memcpy(base, img + text, tn);
+        if (l0_table.seal(base, ts, base + ts, rs)) {
+            l0_table.unmap(base, span);
+            base = 0;
+        } else l0_table.icache(base, tn);
+    }
+    if (!base) {
+        const char msg[] = "L0_REFUSED CXL0-no-exec-memory: this host does not let written code become executable\n";
+        l0_table.write_err(msg, sizeof msg - 1);
+        l0_table.exit(7);
+    }
+    ctx->hash_ns += t2 - t1;
+    ctx->map_ns += l0_table.mono_ns() - t2;
+    return base;
+}

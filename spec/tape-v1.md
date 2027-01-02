@@ -39,7 +39,7 @@ of the file. Section payloads start on 8-byte boundaries; padding bytes MUST be 
 | 0 | 8 | `magic` | `"UTAPEBIN"` |
 | 8 | 2 | `major` | `1` (any other value MUST be rejected) |
 | 10 | 2 | `minor` | `2` (minor 0/1 MUST be rejected as truncated) |
-| 12 | 2 | `opset` | `1`, `2`, or `3`; a writer uses the lowest opset that includes every opcode in the tape |
+| 12 | 2 | `opset` | `1`, `2`, `3` or `4`; a writer uses the lowest opset that includes every opcode in the tape |
 | 14 | 2 | `flags` | `0` (unknown flag bits MUST be rejected) |
 | 16 | 4 | `target` | `0` (ISA-neutral tape; non-zero MUST be rejected) |
 | 20 | 4 | `section_count` | Number of 24-byte directory entries following header |
@@ -65,7 +65,7 @@ Each record begins with a 1-byte `kind`:
 - `0` (`label`): `ULEB128 name_idx`
 - `1` (`.str`): `ULEB128 name_idx`, `ULEB128 const_idx`
 - `2` (`.bss`): `ULEB128 name_idx`, `ULEB128 byte_size` (<= 2^63-1)
-- `3` (`insn`): `u8 opcode` (`0..71` in opset 1, `0..73` in opset 2, `0..75` in opset 3), followed by operands per `facts/tape-opset1.tsv`
+- `3` (`insn`): `u8 opcode` (`0..71` in opset 1, `0..73` in opset 2, `0..75` in opset 3, `0..77` in opset 4), followed by operands per `facts/tape-opset1.tsv`
 - `4` (`.global`): `ULEB128 name_idx`
 - `5` (`.extern`): `ULEB128 name_idx`
 - `6` (`.unit_ver`): `ULEB128 version` (object version header = 2)
@@ -76,7 +76,7 @@ Each record begins with a 1-byte `kind`:
 ## 3. Opsets (`facts/tape-opset1.tsv`)
 
 Opcode numbers never change. Opset 2 adds `72 tpush` and `73 tpop`. Opset 3 adds `74 cvtdi32`
-and `75 cvtdu32`. A reader rejects instructions not in the recorded opset. Operand shape characters:
+and `75 cvtdu32`. Opset 4 adds `76 .chk` and `77 .chk2` (section 3.5). A reader rejects instructions not in the recorded opset. Operand shape characters:
 - `r`: virtual register `0..7`, packed two per byte (low nibble first; odd trailing high nibble `0xf`).
 - `i`: 1-byte sign kind (`0`=signed SLEB128, `1`=unsigned ULEB128) + shortest LEB128 64-bit value.
 - `L` / `s`: 1-byte kind (`0`=numeric, `1`=NAMES index) + shortest ULEB128.
@@ -137,6 +137,8 @@ complement modulo 2^64. Unless noted a register holds an untyped 64-bit value.
 | 70, 71 | `fsqrt64 fsqrt32` | square root, correctly rounded on the host instruction. |
 | 72, 73 | `tpush tpop` | expression stack, section 3.1. |
 | 74, 75 | `cvtdi32 cvtdu32` | binary64 to signed or unsigned 32-bit integer, with the same truncation and clamp and NaN rule as the 64-bit forms. Sign-extend or zero-extend the result, respectively. |
+| 76 | `.chk rB off w kind` | under `--check` only: check the `w` bytes at `rB + off` before the access that follows (section 3.5). No register or program memory changes. |
+| 77 | `.chk2 rS offS rD offD w` | under `--check` only: check a copy of `w` bytes (`w` 0: `r0` bytes) from `rS + offS` to `rD + offD` before its load (section 3.5). |
 
 Opcodes 32-36, 38-40 and 42-46 (`.hostcall .librarycall .libraryaddr .libraryfn .hostaddr .frame .arg
 .print .exit .sys .sys6 .argc .argv`) are numbered and shaped in the table but are not produced by the
@@ -181,6 +183,30 @@ Tapebin round trip with `tape encode|decode` (`src/cx_tape_codec_main.cx`): `.un
 `.gdef` and plain `.str`/`.bss` encode and decode to identical text. `.stdio`, `.jtab`, `.jtab_entry` and the
 four-token `.str name len:HEX text` are rejected by the encoder (`unknown opcode`). Not verified: macOS and
 Windows lowerers, real arm64 hardware, `.zero` and `.ld`/`.st` edge widths, `cvtud`/`cvtid` rounding.
+
+### 3.5 Checks of `--check` (`.chk`, `.chk2`)
+
+The C front end emits them only under `--check`, never in the functions of the checked allocator, for accesses whose base
+is not `r7` (the frame); in the C library the runtime adds, for its stores only. `kind` tells why the access is made: `0`
+value (a load whose value is used), `1` char (a load through a character type, or a record passed in a register), `2`
+rmw (the read of a bit-field before its store), `3` store (a store or `.zero`), `5` fill (`r0` bytes written when
+`r0 > 0`: `.memset` with its count in `r0`, or after a Linux system call that wrote `r0` bytes), `6` filled (the `w`
+bytes written when `r0` is 0: a record a system call filled); `w` is `1..512`. `.chk2` stands before a load and a
+store of the same width with nothing between them (a record copy, a byte copied by `unsigned char`); with `w` 0 it
+stands before `.memcpy` and its width is `r0`. A lowerer reads the range `__cxh_cr` (start, size, start of the
+shadow) of the checked allocator; an address outside it passes. Inside, a `.chk` of kind `0..3` and width 1, 2, 4 or
+8 whose shadow bytes are all `2` (written) passes at once; every other check, and every `.chk2` of width 0, calls
+`__tape_chk_slow`, a stub of the image that keeps every Tape register and calls
+`__cxh_chk_slow(a, b, w | kind << 16, r0)` (a pair has kind `4`). Shadow states: `0` no access, `1` given and never
+written, `2` written, `3` released; the allocator sets them when it gives out, releases and reuses a block, and
+`realloc` moves them with the bytes. `0` and `3` end the program with 120 for every kind and every byte of a range; a
+value load with no byte `2` is `heap-read-never-written`: 120 on a target of `facts/check-never-written-stop.tsv`,
+elsewhere a `cx-check: WARNING` line, after which its bytes count as written. A target has its row there when the sweep
+of `tools/check-never-written-sweep.cx` (the tests of `std/` and `pkgs/` under `--check` on that target) gives no
+report; the compiler holds the same targets. A store, fill or filled writes `2`; a
+pair puts the states of its source on its target, `2` where the source is outside the range. The x86_64 lowerer
+writes only `r10` and `r11`, the arm64 lowerer only `x9`, `x16` and `x17`; a body with a check is not a leaf. The
+wasm32 lowerer does not accept them.
 
 ## 4. Canonical Text & Strict Rejection
 

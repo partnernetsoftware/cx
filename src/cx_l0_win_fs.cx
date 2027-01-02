@@ -1,0 +1,485 @@
+#pragma cx module cx_l0_win_fs
+#pragma cx use cx_l0_win_api
+#pragma cx use cx_l0_win_contract
+#pragma cx use cx_l0_win_fd
+#pragma cx export wb_fs
+#pragma cx export wb_uid
+
+typedef unsigned short WChar;
+typedef unsigned char Octet;
+enum { DIR_ATTR = 16, REPARSE = 1024, BACKUP = 0x02000000, NOFOLLOW = 0x00200000,
+       READ_CONTROL_MASK = 0x20000, WRITE_DAC_MASK = 0x40000, MAX_WPATH = 32768 };
+
+static void fs_close(void *h) {
+    int (*fn)(void *) = (int (*)(void *))wb_api("CloseHandle");
+    fn(h);
+}
+static int fs_info(void *h, unsigned kind, void *p, unsigned n) {
+    int (*fn)(void *,unsigned,void *,unsigned) = (int (*)(void *,unsigned,void *,unsigned))wb_api("GetFileInformationByHandleEx");
+    return fn(h,kind,p,n);
+}
+static void *fs_adv(const char *name) {
+    static void *lib;
+    if (!lib) lib = LoadLibraryA("advapi32.dll");
+    void *p = lib ? GetProcAddress(lib,name) : 0;
+    if (!p) {
+        void (*stop)(unsigned) = (void (*)(unsigned))wb_api("ExitProcess");
+        stop(9);
+    }
+    return p;
+}
+
+/* TOKEN_USER keeps its SID in the same buffer. Query the thread before
+ * falling back to the process, and never fall back on access denied. */
+typedef struct { Octet *sid; unsigned attributes; Octet storage[80]; } FsUser;
+static long fs_user(FsUser *user) {
+    int (*thread)(void *,unsigned,int,void **) = (int (*)(void *,unsigned,int,void **))fs_adv("OpenThreadToken");
+    int (*process)(void *,unsigned,void **) = (int (*)(void *,unsigned,void **))fs_adv("OpenProcessToken");
+    int (*query)(void *,unsigned,void *,unsigned,unsigned *) = (int (*)(void *,unsigned,void *,unsigned,unsigned *))fs_adv("GetTokenInformation");
+    void *token = 0;
+    if (!thread((void *)-2,8,1,&token)) {
+        unsigned err = GetLastError();
+        if (err != 1008) return wb_errno(err);
+        if (!process((void *)-1,8,&token)) return wb_error();
+    }
+    unsigned n = 0;
+    long rc = query(token,1,user,sizeof *user,&n) ? 0 : wb_error();
+    fs_close(token);
+    return rc;
+}
+static unsigned sid_size(const Octet *sid) { return 8 + 4 * sid[1]; }
+static int sid_same(const Octet *a, const Octet *b) {
+    return a[1] == b[1] && !memcmp(a,b,sid_size(a));
+}
+static unsigned sid_id(const Octet *sid) {
+    unsigned id = 2166136261u;
+    for (unsigned i = 0; i < sid_size(sid); i++) id = (id ^ sid[i]) * 16777619u;
+    return id & 0x7fffffff;
+}
+long wb_uid(void) {
+    FsUser u = {0};
+    if (fs_user(&u)) {
+        void (*stop)(unsigned) = (void (*)(unsigned))wb_api("ExitProcess");
+        stop(9);
+    }
+    return sid_id(u.sid);
+}
+
+/* Absolute SECURITY_DESCRIPTOR and SECURITY_ATTRIBUTES. Windows has no
+ * POSIX owning group class: represent modes with identical group/other
+ * rights, never granting Everyone a right denied to the owner. */
+typedef struct {
+    Octet revision, zero;
+    WChar control;
+    void *owner, *group, *sacl, *dacl;
+} FsDescriptor;
+typedef struct { unsigned length; FsDescriptor *sd; int inherit; } FsAttributes;
+typedef struct {
+    FsAttributes sa;
+    FsDescriptor sd;
+    FsUser user;
+    unsigned acl[32];
+} FsPolicy;
+static unsigned fs_rights(unsigned bits) {
+    return (bits & 4 ? 0x120089 : 0) | (bits & 2 ? 0x120116 : 0) | (bits & 1 ? 0x1200a0 : 0);
+}
+static unsigned fs_allow(unsigned *ace, unsigned mask, const Octet *sid) {
+    unsigned n = sid_size(sid);
+    ace[0] = (n + 8) << 16;
+    ace[1] = mask;
+    memcpy(ace + 2,sid,n);
+    return 2 + n / 4;
+}
+static long fs_policy(FsPolicy *p, long mode, int dir) {
+    static const Octet world[12] = {1,1,0,0,0,0,0,1,0,0,0,0};
+    unsigned owner = (mode >> 6) & 7, other = mode & 7;
+    if ((mode & ~0777L) || ((mode >> 3) & 7) != other || (other & ~owner)) return -95;
+    long rc = fs_user(&p->user);
+    if (rc) return rc;
+    unsigned rights = fs_rights(owner) | READ_CONTROL_MASK | WRITE_DAC_MASK | 0x10080;
+    if (dir && (owner & 2)) rights |= 64;
+    unsigned len = 2 + fs_allow(p->acl + 2,rights,p->user.sid);
+    if (other) len += fs_allow(p->acl + len,fs_rights(other),world);
+    p->acl[0] = 2 | (len << 18);
+    p->acl[1] = other ? 2 : 1;
+    p->sd.revision = 1;
+    p->sd.control = 0x1004; /* SE_DACL_PROTECTED | SE_DACL_PRESENT */
+    p->sd.owner = p->user.sid;
+    p->sd.dacl = p->acl;
+    p->sa.length = sizeof p->sa;
+    p->sa.sd = &p->sd;
+    return 0;
+}
+static unsigned fs_bits(unsigned rights) {
+    if (rights & 0x10000000) return 7;
+    return (rights & 0x80000001u ? 4 : 0) | (rights & 0x40000006 ? 2 : 0) | (rights & 0x20000020 ? 1 : 0);
+}
+/* For arbitrary inherited ACLs err on the side of reporting exposure.
+ * Only a full SID match can produce the effective uid. For chmod compare
+ * the actual ACEs, not the necessarily lossy stat representation. */
+static long fs_acl(void *h, unsigned *mode, unsigned *uid, FsPolicy *expected, int verify) {
+    unsigned (*get)(void *,unsigned,unsigned,void **,void **,void **,void **,void **) = (unsigned (*)(void *,unsigned,unsigned,void **,void **,void **,void **,void **))fs_adv("GetSecurityInfo");
+    void *(*drop)(void *) = (void *(*)(void *))wb_api("LocalFree");
+    FsUser u = {0};
+    long rc = expected ? 0 : fs_user(&u);
+    if (rc) return rc;
+    void *owner = 0, *acl = 0, *sd = 0;
+    unsigned err = get(h,1,5,&owner,0,&acl,0,&sd);
+    if (err) return wb_errno(err);
+    if (!owner) rc = -13;
+    else if (expected) {
+        unsigned n = expected->acl[0] >> 16;
+        if (!sid_same(owner,expected->user.sid)) rc = -1;
+        else if (verify && (!acl || ((WChar *)acl)[1] != n || memcmp(acl,expected->acl,n) ||
+                            !(((WChar *)sd)[1] & 0x1000))) rc = -13;
+    } else {
+        *uid = sid_id(owner) | (sid_same(owner,u.sid) ? 0 : 0x80000000u);
+        unsigned mine = 0, others = 0, deny = 0;
+        if (!acl) { mine = 7; others = 7; }
+        else {
+            Octet *ace = (Octet *)acl + 8;
+            unsigned count = ((WChar *)acl)[2];
+            for (unsigned i = 0; i < count; i++) {
+                unsigned mask = ((unsigned *)ace)[1];
+                if (!(ace[1] & 8)) {
+                    if (ace[0] == 1) deny |= fs_bits(mask);
+                    else if (ace[0] != 0) others |= 7;
+                    else if (sid_same(owner,ace + 8)) mine |= fs_bits(mask);
+                    else {
+                        others |= fs_bits(mask);
+                        if (mask & 0xd0150) others |= 2;
+                    }
+                }
+                ace += ((WChar *)ace)[1];
+            }
+        }
+        *mode |= ((mine & ~deny) << 6) | (others << 3) | others;
+    }
+    drop(sd);
+    return rc;
+}
+static long fs_chmod(void *h, long mode, int dir) {
+    FsPolicy policy = {0};
+    long rc = fs_policy(&policy,mode,dir);
+    if (rc) return rc;
+    rc = fs_acl(h,0,0,&policy,0);
+    if (rc) return rc;
+    unsigned (*set)(void *,unsigned,unsigned,void *,void *,void *,void *) = (unsigned (*)(void *,unsigned,unsigned,void *,void *,void *,void *))fs_adv("SetSecurityInfo");
+    unsigned err = set(h,1,0x80000004u,0,0,policy.acl,0);
+    if (err) return wb_errno(err);
+    return fs_acl(h,0,0,&policy,1);
+}
+
+static long fs_path(long fd, const char *name, WChar **result) {
+    if (!name) return -14;
+    if (!*name) return -2;
+    WChar *path = wb_wide(name);
+    if (!path) return -84;
+    unsigned n = 0;
+    while (path[n]) {
+        if (path[n] == '/') path[n] = '\\';
+        n++;
+    }
+    if ((int)fd == -100 || path[0] == '\\' || path[1] == ':') {
+        *result = path;
+        return 0;
+    }
+    void *h = wb_handle(fd);
+    long rc = 0;
+    unsigned attr[2] = {0};
+    if (h == (void *)-1) rc = -9;
+    else if (!fs_info(h,9,attr,sizeof attr) || !(attr[0] & DIR_ATTR)) rc = -20;
+    if (rc) { free(path); return rc; }
+    unsigned (*final)(void *,WChar *,unsigned,unsigned) = (unsigned (*)(void *,WChar *,unsigned,unsigned))wb_api("GetFinalPathNameByHandleW");
+    unsigned cap = final(h,0,0,0);
+    if (!cap) rc = wb_error();
+    else if (cap > MAX_WPATH || n >= MAX_WPATH - cap) rc = -36;
+    if (rc) { free(path); return rc; }
+    WChar *base = malloc((cap + n + 1) * sizeof(WChar));
+    if (!base) { free(path); return -12; }
+    unsigned len = final(h,base,cap,0);
+    if (!len) rc = wb_error();
+    else if (len >= cap) rc = -36;
+    else {
+        /* Remove the Win32 verbatim prefix so . and .. retain meaning. */
+        unsigned start = 0;
+        if (len >= 4 && base[2] == '?') {
+            start = 4;
+            if (len >= 8 && base[4] == 'U' && base[5] == 'N' && base[6] == 'C') {
+                start = 6;
+                base[6] = '\\';
+            }
+        }
+        len -= start;
+        if (start) memmove(base,base + start,len * 2);
+        if (len && base[len-1] != '\\') base[len++] = '\\';
+        memcpy(base + len,path,(n + 1) * 2);
+        *result = base;
+    }
+    free(path);
+    if (rc) free(base);
+    return rc;
+}
+static long fs_cwd(char *buf, long size) {
+    unsigned (*cwd)(unsigned,WChar *) = (unsigned (*)(unsigned,WChar *))wb_api("GetCurrentDirectoryW");
+    unsigned cap = cwd(0,0);
+    if (!cap) return wb_error();
+    WChar *w = malloc(cap * 2);
+    if (!w) return -12;
+    unsigned n = cwd(cap,w);
+    long rc = n ? 0 : wb_error();
+    if (n >= cap) rc = -34;
+    if (!rc) {
+        char *s = wb_utf8(w);
+        if (!s) rc = -84;
+        else {
+            rc = strlen(s) + 1;
+            if (rc > size) rc = -34;
+            else if (!buf) rc = -14;
+            else memcpy(buf,s,rc);
+            free(s);
+        }
+    }
+    free(w);
+    return rc;
+}
+static void fs_time(long *dst, long ticks) {
+    long sec = ticks / 10000000, sub = ticks % 10000000;
+    if (sub < 0) { sub += 10000000; sec--; }
+    dst[0] = sec - 11644473600L;
+    dst[1] = sub * 100;
+}
+static long fs_stat(void *h, long *out) {
+    if (!out) return -14;
+    unsigned (*type)(void *) = (unsigned (*)(void *))wb_api("GetFileType");
+    int (*identity)(void *,unsigned *) = (int (*)(void *,unsigned *))wb_api("GetFileInformationByHandle");
+    long st[18] = {0};
+    unsigned kind = type(h);
+    if (!kind) return wb_error();
+    st[2] = 1;
+    st[7] = 4096;
+    if (kind == 2 || kind == 3) {
+        st[3] = kind == 2 ? 0020666 : 0010600;
+        ((unsigned *)st)[7] = wb_uid();
+    } else {
+        long basic[5] = {0}, standard[3] = {0};
+        unsigned id[13] = {0};
+        if (!fs_info(h,0,basic,sizeof basic) || !fs_info(h,1,standard,sizeof standard) || !identity(h,id)) return wb_error();
+        st[0] = id[7];
+        st[1] = ((uint64_t)id[11] << 32) | id[12];
+        st[2] = id[10];
+        st[3] = basic[4] & REPARSE ? 0120000 : basic[4] & DIR_ATTR ? 0040000 : 0100000;
+        st[6] = standard[1];
+        st[8] = ((uint64_t)standard[0] + 511) / 512;
+        fs_time(st + 9,basic[1]);
+        fs_time(st + 11,basic[2]);
+        fs_time(st + 13,basic[3]);
+        long rc = fs_acl(h,(unsigned *)st + 6,(unsigned *)st + 7,0,0);
+        if (rc) return rc;
+    }
+    memcpy(out,st,sizeof st);
+    return 0;
+}
+
+/* FileIdBothDirectoryInfo returns a whole batch even for a one-record
+ * guest buffer. Retain the unconsumed suffix with the open description. */
+typedef struct { long offset; unsigned pos; int state; Octet batch[65536]; } FsCursor;
+static long fs_dents(long fd, Octet *out, long size) {
+    void *h = wb_handle(fd);
+    if (h == (void *)-1) return -9;
+    if (!out) return -14;
+    if (size <= 0 || size > INT_MAX) return -22;
+    void **slot = wb_cursor(fd);
+    if (!slot) return -9;
+    if (!*slot) {
+        unsigned attr[2] = {0};
+        if (!fs_info(h,9,attr,sizeof attr) || !(attr[0] & DIR_ATTR)) return -20;
+        *slot = malloc(sizeof(FsCursor));
+        if (!*slot) return -12;
+        FsCursor *fresh = *slot;
+        fresh->state = 0;
+        fresh->offset = 0;
+    }
+    FsCursor *cur = *slot;
+    long used = 0;
+    while (cur->state >= 0) {
+        if (!cur->state) {
+            if (used) break;
+            if (!fs_info(h,10,cur->batch,sizeof cur->batch)) {
+                unsigned err = GetLastError();
+                if (err != 18) return wb_errno(err);
+                cur->state = -1;
+                break;
+            }
+            cur->pos = 0;
+            cur->state = 1;
+        }
+        Octet *p = cur->batch + cur->pos;
+        unsigned next = *(unsigned *)p, bytes = *(unsigned *)(p + 60), attr = *(unsigned *)(p + 56);
+        WChar name[256] = {0};
+        if ((bytes & 1) || bytes >= sizeof name) return used ? used : -36;
+        memcpy(name,p + 104,bytes);
+        char *s = wb_utf8(name);
+        if (!s) return used ? used : -84;
+        long n = strlen(s) + 1;
+        long len = (19 + n + 7) & ~7L;
+        if (len > size - used) { free(s); return used ? used : -22; }
+        Octet *rec = out + used;
+        memcpy(rec,p + 96,8);
+        cur->offset++;
+        memcpy(rec + 8,&cur->offset,8);
+        rec[16] = len;
+        rec[17] = len >> 8;
+        rec[18] = attr & REPARSE ? 10 : attr & DIR_ATTR ? 4 : 8;
+        memcpy(rec + 19,s,n);
+        memset(rec + 19 + n,0,len - 19 - n);
+        free(s);
+        used += len;
+        if (next) cur->pos += next;
+        else cur->state = 0;
+    }
+    return used;
+}
+static long fs_link(void *h, char *out, long size) {
+    if (size <= 0) return -22;
+    if (!out) return -14;
+    int (*io)(void *,unsigned,void *,unsigned,void *,unsigned,unsigned *,void *) = (int (*)(void *,unsigned,void *,unsigned,void *,unsigned,unsigned *,void *))wb_api("DeviceIoControl");
+    WChar *data = malloc(16386);
+    if (!data) return -12;
+    unsigned got = 0;
+    long rc = -22;
+    if (!io(h,0x900a8,0,0,data,16384,&got,0)) rc = wb_error();
+    else if (got >= 16) {
+        unsigned tag = *(unsigned *)data;
+        unsigned start = tag == 0xa000000cu ? 20 : tag == 0xa0000003u ? 16 : 0;
+        unsigned off = data[7] ? data[6] : data[4], len = data[7] ? data[7] : data[5];
+        if (start && len && !((off | len) & 1) && start + off + len <= got) {
+            WChar *target = data + (start + off) / 2;
+            target[len / 2] = 0;
+            if (len >= 8 && target[0] == '\\' && target[1] == '?' && target[2] == '?' && target[3] == '\\') target += 4;
+            char *s = wb_utf8(target);
+            if (!s) rc = -84;
+            else {
+                rc = strlen(s);
+                if (rc > size) rc = size;
+                memcpy(out,s,rc);
+                free(s);
+            }
+        }
+    }
+    free(data);
+    return rc;
+}
+static void *fs_create(WChar *path, unsigned access, FsAttributes *sa, unsigned disposition, unsigned flags) {
+    void *(*fn)(WChar *,unsigned,unsigned,void *,unsigned,unsigned,void *) = (void *(*)(WChar *,unsigned,unsigned,void *,unsigned,unsigned,void *))wb_api("CreateFileW");
+    return fn(path,access,7,sa,disposition,flags,0);
+}
+static long fs_open(WChar *path, long flags, long mode) {
+    if ((flags & ~(3L|64|128|256|512|1024|2048|32768|65536|131072|524288)) || (flags & 3) == 3) return -22;
+    if ((flags & 65536) && (flags & 64)) return -22;
+    if ((flags & 512) && !(flags & 3)) return -22;
+    unsigned access = (flags & 3) == 1 ? 0 : 0x80000000u;
+    if (flags & 3) access |= 0x40000000;
+    unsigned creation = 3;
+    FsPolicy policy = {0};
+    if (flags & 64) {
+        /* Use a fixed 0022 creation mask, independent of the host CRT. */
+        long rc = fs_policy(&policy,mode & ~0022L,0);
+        if (rc) return rc;
+        creation = flags & 128 ? 1 : 4;
+    }
+    unsigned attrs = BACKUP | (flags & 131072 ? NOFOLLOW : 0);
+    void *h = fs_create(path,access,creation == 3 ? 0 : &policy.sa,creation,attrs);
+    if (h == (void *)-1) return wb_error();
+    unsigned attr[2] = {0};
+    long rc = 0;
+    if (flags & (65536|131072)) {
+        if (!fs_info(h,9,attr,sizeof attr)) rc = wb_error();
+        else if ((flags & 131072) && (attr[0] & REPARSE)) rc = -40;
+        else if ((flags & 65536) && !(attr[0] & DIR_ATTR)) rc = -20;
+    }
+    /* A truncating CreateFile would modify the object before nofollow. */
+    if (!rc && (flags & 512)) {
+        int (*truncate_file)(void *) = (int (*)(void *))wb_api("SetEndOfFile");
+        if (!truncate_file(h)) rc = wb_error();
+    }
+    if (!rc) return wb_adopt(h,flags);
+    fs_close(h);
+    return rc;
+}
+static long fs_at(unsigned op, WChar *path, long c, long d) {
+    if (op == 257) return fs_open(path,c,d);
+    if (op == 258) {
+        FsPolicy policy = {0};
+        long rc = fs_policy(&policy,c & ~0022L,1);
+        if (rc) return rc;
+        int (*make)(WChar *,void *) = (int (*)(WChar *,void *))wb_api("CreateDirectoryW");
+        return make(path,&policy.sa) ? 0 : wb_error();
+    }
+    if (op == 264) {
+        WChar *target = 0;
+        long rc = fs_path(c,(char *)d,&target);
+        if (rc) return rc;
+        int (*move)(WChar *,WChar *,unsigned) = (int (*)(WChar *,WChar *,unsigned))wb_api("MoveFileExW");
+        rc = move(path,target,1) ? 0 : wb_error();
+        free(target);
+        return rc;
+    }
+    unsigned access = 0, flags = BACKUP;
+    if (op == 262) {
+        if (d & ~(256L|2048|4096)) return -22;
+        if (d & 256) flags |= NOFOLLOW;
+        access = READ_CONTROL_MASK | 128;
+    } else if (op == 263) {
+        if (c & ~512L) return -22;
+        flags |= NOFOLLOW;
+        access = 0x10080;
+    } else if (op == 267) flags |= NOFOLLOW;
+    else if (op == 268) access = READ_CONTROL_MASK | WRITE_DAC_MASK | 128;
+    else if (op == 269) {
+        if (c & ~7L) return -22;
+        access = (c & 4 ? 1 : 0) | (c & 2 ? 2 : 0) | (c & 1 ? 32 : 0);
+    } else return -38;
+    void *h = fs_create(path,access,0,3,flags);
+    if (h == (void *)-1) return wb_error();
+    long rc = 0;
+    unsigned attr[2] = {0};
+    if (op == 262) rc = fs_stat(h,(long *)c);
+    else if (op == 267) rc = fs_link(h,(char *)c,d);
+    else if (op != 269) {
+        if (!fs_info(h,9,attr,sizeof attr)) rc = wb_error();
+        else if (op == 268) rc = fs_chmod(h,c,attr[0] & DIR_ATTR);
+        else {
+            int dir = (attr[0] & DIR_ATTR) && !(attr[0] & REPARSE);
+            if (c && !dir) rc = -20;
+            else if (!c && dir) rc = -21;
+            else {
+                int (*dispose)(void *,unsigned,void *,unsigned) = (int (*)(void *,unsigned,void *,unsigned))wb_api("SetFileInformationByHandle");
+                int remove = 1;
+                if (!dispose(h,4,&remove,sizeof remove)) rc = wb_error();
+            }
+        }
+    }
+    fs_close(h);
+    return rc;
+}
+long wb_fs(unsigned op, long a, long b, long c, long d, long e, long f) {
+    if (op == 79) return fs_cwd((char *)a,b);
+    if (op == 107) return wb_uid();
+    if (op == 217) return fs_dents(a,(Octet *)b,c);
+    if (op == 5 || (op == 262 && (d & 4096) && b && !*(char *)b)) {
+        if (op == 262 && (d & ~(256L|2048|4096))) return -22;
+        if (op == 262 && (int)a == -100) b = (long)".";
+        else {
+            void *h = wb_handle(a);
+            void *buf = (void *)(op == 5 ? b : c);
+            return h == (void *)-1 ? wb_memstat(a,buf) : fs_stat(h,buf);
+        }
+    }
+    WChar *path = 0;
+    long rc = fs_path(a,(char *)b,&path);
+    if (rc) return rc;
+    rc = fs_at(op,path,c,d);
+    free(path);
+    return rc;
+}

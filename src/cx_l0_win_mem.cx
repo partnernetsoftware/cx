@@ -1,0 +1,264 @@
+#pragma cx module cx_l0_win_mem
+#pragma cx use cx_l0_win_api
+#pragma cx use cx_l0_win_fd
+#pragma cx export wb_mem
+#pragma cx export wb_mono
+
+/* Only mappings made by the wire belong here, never the launcher or image.
+ * A file view can start before the requested offset; hide that prefix. */
+typedef struct WbMap {
+    struct WbMap *next;
+    long addr, span, capacity;
+    void *view;
+    unsigned protection, file_mode;
+} WbMap;
+static WbMap *maps;
+static long page_size, granularity;
+static void *(*allocate)(void *, size_t, unsigned, unsigned);
+static int (*discard)(void *, size_t, unsigned);
+static int (*protect)(void *, size_t, unsigned, unsigned *);
+static int (*unview)(void *);
+
+static void memory_init(void) {
+    struct { unsigned cpu, page; void *lo, *hi; size_t mask; unsigned count, type, unit, version; } info = {0};
+    void (*system_info)(void *) = (void (*)(void *))wb_api("GetSystemInfo");
+    system_info(&info);
+    page_size = info.page;
+    granularity = info.unit;
+    allocate = (void *(*)(void *,size_t,unsigned,unsigned))wb_api("VirtualAlloc");
+    discard = (int (*)(void *,size_t,unsigned))wb_api("VirtualFree");
+    protect = (int (*)(void *,size_t,unsigned,unsigned *))wb_api("VirtualProtect");
+    unview = (int (*)(void *))wb_api("UnmapViewOfFile");
+}
+
+static long rounded(long n, long unit) {
+    if (n <= 0 || n > 0x7fffffffffffffffL - (unit - 1)) return 0;
+    return (n + (unit - 1)) & -unit;
+}
+
+static unsigned permission(long prot) {
+    if (prot & 4) return 0x20; /* executable pages are never writable */
+    if (prot & 2) return 4;
+    return prot ? 2 : 1;
+}
+
+/* Reserve through the next allocation boundary for small in-place grows. */
+static long anonymous(long span, unsigned mode, long capacity) {
+    if (!capacity) return -12;
+    void *base = allocate(0, capacity, 0x2000, 1);
+    if (!base) return wb_error();
+    if (allocate(base, span, 0x1000, mode)) return (long)base;
+    long err = wb_error();
+    discard(base, 0, 0x8000);
+    return err;
+}
+
+static long file_view(WbMap *m, long fd, long off, long len, long flags) {
+    if (off < 0 || off % page_size) return -22;
+    void *h = wb_handle(fd);
+    if (h == (void *)-1) return -9;
+    int (*size)(void *,long *) = (int (*)(void *,long *))wb_api("GetFileSizeEx");
+    long bytes = 0;
+    if (!size(h, &bytes)) return wb_error();
+    if (off > bytes || len > bytes - off) return -22;
+    long skip = off % granularity;
+    long start = off - skip;
+    unsigned mode = 2, access = 4; /* PAGE_READONLY, FILE_MAP_READ */
+    if (m->protection == 4) {
+        mode = flags == 2 ? 8 : 4; /* WRITECOPY for private views */
+        access = flags == 2 ? 1 : 2;
+    }
+    void *(*section)(void *,void *,unsigned,unsigned,unsigned,void *) =
+        (void *(*)(void *,void *,unsigned,unsigned,unsigned,void *))wb_api("CreateFileMappingW");
+    void *(*view)(void *,unsigned,unsigned,unsigned,size_t) =
+        (void *(*)(void *,unsigned,unsigned,unsigned,size_t))wb_api("MapViewOfFile");
+    int (*close_handle)(void *) = (int (*)(void *))wb_api("CloseHandle");
+    void *object = section(h, 0, mode, 0, 0, 0);
+    if (!object) return wb_error();
+    void *base = view(object, access, (unsigned)(start >> 32), (unsigned)start, len + skip);
+    long err = base ? 0 : wb_error();
+    close_handle(object);
+    if (!base) return err;
+    long addr = (long)base + skip;
+    unsigned old = 0;
+    if ((skip && !protect(base, skip, 1, &old)) ||
+        (m->protection == 1 && !protect((void *)addr, m->span, 1, &old))) {
+        err = wb_error();
+        unview(base);
+        return err;
+    }
+    m->view = base;
+    m->file_mode = mode;
+    return addr;
+}
+
+static long map_new(long len, long prot, long flags, long fd, long off) {
+    long span = rounded(len, page_size);
+    if (!span) return -22;
+    int anon = flags == 34 || flags == 0x4022;
+    if (anon && (fd != -1 || off)) return -22;
+    if (!anon && flags != 1 && flags != 2) return -22;
+    if (!anon && (prot & 4)) return -13;
+    WbMap *m = calloc(1, sizeof(WbMap));
+    if (!m) return -12;
+    m->span = span;
+    m->protection = permission(prot);
+    if (anon) {
+        m->capacity = rounded(span, granularity);
+        m->addr = anonymous(span, m->protection, m->capacity);
+    } else m->addr = file_view(m, fd, off, len, flags);
+    long addr = m->addr;
+    if (addr < 0) free(m);
+    else { m->next = maps; maps = m; }
+    return addr;
+}
+
+static long set_mode(long addr, long span, unsigned mode) {
+    unsigned old = 0;
+    if (!protect((void *)addr, span, mode, &old)) return wb_error();
+    if (mode == 0x20) {
+        int (*flush)(void *,void *,size_t) = (int (*)(void *,void *,size_t))wb_api("FlushInstructionCache");
+        if (!flush((void *)-1, (void *)addr, span)) return wb_error();
+    }
+    return 0;
+}
+
+static long change(WbMap *m, long addr, long span, long prot) {
+    unsigned mode = permission(prot);
+    if (m->view) {
+        if ((prot & 4) || (mode == 4 && m->file_mode == 2)) return -13;
+        if (mode == 4) mode = m->file_mode;
+    }
+    long err = set_mode(addr, span, mode);
+    /* Zero means mixed: never memcpy across a potentially inaccessible page.
+     * A failed cache flush can leave the protection already changed. */
+    if (err && mode == 0x20) m->protection = 0;
+    if (err) return err;
+    if (span == m->span) m->protection = mode;
+    else if (mode != m->protection) m->protection = 0;
+    return 0;
+}
+
+static long resize(WbMap *m, long len, long flags) {
+    long span = rounded(len, page_size);
+    if (!span || (flags & ~1L) || m->view || !m->protection) return -22;
+    long addr = m->addr;
+    if (span < m->span) {
+        if (!discard((void *)(addr + span), m->span - span, 0x4000)) return wb_error();
+    } else if (span > m->span && span <= m->capacity) {
+        if (!allocate((void *)(addr + m->span), span - m->span, 0x1000, m->protection)) return wb_error();
+    } else if (span > m->capacity) {
+        if (!flags) return -12;
+        if (m->protection == 1) return -13;
+        long cap = rounded(span, granularity);
+        long dest = anonymous(span, 4, cap);
+        if (dest < 0) return dest;
+        memcpy((void *)dest, (void *)addr, m->span);
+        if (m->protection != 4) {
+            long err = set_mode(dest, span, m->protection);
+            if (err) {
+                discard((void *)dest, 0, 0x8000);
+                return err;
+            }
+        }
+        if (!discard((void *)addr, 0, 0x8000)) {
+            long err = wb_error();
+            discard((void *)dest, 0, 0x8000);
+            return err;
+        }
+        m->addr = dest;
+        m->capacity = cap;
+    }
+    m->span = span;
+    return m->addr;
+}
+
+long wb_mono(void) {
+    static long freq;
+    static int (*counter)(long *);
+    if (!freq) {
+        int (*frequency)(long *) = (int (*)(long *))wb_api("QueryPerformanceFrequency");
+        counter = (int (*)(long *))wb_api("QueryPerformanceCounter");
+        if (!frequency(&freq)) return wb_error();
+    }
+    long now = 0;
+    if (!counter(&now)) return wb_error();
+    if (freq <= 0 || freq > 9223372036L || now < 0 || now / freq > 9223372036L) return -75;
+    uint64_t ns = (uint64_t)(now / freq) * 1000000000 + now % freq * 1000000000 / freq;
+    return ns > 0x7fffffffffffffffUL ? -75 : (long)ns;
+}
+
+static long get_time(long clock_id, long out) {
+    if (clock_id != 0 && clock_id != 1) return -22;
+    if (!out) return -14;
+    long ts[2] = {0};
+    if (clock_id == 1) {
+        long ns = wb_mono();
+        if (ns < 0) return ns;
+        ts[0] = ns / 1000000000;
+        ts[1] = ns % 1000000000;
+    } else {
+        void (*precise)(long *) = (void (*)(long *))wb_api("GetSystemTimePreciseAsFileTime");
+        long ticks = 0;
+        precise(&ticks);
+        ts[0] = ticks / 10000000 - 11644473600L;
+        ts[1] = ticks % 10000000 * 100;
+    }
+    memcpy((void *)out, ts, sizeof ts);
+    return 0;
+}
+
+static long random_bytes(long buf, long len, long flags) {
+    if ((flags & ~3L) || len < 0) return -22;
+    if (!len) return 0;
+    if (buf <= 0 || len > 0x7fffffffffffffffL - buf) return -14;
+    static int (*generate)(void *,void *,unsigned,unsigned);
+    if (!generate) {
+        void *(*load)(const char *,void *,unsigned) = (void *(*)(const char *,void *,unsigned))wb_api("LoadLibraryExA");
+        void *lib = load("bcrypt.dll", 0, 0x800); /* LOAD_LIBRARY_SEARCH_SYSTEM32 */
+        if (!lib) return wb_error();
+        generate = (int (*)(void *,void *,unsigned,unsigned))GetProcAddress(lib, "BCryptGenRandom");
+        if (!generate) {
+            int (*unload)(void *) = (int (*)(void *))wb_api("FreeLibrary");
+            unload(lib);
+            return -38;
+        }
+    }
+    long done = 0;
+    while (done < len) {
+        unsigned n = len - done > 65536 ? 65536 : (unsigned)(len - done);
+        if (generate(0, (void *)(buf + done), n, 2) < 0) return done ? done : -5;
+        done += n;
+    }
+    return done;
+}
+
+long wb_mem(unsigned op, long a, long b, long c, long d, long e, long f) {
+    if (op == 228) return get_time(a, b);
+    if (op == 318) return random_bytes(a, b, c);
+    if (!page_size) memory_init();
+    if (op == 9 || op == 10) {
+        if (c & ~7L) return -22;
+        if ((c & 6) == 6) return -13;
+    }
+    if (op == 9) return a ? -22 : map_new(b, c, d, e, f);
+    long span = rounded(b, page_size);
+    if (!span || a <= 0 || a % page_size) return -22;
+    WbMap **link = &maps;
+    while (*link) {
+        WbMap *m = *link;
+        if (a >= m->addr && a - m->addr <= m->span - span) {
+            if (op == 10) return change(m, a, span, c);
+            if (a != m->addr || span != m->span) return -22;
+            if (op == 25) return resize(m, c, d);
+            if (op != 11) return -38;
+            int ok = m->view ? unview(m->view) : discard((void *)a, 0, 0x8000);
+            if (!ok) return wb_error();
+            *link = m->next;
+            free(m);
+            return 0;
+        }
+        link = &m->next;
+    }
+    return -22;
+}

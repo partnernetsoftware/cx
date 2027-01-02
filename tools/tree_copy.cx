@@ -1,0 +1,181 @@
+#pragma cx module tree_copy
+#pragma cx use sys.fs
+#pragma cx use sys.posix::sy_utimes
+#pragma cx export tree_copy
+#pragma cx export TREE_SKIP_GIT
+#pragma cx export TREE_SAFE_LINKS
+#pragma cx export TREE_KEEP_EXISTING
+#pragma cx export TREE_DIR_WRITE
+
+enum { TREE_SKIP_GIT = 1, TREE_SAFE_LINKS = 2, TREE_KEEP_EXISTING = 4, TREE_DIR_WRITE = 8 };
+enum { TREE_PATH = 4096 };
+
+struct CopyWalk {
+    char src[TREE_PATH], dst[TREE_PATH];
+    size_t root;
+    const char **exclude, **include;
+    int flags;
+};
+
+/* Safe-links is a lexical check from the link's containing directory, not a
+ * realpath test. A dangling relative link inside the transfer is still safe. */
+static int link_inside(const char *target, int depth) {
+    if (*target == '/') return 0;
+    for (const char *p = target; *p;) {
+        size_t n = strcspn(p, "/");
+        if (n == 2 && p[0] == '.' && p[1] == '.') {
+            if (!depth--) return 0;
+        } else if (n && (n != 1 || *p != '.')) depth++;
+        p += n;
+        p += *p == '/';
+    }
+    return 1;
+}
+
+static int selected(const char **paths, const char *name) {
+    size_t n = strlen(name);
+    int parent = 0;
+    for (; *paths; paths++) {
+        if (strncmp(*paths, name, n)) continue;
+        if (!(*paths)[n]) return 2;
+        if ((*paths)[n] == '/') parent = 1;
+    }
+    return parent;
+}
+
+static int metadata(const char *path, const sy_stat_t *st, int flags) {
+    int root = geteuid() == 0;
+    if (lchown(path, root ? st->uid : -1, st->gid) && (root || errno != EPERM)) return -errno;
+    if (st->kind == 'l') {
+        struct timespec ts[2] = {{st->atime, st->atime_ns % 1000000000L}, {st->mtime, st->mtime_ns % 1000000000L}};
+        if (ts[0].tv_nsec < 0) ts[0].tv_nsec += 1000000000L;
+        if (ts[1].tv_nsec < 0) ts[1].tv_nsec += 1000000000L;
+        return utimensat(AT_FDCWD, path, ts, AT_SYMLINK_NOFOLLOW) ? -errno : 0;
+    }
+    int mode = st->mode | (st->kind == 'd' && (flags & TREE_DIR_WRITE) ? 0200 : 0);
+    int rc = sy_chmod(path, mode);
+    long a = st->atime_ns % 1000000000L, m = st->mtime_ns % 1000000000L;
+    return rc ? rc : sy_utimes(path, st->atime, a < 0 ? a + 1000000000L : a,
+                               st->mtime, m < 0 ? m + 1000000000L : m);
+}
+
+static int copy_regular(const char *src, int out) {
+    int in = sy_open(src, O_RDONLY | O_NOFOLLOW | O_NONBLOCK, 0);
+    if (in < 0) return in;
+    sy_stat_t st = {0};
+    int rc = sy_fstat(in, &st);
+    if (!rc && st.kind != 'f') rc = -EINVAL;
+    char buf[32768];
+    while (!rc) {
+        long n = sy_read(in, buf, sizeof buf);
+        if (n == -EINTR) continue;
+        if (n <= 0) { rc = (int)n; break; }
+        rc = sy_write_all(out, buf, n);
+    }
+    sy_close(in);
+    return rc;
+}
+
+static int copy_leaf(struct CopyWalk *w, const sy_stat_t *st, int depth, int dst_dir) {
+    char link[TREE_PATH];
+    if (st->kind == 'l') {
+        long n = sy_readlink(w->src, link, sizeof link);
+        if (n < 0) return (int)n;
+        if (n >= sizeof link) return -ENAMETOOLONG;
+        link[n] = 0;
+        if ((w->flags & TREE_SAFE_LINKS) && !link_inside(link, depth - 1)) return 0;
+    } else if (st->kind != 'f' && st->kind != 'p') return -EINVAL;
+
+    /* Publish a new inode: never truncate a destination link or a hardlink to
+     * content outside the mirror. The temporary is in the destination directory. */
+    char tmp[TREE_PATH];
+    const char *slash = strrchr(w->dst, '/');
+    if (cx_fmt(tmp, sizeof tmp, "%.*s/.cx-copy.XXXXXX", (int)(slash - w->dst), w->dst)) return -ENAMETOOLONG;
+    int fd = mkstemp(tmp);
+    if (fd < 0) return -errno;
+    int rc = st->kind == 'f' ? copy_regular(w->src, fd) : 0;
+    int closed = sy_close(fd);
+    if (!rc) rc = closed;
+    if (!rc && st->kind != 'f') {
+        rc = sy_unlink(tmp);
+        if (!rc) rc = st->kind == 'l' ? sy_symlink(link, tmp) : sy_mkfifo(tmp, 0600);
+    }
+    if (!rc) rc = metadata(tmp, st, w->flags);
+    if (!rc && dst_dir) rc = sy_rmdir(w->dst);
+    if (!rc) rc = sy_rename(tmp, w->dst);
+    if (rc) sy_unlink(tmp);
+    return rc;
+}
+
+static int walk(struct CopyWalk *w, size_t src_len, size_t dst_len, int depth, int pick) {
+    sy_stat_t st = {0}, dst = {0};
+    int rc = sy_lstat(w->src, &st);
+    if (rc) return rc;
+    int found = sy_lstat(w->dst, &dst);
+    if (found && found != -ENOENT) return found;
+    if (!found && (w->flags & TREE_KEEP_EXISTING)) {
+        if (st.kind != 'd') return 0;
+        if (dst.kind != 'd') return -ENOTDIR;
+    }
+    if (st.kind != 'd') return pick == 1 ? -ENOTDIR : copy_leaf(w, &st, depth, dst.kind == 'd');
+    if (!found && dst.kind != 'd') {
+        if (!depth || (rc = sy_unlink(w->dst))) return !depth ? -ENOTDIR : rc;
+        found = -ENOENT;
+    }
+    int implied_root = !depth && w->include;
+    if (found) rc = sy_mkdir(w->dst, implied_root ? 0777 : 0700);
+    else if (!implied_root && (dst.mode & 0700) != 0700) rc = sy_chmod(w->dst, dst.mode | 0700);
+    if (rc) return rc;
+    DIR *dir = opendir(w->src);
+    if (!dir) return -errno;
+    for (;;) {
+        errno = 0;
+        struct dirent *e = readdir(dir);
+        if (!e) { rc = -errno; break; }
+        const char *name = e->d_name;
+        if (!strcmp(name, ".") || !strcmp(name, "..") ||
+            ((w->flags & TREE_SKIP_GIT) && !strcmp(name, ".git"))) continue;
+        int skip = 0;
+        if (!depth && w->exclude) {
+            for (const char **x = w->exclude; *x; x++) if (!strcmp(name, *x)) { skip = 1; break; }
+        }
+        if (skip) continue;
+        size_t n = strlen(name);
+        if (src_len + n + 1 >= sizeof w->src || dst_len + n + 1 >= sizeof w->dst) { rc = -ENAMETOOLONG; break; }
+        w->src[src_len] = '/'; w->dst[dst_len] = '/';
+        memcpy(w->src + src_len + 1, name, n + 1);
+        memcpy(w->dst + dst_len + 1, name, n + 1);
+        int child = pick == 2 ? 2 : selected(w->include, w->src + w->root + 1);
+        if (child) rc = walk(w, src_len + n + 1, dst_len + n + 1, depth + 1, child);
+        w->src[src_len] = 0; w->dst[dst_len] = 0;
+        if (rc) break;
+    }
+    if (closedir(dir) && !rc) rc = -errno;
+    int restored = implied_root ? 0 : metadata(w->dst, &st, w->flags);
+    return rc ? rc : restored;
+}
+
+/* Copy the contents (not the source basename) into a private destination.
+ * INCLUDE, when set, lists relative paths and keeps their implied directories.
+ * EXCLUDE contains only exact root names; TREE_SKIP_GIT applies at every depth.
+ * Inputs are stable for the duration and the destination is outside the source. */
+int tree_copy(const char *src, const char *dst, const char **include, const char **exclude, int flags) {
+    struct CopyWalk w = {0};
+    if (cx_fmt(w.src, sizeof w.src, "%s", src) || cx_fmt(w.dst, sizeof w.dst, "%s", dst)) return -ENAMETOOLONG;
+    size_t sl = strlen(src), dl = strlen(dst);
+    while (sl > 1 && w.src[sl - 1] == '/') w.src[--sl] = 0;
+    while (dl > 1 && w.dst[dl - 1] == '/') w.dst[--dl] = 0;
+    if (!sl || !dl) return -EINVAL;
+    sy_stat_t st = {0};
+    int rc = sy_lstat(w.src, &st);
+    if (!rc && st.kind != 'd') rc = -ENOTDIR;
+    for (const char **p = include; !rc && p && *p; p++) {
+        if (cx_fmt(w.src + sl, sizeof w.src - sl, "/%s", *p)) return -ENAMETOOLONG;
+        rc = sy_lstat(w.src, &st);
+        w.src[sl] = 0;
+    }
+    w.root = sl; w.flags = flags; w.exclude = exclude; w.include = include;
+    if (!rc) rc = walk(&w, sl, dl, 0, include ? 1 : 2);
+    if (rc) fprintf(stderr, "TREE_COPY FAIL rc=%d\n", rc);
+    return rc;
+}

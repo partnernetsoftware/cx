@@ -1,0 +1,395 @@
+#pragma cx module cx_l0_win_fd
+#pragma cx use cx_l0_win_api
+#pragma cx export wb_fd
+#pragma cx export wb_fdmask
+#pragma cx export wb_handle
+#pragma cx export wb_adopt
+#pragma cx export wb_blob
+#pragma cx export wb_output
+#pragma cx export wb_seal
+#pragma cx export wb_memstat
+#pragma cx export wb_cursor
+
+/* One image thread. dup shares the open description, including directory
+ * lookahead and blob position. Only the close-on-exec bit is per fd. */
+enum { FD_LIMIT = 4096, APPEND = 1024, CLOEXEC = 524288,
+       DISK = 1, DEVICE = 2, PIPE = 3, MEMBER = 4 };
+typedef struct {
+    void *handle, *cursor;
+    const unsigned char *data;
+    unsigned char *owned;
+    long capacity;
+    long size, pos, flags;
+    unsigned refs, type;
+    int borrowed;
+} Description;
+typedef struct { Description *file; int cloexec; } Slot;
+static Slot slots[FD_LIMIT];
+static Description standard[3];
+static int initialized;
+static int (*drop_handle)(void *);
+static unsigned (*file_type)(void *);
+static int (*read_bytes)(void *, void *, unsigned, unsigned *, void *);
+static int (*write_bytes)(void *, const void *, unsigned, unsigned *, void *);
+static int (*peek_pipe)(void *, void *, unsigned, unsigned *, unsigned *, unsigned *);
+
+static void init_fds(void) {
+    if (initialized) return;
+    drop_handle = (int (*)(void *))wb_api("CloseHandle");
+    file_type = (unsigned (*)(void *))wb_api("GetFileType");
+    read_bytes = (int (*)(void *,void *,unsigned,unsigned *,void *))wb_api("ReadFile");
+    write_bytes = (int (*)(void *,const void *,unsigned,unsigned *,void *))wb_api("WriteFile");
+    peek_pipe = (int (*)(void *,void *,unsigned,unsigned *,unsigned *,unsigned *))wb_api("PeekNamedPipe");
+    void *(*get_std)(unsigned) = (void *(*)(unsigned))wb_api("GetStdHandle");
+    for (int i = 0; i < 3; i++) {
+        void *h = get_std((unsigned)(-10-i));
+        if (!h || h == (void *)-1) continue;
+        Description *p = &standard[i];
+        p->handle = h;
+        p->flags = i != 0;
+        p->type = file_type(h);
+        p->refs = 1;
+        p->borrowed = 1;
+        slots[i].file = p;
+    }
+    initialized = 1;
+}
+
+static Description *lookup(long fd) {
+    init_fds();
+    return fd >= 0 && fd < FD_LIMIT ? slots[fd].file : 0;
+}
+
+void *wb_handle(long fd) {
+    Description *p = lookup(fd);
+    return p && p->type != MEMBER ? p->handle : (void *)-1;
+}
+
+void **wb_cursor(long fd) {
+    Description *p = lookup(fd);
+    return p && p->type != MEMBER ? &p->cursor : 0;
+}
+
+unsigned wb_fdmask(void) {
+    init_fds();
+    unsigned mask = 0;
+    for (int i = 0; i < 3; i++) {
+        if (slots[i].file && !slots[i].cloexec) mask |= 1u << i;
+    }
+    return mask;
+}
+
+static long vacant(long start) {
+    for (long i = start; i < FD_LIMIT; i++) if (!slots[i].file) return i;
+    return -24;
+}
+
+static long install(void *h, long flags, const void *bytes, size_t n) {
+    init_fds();
+    long fd = vacant(0);
+    if (fd < 0) return fd;
+    Description *p = calloc(1, sizeof *p);
+    if (!p) return -12;
+    p->refs = 1;
+    p->handle = h;
+    p->type = h ? file_type(h) : MEMBER;
+    p->flags = flags & ~(CLOEXEC | 64 | 128 | 256 | 512);
+    p->data = bytes;
+    p->size = n;
+    slots[fd].file = p;
+    slots[fd].cloexec = (flags & CLOEXEC) != 0;
+    return fd;
+}
+
+long wb_adopt(void *handle, long flags) {
+    if (!handle || handle == (void *)-1) return -9;
+    long fd = install(handle, flags, 0, 0);
+    if (fd < 0) drop_handle(handle);
+    return fd;
+}
+
+long wb_blob(const void *data, size_t n) {
+    if ((!data && n) || n > 0x7fffffffffffffffUL) return -22;
+    return install(0, CLOEXEC, data, n);
+}
+
+long wb_output(void) {
+    return install(0, CLOEXEC | 2, 0, 0);
+}
+
+long wb_seal(long fd) {
+    Description *p = lookup(fd);
+    if (!p || p->type != MEMBER) return -9;
+    p->flags &= ~3L;
+    return 0;
+}
+
+long wb_memstat(long fd, void *statbuf) {
+    Description *p = lookup(fd);
+    if (!p || p->type != MEMBER) return -9;
+    if (!statbuf) return -14;
+    unsigned char *out = statbuf;
+    memset(out, 0, 144);
+    *(long *)(out+16) = 1;
+    *(unsigned *)(out+24) = (p->flags & 3) ? 0100600 : 0100400;
+    *(long *)(out+48) = p->size;
+    *(long *)(out+56) = 4096;
+    *(long *)(out+64) = ((size_t)p->size + 511) / 512;
+    return 0;
+}
+
+static long close_fd(long fd) {
+    Description *p = slots[fd].file;
+    slots[fd].file = 0;
+    if (--p->refs) return 0;
+    free(p->cursor);
+    free(p->owned);
+    if (p->borrowed) return 0; /* launcher retains its diagnostic handles */
+    long result = 0;
+    if (p->handle && !drop_handle(p->handle)) result = wb_error();
+    free(p);
+    return result;
+}
+
+static long duplicate(Description *p, long dest, int cloexec) {
+    if (dest < 0 || dest >= FD_LIMIT) return -9;
+    p->refs++;
+    if (slots[dest].file) close_fd(dest);
+    slots[dest].file = p;
+    slots[dest].cloexec = cloexec;
+    return dest;
+}
+
+static long control(long fd, Description *p, long cmd, long arg) {
+    switch (cmd) {
+    case 0: case 1030: {
+        if (arg < 0 || arg >= FD_LIMIT) return -22;
+        long dest = vacant(arg);
+        if (dest < 0) return dest;
+        return duplicate(p, dest, cmd == 1030);
+    }
+    case 1: return slots[fd].cloexec;
+    case 2: slots[fd].cloexec = arg & 1; return 0;
+    case 3: return p->flags;
+    case 4:
+        if ((arg ^ p->flags) & ~(3L | APPEND)) return -22;
+        p->flags = (p->flags & ~APPEND) | (arg & APPEND);
+        return 0;
+    }
+    return -22;
+}
+
+static long make_pipe(int *pair, long flags) {
+    if (flags & ~(long)CLOEXEC) return -22;
+    if (!pair) return -14;
+    int (*create)(void **,void **,void *,unsigned) = (int (*)(void **,void **,void *,unsigned))wb_api("CreatePipe");
+    void *r = 0, *w = 0;
+    if (!create(&r, &w, 0, 0)) return wb_error();
+    long in = wb_adopt(r, flags);
+    if (in < 0) { drop_handle(w); return in; }
+    long out = wb_adopt(w, flags | 1);
+    if (out < 0) { close_fd(in); return out; }
+    pair[0] = in; pair[1] = out;
+    return 0;
+}
+
+/* Keep the image limit independent of seeks: a hole is materialized only
+ * on write, and a failed growth does not advance any shared position. */
+static long write_member(Description *p, const void *buf, long count) {
+    long pos = (p->flags & APPEND) ? p->size : p->pos;
+    if (pos > (128L << 20) - count) return -27;
+    long end = pos + count;
+    if (end > p->capacity) {
+        long capacity = p->capacity ? p->capacity : 4096;
+        while (capacity < end) capacity *= 2;
+        unsigned char *data = realloc(p->owned, capacity);
+        if (!data) return -12;
+        p->owned = data;
+        p->data = data;
+        p->capacity = capacity;
+    }
+    if (pos > p->size) memset(p->owned + p->size, 0, pos - p->size);
+    memcpy(p->owned + pos, buf, count);
+    if (end > p->size) p->size = end;
+    p->pos = end;
+    return count;
+}
+
+static long transfer(Description *p, int writing, void *buf, long count) {
+    if ((p->flags & 3) == (writing ? 0 : 1)) return -9;
+    if (count < 0) return -22;
+    if (!count) return 0;
+    if (!buf) return -14;
+    if (count > 0x7ffff000) count = 0x7ffff000;
+    if (p->type == MEMBER) {
+        if (writing) return write_member(p, buf, count);
+        if (p->pos >= p->size) return 0;
+        if (count > p->size - p->pos) count = p->size - p->pos;
+        memcpy(buf, p->data + p->pos, count);
+        p->pos += count;
+        return count;
+    }
+    unsigned done = 0;
+    if (writing) {
+        /* All-ones OVERLAPPED offset requests atomic append on a synchronous disk handle. */
+        long append[4] = {0, 0, -1, 0};
+        void *where = p->type == DISK && (p->flags & APPEND) ? append : 0;
+        if (write_bytes(p->handle, buf, count, &done, where)) return done;
+    } else if (read_bytes(p->handle, buf, count, &done, 0)) return done;
+    if (!writing && GetLastError() == 38) return 0;
+    long error = wb_error();
+    return !writing && error == -32 ? 0 : error;
+}
+
+static long seek_fd(Description *p, long off, long whence) {
+    if (whence < 0 || whence > 2) return -22;
+    if (p->type == MEMBER) {
+        long base = whence == 0 ? 0 : whence == 1 ? p->pos : p->size;
+        if (off < -base || off > 0x7fffffffffffffffL - base) return -22;
+        p->pos = base + off;
+        return p->pos;
+    }
+    if (p->type != DISK) return -29;
+    int (*seek)(void *,long,long *,unsigned) = (int (*)(void *,long,long *,unsigned))wb_api("SetFilePointerEx");
+    long pos = 0;
+    if (!seek(p->handle, off, &pos, whence)) return wb_error();
+    return pos;
+}
+
+static long device_control(Description *p, long request, void *out) {
+    if (request == 0x541b && p->type == PIPE && !(p->flags & 3)) {
+        if (!out) return -14;
+        unsigned bytes = 0;
+        if (!peek_pipe(p->handle, 0, 0, 0, &bytes, 0)) {
+            long error = wb_error();
+            if (error != -32) return error;
+        }
+        *(unsigned *)out = bytes;
+        return 0;
+    }
+    if (p->type != DEVICE || (request != 0x5401 && request != 0x5413)) return -25;
+    int (*mode)(void *,unsigned *) = (int (*)(void *,unsigned *))wb_api("GetConsoleMode");
+    unsigned bits = 0;
+    if (!mode(p->handle, &bits)) return -25;
+    if (!out) return -14;
+    if (request == 0x5401) {
+        unsigned *term = out;
+        memset(term, 0, 36);
+        if (!(p->flags & 3)) term[3] = (bits & 3) | ((bits & 4) << 1);
+        else term[1] = bits & 1;
+        return 0;
+    }
+    int (*info)(void *,short *) = (int (*)(void *,short *))wb_api("GetConsoleScreenBufferInfo");
+    short screen[11] = {0};
+    if (!info(p->handle, screen)) return -25;
+    unsigned short *win = out;
+    win[0] = screen[8] - screen[6] + 1;
+    win[1] = screen[7] - screen[5] + 1;
+    win[2] = 0; win[3] = 0;
+    return 0;
+}
+
+/* PeekNamedPipe needs read access. For our own anonymous pipes use the
+ * optional NT local-info query to observe writer quota and closing state.
+ * Unsupported NT implementations must not manufacture POLLOUT. */
+static int pipe_events(Description *p, int events) {
+    if (p->borrowed) {
+        if (p->flags & 3) return events & 4 ? -95 : 0;
+        unsigned bytes = 0;
+        if (peek_pipe(p->handle, 0, 0, 0, &bytes, 0)) return bytes ? events & 1 : 0;
+        return wb_error() == -32 ? 16 : 8;
+    }
+    static int (*query)(void *,void *,void *,unsigned,unsigned);
+    static int resolved;
+    if (!resolved) {
+        void *lib = LoadLibraryA("ntdll.dll");
+        if (lib) query = (int (*)(void *,void *,void *,unsigned,unsigned))GetProcAddress(lib,"NtQueryInformationFile");
+        resolved = 1;
+    }
+    if (!query) return -95;
+    long status[2] = {0};
+    unsigned info[10] = {0};
+    int rc = query(p->handle, status, info, sizeof info, 24);
+    int writing = (p->flags & 3) != 0;
+    if ((unsigned)rc == 0xc00000b0u || (unsigned)rc == 0xc00000b1u ||
+        (unsigned)rc == 0xc000014bu) return writing ? 8 : 16;
+    if (rc) return -95;
+    int closed = info[8] != 3;
+    if (writing) return closed ? 8 : info[7] ? events & 4 : 0;
+    return (closed ? 16 : 0) | (info[5] ? events & 1 : 0);
+}
+
+static int ready(Description *p, int events) {
+    if (!p) return 32;
+    if (p->type == PIPE) return pipe_events(p, events);
+    if (p->type == DEVICE && !(p->flags & 3) && (events & 1)) {
+        int (*peek)(void *,void *,unsigned,unsigned *) = (int (*)(void *,void *,unsigned,unsigned *))wb_api("PeekConsoleInputW");
+        unsigned records[32][5] = {0};
+        unsigned n = 0;
+        if (peek(p->handle, records, 32, &n)) {
+            for (unsigned i = 0; i < n; i++) {
+                if ((records[i][0] & 65535) == 1 && records[i][1] && (records[i][3] & 65535)) return 1;
+            }
+            return 0;
+        }
+    }
+    return events & 5;
+}
+
+typedef struct { int fd; short events, revents; } PollItem;
+static long poll_fds(PollItem *items, long n, const long *timeout, long mask) {
+    if (mask || n < 0 || n > FD_LIMIT) return -22;
+    if (n && !items) return -14;
+    uint64_t budget = 0;
+    if (timeout) {
+        if (timeout[0] < 0 || timeout[1] < 0 || timeout[1] >= 1000000000) return -22;
+        budget = timeout[0] > 0x7fffffffffffffffL / 1000 ? 0x7fffffffffffffffUL :
+                 (uint64_t)timeout[0] * 1000 + (timeout[1]+999999)/1000000;
+    }
+    uint64_t (*ticks)(void) = (uint64_t (*)(void))wb_api("GetTickCount64");
+    void (*delay)(unsigned) = (void (*)(unsigned))wb_api("Sleep");
+    uint64_t start = ticks();
+    for (;;) {
+        long total = 0;
+        for (long i = 0; i < n; i++) {
+            PollItem *it = items + i;
+            int bits = it->fd < 0 ? 0 : ready(lookup(it->fd), it->events);
+            if (bits < 0) return bits;
+            it->revents = bits;
+            if (bits) total++;
+        }
+        if (total || (timeout && !budget)) return total;
+        unsigned wait = n ? 2 : 0xffffffffu;
+        if (timeout) {
+            uint64_t elapsed = ticks() - start;
+            if (elapsed >= budget) return 0;
+            if (wait == 0xffffffffu) wait--;
+            if (budget - elapsed < wait) wait = budget - elapsed;
+        }
+        delay(wait);
+    }
+}
+
+long wb_fd(unsigned op, long a, long b, long c, long d, long e, long f) {
+    if (op == 271) return poll_fds((PollItem *)a, b, (const long *)c, d);
+    if (op == 293) return make_pipe((int *)a, b);
+    Description *p = lookup(a);
+    if (!p) return -9;
+    switch (op) {
+    case 0: case 1: return transfer(p, op, (void *)b, c);
+    case 3: return close_fd(a);
+    case 8: return seek_fd(p, b, c);
+    case 16: return device_control(p, b, (void *)c);
+    case 72: return control(a, p, b, c);
+    case 74: {
+        if (p->type == MEMBER) return 0;
+        if (p->type != DISK) return -22;
+        int (*flush)(void *) = (int (*)(void *))wb_api("FlushFileBuffers");
+        return flush(p->handle) ? 0 : wb_error();
+    }
+    case 292:
+        if (a == b || (c & ~(long)CLOEXEC)) return -22;
+        return duplicate(p, b, c != 0);
+    }
+    return -38;
+}

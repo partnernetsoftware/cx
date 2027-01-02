@@ -76,7 +76,6 @@ int cxm_say(int fd, char *s, int n);
 void cxm_dep(int kind, const char *path, const char *name, int len);
 #endif
 
-#define CXM_MAXU 256
 #define CXM_MAXUSE 48
 #define CXM_MAXDECL 48
 #define CXM_MAXEXP_INIT 128
@@ -105,37 +104,41 @@ char cxm_cmp[CXM_IFMAX + 1];
 char *cxm_out; int cxm_nout; int cxm_outcap;
 char cxm_msg[2048]; int cxm_nmsg;
 int cxm_n; int cxm_on;
-char *cxm_arg[CXM_MAXU];
-char cxm_path[CXM_MAXU][CXM_PATHW];
-char cxm_name[CXM_MAXU][CXM_NAMEW];
-char cxm_stem[CXM_MAXU][CXM_NAMEW];
-int cxm_iscx[CXM_MAXU]; int cxm_lib[CXM_MAXU];
-static char cxm_lists[CXM_MAXU]; /* the file has an export list, used as a module or not */
-static char cxm_module_decl[CXM_MAXU]; /* the file declares a module, even without an export list */
+/* The tables of units have room for cxm_cap units and one more (cxm_room grows them; no fixed number of units) */
+static int cxm_cap;
+int *cxm_warn_last; /* per unit: the last warning shown */
+char **cxm_arg;
+char (*cxm_path)[CXM_PATHW];
+char (*cxm_name)[CXM_NAMEW];
+char (*cxm_stem)[CXM_NAMEW];
+int *cxm_iscx; int *cxm_lib;
+static char *cxm_lists; /* the file has an export list, used as a module or not */
+static char **cxm_check_names; /* explicit exports retained for command-line modules in cx check */
+static char *cxm_module_decl; /* the file declares a module, even without an export list */
 /* A C module (CX-M-7): a used .c file with a module line.  Its text is C, so the scan of this file reads its
    directives only; what it defines is read after the preprocessor.  cxm_seen: the uses of a unit were read. */
-static int cxm_cmod[CXM_MAXU], cxm_seen[CXM_MAXU];
-int cxm_use[CXM_MAXU][CXM_MAXDECL]; int cxm_nuse[CXM_MAXU];
+static int *cxm_cmod, *cxm_seen;
+int (*cxm_use)[CXM_MAXDECL]; int *cxm_nuse;
 /* per use, the imported symbol and its alias (both empty = import the whole module) */
-char cxm_usym[CXM_MAXU][CXM_MAXDECL][CXM_SYMW]; char cxm_ualias[CXM_MAXU][CXM_MAXDECL][CXM_SYMW];
-int cxm_uline[CXM_MAXU][CXM_MAXDECL];
-char cxm_reach[CXM_MAXU][CXM_MAXU]; /* 2: the file uses that one itself, 1: only through others */
-int cxm_topo[CXM_MAXU]; int cxm_ntopo; int cxm_color[CXM_MAXU]; int cxm_stk[CXM_MAXU]; int cxm_nstk;
+char (*cxm_usym)[CXM_MAXDECL][CXM_SYMW]; char (*cxm_ualias)[CXM_MAXDECL][CXM_SYMW];
+int (*cxm_uline)[CXM_MAXDECL];
+char **cxm_reach; /* 2: the file uses that one itself, 1: only through others */
+int *cxm_topo; int cxm_ntopo; int *cxm_color; int *cxm_stk; int cxm_nstk;
 char *cxm_ift; int cxm_nift; int cxm_iftcap;
-int cxm_tb[CXM_MAXU]; int cxm_te[CXM_MAXU]; int cxm_fb[CXM_MAXU]; int cxm_fe[CXM_MAXU];
-char cxm_sha[CXM_MAXU][17];
-char cxm_full[CXM_MAXU][CXM_PATHW]; char cxm_typ[CXM_MAXU][CXM_PATHW];
-int cxm_inc[CXM_MAXU][CXM_MAXU]; int cxm_ninc[CXM_MAXU];
+int *cxm_tb; int *cxm_te; int *cxm_fb; int *cxm_fe;
+char (*cxm_sha)[17];
+char (*cxm_full)[CXM_PATHW]; char (*cxm_typ)[CXM_PATHW];
+int **cxm_inc; int *cxm_ninc; static int *cxm_inccap; /* the interfaces that each unit includes; a row grows as it fills */
 /* renamed-CXIF path pool; cxm_inc[u][k] < 0 means cxm_renpool[-(x)-1] */
-char cxm_renpool[CXM_MAXU * CXM_MAXDECL][CXM_PATHW]; int cxm_nren;
+char (*cxm_renpool)[CXM_PATHW]; int cxm_nren; static int cxm_rencap;
 /* body-symbol rename: cxm_bodysrc[v] is a rewritten source of module v ("#define sym alias" head),
    empty = compile the original source.  One rename per module (the common case).
    Only for a compiler that takes every file on its own (cxm_separate, set by tools/cxcc.cx): cx reads all files as one
    text, where such a macro would reach the names of the files that use the module, and asks cxm_fn_home instead. */
-char cxm_bodysrc[CXM_MAXU][CXM_PATHW];
+char (*cxm_bodysrc)[CXM_PATHW];
 int cxm_separate;
 /* 1 + the first unit that names the functions of module v one by one, 0 for none (cxm_alone); cxm_named: a use names one */
-static int cxm_namer[CXM_MAXU]; static int cxm_named;
+static int *cxm_namer; static int cxm_named;
 /* `#pragma unisa export NAME[,NAME...]` of the unit being scanned (reset by every cxm_scan): the public names,
    and the line of each (cxm_expl).  cxm_modseen: the unit's `#pragma unisa module` line was already read. */
 cxm_s64 *cxm_exp; static int *cxm_expl; int cxm_nexp; int cxm_expcap; int cxm_modseen;
@@ -172,7 +175,7 @@ static int cxm_nlisted; /* symbols that an export list names */
 int cxm_nsplit; /* pairs of types with one name in two units that a file reaches, not both public or one of them renamed there */
 int cxm_ntalias; /* uses that give a type another name */
 int cxm_nqual; /* uses that give a module another name */
-static char cxm_haslist[CXM_MAXU];
+static char *cxm_haslist;
 /* -funit: cxm_expand keeps only the command-line units. Their direct `use`
    still yields a CXIF declaration; the used modules' bodies stay out of the
    object, so their functions are undefined references for the link. */
@@ -198,7 +201,7 @@ int cxm_eqn(char *a, int n, char *b) { int k; k = 0; while (k < n && b[k] && a[k
 enum { REC_NONE, REC_HAVE, REC_MAKE };
 static struct cxm_hold {
     char *raw, *text, *tables, *rec; int nraw, whole, nruns, n, inc, nitem, nmac, nmact, nexp, modseen, state, nrec, reccap; char key[65];
-} cxm_held[CXM_MAXU];
+} *cxm_held;
 static void cxm_rec_forget(int u) {
     struct cxm_hold *h = &cxm_held[u];
     free(h->rec); h->rec = 0; h->nrec = h->reccap = 0; h->state = REC_NONE;
@@ -300,14 +303,63 @@ int cxm_start(int u, int line) {         /* "cx: PATH:LINE: " (no location when 
     return 0;
 }
 int cxm_fail(void) { cxm_m("\n"); cxm_say(2, cxm_msg, cxm_nmsg); return 1; }
+/* P, a table of OLD elements of SIZE bytes, with room for CAP: the new ones zero, or 0 when out of memory (P stays) */
+static void *cxm_more(void *p, size_t size, int old, int cap) {
+    char *q = (char *)realloc(p, size * (size_t)cap);
+    if (q && cap > old) memset(q + size * (size_t)old, 0, size * (size_t)(cap - old));
+    return q;
+}
+static int cxm_nomem(char *what) { cxm_start(0 - 1, 0); cxm_m("out of memory growing "); cxm_m(what); cxm_m(" to "); cxm_md(cxm_cap); cxm_m(" units"); return cxm_fail(); }
+#define CXM_GROW(t) do { void *q_ = cxm_more((void *)(t), sizeof *(t), old + 1, cap + 1); if (!q_) return cxm_nomem(#t); (t) = q_; } while (0)
+/* room for unit U and the one after it in every table of units, each grown to twice its size as often as needed;
+   1 after a message when out of memory */
+int cxm_room(int u) {
+    int old = cxm_cap, cap = cxm_cap ? cxm_cap : 64, k;
+    if (u < cxm_cap) return 0;
+    while (cap <= u) cap = cap * 2;
+    if (!old) old = 0 - 1; /* nothing to keep */
+    CXM_GROW(cxm_arg); CXM_GROW(cxm_path); CXM_GROW(cxm_name); CXM_GROW(cxm_stem); CXM_GROW(cxm_iscx); CXM_GROW(cxm_lib);
+    CXM_GROW(cxm_lists); CXM_GROW(cxm_module_decl); CXM_GROW(cxm_cmod); CXM_GROW(cxm_seen); CXM_GROW(cxm_use); CXM_GROW(cxm_nuse);
+    CXM_GROW(cxm_usym); CXM_GROW(cxm_ualias); CXM_GROW(cxm_uline); CXM_GROW(cxm_topo); CXM_GROW(cxm_color); CXM_GROW(cxm_stk);
+    CXM_GROW(cxm_tb); CXM_GROW(cxm_te); CXM_GROW(cxm_fb); CXM_GROW(cxm_fe); CXM_GROW(cxm_sha); CXM_GROW(cxm_full); CXM_GROW(cxm_typ);
+    CXM_GROW(cxm_ninc); CXM_GROW(cxm_bodysrc); CXM_GROW(cxm_namer); CXM_GROW(cxm_haslist); CXM_GROW(cxm_held); CXM_GROW(cxm_warn_last);
+    CXM_GROW(cxm_reach); CXM_GROW(cxm_inc); CXM_GROW(cxm_inccap);
+    CXM_GROW(cxm_check_names);
+    if (old < 0) old = 0; else old = old + 1;
+    for (k = 0; k <= cap; k++) { /* the rows of the square table, one more column each for every unit */
+        void *r = cxm_more(cxm_reach[k], 1, k < old ? cxm_cap + 1 : 0, cap + 1);
+        if (!r) return cxm_nomem("cxm_reach");
+        cxm_reach[k] = r;
+    }
+    cxm_cap = cap;
+    return 0;
+}
+/* room for one more interface in the row of unit U */
+static int cxm_incroom(int u) {
+    int cap = cxm_inccap[u] ? cxm_inccap[u] * 2 : 8;
+    if (cxm_ninc[u] < cxm_inccap[u]) return 0;
+    void *q = cxm_more((void *)cxm_inc[u], sizeof(int), cxm_inccap[u], cap);
+    if (!q) return cxm_nomem("cxm_inc");
+    cxm_inc[u] = q; cxm_inccap[u] = cap;
+    return 0;
+}
+/* room for one more renamed interface path */
+static int cxm_renroom(void) {
+    int cap = cxm_rencap ? cxm_rencap * 2 : CXM_MAXDECL;
+    if (cxm_nren < cxm_rencap) return 0;
+    void *q = cxm_more((void *)cxm_renpool, sizeof *cxm_renpool, cxm_rencap, cap);
+    if (!q) return cxm_nomem("cxm_renpool");
+    cxm_renpool = q; cxm_rencap = cap;
+    return 0;
+}
 /* Bound warning bytes as well as lines so a later error fits in a 4 KiB receipt. */
 #define CXM_WARN_MAX 4
 #define CXM_WARN_PATH 384
-int cxm_warn_last[CXM_MAXU];
+
 int cxm_warn_shown, cxm_warn_hidden;
 
 static void cxm_warn_reset(void) {
-    for (int u = 0; u < CXM_MAXU; u++) cxm_warn_last[u] = 0;
+    for (int u = 0; u < cxm_cap; u++) cxm_warn_last[u] = 0;
     cxm_warn_shown = 0;
     cxm_warn_hidden = 0;
 }
@@ -554,16 +606,30 @@ static int cxu_iscxunit(char *p) {
 }
 /* a module's compile path, kept for the whole process: the driver's unit cache keys on the path string, and a
    second plan in the same process (the forwarding restart) must hand out the same strings */
-char cxm_pool[65536]; int cxm_npool;
+static char **cxm_kept; static int cxm_nkept, cxm_keptcap; /* the kept strings, open addressing in a power of two */
+static unsigned cxm_hashstr(char *s) { unsigned h = 2166136261u; while (*s) { h = (h ^ (unsigned char)*s) * 16777619u; s = s + 1; } return h; }
+/* the kept copy of P, or 0 when out of memory */
 char *cxm_keep(char *p) {
-    int at; int n;
-    at = 0;
-    while (at < cxm_npool) { if (cxm_eq(cxm_pool + at, p)) return cxm_pool + at; at = at + cxm_len(cxm_pool + at) + 1; }
+    int i; int n;
+    if (2 * (cxm_nkept + 1) > cxm_keptcap) {
+        int cap = cxm_keptcap ? cxm_keptcap * 2 : 256;
+        char **t = (char **)calloc((size_t)cap, sizeof *t);
+        if (!t) return 0;
+        for (int k = 0; k < cxm_keptcap; k++) if (cxm_kept[k]) {
+            i = (int)(cxm_hashstr(cxm_kept[k]) & (unsigned)(cap - 1));
+            while (t[i]) i = (i + 1) & (cap - 1);
+            t[i] = cxm_kept[k];
+        }
+        free(cxm_kept); cxm_kept = t; cxm_keptcap = cap;
+    }
+    i = (int)(cxm_hashstr(p) & (unsigned)(cxm_keptcap - 1));
+    while (cxm_kept[i]) { if (cxm_eq(cxm_kept[i], p)) return cxm_kept[i]; i = (i + 1) & (cxm_keptcap - 1); }
     n = cxm_len(p);
-    if (cxm_npool + n + 1 > 65536) return 0;
-    cxm_cpy(cxm_pool + cxm_npool, p, n + 1);
-    cxm_npool = cxm_npool + n + 1;
-    return cxm_pool + at;
+    char *s = (char *)malloc((size_t)n + 1);
+    if (!s) return 0;
+    cxm_cpy(s, p, n + 1);
+    cxm_kept[i] = s; cxm_nkept = cxm_nkept + 1;
+    return s;
 }
 int cxm_find(char *path) { int u; u = 0; if (cxm_on == 0) return 0 - 1; while (u < cxm_n) { if (cxm_eq(cxm_arg[u], path) || (cxm_bodysrc[u][0] && cxm_eq(cxm_bodysrc[u], path))) return u; u = u + 1; } return 0 - 1; }
 int cxm_flag(char *a) {
@@ -1260,6 +1326,73 @@ static int cxm_rootfind(int u, int line, char *w, int n, char *out, int tier) {
     }
     return 1;
 }
+/* The entries of a directory, read once for a plan: every use looks for its module there, so a directory of N modules would
+   otherwise be read N times.  The names are chained by a hash in which '-' and '_' are one character. */
+static struct cxm_dl { char *dir; char **nm; int *len, *next, *head; int n, nh; struct cxm_dl *up; } *cxm_dls;
+static unsigned cxm_dlhash(const char *s, int n) {
+    unsigned h = 2166136261u;
+    for (int i = 0; i < n; i++) h = (h ^ (unsigned char)(s[i] == '-' ? '_' : s[i])) * 16777619u;
+    return h;
+}
+static void cxm_dl_free(struct cxm_dl *d) {
+    for (int i = 0; i < d->n; i++) free(d->nm[i]);
+    free(d->nm); free(d->len); free(d->next); free(d->head); free(d->dir); free(d);
+}
+/* the directories are read again by the next plan */
+static void cxm_dl_forget(void) { while (cxm_dls) { struct cxm_dl *d = cxm_dls; cxm_dls = d->up; cxm_dl_free(d); } }
+/* the entries of DIR, or 0 with *ERR the errno (ENOMEM when out of memory) */
+static struct cxm_dl *cxm_dl_read(const char *dir, int *err) {
+    struct cxm_dl *d;
+    for (d = cxm_dls; d; d = d->up) if (cxm_eq(d->dir, (char *)dir)) return d;
+    DIR *dp = opendir(dir);
+    if (!dp) { *err = errno; return 0; }
+    int cap = 0, bad = 0;
+    d = (struct cxm_dl *)calloc(1, sizeof *d);
+    if (!d || !(d->dir = strdup(dir))) bad = ENOMEM;
+    struct dirent *de;
+    while (!bad && (errno = 0, de = readdir(dp))) {
+        if (d->n == cap) {
+            cap = cap ? cap * 2 : 64;
+            char **nm = (char **)realloc(d->nm, sizeof *nm * (size_t)cap); if (nm) d->nm = nm;
+            int *len = (int *)realloc(d->len, sizeof *len * (size_t)cap); if (len) d->len = len;
+            if (!nm || !len) { bad = ENOMEM; break; }
+        }
+        if (!(d->nm[d->n] = strdup(de->d_name))) { bad = ENOMEM; break; }
+        d->len[d->n] = cxm_len(d->nm[d->n]);
+        d->n = d->n + 1;
+    }
+    if (!bad && errno) bad = errno;
+    closedir(dp);
+    if (!bad) {
+        d->nh = 16; while (d->nh < 2 * d->n) d->nh = d->nh * 2;
+        d->head = (int *)calloc((size_t)d->nh, sizeof(int)); d->next = (int *)calloc((size_t)d->n + 1, sizeof(int));
+        if (!d->head || !d->next) bad = ENOMEM;
+    }
+    if (bad) { if (d) cxm_dl_free(d); *err = bad; return 0; }
+    for (int i = d->n - 1; i >= 0; i--) { /* each chain in the order of the directory */
+        unsigned h = cxm_dlhash(d->nm[i], d->len[i]) & (unsigned)(d->nh - 1);
+        d->next[i] = d->head[h]; d->head[h] = i + 1;
+    }
+    d->up = cxm_dls; cxm_dls = d;
+    return d;
+}
+/* The next entry of DIR after the one at *AT (0: the first) whose name has N bytes and is NAME with '-' and '_' alike,
+   or 0 at the end; when DIR cannot be read, 0 with *ERR its errno (else *ERR is 0). */
+const char *cxm_dir_match(const char *dir, const char *name, int n, int *at, int *err) {
+    struct cxm_dl *d = cxm_dl_read(dir, err);
+    if (!d) return 0;
+    *err = 0;
+    int i = *at ? d->next[*at - 1] : d->head[cxm_dlhash(name, n) & (unsigned)(d->nh - 1)];
+    for (; i; i = d->next[i - 1]) {
+        const char *a = d->nm[i - 1];
+        int k = 0;
+        if (d->len[i - 1] != n) continue;
+        while (k < n && (a[k] == name[k] || ((a[k] == '-' || a[k] == '_') && (name[k] == '-' || name[k] == '_')))) k++;
+        if (k == n) { *at = i; return a; }
+    }
+    *at = 0;
+    return 0;
+}
 /* Files at one level that PATH (NAME.cx) may mean: NAME.cx and the C module NAME.c, with '-' and '_' alike. */
 static char cxm_unmarked[CXM_PATHW]; /* a NAME.c without the module line, for the message */
 static int cxm_candidates(int u, int line, char *w, int n, char *path, char *pick, int hint, int found) {
@@ -1270,26 +1403,20 @@ static int cxm_candidates(int u, int line, char *w, int n, char *path, char *pic
     else cxm_cpy(dir, ".", CXM_PATHW);
     cxm_dep('C', dir, path + slash, len - slash);
     cxm_dep('C', dir, path + slash, len - slash - 1);
-    DIR *dp = opendir(dir);
-    if (!dp) {
-        if (hint || errno == ENOENT) return found;
-        return cxm_rootbad(u, line, dir, "cannot read module candidate directory");
-    }
-    struct dirent *de;
     char full[CXM_PATHW];
     cxm_cpyn(full, path, slash, CXM_PATHW);
-    while ((errno = 0, de = readdir(dp))) {
-        char *name = de->d_name;
-        int i = 0, l = cxm_len(name);
-        if (l != len - slash && l != len - slash - 1) continue;
-        while (name[i] && (name[i] == path[slash + i] ||
-               ((name[i] == '-' || name[i] == '_') && (path[slash + i] == '-' || path[slash + i] == '_')))) i++;
-        if (name[i]) continue;
-        cxm_cpy(full + slash, name, CXM_PATHW - slash);
+    int at = 0, err = 0, l = len - slash; /* NAME.cx, then NAME.c */
+    for (;;) {
+        const char *name = cxm_dir_match(dir, path + slash, l, &at, &err);
+        if (err) {
+            if (hint || err == ENOENT) return found;
+            return cxm_rootbad(u, line, dir, err == ENOMEM ? "out of memory reading module candidate directory" : "cannot read module candidate directory");
+        }
+        if (!name) { if (l == len - slash) { l = l - 1; continue; } break; }
+        cxm_cpy(full + slash, (char *)name, CXM_PATHW - slash);
         struct stat st;
         if (stat(full, &st) != 0) {
             if (hint || cxm_stat_errno() == ENOENT) continue;
-            closedir(dp);
             return cxm_rootbad(u, line, full, "cannot stat module candidate");
         }
         if (l != len - slash && !cxu_marked(full)) {
@@ -1314,9 +1441,6 @@ static int cxm_candidates(int u, int line, char *w, int n, char *path, char *pic
         }
         found++;
     }
-    int failed = errno;
-    closedir(dp);
-    if (failed && !hint) return cxm_rootbad(u, line, dir, "cannot list module candidates");
     return found;
 }
 
@@ -1390,9 +1514,10 @@ int cxm_adduse(int u, char *w, int n, int line, char *sym, int sn, char *alias, 
             if (k == n) cxm_m("; the package table matches leading segments only: for a single-segment name add a whole-name row R<TAB>NAME<TAB>FILE_WITHOUT_SUFFIX to cxroot.tsv (path to the file without .cx/.c, not a directory) or use a two-segment prefix");
             return cxm_fail();
         }
-        if (cxm_n >= CXM_MAXU) { cxm_start(u, line); cxm_m("more than "); cxm_md(CXM_MAXU); cxm_m(" units in one program [CXM_MAXU=256]"); return cxm_fail(); }
+        /* cxu_visit made room for every use of this unit before the scan: the tables do not move under the scan */
+        if (v >= cxm_cap) { cxm_start(u, line); cxm_m("more new modules in one unit than its uses [CXM_MAXDECL=48]"); return cxm_fail(); }
         cxm_cpy(cxm_path[v], norm, CXM_PATHW); cxm_arg[v] = cxm_keep(norm);
-        if (cxm_arg[v] == 0) { cxm_start(u, line); cxm_m("too many module paths in one process"); return cxm_fail(); }
+        if (cxm_arg[v] == 0) { cxm_start(u, line); cxm_m("out of memory keeping the path of a module"); return cxm_fail(); }
         cxm_cpyn(cxm_name[v], w, n, CXM_NAMEW); cxm_stemof(norm, cxm_stem[v]);
         cxm_iscx[v] = 1; cxm_lib[v] = 0; cxm_nuse[v] = 0; cxm_cmod[v] = 0; cxm_seen[v] = 0;
         cxm_n = cxm_n + 1;
@@ -1410,12 +1535,23 @@ int cxm_adduse(int u, char *w, int n, int line, char *sym, int sn, char *alias, 
             cxm_eqsn(cxm_ualias[u][k], alias, an)) return 0;
         k = k + 1;
     }
-    { int distinct = 0, z = 0;
-      while (z < cxm_nuse[u]) { int q = 0, seen = 0; while (q < z) { if (cxm_use[u][q] == cxm_use[u][z]) { seen = 1; break; } q++; } if (!seen) distinct++; z++; }
-      if (v == cxm_n || distinct < CXM_MAXUSE) { }
-      else if (distinct >= CXM_MAXUSE) { cxm_start(u, line); cxm_m("more than 48 uses in one unit [CXM_MAXUSE=48]"); return cxm_fail(); }
+    if (cxm_nuse[u] >= CXM_MAXUSE) {
+        int distinct = 0, present = 0;
+        for (int z = 0; z < cxm_nuse[u]; z++) {
+            int unit = cxm_use[u][z], first = 0;
+            if (unit == v) { present = 1; break; }
+            while (first < z && cxm_use[u][first] != unit) first++;
+            if (first == z) distinct++;
+        }
+        if (!present && distinct >= CXM_MAXUSE) {
+            cxm_start(u, line); cxm_m("too many distinct modules in one unit [CXM_MAXUSE=");
+            cxm_md(CXM_MAXUSE); cxm_m("]"); return cxm_fail();
+        }
     }
-    if (cxm_nuse[u] >= CXM_MAXDECL) { cxm_start(u, line); cxm_m("too many use declarations in one unit [CXM_MAXDECL=48]"); return cxm_fail(); }
+    if (cxm_nuse[u] >= CXM_MAXDECL) {
+        cxm_start(u, line); cxm_m("too many use declarations in one unit [CXM_MAXDECL=");
+        cxm_md(CXM_MAXDECL); cxm_m("]"); return cxm_fail();
+    }
     cxm_use[u][cxm_nuse[u]] = v;
     cxm_uline[u][cxm_nuse[u]] = line;
     cxm_cpyn(cxm_usym[u][cxm_nuse[u]], sym, sn, CXM_SYMW);
@@ -3875,7 +4011,8 @@ static int cxm_exportmac(int u, char *name) {
 }
 /* The cxpack.tsv beside unit u, read once for a directory: *n is its size, -1 for no such file, -2 and -3 as cxm_rd says,
    -4 for a path that is too long. */
-static struct { char *dir, *text; int n; } cxm_packs[CXM_MAXU]; static int cxm_npack;
+#define CXM_PACKS 256 /* directories whose cxpack.tsv is kept; a further one is read again when asked */
+static struct { char *dir, *text; int n; } cxm_packs[CXM_PACKS]; static int cxm_npack;
 static void cxm_packs_forget(void) {
     while (cxm_npack > 0) { cxm_npack = cxm_npack - 1; free(cxm_packs[cxm_npack].dir); free(cxm_packs[cxm_npack].text); }
 }
@@ -3892,7 +4029,7 @@ static char *cxm_pack(int u, int *n) {
     *n = cxm_rd(man, text, 65535);
     text[*n > 0 ? *n : 0] = 0;
     if (*n > 0 && dir && (kept = (char *)malloc((size_t)*n + 1)) != 0) memcpy(kept, text, (size_t)*n + 1);
-    if (!dir || (*n > 0 && !kept) || cxm_npack == CXM_MAXU) { free(dir); free(kept); return text; }
+    if (!dir || (*n > 0 && !kept) || cxm_npack == CXM_PACKS) { free(dir); free(kept); return text; }
     cxm_packs[cxm_npack].dir = dir; cxm_packs[cxm_npack].text = kept; cxm_packs[cxm_npack].n = *n; cxm_npack = cxm_npack + 1;
     return kept;
 }
@@ -4712,6 +4849,19 @@ static int cxm_typepub(int v, char *key) {
     }
     return 0;
 }
+/* B10 uses the planner's export table, not the names visible from a particular consumer. */
+int cxm_check_export(int u, int function, const char *name) {
+    if (function && u >= cxm_rootn) return 0; /* only report functions in explicitly named files */
+    if (cxm_lib[u]) {
+        if (function) return cxm_iscx[u] && !cxm_cmod[u] && cxm_hasfn(u, (char *)name);
+        return cxm_typepub(u, (char *)name);
+    }
+    if (!cxm_module_decl[u]) return 0;
+    if (!cxm_lists[u]) return 1;
+    for (const char *p = cxm_check_names[u]; p && *p; p += CXM_SYMW)
+        if (cxm_eq((char *)p, (char *)name)) return 1;
+    return 0;
+}
 /* What the enumeration constant NAME of module v is in unit w, which reaches v: 1 v keeps it to itself, 3 public.  When a module OTHER
    gives w a function of that name: 2 instead of 1, and instead of 3 it is 4 if w uses v with the name too, else 5.  0 when w is not concerned. */
 int cxm_constant_standing(int w, int v, char *name, const char **other) {
@@ -5375,6 +5525,7 @@ static int cxu_includes(int u, int say) {
 }
 /* read the uses of unit u; the list of units may grow */
 static int cxu_visit(int u) {
+    if (cxm_room(cxm_n + CXM_MAXDECL)) return 1; /* each use of U may add a unit; the scan holds places in the tables */
     if (cxm_iscx[u]) {
         int r = cxm_fetch(cxm_arg[u], u);
         if (r > 0) return 1;
@@ -5386,6 +5537,14 @@ static int cxu_visit(int u) {
         }
         cxm_lists[u] = r == 0 && cxm_nexp > 0;
         cxm_module_decl[u] = r == 0 && cxm_modseen;
+        if (cxm_memory_plan && u < cxm_rootn && cxm_module_decl[u] && cxm_lists[u]) {
+            size_t bytes = (size_t)cxm_nexp * CXM_SYMW;
+            char *names = malloc(bytes + 1);
+            if (!names) return cxm_nohold(u);
+            memcpy(names, cxm_exp, bytes);
+            names[bytes] = 0;
+            cxm_check_names[u] = names;
+        }
     }
     cxm_seen[u] = 1;
     return 0;
@@ -5396,10 +5555,14 @@ int cxm_plan_inner(char **paths, int n) {
     int u; int k; int t; int v; int r; int direct;
     cxm_n = 0; cxm_on = 1; cxm_symreset(); cxm_nift = 0; cxm_ntopo = 0; cxm_nstk = 0; cxm_nren = 0; cxm_named = 0; cxm_nseenm = 0;
     cxm_rootn = n;
-    for (u = 0; u < CXM_MAXU; u = u + 1) cxm_forget(u);
+    cxm_dl_forget();
+    for (u = 0; u < cxm_cap; u = u + 1) {
+        cxm_forget(u);
+        if (cxm_check_names[u]) { free(cxm_check_names[u]); cxm_check_names[u] = 0; }
+    }
     u = 0;
     while (u < n) {
-        if (u >= CXM_MAXU) { cxm_start(0 - 1, 0); cxm_m("more than "); cxm_md(CXM_MAXU); cxm_m(" units in one program [CXM_MAXU=256]"); cxm_on = 0; return cxm_fail(); }
+        if (cxm_room(u)) { cxm_on = 0; return 1; }
         cxm_arg[u] = paths[u];
         if (cxm_norm(paths[u], cxm_path[u])) cxm_cpy(cxm_path[u], paths[u], CXM_PATHW);
         cxm_stemof(paths[u], cxm_stem[u]); cxm_cpy(cxm_name[u], cxm_stem[u], CXM_NAMEW);
@@ -5414,7 +5577,7 @@ int cxm_plan_inner(char **paths, int n) {
     u = 0;
     while (u < cxm_n) {                              /* breadth-first: the list grows while it is walked */
         cxm_full[u][0] = 0; cxm_typ[u][0] = 0; cxm_ninc[u] = 0; cxm_color[u] = 0; cxm_bodysrc[u][0] = 0; cxm_namer[u] = 0;
-        k = 0; while (k < CXM_MAXU) { cxm_reach[u][k] = 0; k = k + 1; }
+        k = 0; while (k <= cxm_cap) { cxm_reach[u][k] = 0; k = k + 1; }
         if (cxu_visit(u)) { cxm_on = 0; return 1; }
         for (k = 0; k < u; k = k + 1)                /* a .c file of the command line that turned out to be a C module */
             if (!cxm_seen[k] && cxu_visit(k)) { cxm_on = 0; return 1; }
@@ -5424,8 +5587,10 @@ int cxm_plan_inner(char **paths, int n) {
     while (u < cxm_n) { if (cxm_color[u] == 0 && cxm_dfs(u)) { cxm_on = 0; return 1; } u = u + 1; }
     k = 1;
     while (k) {                                      /* reach = the transitive closure of use */
-        k = 0; u = 0;
-        while (u < cxm_n) {
+        int i = 0;
+        k = 0;
+        while (i < cxm_ntopo) {                      /* dependencies first: one pass makes the closure, the next one sees it */
+            u = cxm_topo[i]; i = i + 1;
             t = 0;
             while (t < cxm_nuse[u]) {
                 v = cxm_use[u][t];
@@ -5433,7 +5598,6 @@ int cxm_plan_inner(char **paths, int n) {
                 r = 0; while (r < cxm_n) { if (cxm_reach[v][r] && !cxm_reach[u][r]) { cxm_reach[u][r] = 1; k = 1; } r = r + 1; }
                 t = t + 1;
             }
-            u = u + 1;
         }
     }
     r = 0; u = 0; while (u < cxm_n) { if (cxm_lib[u] || (cxm_n > 1 && cxm_lists[u])) r = 1; u = u + 1; }
@@ -5486,12 +5650,13 @@ int cxm_plan_inner(char **paths, int n) {
                     if (direct) {
                         if (!full && !cxm_namer[v]) cxm_namer[v] = u + 1;
                         if (full || !cxm_separate) {
+                            if (cxm_incroom(u)) { cxm_on = 0; return 1; }
                             cxm_inc[u][cxm_ninc[u]] = 2 * v + 1; cxm_ninc[u] = cxm_ninc[u] + 1;
                         } else if (anysym) {
                             k = 0;
                             while (k < cxm_nuse[u]) {
                                 if (cxm_use[u][k] == v && cxm_usym[u][k][0]) {
-                                    if (cxm_text(v, 1, cxm_usym[u][k], cxm_ualias[u][k]) || cxm_put(cxm_renpool[cxm_nren])) { cxm_on = 0; return 1; }
+                                    if (cxm_renroom() || cxm_incroom(u) || cxm_text(v, 1, cxm_usym[u][k], cxm_ualias[u][k]) || cxm_put(cxm_renpool[cxm_nren])) { cxm_on = 0; return 1; }
                                     cxm_inc[u][cxm_ninc[u]] = 0 - (cxm_nren + 1); cxm_nren = cxm_nren + 1; cxm_ninc[u] = cxm_ninc[u] + 1;
                                 }
                                 k = k + 1;
@@ -5501,7 +5666,7 @@ int cxm_plan_inner(char **paths, int n) {
                             }
                         }
                     }
-                    else if (cxm_typ[v][0]) { cxm_inc[u][cxm_ninc[u]] = 2 * v; cxm_ninc[u] = cxm_ninc[u] + 1; }
+                    else if (cxm_typ[v][0]) { if (cxm_incroom(u)) { cxm_on = 0; return 1; } cxm_inc[u][cxm_ninc[u]] = 2 * v; cxm_ninc[u] = cxm_ninc[u] + 1; }
                 }
                 t = t + 1;
             }
@@ -5513,6 +5678,7 @@ int cxm_plan_inner(char **paths, int n) {
 int cxm_plan(char **paths, int n) {
     cxm_warn_reset();
     int rc = cxm_plan_inner(paths, n);
+    cxm_dl_forget(); /* a later question reads the directories as they are then */
     cxm_warn_summary();
     return rc;
 }
@@ -5527,6 +5693,8 @@ int cxm_plan_memory(char **paths, int n) {
 /* the k-th interface file unit u is compiled with (after cx.h and the -include list) */
 char *cxm_incpath(int u, int k) { int x; x = cxm_inc[u][k]; if (x < 0) return cxm_renpool[0 - x - 1]; return (x & 1) ? cxm_full[x / 2] : cxm_typ[x / 2]; }
 int cxm_nincof(char *path) { int u; u = cxm_find(path); return u >= 0 ? cxm_ninc[u] : 0; }
+/* the number of units of the plan: the size of the tables of the files of a program in cx_main.cx */
+int cxm_units(void) { return cxm_n; }
 /* On the checked DAG every direct dependency has a strictly smaller closure. */
 int cxm_dependency_count(int u) {
     int n = 0, v = 0;
@@ -5562,6 +5730,7 @@ int cxm_planprint(char **opt, int nopt) {
 /* -cx-interface M.cx: the CXIF of one module, printed */
 int cxm_interface_inner(char *path) {
     int r;
+    if (cxm_room(0)) return 1;
     cxm_on = 0; cxm_n = 1; cxm_symreset(); cxm_nift = 0;
     cxm_arg[0] = path;
     if (cxm_norm(path, cxm_path[0])) cxm_cpy(cxm_path[0], path, CXM_PATHW);
@@ -5604,7 +5773,7 @@ static char *cm_pool; static int cm_np, cm_cp;
 static int *cm_o; static int cm_nopen, cm_co;             /* tags that only an exported typedef makes usable */
 static int *cm_pub; static int cm_npub, cm_cpub;          /* exported tags; one that a file uses by an alias has a new name */
 static int *cm_eq; static int cm_neq, cm_ceq;             /* pairs of entries that have to be one type (cxm_equal) */
-static int cm_first[CXM_MAXU + 1];                     /* the tokens of the unit at this place of the text */
+static int *cm_first; static int cm_firstcap;           /* the tokens of the unit at this place of the text */
 static int cm_hash[4096];
 static char *cm_s;
 static int (*cm_supplied)(int);
@@ -6354,6 +6523,11 @@ int cxm_isolate(char *text, const size_t *end, const int *orig, int units, int (
     for (int p = 0; p < units; p++) any |= cxm_cmod[orig[p]];
     if (!any) return 0;
     if (end[units - 1] > 0x7fffffff) { cxm_start(-1, 0); cxm_m("program too large for a C module"); return cxm_fail(); }
+    if (units + 1 > cm_firstcap) {
+        int *q = (int *)realloc(cm_first, sizeof *q * (size_t)(units + 1));
+        if (!q) { cxm_start(-1, 0); cxm_m("out of memory for the units of a C module"); return cxm_fail(); }
+        cm_first = q; cm_firstcap = units + 1;
+    }
     cm_s = text; cm_supplied = supplied; cm_where = where;
     for (int i = 0; i < 4096; i++) cm_hash[i] = 0;
     for (int p = 0; p < units; p++) {

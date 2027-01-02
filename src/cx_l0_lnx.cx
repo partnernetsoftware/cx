@@ -1,9 +1,9 @@
-/* The Linux layer of L0 (src/cx_l0_core.cx): files, memory, the cache directory, locks and the system calls
- * an image makes, on both Linux architectures.  The architecture part (src/cx_l0_x64.cx, src/cx_l0_a64.cx)
- * supplies the host call, which converts the arm64 differences. */
+/* POSIX boot services. The selected launcher supplies native calls, executable
+ * lookup and any replacements for the Linux descriptor-backed streams. */
 
 #pragma cx module cx_l0_lnx
 #pragma cx export L0File
+#pragma cx export L0Pages
 #pragma cx export l0_os_table
 #pragma cx export l0_os_set_member_fd
 #pragma cx export l0_page
@@ -11,6 +11,9 @@
 #pragma cx export l0_os_init
 #pragma cx export l0_os_alloc
 #pragma cx export l0_os_free
+#pragma cx export l0_os_reserve
+#pragma cx export l0_os_publish
+#pragma cx export l0_os_release
 #pragma cx export l0_os_open_image
 #pragma cx export l0_os_read
 #pragma cx export l0_os_identity
@@ -25,9 +28,13 @@
 #pragma cx export l0_os_anon_take
 
 #pragma cx use cx_host_v2
-#pragma cx use cx_host_v2_lnx
+#pragma cx use cx_host_v2_boot
+#pragma cx use cx_l0_wire
+#pragma cx use cx_l0_stamp
 
 static struct CxHostV2 l0_table;
+static int (*l0_executable)(char *, int);
+static unsigned char *(*l0_take)(uint64_t *);
 static int64_t (*l0_member_fd)(const char *name);
 struct CxHostV2 *l0_os_table(void) { return &l0_table; }
 void l0_os_set_member_fd(int64_t (*fn)(const char *)) { l0_member_fd = fn; }
@@ -55,6 +62,53 @@ static int64_t l0_sys(uint64_t op, int64_t a, int64_t b, int64_t c, int64_t d, i
 
 unsigned char *l0_os_alloc(uint64_t n) { return l0_table.map_rw(l0_page(n ? n : 1)); }
 void l0_os_free(u8 *p, uint64_t n) { l0_table.unmap(p, l0_page(n ? n : 1)); }
+
+/* One native launcher, one live image. Neither the owner nor these operations
+ * are in CxHostV2. The selected native filler supplies the page primitives. */
+static struct {
+    u8 *base, *entry;
+    uint64_t span, text, ro;
+} image;
+static int trace_image;
+typedef struct {
+    unsigned char *(*reserve)(uint64_t, uint64_t);
+    int (*publish)(unsigned char *, uint64_t, uint64_t, const unsigned char *, uint64_t);
+} L0Pages;
+static L0Pages boot_pages;
+
+unsigned char *l0_os_reserve(uint64_t span, uint64_t text, uint64_t ro) {
+    if (image.base) return 0;
+    u8 *p = boot_pages.reserve ? boot_pages.reserve(span, text) : l0_os_alloc(span);
+    if (!p) return 0;
+    image.base = p;
+    image.span = span;
+    image.text = text;
+    image.ro = ro;
+    if (trace_image) l0_table.write_err("L0_IMAGE R\n", 11);
+    return p;
+}
+
+unsigned char *l0_os_publish(uint64_t n, const unsigned char *src) {
+    if (!image.base || image.entry || !n || n > image.text) return 0;
+    if (boot_pages.publish) {
+        if (!src || boot_pages.publish(image.base, image.text, image.ro, src, n)) return 0;
+    } else if (src) {
+        memcpy(image.base, src, n);
+        l0_table.icache(image.base, n);
+        if (l0_table.seal(image.base, image.text, image.base + image.text, image.ro)) return 0;
+    }
+    image.entry = image.base;
+    if (trace_image) l0_table.write_err("L0_IMAGE P\n", 11);
+    return image.entry;
+}
+
+void l0_os_release(void) {
+    u8 *p = image.base;
+    uint64_t span = image.span;
+    memset(&image, 0, sizeof image);
+    l0_os_free(p, span);
+    if (trace_image) l0_table.write_err("L0_IMAGE F\n", 11);
+}
 
 int l0_os_read(L0File *f, u8 *buf, uint64_t n, uint64_t at) {
     while (n) {
@@ -101,6 +155,8 @@ int l0_os_identity(L0File *f, char *out, size_t cap) {
     uint64_t v[7];
     static const int at[7] = {0, 8, 48, 88, 96, 104, 112};
     for (int i = 0; i < 7; i++) memcpy(&v[i], st + at[i], 8);
+    struct timespec now = {0};
+    if (clock_gettime(CLOCK_REALTIME, &now) || !l0_stamp_eligible(v, f->size, now.tv_sec, now.tv_nsec)) return -1;
     int n = snprintf(out, cap, "%llu %llu %llu %lld %lld %lld %lld", (unsigned long long)v[0], (unsigned long long)v[1],
                      (unsigned long long)v[2], (long long)v[3], (long long)v[4], (long long)v[5], (long long)v[6]);
     return n > 0 && n < (int)cap ? 0 : -1;
@@ -116,13 +172,11 @@ const char *l0_os_open_shared(L0File *f, int required) {
     static char shared[4200];
     char self[4096];
     struct stat st;
-    ssize_t sn = readlink("/proc/self/exe", self, sizeof self - 1);
-    if (sn <= 0) return "self-path";
-    self[sn] = 0;
+    if (l0_executable(self, sizeof self)) return "self-path";
     snprintf(shared, sizeof shared, "%s.sh", self);
     if (!required && access(shared, R_OK)) return shared;
-    int fd = open(shared, O_RDONLY);
-    if (fd < 0 || fstat(fd, &st)) {
+    int fd = open(shared, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode)) {
         if (fd >= 0) close(fd);
         return shared;
     }
@@ -191,7 +245,7 @@ int l0_os_read_small(const char *path, char *buf, int cap) {
     int fd = open(path, O_RDONLY | O_NOFOLLOW);
     struct stat st;
     if (fd < 0) return -1;
-    int n = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 077)
+    int n = !fstat(fd, &st) && l0_private_file(st.st_uid, geteuid(), st.st_mode)
           ? (int)read(fd, buf, (size_t)cap) : -1;
     close(fd);
     return n;
@@ -248,6 +302,7 @@ static int l0_anon_on;
 static void l0_anon(int on) { l0_anon_on = on; }
 
 unsigned char *l0_os_anon_take(uint64_t *n) {
+    if (l0_take) return l0_take(n);
     struct stat st;
     if (l0_anon_fd < 0 || fstat((int)l0_anon_fd, &st) || st.st_size < 192) return 0;
     L0File f = {l0_anon_fd, (uint64_t)st.st_size};
@@ -278,12 +333,17 @@ static int64_t l0_syscall(uint64_t op, int64_t a, int64_t b, int64_t c, int64_t 
     return l0_sys(op, a, b, c, d, e, f);
 }
 
-void l0_os_init(void) {
-    host_v2_fill_linux(&l0_table);
+void l0_os_init(int (*executable)(char *, int), void (*fill)(struct CxHostV2 *, L0Pages *), u8 *(*take)(uint64_t *)) {
+    const char *trace = getenv("CX_L0_OWNERSHIP");
+    trace_image = trace && !strcmp(trace, "1");
+    l0_executable = executable;
+    l0_take = take;
+    host_v2_fill_boot(&l0_table);
     l0_table.lock = l0_lock_fd;
     l0_table.unlock = l0_unlock_fd;
     l0_table.blob_fd = l0_blob_fd;
     l0_table.anon_on = l0_anon;
     l0_table.open_shared = l0_shared_fd;
     l0_table.syscall = l0_syscall;
+    if (fill) fill(&l0_table, &boot_pages);
 }

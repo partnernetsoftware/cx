@@ -42,22 +42,42 @@ The cx data model is LP64 on Linux, macOS and Windows, for x86_64 and arm64: `in
 
 `module NAME` declares a reusable unit; `NAME` matches its file stem, and the unit does not define `main`. Entry units may omit `module`. A `use` imports the module's public surface, or a named public function. A symbol alias does not change the owner of the symbol. It is a name of the file with the `use` only: there it stands for the function, and the word it replaces stays free for the file's own names, as the alias does in every other file. The file's own object, parameter, member, macro or `static` function of either name goes first. An alias is refused if it is a keyword, names two functions, is a public function of another module the file uses, or is a function the file defines without `static`. A C file of the program, which has no `use`, can declare the function and call it by the alias, unless the program or the library has a function of that name or two files give the alias to different functions. Keep private implementation functions and state `static`; a sibling's `use` or a transitive dependency does not grant permission to call functions that were not imported. The planner can still make transitive type declarations available to interpret a direct interface. The graph must be acyclic (`module cycle`).
 
-Which form to write, tried with v0.5.165 and the commit 00fc1387 of v0.5.166:
+A whole-module alias brings every public name behind `::`; a single-name use brings only that name, optionally under another name.
+An unqualified whole-module use brings every public name without a mark. Prefer one of the first three forms below in new code; the fourth
+is useful when a file works with one module throughout. Functions, types and enum constants support all four forms. A listed macro supports
+all but a single-name alias; use a module alias to qualify it instead. One directive takes one name, not a list or wildcard.
 
-| Form | At the place of use | What it brings in |
-|---|---|---|
-| `use mem.heap as heap` | `heap::mm_zalloc(8)` | every public name of the module, only behind `heap::` |
-| `use mem.heap::mm_zalloc` | `mm_zalloc(8)` | this one name |
-| `use mem.heap::mm_zalloc as heap_new` | `heap_new(8)` | this one name, under another word |
-| `use mem.heap` | `mm_zalloc(8)` | every public name of the module, without a mark of where it comes from |
+The examples are executed by `tools/check-use-forms.cx`. In a use cell, `<br>` separates directives; each starts with `#pragma cx` in the
+generated file. `ok` specifies the program's exit status; `refuse` specifies the diagnostic required from the compiler.
 
-In new code and in examples write one of the first three: the reader then sees which module a name belongs to. The last one is right for
-a file that works with one module throughout. Functions, types, enum constants and listed macros can be taken in each of the forms. One line
-takes one name; a list in brackets or braces is refused, and so are `PREFIX.*` and `MODULE::*`. The separator is `::`; `heap.mm_zalloc` is
-refused. A module may be used whole and by an alias in the same file. A public function of the same name in two modules is refused when it
-is called without a mark, with both places in the message; behind `q::` each is reached.
+| Case | Use directive(s) | Probe | Expected |
+|---|---|---|---|
+| module-alias | `use mem.heap as heap` | `int main(void) { return heap::mm_zalloc(8) + heap::mm_other() + heap::LIMIT; }` | ok 27 |
+| one-name | `use mem.heap::mm_zalloc` | `int main(void) { return mm_zalloc(8); }` | ok 18 |
+| symbol-alias | `use mem.heap::mm_zalloc as heap_new` | `int main(void) { return heap_new(8); }` | ok 18 |
+| whole-module | `use mem.heap` | `int main(void) { return mm_zalloc(8) + mm_other() + LIMIT; }` | ok 27 |
+| whole-and-alias | `use mem.heap<br>use mem.heap as heap` | `int main(void) { return mm_zalloc(8) + heap::mm_zalloc(9); }` | ok 37 |
+| qualified-collision | `use mem.heap as heap<br>use mem.other as other` | `int main(void) { return heap::mm_zalloc(8) + other::mm_zalloc(8); }` | ok 46 |
+| alias-hides-plain | `use mem.heap as heap` | `int main(void) { return mm_zalloc(8); }` | refuse call to undeclared function mm_zalloc |
+| one-name-hides-other | `use mem.heap::mm_zalloc` | `int main(void) { return mm_other(); }` | refuse call to undeclared function mm_other |
+| alias-hides-old | `use mem.heap::mm_zalloc as heap_new` | `int main(void) { return mm_zalloc(8); }` | refuse call to undeclared function mm_zalloc |
+| list-brackets | `use mem.heap::[mm_zalloc, mm_other]` | `int main(void) { return 0; }` | refuse bad symbol name "[mm_zalloc," |
+| list-braces | `use mem.heap::{mm_zalloc, mm_other}` | `int main(void) { return 0; }` | refuse bad symbol name "{mm_zalloc," |
+| package-wildcard | `use mem.*` | `int main(void) { return 0; }` | refuse bad module name "mem.*" |
+| module-wildcard | `use mem.heap::*` | `int main(void) { return 0; }` | refuse bad symbol name "*" |
+| dot-qualification | `use mem.heap as heap` | `int main(void) { return heap.mm_zalloc(8); }` | refuse CXM-undeclared-name heap |
+| keyword-alias | `use mem.heap as int` | `int main(void) { return 0; }` | refuse bad alias "int" |
+| duplicate-alias | `use mem.heap::mm_zalloc as heap_new<br>use mem.heap::mm_other as heap_new` | `int main(void) { return 0; }` | refuse alias heap_new is that of mem.heap::mm_zalloc |
+| alias-matches-import | `use mem.other<br>use mem.heap::mm_zalloc as heap_new` | `int main(void) { return 0; }` | refuse alias heap_new is a function of mem.other |
+| alias-matches-definition | `use mem.heap::mm_zalloc as heap_new` | `int heap_new(int n) { return n; } int main(void) { return 0; }` | refuse heap_new is the alias of mem.heap::mm_zalloc |
+| unqualified-collision | `use mem.heap<br>use mem.other` | `int main(void) { return mm_zalloc(8); }` | refuse mm_zalloc exported by both mem.heap (mem/heap.cx:4) and mem.other (mem/other.cx:3) |
+| macro-alias | `use mem.heap::LIMIT as CAP` | `int main(void) { return 0; }` | refuse LIMIT of mem.heap is a macro and takes no alias |
 
 Use the `cx` spelling. Historical `unisa` pragmas are compatibility syntax, not the style for new source.
+
+`cx check` warns when an exported function in a `.cx` file named on the command line exposes a private record type in its signature (B10).
+Each such type is reported once per file, with the number of exported functions that use it. A pointer to a named private record may be
+an opaque handle. Ordinary builds are unchanged.
 
 ### CX-M-2 Finding a module, and the form of the root table
 

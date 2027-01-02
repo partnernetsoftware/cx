@@ -45,7 +45,26 @@ Every target is compiled by one backend, Tape. `--via-tape`, which older version
 
 Meaning-changing options (`-D -U -I -E -o`, and `-x c`) behave as in gcc; options cx does not implement are
 refused with exit code 2, never ignored. `-O0 -O1 -O2 -O3 -Os -Og`, `-g`, warning options `-W...`,
-`-std=c99`, `-pedantic` and `-pipe` are accepted and have no effect; `-Ofast`, `-Wl,...` and others are refused.
+`-pedantic` and `-pipe` are accepted and have no effect; `-Ofast`, `-Wl,...` and others are refused.
+`-std=c99`, `-std=c11`, `-std=c17` and their `gnu99`, `gnu11`, `gnu17` spellings select the same language.
+`__STDC_VERSION__` remains `199901L`; unsupported constructs still fail at their use.
+`-lm`, `-lc`, `-lpthread`, `-ldl`, `-pthread` and `-fno-strict-aliasing` need no change to code generation.
+These flags do not add headers such as `pthread.h` or enable external linking. `-L DIR` and `-LDIR`
+consume a directory without searching it. Other `-l` names are refused.
+
+`cx -dumpmachine` prints the target triple; `-b TARGET` selects a cross target.
+`-fPIC`, `-fomit-frame-pointer` and `-funroll-loops` are accepted for executable builds
+without changing code generation. They do not enable shared libraries or object output.
+Pass the C files together in one command. The planner grows its unit tables as needed.
+Use a C module for an external library's sources, or `--emit-tape` to inspect generated Tape instead of `-S`.
+
+Use `-` once in place of a C source to read standard input. `-MD` and `-MMD` write a make rule
+for the output and the source files and headers actually read. Built-in system headers have no
+file on disk, so both forms list the same files. With `-o bin/tool` the default file is
+`bin/tool.d`; without `-o`, `main.c` gives `main.d` and target `main.o`. Use `-MF FILE` to
+choose the file (`-` for stdout), `-MT TARGET` for one or more literal make targets, and `-MP`
+to add an empty rule for each header. For example: `cx -MMD -MP -Iinclude main.c -o bin/tool`.
+
 Subcommands are also available: `cx run`, `cx build`, `cx check`, `cx test`, `cx fmt`, `cx pkg`, `cx cache clean`.
 `cx --help` lists everything.
 

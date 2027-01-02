@@ -150,6 +150,7 @@ int main(int argc, char **argv) {
     hex();
     count();
     wide(argv[1]);
+    want_int(__LINE__, printf("[%ls]", L"yz"), 4);
     printf("PRINTF_RARE %s cases=%d bad=%d\n", bad ? "FAIL" : "PASS", cases, bad);
     return bad != 0;
 }

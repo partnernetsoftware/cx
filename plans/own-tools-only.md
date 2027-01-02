@@ -54,6 +54,26 @@ Order:
 2. The same for win/x86_64 in `cx-windows` as soon as the two programs exist there, and for osx/arm64 on the arm64 machine of GitHub.
 3. A lane asks these gates first. The six native cells run for a train, a freeze and a release; their number of cases does not go down.
 
+Where the time of CI goes, measured on `8bc312d1` (Behavioural 53270600482, full run 53270600512):
+
+| Part | Time | What changes it |
+|---|---|---|
+| Behavioural, `linux-x86_64` | 571 s, the longest cell; 427 s of it are the prepush shards in one job | Two jobs share the shards. The check of exact coverage counts both |
+| Behavioural, `windows-arm64`, `macos-x86_64`, `windows-x86_64` | 449, 401 and 343 s; 161, 151 and 103 s of them are the lock, parity and conform checks | They stay native. `cx-windows` and `cx-darwin` run the same checks before a push |
+| Full run, mutation rows on arm64 | 51 jobs, 1715 s of machine time. 42 rows need an arm64 machine; a job spends about 13 of its 34 s on the gate | The rows that arm64 has to judge go into three jobs |
+| Full run, mutation rows on x86_64 | 51 jobs, 3937 s | Not decided |
+
+What `cxsimu` lacks for the checks before a push:
+
+| Checks | Runs in | Lacks |
+|---|---|---|
+| The macOS x86_64 oracle | `cx-darwin` | nothing: in CI and before a push since v0.5.167 |
+| The Linux arm64 oracle | `cx-linux` | nothing: the same |
+| The mutation rows and the `nn` checks that need arm64 | `cx-linux` | `faccessat` and `fchmodat`; the cx project writes them first. Then a run shows what is next |
+| The gates as win/x86_64 programs | `cx-windows` | `whoami.exe` and `icacls.exe`; 67 of 169 gates stop there |
+
+The 56 red arm64 cells of 2027-01-02 had two causes, and both were a program built for the wrong processor: a run in `cx-linux` before the push shows that kind. A signal number that differs on the real machine is not proved by it.
+
 ### The goal: no third-party product in our own work
 
 Owner, 2027-01-02: the cx universe grows by itself; the goal is to use no third-party product. Each outside tool that our own work still starts has a row here, with what
