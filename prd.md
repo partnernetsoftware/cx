@@ -4,11 +4,11 @@
 
 | Field | Value |
 |---|---|
-| Active | `v0.5.167` (in development) |
-| Latest released | `v0.5.166` ([release notes](release/notes-v0.5.166.md)) |
+| Active | `v0.5.168` (in development) |
+| Latest released | `v0.5.167` ([release notes](release/notes-v0.5.167.md)) |
 | Logic arm (`cx.com`) | Active default (`~/.local/share/cx-lgc/<tag>/cx.com`) |
 | NN arm (`cx-nn.com`) | Paused (no active release target) |
-| Spec version | Current (`v0.5.167`; history lives in `release/` and `git log`) |
+| Spec version | Current (`v0.5.168`; history lives in `release/` and `git log`) |
 
 Single source for what cx is, where things are, what is done and what is next. Rules for agents
 are in `AGENTS.md`. Product vision and positioning: `docs/BLUEPRINT.md` (this file wins on
@@ -138,9 +138,8 @@ Historical releases through `v0.5.155` are archived in `release/notes-v*.md` and
 
 | Version | Scope | Exit gate |
 |---|---|---|
-| v0.5.166 | Released: `cx check` and the build say the same about a memory fault; a function of a module that is declared by hand is refused; five known issues are repaired; every call of the system goes through one interface with a version, and the two Linux slices come from one Tape | The shared part has no branch on the system it runs on; both slices build the compiler with the same bytes as the shipped one. The printed text of every file of `std/` and of the self build is read back and gives the same machine code; a dense `switch`, a long string and a `section(".text")` object are cases |
-| v0.5.167 | Active, theme "Tape as a checked contract": a checker for Tape text and `tapebin` (gap G3 of `spec/tape-v1.md`): labels, registers, balance of the expression stack, shape of calls; the calling convention in writing (G1, G2); one defined result for division by zero and conversion of NaN (G4, G5). Beside the theme: a `memcpy` of a short constant length on x86_64 becomes plain loads and stores (`plans/asm-and-builtins.md`, section 3.1) | Everything that the front end writes for `std/`, `pkgs/` and the self build passes; each class of fault has a case that is refused with its line; the same results on both processors |
-| v0.5.168 | Planned: the shared compiler on macOS and Windows, and faster code from Tape, measured on the compiler itself and on the Lean checker of `cx-pkgs`, which needs 25 to 30 minutes for mathlib where the same source built with `gcc -O2` needs 12 | The rules of `plans/track-l-thin-slices.md`, section 1, on all five slices |
+| v0.5.167 | Released: a Tape checker and a written calling convention, defined division and conversion results, stronger heap checks and faster short copies on x86_64 | Signed public assets verified |
+| v0.5.168 | Active: the shared compiler on macOS and Windows, and faster code from Tape, measured on the compiler itself and on the Lean checker of `cx-pkgs`, which needs 25 to 30 minutes for mathlib where the same source built with `gcc -O2` needs 12 | The rules of `plans/track-l-thin-slices.md`, section 1, on all five slices |
 | v0.5.169 | Planned: `cx` in the place of `cc`: `-c`, objects that hold Tape, and archives of them (`plans/cc-compat.md`, part 2); the options of part 1 come with v0.5.168 | Five C projects by other people build with `make CC=cx` and pass their own tests |
 | v0.6 | Aim: `cx.com` ships with one shared compiler and runs a delivered `.tape` file; start parts in machine code follow routine by routine | The checker, the contract and the shared compiler above are done |
 
