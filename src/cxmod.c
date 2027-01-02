@@ -1515,6 +1515,8 @@ static int cxf_nro[CXF_NR]; static int cxf_nrn[CXF_NR]; static int cxf_nnr;
 static int cxf_vo[CXF_V]; static int cxf_vl[CXF_V]; static int cxf_vd[CXF_V]; static int cxf_nv;
 /* flow states: slot 0 is the current state, 1..CXF_L the goto labels, the rest a stack for joins */
 static int cxf_st[CXF_S][CXF_V]; static int cxf_fl[CXF_S][CXF_V]; static int cxf_dd[CXF_S]; static int cxf_ns; static int cxf_over;
+/* the copy of a name that it shares its block with, per state (-1: none); two paths that meet keep only a copy both have */
+static int cxf_al[CXF_S][CXF_V];
 static int cxf_frk[CXF_D]; static int cxf_frdef[CXF_D]; static int cxf_frb[CXF_D]; static int cxf_frc[CXF_D]; static int cxf_fre[CXF_D]; static int cxf_nfr;
 static int cxf_lbo[CXF_L]; static int cxf_lbn[CXF_L]; static int cxf_nlb;
 static int cxf_depth; static int cxf_hit; static int cxf_hv; static int cxf_hl; static int cxf_fo; static int cxf_fn;
@@ -1884,14 +1886,9 @@ static int cxf_lex(void) {
     return sp != 0;
 }
 static int cxf_releaser(int i) { return cxf_tid(i) && cxf_isrel(cxm_src + cxf_o[i], cxf_n[i]); }
-/* releaser call at I: the token of its single plain-name argument (parentheses and one cast stripped), or -1 */
-static int cxf_relarg(int i) {
-    int a; int e; int c; int j; int typ;
-    if (!cxf_releaser(i) || cxf_tp(i - 1, '.') || cxf_tp(i - 1, '>')) return -1;
-    int left = i, call = i + 1;
-    while (cxf_tp(left - 1, '(') && cxf_mt[left - 1] == call) { left--; call++; }
-    if (!cxf_tp(call, '(') || cxf_mt[call] < 0) return -1;
-    a = call + 1; e = cxf_mt[call] - 1;
+/* the token of the plain name that tokens A..E (inclusive) are, parentheses and one cast stripped, or -1 */
+static int cxf_plainarg(int a, int e) {
+    int c; int j; int typ;
     while (a < e && cxf_tp(a, '(') && cxf_mt[a] == e) { a = a + 1; e = e - 1; }
     if (a < e && cxf_tp(a, '(') && cxf_mt[a] > a && cxf_mt[a] < e && cxf_tid(a + 1)) {
         c = cxf_mt[a]; typ = 1; j = a + 1;
@@ -1901,6 +1898,43 @@ static int cxf_relarg(int i) {
     }
     if (a == e && cxf_tid(a)) return a;
     return 0 - 1;
+}
+/* releaser call at I: the token of its single plain-name argument, or -1 */
+static int cxf_relarg(int i) {
+    if (!cxf_releaser(i) || cxf_tp(i - 1, '.') || cxf_tp(i - 1, '>')) return -1;
+    int left = i, call = i + 1;
+    while (cxf_tp(left - 1, '(') && cxf_mt[left - 1] == call) { left--; call++; }
+    if (!cxf_tp(call, '(') || cxf_mt[call] < 0) return -1;
+    return cxf_plainarg(call + 1, cxf_mt[call] - 1);
+}
+/* Functions of this unit that release a parameter on every path (item 5): the name and a bit per parameter.
+   A parameter P of function F is released when a statement of the body of F at its own level (after `;`, `{`
+   or `}` of the body, outside every parenthesis and brace) is free(P) or a call of such a function with P in
+   the released place, and no `return` or `goto` and no write of P comes before it. */
+static int cxf_sfo[CXF_NR]; static int cxf_sfn[CXF_NR]; static int cxf_sfm[CXF_NR]; static int cxf_nsf;
+/* the call at K: the bits of the parameters its function releases, or 0 */
+static int cxf_relmask(int k) {
+    int s;
+    if (!cxf_tid(k) || !cxf_tp(k + 1, '(') || cxf_mt[k + 1] < 0 || cxf_tp(k - 1, '.') || cxf_tp(k - 1, '>')) return 0;
+    s = 0; while (s < cxf_nsf) { if (cxf_same(k, cxf_sfo[s], cxf_sfn[s])) return cxf_sfm[s]; s = s + 1; }
+    return 0;
+}
+/* the inclusive range of argument N of the parenthesis at P into *A, *E; 0 when there is none */
+static int cxf_nth(int p, int n, int *a, int *e) {
+    int j; int c; int s;
+    c = cxf_mt[p]; j = p + 1; s = j;
+    while (j <= c) {
+        if ((cxf_tp(j, '(') || cxf_tp(j, '[') || cxf_tp(j, '{')) && cxf_mt[j] > j) { j = cxf_mt[j] + 1; continue; }
+        if (cxf_tp(j, ',') || j == c) { if (!n) { *a = s; *e = j - 1; return s <= j - 1; } n = n - 1; s = j + 1; }
+        j = j + 1;
+    }
+    return 0;
+}
+/* the call at K: the token of the plain name in its released place N, or -1 */
+static int cxf_relparam(int k, int n) {
+    int a; int e;
+    if (!(cxf_relmask(k) >> n & 1) || !cxf_nth(k + 1, n, &a, &e)) return 0 - 1;
+    return cxf_plainarg(a, e);
 }
 static int cxf_has(int i, char *w) {
     int n; int j; int k;
@@ -1949,7 +1983,7 @@ static int cxf_cpy(int a, int b) {
     int v;
     v = 0;
     while (v < cxf_nv) {
-        cxf_st[a][v] = cxf_st[b][v]; cxf_fl[a][v] = cxf_fl[b][v]; cxf_pf[a][v] = cxf_pf[b][v];
+        cxf_st[a][v] = cxf_st[b][v]; cxf_fl[a][v] = cxf_fl[b][v]; cxf_pf[a][v] = cxf_pf[b][v]; cxf_al[a][v] = cxf_al[b][v];
         cxf_gt[a][v] = cxf_gt[b][v]; cxf_gv[a][v] = cxf_gv[b][v]; v = v + 1;
     }
     v = 0; while (v < 2) { cxf_et[a][v] = cxf_et[b][v]; cxf_ev[a][v] = cxf_ev[b][v]; v = v + 1; }
@@ -1977,6 +2011,7 @@ static int cxf_join(int a, int b) {
         }
         cxf_pf[a][v] = (cxf_pf[a][v] & cxf_pf[b][v] & 1) | ((cxf_pf[a][v] | cxf_pf[b][v]) & 2);
         if (!cxf_st[a][v] && cxf_st[b][v]) { cxf_st[a][v] = 1; cxf_fl[a][v] = cxf_fl[b][v]; }
+        if (cxf_al[a][v] != cxf_al[b][v]) cxf_al[a][v] = 0 - 1;
         v = v + 1;
     }
     v = 0;
@@ -1988,7 +2023,7 @@ static int cxf_join(int a, int b) {
     }
     return 0;
 }
-static int cxf_kill(int a) { int v; v = 0; while (v < CXF_V) { cxf_st[a][v] = 0; cxf_fl[a][v] = 0; cxf_pf[a][v] = 0; cxf_gt[a][v] = 0; v = v + 1; } cxf_et[a][0] = 0; cxf_et[a][1] = 0; cxf_dd[a] = 1; return 0; }
+static int cxf_kill(int a) { int v; v = 0; while (v < CXF_V) { cxf_st[a][v] = 0; cxf_fl[a][v] = 0; cxf_pf[a][v] = 0; cxf_gt[a][v] = 0; cxf_al[a][v] = 0 - 1; v = v + 1; } cxf_et[a][0] = 0; cxf_et[a][1] = 0; cxf_dd[a] = 1; return 0; }
 static int cxf_adds(int a, int b) {
     int v;
     if (cxf_dd[b]) return 0;
@@ -2150,6 +2185,46 @@ static int cxf_equal(int a, int k, int v) {
     cxf_et[a][0] = k; cxf_ev[a][0] = v;
     return 0;
 }
+/* Item 5.  CXF_AL[S][V]: the tracked name whose block V points into (q = p, q = p + n), or -1; a release of one
+   releases all of its group.  CXF_RL[V]: the token of the name that took realloc(V, ...); where that name is a
+   null pointer the realloc failed and V was not released. */
+static int cxf_rl[CXF_V];
+static int cxf_root(int v) { int n = 0; while (cxf_al[0][v] >= 0 && n < CXF_V) { v = cxf_al[0][v]; n = n + 1; } return v; }
+static int cxf_free(int v, int line, int lazy) {
+    int r; int w;
+    if (cxf_st[0][v]) return cxf_report(v, line, 2);
+    r = cxf_root(v); w = 0;
+    while (w < cxf_nv) {
+        if (w == v || cxf_root(w) == r) { cxf_st[0][w] = 1; cxf_fl[0][w] = line; cxf_pf[0][w] = lazy ? 0 : 3; cxf_gt[0][w] = 0; }
+        w = w + 1;
+    }
+    return 0;
+}
+static int cxf_zero(int ca, int cb);
+/* the realloc at K stands alone (`n = realloc(...)` as a statement or the first value of a declaration), and the first
+   later word N of its result is the whole test of an if: `if (n)`, `if (!n)`, `if (n == 0)` or `if (n != 0)`.  Else (the
+   result or whether it is null went into a flag, a member, an argument, another name or a switch) the argument is
+   left as it was: better a release missed than a correct program refused. */
+static int cxf_rtest(int k) {
+    int t = k - 2, j, o, c;
+    if (!(cxf_tp(t - 1, ';') || cxf_tp(t - 1, '{') || cxf_tp(t - 1, '}') || cxf_isdecl(t))) return 0;
+    j = cxf_mt[k + 1] + 1;
+    while (j < cxf_rb && !(cxf_tid(j) && cxf_samet(j, t))) j = j + 1;
+    if (j >= cxf_rb) return 0;
+    o = cxf_tp(j - 1, '!') ? j - 2 : j - 1;
+    if (!cxf_tp(o, '(') || !cxf_tis(o - 1, "if") || (c = cxf_mt[o]) < 0) return 0;
+    if (c == j + 1) return 1;
+    return o == j - 1 && (cxf_tp(j + 1, '=') || cxf_tp(j + 1, '!')) && cxf_tp(j + 2, '=') && cxf_zero(j + 3, c);
+}
+/* the name at K takes the block of the tracked name at K + 2 (NAME [+-] N), B the end of the expression: its index, or -1 */
+static int cxf_alias(int k, int b) {
+    int e;
+    if (!cxf_tp(k + 1, '=') || cxf_tp(k + 2, '=') || !cxf_tid(k + 2)) return 0 - 1;
+    e = k + 3;
+    if ((cxf_tp(e, '+') || cxf_tp(e, '-')) && !cxf_tp(e + 1, cxm_src[cxf_o[e]]) && (cxf_k[e + 1] == 3 || cxf_tid(e + 1))) e = e + 2;
+    if (!(e >= b || cxf_tp(e, ';') || cxf_tp(e, ','))) return 0 - 1;
+    return cxf_var(k + 2, 0);
+}
 /* the test [A, B) came out as TRUTH in state ST */
 static int cxf_know(int st, int a, int b, int truth) {
     int j; int neg; int rel; int c; int v; long have; long want;
@@ -2182,6 +2257,13 @@ static int cxf_know(int st, int a, int b, int truth) {
         j = j + 1 + c;
         if (!(b == j + 1 || (b == j + 2 && cxf_tp(j, '-')))) return 0;
     }
+    if (!rel ? (neg ? truth : !truth) : ((rel == '=' && truth) || (rel == '!' && !truth)) && cxf_zero(j, b)) {
+        v = 0; /* a null result of realloc: its argument was not released */
+        while (v < cxf_nv) {
+            if (cxf_rl[v] && cxf_samet(cxf_rl[v], a)) { int w = 0, r = cxf_root(v); while (w < cxf_nv) { if (w == v || cxf_root(w) == r) { cxf_st[st][w] = 0; cxf_pf[st][w] = 0; cxf_gt[st][w] = 0; } w = w + 1; } }
+            v = v + 1;
+        }
+    }
     v = 0;
     while (v < cxf_nv) {
         if (cxf_st[st][v] && cxf_gt[st][v] && cxf_samet(cxf_gt[st][v], a) && cxf_value(cxf_gv[st][v], &have)) {
@@ -2208,9 +2290,15 @@ static int cxf_cast(int c) {
 }
 /* tokens [A, B) in source order: releases, uses, reassignments */
 static int cxf_expr(int a, int b) {
-    int k; int s; int v; int as; int de; int da; int ad; int sz; int lazy; int calls; int e;
-    k = a; lazy = 0; calls = 0;
-    while (k < b) {
+    int k; int s; int v; int as; int de; int da; int ad; int sz; int lazy; int calls; int e; int n; int x; int y;
+    int pe[8]; int pt[8]; int pr[8]; int pl[8]; int np; /* releases at the end of a call: end, name, realloc result, lazy */
+    k = a; lazy = 0; calls = 0; np = 0;
+    while (k < b || np) {
+        while (np && (k > pe[np - 1] || k >= b)) {
+            np = np - 1; v = cxf_var(pt[np], 0);
+            if (v >= 0) { cxf_free(v, cxf_ln[pt[np]], pl[np]); if (pr[np]) cxf_rl[v] = pr[np]; }
+        }
+        if (k >= b) break;
         if (cxf_tp(k, '?') || ((cxf_tp(k, '&') || cxf_tp(k, '|')) && cxf_tp(k + 1, cxm_src[cxf_o[k]]))) { lazy = 1; cxf_choice(0, 0); }
         if (cxf_tid(k) && cxf_nv && !cxf_tp(k - 1, '.') && !(cxf_tp(k - 1, '>') && cxf_tp(k - 2, '-')) && cxf_writes(k)) {
             cxf_unknow(0, k);
@@ -2219,13 +2307,18 @@ static int cxf_expr(int a, int b) {
         }
         if (cxf_tid(k) && cxf_tp(k + 1, '(') && !cxf_releaser(k)) calls = 1;
         if (cxf_tis(k, "sizeof")) { k = cxf_szend(k, b); continue; }
+        if (np < 8 && cxf_nv && cxf_relmask(k)) { /* a function of this unit that releases its parameter */
+            n = 0;
+            while (n < 31 && np < 8) { s = cxf_relparam(k, n); if (s >= 0 && cxf_var(s, 0) >= 0) { pe[np] = cxf_mt[k + 1]; pt[np] = s; pr[np] = 0; pl[np] = lazy; np = np + 1; } n = n + 1; }
+        }
+        if (np < 8 && cxf_nv && cxf_tis(k, "realloc") && cxf_tp(k + 1, '(') && cxf_mt[k + 1] > k && cxf_tp(k - 1, '=') && cxf_tid(k - 2) && !cxf_tp(k - 3, '.') && !cxf_tp(k - 3, '>')
+            && cxf_nth(k + 1, 0, &x, &y) && (s = cxf_plainarg(x, y)) >= 0 && !cxf_samet(s, k - 2) && cxf_var(s, 0) >= 0 && cxf_rtest(k)) {
+            pe[np] = cxf_mt[k + 1]; pt[np] = s; pr[np] = k - 2; pl[np] = lazy; np = np + 1;
+        }
         s = cxf_relarg(k);
         if (s >= 0) {
             v = cxf_var(s, 0);
-            if (v >= 0) {
-                if (cxf_st[0][v]) cxf_report(v, cxf_ln[s], 2);
-                else { cxf_st[0][v] = 1; cxf_fl[0][v] = cxf_ln[s]; cxf_pf[0][v] = lazy ? 0 : 3; cxf_gt[0][v] = 0; }
-            }
+            if (v >= 0) cxf_free(v, cxf_ln[s], lazy);
             while (cxf_tp(k + 1, ')')) k++;
             k = cxf_mt[k + 1] + 1; continue;
         }
@@ -2242,7 +2335,12 @@ static int cxf_expr(int a, int b) {
             sz = cxf_tis(k - 1, "sizeof") || (cxf_tp(k - 1, '(') && cxf_tis(k - 2, "sizeof"));
             if (sz) { k = k + 1; continue; }
             if (de) cxf_shadow(v);
-            if (de || ad || (as && !da && !cxf_tp(k - 1, ']'))) { cxf_st[0][v] = 0; cxf_pf[0][v] = 0; cxf_gt[0][v] = 0; k = k + 1; continue; }
+            if (de || ad || (as && !da && !cxf_tp(k - 1, ']'))) {
+                int w = 0, src = de || as ? cxf_alias(r, b) : 0 - 1;
+                while (w < cxf_nv) { if (cxf_al[0][w] == v) cxf_al[0][w] = cxf_al[0][v]; w = w + 1; }
+                cxf_al[0][v] = src >= 0 && src != v && cxf_root(src) != v ? src : 0 - 1; cxf_rl[v] = 0;
+                cxf_st[0][v] = 0; cxf_pf[0][v] = 0; cxf_gt[0][v] = 0; k = k + 1; continue;
+            }
             if (cxf_st[0][v]) cxf_report(v, cxf_ln[k], 1);
             k = k + 1; continue;
         }
@@ -2327,16 +2425,105 @@ static int cxf_whole(int i, int rb) {
     e = cxf_send(i, rb);
     return cxf_tp(e, ';') ? e + 1 : e;
 }
-static int cxf_ever(int ca, int cb) { return ca == cb || (cb == ca + 1 && (cxf_tis(ca, "1") || cxf_tis(ca, "true"))); }
-/* the test [CA, CB) is a constant 0: 0, 0L, (0), false.  A loop with it runs its body once */
-static int cxf_zero(int ca, int cb) {
-    while (cxf_tp(ca, '(') && cxf_mt[ca] == cb - 1) { ca = ca + 1; cb = cb - 1; }
-    if (cb != ca + 1) return 0;
-    if (cxf_tis(ca, "false")) return 1;
-    if (cxf_k[ca] != 3 || cxm_src[cxf_o[ca]] != '0') return 0;
-    for (int k = 1; k < cxf_n[ca]; k++) { char ch = cxm_src[cxf_o[ca] + k]; if (ch != '0' && ch != 'u' && ch != 'U' && ch != 'l' && ch != 'L') return 0; }
-    return 1;
+/* the N bytes at S are an integer constant of C (decimal, octal or hexadecimal, a suffix of u, U, l, L), below 2^60 */
+static int cxf_lit(char *s, int n, long *value) {
+    int i = 0, base = 10, d, any = 0;
+    *value = 0;
+    if (n > 1 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) { base = 16; i = 2; } else if (s[0] == '0') base = 8;
+    while (i < n) {
+        char ch = s[i];
+        d = ch >= '0' && ch <= '9' ? ch - '0' : ch >= 'a' && ch <= 'f' ? ch - 'a' + 10 : ch >= 'A' && ch <= 'F' ? ch - 'A' + 10 : 99;
+        if (d >= base) break;
+        if (*value >= (1L << 56)) return 0;
+        *value = *value * base + d; any = 1; i = i + 1;
+    }
+    if (!any) return 0;
+    while (i < n && (s[i] == 'u' || s[i] == 'U' || s[i] == 'l' || s[i] == 'L')) i = i + 1;
+    return i == n;
 }
+/* Constant value of the tokens [A, B) as the compiler folds it: numbers, enumerators, false, true, NULL, the
+   unary operators ! ~ - +, casts, the binary operators of C, ?: and the comma operator.  0 when the tokens are
+   not such a constant (a name of a variable, a call, an assignment, sizeof, a division by 0). */
+static long cxf_cx(int *k, int b);
+static int cxf_cbad;
+static long cxf_cun(int *k, int b) {
+    int j = *k; long v = 0; int c;
+    if (j >= b) { cxf_cbad = 1; return 0; }
+    if (cxf_tp(j, '!') || cxf_tp(j, '~') || ((cxf_tp(j, '-') || cxf_tp(j, '+')) && !cxf_tp(j + 1, cxm_src[cxf_o[j]]))) {
+        *k = j + 1; v = cxf_cun(k, b);
+        return cxf_tp(j, '!') ? !v : cxf_tp(j, '~') ? ~v : cxf_tp(j, '-') ? 0 - v : v;
+    }
+    if (cxf_tp(j, '(') && cxf_mt[j] > j && cxf_mt[j] < b) {
+        c = cxf_mt[j];
+        if (cxf_cast(c)) {
+            int wide = cxf_tp(c - 1, '*') || cxf_tis(j + 1, "long") || cxf_tis(j + 1, "void");
+            *k = c + 1; v = cxf_cun(k, b);
+            if (!wide && (v < 0 || v > 127)) cxf_cbad = 1; /* a narrowing cast is not folded here */
+            return v;
+        }
+        *k = j + 1; v = cxf_cx(k, c);
+        if (*k != c) cxf_cbad = 1;
+        *k = c + 1; return v;
+    }
+    *k = j + 1;
+    if (cxf_tis(j, "false") || cxf_tis(j, "NULL")) return 0;
+    if (cxf_tis(j, "true")) return 1;
+    if ((cxf_k[j] == 3 && cxf_lit(cxm_src + cxf_o[j], cxf_n[j], &v)) || (cxf_tid(j) && !cxf_tp(j + 1, '(') && cxf_value(j, &v))) return v;
+    cxf_cbad = 1; return 0;
+}
+/* the binary operator at K: its precedence (0: none) and its length in *N */
+static int cxf_cop(int k, int b, int *n) {
+    int c; int d;
+    if (k >= b || cxf_k[k] != 2) return 0;
+    c = cxm_src[cxf_o[k]]; d = k + 1 < b && cxf_k[k + 1] == 2 && cxf_o[k + 1] == cxf_o[k] + 1 ? cxm_src[cxf_o[k + 1]] : 0;
+    *n = 2;
+    if (d == '=' && (c == '=' || c == '!' || c == '<' || c == '>')) return c == '=' || c == '!' ? 6 : 7;
+    if ((c == '<' || c == '>') && d == c) return 8;
+    if (c == '&' && d == '&') return 2;
+    if (c == '|' && d == '|') return 1;
+    if (d == '=') return 0;
+    *n = 1;
+    if (c == '*' || c == '/' || c == '%') return 10;
+    if (c == '+' || c == '-') return 9;
+    if (c == '<' || c == '>') return 7;
+    if (c == '&') return 5;
+    if (c == '^') return 4;
+    if (c == '|') return 3;
+    return 0;
+}
+static long cxf_cbin(int *k, int b, int min) {
+    long l = cxf_cun(k, b); long r; int p; int n; int c; int d;
+    while (!cxf_cbad && (p = cxf_cop(*k, b, &n)) >= min && p) {
+        c = cxm_src[cxf_o[*k]]; d = n == 2 ? cxm_src[cxf_o[*k + 1]] : 0;
+        *k = *k + n; r = cxf_cbin(k, b, p + 1);
+        if ((c == '/' || c == '%') && !r) { cxf_cbad = 1; return 0; }
+        if (n == 2) l = c == '=' ? l == r : c == '!' ? l != r : c == '&' ? l && r : c == '|' ? l || r : c == '<' ? (d == '<' ? l << r : l <= r) : (d == '>' ? l >> r : l >= r);
+        else l = c == '*' ? l * r : c == '/' ? l / r : c == '%' ? l % r : c == '+' ? l + r : c == '-' ? l - r :
+                 c == '<' ? l < r : c == '>' ? l > r : c == '&' ? (l & r) : c == '^' ? (l ^ r) : (l | r);
+    }
+    return l;
+}
+static long cxf_cx(int *k, int b) {
+    long v = cxf_cbin(k, b, 1), t, f;
+    if (!cxf_cbad && *k < b && cxf_tp(*k, '?')) {
+        *k = *k + 1; t = cxf_cx(k, b);
+        if (cxf_cbad || !cxf_tp(*k, ':')) { cxf_cbad = 1; return 0; }
+        *k = *k + 1; f = cxf_cx(k, b); v = v ? t : f;
+    }
+    if (!cxf_cbad && *k < b && cxf_tp(*k, ',')) { *k = *k + 1; v = cxf_cx(k, b); }
+    return v;
+}
+/* the tokens [A, B) are a constant: its value into *V */
+static int cxf_const(int a, int b, long *v) {
+    int k = a;
+    cxf_cbad = 0;
+    if (a >= b) return 0;
+    *v = cxf_cx(&k, b);
+    return !cxf_cbad && k == b;
+}
+static int cxf_ever(int ca, int cb) { long v; return ca == cb || (cxf_const(ca, cb, &v) && v); }
+/* the test [CA, CB) is a constant 0.  A loop with it runs its body once, an if with it never takes its arm */
+static int cxf_zero(int ca, int cb) { long v; return cxf_const(ca, cb, &v) && !v; }
 /* for ([TYPE] NAME = V; NAME; NAME = 0) with V a number other than 0 and a body BODY..RB that does not write NAME: once */
 static int cxf_for_once(int a, int s1, int s2, int c, int body, int rb) {
     int n = s1 - 3, k;
@@ -2368,6 +2555,7 @@ static int cxf_stmt(int i, int rb) {
         cxf_choice(0, 0);
         e = cxf_new(); cxf_cpy(e, 0);
         cxf_know(0, i + 2, c, 1); cxf_know(e, i + 2, c, 0);
+        { long cv; if (cxf_const(i + 2, c, &cv)) cxf_kill(cv ? e : 0); } /* the arm a constant test never takes is dead */
         j = cxf_stmt(c + 1, rb);
         a = cxf_new(); cxf_cpy(a, 0);
         if (cxf_tis(j, "else")) { cxf_cpy(0, e); j = cxf_stmt(j + 1, rb); cxf_join(0, a); }
@@ -2377,6 +2565,14 @@ static int cxf_stmt(int i, int rb) {
     }
     if (cxf_tis(i, "while") && cxf_tp(i + 1, '(') && cxf_mt[i + 1] > i) {
         c = cxf_mt[i + 1];
+        if (cxf_zero(i + 2, c)) { /* the body of while (constant 0) never runs */
+            e = cxf_new(); cxf_cpy(e, 0); cxf_kill(0);
+            f = cxf_push(1);
+            if (f < 0) { cxf_cpy(0, e); cxf_ns = m; return cxf_whole(c + 1, rb); }
+            j = cxf_stmt(c + 1, rb);
+            cxf_nfr = cxf_nfr - 1; cxf_cpy(0, e); cxf_ns = m;
+            return j;
+        }
         return cxf_loop(i + 2, c, c, c, c + 1, rb, cxf_ever(i + 2, c));
     }
     if (cxf_tis(i, "for") && cxf_tp(i + 1, '(') && cxf_mt[i + 1] > i) {
@@ -2484,15 +2680,27 @@ static int cxf_body(int lb, int rb) {
     while (d < rb) {
         s = cxf_relarg(d);
         if (s >= 0 && cxf_local(s, lb, rb)) cxf_var(s, 1);
+        if (cxf_relmask(d)) { l = 0; while (l < 31) { s = cxf_relparam(d, l); if (s >= 0 && cxf_local(s, lb, rb)) cxf_var(s, 1); l = l + 1; } }
+        if (cxf_tis(d, "realloc") && cxf_tp(d + 1, '(') && cxf_mt[d + 1] > d && cxf_nth(d + 1, 0, &l, &ch) && (s = cxf_plainarg(l, ch)) >= 0 && cxf_local(s, lb, rb)) cxf_var(s, 1);
         if (cxf_tis(d, "goto")) gt = 1;
         d = d + 1;
+    }
+    l = 0; /* a copy of a released name shares its block (item 5) */
+    while (cxf_nv && l < 2) {
+        d = lb + 1;
+        while (d < rb) {
+            if (cxf_tid(d) && cxf_tp(d + 1, '=') && !cxf_tp(d + 2, '=') && cxf_tid(d + 2) && !cxf_tp(d + 3, '(') && !cxf_tp(d + 3, '[') && !cxf_tp(d + 3, '.') && !(cxf_tp(d + 3, '-') && cxf_tp(d + 4, '>'))
+                && (cxf_var(d, 0) >= 0) != (cxf_var(d + 2, 0) >= 0) && cxf_local(d, lb, rb) && cxf_local(d + 2, lb, rb)) { cxf_var(d, 1); cxf_var(d + 2, 1); }
+            d = d + 1;
+        }
+        l = l + 1;
     }
     if (!cxf_nv) return 0;
     pass = 0;
     while (1) {
         nl = cxf_nlb; l = 1;
         while (l <= nl) { d = 0; while (d < CXF_V) { cxf_gs[l][d] = cxf_st[l][d]; d = d + 1; } cxf_gd[l] = cxf_dd[l]; l = l + 1; }
-        d = 0; while (d < CXF_V) { cxf_st[0][d] = 0; cxf_fl[0][d] = 0; cxf_pf[0][d] = 0; cxf_gt[0][d] = 0; cxf_vd[d] = 0; d = d + 1; }
+        d = 0; while (d < CXF_V) { cxf_st[0][d] = 0; cxf_fl[0][d] = 0; cxf_pf[0][d] = 0; cxf_gt[0][d] = 0; cxf_vd[d] = 0; cxf_al[0][d] = 0 - 1; cxf_rl[d] = 0; d = d + 1; }
         cxf_et[0][0] = 0; cxf_et[0][1] = 0; cxf_quiet = gt && !cxm_safe && !last;
         cxf_dd[0] = 0; cxf_nfr = 0; cxf_depth = 0; cxf_ns = CXF_L + 1; cxf_nsh = 0;
         cxf_block(lb);
@@ -2684,6 +2892,31 @@ static int cxf_weak(int name) {
     }
     return 0;
 }
+/* the parameters of the function NM with the body LB..RB that it releases on every path (see cxf_sfo) */
+static int cxf_pmask(int nm, int lb, int rb) {
+    int mask = 0, n = 0, a, e, p, j, d, pd, done, q, s;
+    while (n < 31 && cxf_nth(nm + 1, n, &a, &e)) {
+        p = e; done = 0;
+        j = a; while (j < e && !cxf_tp(j, '*')) j = j + 1;
+        if (cxf_tid(p) && p > a && j < e) {
+            d = 0; pd = 0; j = lb + 1;
+            while (j < rb && !done) {
+                if (cxf_tis(j, "return") || cxf_tis(j, "goto") || (cxf_samet(j, p) && cxf_writes(j))) break;
+                if (!d && !pd && (j == lb + 1 || cxf_tp(j - 1, ';') || cxf_tp(j - 1, '}'))) {
+                    s = cxf_relarg(j);
+                    if (s >= 0 && cxf_samet(s, p)) done = 1;
+                    q = 0; while (q < 31 && !done) { s = cxf_relparam(j, q); if (s >= 0 && cxf_samet(s, p)) done = 1; q = q + 1; }
+                }
+                if (cxf_tp(j, '{')) d = d + 1; else if (cxf_tp(j, '}')) d = d - 1;
+                else if (cxf_tp(j, '(')) pd = pd + 1; else if (cxf_tp(j, ')')) pd = pd - 1;
+                j = j + 1;
+            }
+        }
+        if (done) mask = mask | (1 << n);
+        n = n + 1;
+    }
+    return mask;
+}
 /* the safe unit u: every unsafe NAME is a function of the unit, then each other function body is walked */
 static int cxf_unit(int u) {
     int k; int d; int round; int nm; int rb; int s; int j; int ok;
@@ -2691,7 +2924,7 @@ static int cxf_unit(int u) {
     k = cxf_lex();
     if (k && !cxm_safe) return 0;
     if (k) { cxm_start(u, 1); cxm_m(k == 2 ? "out of memory for the flow check" : "unisa safe: brackets unbalanced or nested deeper than 4096 for the flow check in unit"); return cxm_fail(); }
-    cxf_nnr = 0; round = 0;
+    cxf_nnr = 0; cxf_nsf = 0; round = 0;
     while (round < 3) {
         d = 0; k = 0;
         while (k < cxf_nt) {
@@ -2700,6 +2933,10 @@ static int cxf_unit(int u) {
                     nm = cxf_mt[k - 1] - 1; rb = cxf_mt[k]; s = cxf_last(k, rb);
                     if (s >= 0 && cxf_tid(s) && cxf_tp(s + 1, '(') && cxf_noret(s) && !cxf_locnr(nm) && !cxf_weak(nm)) { if (cxf_nnr >= CXF_NR) { if (!cxm_safe) return 0; cxf_ov(7); return 1; }
                         cxf_nro[cxf_nnr] = cxf_o[nm]; cxf_nrn[cxf_nnr] = cxf_n[nm]; cxf_nnr = cxf_nnr + 1;
+                    }
+                    j = cxf_weak(nm) ? 0 : cxf_pmask(nm, k, rb);
+                    if (j) { s = 0; while (s < cxf_nsf && !cxf_same(nm, cxf_sfo[s], cxf_sfn[s])) s = s + 1;
+                        if (s < CXF_NR) { cxf_sfo[s] = cxf_o[nm]; cxf_sfn[s] = cxf_n[nm]; cxf_sfm[s] = j; if (s == cxf_nsf) cxf_nsf = cxf_nsf + 1; }
                     }
                     k = rb + 1; continue;
                 }
