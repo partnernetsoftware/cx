@@ -289,7 +289,8 @@ static int tf_fmt_i64(char *dst, long long v) {
 }
 static int tf_fprintf(FILE *fp, const char *fmt, ...) {
     if (fp == g_tf_fp) {
-        int direct = g_tf_hold <= g_fe_body_hold && g_tf_len + 512 <= g_tf_cap;
+        /* A pending argument needs the event scan, not a second copy of the text. */
+        int direct = g_tf_len + 512 <= g_tf_cap;
         char stack_out[512];
         char *out = direct ? (g_tf_buf + g_tf_len) : stack_out;
         size_t on = 0;
@@ -331,8 +332,10 @@ static int tf_fprintf(FILE *fp, const char *fmt, ...) {
         }
         va_end(ap);
         if (ok) {
-            if (direct) g_tf_len += on;
-            else if (on) tf_buf_write(out, on);
+            if (direct) {
+                if (g_tf_hold > g_fe_body_hold) tf_scan(out, on);
+                g_tf_len += on;
+            } else if (on) tf_buf_write(out, on);
             return 1;
         }
         if (overflow) {
@@ -530,6 +533,7 @@ typedef struct {
     int va_host_record;
     int va_record, va_cursor, va_words, va_entered; /* the platform's va_list record: its type, cursor offset and size */
     int param_word; /* register or inline was read in a type name or parameter */
+    int param_static_min; /* static array parameter minimum element count (int a[static n]), else 0 */
     int named_align; /* the alignment a typedef name gives the type read last, 0 without one */
     int indirect; /* the unevaluated operand read last came through a pointer or call, which loses that alignment */
     int late_storage; /* FE_SC_* bits of the declaration specifiers read so far */
@@ -617,6 +621,8 @@ struct FeFunction {
     int has_record, priority[2], definition, cb, unit;
     int header; /* a static function in the text of a standard header: every file that includes it has it */
     int declared_unit; /* the last file that declared or defined it, in a block too */
+    int source_unit, source_sig;
+    const char *source_at; /* strongest explicit declaration in this translation unit */
     int everywhere; /* defined in an open file (g_fe_unit_open) */
     int used_unit; const char *used; /* the last file that used it and does not have it itself, and the file-scope declaration with its first use */
     int own_unit; /* the last file that declared this one of the program and has the one of a module only under an alias */
@@ -649,6 +655,7 @@ struct FeFunction {
     int late_value; /* a pointer value was taken before a declaration listed the parameters: it is __svl<index>, a jump to the entry */
     int adapter;  /* a program's own declaration: the adapter its address leads to (fe_library_alias), else 0 */
     int by_name;  /* an adapter that calls the function by its name: the runtime defines that label */
+    int param_min[FE_MAX_ARGS]; /* minimum element count from int a[static n] on each parameter, else 0 */
     /* a file without its '...' passes it a structure by address; its body reads the bytes of one */
     int fixed_record_call;
     int va_body;
@@ -1470,7 +1477,7 @@ static const char *g_fe_top; /* the file-scope declaration that is read */
 int tape_functions_apart(void) { return g_fe_napart; }
 /* What the reading has to say of a program that it accepts.  Printed after the last reading: one before it can
  * take a name for another thing, and says the rest twice. */
-static struct FeWarning { const char *at; char *text; } *g_fe_warned;
+static struct FeWarning { const char *at; const char *code; char *text; } *g_fe_warned;
 static int g_fe_nwarned, g_fe_warned_cap, g_fe_warnings;
 int tape_warnings(void) { return g_fe_warnings; } /* those that were printed for the last program */
 /* The declarations without a body of functions that the file does not define and has from no module it uses itself.
@@ -3013,6 +3020,8 @@ static int fe_array_suffix(Fe *f, int elem, int limit, int flags, const char *ob
         if (size && !f->err) fe_object_limit("array", (int64_t)extent * size, "bytes");
         f->err = 1; return 0;
     }
+    if ((flags & FE_DECL_PARAM) && minimum && extent > 0 && extent != FE_EXTENT_NONE)
+        f->call.types.param_static_min = extent;
     return fe_type_array(f, elem, extent);
 }
 
@@ -3959,7 +3968,22 @@ static void fe_record_pointer(Fe *f, int to, int from, const char *at) {
     struct FeWarning *warned = fe_reserve(f, g_fe_warned, &g_fe_warned_cap, g_fe_nwarned, sizeof *warned);
     if (!warned) return;
     g_fe_warned = warned;
+    warned[g_fe_nwarned].code = "CXM-struct-pointer";
     warned[g_fe_nwarned].text = strdup(builtin_abi_spelled(text));
+    if (!warned[g_fe_nwarned].text) { f->err = 1; return; }
+    warned[g_fe_nwarned++].at = at;
+}
+
+static void fe_static_array_short(Fe *f, const char *fn_name, int arg_idx, int have, int need, const char *at) {
+    if (f->err || g_fe_typed_only) return;
+    char text[FE_NAME_CAP + 128];
+    snprintf(text, sizeof text, "argument %d of %s has %d elements, fewer than [static %d]",
+             arg_idx, fn_name ? fn_name : "(call)", have, need);
+    struct FeWarning *warned = fe_reserve(f, g_fe_warned, &g_fe_warned_cap, g_fe_nwarned, sizeof *warned);
+    if (!warned) return;
+    g_fe_warned = warned;
+    warned[g_fe_nwarned].code = "CXM-static-array-bound";
+    warned[g_fe_nwarned].text = strdup(text);
     if (!warned[g_fe_nwarned].text) { f->err = 1; return; }
     warned[g_fe_nwarned++].at = at;
 }
@@ -4067,10 +4091,18 @@ struct FeDarwinImport {
 static struct FeDarwinImport *fe_dimp_find(const char *name);
 static const struct FeDarwinImport *fe_dimp_find_unit(const char *name, int unit);
 
-static int fe_identifier_compatible(Fe *f, const char *name, int definition, int prototype) {
+static void fe_source_conflict(Fe *f, const struct FeFunction *fn, const char *at) {
+    fe_refuse_at(f, at, "conflicting-declaration", fn->name);
+    fe_print_place(f, fn->source_at);
+    fprintf(stderr, "previous declaration of %s\n", builtin_abi_spelled(fn->name));
+}
+
+static int fe_identifier_compatible(Fe *f, const struct FeFunction *fn, const char *at, int definition, int prototype) {
+    const char *name = fn->name;
     if (!prototype || fe_callback_compatible(f, definition, prototype)) return 1;
     if (fe_take_apart(f, name)) return 0;
     fprintf(stderr, "cx: CXM-identifier-prototype: conflicting prototype for '%s'\n", name);
+    if (at && fn->source_at && fn->source_unit == f->unit) fe_source_conflict(f, fn, at);
     f->err = 1;
     return 0;
 }
@@ -4199,7 +4231,26 @@ static void fe_by_hand_settle(Fe *f) {
     if (refused) f->err = f->symbols.named = 1;
 }
 
-static int fe_note_alias_fn(Fe *f, const char *name, int cb, int is_static, int block) {
+/* The call signature can come from another unit, a builtin or lookahead.
+ * Compare only written declarations, including local includes and blocks.
+ * An intervening empty list must not hide an earlier prototype. */
+static int fe_source_signature(Fe *f, struct FeFunction *fn, int sig, const char *at) {
+    if (f->err || !sig) return 0;
+    if (!at || f->symbols.in_runtime || (g_fe_supplied && g_fe_supplied(at))) return 1;
+    if (fn->source_at && fn->source_unit == f->unit) {
+        if (!fe_callback_compatible(f, fn->source_sig, sig)) {
+            fe_source_conflict(f, fn, at);
+            return 0;
+        }
+        if (fe_signature(f, fn->source_sig)->nargs >= 0) return 1;
+    }
+    fn->source_unit = f->unit;
+    fn->source_sig = sig;
+    fn->source_at = at;
+    return 1;
+}
+
+static int fe_note_alias_fn(Fe *f, const char *name, int cb, int is_static, int block, const char *at) {
     int fi = fe_declare_fn(f, name, FE_FN_OWN | is_static);
     if (block) fe_use_fn(f, fi);
     if (fi < 0 || (!block && fe_constant_taken(f, name, fi, 0))) return -1;
@@ -4220,7 +4271,8 @@ static int fe_note_alias_fn(Fe *f, const char *name, int cb, int is_static, int 
         }
     }
     if (fn->identifier_sig && fe_signature(f, cb)->nargs >= 0 &&
-        !fe_identifier_compatible(f, name, fn->identifier_sig, cb)) return -1;
+        !fe_identifier_compatible(f, fn, at, fn->identifier_sig, cb)) return -1;
+    if (!fe_source_signature(f, fn, cb, at)) return -1;
     if (!block && fe_signature(f, cb)->nargs >= 0) fn->prototype = cb;
     if (!block || !fn->cb) fn->cb = fn->prototype ? fn->prototype : cb;
     fe_declares(f, fi, cb, f->p);
@@ -4838,12 +4890,18 @@ static int64_t fe_const_convert(Fe *f, int from, int to, int64_t value) {
     if (!fe_int_type(to)) { f->err = 1; return 0; }
     if ((to & FT_RANK) == FT_BOOL) return n->cls != FE_NUM_ZERO;
     int bits = fe_shape_size(to) * 8, uns = to & FT_UNSIGNED;
+    int wide = fe_type_fp(from) == FE_FWIDE;
+    if (!wide && bits < 32) { bits = 32; uns = 0; }
     uint64_t whole = n->cls == FE_NUM_FINITE && n->exp >= 0 && n->exp < 64 ? n->hi >> (63 - n->exp) : 0;
     uint64_t most = uns ? (n->neg ? 0 : ~0ULL >> (64 - bits)) : (1ULL << (bits - 1)) - !n->neg;
+    if (!wide && n->cls == FE_NUM_NAN) return 0;
     if (n->cls >= FE_NUM_INF || (n->cls == FE_NUM_FINITE && n->exp > 63) || whole > most) {
-        f->call.constant.note = "CXM-constant-range: a floating constant is outside the integer type it is converted to";
-        f->err = 1;
-        return 0;
+        if (wide) {
+            f->call.constant.note = "CXM-constant-range: a floating constant is outside the integer type it is converted to";
+            f->err = 1;
+            return 0;
+        }
+        whole = most;
     }
     return fe_const_int(to, n->neg ? 0ULL - whole : whole);
 }
@@ -5064,8 +5122,13 @@ static int64_t fe_const_expr(Fe *f, int min_prec, int i, int cb, int *type) {
             if (op == FB_SHL) a = (int64_t)((uint64_t)a << b);
             else a = uns ? (int64_t)((uint64_t)a >> b) : a >> b;
         } else {
-            if (!b || (!uns && a == (-9223372036854775807LL - 1) && b == -1)) { f->err = 1; return 0; }
+            if (!b) {
+                f->call.constant.note = "CXM-constant-divide-zero: an integer constant has a zero divisor";
+                f->err = 1;
+                return 0;
+            }
             if (uns) a = (int64_t)(op == FB_DIV ? (uint64_t)a / (uint64_t)b : (uint64_t)a % (uint64_t)b);
+            else if (b == -1) a = op == FB_DIV ? (int64_t)(0ULL - (uint64_t)a) : 0;
             else a = op == FB_DIV ? a / b : a % b;
         }
         a = fe_const_int(*type, a);
@@ -9704,6 +9767,14 @@ static void fe_call(Fe *f, const char *name, int fi, int cb, int member, int imp
                         }
                     }
                 } else {
+                    if (fi >= 0 && nargs < FE_MAX_ARGS) {
+                        int need = f->symbols.functions[fi].param_min[nargs];
+                        if (need > 0 && fe_type_is_array(f->last_type)) {
+                            int have = fe_type_extent(f, f->last_type);
+                            if (have > 0 && have != FE_EXTENT_NONE && have < need)
+                                fe_static_array_short(f, name, nargs + 1, have, need, arg);
+                        }
+                    }
                     fe_rvalue(f);
                     if (nargs < sig->nargs) fe_module_value(f, sig->params[2 * nargs], sig->params[2 * nargs + 1], f->last_type, arg);
                     else if (fe_library_callback(name, nargs)) f->symbols.ceded.value.end = 0;
@@ -10379,8 +10450,14 @@ static void fe_normalize(Fe *f, int type) {
     int fp = fe_type_fp(type), width = fe_type_size(f, type);
     if (fe_param_identity(f, type) == FT_BOOL) { fe_truth(f, 0); fe_tag(f, type); return; }
     int uns = fe_type_is_pointer(type) || (type & FT_UNSIGNED) != 0;
-    fe_fp_convert(f, "r0", f->last_dbl, fp, fp ? f->last_uns : uns);
-    if (!fp && width > 0) fe_trunc_r0(f, width, uns);
+    if (!fp && (f->last_dbl == FE_F32 || f->last_dbl == FE_F64) && width <= 4) {
+        if (f->last_dbl == FE_F32) fputs("cvtsd r0 r0\n", f->out);
+        fputs(width == 4 && uns ? "cvtdu32 r0 r0\n" : "cvtdi32 r0 r0\n", f->out);
+        if (width < 4) fe_trunc_r0(f, width, uns);
+    } else {
+        fe_fp_convert(f, "r0", f->last_dbl, fp, fp ? f->last_uns : uns);
+        if (!fp && width > 0) fe_trunc_r0(f, width, uns);
+    }
     fe_tag(f, type);
 }
 
@@ -11127,6 +11204,7 @@ static int fe_memory_builtin(Fe *f, const char *name) {
              !strcmp(name, "__cx_sha256_block") ? 4 : 0;
     if (!op) return 0;
     int first = f->next_off, slots[2];
+    struct TfPush pointers[2];
     for (int i = 0; i < 3; i++) {
         fe_assign_value(f);
         if (op != 4 && f->last_dbl) {
@@ -11137,7 +11215,10 @@ static int fe_memory_builtin(Fe *f, const char *name) {
             fe_normalize(f, i == 1 ? FT_INT : (FT_LONG | FT_UNSIGNED));
         }
         if (f->err || !fe_eat(f, i == 2 ? ")" : ",")) { f->err = 1; return 1; }
-        if (i != 2) slots[i] = fe_spill_arg(f);
+        if (i == 2) break;
+        /* Do not force two frame round trips for a register-sized copy. */
+        if (op == 2) pointers[i] = tf_push(f->out, fe_slot(f, 8));
+        else slots[i] = fe_spill_arg(f);
     }
     f->next_off = first;
     if (op == 4) {
@@ -11146,7 +11227,11 @@ static int fe_memory_builtin(Fe *f, const char *name) {
         return 1;
     }
     /* Internal memory ABI: r0=count, r4=destination/left, r5=value/right. */
-    fprintf(f->out, "load64 r4 r7 %d\nload64 r5 r7 %d\ncall .%s\n", slots[0], slots[1], name);
+    if (op == 2) {
+        tf_pop(f->out, pointers[1], 5);
+        tf_pop(f->out, pointers[0], 4);
+        fputs("call .memcpy\n", f->out);
+    } else fprintf(f->out, "load64 r4 r7 %d\nload64 r5 r7 %d\ncall .%s\n", slots[0], slots[1], name);
     fe_tag(f, fe_builtin_type(f, name));
     return 1;
 }
@@ -13126,6 +13211,10 @@ static const char cx_checked_alloc_src[] =
     "static int __cxh_sys_owns(void *p);\n"
     "static void __cxh_sys_free(void *p);\n"
     "static void *__cxh_sys_realloc(void *p, unsigned long n);\n"
+    /* pages of the system: a failed map gives a value in [-4095, -1], like the kernel */
+    "static long __cxh_map(unsigned long n);\n"
+    "static long __cxh_unmap(void *p, unsigned long n);\n"
+    "static long __cxh_prot(void *p, unsigned long n, int prot);\n"
     "static void __cxh_wr(const char *s, unsigned long n) { write(2, s, n); }\n"
     "static int __cxh_app(char *b, int p, const char *s) {\n"
     " while (*s && p < 240) b[p++] = *s++; return p; }\n"
@@ -13168,8 +13257,8 @@ static const char cx_checked_alloc_src[] =
     /* the slot of a block that is gone: its memory goes back, to the kernel or to the list of its size */
     "static void __cxh_drop(unsigned int idx) {\n"
     " unsigned long mb = __cxh_mb[idx], ml = __cxh_ml[idx];\n"
-    " if (!(mb & 1)) { __munmap((void *)mb, ml); __cxh_ng--; }\n"
-    " else if (ml) __munmap((void *)(mb - 1), ml);\n"
+    " if (!(mb & 1)) { __cxh_unmap((void *)mb, ml); __cxh_ng--; }\n"
+    " else if (ml) __cxh_unmap((void *)(mb - 1), ml);\n"
     " else {\n"
     "  unsigned long c = ((__cxh_rs[idx] + 15UL) & ~15UL) >> 4;\n"
     "  if (!c) c = 1;\n"
@@ -13241,10 +13330,10 @@ static const char cx_checked_alloc_src[] =
     " __cxh_thread();\n"
     " if (__cxh_sig_ok) return; __cxh_sig_ok = 1;\n"
     " __cxh_pg = 4096;\n"
-    " long pr = __mmap(0, 131072, 3, MAP_PRIVATE | MAP_ANON, -1, 0);\n"
+    " long pr = __cxh_map(131072);\n"
     " if ((unsigned long)pr < (unsigned long)-4095) {\n"
-    "  while (__cxh_pg < 65536 && __mprotect((void *)(pr + __cxh_pg), __cxh_pg, 1) != 0) __cxh_pg <<= 1;\n"
-    "  __munmap((void *)pr, 131072); }\n"
+    "  while (__cxh_pg < 65536 && __cxh_prot((void *)(pr + __cxh_pg), __cxh_pg, 1) != 0) __cxh_pg <<= 1;\n"
+    "  __cxh_unmap((void *)pr, 131072); }\n"
     " __cxh_install(); }\n"
     "static int __cxh_find(unsigned long p) {\n"
     " if (!__cxh_cap) return -1;\n"
@@ -13260,7 +13349,7 @@ static const char cx_checked_alloc_src[] =
     "static int __cxh_grow(void) {\n"
     " unsigned long cap = __cxh_cap ? 2UL * __cxh_cap : 8192UL, sz = cap * 52UL;\n"
     " if (cap > 268435456UL) return 0;\n"
-    " long m = __mmap(0, sz, 3, MAP_PRIVATE | MAP_ANON, -1, 0);\n"
+    " long m = __cxh_map(sz);\n"
     " if ((unsigned long)m >= (unsigned long)-4095) return 0;\n"
     " unsigned long *w = (unsigned long *)m, old = __cxh_cap;\n"
     " unsigned int *u = (unsigned int *)(w + 4 * cap);\n"
@@ -13268,7 +13357,7 @@ static const char cx_checked_alloc_src[] =
     "  memcpy(w, __cxh_mb, old * 8); memcpy(w + cap, __cxh_ml, old * 8);\n"
     "  memcpy(w + 2 * cap, __cxh_ub, old * 8); memcpy(w + 3 * cap, __cxh_rs, old * 8);\n"
     "  memcpy(u, __cxh_st, old * 4); memcpy(u + cap, __cxh_id, old * 4); memcpy(u + 2 * cap, __cxh_fl, old * 4);\n"
-    "  __munmap((void *)__cxh_mb, __cxh_tsz); }\n"
+    "  __cxh_unmap((void *)__cxh_mb, __cxh_tsz); }\n"
     " __cxh_mb = w; __cxh_ml = w + cap; __cxh_ub = w + 2 * cap; __cxh_rs = w + 3 * cap;\n"
     " __cxh_st = u; __cxh_id = u + cap; __cxh_fl = u + 2 * cap; __cxh_ht = u + 3 * cap;\n"
     " __cxh_cap = (unsigned int)cap; __cxh_hm = (unsigned int)(2 * cap - 1); __cxh_tsz = sz;\n"
@@ -13283,25 +13372,29 @@ static const char cx_checked_alloc_src[] =
     " __cxh_st[idx] = st;\n"
     " if (__cxh_ml[idx] > 67108864UL) { __cxh_drop((unsigned int)idx); return; }\n"
     " if (__cxh_mb[idx] & 1) memset((void *)__cxh_ub[idx], 0xdd, __cxh_rs[idx] < 1048576UL ? __cxh_rs[idx] : 1048576UL);\n"
-    " else __mprotect((void *)__cxh_mb[idx], __cxh_ml[idx], 0);\n"
+    " else __cxh_prot((void *)__cxh_mb[idx], __cxh_ml[idx], 0);\n"
     " while (__cxh_qn >= 4096 || (__cxh_qn > 0 && __cxh_qb + __cxh_ml[idx] > 67108864UL)) __cxh_evict();\n"
     " __cxh_q[__cxh_qt] = (unsigned int)idx;\n"
     " __cxh_qt = (__cxh_qt + 1) & 4095;\n"
     " __cxh_qn++; __cxh_qb += __cxh_ml[idx]; }\n"
     /* A block without a guard page: 16 bytes of canary before it and na + 16 - n behind it.  Up to 64 KiB it is
-     * a piece of a chunk of 4 MiB, used again after its quarantine by a block of the same rounded size. */
-    "static unsigned long __cxh_arena(unsigned long na, unsigned long *mb, unsigned long *ml) {\n"
+     * a piece of a chunk of 4 MiB, used again after its quarantine by a block of the same rounded size; such a piece
+     * still holds what it held, so for calloc (zero) it is cleared.  New chunks and mappings are zero already. */
+    "static unsigned long __cxh_arena(unsigned long na, unsigned long *mb, unsigned long *ml, int zero) {\n"
     " unsigned long need = na + 32, r;\n"
     " if (na <= 65536UL) {\n"
     "  *mb = 1; *ml = 0;\n"
-    "  if ((r = __cxh_fr[na >> 4]) != 0) { __cxh_fr[na >> 4] = *(unsigned long *)r; return r; }\n"
+    "  if ((r = __cxh_fr[na >> 4]) != 0) {\n"
+    "   __cxh_fr[na >> 4] = *(unsigned long *)r;\n"
+    "   if (zero) memset((void *)r, 0, na);\n"
+    "   return r; }\n"
     "  if (__cxh_ae - __cxh_ab < need) {\n"
-    "   long m = __mmap(0, 4194304, 3, MAP_PRIVATE | MAP_ANON, -1, 0);\n"
+    "   long m = __cxh_map(4194304);\n"
     "   if ((unsigned long)m >= (unsigned long)-4095) return 0;\n"
     "   __cxh_ab = (unsigned long)m; __cxh_ae = __cxh_ab + 4194304; }\n"
     "  r = __cxh_ab + 16; __cxh_ab += need; return r; }\n"
     " unsigned long sz = (need + 4095) & ~4095UL;\n"
-    " long m = __mmap(0, sz, 3, MAP_PRIVATE | MAP_ANON, -1, 0);\n"
+    " long m = __cxh_map(sz);\n"
     " if ((unsigned long)m >= (unsigned long)-4095) return 0;\n"
     " *mb = (unsigned long)m | 1; *ml = sz; return (unsigned long)m + 16; }\n"
     /* A new block, and the new part after realloc, holds a fixed byte that is not zero, so a read of memory
@@ -13316,13 +13409,13 @@ static const char cx_checked_alloc_src[] =
     " if (__cxh_ng < 16384) {\n"
     "  unsigned long dp = (na + 16 + pg - 1) & ~(pg - 1);\n"
     "  ml = dp + pg;\n"
-    "  long r = __mmap(0, ml, 3, MAP_PRIVATE | MAP_ANON, -1, 0);\n"
+    "  long r = __cxh_map(ml);\n"
     "  while ((unsigned long)r >= (unsigned long)-4095 && __cxh_qn > 0) {\n"
-    "   __cxh_evict(); r = __mmap(0, ml, 3, MAP_PRIVATE | MAP_ANON, -1, 0); }\n"
+    "   __cxh_evict(); r = __cxh_map(ml); }\n"
     "  if ((unsigned long)r < (unsigned long)-4095) {\n"
-    "   if (__mprotect((void *)(r + dp), pg, 0) == 0) { mb = (unsigned long)r; ub = mb + dp - na; __cxh_ng++; }\n"
-    "   else __munmap((void *)r, ml); } }\n"
-    " if (!mb && !(ub = __cxh_arena(na ? na : 16, &mb, &ml))) {\n"
+    "   if (__cxh_prot((void *)(r + dp), pg, 0) == 0) { mb = (unsigned long)r; ub = mb + dp - na; __cxh_ng++; }\n"
+    "   else __cxh_unmap((void *)r, ml); } }\n"
+    " if (!mb && !(ub = __cxh_arena(na ? na : 16, &mb, &ml, zero))) {\n"
     "  __cxh_fl[__cxh_fn++] = (unsigned int)idx; __cxh_rep(\"check-resource-exhausted\", 0, 0, \"\"); _exit(120); }\n"
     " for (a = ub - 16; a < ub; a++) *(unsigned char *)a = __cxh_cv(a);\n"
     " for (a = ub + n; a < ub + na + (mb & 1 ? 16UL : 0); a++) *(unsigned char *)a = __cxh_cv(a);\n"
@@ -13368,8 +13461,8 @@ static const char cx_checked_alloc_src[] =
 
 /* Per-OS primitives of the checked allocator (plans/check-native-entry.md
  * section 6), appended to the shared core above and indexed by f->darwin.
- * SIGSEGV, SIGBUS, SA_SIGINFO and SA_NODEFER resolve per target from
- * facts/posix_abi.tsv like MAP_PRIVATE and MAP_ANON in the core; the last three
+ * SIGSEGV, SIGBUS, SA_SIGINFO, SA_NODEFER, MAP_PRIVATE and MAP_ANON resolve per
+ * target from facts/posix_abi.tsv; SA_SIGINFO, SA_NODEFER and the signals
  * are scope=tape rows.
  * Linux: kernel rt_sigaction record {handler, flags, restorer, mask}, flags
  * SA_SIGINFO|SA_NODEFER|SA_RESTORER; SA_RESTORER (0x04000000) is a kernel
@@ -13383,7 +13476,12 @@ static const char cx_checked_alloc_src[] =
  * SA_SIGINFO|SA_NODEFER in the high half of word 1; libSystem installs its own
  * _sigtramp, so there is no restorer; si_addr at siginfo + 24; getcwd and
  * realpath return libSystem heap memory, which free and realloc forward. */
-static const char *const cx_checked_prim_src[2] = {
+#define CX_CHECKED_POSIX_PAGES \
+    "static long __cxh_map(unsigned long n) { return __mmap(0, n, 3, MAP_PRIVATE | MAP_ANON, -1, 0); }\n" \
+    "static long __cxh_unmap(void *p, unsigned long n) { return __munmap(p, n); }\n" \
+    "static long __cxh_prot(void *p, unsigned long n, int prot) { return __mprotect(p, n, prot); }\n"
+static const char *const cx_checked_prim_src[3] = {
+    CX_CHECKED_POSIX_PAGES
     "void __tape_linux_sigret(void);\n"
     "static void __cxh_install(void) {\n"
     " unsigned long sa[4]; sa[0] = (unsigned long)__cx_centry(__cxh_sig);\n"
@@ -13410,6 +13508,7 @@ static const char *const cx_checked_prim_src[2] = {
     "static int __cxh_sys_owns(void *p) { (void)p; return 0; }\n"
     "static void __cxh_sys_free(void *p) { (void)p; }\n"
     "static void *__cxh_sys_realloc(void *p, unsigned long n) { (void)p; (void)n; return 0; }\n",
+    CX_CHECKED_POSIX_PAGES
     "static void __cxh_install(void) {\n"
     " unsigned long sa[2]; sa[0] = (unsigned long)__cx_centry(__cxh_sig);\n"
     " sa[1] = (unsigned long)(SA_SIGINFO | SA_NODEFER) << 32;\n"
@@ -13437,7 +13536,54 @@ static const char *const cx_checked_prim_src[2] = {
     " return sig == SIGSEGV && (c == 1 || c == 2); }\n"
     "static int __cxh_sys_owns(void *p) { return malloc_zone_from_ptr(p) != 0; }\n"
     "static void __cxh_sys_free(void *p) { __free(p); }\n"
-    "static void *__cxh_sys_realloc(void *p, unsigned long n) { return __realloc(p, n); }\n"
+    "static void *__cxh_sys_realloc(void *p, unsigned long n) { return __realloc(p, n); }\n",
+    /* Windows: the pages come from VirtualAlloc, VirtualProtect and VirtualFree of kernel32; a whole reservation is
+     * released at once, which is all the core asks (it never gives back part of a mapping).  Protection 0 is
+     * PAGE_NOACCESS, 1 PAGE_READONLY, 3 PAGE_READWRITE.  A fault arrives at a vectored handler as an access
+     * violation; the address is the second word of its information (the record's word 5).  Windows has no signal
+     * to raise again: an access that is no finding ends with 128 + 11 like a signal would on POSIX. */
+    "static void *(__attribute__((ms_abi)) *__cxh_va)(void *, unsigned long, unsigned int, unsigned int);\n"
+    "static int (__attribute__((ms_abi)) *__cxh_vp)(void *, unsigned long, unsigned int, unsigned int *);\n"
+    "static int (__attribute__((ms_abi)) *__cxh_vf)(void *, unsigned long, unsigned int);\n"
+    "static void *(__attribute__((ms_abi)) *__cxh_veh_add)(unsigned int, void *);\n"
+    "static unsigned int (__attribute__((ms_abi)) *__cxh_tid)(void);\n"
+    "static unsigned int __cxh_owner;\n"
+    "static void __cxh_load(void) {\n"
+    " static int done; if (done) return; done = 1;\n"
+    " void *k = __cxk_LoadLibraryA(\"kernel32.dll\");\n"
+    " __cxh_va = (void *(__attribute__((ms_abi)) *)(void *, unsigned long, unsigned int, unsigned int))__cxk_GetProcAddress(k, \"VirtualAlloc\");\n"
+    " __cxh_vp = (int (__attribute__((ms_abi)) *)(void *, unsigned long, unsigned int, unsigned int *))__cxk_GetProcAddress(k, \"VirtualProtect\");\n"
+    " __cxh_vf = (int (__attribute__((ms_abi)) *)(void *, unsigned long, unsigned int))__cxk_GetProcAddress(k, \"VirtualFree\");\n"
+    " __cxh_veh_add = (void *(__attribute__((ms_abi)) *)(unsigned int, void *))__cxk_GetProcAddress(k, \"AddVectoredExceptionHandler\");\n"
+    " __cxh_tid = (unsigned int (__attribute__((ms_abi)) *)(void))__cxk_GetProcAddress(k, \"GetCurrentThreadId\");\n"
+    " if (__cxh_tid) __cxh_owner = __cxh_tid(); }\n"
+    "static long __cxh_map(unsigned long n) {\n"
+    " __cxh_load(); void *p = __cxh_va ? __cxh_va((void *)0, n, 0x3000u, 0x04u) : (void *)0;\n"
+    " return p ? (long)p : -12; }\n"
+    "static long __cxh_unmap(void *p, unsigned long n) { (void)n; return __cxh_vf && __cxh_vf(p, 0UL, 0x8000u) ? 0 : -22; }\n"
+    "static long __cxh_prot(void *p, unsigned long n, int prot) {\n"
+    " unsigned int old = 0;\n"
+    " return __cxh_vp && __cxh_vp(p, n, prot == 0 ? 0x01u : prot == 1 ? 0x02u : 0x04u, &old) ? 0 : -22; }\n"
+    "static void __cxh_thread(void) {\n"
+    " __cxh_load();\n"
+    " if (__cxh_tid && __cxh_tid() != __cxh_owner) {\n"
+    "  static const char m[] = \"cx: CXM-check-thread: the checked heap of --check is for a program with one thread\\n\";\n"
+    "  __cxh_wr(m, sizeof m - 1); _exit(125); } }\n"
+    "static int __attribute__((ms_abi)) __cxh_veh(void *ep) {\n"
+    " unsigned int *er = (unsigned int *)((unsigned long *)ep)[0];\n"
+    " if (!er || er[0] != 0xC0000005u) return 0;\n"
+    " __cxh_sig(11, er, ep); return 0; }\n"
+    "static void __cxh_install(void) {\n"
+    " if (!__cxh_veh_add || !__cxh_veh_add(1u, (void *)__cxh_veh)) {\n"
+    "  static const char m[] = \"cx-check: veh-init-failed\\n\";\n"
+    "  __cxh_wr(m, sizeof m - 1); _exit(125); } }\n"
+    "__attribute__((constructor)) static void __cxh_boot(void) { __cxh_init(); }\n"
+    "static void __cxh_reraise(int sig) { (void)sig; }\n"
+    "static unsigned long __cxh_fault_addr(void *info) { return ((unsigned long *)info)[5]; }\n"
+    "static int __cxh_addr_ok(int sig, void *info, void *uc) { (void)sig; (void)info; (void)uc; return 1; }\n"
+    "static int __cxh_sys_owns(void *p) { (void)p; return 0; }\n"
+    "static void __cxh_sys_free(void *p) { (void)p; }\n"
+    "static void *__cxh_sys_realloc(void *p, unsigned long n) { (void)p; (void)n; return 0; }\n"
 };
 
 /* The exception state of Darwin, the first member of its machine context M.  x86_64: trapno u16, cpu u16, err u32,
@@ -13466,133 +13612,24 @@ static const char *const cx_checked_need_src[2] = {
     " return (e & 63) == 0x21 ? 8 : e & 64 ? 2 : 1; }\n"
 };
 
-static char *cx_checked_alloc_text(int darwin, int arm64) {
-    static char text[3][sizeof cx_checked_alloc_src + 8192];
-    char *t = text[!darwin ? 0 : arm64 ? 2 : 1];
+/* The core and the primitives of one system: Linux, macOS (with the state of its processor) or Windows. */
+static char *cx_checked_alloc_text(int darwin, int win, int arm64) {
+    static char text[4][sizeof cx_checked_alloc_src + 8192];
+    int os = win ? 2 : darwin != 0;
+    char *t = text[win ? 3 : !darwin ? 0 : arm64 ? 2 : 1];
     if (!t[0]) {
-        const char *need = darwin ? cx_checked_need_src[arm64 != 0] : "";
-        size_t n0 = sizeof cx_checked_alloc_src - 1, n1 = strlen(cx_checked_prim_src[darwin != 0]), n2 = strlen(need);
+        const char *need = darwin && !win ? cx_checked_need_src[arm64 != 0] : "";
+        size_t n0 = sizeof cx_checked_alloc_src - 1, n1 = strlen(cx_checked_prim_src[os]), n2 = strlen(need);
         if (n0 + n1 + n2 + 1 > sizeof text[0]) return 0;
         memcpy(t, cx_checked_alloc_src, n0);
-        memcpy(t + n0, cx_checked_prim_src[darwin != 0], n1);
+        memcpy(t + n0, cx_checked_prim_src[os], n1);
         memcpy(t + n0 + n1, need, n2 + 1);
     }
     return t;
 }
 
-static const char cx_checked_win_src[] =
-    "static void *(__attribute__((ms_abi)) *__cxh_va)(void *, unsigned long, unsigned int, unsigned int);\n"
-    "static int (__attribute__((ms_abi)) *__cxh_vp)(void *, unsigned long, unsigned int, unsigned int *);\n"
-    "static int (__attribute__((ms_abi)) *__cxh_vf)(void *, unsigned long, unsigned int);\n"
-    "static void *(__attribute__((ms_abi)) *__cxh_veh_add)(unsigned int, void *);\n"
-    "static unsigned int (__attribute__((ms_abi)) *__cxh_tid)(void);\n"
-    "static void *(__attribute__((ms_abi)) *__cxh_gsh)(unsigned int);\n"
-    "static int (__attribute__((ms_abi)) *__cxh_wf)(void *, const void *, unsigned int, unsigned int *, void *);\n"
-    "static void (__attribute__((ms_abi)) *__cxh_exit)(unsigned int);\n"
-    "static unsigned long __cxh_ub[4096], __cxh_rs[4096], __cxh_bs[4096], __cxh_ts[4096];\n"
-    "static unsigned char __cxh_st[4096];\n"
-    "static int __cxh_inited; static unsigned int __cxh_owner;\n"
-    "static void __cxh_wr(const char *s, unsigned int n) {\n"
-    " if (!__cxh_gsh || !__cxh_wf) return;\n"
-    " void *h = __cxh_gsh((unsigned int)-12); unsigned int w = 0;\n"
-    " if (h) __cxh_wf(h, s, n, &w, (void *)0); }\n"
-    "static void __cxh_die(const char *msg, unsigned int n, unsigned int code) {\n"
-    " __cxh_wr(msg, n); if (__cxh_exit) __cxh_exit(code); }\n"
-    "static int __attribute__((ms_abi)) __cxh_veh(void *ep) {\n"
-    " unsigned long *ptrs = (unsigned long *)ep;\n"
-    " unsigned int *er = (unsigned int *)ptrs[0];\n"
-    " if (!er || er[0] != 0xC0000005u) return 0;\n"
-    " unsigned long addr = ((unsigned long *)er)[5];\n"
-    " if (addr < 4096UL) {\n"
-    "  static const char m[] = \"cx-check: null-dereference\\n\";\n"
-    "  __cxh_die(m, sizeof m - 1, 120u); }\n"
-    " for (int i = 0; i < 4096; i++) {\n"
-    "  if (!__cxh_st[i]) continue;\n"
-    "  if (addr >= __cxh_bs[i] && addr < __cxh_bs[i] + __cxh_ts[i]) {\n"
-    "   if (__cxh_st[i] == 2) {\n"
-    "    static const char m[] = \"cx-check: use-after-free\\n\";\n"
-    "    __cxh_die(m, sizeof m - 1, 120u); }\n"
-    "   static const char m[] = \"cx-check: heap-overflow\\n\";\n"
-    "   __cxh_die(m, sizeof m - 1, 120u); } }\n"
-    " static const char m[] = \"cx-check: invalid-access\\n\";\n"
-    " __cxh_die(m, sizeof m - 1, 120u); return 0; }\n"
-    "static void __cxh_init(void) {\n"
-    " if (__cxh_inited) return; __cxh_inited = 1;\n"
-    " void *k = __cxk_LoadLibraryA(\"kernel32.dll\");\n"
-    " __cxh_va = (void *(__attribute__((ms_abi)) *)(void *, unsigned long, unsigned int, unsigned int))__cxk_GetProcAddress(k, \"VirtualAlloc\");\n"
-    " __cxh_vp = (int (__attribute__((ms_abi)) *)(void *, unsigned long, unsigned int, unsigned int *))__cxk_GetProcAddress(k, \"VirtualProtect\");\n"
-    " __cxh_vf = (int (__attribute__((ms_abi)) *)(void *, unsigned long, unsigned int))__cxk_GetProcAddress(k, \"VirtualFree\");\n"
-    " __cxh_veh_add = (void *(__attribute__((ms_abi)) *)(unsigned int, void *))__cxk_GetProcAddress(k, \"AddVectoredExceptionHandler\");\n"
-    " __cxh_tid = (unsigned int (__attribute__((ms_abi)) *)(void))__cxk_GetProcAddress(k, \"GetCurrentThreadId\");\n"
-    " __cxh_gsh = (void *(__attribute__((ms_abi)) *)(unsigned int))__cxk_GetProcAddress(k, \"GetStdHandle\");\n"
-    " __cxh_wf = (int (__attribute__((ms_abi)) *)(void *, const void *, unsigned int, unsigned int *, void *))__cxk_GetProcAddress(k, \"WriteFile\");\n"
-    " __cxh_exit = (void (__attribute__((ms_abi)) *)(unsigned int))__cxk_GetProcAddress(k, \"ExitProcess\");\n"
-    " if (__cxh_tid) __cxh_owner = __cxh_tid();\n"
-    " if (!__cxh_veh_add || !__cxh_veh_add(1u, (void *)__cxh_veh)) {\n"
-    "  static const char m[] = \"cx-check: veh-init-failed\\n\";\n"
-    "  __cxh_die(m, sizeof m - 1, 125u); } }\n"
-    "__attribute__((constructor)) static void __cxh_boot(void) { __cxh_init(); }\n"
-    "static void __cxh_chk_tid(void) {\n"
-    " __cxh_init();\n"
-    " if (__cxh_tid && __cxh_tid() != __cxh_owner) {\n"
-    "  static const char m[] = \"cx: CXM-check-thread: the checked heap of --check is for a program with one thread\\n\";\n"
-    "  __cxh_die(m, sizeof m - 1, 125u); } }\n"
-    "static void __cxh_chk_slack(int i) {\n"
-    " unsigned long req = __cxh_rs[i], areq = (req + 15UL) & ~15UL;\n"
-    " unsigned char *p = (unsigned char *)__cxh_ub[i];\n"
-    " for (unsigned long k = req; k < areq; k++) {\n"
-    "  if (p[k] != 0x5au) {\n"
-    "   static const char m[] = \"cx-check: heap-overflow\\n\";\n"
-    "   __cxh_die(m, sizeof m - 1, 120u); } } }\n"
-    "void *malloc(unsigned long n) {\n"
-    " __cxh_chk_tid();\n"
-    " if (!__cxh_va || !__cxh_vp) return (void *)0;\n"
-    " unsigned long req = n ? n : 1UL;\n"
-    " if (req > (~0UL - 15UL)) return (void *)0;\n"
-    " unsigned long areq = (req + 15UL) & ~15UL;\n"
-    " if (areq > (~0UL - 8191UL)) return (void *)0;\n"
-    " unsigned long dpg = (areq + 4095UL) & ~4095UL;\n"
-    " unsigned long tot = dpg + 4096UL;\n"
-    " int slot = -1;\n"
-    " for (int i = 0; i < 4096; i++) { if (!__cxh_st[i]) { slot = i; break; } }\n"
-    " if (slot < 0) return (void *)0;\n"
-    " void *base = __cxh_va((void *)0, tot, 0x3000u, 0x04u);\n"
-    " if (!base) return (void *)0;\n"
-    " unsigned int oldp = 0;\n"
-    " if (!__cxh_vp((void *)((unsigned long)base + dpg), 4096UL, 0x01u, &oldp)) {\n"
-    "  if (__cxh_vf) __cxh_vf(base, 0UL, 0x8000u); return (void *)0; }\n"
-    " unsigned long user = (unsigned long)base + dpg - areq;\n"
-    " for (unsigned long k = req; k < areq; k++) ((unsigned char *)user)[k] = 0x5au;\n"
-    " __cxh_bs[slot] = (unsigned long)base; __cxh_ub[slot] = user; __cxh_rs[slot] = req; __cxh_ts[slot] = tot; __cxh_st[slot] = 1;\n"
-    " return (void *)user; }\n"
-    "void *calloc(unsigned long nm, unsigned long sz) {\n"
-    " if (nm && sz > (~0UL) / nm) return (void *)0;\n"
-    " unsigned long tot = nm * sz; void *p = malloc(tot);\n"
-    " if (p && tot) memset(p, 0, tot); return p; }\n"
-    "void free(void *p) {\n"
-    " __cxh_chk_tid(); if (!p) return;\n"
-    " unsigned long u = (unsigned long)p;\n"
-    " for (int i = 0; i < 4096; i++) {\n"
-    "  if (__cxh_st[i] && __cxh_ub[i] == u) {\n"
-    "   if (__cxh_st[i] == 2) { static const char m[] = \"cx-check: double-free\\n\"; __cxh_die(m, sizeof m - 1, 120u); }\n"
-    "   __cxh_chk_slack(i);\n"
-    "   __cxh_st[i] = 2; unsigned int oldp = 0;\n"
-    "   if (!__cxh_vp || !__cxh_vp((void *)__cxh_bs[i], __cxh_ts[i], 0x01u, &oldp)) {\n"
-    "    static const char m[] = \"cx-check: protect-failed\\n\"; __cxh_die(m, sizeof m - 1, 125u); }\n"
-    "   return; } }\n"
-    " static const char m[] = \"cx-check: invalid-free\\n\"; __cxh_die(m, sizeof m - 1, 120u); }\n"
-    "void *realloc(void *p, unsigned long n) {\n"
-    " if (!p) return malloc(n);\n"
-    " if (!n) { free(p); return (void *)0; }\n"
-    " unsigned long u = (unsigned long)p, oldsz = 0;\n"
-    " for (int i = 0; i < 4096; i++) { if (__cxh_st[i] == 1 && __cxh_ub[i] == u) { __cxh_chk_slack(i); oldsz = __cxh_rs[i]; break; } }\n"
-    " void *q = malloc(n); if (!q) return (void *)0;\n"
-    " unsigned long cp = oldsz < n ? oldsz : n; if (cp) memcpy(q, p, cp);\n"
-    " free(p); return q; }\n"
-    "char *strdup(const char *s) { unsigned long n = strlen(s) + 1; char *p = (char *)malloc(n); if (p) memcpy(p, s, n); return p; }\n";
-
 /* The CXTB block cache is Linux x86_64 only, so its key hashes the Linux text. */
-const char *tape_checked_alloc_source(void) { return cx_checked_alloc_text(0, 0); }
+const char *tape_checked_alloc_source(void) { return cx_checked_alloc_text(0, 0, 0); }
 
 /* PRIM, the primitives a shared Windows fragment leaves to its backend, then TEXT. The parser reads it until
  * the unit ends, and each fragment is emitted once: the copy lives as long as the process. */
@@ -13883,12 +13920,10 @@ static int fe_emit_posix(Fe *f) {
         f->posix_pending |= FPX_FILE | FPX_ALLOC;
         f->p = builtin_abi_scanf_src();
     } else if (group == FPX_ALLOC) {
-        if (f->win_pe && f->runtime && f->runtime->heap_check) {
-            f->p = cx_checked_win_src;
-        } else if (f->win_pe) {
+        if (f->win_pe && !(f->runtime && f->runtime->heap_check)) {
             f->p = "char *strdup(const char *s) { unsigned long n = strlen(s) + 1; char *p = (char *)malloc(n); if (p) memcpy(p, s, n); return p; }\n";
         } else if (f->runtime && f->runtime->heap_check) {
-            f->p = cx_checked_alloc_text(f->darwin, f->runtime->arm64);
+            f->p = cx_checked_alloc_text(f->darwin, f->win_pe, f->runtime->arm64);
             if (!f->p) { f->err = 1; return 0; }
         } else {
             static char alloc_buf[24576], host[1024];
@@ -14567,7 +14602,7 @@ static int fe_library_label(Fe *f, char name[FE_NAME_CAP], int fi) {
     if (fe_word_in(label, "dlopen dlsym mmap mprotect ")) return fi;
     if (fe_find_loc(f, label) >= 0 || fe_find_glob(f, label) >= 0) return fi; /* the name means something else here */
     if (ti < 0) ti = fe_library_declare(f, label);
-    if (ti < 0 && !f->err) ti = fe_note_alias_fn(f, label, cb, 0, 0);
+    if (ti < 0 && !f->err) ti = fe_note_alias_fn(f, label, cb, 0, 0, 0);
     if (ti < 0 || !fe_same_passing(f, cb, f->symbols.functions[ti].cb)) return fi;
     strcpy(name, label);
     return ti;
@@ -17618,7 +17653,7 @@ static void fe_assign_or_decl(Fe *f) {
                     f->err = 1; return;
                 }
                 if (fe_at(f, '=')) { fe_refuse_at(f, f->p, "block-function", "initializer of a function"); return; }
-                int fi = fe_note_alias_fn(f, name, -cb, 0, 1);
+                int fi = fe_note_alias_fn(f, name, -cb, 0, 1, spelled);
                 if (fi < 0) return;
                 fe_by_hand_declared(f, fi, spelled);
                 int prototype = fe_signature(f, -cb)->nargs >= 0 ? -cb :
@@ -17892,8 +17927,9 @@ static void fe_stmt_body(Fe *f) {
             return;
         }
         if (f->last_type == FT_VOID && type != FT_VOID) { f->err = 1; return; }
-        if (fe_param_identity(f, type) == FT_BOOL || (fe_type_is_pointer(type) && f->last_dbl)) fe_normalize(f, type);
-        else fe_fp_convert(f, "r0", f->last_dbl, fe_type_fp(type), fe_type_fp(type) ? f->last_uns : fe_type_unsigned(type));
+        int fp = fe_type_fp(type);
+        if (fe_param_identity(f, type) == FT_BOOL || (!fp && f->last_dbl)) fe_normalize(f, type);
+        else fe_fp_convert(f, "r0", f->last_dbl, fp, fp ? f->last_uns : fe_type_unsigned(type));
         if (fe_type_fp(type) == FE_FWIDE) {
             fprintf(f->out, "load64 r1 r7 %d\n", f->cur_result_off);
             fe_wide_copy(f, "r1", 0);
@@ -18937,7 +18973,7 @@ static void fe_fn_priority(Fe *f, struct FeFunction *fn, const struct FeAttrs *a
 /* The function NAME of the signature SIG in a declaration that gives it no body. */
 static void fe_file_function(Fe *f, const struct FeFileSpecs *d, const char *name, int sig, struct FeAttrs *own, const char *at) {
     while (!f->err && fe_attributes(f, own, FE_ATTR_FUNCTION)) {}
-    int fi = f->err ? -1 : fe_note_alias_fn(f, name, sig, d->is_static, 0);
+    int fi = f->err ? -1 : fe_note_alias_fn(f, name, sig, d->is_static, 0, at);
     if (fi < 0) { f->err = 1; return; }
     struct FeFunction *fn = &f->symbols.functions[fi];
     fe_by_hand_declared(f, fi, at);
@@ -20275,6 +20311,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
             ret_record = ret_dbl = 0;
         }
         int nparams = 0, variadic = 0;
+        int param_min[FE_MAX_ARGS] = {0};
         uint32_t pdbl_mask = 0, pflt_mask = 0;
         int param_record[FE_MAX_ARGS];
         int params[2 * FE_MAX_ARGS];
@@ -20297,7 +20334,9 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
                     if (nparams >= FE_MAX_ARGS) { f.err = 1; break; }
                     int cb = 0;
                     char pname[FE_NAME_CAP]; pname[0] = 0;
+                    f.call.types.param_static_min = 0;
                     int type = !nparams && fe_old_names(&f) ? 0 : fe_param_shape(&f, pname, &cb);
+                    param_min[nparams] = f.call.types.param_static_min;
                     if (!type && !nparams && !f.err) {
                         f.p = first;
                         nparams = fe_identifier_list(&f);
@@ -20358,6 +20397,7 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
             break;
         }
         struct FeFunction *fn = &f.symbols.functions[fi];
+        for (int i = 0; i < nparams; i++) if (param_min[i] > fn->param_min[i]) fn->param_min[i] = param_min[i];
         if (attrs.no_stack_check) fn->no_stack_check = 1; /* on a prototype too */
         if (attrs.weak && !storage_static && fe_fn_alone(&f, fname)) attrs.weak = 0;
         if (attrs.weak) fe_declared_weak(&f, fn);
@@ -20375,10 +20415,11 @@ static int fe_c_to_asm(const char *c_src, const char *tape_out_path,
             }
         }
         if (old_style && nparams) {
-            if (!fe_identifier_compatible(&f, fname, sig, fn->prototype)) break;
+            if (!fe_identifier_compatible(&f, fn, fname_pos, sig, fn->prototype)) break;
             fn->identifier_sig = sig;
         } else if (!old_style && fn->identifier_sig &&
-                   !fe_identifier_compatible(&f, fname, fn->identifier_sig, sig)) break;
+                   !fe_identifier_compatible(&f, fn, fname_pos, fn->identifier_sig, sig)) break;
+        if (!ahead && !fe_source_signature(&f, fn, open_sig ? open_sig : sig, fname_pos)) break;
         if (!old_style) fn->prototype = sig;
         if (open_sig) fn->open_sig = open_sig;
         if (!old_style || !fn->prototype) {
@@ -21189,7 +21230,7 @@ int tape_c_to_asm_with_runtime(const char *c_src, const char *tape_out_path,
         const char *at = g_fe_warned[i].at;
         while (isspace((unsigned char)*at)) at++; /* the value can stand on the next line */
         if (!runtime || !runtime->location || !runtime->location(at, where, sizeof where)) continue; /* text of cx itself */
-        fprintf(stderr, "cx: %s: warning: CXM-struct-pointer %s\n", where, g_fe_warned[i].text);
+        fprintf(stderr, "cx: %s: warning: %s %s\n", where, g_fe_warned[i].code, g_fe_warned[i].text);
         g_fe_warnings++;
     }
     if (!rc && g_sv.mode != 2 && g_sv_confirm && !(runtime && runtime->check_only)) g_fe_warnings += g_sv_confirm();

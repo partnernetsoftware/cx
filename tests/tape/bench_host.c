@@ -1,3 +1,11 @@
+#pragma cx module bench_host
+#pragma cx export bench_shared
+#pragma cx export bench_elapsed
+#pragma cx export bench_parallel
+#pragma cx export bench_geomean
+#pragma cx export bench_cpu_model
+#pragma cx export bench_telemetry
+#pragma cx export now_ns
 /* Blocking wait avoids rounding samples to a polling interval. */
 #include <math.h>
 #include <stdio.h>

@@ -297,6 +297,104 @@ static void a64_darwin_invoke(struct TapeImage *e, const char *name, int write_f
     a64_w(e, 0xa8c17bfdu); /* ldp x29, x30, [sp], #16 */
 }
 
+static const char a64_divzero_label[] = "__tape_a64_divzero";
+
+static void a64_divzero_guard(struct TapeImage *e, int divisor, int known, int framed) {
+    if (framed) {
+        /* BL lets the Windows leaf unwinder find the caller's framed Tape function. */
+        if (!known) a64_w(e, 0xb5000040u | (uint32_t)divisor); /* cbnz Xdivisor, +2 */
+        a64_add_patch(e, 2, a64_divzero_label, 0);
+    } else a64_add_patch(e, known ? 0 : 1, a64_divzero_label, divisor);
+}
+
+enum { A64_FPE_ACTION, A64_FPE_MASK, A64_FPE_TID, A64_FPE_SEND };
+
+static void a64_divzero_signal_call(struct TapeImage *e, int op, int darwin, int flat_osx) {
+    static const struct {
+        int linux_nr, darwin_nr;
+        const char *import_name;
+    } ops[] = {
+        {134, 46, "sigaction"},
+        {135, 48, "sigprocmask"},
+        {178, 0, 0}, /* gettid */
+        {130, 328, "raise"}, /* tkill / __pthread_kill / libSystem raise */
+    };
+    if (darwin) a64_darwin_import(e, ops[op].import_name);
+    else {
+        a64_mov_imm64(e, flat_osx ? 16 : 8, flat_osx ? ops[op].darwin_nr : ops[op].linux_nr);
+        a64_w(e, flat_osx ? 0xd4001001u : 0xd4000001u); /* svc #0x80 (Darwin) or svc #0 (Linux) */
+    }
+}
+
+static int a64_divzero_body(struct TapeImage *e, int darwin, int win_pe, uint32_t cxtb) {
+    if (tape_lower_label_add(&e->labels, a64_divzero_label, e->len)) return -1;
+    if (win_pe || (cxtb & 0xffffu) == TAPE_CXTB_WIN_A64) {
+        a64_w(e, 0xd43e0080u); /* brk #0xf004: Windows STATUS_INTEGER_DIVIDE_BY_ZERO */
+        a64_w(e, 0x17ffffffu); /* retry if resumed after BRK */
+        return e->overflow ? -1 : 0;
+    }
+    if (cxtb & TAPE_CXTB_HOSTED) {
+        int retry = e->len;
+        /* This L0 operation delivers SIGFPE to the current thread; no arguments. */
+        a64_mov_imm64(e, 0, 0x007f0004007f0004ull);
+        a64_hosted_call(e);
+        a64_w(e, a64_encode_branch(0x14000000u, retry - e->len, 26));
+        return e->overflow ? -1 : 0;
+    }
+
+    /* The flat Darwin CXTB sink has no import slots. Mach-O and the Darwin
+     * JIT sink instead call libSystem through their shared ordered GOT. */
+    int flat_osx = (cxtb & 0xffffu) == TAPE_CXTB_OSX_A64;
+    int raw_linux = !darwin && !flat_osx;
+    if (raw_linux) e->has_linux_syscall = 1;
+    a64_w(e, 0xd100c3ffu); /* sub sp, sp, #48: action at sp, mask at sp+32 */
+    int retry = e->len;
+    a64_w(e, 0xd2800000u); /* x0 = 0, unused for a read */
+    a64_w(e, 0xd2800001u); /* x1 = NULL */
+    a64_w(e, 0x910083e2u); /* x2 = sp+32: read the original mask */
+    if (raw_linux) a64_w(e, 0xd2800103u);
+    a64_divzero_signal_call(e, A64_FPE_MASK, darwin, flat_osx);
+    a64_w(e, 0xd2800100u); /* x0 = SIGFPE (8) */
+    a64_w(e, 0xd2800001u); /* x1 = NULL */
+    a64_w(e, 0x910003e2u); /* x2 = sp */
+    if (raw_linux) a64_w(e, 0xd2800103u); /* x3 = sizeof kernel sigset_t (8) */
+    a64_divzero_signal_call(e, A64_FPE_ACTION, darwin, flat_osx);
+    a64_w(e, 0xf94003e9u); /* ldr x9, [sp]: current handler */
+    a64_w(e, 0xf100053fu); /* cmp x9, #1 (SIG_IGN) */
+    a64_w(e, 0x54000060u); /* b.eq reset, skipping the mask test */
+    a64_w(e, 0xf94013e9u); /* ldr x9, [sp, #32] */
+    int keep_handler = e->len;
+    a64_w(e, 0x36380009u); /* tbz x9, #7, unblock: keep an unblocked handler */
+    a64_w(e, 0xa9007fffu); /* stp xzr, xzr, [sp] */
+    a64_w(e, 0xa9017fffu); /* stp xzr, xzr, [sp, #16]: install SIG_DFL */
+    a64_w(e, 0xd2800100u); /* x0 = SIGFPE */
+    a64_w(e, 0x910003e1u); /* x1 = sp */
+    a64_w(e, 0xd2800002u); /* x2 = NULL */
+    if (raw_linux) a64_w(e, 0xd2800103u);
+    a64_divzero_signal_call(e, A64_FPE_ACTION, darwin, flat_osx);
+    if (e->overflow) return -1;
+    ((uint32_t *)e->code)[keep_handler] = a64_encode_branch(0x36380009u, e->len - keep_handler, 14);
+    a64_w(e, 0xd2801009u); /* x9 = 1 << (SIGFPE - 1) */
+    a64_w(e, 0xf90013e9u); /* str x9, [sp, #32] */
+    a64_w(e, raw_linux ? 0xd2800020u : 0xd2800040u); /* x0 = SIG_UNBLOCK */
+    a64_w(e, 0x910083e1u); /* x1 = sp + 32 */
+    a64_w(e, 0xd2800002u); /* x2 = NULL */
+    if (raw_linux) a64_w(e, 0xd2800103u);
+    a64_divzero_signal_call(e, A64_FPE_MASK, darwin, flat_osx);
+    if (darwin) a64_w(e, 0xd2800100u); /* raise(SIGFPE) */
+    else {
+        if (flat_osx) {
+            a64_w(e, 0xd53bd069u); /* mrs x9, tpidrro_el0: Darwin's TSD base */
+            a64_w(e, 0xb9401920u); /* ldr w0, [x9, #24]: __TSD_MACH_THREAD_SELF */
+        } else a64_divzero_signal_call(e, A64_FPE_TID, darwin, flat_osx);
+        a64_w(e, 0xd2800101u); /* x1 = SIGFPE */
+    }
+    a64_divzero_signal_call(e, A64_FPE_SEND, darwin, flat_osx);
+    /* A handler can escape by siglongjmp. Returning retries the fault. */
+    a64_w(e, a64_encode_branch(0x14000000u, retry - e->len, 26));
+    return e->overflow ? -1 : 0;
+}
+
 /* Leaf kernels: x19=n/result, x23=left, x24=right. Integer register
  * pairs only, no optional ISA. Branches stay local to each leaf. */
 static int a64_memory_bodies(struct TapeImage *e, int used) {
@@ -552,10 +650,9 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
     if (e->overflow) { fclose(f); return -1; }
 
     struct TapeLowerInput in = {0};
-    int memory = 0;
+    int memory = 0, divzero = 0;
     int body = -1, prolog = -1, leaving = 0, unpaired = 0; /* leaving: behind __cr_, the only return of the function; a loop's range check ends in ret too */
-    int read_rc, op;
-    int count_imm = 0;
+    int read_rc, op, count_imm = 0;
     /* "mov r1 r0" (x20 <- x19) right after a one-word load into x19: when the next operation only writes
      * x19, the load writes x20 itself and the mov goes (2:cc (a)).  last_ld: the word index of such a load
      * ending the previous operation (or -1); mv_pos / mv_at: the pending mov and that load. */
@@ -565,7 +662,6 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
      * the word index of the last immediate lsl #32 and of the last 32-bit load, with their registers; the
      * code must be adjacent, so nothing else ran in between. */
     int shl_at = -1, shl_reg = -1, ldw_at = -1, ldw_reg = -1, jtab_idx = 0;
-    unsigned count_labels = 0;
     uint32_t pend = 0;
     int64_t pval[32];
     /* Expression stack (spec/tape-v1.md 3.1): the two outermost live tpush values stay in x12 and x13,
@@ -635,7 +731,7 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
             mv_pos = -1;
         }
         int prev_count = count_imm;
-        count_imm = 0;
+        count_imm = op == 0 && vr[0] == 20 && im[0] > 0 && im[0] < 32;
         if (stk_n && !tape_stack_keeps(op, op != 22 && op != 24 && vr[0] == 26, sym)) {
             for (int d = 0; d < stk_n && d < 2; d++)
                 if (stk_in_reg[d]) { a64_tape_mem(e, 1, 8, stk_pool[d], 26, stk_slot[d]); stk_in_reg[d] = 0; }
@@ -694,6 +790,24 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
             pval[vr[0]] = pval[vr[1]];
             continue;
         }
+        if (op >= 11 && op <= 14) {
+            int divisor = vr[2], known = pend >> divisor & 1;
+            if (!known || pval[divisor] == 0) {
+                divzero = 1;
+                a64_divzero_guard(e, divisor, known, win_pe && (body >= 0 || prolog >= 0));
+                if (e->overflow) goto invalid_tape;
+                if (known) continue;
+            }
+        }
+        if (op == 29 && prev_count && (pend >> 20 & 1) &&
+            (!strcmp(sym, ".ror32") || !strcmp(sym, ".rol32"))) {
+            unsigned n = (unsigned)pval[20];
+            if (sym[3] == 'l') n = 32 - n;
+            pend &= ~(1u << 20);
+            a64_mat_all(e, &pend, pval);
+            a64_w(e, 0x13930273u | (n << 10)); /* ror w19, w19, #n */
+            continue;
+        }
         if (op != 0 && pend) {
             uint32_t uses = 0, defs = 0;
             int simple = 1;
@@ -722,13 +836,6 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
         }
         switch (op) {
         case 0:
-            if (vr[0] == 20 && im[0] > 0 && im[0] < 32) {
-                count_imm = (int)im[0];
-                count_labels = e->labels.count;
-                pend &= ~(1u << 20);
-                a64_mov_imm64(e, vr[0], (uint64_t)im[0]);
-                break;
-            }
             pend |= 1u << vr[0];
             pval[vr[0]] = im[0];
             break;
@@ -924,15 +1031,8 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
                 break;
             }
             if (op == 29 && (!strcmp(sym, ".ror32") || !strcmp(sym, ".rol32"))) {
-                int left = sym[3] == 'l';
-                if (prev_count && count_labels == e->labels.count) {
-                    /* Replace the adjacent mov x20, #count with ror w19, w19, #n. */
-                    unsigned n = left ? 32 - prev_count : prev_count;
-                    ((uint32_t *)e->code)[e->len - 1] = 0x13930273u | (n << 10);
-                } else {
-                    if (left) a64_w(e, 0x4b1403f4u); /* neg w20, w20 */
-                    a64_w(e, 0x1ad42e73u); /* rorv w19, w19, w20 */
-                }
+                if (sym[3] == 'l') a64_w(e, 0x4b1403f4u); /* neg w20, w20 */
+                a64_w(e, 0x1ad42e73u); /* rorv w19, w19, w20 */
                 break;
             }
             int thread_op = op == 29 ? tape_linux_thread_op(sym) : 0;
@@ -1093,10 +1193,13 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
             a64_w(e, (single ? 0x1e260000u : 0x9e660000u) | (uint32_t)vr[0]);
             break;
         }
-        case 66: case 67:
-            a64_w(e, 0x9e670000u | ((uint32_t)vr[1] << 5));
-            a64_w(e, 0x9e780000u | ((uint32_t)(op == 67) << 16) | (uint32_t)vr[0]);
+        case 66: case 67: case 74: case 75: {
+            uint32_t d = (uint32_t)vr[0], cvt = op >= 74 ? 0x1e780000u : 0x9e780000u;
+            a64_w(e, 0x9e670000u | ((uint32_t)vr[1] << 5)); /* fmov d0, Xsrc */
+            a64_w(e, cvt | ((uint32_t)(op & 1) << 16) | d); /* fcvtzs/fcvtzu Wd or Xd, d0 */
+            if (op == 74) a64_w(e, 0x93407c00u | (d << 5) | d); /* sxtw Xd, Wd */
             break;
+        }
         case 68: case 69: case 70: case 71: {
             int src32 = op == 68 || op == 71, dst32 = op == 69 || op == 71;
             a64_w(e, (src32 ? 0x1e270000u : 0x9e670000u) | ((uint32_t)vr[1] << 5));
@@ -1117,6 +1220,7 @@ static int a64_build_image(struct TapeImage *e, const char *tape_path, int darwi
     a64_mat_all(e, &pend, pval);
     if (read_rc < 0 || body >= 0 || prolog >= 0 || unpaired) goto invalid_tape;
     if (memory && a64_memory_bodies(e, memory)) goto invalid_tape;
+    if (divzero && a64_divzero_body(e, darwin, win_pe, cxtb)) goto invalid_tape;
     /* section(".text") objects: their bytes go with the code, aligned in memory, bound as code labels (words).
      * PAGE_AT is the word of a page where the code starts: behind the ELF header, or the first word of a Mach-O
      * image, which is not part of this code. */

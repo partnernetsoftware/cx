@@ -39,7 +39,7 @@ of the file. Section payloads start on 8-byte boundaries; padding bytes MUST be 
 | 0 | 8 | `magic` | `"UTAPEBIN"` |
 | 8 | 2 | `major` | `1` (any other value MUST be rejected) |
 | 10 | 2 | `minor` | `2` (minor 0/1 MUST be rejected as truncated) |
-| 12 | 2 | `opset` | `1`, or `2` when the tape uses an opset-2 opcode (any other value MUST be rejected) |
+| 12 | 2 | `opset` | `1`, `2`, or `3`; a writer uses the lowest opset that includes every opcode in the tape |
 | 14 | 2 | `flags` | `0` (unknown flag bits MUST be rejected) |
 | 16 | 4 | `target` | `0` (ISA-neutral tape; non-zero MUST be rejected) |
 | 20 | 4 | `section_count` | Number of 24-byte directory entries following header |
@@ -65,7 +65,7 @@ Each record begins with a 1-byte `kind`:
 - `0` (`label`): `ULEB128 name_idx`
 - `1` (`.str`): `ULEB128 name_idx`, `ULEB128 const_idx`
 - `2` (`.bss`): `ULEB128 name_idx`, `ULEB128 byte_size` (<= 2^63-1)
-- `3` (`insn`): `u8 opcode` (`0..71` in opset 1, `0..73` in opset 2), followed by operands per `facts/tape-opset1.tsv`
+- `3` (`insn`): `u8 opcode` (`0..71` in opset 1, `0..73` in opset 2, `0..75` in opset 3), followed by operands per `facts/tape-opset1.tsv`
 - `4` (`.global`): `ULEB128 name_idx`
 - `5` (`.extern`): `ULEB128 name_idx`
 - `6` (`.unit_ver`): `ULEB128 version` (object version header = 2)
@@ -73,11 +73,10 @@ Each record begins with a 1-byte `kind`:
 - `8` (`.unit`): `ULEB128 tu` (`0..127`), `ULEB128 len`, `len` raw filename bytes (no NUL)
 - `9` (`.end`): no payload; MUST be the final record of a minor 2 tape
 
-## 3. Opsets 1 and 2 (`facts/tape-opset1.tsv`)
+## 3. Opsets (`facts/tape-opset1.tsv`)
 
-Opcodes `0..71` (opset 1) are frozen and never renumbered. Opset 2 adds `72 tpush` and `73 tpop`;
-a writer records opset 2 only when one of them occurs, and an opset-1 reader rejects them. Operand
-shape characters:
+Opcode numbers never change. Opset 2 adds `72 tpush` and `73 tpop`. Opset 3 adds `74 cvtdi32`
+and `75 cvtdu32`. A reader rejects instructions not in the recorded opset. Operand shape characters:
 - `r`: virtual register `0..7`, packed two per byte (low nibble first; odd trailing high nibble `0xf`).
 - `i`: 1-byte sign kind (`0`=signed SLEB128, `1`=unsigned ULEB128) + shortest LEB128 64-bit value.
 - `L` / `s`: 1-byte kind (`0`=numeric, `1`=NAMES index) + shortest ULEB128.
@@ -112,7 +111,7 @@ complement modulo 2^64. Unless noted a register holds an untyped 64-bit value.
 | 8 | `shl64` | `rD = rA << (rB mod 64)` (verified, section 3.4). |
 | 9 | `shr64` | arithmetic (sign-propagating) right shift by `rB mod 64`. |
 | 10 | `lshr64` | logical right shift by `rB mod 64`. |
-| 11-14 | `.div .mod .udiv .umod` | signed and unsigned quotient and remainder. A zero divisor, and for the signed forms `INT64_MIN / -1`, has no Tape-defined result: x86_64 raises SIGFPE, arm64 does not trap (`x/0 = 0`, `x%0 = x`, `INT64_MIN / -1 = INT64_MIN`, `INT64_MIN % -1 = 0`). Gap G4. |
+| 11-14 | `.div .mod .udiv .umod` | signed and unsigned quotient and remainder. `INT64_MIN / -1` gives `INT64_MIN` and `INT64_MIN % -1` gives zero. A zero divisor faults (SIGFPE on Linux/macOS; the integer divide-by-zero exception on Windows). |
 | 15-20 | `slt64 sle64 ult64 ule64 eq ne` | `rD = 1` if the relation holds between `rA` and `rB`, else `0`; `s` signed, `u` unsigned. |
 | 21 | `load64 rD rB off` | `rD` = 8 bytes at `rB + off`. |
 | 22 | `store64 rB off rS` | store 8 bytes of `rS` at `rB + off` (base first, value last). |
@@ -132,11 +131,12 @@ complement modulo 2^64. Unless noted a register holds an untyped 64-bit value.
 | 52-54, 59-61 | `flt fle feq` (64 and 32) | `rD = 1` or `0`. With a NaN operand the result is `0` for all three on both targets (verified). |
 | 62, 63 | `cvtid cvtud` | signed or unsigned 64-bit integer to binary64. |
 | 64, 65 | `cvtis cvtus` | signed or unsigned 64-bit integer to binary32. |
-| 66, 67 | `cvtdi cvtdu` | binary64 to signed or unsigned 64-bit integer, truncating toward zero. NaN and out-of-range inputs are target-defined (section 3.4, gap G5). |
+| 66, 67 | `cvtdi cvtdu` | binary64 to signed or unsigned 64-bit integer: truncate toward zero, then clamp to the destination range; NaN gives zero. |
 | 68 | `cvtsd` | binary32 to binary64. |
 | 69 | `cvtds` | binary64 to binary32. |
 | 70, 71 | `fsqrt64 fsqrt32` | square root, correctly rounded on the host instruction. |
 | 72, 73 | `tpush tpop` | expression stack, section 3.1. |
+| 74, 75 | `cvtdi32 cvtdu32` | binary64 to signed or unsigned 32-bit integer, with the same truncation and clamp and NaN rule as the 64-bit forms. Sign-extend or zero-extend the result, respectively. |
 
 Opcodes 32-36, 38-40 and 42-46 (`.hostcall .librarycall .libraryaddr .libraryfn .hostaddr .frame .arg
 .print .exit .sys .sys6 .argc .argv`) are numbered and shaped in the table but are not produced by the
@@ -187,7 +187,7 @@ Windows lowerers, real arm64 hardware, `.zero` and `.ld`/`.st` edge widths, `cvt
 - Canonical text prints one record per line (`label:`, `.global name`, `.extern name`, `.gdef name`,
   `.str name len:HEX`, `.bss name size`, `.unit N B:HEX`, `opcode operands...`, `.end`).
 - Any unknown magic, major/minor/opset/flags/target, SHA-256 mismatch, out-of-bounds offset,
-  non-zero padding, unknown opcode (`>71` in opset 1, `>73` in opset 2), invalid register (`>7`), out-of-range index,
+  non-zero padding, opcode outside the declared opset, invalid register (`>7`), out-of-range index,
   truncated record, missing `.end`, or trailing bytes MUST be rejected with non-zero exit code.
 
 ## 5. Execution modes
@@ -276,8 +276,8 @@ Each gap names the evidence. Items marked (plan) are tracked in the Tape improve
   reserve in its section 4. The clauses G1 to G4 there are not the gaps of this list.
 - G3. No structural verifier. Section 4 rejects malformed containers only; a tape with an undefined label, a
   jump into an expression stack, or a wrong call shape is found by a lowerer, if at all.
-- G4. Divide by zero and `INT64_MIN / -1` differ by target (trap on x86_64, no trap on arm64). Tape should define one result or declare a trap. Shift counts are taken mod 64 on both targets; this is stable but not yet a normative rule.
-- G5. Float to integer conversion of NaN and out-of-range values differs by target (section 3.4). NaN compares are 0 on both.
+- G4. Shift counts are taken mod 64 on both targets; this is stable but not yet a normative rule. Division is defined in section 3.2.
+- G5. Resolved in section 3.2: float-to-integer conversion clamps to the destination range and NaN gives zero.
 - G6. `.stdio`, `.jtab`, `.jtab_entry` and the `text` variant of `.str` are not in `facts/tape-opset1.tsv` or
   `facts/tape-records.tsv`, and the tapebin encoder refuses them. Any program with a dense `switch` (`.jtab`) or a
   `section(".text")` object therefore has no tapebin form.

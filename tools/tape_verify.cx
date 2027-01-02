@@ -1,0 +1,308 @@
+#pragma cx module tape_verify
+#pragma cx use compiler.cx_tape_codec
+#pragma cx use compiler.cx_tape_wire
+#pragma cx use gate_tmp
+#pragma cx use tape_contract
+#pragma cx use tape_calls
+#pragma cx export tc_file
+#pragma cx export tc_check
+
+/* Tape v1 sections 2-4. Decode wire records with the compiler's strict
+ * reader. Text-only records must not go through the wire encoder. */
+struct TcSymbol {
+    const char *name;
+    int kind, index;
+};
+struct TcProgram {
+    struct TcOp *ops;
+    struct TcSymbol *symbols;
+    size_t mask;
+    int count, entries;
+};
+
+enum { TC_CODE = 1, TC_DATA, TC_EXTERN, TC_TEXT };
+
+static struct TcSymbol *tc_symbol(struct TcProgram *p, const char *name) {
+    unsigned h = 2166136261u;
+    for (const char *s = name; *s; s++) h = (h ^ (unsigned char)*s) * 16777619u;
+    size_t i = h & p->mask;
+    while (p->symbols[i].name && strcmp(p->symbols[i].name, name)) i = (i + 1) & p->mask;
+    return p->symbols + i;
+}
+
+static const char *tc_define(struct TcProgram *p, const char *name, int kind) {
+    struct TcSymbol *s = tc_symbol(p, name);
+    if (s->kind && s->kind != TC_EXTERN) return kind == TC_EXTERN ? 0 : "duplicate label";
+    s->kind = kind;
+    s->name = name;
+    s->index = p->count;
+    return 0;
+}
+
+static int tc_number(const char *s, long *v) {
+    char *end = 0;
+    errno = 0;
+    int base = !strncmp(s, "0x", 2) || !strncmp(s, "-0x", 3) ? 16 : 10;
+    if (*s == '-') *v = strtol(s, &end, base);
+    else *v = (long)strtoul(s, &end, base);
+    return end != s && !*end && !errno;
+}
+
+static int tc_blob(const char *s) {
+    char *end = 0;
+    unsigned long n = strtoul(s, &end, 10);
+    if (end == s || *end != ':' || n != strlen(end + 1) / 2) return 0;
+    return strspn(end + 1, "0123456789abcdefABCDEF") == 2 * n && !end[1 + 2 * n];
+}
+
+static const char *tc_parse(struct TcProgram *p, char **t, int nt, int line) {
+    if (p->count && p->ops[p->count - 1].op == TC_END) return "record after .end";
+    char *word = t[0];
+    int entry = !strcmp(word, ".jtab_entry");
+    if ((p->entries != 0) != entry) return "jump table length";
+    size_t len = strlen(word);
+    struct TcOp *a = p->ops + p->count;
+    a->line = line;
+    a->target = a->r0 = a->r1 = a->r2 = a->width = -1;
+    if (nt == 1 && len > 1 && word[len - 1] == ':') {
+        word[len - 1] = 0;
+        const char *error = tc_define(p, word, TC_CODE);
+        if (error) return error;
+        a->op = TC_LABEL;
+        a->name = word;
+    } else if (!strcmp(word, ".jtab") && nt == 2) {
+        if (!tc_number(t[1], &a->imm) || a->imm < 1 || a->imm > 2147483647) return "jump table length";
+        a->op = TC_JTAB;
+        p->entries = (int)a->imm;
+    } else if (entry && nt == 2) {
+        a->op = TC_ENTRY;
+        a->name = t[1];
+        p->entries--;
+    } else if (!strcmp(word, ".end") && nt == 1) a->op = TC_END;
+    else if (!strcmp(word, ".extern") && nt == 2) return tc_define(p, t[1], TC_EXTERN);
+    else if (!strcmp(word, ".str") && (nt == 3 || nt == 4)) {
+        if (!tc_blob(t[2])) return "invalid constant";
+        int code = nt == 4 && (!strcmp(t[3], "text") || !strncmp(t[3], "text:", 5));
+        if (nt == 4 && !code && strcmp(t[3], "ro") && strncmp(t[3], "refs:", 5)) return "invalid constant suffix";
+        return tc_define(p, t[1], code ? TC_TEXT : TC_DATA);
+    } else if (!strcmp(word, ".bss") && nt == 3) {
+        long bytes;
+        if (!tc_number(t[2], &bytes) || bytes < 0) return "invalid bss";
+        return tc_define(p, t[1], TC_DATA);
+    } else if (!strcmp(word, ".unit") && nt == 3) {
+        long unit;
+        return tc_number(t[1], &unit) && unit >= 0 && unit < 128 && tc_blob(t[2]) ? 0 : "invalid unit";
+    } else if ((!strcmp(word, ".stdio") && nt == 1) || (!strcmp(word, ".unit_ver") && nt == 2 && !strcmp(t[1], "2")) ||
+               (nt == 2 && (!strcmp(word, ".global") || !strcmp(word, ".gdef")))) return 0;
+    else {
+        const char *shape = 0;
+        a->op = tape_find_op(word, &shape);
+        if (a->op < 0 || (int)strlen(shape) + 1 != nt) return "opcode or arity";
+        int nr = 0, ni = 0;
+        for (int i = 0; shape[i]; i++) {
+            char *arg = t[i + 1];
+            if (shape[i] == 'r') {
+                int reg = tape_parse_reg(arg);
+                if (reg < 0) return "register out of range";
+                if (nr == 0) a->r0 = reg;
+                if (nr == 1) a->r1 = reg;
+                if (nr == 2) a->r2 = reg;
+                nr++;
+            } else if (shape[i] == 'L' || shape[i] == 's') a->name = arg;
+            else {
+                long v;
+                if (!tc_number(arg, &v)) return "invalid immediate";
+                if (!ni++) a->imm = v;
+                else if (ni == 2) {
+                    if ((a->op == 23 || a->op == 24) && v != 1 && v != 2 && v != 4 && v != 8) return "invalid width";
+                    if (a->op == 26 && (v < 0 || v > 512)) return "invalid zero size";
+                    a->width = (int)v;
+                }
+            }
+        }
+    }
+    p->count++;
+    return 0;
+}
+
+/* Runtime and external references are not local branch destinations. */
+static int tc_builtin(const char *s) {
+    static const char *local[] = {".memcmp", ".memcpy", ".memset", ".sha256_block", ".rol32", ".ror32",
+        ".setjmp", ".longjmp", ".ret_addr", ".ret_addr_via", "dlopen", "dlsym", "dlclose", "dlerror",
+        "__tape_get_sp", "__tape_set_sp", "__tape_move_sp", "__tape_write_fd", "__tape_exit",
+        "__tape_linux_call", "__tape_linux_envp", "__tape_darwin_envp", "__tape_darwin_errno",
+        "__tape_linux_sigret", "__tape_ms_abi_call", "__cx_errno", "__cx_tp", "__cx_sv_raw", "__cx_sv_end",
+        "__cx_icache_sync", "__cx_invalid_parameter_leaf"};
+    static const char *prefix[] = {"__cxms.", "__cxmse.", "__cxsvs.", "__cxsve.", "__cxsvr.", "__cxsvh.",
+        "__cxe.", "__cxwi.", "__cxwik.", "__cxw4.", "__cxw4k.", "__cxwa.", "__cxu.", "__cx_dimp.",
+        ".d.", "__pe_iat_"};
+    for (size_t i = 0; i < sizeof local / sizeof local[0]; i++) if (!strcmp(local[i], s)) return 1;
+    for (size_t i = 0; i < sizeof prefix / sizeof prefix[0]; i++)
+        if (!strncmp(s, prefix[i], strlen(prefix[i])) && s[strlen(prefix[i])]) return 1;
+    int width;
+    return tape_linux_thread_op(s) || tape_atomic_decode(s, &width) > 0 || tape_pe64_crt_iat_off(s) >= 0;
+}
+
+static int tc_resolve(struct TcProgram *p, const char **why) {
+    for (int i = 0; i < p->count; i++) {
+        struct TcOp *a = p->ops + i;
+        if (a->op != 27 && a->op != 28 && a->op != TC_ENTRY && a->op != 29 && a->op != 25) continue;
+        struct TcSymbol *s = tc_symbol(p, a->name);
+        if (s->kind == TC_CODE) a->target = s->index;
+        else if (a->op == 25 && s->kind) continue;
+        else if (a->op == 29 && (s->kind == TC_EXTERN || s->kind == TC_TEXT)) continue;
+        else if (!s->kind && (a->op == 29 || a->op == 25) && tc_builtin(a->name)) continue;
+        else {
+            fprintf(stderr, "TAPE_LABEL line=%d symbol=%s\n", a->line, a->name);
+            *why = "undefined label or wrong section";
+            return a->line;
+        }
+    }
+    return 0;
+}
+
+/* A prefix alone is not proof of a trap. Follow both successors of each
+ * branch and reject a reachable return or fall off the end. */
+static int tc_trap(struct TcOp *ops, int start, int *todo, unsigned char *seen) {
+    if (seen[start]) return 1;
+    int top = 0;
+    todo[top++] = start;
+    seen[start] = 1;
+    while (top) {
+        int i = todo[--top];
+        struct TcOp *a = ops + i;
+        if (a->op == 37 || a->op == TC_END) return 0;
+        if (a->op == 42 || (a->op == 29 && !strcmp(a->name, "__tape_exit"))) continue;
+        if (a->op == 27 || a->op == 28 || a->op == TC_ENTRY) {
+            if (!seen[a->target]) { seen[a->target] = 1; todo[top++] = a->target; }
+            if (a->op == 27 || (a->op == TC_ENTRY && ops[i+1].op != TC_ENTRY)) continue;
+        }
+        if (!seen[i+1]) { seen[i+1] = 1; todo[top++] = i+1; }
+    }
+    return 1;
+}
+
+static int tc_stack(struct TcOp *ops, int n, const char **why) {
+    long slots[16] = {0};
+    int depth = 0, bad = 0;
+    int *todo = 0;
+    unsigned char *seen = 0;
+    for (int i = 0; i < n; i++) {
+        struct TcOp *a = ops + i;
+        int op = a->op;
+        if (!depth && op != 72 && op != 73) continue;
+        bad = a->line;
+        if (op == 73) {
+            if (!depth || slots[depth-1] != a->imm) { *why = "stack pop mismatch"; break; }
+            depth--;
+        } else if (op == 27 || op == 37 || op == 42 || op >= TC_LABEL) {
+            *why = "live stack at boundary";
+            break;
+        } else if (op == 28) {
+            if (!seen) { seen = calloc(n, 1); todo = malloc(sizeof *todo * n); }
+            if (!seen || !todo || strncmp(a->name, "__c_trap", 8) || !tc_trap(ops, a->target, todo, seen)) {
+                *why = "live stack on returning branch";
+                break;
+            }
+        } else if (op == 72 || ((op == 21 || op == 23) && a->r1 == 7) ||
+                   ((op == 22 || op == 24 || op == 26 || op == 31) && a->r0 == 7)) {
+            long width = op == 23 || op == 24 || op == 26 ? a->width : 8;
+            int overlap = 0;
+            for (int j = 0; j < depth; j++)
+                if (a->imm < slots[j] + 8 && a->imm > slots[j] - width) overlap = 1;
+            if (overlap) { *why = "live stack slot overlap"; break; }
+            if (op == 72) {
+                if (depth == 16 || a->imm < 0 || a->imm > 9223372036854775799L) { *why = "stack depth or slot"; break; }
+                slots[depth++] = a->imm;
+            }
+        }
+        bad = 0;
+    }
+    free(todo);
+    free(seen);
+    return bad;
+}
+
+static int tc_text(char *text, size_t len, int *known, int *unknown, const char **why) {
+    size_t lines = 1, names = 0, size = 8;
+    int first = 1;
+    for (char *s = text; s < text + len; s++) {
+        if (!*s) { *why = "embedded NUL"; return (int)lines; }
+        if (*s == '\n') { lines++; first = 1; }
+        else if (first && *s != ' ' && *s != '\t' && *s != '\r') {
+            if (!strncmp(s, ".bss", 4) || !strncmp(s, ".str", 4) || !strncmp(s, ".extern", 7)) names++;
+            first = 0;
+        }
+        if (*s == ':') names++;
+    }
+    while (size <= 2 * names) size *= 2;
+    struct TcProgram p = {0};
+    p.mask = size - 1;
+    p.symbols = calloc(size, sizeof *p.symbols);
+    p.ops = calloc(lines, sizeof *p.ops);
+    int line = 0;
+    if (!p.symbols || !p.ops || tape_opset_init()) { line = 1; *why = "cannot allocate program"; }
+    else {
+        char *next;
+        for (char *s = text; s < text + len; s = next) {
+            line++;
+            next = strchr(s, '\n');
+            if (next) *next++ = 0;
+            else next = text + len;
+            char *t[10] = {0};
+            int nt = tape_split(s, t, 10, 1);
+            if (!nt || t[0][0] == ';') continue;
+            *why = tc_parse(&p, t, nt, line);
+            if (*why) break;
+        }
+        if (!*why) {
+            if (!p.count || p.ops[p.count - 1].op != TC_END) { *why = "missing .end"; line++; }
+            else {
+                line = tc_resolve(&p, why);
+                if (!line) line = tc_stack(p.ops, p.count, why);
+                if (!line) line = tc_calls(p.ops, p.count, known, unknown, why);
+            }
+        }
+    }
+    free(p.ops);
+    free(p.symbols);
+    return line;
+}
+
+int tc_check(const char *path, int *known, int *unknown, const char **why) {
+    *known = *unknown = 0;
+    *why = 0;
+    char magic[8];
+    FILE *f = fopen(path, "rb");
+    if (!f) { *why = "cannot open"; return 1; }
+    int binary = fread(magic, 1, 8, f) == 8 && !memcmp(magic, "UTAPEBIN", 8);
+    fclose(f);
+    char dir[4096], decoded[4120];
+    int failed = 0;
+    if (binary) {
+        if (gate_tmp(dir, sizeof dir, "cx-tape-check")) { *why = "scratch directory"; return 1; }
+        snprintf(decoded, sizeof decoded, "%s/decoded", dir);
+        failed = tape_read_bin(path, decoded);
+        path = decoded;
+    }
+    size_t len = 0;
+    char *text = cx_read(path, &len);
+    if (binary) { unlink(decoded); rmdir(dir); }
+    int line = 1;
+    if (failed) {
+        *why = "invalid tapebin";
+        if (text) for (size_t i = 0; i < len; i++) if (text[i] == '\n') line++;
+    } else if (!text) *why = "cannot read";
+    else line = tc_text(text, len, known, unknown, why);
+    free(text);
+    return line;
+}
+
+int tc_file(const char *path) {
+    int known = 0, unknown = 0;
+    const char *why = 0;
+    int line = tc_check(path, &known, &unknown, &why);
+    if (line) fprintf(stderr, "TAPE_CHECK FAIL file=%s line=%d reason=%s\n", path, line, why);
+    else printf("TAPE_CHECK PASS file=%s calls_checked=%d unknown=%d\n", path, known, unknown);
+    return line != 0;
+}

@@ -20,6 +20,54 @@ Counted at `be9a4d65` (the first v0.5.164 train), by name in the files:
 | C. gcc says what the right result of a test is (`tape-e2e`, `check-diff-oracle`, `check-c99-conform`, `check-gen-cprog` and others) | 28 tools and tests | The result is written down in the repository, see "Use C" below. A new case states its result and the paragraph of C99 it comes from, or checks itself | v0.5.165 |
 | D. Speed is given against `gcc -O2` (`prd.md`, sections 1 and 3) | a few numbers | The published numbers stay as history. From now on speed is compared with our own last release and with the reference release | v0.5.165 |
 
+### Programs of another system or processor: cxsimu and cxemu, not Wine, QEMU or UTM
+
+Owner, 2027-01-02: we do not use Wine, QEMU or UTM; tests across systems and processors run on our own `cxsimu` (programs) and `cxemu` (whole machines). This holds for
+CI and for local runs.
+
+| Was | What takes its place | Version |
+|---|---|---|
+| Wine, one step of the linux-x86_64 cell of `cx-behav-gate.yml` (73 SQLite checks as a win/x86_64 program) | `cx-windows`: the same 73 checks pass on 2027-01-02, 0.03 s. The two native Windows cells run them too, and a failure there stops the run | v0.5.167 |
+| QEMU for lnx/arm64, CI: the linux-x86_64 cell and the full run | the native linux-arm64 cell, and an arm64 machine for the arm64 part of the full run; no case is dropped | v0.5.167 |
+| QEMU for lnx/arm64, local runs | `cx-linux` on the software CPU `vm.a64`. Until it runs: arm64 code is tried as an osx/arm64 program with `cx-darwin`, which uses that CPU today | with the first `cx-linux`, v0.5.167 at the latest |
+
+- Exit code 125 of a `cxsimu` tool (a function that is not written yet) is a failure of the step, never a pass.
+- A pass on `cxsimu` is quick evidence. The native cell stays the last word, and a release needs it.
+- `tools/check-no-foreign-cc.cx` refuses a workflow or a tool that installs or starts Wine, and QEMU as soon as its last use is gone, both in v0.5.167.
+- QEMU is gone when no file in `.github/`, `tools/`, `tests/` and no gate row can start it: the argument `--qemu`, the variable `QEMU_AARCH64`, the placeholder `@qemu` and every default runner
+  of that name go as well. Notes of old releases and recorded results keep the word.
+
+### cxsimu in our own CI
+
+Owner, 2027-01-02: `cxsimu` is to help our own CI soon; what it lacks is repaired. The compiler of the target and the checking program both run inside `cxsimu`. They take the
+machine for that system, and read the results that were recorded on the real one; no check is rewritten.
+
+Measured on 2027-01-02, on Linux x86_64 with the head of v0.5.167 (emulation, not native evidence):
+
+- `tools/check-diff-oracle.cx` as an osx/x86_64 program in `cx-darwin`: 7.5 seconds. 773 programs agree with the record; 8 differ in the same way on the real machine; 10 differ only here.
+- The same check as a win/x86_64 program in `cx-windows` stops at its private directory: `whoami.exe` and `icacls.exe` are missing. 67 of 169 gates stop at this one place.
+
+Order:
+
+1. A gate on Linux x86_64 runs `check-diff-oracle` for osx/x86_64 in `cx-darwin`. A table names the programs that differ only there, each with its cause; a new difference is red, and a row whose
+   program agrees again is red too. Target: v0.5.167.
+2. The same for win/x86_64 in `cx-windows` as soon as the two programs exist there, and for osx/arm64 on the arm64 machine of GitHub.
+3. A lane asks these gates first. The six native cells run for a train, a freeze and a release; their number of cases does not go down.
+
+### The goal: no third-party product in our own work
+
+Owner, 2027-01-02: the cx universe grows by itself; the goal is to use no third-party product. Each outside tool that our own work still starts has a row here, with what
+takes its place and the version in which it goes. "Not possible yet" is a row with a plan, not an end.
+
+| Tool | Where | What takes its place | Version |
+|---|---|---|---|
+| rsync | the full run, `tools/corpus_stage.cx` | a copy written in cx | v0.5.168 |
+| bubblewrap | the full run: a read-only tree, no network, no home | `cx-ctr` of cx-pkgs, which has the same namespaces; the cases "writes outside", "reaches the network" and "reads the home directory" have to fail under it first | v0.5.168 |
+| Valgrind | instruction counts: `compile-ir.yml` and the Ir tools | the software CPU `vm.x86`, which counts each instruction, with a lnx/x86_64 program under `cx-linux`. Both count side by side for one version; the limits are then set by measurement and get no looser | side by side in v0.5.169, Valgrind goes in v0.5.170 |
+
+Not meant: the operating systems and machines on which cx has to run (the native cells, the old Windows images), because they are what is tested; GitHub and the signing
+service, which are services; the C library and the DLLs of a system, which a program of that system needs.
+
 ### Use B: two old releases instead of two foreign compilers
 
 Tried on 2026-12-31 on Linux x86_64 with the sources of `68cf82fc`: v0.5.158, which still has the old back ends, and v0.5.163, which

@@ -67,7 +67,7 @@ static int four(void) {
 }
 
 /* The address space in KB, whatever the size of a page is; neighbouring mappings are one line of /proc/self/maps.
- * An arena has 16 MB, so 39 threads that leave one each take 624 MB; what else grows (QEMU has 36 MB) is far below LEFT. */
+ * An arena has 16 MB, so 39 threads that leave one each take 624 MB; what else grows is far below LEFT. */
 enum { LEFT = 16 * 16384 };
 static long mapped(void) {
     char line[256];

@@ -338,8 +338,13 @@ that is never freed or reallocated (no check at exit); accesses that skip
 past the guard page into another mapping (an underflow beyond the 16-byte
 front canary may land in the guard page of the adjacent block and is then
 reported against that block); stack, static and other non-heap memory;
-memory from allocators other than the checked one; other targets, `cx
-build`, and threads.
+memory from allocators other than the checked one; and threads.
+
+`cx build --check` writes a program that carries the same checked allocator
+and gives the same reports and exit codes as `cx run --check`. On Windows the
+pages come from `VirtualAlloc`, `VirtualProtect` and `VirtualFree`, and a fault
+reaches a vectored exception handler; the tables of blocks grow there as on
+Linux and macOS, so the number of live blocks has no fixed limit.
 
 Red-first test: `tools/check-tape-heap-safety.cx` requires exit 120 and the
 named kind for nine cases: `p[n]` with `n % 16 == 0`, a slack write freed,
