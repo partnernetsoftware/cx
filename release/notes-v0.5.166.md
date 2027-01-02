@@ -2,10 +2,10 @@
 
 - **Version**: `v0.5.166`
 - **Pinned `cx-pkgs` commit**: `27eafaf3d691004bdaec11c9feeae24d0518ad27` (`std.lock.tsv`)
-- Release tag: Pending
-- Release assets (six targets): Pending
-- Windows Authenticode signing: Pending
-- Final SHA-256 checksums: Pending
+- Release tag: `v0.5.166` -> `82410af7345e4d2936c9ca54b7736d3b15aa577c`
+- Release assets (six targets): `cx.com` (7950320 bytes), `SHA256SUMS.txt`, `cx.com.prov.tsv`
+- Windows Authenticode signing: Valid, O=PARTNERNET SOFTWARE PTY LTD; Microsoft RFC3161 2027-01-02T03:13:39.1150000Z; run 53240389072, attempt 1
+- Final SHA-256 checksums: `cx.com` `972b119432783cb884479df9e08218eafe348014c43d7a41889cabe7aa0854ab`; `SHA256SUMS.txt` `9a932a494cafb4df16740513e14aa3e2a2d59947a393d5b5bd40a0d6d1007fcd`; `cx.com.prov.tsv` `9cf187722448bef5b8d5516f6ca58ea8b72c3d5245066d635a72bad5be3b6068`
 
 `v0.5.166` makes `cx check` and the build say the same about a memory fault, refuses a function of a module that is declared by hand, and repairs five known issues. Inside, every call of the operating system now goes through one interface, and the Linux compilers for x86_64 and arm64 can be made from one Tape.
 

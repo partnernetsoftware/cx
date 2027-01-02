@@ -13,7 +13,7 @@ Both are old and keep their numbers.
 
 ## 2. Disposition of the v0.5.165 known issues
 
-Each row was tried with v0.5.165 and with the compiler built from the last train (`782f76ef` and change.diff `e9ce7582`), on Linux x86_64. The run of the frozen head on the six targets: Pending.
+Each row was tried with v0.5.165 and with the compiler built from the last train (`782f76ef` and change.diff `e9ce7582`), on Linux x86_64. The run of the frozen head on the six targets: CX Behavioural Gate run 53238468560, green.
 
 | ID | v0.5.166 Status | Verification Basis |
 | --- | --- | --- |
