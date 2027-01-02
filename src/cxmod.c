@@ -2934,7 +2934,7 @@ static int cxf_unit(int u) {
                     if (s >= 0 && cxf_tid(s) && cxf_tp(s + 1, '(') && cxf_noret(s) && !cxf_locnr(nm) && !cxf_weak(nm)) { if (cxf_nnr >= CXF_NR) { if (!cxm_safe) return 0; cxf_ov(7); return 1; }
                         cxf_nro[cxf_nnr] = cxf_o[nm]; cxf_nrn[cxf_nnr] = cxf_n[nm]; cxf_nnr = cxf_nnr + 1;
                     }
-                    j = cxf_weak(nm) ? 0 : cxf_pmask(nm, k, rb);
+                    j = cxf_pmask(nm, k, rb); if (j && cxf_weak(nm)) j = 0;
                     if (j) { s = 0; while (s < cxf_nsf && !cxf_same(nm, cxf_sfo[s], cxf_sfn[s])) s = s + 1;
                         if (s < CXF_NR) { cxf_sfo[s] = cxf_o[nm]; cxf_sfn[s] = cxf_n[nm]; cxf_sfm[s] = j; if (s == cxf_nsf) cxf_nsf = cxf_nsf + 1; }
                     }
