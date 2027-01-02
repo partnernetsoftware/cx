@@ -25,12 +25,16 @@
 #pragma cx use gate_tmp
 #pragma cx use workspace_locked
 #pragma cx use sys.time::sy_wall_s
+#pragma cx use target_ref::target_ref_host
 
 #define MAX_PATH 4096
 #define MAX_ARGV 64
 #define EXPECTED_GATES 409
 #define MAIN_GATES 402
 #define CI_GATES 320
+#define NATIVE_GATES 41
+#define NATIVE_SHARDS_MAX 32
+#define NATIVE_RECEIPT_CAP 512
 /* syntax-matrix-0..3: modulo shards I/4 of one matrix, unioned by check_syntax_union(). */
 #define SYNTAX_PARTS 4
 #define TOTAL_SECONDS 86
@@ -48,6 +52,9 @@ typedef struct {
     int audit_only;
     int audit_entry;
     int part; /* the shard that runs it, see share_out() */
+    int native_halves; /* bit 0: Linux x86_64; bit 1: Linux arm64 */
+    int arm_shard;
+    int native_index;
     int procs; /* facts/prepush-gate-procs.tsv */
     int cost; /* seconds on a hosted runner, see load_cost() */
     int pid;
@@ -55,6 +62,7 @@ typedef struct {
 } GateRow;
 
 static GateRow rows[EXPECTED_GATES];
+static char native_receipts[NATIVE_GATES][2][NATIVE_RECEIPT_CAP];
 static long long deadline, run_start;
 static int budget_seconds = TOTAL_SECONDS;
 static long long now(void);
@@ -95,8 +103,71 @@ static int audit_scopes(void) {
     return ok;
 }
 
+/* The historical recipe is still the audit recipe. Native CI never invokes its emulator argument. */
+static int native_recipe(const GateRow *r, char out[1024]) {
+    const char *q = strstr(r->recipe, " @qemu");
+    if (!q) { strcpy(out, r->recipe); return !strstr(out, "@qemu"); }
+    if (q[6]) return 0;
+    size_t n = (size_t)(q - r->recipe);
+    const char *tail = "";
+    if (n >= 7 && !memcmp(q - 7, " --qemu", 7)) n -= 7;
+    else if (n >= 7 && !memcmp(q - 7, " --pair", 7)) { n -= 7; tail = " --pair-native"; }
+    else if (n >= 3 && !memcmp(q - 3, " --", 3)) n -= 3;
+    int size = snprintf(out, 1024, "%.*s%s", (int)n, r->recipe, tail);
+    return size > 0 && size < 1024 && !strstr(out, "@qemu");
+}
+
+/* The migrated rows keep their original gate IDs, timeouts and receipt checks. */
+static int load_native_halves(int show) {
+    char line[1152], id[64], end;
+    int used[NATIVE_SHARDS_MAX] = {0}, high = 0, count = 0;
+    FILE *f = fopen("facts/prepush-native-halves.tsv", "r");
+    if (!f) return -1;
+    int ok = fgets(line, sizeof line, f) &&
+             !strcmp(line, "id\tbefore_x86_64\tbefore_arm64\tx86_64\tarm64\tarm_shard\tx86_64_receipt\tarm64_receipt\n");
+    while (ok && fgets(line, sizeof line, f)) {
+        int before_x64 = 0, before_arm = 0, x64 = 0, arm = 0, part = 0, i = 1;
+        char xreceipt[NATIVE_RECEIPT_CAP], areceipt[NATIVE_RECEIPT_CAP];
+        if (count == NATIVE_GATES ||
+            sscanf(line, "%63[^\t]\t%d\t%d\t%d\t%d\t%d\t%511[^\t]\t%511[^\n]%c",
+                   id, &before_x64, &before_arm, &x64, &arm, &part, xreceipt, areceipt, &end) != 9 ||
+            end != '\n' || strchr(areceipt, '\t') || x64 < 0 || arm < 1 ||
+            x64 != before_x64 || arm != before_arm || (strcmp(xreceipt, "-") != 0) != (x64 != 0) ||
+            !strcmp(areceipt, "-") || part < 0 || part >= NATIVE_SHARDS_MAX) { ok = 0; break; }
+        while (i < EXPECTED_GATES && strcmp(rows[i].id, id)) i++;
+        char recipe[1024];
+        if (i == EXPECTED_GATES || rows[i].full_only || rows[i].audit_only || rows[i].native_halves ||
+            !native_recipe(&rows[i], recipe)) { ok = 0; break; }
+        rows[i].native_halves = (x64 ? 1 : 0) | (arm ? 2 : 0);
+        rows[i].arm_shard = part;
+        rows[i].native_index = count;
+        strcpy(native_receipts[count][0], xreceipt);
+        strcpy(native_receipts[count][1], areceipt);
+        used[part] += rows[i].seconds;
+        if (used[part] > 85) { ok = 0; break; }
+        if (part >= high) high = part + 1;
+        count++;
+        if (show) printf("NATIVE_CASES id=%s before_x86_64=%d before_arm64=%d x86_64=%d arm64=%d arm_shard=%d\n",
+                         id, before_x64, before_arm, x64, arm, part);
+    }
+    if (ferror(f)) ok = 0;
+    fclose(f);
+    for (int i = 0; i < high; i++) if (!used[i]) ok = 0;
+    if (!ok || count != NATIVE_GATES || !high) {
+        fprintf(stderr, "REFUSE native halves: invalid or missing coverage rows=%d expected=%d\n", count, NATIVE_GATES);
+        return -1;
+    }
+    return high;
+}
+
+static int ci_gate_count(void) {
+    int n = CI_GATES;
+    for (int i = 0; i < EXPECTED_GATES; i++) if (rows[i].native_halves == 2) n--;
+    return n;
+}
+
 static int selected(int i) {
-    return !rows[i].audit_only && (!ci_mode || (!rows[i].full_only && rows[i].part == shard));
+    return rows[i].native_halves != 2 && !rows[i].audit_only && (!ci_mode || (!rows[i].full_only && rows[i].part == shard));
 }
 static int corpus_total, corpus_failed;
 static long long corpus_deadline;
@@ -913,6 +984,42 @@ static int gate(char *recipe, const char *receipt, const char *log, int sec) {
     return gate_check(log, receipt, run_command(0, log, sec, av, !strcmp(receipt,"CX_LINT")));
 }
 
+/* Each required field is matched in output emitted by the real test, not by the dispatcher's plan. */
+static int native_gate_receipt(const GateRow *r, int arm, const char *log) {
+    const char *want = native_receipts[r->native_index][arm];
+    char line[4096];
+    FILE *f = fopen(log, "r");
+    if (!f) return 0;
+    int ok = 1;
+    while (*want) {
+        const char *sep = strchr(want, '|');
+        size_t n = sep ? (size_t)(sep - want) : strlen(want);
+        char field[NATIVE_RECEIPT_CAP];
+        if (!n || n >= sizeof field || fseek(f, 0, SEEK_SET)) { ok = 0; break; }
+        memcpy(field, want, n); field[n] = 0;
+        int found = 0;
+        while (fgets(line, sizeof line, f)) if (strstr(line, field)) { found = 1; break; }
+        if (!found) {
+            fprintf(stderr, "REFUSE native coverage id=%s missing receipt: %s\n", r->id, field);
+            ok = 0;
+        }
+        if (!sep) break;
+        want = sep + 1;
+    }
+    fclose(f);
+    return ok;
+}
+
+/* No cross-target runner is available to a migrated row, even in a mixed CI job. */
+static int run_gate_row(GateRow *r, const char *log) {
+    if (!r->native_halves) return gate(r->recipe, r->receipt, log, r->seconds);
+    char recipe[1024];
+    if (!native_recipe(r, recipe) || unsetenv("QEMU_AARCH64") || unsetenv("QEMU_LD_PREFIX") ||
+        setenv("CX_TEST_NATIVE_ONLY", "1", 1)) return 0;
+    return gate(recipe, r->receipt, log, r->seconds) &&
+           native_gate_receipt(r, !strcmp(target_ref_host(), "lnx/arm64"), log);
+}
+
 static int gate_paths(const char *id, char *dir, char *log, char *report) {
     return path_join(dir, scratch, id) && path_join(log, dir, "gate.log") &&
         path_join(report, dir, "worker.out");
@@ -984,7 +1091,8 @@ static void share_out(void) {
     int wide[EXPECTED_GATES] = {0}, others[EXPECTED_GATES] = {0}, longest[EXPECTED_GATES] = {0}, weight[EXPECTED_GATES];
     for (int i = 0; i < EXPECTED_GATES; i++) {
         rows[i].part = 0;
-        weight[i] = i && !rows[i].audit_only && !rows[i].full_only ? rows[i].cost * (rows[i].procs < 4 ? rows[i].procs : 4) : 0;
+        weight[i] = i && rows[i].native_halves != 2 && !rows[i].audit_only && !rows[i].full_only ?
+                    rows[i].cost * (rows[i].procs < 4 ? rows[i].procs : 4) : 0;
     }
     for (int k = 1; k < SYNTAX_PARTS; k++) {
         weight[syntax_rows_at[0]] += weight[syntax_rows_at[k]];
@@ -1168,7 +1276,7 @@ static int run_gates(void) {
                 strcpy(worker_dir, dir);
                 /* Concurrent recipes must not rewrite each other's CXIFs or run images. */
                 if (setenv("TMPDIR", worker_dir, 1) || setenv("CX_RUN_CACHE_DIR", worker_dir, 1)) _exit(125);
-                int ok = gate(rows[next].recipe, rows[next].receipt, log, rows[next].seconds);
+                int ok = run_gate_row(&rows[next], log);
                 if (!result(&rows[next],log,ok,-1)) fprintf(stderr,"PREPUSH result write failed %s\n",log);
                 fflush(stdout);
                 fflush(stderr);
@@ -1482,7 +1590,7 @@ static int check_shards(const Checkout *now_here, int hosted, const char *table,
         if (strcmp(field[4], "1")) all.clean = 0;
         int patrol = 0;
         for (int i = 0; i < EXPECTED_GATES; i++) {
-            if (rows[i].audit_only || rows[i].full_only) continue;
+            if (rows[i].native_halves == 2 || rows[i].audit_only || rows[i].full_only) continue;
             if (rows[i].part != part) continue;
             char id[160];
             if (!fgets(id, sizeof id, in) || !strlen(id) || id[strlen(id)-1] != '\n') return 1;
@@ -1498,7 +1606,7 @@ static int check_shards(const Checkout *now_here, int hosted, const char *table,
             strcpy(excused, field[5]);
         }
     }
-    if (count != CI_GATES || !write_receipt(&all, excused)) return 1;
+    if (count != ci_gate_count() || !write_receipt(&all, excused)) return 1;
     int whole = !strcmp(excused, "-");
     printf("PREPUSH_SHARD_UNION %s shards=%d gates=%d g3_sha256=%s head=%s tree=%s receipt=%s\n", whole ? "PASS" : "LOCKED",
            shards, count, identity + 65, all.head, all.tree,
@@ -1978,6 +2086,43 @@ static int receipt_self_test(void) {
     return ok == cases ? 0 : 1;
 }
 
+static int run_native_subset(int part, int parts, const char *id, const char *compiler) {
+    int arm = !id;
+    const char *target = arm ? "lnx/arm64" : "lnx/x86_64";
+    if ((arm && (part < 0 || part >= parts)) || strcmp(target_ref_host(), target) ||
+        getenv("QEMU_AARCH64") || strlen(compiler) >= sizeof g3 || access(compiler, X_OK)) {
+        fprintf(stderr, "REFUSE native coverage: requires the %s runner and its candidate\n", target);
+        return 2;
+    }
+    strcpy(g3, compiler);
+    char before[65], after[65];
+    if (!candidate_digest(before, g3, "native-before")) return 2;
+    int ran = 0, passed = 0;
+    for (int i = 1; i < EXPECTED_GATES; i++) {
+        GateRow *r = &rows[i];
+        if (arm ? !(r->native_halves & 2) || r->arm_shard != part : !(r->native_halves & 1) || strcmp(r->id, id)) continue;
+        char log[MAX_PATH], report[MAX_PATH];
+        if (!gate_paths(r->id, worker_dir, log, report) || mkdir(worker_dir, 0700) ||
+            !path_join(trial, worker_dir, "tool.bin") || setenv("TMPDIR", worker_dir, 1) ||
+            setenv("CX_RUN_CACHE_DIR", worker_dir, 1)) return 2;
+        begin_gate(r);
+        int ok = run_gate_row(r, log);
+        tracking = 0;
+        ran++;
+        passed += ok;
+        printf("PREPUSH_NATIVE target=%s id=%s status=%s log=%s\n", target, r->id, ok ? "PASS" : "FAIL", log);
+        if (!ok) show_log_tail(log, 25);
+    }
+    if (!candidate_digest(after, g3, "native-after") || strcmp(before, after)) return 1;
+    if (!arm) {
+        if (!ran) fprintf(stderr, "REFUSE native x86_64 gate not assigned: %s\n", id);
+        return ran == 1 && passed == 1 ? 0 : 1;
+    }
+    printf("PREPUSH_NATIVE_ARM64_SHARD %s shard=%d/%d gates=%d/%d\n",
+           ran && passed == ran ? "PASS" : "FAIL", part, parts, passed, ran);
+    return ran && passed == ran ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     if ((argc == 2 || argc == 3) && !strcmp(argv[1], "--self-test-receipt")) return receipt_self_test();
     if ((argc == 2 || argc == 3) && !strcmp(argv[1], "--test-base-selftest")) return test_base_selftest(); /* check-mutation passes a scratch directory too */
@@ -2027,8 +2172,20 @@ int main(int argc, char **argv) {
             }
         }
     }
+    int native_plan = argc == 3 && !strcmp(argv[1], "--check-native-plan");
+    int native_count = argc == 3 && !strcmp(argv[1], "--native-shard-count");
+    int native_arm = argc == 3 && starts(argv[1], "--native-arm64=");
+    int native_part = -1;
+    if (native_arm) {
+        char canonical[64];
+        native_part = atoi(argv[1] + 15);
+        snprintf(canonical, sizeof canonical, "--native-arm64=%d", native_part);
+        if (strcmp(argv[1], canonical) || native_part < 0 || native_part >= NATIVE_SHARDS_MAX) return 2;
+    }
+    const char *native_x64 = argc == 3 && starts(argv[1], "--native-x64=") ? argv[1] + 13 : 0;
+    int native_mode = native_plan || native_count || native_arm || native_x64;
     int candidate_selftest = argc == 3 && !strcmp(argv[1], "--candidate-selftest");
-    if (tape || candidate_selftest || (argc > 1 && !strcmp(argv[1], "--mode=ci"))) { ci_mode = 1; first++; }
+    if (native_mode || tape || candidate_selftest || (argc > 1 && !strcmp(argv[1], "--mode=ci"))) { ci_mode = 1; first++; }
     else if (argc > 1 && !strcmp(argv[1], "--mode=full")) first++;
     else if (argc == 4 && !strcmp(argv[1], "--audit")) { audit = argv[2]; first = 3; }
     else if (argc == 7 && !strcmp(argv[1], "--nightly-gate")) { nightly = argv[2]; first = 3; }
@@ -2050,7 +2207,7 @@ int main(int argc, char **argv) {
         first++;
     }
     if (argc - first != (ci_mode || audit ? 1 : 4)) {
-        fprintf(stderr, "usage: prepush-gates [--mode=full] BOOT PREVIOUS MOLTBABY BBT | --mode=ci [--shard=i/n | --check-shards=n] BOOT | --mode=l-self-aot BOOT | --mode=tape-selfhost BOOT | --mode=tape-bench [--freeze-target vX.Y.Z] BOOT | --mode=tape-bench --calibrate CANDIDATE REFERENCE | --candidate-selftest BOOT | --audit ID CANDIDATE | --nightly-gate ID G3 PREVIOUS MOLTBABY BBT\n");
+        fprintf(stderr, "usage: prepush-gates [--mode=full] BOOT PREVIOUS MOLTBABY BBT | --mode=ci [--shard=i/n | --check-shards=n] BOOT | --mode=l-self-aot BOOT | --mode=tape-selfhost BOOT | --mode=tape-bench [--freeze-target vX.Y.Z] BOOT | --mode=tape-bench --calibrate CANDIDATE REFERENCE | --candidate-selftest BOOT | --audit ID CANDIDATE | --nightly-gate ID G3 PREVIOUS MOLTBABY BBT | --check-native-plan CANDIDATE | --native-x64=ID CANDIDATE | --native-arm64=SHARD CANDIDATE\n");
         return 2;
     }
     /* The legacy real-corpus runner interpolates these paths in single quotes. */
@@ -2062,7 +2219,7 @@ int main(int argc, char **argv) {
     }
     const char *gha = getenv("GITHUB_ACTIONS");
     int local = !gha || strcmp(gha, "true");
-    batch = !tape && !audit && !nightly && !candidate_selftest && !check_union;
+    batch = !native_mode && !tape && !audit && !nightly && !candidate_selftest && !check_union;
     /* The evidence of an earlier run goes before anything here can refuse. */
     if (ci_mode && (batch || check_union)) {
         char record[MAX_PATH];
@@ -2172,6 +2329,14 @@ int main(int argc, char **argv) {
         fprintf(stderr, "REFUSE prepush gate table rows=%d expected=%d first=selfhost\n", seen, EXPECTED_GATES);
         return 2;
     }
+    int native_parts = load_native_halves(native_plan);
+    if (native_parts < 0) return 2;
+    if (native_plan) {
+        printf("PREPUSH_NATIVE_PLAN PASS rows=%d shards=%d\n", NATIVE_GATES, native_parts);
+        return 0;
+    }
+    if (native_count) { printf("%d\n", native_parts); return 0; }
+    if (native_arm || native_x64) return run_native_subset(native_part, native_parts, native_x64, bootstrap);
     {
         const char *ids[EXPECTED_GATES];
         int procs[EXPECTED_GATES];
@@ -2181,6 +2346,10 @@ int main(int argc, char **argv) {
     }
     if (!load_cost()) return 2;
     share_out();
+    if (batch && !shard) for (int i = 1; i < EXPECTED_GATES; i++) {
+        if (rows[i].native_halves == 2)
+            printf("PREPUSH_NATIVE_DELEGATED id=%s target=lnx/arm64 native CI\n", rows[i].id);
+    }
     {
         int shard_scaled = scale_shard_gate(ci_mode, shards, check_union) && !audit && !nightly;
         if (shard_scaled || (local && batch)) {
@@ -2262,10 +2431,10 @@ int main(int argc, char **argv) {
         printf("PREPUSH_CI_IDENTITY fixed_point=%s g1=%s g1_sha256=%s g3=%s g3_sha256=%s\n",
             fixed_pair, g1, seed_digest, g3, fixed_digest);
         if (strcmp(excused, "-")) {
-            printf("ALL_%d_CI_GATES_LOCKED g3_sha256=%s\n", CI_GATES, fixed_digest);
+            printf("ALL_%d_CI_GATES_LOCKED g3_sha256=%s\n", ci_gate_count(), fixed_digest);
             return 3;
         }
-        printf("ALL_%d_CI_GATES_HARD_PASS g3_sha256=%s\n", CI_GATES, fixed_digest);
-    } else printf("ALL_%d_GATES_HARD_PASS g3_sha256=%s\n", MAIN_GATES, fixed_digest);
+        printf("ALL_%d_CI_GATES_HARD_PASS g3_sha256=%s\n", ci_gate_count(), fixed_digest);
+    } else printf("ALL_%d_GATES_HARD_PASS g3_sha256=%s\n", MAIN_GATES - (CI_GATES - ci_gate_count()), fixed_digest);
     return 0;
 }
