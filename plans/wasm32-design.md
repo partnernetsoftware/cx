@@ -1,8 +1,8 @@
 # `wasm32` Target Design (`plans/wasm32-design.md`)
 
-Status: Approved by direction (`2:cc`) for `v0.5.133` kickoff
-Owner: `agy0`
-First real user: `openc99.com` documentation API search (`docsearch.wasm`, replacing `sql.js`)
+Status: not scheduled. Only M0 exists (shipped in `v0.5.133`): `src/cx_lower_wasm32.cx` and its check. `cx -b wasm32` is refused with `CXM-target-unknown`.
+Starts when: a scope page in `plans/scope/` names it, after the present main lines (memory safety, modules, one shared Tape). Nothing waits for it now.
+Users, in this order: the documentation API search of `openc99.com` (`docsearch.wasm`, replacing `sql.js`); then `apps/ujs` of `cx-pkgs`, whose `compiler_min.cx` names eight exports with `export_name`, an attribute the front end does not read yet.
 Reference: Public WebAssembly Core Specification (MVP 1.0) only.
 
 ---
@@ -16,10 +16,10 @@ Reference: Public WebAssembly Core Specification (MVP 1.0) only.
    - Execution environment: browser `WebAssembly.instantiate` (zero WASI imports, zero JS glue beyond loading the `.wasm` module and reading/writing linear memory).
    - Data model: **ILP32** (`sizeof(void*) == 4`, `sizeof(size_t) == 4`, `sizeof(long) == 4`, `sizeof(int) == 4`, `sizeof(long long) == 8`, little-endian). This is an explicit target-table exception to the LP64 rule used by the six native 64-bit targets, dictated by WebAssembly 1.0 32-bit linear memory addressing.
    - **Instruction set**: strictly **WebAssembly MVP 1.0** only. Post-MVP proposals (such as `bulk-memory` `memory.copy`/`memory.fill`) are excluded and require a separate direction ruling.
-   - **Version schedule**:
-     - `v0.5.133`: **M0** only (minimal `add` spike, ILP32 audit + gate, 6-host bit-identical `.wasm`, Linux CI oracle).
-     - `v0.5.134–v0.5.135`: **M1** (full Tape ALU/memory/CFG dispatcher, shadow stack with overflow trap, `pkgs/wasm-rt`).
-     - `v0.5.136–v0.5.137`: **M2** (structured hot-loop fast-path, `apps/docsearch` building `docsearch.wasm`, golden parity vs `openc99.com` JS/`sql.js`).
+   - **Steps**:
+     - **M0**, done in `v0.5.133` (minimal `add` spike, ILP32 audit + gate, 6-host bit-identical `.wasm`, Linux CI oracle).
+     - **M1**, no version yet (full Tape ALU/memory/CFG dispatcher, shadow stack with overflow trap, `pkgs/wasm-rt`).
+     - **M2**, no version yet, after M1 (structured hot-loop fast-path, `apps/docsearch` building `docsearch.wasm`, golden parity vs `openc99.com` JS/`sql.js`).
      - Post-M2: **M3** (`openc99.com` integration and size/latency comparison vs `sql.js`).
 2. **Stage 2 (follow-up): `wasm32-wasi`**
    - CLI target: `-b wasm32-wasi` (`wasi_snapshot_preview1` imports). Out of scope for Stage 1.

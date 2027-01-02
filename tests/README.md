@@ -36,12 +36,27 @@ One set of words for `cx` and `cx-pkgs` (the owner, 2027-01-01):
 2. **A whole machine.** `cxemu` with our own small Linux and Windows images: started once, kept as a snapshot, forked for a test and thrown away.
 3. **The real system.** Hosted runners and the M4. It is the only one that gives a receipt (`AGENTS.md`).
 
+Two names that belong together (the owner, 2027-01-01): **`cxsimu`** is the first kind, programs in user mode, and **`cxemu`** is the second,
+whole machines. Under `cxsimu` no other system is started: our own code answers the system calls of the program, as Wine does. In `cxemu`
+the guest has its own kernel and we play the hardware. Whether the program runs natively or on a software CPU is a separate question and can
+be so in both. `cx-darwin` and `cx-windows` (until now `cx-win32`) are parts of `cxsimu`; `cx-linux`, for Linux arm64 programs on our x86_64 machines, is planned as the
+third. `cxemu` is for our own development and research, in parallel to hosted runners; it is not a mature product and others are advised not
+to use it in products or commercially. The whole picture stands in the PRD of cxemu in `cx-pkgs` (`apps/cxemu/prd/`).
+
 When a batch of checks may move from the third to the first: `plans/process/orch-release-train.md`, "A batch of macOS checks leaves the lane".
 
 ## Order of a change
 
 `lang` and the layer of the change first, on the local machine. Then the emulated targets. Then the lane with
 the native targets. `self`, `speed` and `real` before a landing. The whole table before a release.
+
+**The compiler itself as a Windows program, before a push.** A change of the code that starts a program, passes on its exit status, or works with files and temporary
+directories (`src/cx_host_v2_*.cx` first of all) is tried in `cx-win32` on the local machine: build the compiler for win/x86_64, then let that `cx.exe` run small
+programs. At least: a normal exit, a negative exit status, a crash, a program that does not exist, an argument with spaces, much output. `cx-win32` passes on the low 8 bits
+of the status, so -5 is 251 there and the crash code 0xc0000005 is 5. Status 125 means that `cx-win32` lacks something: it is printed as `NOT RUN`, never as a pass.
+
+On 2027-01-01 a version of the compiler gave 127 for both, and only the hosted Windows jobs saw it. In `cx-win32` the same two programs show it in less than 0.2 seconds
+each. This screen finds faults early; the receipt still comes from the real system.
 
 ## Known gaps
 

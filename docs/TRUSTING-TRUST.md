@@ -27,14 +27,15 @@ All four third generations are the same file:
 
 `daadf3bef383d48460c43a91999b968f0096759bda9f411fdd6b14c088b5f299`
 
-`facts/bootstrap-anchor.tsv` holds the four rows. Anyone can repeat this: check out `68cf82fc`; the
-list of sources and the compiler options are in `facts/seed-build.tsv` of that commit.
+`facts/bootstrap-anchor.tsv` holds these four rows. The source list and compiler options are in
+`facts/seed-build.tsv` of `68cf82fc`. Two further rows record the hand-off on the frozen v0.5.165
+source `11ec9c41`: v0.5.158 and v0.5.163 reached the same third generation there too.
 
-## 4. Two releases that are far apart
+## 4. Two independently pinned releases
 
 David A. Wheeler's diverse double-compiling builds the same source with two compilers and compares
-the results. Here the two are releases of cx: an old one that has a confirmed row in the anchor
-table (v0.5.158, with other back ends than today) and the pinned seed. Each builds the sources of
+the results. Here they are v0.5.163 (`facts/self-release.tsv`), confirmed by both anchors, and the
+pinned seed. Both use Tape. Each builds the sources of
 the commit under test three generations deep. The two third generations and the self-hosted g3 have
 to be byte-identical.
 

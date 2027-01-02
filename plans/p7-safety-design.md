@@ -162,6 +162,16 @@ modules, and `.cx` code reaches modules only through `#pragma cx use`. The compi
 | v0.5.167 | A released pointer is followed further, in this order: `realloc` that succeeded; a function of the same program that releases its parameter on every path; a copy `q = p` or `q = p + n` in the same function. A member, an element and a file-scope variable are counted as not proven, not followed | each shape is refused in a file with `#pragma cx safe` and warned about by `cx check`, and its twin without the fault is accepted; no correct file of `std/` and `pkgs/` is refused; what stays unknown is in the number; the time of `cx check` grows by at most 5 % |
 | later | `.cx` code is refused by default when it is proved wrong; the `safe` and `unsafe` pragmas have no effect | one full release passed with warnings only |
 
+### Unfollowed release shapes across the three repositories (v0.5.166)
+
+Measured on 2027-01-01 over git-tracked `.cx` files only (`git ls-files '*.cx'` / `git ls-tree`) using a pure `.cx` lexical scan (20-line same-function forward window, excluding nulling assignments `p = 0` / `NULL` and `if (!n) { free(p); ... }` error paths). Note: these counts are lexical suspect sites, not proven faults.
+
+| Repo (commit) | `.cx` files | `free(x->f)` / `free(x.f)` (suspect reuse) | `free(a[i])` (suspect reuse) | `free(g_*)` (suspect reuse) | `realloc(p, ...)` (old `p` suspect reuse) | `*_free`/`*_destroy(p)` (suspect reuse) | alias `q = p` / `q = p + n` |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `cx` (`02e4d0c4`) | 640 | 217 (51) | 47 (5) | 20 (9) | 156 (10) | 158 (60) | not measured (lexical scan cannot distinguish pointer aliases without types) |
+| `cx-pkgs` (`46e44c03`) | 2054 | 877 (331) | 39 (8) | 2 (2) | 169 (5) | 4681 (1903) | not measured (same) |
+| `moltbaby` (`a33f727e`) | 605 | 39 (5) | 1 (0) | 0 (0) | 18 (2) | 2859 (1191) | not measured (same) |
+
 - `unsafe { }` is a way out during these steps. It covers a small block, never a file, and carries a reason.
 - `.c` files are not affected by any step.
 - A rule that refuses a correct program stays a warning until it is repaired.
@@ -223,8 +233,8 @@ new mechanism, a map of the memory and a check at each access, built once as a p
 | Version | Line | Done when |
 |---|---|---|
 | v0.5.165 | An ordinary build warns about what is proved wrong in `.cx` code | section 10 |
-| v0.5.166 | The number of `cx check` says what it counts; the eight silent shapes of a use after release are cases (section 10). `--check` stops no correct program: today the 8193rd live block ends the run with `heap-check-resource-exhausted`. Then `cx build --check` writes a program that carries the checks; today it is refused | a program with 100,000 live blocks runs to its end; the written program gives the same message and exit code 120 as `cx run --check` for each heap case, on six targets |
-| v0.5.167 | Static: a successful `realloc`, a function that releases its parameter on every path, a copy in the same function. The fact "releases its parameter" is one record for each function, in the form in which v0.5.170 puts it into the interface of a module. At a call, an array of known length that is shorter than `int a[static n]` asks for gets a warning | section 10; an array that is longer gets no warning |
+| v0.5.166 | The number of `cx check` says what it counts; the eight silent shapes of a use after release are cases (section 10). `--check` stops no correct program on Linux and macOS: in v0.5.165 the 8193rd live block ends the run with `heap-check-resource-exhausted` | a program with 100,000 live blocks runs to its end |
+| v0.5.167 | Static: a successful `realloc`, a function that releases its parameter on every path, a copy in the same function. The fact "releases its parameter" is one record for each function, in the form in which v0.5.170 puts it into the interface of a module. At a call, an array of known length that is shorter than `int a[static n]` asks for gets a warning. `--check` stops no correct program on Windows either, where `malloc` gives `NULL` once its table of 4096 places is full. `cx build --check` writes a program that carries the checks; today it is refused | section 10; an array that is longer gets no warning; 100,000 live blocks on Windows; the written program gives the same message and exit code 120 as `cx run --check` for each heap case, on six targets |
 | v0.5.168 | The new mechanism of `--check`, heap first: a read of memory never written, an access before the block, an access in the rest of a block of 10 bytes. Static: a release through a member or an element with a constant index of a local object | each shape ends with exit code 120 and its twin runs; the tests of `std/` and `pkgs/` give no report; the slowdown is written down |
 | v0.5.169 | The same for the stack and for file-scope arrays: an index through a plain pointer or a parameter, a local that was never written, the address of a local used after its function returned. Leaks at the end of the program and overflow of signed numbers, which section 2 promises | as above |
 | v0.5.170 | Ownership in the interface of a module: a use after a call of another module that takes the pointer is refused in a `safe` file. Pointers in file-scope variables. A move on some paths only, a borrow of a part of an object, a borrow of a borrow (`plans/p7-borrow-design.md`, section 3, whose versions this line replaces) | no library file is newly refused |

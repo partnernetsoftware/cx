@@ -1,6 +1,6 @@
 # Host interface v2
 
-Status: accepted direction, not implemented. Lands as this file. The
+Status: accepted direction. The
 osx arms of m2_fp_ops stay until v0.5.168.
 
 Base: origin/v0.5.163 = 3cdf62eafb1143c103fcb2792fe6591eb0f736e9.
@@ -129,6 +129,21 @@ uint32_t fields (24 bytes) so the first function pointer is 8-aligned
 without a compiler-inserted hole. reserved0 keeps that alignment if a
 later field is inserted only by a version bump, not by padding games.
 
+The v2 tail after shared_len supplies the capabilities the first inventory missed:
+
+- default_target chooses the native target, including the architecture of a hosted entry;
+- reserved_name rejects device names; path_sep also permits the portable slash;
+- private_wait, launch and run_inproc own parent cleanup, quoting and the in-memory runner;
+- protects_running_image, ensure_cache, cache_probe and cache_symlink own collection, permissions and link checks;
+- last_error, error_text, run_error and sync_error preserve the native diagnostics;
+- path_identity, stat_errno and is_symlink serve file aliases, precise timestamps and locked modules;
+- map_rw creates the writable image reservation paired with unmap.
+
+The temp_root argument is the candidate index (null skips an entry, an empty string ends the list).
+output_busy takes the saved error, before a probe can overwrite it. cache_dir returns the root length or a negative error.
+The syscall field remains at byte 368. Public module functions use host_v2, host_v2_init and host_v2_validate_cli/l0:
+the cx_ prefix is reserved for the prelude.
+
 Capability slots (null_device through publish_existing) exist so shared
 code can stop comparing host_os. They are ordinary function pointers.
 A null required slot is a refuse, not a fallback into libc.
@@ -147,9 +162,9 @@ typedef struct CxHostV2 {
     const char *(*null_device)(void);
     int (*path_sep)(void);
     const char *(*exe_suffix)(void);
-    const char *(*temp_root)(void);
+    const char *(*temp_root)(int k);
     int (*random_bytes)(void *buf, int n);
-    int (*output_busy)(const char *path);
+    int (*output_busy)(const char *path, int saved_errno);
     int (*inproc_default)(void);
     int (*cache_verify)(void);
     int (*publish_existing)(const char *path);
@@ -198,6 +213,24 @@ typedef struct CxHostV2 {
 
     const unsigned char *shared_base;
     size_t shared_len;
+
+    int (*reserved_name)(const char *name);
+    int (*private_wait)(void);
+    int (*protects_running_image)(void);
+    const char *(*sync_error)(void);
+    const char *(*default_target)(void);
+    void *(*map_rw)(size_t n);
+    int (*path_identity)(const char *path, long long *id);
+    int (*stat_errno)(void);
+    int (*is_symlink)(const char *path);
+    int (*cache_symlink)(const char *path);
+    int (*ensure_cache)(char *path, size_t root_len, int report);
+    int (*cache_probe)(const char *path);
+    unsigned int (*last_error)(void);
+    const char *(*error_text)(const char *path, unsigned int code);
+    void (*run_error)(const char *stage, const char *path, const char *op, unsigned int error, const char *message);
+    int (*launch)(const char *path, char **args);
+    int (*run_inproc)(const unsigned char *pe, size_t len, int argc, char **argv);
 } CxHostV2;
 ```
 

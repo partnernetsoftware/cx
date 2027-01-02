@@ -15,12 +15,11 @@ A `.cx` unit uses C99 function bodies with a limited set of compiler extensions.
 ```text
 cx -run FILE.cx -- ARG1 ARG2
 cx FILE.cx -o OUT
-cx -c FILE.cx -o OUT.o
 cx -cx-plan FILE.cx
 cx -cx-interface MODULE.cx
 ```
 
-The legacy invocation uses `--` to separate compiler arguments from program arguments. Without it, a program option such as `-o` can be consumed by the compiler. Use in-memory execution for scripts and a named output when inspecting or validating an executable or object. `-cx-plan` inspects the unit graph; `-cx-interface` inspects the derived interface. For a compiler with the P2 `run` command, `cx run FILE.cx ARG1 ARG2` is the corresponding script form: arguments after `FILE.cx` are program arguments. P2 must prove this, including an empty argument and a literal `--`, rather than assume it of older versions.
+The legacy invocation uses `--` to separate compiler arguments from program arguments. Without it, a program option such as `-o` can be consumed by the compiler. Use in-memory execution for scripts and a named output when inspecting or validating an executable. There is no object output: `-c` is refused. `-cx-plan` inspects the unit graph; `-cx-interface` inspects the derived interface. For a compiler with the P2 `run` command, `cx run FILE.cx ARG1 ARG2` is the corresponding script form: arguments after `FILE.cx` are program arguments. P2 must prove this, including an empty argument and a literal `--`, rather than assume it of older versions.
 
 A run cache may key compilation on source, dependencies and compiler options, but must not include arguments used only at program execution. The frozen implementation cut the key at `--`; its roughly 7 ms warm and 4.5 s cold figures are historical measurements, not a cx performance guarantee.
 
@@ -35,6 +34,7 @@ The cx data model is LP64 on Linux, macOS and Windows, for x86_64 and arm64: `in
 ```c
 #pragma cx module NAME
 #pragma cx use PACKAGE.MODULE
+#pragma cx use PACKAGE.MODULE as q
 #pragma cx use PACKAGE.MODULE::function
 #pragma cx use PACKAGE.MODULE::function as alias
 #pragma cx dock
@@ -42,26 +42,52 @@ The cx data model is LP64 on Linux, macOS and Windows, for x86_64 and arm64: `in
 
 `module NAME` declares a reusable unit; `NAME` matches its file stem, and the unit does not define `main`. Entry units may omit `module`. A `use` imports the module's public surface, or a named public function. A symbol alias does not change the owner of the symbol. It is a name of the file with the `use` only: there it stands for the function, and the word it replaces stays free for the file's own names, as the alias does in every other file. The file's own object, parameter, member, macro or `static` function of either name goes first. An alias is refused if it is a keyword, names two functions, is a public function of another module the file uses, or is a function the file defines without `static`. A C file of the program, which has no `use`, can declare the function and call it by the alias, unless the program or the library has a function of that name or two files give the alias to different functions. Keep private implementation functions and state `static`; a sibling's `use` or a transitive dependency does not grant permission to call functions that were not imported. The planner can still make transitive type declarations available to interpret a direct interface. The graph must be acyclic (`module cycle`).
 
-Use the `cx` spelling. Historical `unisa` pragmas are compatibility syntax, not the style for new source. The frozen example for a symbol alias used `text.text::tx_len as slen`; the source tested it on Linux only. Import by symbol when a whole-module dependency is not required.
+Which form to write, tried with v0.5.165 and the commit 00fc1387 of v0.5.166:
 
-### CX-M-2 模块查找与根表格式
+| Form | At the place of use | What it brings in |
+|---|---|---|
+| `use mem.heap as heap` | `heap::mm_zalloc(8)` | every public name of the module, only behind `heap::` |
+| `use mem.heap::mm_zalloc` | `mm_zalloc(8)` | this one name |
+| `use mem.heap::mm_zalloc as heap_new` | `heap_new(8)` | this one name, under another word |
+| `use mem.heap` | `mm_zalloc(8)` | every public name of the module, without a mark of where it comes from |
 
-模块名按下列层级查找，点分名称在文件层映射成分级路径：
+In new code and in examples write one of the first three: the reader then sees which module a name belongs to. The last one is right for
+a file that works with one module throughout. Functions, types, enum constants and listed macros can be taken in each of the forms. One line
+takes one name; a list in brackets or braces is refused, and so are `PREFIX.*` and `MODULE::*`. The separator is `::`; `heap.mm_zalloc` is
+refused. A module may be used whole and by an alias in the same file. A public function of the same name in two modules is refused when it
+is called without a mark, with both places in the message; behind `q::` each is reached.
 
-1. 使用单元旁的匹配模块（beside）。
-2. 工作区 `cx.toml` 的模块映射。
-3. 包层：`cx.lock` 锁定的 `cx-pkgs` 模块和 `cxroot.tsv` 的包映射同属一层。
-4. 标准库模块（`std`）。
+Use the `cx` spelling. Historical `unisa` pragmas are compatibility syntax, not the style for new source.
 
-只在当前层没有命中时继续。当前层唯一命中即选择并停止；较低层的同名模块不构成编译歧义。候选文件名比较将连字符 `-` 和下划线 `_` 视为等价。同一层有两个或更多不同的匹配文件时，拒绝并列出该层全部候选路径，不能用目录枚举顺序选一个，也不能降级到下一层。lint 对真正的跨层遮蔽只给一条提示，列出获选路径和全部被遮蔽路径。能确认是同一物理文件的路径别名不构成遮蔽；合并词法别名仍须保持相对依赖相同。
+### CX-M-2 Finding a module, and the form of the root table
 
-保留 `std` 命名空间：`std` 和 `std.cx` 指已载入的隐式前导，不查找文件；未知 `std.*` 子模块拒绝。普通模块名在前三层都没有命中即报找不到模块，不以隐式前导兜底。
+A module name is looked up in the layers below. A name with dots stands for a path, one directory for each part:
 
-以下是 `cxroot.tsv` 包映射的格式和范围：
+1. a module that stands beside the unit with the `use`;
+2. the module table in the `cx.toml` of the workspace;
+3. packages: modules of `cx-pkgs` that `cx.lock` pins and the packages that `cxroot.tsv` maps are one layer;
+4. modules of the standard library (`std`).
 
-只使用最近祖先的 `cxroot.tsv`；该表未覆盖的名称不会再走访更远的根表。首行为 `CXROOT1`，其后允许 `R<TAB>PREFIX<TAB>DIR`、`P<TAB>PREFIX<TAB>DIR`、以 `#` 起始的注释和空行。`R` 的目录相对根表文件，`P` 的目录相对 `CX_PKGS`（未设置或为空时默认 `$HOME/repos/cx-pkgs`）。两种映射都取点边界上最长匹配的前缀，并将剩余段映射为以 `.cx` 结尾的路径。精确别名的映射路径直接给出文件名主干。目录不得使用绝对路径、末尾斜杠、空段、`.` 或 `..`。错误行或重复的适用前缀应报错，不能静默跳过。实现入口为 [`src/cxmod.c`](../src/cxmod.c)。
+The next layer is asked only when the present one has nothing. One match in a layer is taken, and the search ends; a module of the same name
+in a lower layer is no conflict. In a file name `-` and `_` count as equal. Two or more different files in one layer are refused with the
+list of all of them: the order of a directory never decides, and the search does not go on to the next layer. When a module
+really hides one of a lower layer, lint gives one hint with the path that was taken and all paths that are hidden. Two paths to the same file hide nothing;
+they are treated as one only when their relative dependencies are the same, too.
 
-映射树之外的脚本需要自己的根表和实际存在的依赖文件。例如，脚本目录下有 `deps/sys/fs.cx` 和 `deps/text/text.cx` 时：
+The name `std` is reserved: `std` and `std.cx` mean the prelude that is always loaded, and no file is looked for; an unknown `std.*` is
+refused. An ordinary name that the first three layers do not have is reported as not found; the prelude does not stand in for it.
+
+The package map `cxroot.tsv`:
+
+Only the nearest `cxroot.tsv` in the directories above is used; a name that it does not cover is not looked for in one further up. The first
+line is `CXROOT1`. After it come `R<TAB>PREFIX<TAB>DIR`, `P<TAB>PREFIX<TAB>DIR`, comments that begin with `#`, and empty lines. `DIR` of an `R` line is relative to the table;
+`DIR` of a `P` line is relative to `CX_PKGS` (not set or empty: `$HOME/repos/cx-pkgs`). In both, the longest prefix that ends at
+a dot is taken, and the rest of the name becomes a path that ends in `.cx`. For an exact alias the mapped path is the file name without
+its ending. `DIR` is not absolute, has no `/` at its end, and no part that is empty, `.` or `..`. A wrong line, or a prefix that applies twice, is an
+error and is never skipped without a message. The code is in [`src/cxmod.c`](../src/cxmod.c).
+
+A script outside the mapped tree needs a root table of its own and the files it names. With `deps/sys/fs.cx` and
+`deps/text/text.cx` in the directory of the script:
 
 ```text
 CXROOT1
@@ -69,11 +95,11 @@ R	sys	deps/sys
 R	text	deps/text
 ```
 
-实际前缀见仓库的 [`cxroot.tsv`](../cxroot.tsv)。已发布的根表不得嵌入个人检出路径。
+The prefixes in use stand in [`cxroot.tsv`](../cxroot.tsv). A published table must not hold the path of a private checkout.
 
 ### CX-M-3 Host docking and layering
 
-`dock` marks a host-interop boundary, not a runtime service or blanket permission to call libc. A `.cx` file, or a script with `#!` and `-run` in its first line, does not contain `#include`: the compiler and `cx check` refuse it with `CXM-include-in-cx`. It uses modules and the driver's implicit prelude; code that needs a C header is a C module, a `.c` file with `#pragma cx module` (see [C modules](../plans/c-modules.md)). Nine library files listed in the compiler still have one `#include` each until they do without. The historical architecture places host ABI, libc, system calls and platform distinctions in a low-level layer. Higher layers are mechanisms, compiler/driver, and tools/applications. Depend downward; extensions use public library contracts, not compiler internals. Keep new platform choices out of ordinary product modules. See [repository rules](../AGENTS.md) for how cx applies these boundaries, and `cx-pkgs` for ownership of library sources. A file's physical location alone does not establish whether it belongs to the product build closure. Diagnostic `printf`/`fprintf` in a host tool is not a portable library dependency.
+`dock` marks a host-interop boundary, not a runtime service or blanket permission to call libc. A `.cx` file, or a script with `#!` and `-run` in its first line, does not contain `#include`: the compiler and `cx check` refuse it with `CXM-include-in-cx`. It uses modules and the driver's implicit prelude; code that needs a C header is a C module, a `.c` file with `#pragma cx module` (see [C modules](../plans/c-modules.md)). The historical architecture places host ABI, libc, system calls and platform distinctions in a low-level layer. Higher layers are mechanisms, compiler/driver, and tools/applications. Depend downward; extensions use public library contracts, not compiler internals. Keep new platform choices out of ordinary product modules. See [repository rules](../AGENTS.md) for how cx applies these boundaries, and `cx-pkgs` for ownership of library sources. A file's physical location alone does not establish whether it belongs to the product build closure. Diagnostic `printf`/`fprintf` in a host tool is not a portable library dependency.
 
 The planner accepts bare `dock` as a declaration; parser acceptance of a qualified `dock include` or `dock libc` does not prove a permission is enforced for every unit and target. P4 needs negative tests at those boundaries.
 

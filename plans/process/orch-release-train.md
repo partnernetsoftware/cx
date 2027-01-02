@@ -44,6 +44,52 @@ What an emulator says is marked `EMULATED` and is never a receipt: a green scree
 reported to the owner of the emulator. The table of CI telemetry above gets two more columns, hosted runs per release and red runs that the screen would have found;
 they say whether this section works.
 
+## The compiler itself in cxsimu before every push
+
+`cxsimu` is the name for the tools that run one program of another system without that system: `cx-win32` (later `cx-windows`) and `cx-darwin` in cx-pkgs. The screen
+above runs small language programs with them. This one runs the compiler of Windows and of macOS. It is a screen, not a receipt: the hosted jobs stay.
+
+Measured on 2027-01-01 on a Linux x86_64 machine, each target building itself from `src/selfhost-sources.txt`, without the cache of the front end:
+
+| Target | Small cases: exit 7, exit -5, a crash, a missing file, much output | It builds itself | Open |
+|---|---|---|---|
+| win/x86_64 | right | 3.7 s, the same bytes as the cross build | the gates that need `whoami`, `icacls` and `dumpbin` |
+| osx/x86_64 | right | 3.4 s, the same bytes as the cross build | the cx-pkgs branch `osx-stack` is not merged |
+| osx/arm64 | right, but an access to address 0 does not fault | 29.5 s, the same bytes as the cross build | the same branch; address 0; speed |
+| win/arm64 | not possible yet | not possible yet | the loader for arm64 programs |
+| lnx/arm64 | not tried | not tried | `cx-linux` |
+
+| Step | Done when | Who |
+|---|---|---|
+| 1. A tool for win/x86_64 with the small cases of `tests/README.md` and the self build | done: `tools/screen-cxsimu-win.cx` is red for `3ab67468`, green for `2c1b3e9b`, 8 seconds | the base team |
+| 2. The same tool for osx, both processors | built: `tools/screen-cxsimu-osx.cx`, 37 seconds; it names address 0 on arm64 as a known gap and asks for the removal of that line once the gap is closed | the base team |
+| 3. Programs that a shell starts run in `cx-darwin`; address 0 faults on arm64 | `check-module-visibility` runs its 994 cases there unchanged | cx-pkgs, v0.5.166 or the first days after it |
+| 4. Our own Windows gates run in it unchanged | `tools/check-win-heap-check.cx` gives 6 of 6, and `tests/time-family/run.cx` runs with a reader of the import list | cx-pkgs, v0.5.167 |
+| 5. It is part of the one screen before a push | a push to a lane names its result | the base team, v0.5.167 |
+| 6. win/arm64 programs | the small cases are right in v0.5.167; the compiler builds itself with the same bytes in v0.5.168 | cx-pkgs |
+| 7. lnx/arm64 programs | the small cases are right in v0.5.166 or right after; the compiler builds itself with the same bytes in v0.5.167 | cx-pkgs |
+| 8. The software arm64 CPU is faster | the self build for osx/arm64 takes less than 29.5 s on the same machine | the cxemu line, after the merge of `osx-stack` |
+
+The versions of the steps of cx-pkgs are targets: the state of cx-pkgs that goes with that version of the compiler. Nothing of this table is dropped; a step that slips gets a new
+version here.
+
+What it is worth is counted, not assumed: for every red hosted job of Windows or macOS from step 1 on, the train's notes say whether this screen had shown it, could have
+shown it, or cannot (time, threads, limits of the real system). After two releases the count decides in which order the rest is built.
+
+The first count was made on 2027-01-01 with the red runs since 2026-12-30. Eleven heads were red, six of them on Windows or macOS:
+
+| Heads | What a replay in cxsimu says |
+|---|---|
+| `3ab67468` | caught, 8 seconds |
+| `23a374c3`, `5cfb9869` | not a fault of the compiler: the step that records old results failed |
+| `33bba30b` | the check does not run yet: a program started through `/bin/sh` (step 3) |
+| `8aac19af` | the case runs and is not red; the full check ends in a time limit on arm64 |
+| `9e64c257` | only the missing `dumpbin` is seen (step 4); its arm64 half does not run (step 6) |
+
+So one of six is caught today. A slower compiler (three heads) and the different settings of the hosted machines (two heads) cannot be seen with cxsimu. For those a third
+screen runs the checks that a change touches as a hosted machine does: the source tree read-only, no `cx` in `PATH`, an empty temporary directory, and the instruction count of
+the compiler against its parent. It is accepted when it is red twice for `2c1b3e9b` and green for `2b5fcba9`.
+
 ## A batch of macOS checks leaves the lane
 
 The layers are named in `tests/README.md`. A batch is a fixed list of cases. It may run on `cx-darwin` instead of a hosted Mac **in the lane of a train** when all of this holds:
@@ -70,3 +116,8 @@ the fault: in `cx-pkgs` the row of `ports/curl/tests/check-curl.cx` got 14 diffe
    with its reason, or the row becomes a lasting limit that the documents name. The change of the compiler version in `cx-pkgs` does not move dates.
 3. When a version opens, its scope page lists the rows that end in it, each with a seat.
 4. At the freeze the page says for each of them: repaired, removed, or a lasting limit.
+
+The cx prepush gate `expiry-moves` watches the dated rows in the exception, declaration, target and test tables, and the dated raise notes in the ratchets.
+It uses the opening of v0.5.166 as its history floor and follows merged commits. The table path and the row's case, symbol or recorded raise identity stay the same when an owner or reason changes.
+Deleting a row does not give it a second move. Commit a first date change with a nonempty `Expiry-Reason:` trailer describing what was tried before running the gate.
+The separate expiry checks still enforce when a row is due. A checkout without the history back to the floor cannot qualify.

@@ -29,8 +29,15 @@
    planner without that runtime and need the portable implementation. */
 #ifdef __UNISA__
 #define cxm_sha256_hex cx_sha256_hex
+#ifndef CXM_DRIVER_MODULE
+int word_span(const char *, int, int);
+int word_sign(int, int);
+const unsigned char *word_classes(void);
+#endif
+
 #else
 #include "../include/unisa_sha256.h"
+#include "cx_word.cx"
 #define cxm_sha256_hex unisa_sha256_hex
 #endif
 #include <dirent.h>
@@ -40,15 +47,34 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#if !defined(_WIN32)
-#include <unistd.h>
-#endif
+#include "cxmod_host.h"
+
+/* The compiler binds these to its CxHostV2 slots before planning. Drivers
+   linking just this file use the same native implementations directly. */
+int (*cxm_path_identity)(const char *, long long *) = cxm_native_identity;
+int (*cxm_stat_errno)(void) = cxm_native_errno;
+int (*cxm_link_probe)(const char *) = cxm_native_symlink;
+#ifdef CXM_DRIVER_MODULE
+static int (*cxm_rd)(char *, char *, int);
+static int (*cxm_wr)(char *, char *, int);
+static int (*cxm_say)(int, char *, int);
+static void (*cxm_dep)(int, const char *, const char *, int);
+
+void cxm_bind_io(int (*read_file)(char *, char *, int), int (*write_file)(char *, char *, int),
+                 int (*emit)(int, char *, int), void (*depend)(int, const char *, const char *, int)) {
+    cxm_rd = read_file;
+    cxm_wr = write_file;
+    cxm_say = emit;
+    cxm_dep = depend;
+}
+#else
 int cxm_rd(char *path, char *buf, int cap);
 int cxm_wr(char *path, char *buf, int n);
 int cxm_say(int fd, char *s, int n);
 /* Tells the driver what an answer depended on: 'L' PATH is no symbolic link, 'C' the entries of PATH like NAME.
    'G': PATH is written by this module and named by its content, so its sources stand for it. */
 void cxm_dep(int kind, const char *path, const char *name, int len);
+#endif
 
 #define CXM_MAXU 256
 #define CXM_MAXUSE 48
@@ -85,6 +111,7 @@ char cxm_name[CXM_MAXU][CXM_NAMEW];
 char cxm_stem[CXM_MAXU][CXM_NAMEW];
 int cxm_iscx[CXM_MAXU]; int cxm_lib[CXM_MAXU];
 static char cxm_lists[CXM_MAXU]; /* the file has an export list, used as a module or not */
+static char cxm_module_decl[CXM_MAXU]; /* the file declares a module, even without an export list */
 /* A C module (CX-M-7): a used .c file with a module line.  Its text is C, so the scan of this file reads its
    directives only; what it defines is read after the preprocessor.  cxm_seen: the uses of a unit were read. */
 static int cxm_cmod[CXM_MAXU], cxm_seen[CXM_MAXU];
@@ -585,6 +612,7 @@ static int cxm_comment(const char *s, int i, int n) {
 /* clean the N bytes of cxm_src in place: each splice becomes \001, twice for a \r\n, + its newline, comments become blanks (their
    newlines and splices kept), a shebang line is blanked; strings and character constants are kept as they are */
 static void cxm_clean(int n) {
+    const unsigned char *classes = word_classes();
     char *s = cxm_src;
     int i = 0;
     cxm_nsrc = n; s[n] = 0;
@@ -592,8 +620,19 @@ static void cxm_clean(int n) {
     if (n >= 3 && (s[0] & 255) == 239 && (s[1] & 255) == 187 && (s[2] & 255) == 191) { s[0] = ' '; s[1] = ' '; s[2] = ' '; i = 3; }
     if (i + 1 < n && s[i] == '#' && s[i + 1] == '!') { while (i < n && s[i] != '\n') { s[i] = ' '; i = i + 1; } }
     while (i < n) {
-        int c = s[i];
-        if (c >= '0' && c != '\\') { i = i + 1; continue; }
+        int c = (unsigned char)s[i], kind = classes[c];
+        if (!(kind & 32)) { i++; continue; }
+        if (kind & 16) {
+            int next = cxm_unsplice(s, i + 1);
+            int sign = word_sign(c, s[next]);
+            if (sign) {
+                /* Preserve offsets and physical line numbers for the planner. */
+                s[i] = sign;
+                while (++i <= next) if (s[i] != '\n') s[i] = ' ';
+                continue;
+            }
+            if (s[next] == c && c == '<') { i = next + 1; continue; }
+        }
         if (c == '"' || c == 39) {
             i = i + 1;
             while (i < n && s[i] != c && s[i] != '\n') { if (s[i] == '\\' && i + 1 < n) i = i + 1; i = i + 1; }
@@ -632,22 +671,20 @@ int cxm_load(char *path, int u) {
 /* one token of s[i..e): an identifier or number, a string or character constant, or one punctuator; whitespace
    (and the splice mark) is skipped.  Sets cxm_tokb/cxm_tokl (0 at the end) and returns the index after it. */
 int cxm_tok(char *s, int i, int e) {
-    int q;
-    while (i < e && (s[i] & 255) <= 32) i = i + 1;
-    cxm_tokb = i; cxm_tokl = 0;
-    if (i >= e) return e;
-    if (cxm_idch(s[i] & 255)) {
-        do { i = i + 1; } while (i < e && cxm_idch(s[i] & 255));
-        cxm_tokl = i - cxm_tokb;
-        return i;
+    /* A module probe may tokenize a slice before any unit is cleaned. */
+    static const unsigned char *cxm_classes;
+    if (!cxm_classes) cxm_classes = word_classes();
+    while (i < e && (s[i] & 255) <= 32) i++;
+    cxm_tokb = i;
+    if (i < e) {
+        int kind = cxm_classes[(unsigned char)s[i]];
+        if (kind & 1) {
+            do { i++; } while (i < e && (cxm_classes[(unsigned char)s[i]] & 3));
+        } else if (kind & 6) i += word_span(s + i, e - i, 0);
+        else i++;
     }
-    if (s[i] == '"' || s[i] == 39) {
-        q = s[i]; i = i + 1;
-        while (i < e && s[i] != q) { if (s[i] == '\\') i = i + 1; i = i + 1; }
-        if (i < e) i = i + 1;
-        cxm_tokl = i - cxm_tokb; return i;
-    }
-    cxm_tokl = 1; return i + 1;
+    cxm_tokl = i - cxm_tokb;
+    return i;
 }
 int cxm_is(char *s, char *w) { return cxm_eqn(s + cxm_tokb, cxm_tokl, w); }
 /* 1 when the .c file PATH starts with `#pragma cx module NAME`; only blanks and comments may stand before it.
@@ -816,59 +853,15 @@ int cxm_goodname(char *w, int n) {
     }
     return st == 0;
 }
-#if defined(_WIN32) && !defined(__MINGW32__)
-int *_ux_errno(void);
-#define CXM_STAT_ERRNO (*_ux_errno())
-#else
-#define CXM_STAT_ERRNO errno
-#endif
-
-#if defined(__CX_WIN_FILEID__)
-long _get_osfhandle(int fd);
-int GetFileInformationByHandle(long handle, unsigned int *info);
-static int cxm_fileid(const char *path, unsigned int *info) {
-    int fd = open(path, O_RDONLY, 0);
-    if (fd < 0) return 0;
-    long h = _get_osfhandle(fd);
-    int ok = h != -1 && GetFileInformationByHandle(h, info);
-    close(fd);
-    return ok;
-}
-#endif
-static int cxm_sameid(const char *pa, const char *pb, const struct stat *a, const struct stat *b) {
-#if defined(__CX_WIN_FILEID__)
-    /* UCRT stat supplies no inode. BY_HANDLE_FILE_INFORMATION identifies
-       an open file by its volume serial number and 64-bit file index. */
-    unsigned int x[13], y[13];
-    return cxm_fileid(pa, x) && cxm_fileid(pb, y) &&
-           (x[11] || x[12]) && x[7] == y[7] && x[11] == y[11] && x[12] == y[12];
-#elif defined(_WIN32)
-    /* The legacy bootstrap cannot import file IDs; never guess equality. */
-    return 0;
-#else
-    (void)pa; (void)pb;
-    return a->st_ino && a->st_dev == b->st_dev && a->st_ino == b->st_ino;
-#endif
+static int cxm_sameid(const char *a, const char *b) {
+    long long x[7], y[7];
+    return cxm_path_identity(a, x) > 0 && cxm_path_identity(b, y) > 0 &&
+           x[0] == y[0] && x[1] == y[1];
 }
 
-/* The device, inode, size, and mtime and ctime in seconds and nanoseconds of a regular file; 0 for anything else. */
+/* Only a regular file with both timestamps has a cacheable identity. */
 int cxm_identity(const char *path, long long id[7]) {
-    struct stat st;
-    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
-    id[0] = (long long)st.st_dev; id[1] = (long long)st.st_ino; id[2] = (long long)st.st_size;
-#if defined(_WIN32)
-    return 0;
-#elif defined(__UNISA__)
-    id[3] = st.st_mtime; id[4] = st.st_mtime_nsec;
-    id[5] = st.st_ctime; id[6] = st.st_ctime_nsec;
-#elif defined(__APPLE__)
-    id[3] = st.st_mtimespec.tv_sec; id[4] = st.st_mtimespec.tv_nsec;
-    id[5] = st.st_ctimespec.tv_sec; id[6] = st.st_ctimespec.tv_nsec;
-#else
-    id[3] = st.st_mtim.tv_sec; id[4] = st.st_mtim.tv_nsec;
-    id[5] = st.st_ctim.tv_sec; id[6] = st.st_ctim.tv_nsec;
-#endif
-    return id[1] != 0;
+    return cxm_path_identity(path, id) == 2;
 }
 
 /* A lexical alias can still have different relative use dependencies. The
@@ -880,8 +873,7 @@ int cxm_samefile(char *a, char *b) {
     while (i && a[i - 1] != '/') i--;
     while (j && b[j - 1] != '/') j--;
     if (!cxm_eq(a + i, b + j)) return 0;
-    struct stat x, y;
-    return stat(a, &x) == 0 && stat(b, &y) == 0 && cxm_sameid(a, b, &x, &y);
+    return cxm_sameid(a, b);
 }
 /* Two lexical entries of one physical module resolve their `use` names
    beside their own directories.  Equal resolved targets may merge; any
@@ -986,13 +978,9 @@ int cxm_valid_reldir(char *s, int b, int e) {
     return 1;
 }
 int cxm_is_symlink(char *path) {
-#if !defined(_WIN32)
-    int fd = open(path, O_RDONLY | O_NOFOLLOW, 0);
+    int link = cxm_link_probe(path);
     cxm_dep('L', path, 0, 0);
-    if (fd >= 0) { close(fd); return 0; }
-    if (errno == 40 || errno == 62) return 1;
-#endif
-    return 0;
+    return link;
 }
 int cxm_is_hex64(char *s, int n) {
     int i;
@@ -1300,7 +1288,7 @@ static int cxm_candidates(int u, int line, char *w, int n, char *path, char *pic
         cxm_cpy(full + slash, name, CXM_PATHW - slash);
         struct stat st;
         if (stat(full, &st) != 0) {
-            if (hint || CXM_STAT_ERRNO == ENOENT) continue;
+            if (hint || cxm_stat_errno() == ENOENT) continue;
             closedir(dp);
             return cxm_rootbad(u, line, full, "cannot stat module candidate");
         }
@@ -1310,9 +1298,7 @@ static int cxm_candidates(int u, int line, char *w, int n, char *path, char *pic
         }
         if (hint || found) {
             /* Candidate aliases can have unrelated basenames (e.g. cx.lock). */
-            struct stat selected;
-            if (cxm_eq(pick, full) ||
-                (stat(pick, &selected) == 0 && cxm_sameid(pick, full, &selected, &st))) continue;
+            if (cxm_eq(pick, full) || cxm_sameid(pick, full)) continue;
         }
         if (!hint && !found) cxm_cpy(pick, full, CXM_PATHW);
         else {
@@ -1849,28 +1835,35 @@ static int cxf_macros(int *room) {
     cxf_nt = out;
     return 0;
 }
+/* cxm_released: the line of the file where each line of the text after the preprocessor begins, and MARKS pairs of an offset
+   and the line of the file from there on: a call or a spliced line over several lines moves the rest of a line of the text */
+static const int *cxf_lines, *cxf_marks;
+static int cxf_nmarks;
 /* tokens of the cleaned unit (comments and directive lines are blanks already); 1 bracket mismatch, 2 out of memory */
 static int cxf_lex(void) {
-    char *s; int n; int i; int line; int c; int q; int sp; int k; int o; int room;
+    const unsigned char *cxm_classes = word_classes();
+    char *s; int n; int i; int line; int c; int sp; int k; int o; int room;
     s = cxm_src; n = cxm_nsrc; i = 0; line = 1; cxf_nt = 0; room = n + 1;
+    int fl = cxf_lines ? cxf_lines[0] : 0, mk = 0;
     while (i < n) {
         c = s[i] & 255;
-        if (c == '\n') { line = line + 1; i = i + 1; continue; }
+        if (cxf_lines) while (mk < cxf_nmarks && cxf_marks[2 * mk] <= i) { fl = cxf_marks[2 * mk + 1]; mk++; }
+        if (c == '\n') { line = line + 1; i = i + 1; if (cxf_lines) fl = cxf_lines[line - 1]; continue; }
         if (c <= 32) { i = i + 1; continue; }
         if (cxf_nt >= cxf_cap && cxf_grow()) return 2;
-        cxf_o[cxf_nt] = i; cxf_ln[cxf_nt] = line; cxf_mt[cxf_nt] = 0 - 1;
-        if (c == '"' || c == '\'') {
-            q = c; i = i + 1;
-            while (i < n && s[i] != q && s[i] != '\n') { if (s[i] == '\\') i = i + 1; i = i + 1; }
-            i = i + 1; cxf_k[cxf_nt] = 3;
-        } else if (cxm_idch(c) && !(c >= '0' && c <= '9')) {
-            while (i < n && cxm_idch(s[i] & 255)) i = i + 1;
+        cxf_o[cxf_nt] = i; cxf_ln[cxf_nt] = cxf_lines ? fl : line; cxf_mt[cxf_nt] = 0 - 1;
+        int kind = cxm_classes[c], start = i;
+        if (kind & 1) {
+            do { i++; } while (cxm_classes[(unsigned char)s[i]] & 3);
             cxf_k[cxf_nt] = 1;
-        } else if (c >= '0' && c <= '9') {
-            while (i < n && (cxm_idch(s[i] & 255) || s[i] == '.')) i = i + 1;
-            cxf_k[cxf_nt] = 3;
-        } else { i = i + 1; cxf_k[cxf_nt] = 2; }
-        cxf_n[cxf_nt] = i - cxf_o[cxf_nt];
+        } else if (kind & 6) {
+            i += word_span(s + i, n - i, 0);
+            cxf_k[cxf_nt] = c == '.' && i == start + 1 ? 2 : 3;
+        } else {
+            i++;
+            cxf_k[cxf_nt] = 2;
+        }
+        cxf_n[cxf_nt] = i - start;
         if (s[i] == 1 && cxm_idch(c)) {
             o = i; i = cxf_joined(cxf_nt, i, &room); s = cxm_src;
             if (i < 0) return 2;
@@ -1894,8 +1887,11 @@ static int cxf_releaser(int i) { return cxf_tid(i) && cxf_isrel(cxm_src + cxf_o[
 /* releaser call at I: the token of its single plain-name argument (parentheses and one cast stripped), or -1 */
 static int cxf_relarg(int i) {
     int a; int e; int c; int j; int typ;
-    if (!cxf_releaser(i) || !cxf_tp(i + 1, '(') || cxf_mt[i + 1] < 0 || cxf_tp(i - 1, '.') || cxf_tp(i - 1, '>')) return 0 - 1;
-    a = i + 2; e = cxf_mt[i + 1] - 1;
+    if (!cxf_releaser(i) || cxf_tp(i - 1, '.') || cxf_tp(i - 1, '>')) return -1;
+    int left = i, call = i + 1;
+    while (cxf_tp(left - 1, '(') && cxf_mt[left - 1] == call) { left--; call++; }
+    if (!cxf_tp(call, '(') || cxf_mt[call] < 0) return -1;
+    a = call + 1; e = cxf_mt[call] - 1;
     while (a < e && cxf_tp(a, '(') && cxf_mt[a] == e) { a = a + 1; e = e - 1; }
     if (a < e && cxf_tp(a, '(') && cxf_mt[a] > a && cxf_mt[a] < e && cxf_tid(a + 1)) {
         c = cxf_mt[a]; typ = 1; j = a + 1;
@@ -2201,6 +2197,15 @@ static int cxf_know(int st, int a, int b, int truth) {
     if ((rel == '=' && truth) || (rel == '!' && !truth)) cxf_equal(st, a, j);
     return 0;
 }
+static int cxf_basic(int i);
+/* the ')' at C closes a cast to a pointer or a basic type, as in (void *)&p, so a '&' behind it takes an address */
+static int cxf_cast(int c) {
+    if (!cxf_tp(c, ')') || cxf_mt[c] < 0 || cxf_mt[c] + 1 >= c) return 0;
+    int o = cxf_mt[c];
+    if (cxf_tid(o - 1) || cxf_tp(o - 1, ')') || cxf_tp(o - 1, ']')) return 0;
+    for (int j = o + 1; j < c; j++) if (!cxf_tid(j) && !cxf_tp(j, '*')) return 0;
+    return cxf_basic(o + 1) || cxf_tis(o + 1, "struct") || cxf_tis(o + 1, "union") || cxf_tis(o + 1, "enum") || cxf_tp(c - 1, '*');
+}
 /* tokens [A, B) in source order: releases, uses, reassignments */
 static int cxf_expr(int a, int b) {
     int k; int s; int v; int as; int de; int da; int ad; int sz; int lazy; int calls; int e;
@@ -2221,16 +2226,19 @@ static int cxf_expr(int a, int b) {
                 if (cxf_st[0][v]) cxf_report(v, cxf_ln[s], 2);
                 else { cxf_st[0][v] = 1; cxf_fl[0][v] = cxf_ln[s]; cxf_pf[0][v] = lazy ? 0 : 3; cxf_gt[0][v] = 0; }
             }
+            while (cxf_tp(k + 1, ')')) k++;
             k = cxf_mt[k + 1] + 1; continue;
         }
         if (cxf_tid(k) && !cxf_tp(k + 1, '(')) {
             v = cxf_var(k, 0);
             if (v < 0 || cxf_tp(k - 1, '.') || (cxf_tp(k - 1, '>') && cxf_tp(k - 2, '-'))) { k = k + 1; continue; }
-            as = cxf_tp(k + 1, '=') && !cxf_tp(k + 2, '=');
+            int l = k, r = k;  /* (p) = 0 assigns p as well */
+            while (cxf_tp(l - 1, '(') && cxf_tp(r + 1, ')') && cxf_mt[l - 1] == r + 1) { l = l - 1; r = r + 1; }
+            as = cxf_tp(r + 1, '=') && !cxf_tp(r + 2, '=');
             de = (cxf_tp(k + 1, ';') || cxf_tp(k + 1, ',') || cxf_tp(k + 1, '=') || cxf_tp(k + 1, '[')) &&
                  ((cxf_tid(k - 1) && !cxf_kw(k - 1)) || (cxf_tp(k - 1, '*') && (cxf_tid(k - 2) || cxf_tp(k - 2, '*') || cxf_tp(k - 2, ',')) && !cxf_kw(k - 2)));
-            da = as && cxf_tp(k - 1, '*') && !de;
-            ad = cxf_tp(k - 1, '&') && !(cxf_tid(k - 2) || cxf_tp(k - 2, ')') || cxf_tp(k - 2, ']') || (k >= 2 && cxf_k[k - 2] == 3));
+            da = as && cxf_tp(l - 1, '*') && !de;
+            ad = cxf_tp(k - 1, '&') && (!(cxf_tid(k - 2) || cxf_tp(k - 2, ')') || cxf_tp(k - 2, ']') || (k >= 2 && cxf_k[k - 2] == 3)) || cxf_cast(k - 2));
             sz = cxf_tis(k - 1, "sizeof") || (cxf_tp(k - 1, '(') && cxf_tis(k - 2, "sizeof"));
             if (sz) { k = k + 1; continue; }
             if (de) cxf_shadow(v);
@@ -2320,6 +2328,34 @@ static int cxf_whole(int i, int rb) {
     return cxf_tp(e, ';') ? e + 1 : e;
 }
 static int cxf_ever(int ca, int cb) { return ca == cb || (cb == ca + 1 && (cxf_tis(ca, "1") || cxf_tis(ca, "true"))); }
+/* the test [CA, CB) is a constant 0: 0, 0L, (0), false.  A loop with it runs its body once */
+static int cxf_zero(int ca, int cb) {
+    while (cxf_tp(ca, '(') && cxf_mt[ca] == cb - 1) { ca = ca + 1; cb = cb - 1; }
+    if (cb != ca + 1) return 0;
+    if (cxf_tis(ca, "false")) return 1;
+    if (cxf_k[ca] != 3 || cxm_src[cxf_o[ca]] != '0') return 0;
+    for (int k = 1; k < cxf_n[ca]; k++) { char ch = cxm_src[cxf_o[ca] + k]; if (ch != '0' && ch != 'u' && ch != 'U' && ch != 'l' && ch != 'L') return 0; }
+    return 1;
+}
+/* for ([TYPE] NAME = V; NAME; NAME = 0) with V a number other than 0 and a body BODY..RB that does not write NAME: once */
+static int cxf_for_once(int a, int s1, int s2, int c, int body, int rb) {
+    int n = s1 - 3, k;
+    if (n < a || !cxf_tid(n) || !cxf_tp(n + 1, '=') || cxf_k[n + 2] != 3 || cxf_zero(n + 2, n + 3)) return 0;
+    for (k = a; k < n; k++) if (!cxf_tid(k)) return 0;
+    if (!(s2 == s1 + 2 && cxf_samet(s1 + 1, n) && c == s2 + 4 && cxf_samet(s2 + 1, n) && cxf_tp(s2 + 2, '=') && cxf_zero(s2 + 3, c))) return 0;
+    for (k = body, rb = cxf_whole(body, rb); k < rb; k++) if (cxf_samet(k, n) && cxf_writes(k)) return 0;
+    return 1;
+}
+/* a loop statement whose body at BODY runs once */
+static int cxf_once(int body, int rb) {
+    int m = cxf_ns, f = cxf_push(1), end;
+    if (f < 0) { cxf_ns = m; return cxf_send(body, rb) + 1; }
+    end = cxf_stmt(body, rb);
+    cxf_join(0, cxf_frc[f]); cxf_join(0, cxf_frb[f]);
+    cxf_choice(0, 1);
+    cxf_nfr = cxf_nfr - 1; cxf_ns = m;
+    return end;
+}
 static int cxf_stmt(int i, int rb) {
     int c; int j; int e; int a; int m; int s1; int s2; int f; int it; int fall; int bk; int q;
     if (i >= rb) return rb;
@@ -2352,6 +2388,7 @@ static int cxf_stmt(int i, int rb) {
         }
         if (s1 < 0 || s2 < 0) { cxf_expr(i + 2, c); return cxf_loop(c, c, c, c, c + 1, rb, 0); }
         cxf_expr(i + 2, s1);
+        if (cxf_for_once(i + 2, s1, s2, c, c + 1, rb)) return cxf_once(c + 1, rb);
         return cxf_loop(s1 + 1, s2, s2 + 1, c, c + 1, rb, cxf_ever(s1 + 1, s2));
     }
     if (cxf_tis(i, "do")) {
@@ -2359,15 +2396,17 @@ static int cxf_stmt(int i, int rb) {
         e = cxf_new(); cxf_cpy(e, 0); bk = cxf_new(); cxf_cpy(bk, 0);
         f = cxf_push(1); j = i + 1; c = 0 - 1;
         if (f < 0) { cxf_ns = m; return i + 1; }
+        j = cxf_whole(i + 1, rb);
+        int once = cxf_tis(j, "while") && cxf_tp(j + 1, '(') && cxf_mt[j + 1] > j && cxf_zero(j + 2, cxf_mt[j + 1]);
         it = 0;
         while (it < 2) {
-            q = !cxm_safe && !it; cxf_quiet = cxf_quiet + q;
+            q = !cxm_safe && !it && !once; cxf_quiet = cxf_quiet + q;
             j = cxf_stmt(i + 1, rb);
             cxf_join(0, cxf_frc[f]);
             if (cxf_tis(j, "while") && cxf_tp(j + 1, '(') && cxf_mt[j + 1] > j) { c = cxf_mt[j + 1]; cxf_expr(j + 2, c); cxf_choice(0, 0); }
             cxf_quiet = cxf_quiet - q;
             cxf_cpy(bk, 0);
-            if (it == 1 || (cxm_safe && !cxf_adds(e, bk))) break;
+            if (once || it == 1 || (cxm_safe && !cxf_adds(e, bk))) break;
             cxf_cpy(0, e); cxf_join(0, bk);
             it = it + 1;
         }
@@ -2509,9 +2548,10 @@ static int cxf_declstatic(int nm) {
     }
     return 0;
 }
-/* the function body with its { at token K has an #if in it, or is no item of the unit */
+/* the function body with its { at token K has an #if in it, or is no item of the unit; after the preprocessor none has */
 static int cxf_cond(int k) {
     static int at; /* the bodies come in order */
+    if (cxf_lines) return 0;
     if (at >= cxm_nitem || cxm_ib[at] > cxf_o[k]) at = 0;
     while (at < cxm_nitem && cxm_ibody[at] < cxf_o[k]) at = at + 1;
     return at >= cxm_nitem || cxm_ibody[at] != cxf_o[k] || cxm_icond[at];
@@ -2724,6 +2764,33 @@ static struct { int on, taken, line; char why[CXM_SYMW]; } cxm_conds[CXM_CONDS];
 static char *cxm_cwhy;
 static int cxm_cmoved; /* the unit defines or undefines a macro of the target */
 int (*cxm_target_macro)(const char *name, int n); /* the driver: 1 or 0, -1 for a name that is no macro of the target */
+
+#ifdef CXM_DRIVER_MODULE
+void cxm_bind_host(int (*identity)(const char *, long long *), int (*error_number)(void),
+                   int (*link_probe)(const char *), int (*macro)(const char *, int)) {
+    cxm_path_identity = identity;
+    cxm_stat_errno = error_number;
+    cxm_link_probe = link_probe;
+    cxm_target_macro = macro;
+}
+
+void cxm_bind_cache(int (*get)(const char *, const char *, const char *, int, const char *, int, char *, char **),
+                    void (*put)(const char *, const char *, int)) {
+    cxm_rec_get = get;
+    cxm_rec_put = put;
+}
+
+void cxm_bind_check(int (*packaged)(const char *), int list) {
+    cxm_packaged = packaged;
+    cxm_list = list;
+}
+
+int cxm_check_count(void) { return cxm_unproven; }
+int cxm_split_types(void) { return cxm_nsplit; }
+int cxm_type_aliases(void) { return cxm_ntalias; }
+int cxm_qualifiers(void) { return cxm_nqual; }
+#endif
+
 static int cxm_cskip(char *s, int i, int e) { while (i < e && (s[i] & 255) <= 32) i = i + 1; return i; }
 /* no value: the token at *i stands where it may not; the rest of the line is not read */
 static int cxm_cbad(char *s, int *i, int e) {
@@ -3159,16 +3226,35 @@ int cxm_scan(int u, int mode) {
     }
     if (mode == 0 && cxm_on && cxm_macs_seen(u)) return 1;
     if (cxm_nown > 0 && cxm_ownschk(u)) return 1;
-    if (cxm_safe || (cxm_packaged && !mode && !cxu_iscpath(cxm_path[u]) && (u < cxm_rootn || !cxm_packaged(cxm_path[u])))) return cxf_unit(u);
+    if (cxm_safe) return cxf_unit(u);  /* a file without `#pragma cx safe` is read after the preprocessor: cxm_released */
     return 0;
 }
 
-/* The check of releases alone, of the planned unit U as its file has it, for a build. Returns how many it named. */
-int cxm_released(int u, void (*walked)(int, int)) {
+/* The check of releases alone, of the planned unit U as the preprocessor gave it: TEXT[0..N), where LINES[k] is the line of
+   the file where line k of the text begins, and MARKS[2j] an offset from which on the line of the file is MARKS[2j+1] (lines
+   of other files are blanks).  WALKED: a build, else `cx check`.  A safe file is read as its file has it, as the plan read
+   it.  Returns how many it named. */
+int cxm_released(int u, const char *text, int n, const int *lines, const int *marks, int nmarks, void (*walked)(int, int)) {
     if (cxm_load(cxm_arg[u], u) || cxm_scan(u, 2)) return 0;
     cxf_said = 0;
     cxf_walked = walked;
-    cxf_unit(u);
+    if (cxm_safe) {
+        if (walked) cxf_unit(u);
+    } else if (walked || (cxm_packaged && !cxu_iscpath(cxm_path[u]) && (u < cxm_rootn || !cxm_packaged(cxm_path[u])))) {
+        if (n + 1 > cxm_srccap && cxm_grow_src(n + 1)) { cxf_walked = 0; return 0; }
+        memcpy(cxm_src, text, (size_t)n); cxm_src[n] = 0; cxm_nsrc = n;
+        cxm_clean(n);  /* the preprocessor keeps the comments */
+        for (int i = 0, bol = 1; i < n; i++) {  /* what directives the preprocessor left are no code */
+            if (cxm_src[i] == '\n') { bol = 1; continue; }
+            if (bol && cxm_src[i] == '#') { while (i < n && cxm_src[i] != '\n') cxm_src[i++] = ' '; i--; continue; }
+            if ((cxm_src[i] & 255) > 32) bol = 0;
+        }
+        cxf_nomacros();
+        cxf_nrel = 0;  /* the macros that release are expanded: a name left is a function */
+        cxf_lines = lines; cxf_marks = marks; cxf_nmarks = nmarks;
+        cxf_unit(u);
+        cxf_lines = cxf_marks = 0; cxf_nmarks = 0;
+    }
     cxf_walked = 0;
     return cxf_said;
 }
@@ -3840,7 +3926,7 @@ static int cxm_same(char *path) {
    a probe file created inside must have the directory's owner (another user's directory is refused) */
 static int cxm_cache_dir(char *dir, char *probe) {
     struct stat ds; struct stat ps; int k;
-    if (mkdir(dir, 0700) != 0 && CXM_STAT_ERRNO != EEXIST) return 1;
+    if (mkdir(dir, 0700) != 0 && cxm_stat_errno() != EEXIST) return 1;
     if (stat(dir, &ds) != 0 || !S_ISDIR(ds.st_mode)) return 1;
     if (cxm_cache_owned) return 0;
     k = cxm_cpy(probe, dir, CXM_PATHW - 40);
@@ -5022,6 +5108,7 @@ static int cxu_visit(int u) {
             if ((cxm_memory_plan && cxu_includes(u, 1)) || cxm_firstscan(u)) return 1;
         }
         cxm_lists[u] = r == 0 && cxm_nexp > 0;
+        cxm_module_decl[u] = r == 0 && cxm_modseen;
     }
     cxm_seen[u] = 1;
     return 0;
@@ -5040,6 +5127,7 @@ int cxm_plan_inner(char **paths, int n) {
         if (cxm_norm(paths[u], cxm_path[u])) cxm_cpy(cxm_path[u], paths[u], CXM_PATHW);
         cxm_stemof(paths[u], cxm_stem[u]); cxm_cpy(cxm_name[u], cxm_stem[u], CXM_NAMEW);
         cxm_iscx[u] = cxu_iscxunit(paths[u]); cxm_lib[u] = 0; cxm_nuse[u] = 0; cxm_cmod[u] = 0; cxm_seen[u] = 0; cxm_lists[u] = 0;
+        cxm_module_decl[u] = 0;
         if (cxm_memory_plan && cxu_iscpath(paths[u]) && cxu_marked(paths[u])) {   /* `cx check` of a C module that nobody uses */
             cxm_iscx[u] = cxm_cmod[u] = cxm_lib[u] = 1; cxm_stem[u][cxm_len(cxm_stem[u]) - 2] = 0;
         }
@@ -5174,8 +5262,8 @@ int cxm_reaches(int u, int v) {
     return cxm_reach[u][v];
 }
 int cxm_is_c(int u) { return cxm_cmod[u]; }
-/* a .cx file or a C module */
-int cxm_is_cx(int u) { return cxm_iscx[u]; }
+/* 2: module (cx or C), 1: other cx source, 0: plain C. */
+int cxm_unit_kind(int u) { return cxm_lib[u] || cxm_module_decl[u] ? 2 : cxm_iscx[u]; }
 /* -cx-plan: index, path, forced includes (cx.h for a .cx unit, the -include list, the interfaces), one unit a line */
 int cxm_planprint(char **opt, int nopt) {
     int u; int k;
