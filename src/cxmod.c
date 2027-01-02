@@ -82,7 +82,6 @@ void cxm_dep(int kind, const char *path, const char *name, int len);
 #define CXM_NAMEW 128
 #define CXM_SRCMAX_INIT 1048576
 #define CXM_IFMAX_INIT 262144
-#define CXM_IFMAX 262144
 #define CXM_ITEMS_INIT 8192
 #define CXM_SYMS_INIT 4096
 #define CXM_SYMW 64
@@ -98,7 +97,6 @@ int (*cxm_rec_get)(const char *path, const char *name, const char *pack, int npa
 void (*cxm_rec_put)(const char *key, const char *data, int n);
 static int cxm_recu = -1, cxm_recbad; /* the unit that a record is made of; no record: the scan said something, or it depends on another file */
 char *cxm_src; int cxm_nsrc; int cxm_srccap;
-char cxm_cmp[CXM_IFMAX + 1];
 char *cxm_out; int cxm_nout; int cxm_outcap;
 char cxm_msg[2048]; int cxm_nmsg;
 int cxm_n; int cxm_on;
@@ -606,9 +604,9 @@ static int cxu_iscxunit(char *p) {
     if (cxm_iscxpath(p)) return 1;
     n = cxm_len(p);
     if (n >= 2 && p[n - 2] == '.' && (p[n - 1] == 'c' || p[n - 1] == 'h' || p[n - 1] == 's' || p[n - 1] == 'S' || p[n - 1] == 'o' || p[n - 1] == 'a')) return 0;
-    n = cxm_rd(p, cxm_cmp, CXM_IFMAX);
+    n = cxm_rd_cmp(p);
     if (n < 6) return 0;
-    s = cxm_cmp; i = 0;
+    s = cxm_cmp_dyn; i = 0;
     if ((s[0] & 255) == 239 && (s[1] & 255) == 187 && (s[2] & 255) == 191) i = 3;
     if (s[i] != '#' || s[i + 1] != '!') return 0;
     i = i + 2;
@@ -770,8 +768,8 @@ int cxm_is(char *s, char *w) { return cxm_eqn(s + cxm_tokb, cxm_tokl, w); }
 /* 1 when the .c file PATH starts with `#pragma cx module NAME`; only blanks and comments may stand before it.
    NAME is checked by the scan of the unit. */
 static int cxu_marked(char *path) {
-    int n = cxm_rd(path, cxm_cmp, CXM_IFMAX), i = 0;
-    char *s = cxm_cmp;
+    int n = cxm_rd_cmp(path), i = 0;
+    char *s = cxm_cmp_dyn;
     if (n < 0) return 0;
     if (n >= 3 && (s[0] & 255) == 239 && (s[1] & 255) == 187 && (s[2] & 255) == 191) i = 3;
     for (;;) {
@@ -961,8 +959,9 @@ int cxm_samefile(char *a, char *b) {
 int cxm_deps_same(char *a, char *b) {
     char da[CXM_PATHW], db[CXM_PATHW], cand[CXM_PATHW], norm[CXM_PATHW];
     int n, k, la, lb, p, q;
-    n = cxm_rd(a, cxm_cmp, CXM_IFMAX);
+    n = cxm_rd_cmp(a);
     if (n < 0) return 0;
+    char *text = cxm_cmp_dyn;
     la = cxm_len(a); while (la > 0 && a[la - 1] != '/') la = la - 1;
     lb = cxm_len(b); while (lb > 0 && b[lb - 1] != '/') lb = lb - 1;
     if (la >= CXM_PATHW || lb >= CXM_PATHW) return 0;
@@ -971,27 +970,25 @@ int cxm_deps_same(char *a, char *b) {
     k = 0;
     while (k < n) {
         int start = k, end, at;
-        while (k < n && cxm_cmp[k] != '\n') k = k + 1;
+        while (k < n && text[k] != '\n') k = k + 1;
         end = k; if (k < n) k = k + 1;
-        at = start; while (at < end && (cxm_cmp[at] == ' ' || cxm_cmp[at] == '\t')) at = at + 1;
-        if (at >= end || cxm_cmp[at] != '#') continue;
-        at = at + 1; while (at < end && (cxm_cmp[at] == ' ' || cxm_cmp[at] == '\t')) at = at + 1;
-        if (at + 6 > end || cxm_cmp[at] != 'p' || cxm_cmp[at + 1] != 'r' || cxm_cmp[at + 2] != 'a' ||
-            cxm_cmp[at + 3] != 'g' || cxm_cmp[at + 4] != 'm' || cxm_cmp[at + 5] != 'a') continue;
-        at = at + 6; while (at < end && (cxm_cmp[at] == ' ' || cxm_cmp[at] == '\t')) at = at + 1;
-        if (at + 5 > end || cxm_cmp[at] != 'u' || cxm_cmp[at + 1] != 'n' || cxm_cmp[at + 2] != 'i' ||
-            cxm_cmp[at + 3] != 's' || cxm_cmp[at + 4] != 'a') continue;
-        at = at + 5; while (at < end && (cxm_cmp[at] == ' ' || cxm_cmp[at] == '\t')) at = at + 1;
-        if (at + 3 > end || cxm_cmp[at] != 'u' || cxm_cmp[at + 1] != 's' || cxm_cmp[at + 2] != 'e') continue;
-        at = at + 3; while (at < end && (cxm_cmp[at] == ' ' || cxm_cmp[at] == '\t')) at = at + 1;
-        { int mb = at; while (at < end && (cxm_cmp[at] == '.' || cxm_idch(cxm_cmp[at] & 255))) at = at + 1;
-          if (at == mb) return 0;
+        at = start; while (at < end && (text[at] == ' ' || text[at] == '\t')) at++;
+        if (at >= end || text[at] != '#') continue;
+        at++; while (at < end && (text[at] == ' ' || text[at] == '\t')) at++;
+        if (at + 6 > end || !cxm_eqn(text + at, 6, "pragma")) continue;
+        at += 6; while (at < end && (text[at] == ' ' || text[at] == '\t')) at++;
+        if (at + 5 > end || !cxm_eqn(text + at, 5, "unisa")) continue;
+        at += 5; while (at < end && (text[at] == ' ' || text[at] == '\t')) at++;
+        if (at + 3 > end || !cxm_eqn(text + at, 3, "use")) continue;
+        at += 3; while (at < end && (text[at] == ' ' || text[at] == '\t')) at++;
+        { int mb = at; while (at < end && (text[at] == '.' || cxm_idch(text[at] & 255))) at++;
+          if (at == mb || la + at - mb + 4 > CXM_PATHW || lb + at - mb + 4 > CXM_PATHW) return 0;
           p = 0; q = 0; while (p < la) cand[q++] = da[p++];
-          p = mb; while (p < at) { cand[q++] = cxm_cmp[p] == '.' ? '/' : cxm_cmp[p]; p++; }
+          p = mb; while (p < at) { cand[q++] = text[p] == '.' ? '/' : text[p]; p++; }
           cand[q++] = '.'; cand[q++] = 'c'; cand[q++] = 'x'; cand[q] = 0;
           if (cxm_norm(cand, norm)) return 0;
           p = 0; q = 0; while (p < lb) cand[q++] = db[p++];
-          p = mb; while (p < at) { cand[q++] = cxm_cmp[p] == '.' ? '/' : cxm_cmp[p]; p++; }
+          p = mb; while (p < at) { cand[q++] = text[p] == '.' ? '/' : text[p]; p++; }
           cand[q++] = '.'; cand[q++] = 'c'; cand[q++] = 'x'; cand[q] = 0;
           if (!cxm_samefile(norm, cand)) return 0;
         }
@@ -1073,7 +1070,7 @@ int cxm_is_hex64(char *s, int n) {
 }
 int cxm_toml_root(int u, int line, char *w, int n, char *dir, int dl, int len, char *file, char *out, int locked) {
     char cand[CXM_PATHW]; char lockfile[CXM_PATHW]; char pkg[CXM_PATHW];
-    char *s = cxm_cmp; int i = 0; int fline = 0; int sec = 0;
+    char *s = cxm_cmp_dyn; int i = 0; int fline = 0; int sec = 0;
     int bl = 0 - 1; int bdb = 0; int bde = 0; int k; int p;
     char best_dir[CXM_PATHW]; best_dir[0] = 0;
     while (i < len) {
@@ -1156,7 +1153,8 @@ int cxm_toml_root(int u, int line, char *w, int n, char *dir, int dl, int len, c
         int lr;
         for (k = 0; k < dl; k++) lockfile[k] = dir[k];
         cxm_cpy(lockfile + dl, "cx.lock", CXM_PATHW - dl);
-        lr = cxm_rd(lockfile, cxm_cmp, CXM_IFMAX);
+        lr = cxm_rd_cmp(lockfile);
+        s = cxm_cmp_dyn; /* reading the lock can move the buffer that held cx.toml */
         if (lr == 0 - 2) return cxm_rootbad(u, line, lockfile, "too large");
         if (lr < 0 && lr != 0 - 1) return cxm_rootbad(u, line, lockfile, "read error");
         if (lr >= 0) {
@@ -1243,11 +1241,11 @@ int cxm_toml_root(int u, int line, char *w, int n, char *dir, int dl, int len, c
         if (cxm_norm(cand, out)) return cxm_rootbad(u, line, lockfile, "module path too long");
         if (cxm_is_symlink(out)) return cxm_rootbad_line(u, line, lockfile, lock_fline, "symlinked locked module refused");
         {
-            int fr = cxm_rd(out, cxm_cmp, CXM_IFMAX);
+            int fr = cxm_rd_cmp(out);
             char got_sha[65];
             if (fr == 0 - 1) return cxm_rootbad_line(u, line, lockfile, lock_fline, "missing locked module in offline cache; run cx pkg fetch");
             if (fr < 0) return cxm_rootbad_line(u, line, lockfile, lock_fline, "cannot read locked module");
-            cxm_sha256_hex(cxm_cmp, (size_t)fr, got_sha);
+            cxm_sha256_hex(cxm_cmp_dyn, (size_t)fr, got_sha);
             if (!cxm_eqn(got_sha, 64, lock_sha))
                 return cxm_rootbad_line(u, line, lockfile, lock_fline, "sha256 mismatch for locked module");
         }
@@ -1258,7 +1256,7 @@ int cxm_toml_root(int u, int line, char *w, int n, char *dir, int dl, int len, c
 int cxm_rootrow(int u, int line, char *w, int n, char *dir, int dl, int len, char *file, char *out) {
     char cand[CXM_PATHW]; char *s; int i; int ls; int le; int pb; int pe; int db; int k; int p;
     char pkg[CXM_PATHW]; int bl; int bdb; int bde; int external;
-    s = cxm_cmp; bl = 0 - 1; bdb = 0; bde = 0; external = 0;
+    s = cxm_cmp_dyn; bl = 0 - 1; bdb = 0; bde = 0; external = 0;
     if (len < 8 || !cxm_eqn(s, 8, "CXROOT1\n")) return cxm_rootbad(u, line, file, "first line is not CXROOT1");
     i = 8;
     while (i < len) {
@@ -1323,7 +1321,7 @@ static int cxm_rootfind(int u, int line, char *w, int n, char *out, int tier) {
         if (dl + 11 >= CXM_PATHW) return 1;
         k = 0; while (k < dl) { file[k] = dir[k]; k = k + 1; }
         cxm_cpy(file + dl, tier == 2 ? "cxroot.tsv" : "cx.toml", CXM_PATHW - dl);
-        r = cxm_rd(file, cxm_cmp, CXM_IFMAX);
+        r = cxm_rd_cmp(file);
         if (r >= 0) {
             if (tier == 2) return cxm_rootrow(u, line, w, n, dir, dl, r, file, out);
             return cxm_toml_root(u, line, w, n, dir, dl, r, file, out, tier == 1);
@@ -1515,7 +1513,7 @@ int cxm_adduse(int u, char *w, int n, int line, char *sym, int sn, char *alias, 
         cxm_m(cxm_path[v]); cxm_m(" and "); cxm_m(norm); cxm_m(" with use dependencies"); return cxm_fail();
     }
     if (v == cxm_n) {
-        if (cxm_rd(norm, cxm_cmp, 1) == 0 - 1) {
+        if (cxm_rd(norm, cand, 1) == 0 - 1) {
             cxm_start(u, line); cxm_m("module "); cxm_mn(w, n); cxm_m(": no file "); cxm_m(norm);
             cxm_m("; searched "); cxm_m(norm);
             if (cxm_unmarked[0]) {
