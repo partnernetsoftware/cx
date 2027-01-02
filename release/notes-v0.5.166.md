@@ -57,6 +57,8 @@
 
 On Linux and macOS a program may have as many heap blocks as it likes. The 8193rd ended the run with `heap-check-resource-exhausted`, although the program was correct. The first 16384 blocks have a guard page each. Later ones are checked when they are released: a double release, an invalid one and a write outside the block are found, but a use after the release is not found at once.
 
+**Known issue `KI-166-01`, found after the release:** in such a program `calloc` can hand out a used block that is not zero, without a message. Only `cx run --check` is affected, not the programs that `cx` builds. See `release/known-issues-v0.5.166.md`; the repair is planned for v0.5.167.
+
 ### A message that helps when a function is missing
 
 `cx main.cx other.c -o out` starts with a `.cx` file and no option, so what follows are arguments of the program, and `other.c` is not compiled. The message was `unresolved branch target`. Now:
